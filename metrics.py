@@ -631,15 +631,8 @@ class BotMetrics:
             except Exception:
                 log.exception("learned route subjects unavailable")
         task = getattr(self.engine, "task", None)
-        stopped = getattr(client, "operator_stopped", None)
-        if callable(stopped):
-            try:
-                held = task is None and stopped() is True
-            except Exception:
-                # Unknown: no sample, so an alert treats her as not stopped.
-                log.exception("operator stop unavailable")
-            else:
-                self.operator_stopped.set(base, 1 if held else 0)
+        held = task is None and getattr(self.engine, "owner_stop_hold", False) is True
+        self.operator_stopped.set(base, 1 if held else 0)
         if task is not None:
             self.task_info.set((*base, self.tasks(type(task).__name__)), 1)
             phase = getattr(task, "phase", "")

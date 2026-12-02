@@ -1370,6 +1370,13 @@ class ProtocolTests(unittest.TestCase):
             client, engine, server = restart()
             self.assertEqual(autoplay_hold_reason(client), "")
             engine.set_task(AutoplayTask(WorldGraph(), target_level=115))
+            self.assertFalse(engine.owner_stop_hold)
+            asyncio.run(server._set_task({"type": "stop"}))
+            self.assertTrue(engine.owner_stop_hold)
+            # Any task the dashboard starts (a quest, a farm) ends the hold,
+            # though only Start autoplay clears the persisted Stop.
+            asyncio.run(server._replace_task(BotTask("quest")))
+            self.assertFalse(engine.owner_stop_hold)
             asyncio.run(server._set_task({"type": "stop"}))
             # The crash and systemd restart: autoplay stays stopped.
             client, engine, server = restart()
@@ -30708,26 +30715,17 @@ class MetricsTests(unittest.TestCase):
         self.assertNotIn("atrinik_playtester_money_banked_copper{", text)
         # No task runs: no task or phase is current.
         self.assertNotIn("atrinik_playtester_task_info{", text)
-        # Without a persisted Stop, idle is not the owner's stop.
+        # Idle without the owner's Stop (a task failed or ended): not stopped.
         self.assertIn(f'atrinik_playtester_operator_stopped{labels}}} 0\n', text)
-        client.operator_stopped = lambda: True
+        engine.owner_stop_hold = True
         text = m.render()
         self.assertIn(f'atrinik_playtester_operator_stopped{labels}}} 1\n', text)
         engine.task = task
         text = m.render()
         self.assertIn('task="BotTask"} 1\n', text)
         self.assertIn('phase="adaptive-farming"} 1\n', text)
-        # A task started while the Stop is still persisted (a quest) runs.
+        # A running task is never the Stop's hold.
         self.assertIn(f'atrinik_playtester_operator_stopped{labels}}} 0\n', text)
-
-        def unreadable():
-            raise sqlite3.OperationalError("locked")
-
-        client.operator_stopped = unreadable
-        engine.task = None
-        with self.assertLogs("atrinik_bot.metrics", "ERROR"):
-            text = m.render()
-        self.assertNotIn("atrinik_playtester_operator_stopped{", text)
 
 
 class MetricsRouteTests(unittest.IsolatedAsyncioTestCase):

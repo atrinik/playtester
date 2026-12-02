@@ -10220,6 +10220,10 @@ class TaskEngine:
         # Set only while the owner's operator assist runs (web dashboard):
         # nothing of hers acts, so she stands still on her square.
         self.operator_hold = ""
+        # The owner's dashboard Stop holds her idle: set by Stop (and at
+        # startup by a persisted Stop), cleared by any task the dashboard
+        # starts. Metrics tell it from a task that failed or ended.
+        self.owner_stop_hold = False
         self._normalized_stack_locks: set[int] = set()
         # The last engine step error, its unreported repeats and when it
         # was last reported (``_report_step_error``).

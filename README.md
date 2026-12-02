@@ -245,9 +245,11 @@ Gauges, read from live state on each scrape:
   the spot autoplay farms (its usable pick, not always the first-ranked);
 - `task_info{task}` and `phase_info{phase}`: 1 for the running top-level task
   type and autoplay phase;
-- `operator_stopped`: 1 while the owner's dashboard Stop holds her idle,
-  0 otherwise, including when a task failed or ended on its own; absent when
-  the persisted Stop can't be read. Alerts use it to tell a stop from a stall;
+- `operator_stopped`: 1 while the owner's dashboard Stop holds her idle (set
+  by Stop, or at startup by a persisted Stop; any task the dashboard starts
+  ends it), 0 otherwise, including when a task failed or ended on its own.
+  Alerts use it to tell a stop from a stall. Without `--character` a Stop is
+  still counted until a restart, but is not persisted;
 - `operator_assisted`: 1 once an [operator assist](#operator-assist) has
   given her coins, so progress from then on is not all earned in play;
   `operator_assist_copper` (copper given in total),
