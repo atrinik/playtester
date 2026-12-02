@@ -71,6 +71,7 @@ from .tasks import (BankBalanceTask, BankTask, BindSavebedTask, BotTask,
                     RANGED_RESIDENT_MARKERS, RANGED_RESIDENT_RADIUS,
                     RetrieveItemsTask, SellJunkTask, TaskStatus,
                     TempleFoodTask, TempleServiceTask,
+                    CorpseLootHost, corpse_looter,
                     corpse_tile_standable, movement_ack_timeout,
                     healing_outpaced, recent_hostile_attackers,
                     recent_hostile_contact,
@@ -5558,6 +5559,9 @@ class NavigateThenTask(BotTask):
         # with no pursuer beside her, or APPROACH_STAND_HARD_SECONDS in
         # all, and failed the walk: latched, so no stand starts again.
         self.train_held = False
+        # The walk's corpse looting rules when its child is no farm
+        # (_transit_loot_host), made on first use.
+        self._loot_host: CorpseLootHost | None = None
         self._near_cache: tuple[str, bool] | None = None
         self._feature_cache: dict[tuple[str, int, int], bool] = {}
         self._defending = False
@@ -7533,6 +7537,38 @@ class NavigateThenTask(BotTask):
             return True
         return False
 
+    def _transit_loot_host(self, client: AtrinikClient):
+        """Who loots on this walk now, or None (COMBAT.md, "She loots
+        every kill").
+
+        A farm child always does, as before, detour included. Any other
+        walk (an errand, a shop or bank trip, a quest step) loots with its
+        own CorpseLootHost: the corpse under her or one beside her (no
+        detour: it would walk past whatever stands between), only her
+        fresh kills (CorpseLootHost.may_loot) and never on an urgent trip: an essential or critical one (food,
+        cure, depletion, savebed, funding, home, an aborted expedition's
+        retreat, recovery's errands), one that is essential now
+        (is_essential), staging for or crossing with care, nor while an
+        approach stand or lead-away holds her or she is hungry.
+        """
+        if isinstance(self.task, FarmTask):
+            self.task._bind_looter(client)
+            return self.task
+        host = self._loot_host
+        if host is None:
+            host = self._loot_host = CorpseLootHost()
+        if not host.may_loot(client):
+            return None
+        navigation = self.navigation
+        if (navigation._urgent() or navigation.is_essential(client) or
+                navigation._care_staging is not None or
+                navigation.care is not None or self._lead is not None or
+                self._stand_since or self.train_held or
+                hungry(client) or starving_without_food(client)):
+            return None
+        host.map_node = navigation.graph.nodes.get(client.state.map.path)
+        return host
+
     async def tick(self, client: AtrinikClient) -> None:
         if self.status == TaskStatus.READY:
             await self.start(client)
@@ -7579,19 +7615,24 @@ class NavigateThenTask(BotTask):
                 self.complete()
             return
         # Finish a corpse before pulling another distant group. An immediate
-        # enemy still has priority, and FarmTask itself refuses trapped-corpse
-        # work below half health.
-        if isinstance(self.task, FarmTask):
+        # enemy still has priority, and the looter refuses trapped-corpse
+        # work below half health. A farm walk always loots, with a detour of
+        # up to 6 squares; any other walk loots only the corpse under her or
+        # beside her, of her fresh kills, unless it is urgent
+        # (_transit_loot_host).
+        looter_host = self._transit_loot_host(client)
+        if looter_host is not None:
             m = client.state.map
             cx, cy = m.width // 2, m.height // 2
             # Nor while something is on her (under_hostile_contact).
             immediate = any(
                 max(abs(x - cx), abs(y - cy)) <= 2
                 for x, y, _ in m.targets(friendly=False)
-            ) or self.task.under_hostile_contact(client)
-            if not immediate and await self.task.loot_nearby(client):
+            ) or looter_host.under_hostile_contact(client)
+            if not immediate and await looter_host.loot_nearby(client):
                 return
-            if not immediate:
+            if not immediate and isinstance(self.task, FarmTask):
+                ignored = corpse_looter(client).ignored_tiles
                 corpses = []
                 for (view_x, view_y), tile in m.tiles.items():
                     distance = max(abs(view_x - cx), abs(view_y - cy))
@@ -7615,7 +7656,7 @@ class NavigateThenTask(BotTask):
                     if not corpse_tile_standable(node, m.path, world[1], world[2]):
                         # Corpses in water cannot be stood on to loot.
                         continue
-                    if world in self.task._ignored_corpse_tiles:
+                    if world in ignored:
                         continue
                     corpses.append((distance, view_x, view_y))
                 if corpses:
@@ -7626,8 +7667,9 @@ class NavigateThenTask(BotTask):
                         return
         if await self._defend_while_navigating(client, own_walk=True):
             return
-        if (isinstance(self.task, FarmTask) and
-                await self.task.loot_nearby(client)):
+        looter_host = self._transit_loot_host(client)
+        if (looter_host is not None and
+                await looter_host.loot_nearby(client)):
             return
         if (self.navigation.status == TaskStatus.COMPLETE and
                 client.state.map.path != self.navigation.destination):

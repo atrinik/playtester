@@ -47,7 +47,7 @@ from .tasks import (BankBalanceTask, BankTask, BindSavebedTask, BotTask,
                     MassIdentifyTask, RetrieveItemsTask, SafetyPolicy,
                     SellItemsTask, SellJunkTask, TaskEngine, TaskStatus,
                     TempleFoodTask, TempleServiceTask,
-                    equipment_face_catalog)
+                    corpse_looter, equipment_face_catalog)
 from .model import (STARTER_APARTMENT, STARTER_APARTMENT_BED, GameState, Item, MapObject,
                     MapState)
 from .model import QuestPartProgress, QuestProgress
@@ -14832,9 +14832,14 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(client.fired, [])
         self.assertEqual(client.applied, [80])
         client.state.stats["hp"] = 19
+        # Corpse bookkeeping is the client's (CorpseLooter), so a new farm
+        # still knows corpse 80 is open. Below half health a fresh corpse
+        # (81) is not opened either.
+        client.state.place_item(Item(81, name="orc corpse"), 0)
         task = FarmTask(zone="/test")
         self.assertTrue(asyncio.run(task.loot_nearby(client)))
-        self.assertFalse(task._opened_corpses)
+        self.assertEqual(task._opened_corpses, {80})
+        self.assertEqual(client.applied, [80])
 
     def test_server_managed_corpse_open_does_not_wait_for_melee_timer(self):
         client = type("Client", (), {})()
@@ -36481,6 +36486,357 @@ def _network_audit(event, args):
     elif event.split(".")[0] in ("socket", "urllib", "http", "ssl", "smtplib",
                                  "ftplib", "webbrowser"):
         _NETWORK_AUDIT["events"].append(event)
+
+
+class LootEveryKillTests(unittest.TestCase):
+    """She loots her kills whatever she is doing (COMBAT.md, "She loots
+    every kill"): on a walk with any child and while idle, through the
+    one CorpseLooter a farm uses too."""
+
+    class Errand(BotTask):
+        def __init__(self):
+            super().__init__("errand")
+            self.ticks = 0
+
+        async def tick(self, client):
+            self.ticks += 1
+
+    @staticmethod
+    def _client(*, kill=True):
+        client = type("Client", (), {})()
+        client.state = GameState(phase="playing", player_tag=7)
+        client.state.stats.update(hp=40, maxhp=40, food=999, level=5)
+        client.state.map = MapState(
+            path="/field", width=17, height=17, world_x=10, world_y=10)
+        client.faces = {42: "corpse_orc.101"}
+        client.applied, client.direct_moves, client.moved = [], [], []
+        client.clears = 0
+        client.combat = []
+        if kill:
+            client.state.messages.append(
+                (time.time(), 0, "", "You killed the orc."))
+
+        async def apply(tag):
+            client.applied.append(tag)
+
+        async def move(direction, run=False):
+            client.direct_moves.append(direction)
+
+        async def move_item(destination, tag, quantity=0):
+            client.moved.append((destination, tag, quantity))
+
+        async def clear_actions():
+            client.clears += 1
+
+        async def set_combat(enabled, force=False):
+            client.combat.append(enabled)
+
+        async def execute_client_command(command):
+            pass
+
+        client.apply, client.move, client.move_item = apply, move, move_item
+        client.clear_actions, client.set_combat = clear_actions, set_combat
+        client.execute_client_command = execute_client_command
+        return client
+
+    @staticmethod
+    def _graph():
+        graph = WorldGraph()
+        for path in ("/field", "/town"):
+            node = MapNode(path, width=30, height=30)
+            node.terrain = {(x, y): 1 for x in range(30) for y in range(30)}
+            graph.nodes[path] = node
+        return graph
+
+    def _walk(self, graph, *, essential=""):
+        task = NavigateThenTask(graph, "/town", self.Errand())
+        task.navigation.essential = essential
+        task.status = TaskStatus.RUNNING
+        task.navigation.status = TaskStatus.RUNNING
+        return task
+
+    @staticmethod
+    def _corpse_under(client, tag=80):
+        client.state.place_item(Item(tag, item_type=c.TYPE_CONTAINER,
+                                     name="orc corpse"), 0)
+
+    @staticmethod
+    def _corpse_at(client, view_x, view_y):
+        client.state.map.tile(view_x, view_y).objects[3] = MapObject(
+            3, 42, 0, 0)
+
+    def test_errand_walk_loots_under_and_beside_her_without_detour(self):
+        graph = self._graph()
+        client = self._client()
+        self._corpse_under(client)
+        task = self._walk(graph)
+        asyncio.run(task.tick(client))
+        self.assertEqual(client.applied, [80])
+        self.assertEqual(task.task.ticks, 0)
+
+        # A corpse beside her: one step onto it (east: 3).
+        client = self._client()
+        self._corpse_at(client, 9, 8)
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertTrue(asyncio.run(host.loot_nearby(client)))
+        self.assertEqual(client.direct_moves, [3])
+
+        # Three squares off: no detour on an errand (only a farm walk).
+        client = self._client()
+        self._corpse_at(client, 11, 8)
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        self.assertEqual(client.direct_moves, [])
+
+    def test_errand_walk_opens_nothing_new_when_burdened(self):
+        graph = self._graph()
+        client = self._client()
+        self._corpse_under(client)
+        client.state.stats["weight_limit"] = 100.0
+        client.state.place_item(Item(5, name="stone", weight=85.0), 7)
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        self.assertEqual(client.applied, [])
+
+    def test_loot_step_needs_a_map_node_and_avoids_exits(self):
+        client = self._client()
+        self._corpse_at(client, 9, 8)
+        # No world graph node: no step (it could be the next map's square).
+        host = self._walk(WorldGraph())._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        # The corpse lies on an exit, a door or an automatic exit.
+        for mark in ("edge", "door", "automatic"):
+            graph = self._graph()
+            node = graph.nodes["/field"]
+            if mark == "edge":
+                node.edges.append(MapEdge("/field", "/town", 11, 10))
+            elif mark == "door":
+                node.doors.add((11, 10))
+            else:
+                node.automatic_exits.add((11, 10))
+            host = self._walk(graph)._transit_loot_host(client)
+            self.assertFalse(asyncio.run(host.loot_nearby(client)), mark)
+        # Off the map's edge (her square is its last column).
+        client = self._client()
+        client.state.map.world_x = 29
+        self._corpse_at(client, 9, 8)
+        host = self._walk(self._graph())._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        self.assertEqual(client.direct_moves, [])
+
+    def test_errand_walk_ignores_corpses_without_a_fresh_kill(self):
+        graph = self._graph()
+        client = self._client(kill=False)
+        self._corpse_under(client)
+        task = self._walk(graph)
+        self.assertIsNone(task._transit_loot_host(client))
+
+    def test_essential_trip_does_not_loot_or_detour(self):
+        graph = self._graph()
+        for kind in ("food", "cure", "home"):
+            client = self._client()
+            client.state.stats["food"] = 100
+            self._corpse_at(client, 11, 8)
+            task = self._walk(graph, essential=kind)
+            self.assertIsNone(task._transit_loot_host(client), kind)
+        client = self._client()
+        task = self._walk(graph)
+        task.navigation.critical = True
+        self.assertIsNone(task._transit_loot_host(client))
+        task = self._walk(graph)
+        task._stand_since = time.monotonic()
+        self.assertIsNone(task._transit_loot_host(client))
+        self.assertIsNotNone(self._walk(graph)._transit_loot_host(client))
+
+    def test_transit_loot_refuses_under_contact_and_low_health(self):
+        graph = self._graph()
+        client = self._client()
+        self._corpse_under(client)
+        client.state.messages.append(
+            (time.time(), 0, "", "The orc hit you for 3 damage."))
+        task = self._walk(graph)
+        host = task._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        self.assertEqual(client.applied, [])
+
+        client = self._client()
+        self._corpse_under(client)
+        client.state.map.tile(9, 9).objects[3] = MapObject(
+            3, 1, 0, 0, name="orc", target_id=100, target_hp=100)
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        self.assertEqual(client.applied, [])
+
+        client = self._client()
+        self._corpse_under(client)
+        client.state.stats["hp"] = 19
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertTrue(asyncio.run(host.loot_nearby(client)))
+        self.assertEqual(client.applied, [])
+
+    def test_corpse_state_carries_from_farm_to_walk(self):
+        graph = self._graph()
+        client = self._client()
+        self._corpse_under(client)
+        farm = FarmTask(zone="/field")
+        self.assertTrue(asyncio.run(farm.loot_nearby(client)))
+        self.assertEqual(client.applied, [80])
+        # The walk after the farm knows the corpse is open: no second open.
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertTrue(asyncio.run(host.loot_nearby(client)))
+        self.assertEqual(client.applied, [80])
+        self.assertIs(farm._looter, corpse_looter(client))
+        self.assertIn(80, farm._opened_corpses)
+
+    def _engine(self, client, graph=None):
+        engine = TaskEngine(client)
+
+        class Survival:
+            def __init__(self, graph):
+                self.graph = graph
+
+            def drop(self, **kwargs):
+                pass
+
+            async def tick(self, client, safety=None):
+                return False
+
+        engine.idle_survival = Survival(
+            self._graph() if graph is None else graph)
+
+        class Safe:
+            async def enforce(self, client):
+                return True
+
+        engine.idle_safety = Safe()
+        return engine
+
+    def test_idle_loots_adjacent_corpse_and_steps_back(self):
+        client = self._client()
+        self._corpse_at(client, 9, 8)
+        engine = self._engine(client)
+        self.assertTrue(asyncio.run(engine._protect_idle()))
+        # One step onto the corpse beside her (east: 3).
+        self.assertEqual(client.direct_moves, [3])
+        origin = engine._idle_loot_origin[0]
+        self.assertEqual(origin, ("/field", 10, 10))
+        # Arrived: the corpse is under her; open, take, then step back.
+        client.state.map.tiles.clear()
+        client.state.map.world_x = 11
+        self._corpse_under(client)
+        engine._idle_loot_host._last_action = 0
+        self.assertTrue(asyncio.run(engine._protect_idle()))
+        self.assertEqual(client.applied, [80])
+        looter = corpse_looter(client)
+        looter.take_all[80] = (1, 0.0)
+        engine._idle_loot_host._last_action = 0
+        # Taken: she steps back west (7) to where she stood.
+        self.assertTrue(asyncio.run(engine._protect_idle()))
+        self.assertIn(80, looter.take_all_done)
+        self.assertEqual(client.direct_moves, [3, 7])
+        # Back home, with the searched corpse beside her: nothing more.
+        client.state.map.world_x = 10
+        client.state.items.clear()
+        client.state.inventories.clear()
+        self._corpse_at(client, 9, 8)
+        engine._idle_loot_host._last_action = 0
+        self.assertFalse(asyncio.run(engine._protect_idle()))
+        self.assertIsNone(engine._idle_loot_origin)
+        self.assertEqual(client.direct_moves, [3, 7])
+
+    def test_idle_with_two_corpses_ends_back_where_she_stood(self):
+        client = self._client()
+        self._corpse_at(client, 9, 8)
+        engine = self._engine(client)
+        self.assertTrue(asyncio.run(engine._protect_idle()))
+        self.assertEqual(client.direct_moves, [3])
+        # On the first corpse, a second lies further east beside her.
+        client.state.map.tiles.clear()
+        client.state.map.world_x = 11
+        self._corpse_under(client)
+        self._corpse_at(client, 9, 8)
+        looter = corpse_looter(client)
+        engine._idle_loot_host._last_action = 0
+        self.assertTrue(asyncio.run(engine._protect_idle()))
+        # /take all answered: done, then straight back west, no step east.
+        looter.take_all[80] = (1, time.monotonic() - 1.0)
+        engine._idle_loot_host._last_action = 0
+        self.assertTrue(asyncio.run(engine._protect_idle()))
+        self.assertIn(80, looter.take_all_done)
+        self.assertEqual(client.applied, [80])
+        self.assertEqual(client.direct_moves, [3, 7])
+        client.state.map.tiles.clear()
+        client.state.map.world_x = 10
+        client.state.items.clear()
+        client.state.inventories.clear()
+        self._corpse_at(client, 10, 8)
+        engine._idle_loot_host._last_action = 0
+        asyncio.run(engine._protect_idle())
+        self.assertIsNone(engine._idle_loot_origin)
+        self.assertEqual(client.direct_moves, [3, 7])
+
+    def test_idle_without_a_graph_takes_no_step(self):
+        client = self._client()
+        self._corpse_at(client, 9, 8)
+        engine = self._engine(client, graph=WorldGraph())
+        self.assertFalse(asyncio.run(engine._protect_idle()))
+        self.assertEqual(client.direct_moves, [])
+
+    def test_interrupted_corpse_does_not_hold_a_later_farm(self):
+        client = QuestTests._wizard_training_client(100)
+        client.state.map.tiles.clear()
+        client.state.inventory[0].extra["level"] = 3
+        # A corpse she was driven off mid-/take all, half a minute ago.
+        looter = corpse_looter(client)
+        looter.opened.add(80)
+        looter.take_all[80] = (1, time.monotonic() - 30.0)
+        farm = FarmTask(zone="/test", target="kobold",
+                        combat_skill="wizardry spells",
+                        combat_spell="cause light wounds",
+                        combat_skill_until_level=3)
+        farm.status = TaskStatus.RUNNING
+        asyncio.run(farm.tick(client))
+        self.assertEqual(farm.status, TaskStatus.COMPLETE)
+        self.assertNotIn(80, looter.take_all)
+        # Abandoned: opened afresh if she comes back to it.
+        self.assertNotIn(80, looter.opened)
+
+    def test_idle_does_not_walk_to_a_distant_corpse(self):
+        client = self._client()
+        self._corpse_at(client, 11, 8)
+        engine = self._engine(client)
+        self.assertFalse(asyncio.run(engine._protect_idle()))
+        self.assertEqual(client.direct_moves, [])
+
+    def test_idle_loot_refuses_under_contact_low_health_and_hold(self):
+        client = self._client()
+        self._corpse_at(client, 9, 8)
+        client.state.map.tile(7, 8).objects[4] = MapObject(
+            4, 1, 0, 0, name="orc", target_id=100, target_hp=100)
+        engine = self._engine(client)
+        self.assertFalse(asyncio.run(engine._protect_idle()))
+        self.assertEqual(client.direct_moves, [])
+
+        client = self._client()
+        self._corpse_at(client, 9, 8)
+        client.state.stats["hp"] = 15
+        engine = self._engine(client)
+        asyncio.run(engine._protect_idle())
+        self.assertEqual(client.direct_moves, [])
+
+        client = self._client()
+        self._corpse_under(client)
+        engine = self._engine(client)
+        engine.operator_hold = "assist"
+        asyncio.run(engine._step())
+        self.assertEqual(client.applied, [])
+
+    def test_idle_without_a_fresh_kill_leaves_corpses(self):
+        client = self._client(kill=False)
+        self._corpse_under(client)
+        engine = self._engine(client)
+        self.assertFalse(asyncio.run(engine._protect_idle()))
+        self.assertEqual(client.applied, [])
 
 
 import sys as _sys  # noqa: E402

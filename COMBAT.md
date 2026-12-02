@@ -2521,6 +2521,66 @@ own pack split (`_cornered_split`) still fights when cornered and does not
 route to safe squares; pursuit is judged from what she sees, so one that
 follows out of view does not count.
 
+## She loots every kill (2026-12-02)
+
+The owner asked that she always loot. Before, only a farm looted: on
+2026-12-02 she left three orcs she killed on a mana-crystal errand, and
+on 2026-11-26..28 she stood idle about 42 hours killing respawning orcs
+without looting one.
+
+- **One looter.** `CorpseLooter` (tasks.py) opens and empties the corpse
+  under her or steps onto one beside her. There is one per client
+  (`corpse_looter`), so a corpse a farm began is finished on the walk
+  after it and one searched on a walk is not reopened by the next farm.
+  FarmTask's corpse attributes (`_opened_corpses`, `_ignored_corpse_tiles`,
+  `_corpse_take_all` and the rest) are views of it. The hidden corpses a
+  farm infers from its own engagement (`_suspected_corpse_tiles`) stay the
+  farm's, and only the farm walks to them. A farm binds to the shared
+  looter at its first tick. Ignored tiles now outlive a task; they stay
+  bounded (`TILE_LIMIT`, then only the current map's are kept) and expire
+  once the tile is seen without a corpse.
+- **Interrupted corpses.** A `/take all` phase whose corpse has not been
+  under her for 10 s (`CorpseLooter.STALE_SECONDS`), or a step that old,
+  is abandoned and the corpse counts as unopened again. Only a corpse
+  under her counts as loot under way (`CorpseLooter.busy`), so one she
+  was driven off never holds a later farm's skill-cap completion.
+- **Same rules everywhere.** Nothing while something is on her, a hostile
+  within two squares, or below half health (server trap handling on a
+  failed disarm); empty and searched corpses, ignored tiles, unsafe
+  corpses and water or blocked squares are skipped; the `LootPolicy`
+  decides what moves to her inventory (default: everything but corpses).
+- **Farm.** Unchanged.
+- **Any other walk** (`NavigateThenTask._transit_loot_host`): an errand, a
+  shop, sell or bank trip, a quest step loots only the corpse under her
+  or one beside her. The farm walk's detour to a corpse up to 6 squares
+  away is the farm's alone: it walks past whatever stands between. Only
+  while a kill of hers is fresh (`FRESH_KILL_LOOT_SECONDS`, 120 s) is a
+  new corpse opened or stepped onto; one under way is finished. Never on an
+  urgent trip: an essential one (food, cure, depletion, savebed, funding,
+  home, which covers recovery's errands), a critical one (an aborted
+  expedition's retreat), one staging for or crossing with care, while an
+  approach stand or lead-away holds her or the walk is train-held, nor
+  while she is hungry or starving. Heal-restock and recall-wand trips are
+  not urgent and do loot.
+- **Steps and weight outside a farm** (`CorpseLootHost`): a step onto a
+  corpse needs the authored node of her map; the square must be on it,
+  walkable, and no exit, door or automatic exit, so a loot step never
+  leaves the map or takes an exit. Nothing new is opened at or above
+  80% of her weight limit (`LOOT_BURDEN_RATIO`): an errand or an idle
+  stand has no sell trip to unload it. Without a known weight limit she
+  counts as unburdened.
+- **Idle** (`TaskEngine._loot_idle`, no task, also after the owner's
+  Stop): only after idle safety has nothing to do, and only her fresh
+  kills. She opens the corpse under her, or steps onto one beside her,
+  loots it and steps back to the square she stood on: never further.
+  While she is off her square only the corpses on the square she stepped
+  onto are opened, and no second step is taken before she is back, so
+  she never drifts across the field.
+  Stop means "no tasks except survival"; looting a kill where she stands
+  is part of defending herself there, and the step back keeps her where
+  the owner left her. The operator assist hold (`operator_hold`) stops the
+  whole engine step, looting included.
+
 ## Approach danger: known limitations
 
 Since analyzer v3.10.0, autoplay prefers spots whose approach from her
