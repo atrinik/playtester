@@ -1668,6 +1668,357 @@ class LootPolicy:
         return self.take_all or any(re.search(pattern, name) for pattern in self.include)
 
 
+# Outside a farm she loots only while a kill of hers is this fresh (or a
+# corpse she began is unfinished): the corpses of her own kills on a walk
+# or while idle, not every corpse she passes (COMBAT.md, "She loots every
+# kill").
+FRESH_KILL_LOOT_SECONDS = 120.0
+
+
+class CorpseLooter:
+    """Her corpse bookkeeping, and looting the corpse she stands on or one
+    beside her: the one implementation every caller shares.
+
+    One per client (``corpse_looter``), so a corpse begun by a farm is
+    finished by the walk after it, and one searched on a walk is not
+    reopened by the next farm. FarmTask's ``_opened_corpses`` and its other
+    corpse attributes are views of it. The probable hidden corpses a farm
+    infers from its own engagement (``_suspected_corpse_tiles``) stay the
+    farm's: only the farm walks to them.
+
+    ``loot_here_and_adjacent`` takes a host for the caller's rules: its
+    ``_last_action`` throttle, ``under_hostile_contact``,
+    ``within_farm_map``, ``corpse_tile_standable`` and ``loot`` policy.
+    """
+
+    # Tag bookkeeping kept before corpses no longer in view are forgotten.
+    TAG_LIMIT = 2048
+    TILE_LIMIT = 1024
+
+    def __init__(self) -> None:
+        self.opened: set[int] = set()
+        self.unsafe: set[int] = set()
+        self.take_all: dict[int, tuple[int, float]] = {}
+        # Corpses whose /take all has run its course: what it left behind
+        # stays listed while the corpse is open, and must not restart it.
+        self.take_all_done: set[int] = set()
+        self.step_attempt: tuple[str, int, int, int, int, float] | None = None
+        self.ignored_tiles: set[tuple[str, int, int]] = set()
+        self.move_attempts: dict[int, int] = {}
+
+    def absorb(self, other: "CorpseLooter") -> None:
+        """Take over ``other``'s bookkeeping (a task's own looter, before
+        it bound to the client's)."""
+        self.opened |= other.opened
+        self.unsafe |= other.unsafe
+        for tag, phase in other.take_all.items():
+            self.take_all.setdefault(tag, phase)
+        self.take_all_done |= other.take_all_done
+        if self.step_attempt is None:
+            self.step_attempt = other.step_attempt
+        self.ignored_tiles |= other.ignored_tiles
+        for tag, count in other.move_attempts.items():
+            self.move_attempts[tag] = max(
+                count, self.move_attempts.get(tag, 0))
+
+    def busy(self, client: AtrinikClient) -> bool:
+        """Whether a corpse operation is under way: a step onto a corpse,
+        or a corpse under her whose /take all has not finished."""
+        if self.step_attempt is not None:
+            return True
+        ground = getattr(client.state, "ground", ()) or ()
+        return any(item.tag in self.take_all for item in ground
+                   if "corpse" in item.name.casefold())
+
+    def prune(self, client: AtrinikClient) -> None:
+        """Forget corpses long out of view, so a run of days stays small.
+        A tag the client no longer knows is a corpse she left behind."""
+        known = getattr(client.state, "items", {}) or {}
+        if (len(self.opened) + len(self.take_all_done) +
+                len(self.move_attempts)) > self.TAG_LIMIT:
+            self.opened = {tag for tag in self.opened if tag in known}
+            self.unsafe = {tag for tag in self.unsafe if tag in known}
+            self.take_all = {tag: phase for tag, phase
+                             in self.take_all.items() if tag in known}
+            self.take_all_done = {tag for tag in self.take_all_done
+                                  if tag in known}
+            self.move_attempts = {tag: count for tag, count
+                                  in self.move_attempts.items()
+                                  if tag in known}
+        if len(self.ignored_tiles) > self.TILE_LIMIT:
+            path = client.state.map.path
+            self.ignored_tiles = {key for key in self.ignored_tiles
+                                  if key[0] == path}
+
+    async def loot_here_and_adjacent(self, client: AtrinikClient,
+                                     host: Any) -> bool | None:
+        """Open and empty the corpse under her, or step onto one beside her.
+
+        True: a loot action was sent or one is awaited. False: nothing may
+        happen now (the throttle, or something on her). None: nothing to
+        loot here; the caller may look further (a farm's hidden-corpse
+        probe). Never while something is on her
+        (``host.under_hostile_contact``): live at 16:15 two corpse probes
+        were queued with three attackers on her. Never below half health:
+        server-side trap resolution can still hurt on a failed automatic
+        disarm.
+        """
+        now = time.monotonic()
+        if time.monotonic() - host._last_action < 0.30:
+            return False
+        if host.under_hostile_contact(client):
+            return False
+        self.prune(client)
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        visible_corpse_tiles = set()
+        for (view_x, view_y), tile in m.tiles.items():
+            if any("corpse" in
+                   map_object_semantic(client, obj).casefold()
+                   for obj in tile.objects.values()):
+                visible_corpse_tiles.add((
+                    m.path, m.world_x + view_x - cx,
+                    m.world_y + view_y - cy))
+        if any("corpse" in item.name.casefold()
+               for item in client.state.ground):
+            visible_corpse_tiles.add((m.path, m.world_x, m.world_y))
+        # A tile ignore belongs to the visible empty corpse, not to that map
+        # coordinate forever. Once an observed tile is corpse-free, expire it
+        # so a later respawn on the same boss/filler square can be looted.
+        for key in tuple(self.ignored_tiles):
+            if key[0] != m.path:
+                continue
+            view = cx + key[1] - m.world_x, cy + key[2] - m.world_y
+            if (view in m.tiles and key not in visible_corpse_tiles):
+                self.ignored_tiles.discard(key)
+        corpses = [item for item in client.state.ground
+                   if "corpse" in item.name.casefold()]
+        on_square = getattr(host, "on_corpse_square", None)
+        for corpse in corpses:
+            if getattr(client.state, "combat", False):
+                await client.clear_actions()
+                await client.set_combat(False)
+                host._last_action = now
+                return True
+            if on_square is not None:
+                on_square(client)
+            hp = client.state.stats.get("hp", 0)
+            maxhp = max(1, client.state.stats.get("maxhp", 1))
+            if hp / maxhp < 0.50:
+                # Leave the corpse in place until healing/regeneration
+                # makes opening it safe.
+                return True
+            contents = [client.state.items[tag]
+                        for tag in client.state.inventories.get(corpse.tag, [])
+                        if tag in client.state.items]
+            corpse_tile = (client.state.map.path,
+                           client.state.map.world_x,
+                           client.state.map.world_y)
+            if corpse.tag in self.unsafe:
+                continue
+            if "searched, empty" in corpse.name.casefold():
+                # This server-authored suffix survives bot restarts and is
+                # stronger evidence than our per-process tag memory. Avoid a
+                # new trap/apply/take cycle for a corpse already exhausted by
+                # Sera, but only suppress the tile if every stacked corpse is
+                # likewise terminal so fresh loot beneath it remains reachable.
+                first_observation = corpse.tag not in self.opened
+                self.opened.add(corpse.tag)
+                self.take_all.pop(corpse.tag, None)
+                if all("searched, empty" in candidate.name.casefold()
+                       for candidate in corpses):
+                    self.ignored_tiles.add(corpse_tile)
+                record = getattr(client, "record_action", None)
+                if first_observation and record is not None:
+                    record("corpse-empty-skip", f"corpse={corpse.tag}")
+                continue
+            if (corpse_tile in self.ignored_tiles and
+                    corpse.tag not in self.opened):
+                # The old corpse decayed and a new tagged corpse now occupies
+                # the same spawn tile.
+                self.ignored_tiles.discard(corpse_tile)
+            if corpse_tile in self.ignored_tiles and not contents:
+                self.take_all.pop(corpse.tag, None)
+                continue
+            if (corpse.tag in self.opened and
+                    corpse.tag not in self.take_all and not contents):
+                # Terminal completion belongs to the corpse tag, not merely
+                # its tile. A newer corpse on this tile may clear the tile
+                # ignore; never recreate a zero-age take timer for the older
+                # searched corpse on every tick.
+                continue
+            if (corpse.tag in self.opened and
+                    corpse.tag not in self.take_all_done):
+                take_phase, take_at = self.take_all.get(
+                    corpse.tag, (0, now))
+                if take_phase == 0 and now - take_at >= 0.55:
+                    await client.execute_client_command("/take all")
+                    self.take_all[corpse.tag] = (1, now)
+                    host._last_action = now
+                    log.info("corpse %s: opened; sent /take all", corpse.tag)
+                    return True
+                if take_phase == 0 or (
+                        take_phase == 1 and now - take_at < 0.80):
+                    return True
+                # Done with this corpse, even with an untakeable leftover:
+                # once she steps off, the server closes it and its contents
+                # are no longer listed, so without the ignore she would walk
+                # back onto it until it decays. A newer corpse tag on the
+                # tile clears the ignore.
+                self.ignored_tiles.add(
+                    (client.state.map.path,
+                     client.state.map.world_x,
+                     client.state.map.world_y))
+                # Completed phases must not keep service detours (food,
+                # banking, selling) or the skill-cap review marked busy for
+                # the rest of a farm, even when /take all left something
+                # behind (too heavy, say): the open corpse keeps it listed.
+                self.take_all.pop(corpse.tag, None)
+                self.take_all_done.add(corpse.tag)
+            wanted = [item for item in contents
+                      if host.loot.wants(item) and
+                      self.move_attempts.get(item.tag, 0) < 3]
+            if wanted:
+                for item in wanted[:5]:
+                    await client.move_item(
+                        client.state.player_tag, item.tag, item.quantity)
+                    self.move_attempts[item.tag] = (
+                        self.move_attempts.get(item.tag, 0) + 1)
+                host._last_action = time.monotonic()
+                return True
+            if corpse.tag not in self.opened:
+                # Current servers run traps_auto_disarm() inside container
+                # opening before sending the corpse inventory. Explicit find
+                # and remove-traps skill fires only delay looting and can be
+                # rejected while the preceding melee timer is active.
+                await client.apply(corpse.tag)
+                self.opened.add(corpse.tag)
+                self.take_all[corpse.tag] = (0, now)
+                host._last_action = time.monotonic()
+                log.info("corpse %s: opening with server trap handling",
+                         corpse.tag)
+                return True
+        # Map packets identify visible objects by face rather than item tag.
+        # The corpse tag only appears in the below inventory after standing
+        # on it, so first take one direct step onto an adjacent corpse.
+        if self.step_attempt is not None:
+            path, from_x, from_y, target_x, target_y, sent_at = (
+                self.step_attempt)
+            if (m.path, m.world_x, m.world_y) == (path, target_x, target_y):
+                self.step_attempt = None
+            elif ((m.path, m.world_x, m.world_y) !=
+                  (path, from_x, from_y) or now - sent_at >= 0.65):
+                self.ignored_tiles.add((path, target_x, target_y))
+                self.step_attempt = None
+            else:
+                return True
+        visible_corpses = []
+        for (view_x, view_y), tile in m.tiles.items():
+            if max(abs(view_x - cx), abs(view_y - cy)) != 1:
+                continue
+            if not host.within_farm_map(client, view_x, view_y):
+                continue
+            if not any(
+                    "corpse" in
+                    map_object_semantic(client, obj).casefold()
+                    for obj in tile.objects.values()):
+                continue
+            world_x = m.world_x + view_x - cx
+            world_y = m.world_y + view_y - cy
+            if (m.path, world_x, world_y) in self.ignored_tiles:
+                continue
+            if not host.corpse_tile_standable(m.path, world_x, world_y):
+                continue
+            visible_corpses.append((view_x, view_y, world_x, world_y))
+        if visible_corpses:
+            hp = client.state.stats.get("hp", 0)
+            maxhp = max(1, client.state.stats.get("maxhp", 1))
+            if hp / maxhp < 0.50:
+                return True
+            view_x, view_y, world_x, world_y = visible_corpses[0]
+            delta = (view_x - cx, view_y - cy)
+            direction = next((
+                direction for direction, value in c.DIRECTION_DELTAS.items()
+                if value == delta), 0)
+            if direction:
+                await client.clear_actions()
+                await client.move(direction)
+                self.step_attempt = (
+                    m.path, m.world_x, m.world_y, world_x, world_y, now)
+                host._last_action = now
+                return True
+        return None
+
+
+def corpse_looter(client: AtrinikClient) -> CorpseLooter:
+    """The client's one CorpseLooter, created on first use. A client that
+    cannot hold one (a test double) gets a fresh one each call."""
+    looter = getattr(client, "_corpse_looter", None)
+    if isinstance(looter, CorpseLooter):
+        return looter
+    looter = CorpseLooter()
+    with contextlib.suppress(AttributeError, TypeError):
+        setattr(client, "_corpse_looter", looter)
+    return looter
+
+
+def immediate_hostile(client: AtrinikClient, radius: int = 2) -> bool:
+    """Whether a hostile is in view within ``radius`` squares of her."""
+    m = client.state.map
+    cx, cy = m.width // 2, m.height // 2
+    return any(max(abs(x - cx), abs(y - cy)) <= radius
+               for x, y, _ in m.targets(friendly=False))
+
+
+class CorpseLootHost:
+    """The CorpseLooter rules for a caller that is not a farm: a walk with
+    any other child (NavigateThenTask) and the idle engine (TaskEngine).
+
+    Something on her is any unresolved hostile contact or a hostile in
+    view within two squares; ``map_node`` (the caller sets it for the map
+    she is on) bounds the squares and rules out water. Only the corpse
+    under her and one beside her: a walk's longer detour is the walk's.
+    """
+
+    def __init__(self) -> None:
+        self.loot = LootPolicy()
+        self.map_node = None
+        self._last_action = 0.0
+
+    def under_hostile_contact(self, client: AtrinikClient) -> bool:
+        return (unresolved_hostile_contact(client, 3.0) or
+                immediate_hostile(client, 2))
+
+    def _node(self, client: AtrinikClient):
+        node = self.map_node
+        if node is None or node.path != client.state.map.path:
+            return None
+        return node
+
+    def within_farm_map(self, client: AtrinikClient, view_x: int,
+                        view_y: int) -> bool:
+        node = self._node(client)
+        if node is None:
+            return True
+        m = client.state.map
+        world_x = m.world_x + view_x - m.width // 2
+        world_y = m.world_y + view_y - m.height // 2
+        return 0 <= world_x < node.width and 0 <= world_y < node.height
+
+    def corpse_tile_standable(self, path: str, x: int, y: int) -> bool:
+        return corpse_tile_standable(self.map_node, path, x, y)
+
+    def may_loot(self, client: AtrinikClient) -> bool:
+        """Outside a farm: only a fresh kill of hers, or a corpse
+        operation under way (FRESH_KILL_LOOT_SECONDS)."""
+        return (recent_player_kill(client, FRESH_KILL_LOOT_SECONDS) or
+                corpse_looter(client).busy(client))
+
+    async def loot_nearby(self, client: AtrinikClient) -> bool:
+        return bool(await corpse_looter(client).loot_here_and_adjacent(
+            client, self))
+
+
 # The server's stat bonus tables, indexed by the stat (0-30). Max mana gains
 # sp_bonus[Int] plus sp_bonus[Pow] / 2.5 of its base (server/living.c), and
 # spell damage is multiplied by 1 + spell_dam_bonus[Pow]
@@ -2630,15 +2981,10 @@ class FarmTask(BotTask):
         self._visible_target_count = 0
         self._patrol_index = 0
         self._last_action = 0.0
-        self._opened_corpses: set[int] = set()
-        self._unsafe_corpses: set[int] = set()
-        self._corpse_take_all: dict[int, tuple[int, float]] = {}
-        # Corpses whose /take all has run its course: what it left behind
-        # stays listed while the corpse is open, and must not restart it.
-        self._corpse_take_all_done: set[int] = set()
-        self._corpse_step_attempt: tuple[str, int, int, int, int, float] | None = None
-        self._ignored_corpse_tiles: set[tuple[str, int, int]] = set()
-        self._loot_move_attempts: dict[int, int] = {}
+        # Her corpse bookkeeping (_opened_corpses and the other corpse
+        # attributes are views of it): this task's own until it first
+        # meets the client, then the client's shared one (_bind_looter).
+        self._looter = CorpseLooter()
         self._protected_items: set[int] = set()
         self._upgrade_attempts: set[int] = set()
         self._unidentified_unapply_attempts: set[int] = set()
@@ -2801,6 +3147,40 @@ class FarmTask(BotTask):
         # the node here lets combat distinguish ground the player can enter
         # from water/void which flying monsters may occupy.
         self.map_node = None
+
+    def _looter_view(name: str):  # noqa: N805 - class-body helper
+        def get(self):
+            return getattr(self._looter, name)
+
+        def put(self, value):
+            setattr(self._looter, name, value)
+
+        return property(get, put)
+
+    _opened_corpses = _looter_view("opened")
+    _unsafe_corpses = _looter_view("unsafe")
+    _corpse_take_all = _looter_view("take_all")
+    _corpse_take_all_done = _looter_view("take_all_done")
+    _corpse_step_attempt = _looter_view("step_attempt")
+    _ignored_corpse_tiles = _looter_view("ignored_tiles")
+    _loot_move_attempts = _looter_view("move_attempts")
+    del _looter_view
+
+    def _bind_looter(self, client: AtrinikClient) -> CorpseLooter:
+        """Use the client's shared CorpseLooter from now on, taking over
+        what this task recorded before (a test's setup, say)."""
+        shared = corpse_looter(client)
+        if shared is not self._looter:
+            shared.absorb(self._looter)
+            self._looter = shared
+        return shared
+
+    def on_corpse_square(self, client: AtrinikClient) -> None:
+        """CorpseLooter hook: a corpse under her ends a hidden-corpse
+        probe of her square."""
+        self._suspected_corpse_tiles.pop(
+            (client.state.map.path, client.state.map.world_x,
+             client.state.map.world_y), None)
 
     def within_farm_map(self, client: AtrinikClient, view_x: int,
                         view_y: int) -> bool:
@@ -5133,193 +5513,18 @@ class FarmTask(BotTask):
     async def loot_nearby(self, client: AtrinikClient) -> bool:
         """Reach/open a nearby corpse and transfer its wanted contents.
 
-        Never while something is on her (under_hostile_contact): live at
-        16:15 two corpse probes were queued with three attackers on her.
+        The corpse under her or beside her is the shared CorpseLooter's
+        (with this farm's rules); then a probable hidden corpse of its own
+        engagement, then wanted ground items. Never while something is on
+        her (under_hostile_contact).
         """
+        looter = self._bind_looter(client)
+        handled = await looter.loot_here_and_adjacent(client, self)
+        if handled is not None:
+            return handled
         now = time.monotonic()
-        if time.monotonic() - self._last_action < 0.30:
-            return False
-        if self.under_hostile_contact(client):
-            return False
         m = client.state.map
         cx, cy = m.width // 2, m.height // 2
-        visible_corpse_tiles = set()
-        for (view_x, view_y), tile in m.tiles.items():
-            if any("corpse" in
-                   map_object_semantic(client, obj).casefold()
-                   for obj in tile.objects.values()):
-                visible_corpse_tiles.add((
-                    m.path, m.world_x + view_x - cx,
-                    m.world_y + view_y - cy))
-        if any("corpse" in item.name.casefold()
-               for item in client.state.ground):
-            visible_corpse_tiles.add((m.path, m.world_x, m.world_y))
-        # A tile ignore belongs to the visible empty corpse, not to that map
-        # coordinate forever. Once an observed tile is corpse-free, expire it
-        # so a later respawn on the same boss/filler square can be looted.
-        for key in tuple(self._ignored_corpse_tiles):
-            if key[0] != m.path:
-                continue
-            view = cx + key[1] - m.world_x, cy + key[2] - m.world_y
-            if (view in m.tiles and key not in visible_corpse_tiles):
-                self._ignored_corpse_tiles.discard(key)
-        corpses = [item for item in client.state.ground
-                   if "corpse" in item.name.casefold()]
-        for corpse in corpses:
-            if getattr(client.state, "combat", False):
-                await client.clear_actions()
-                await client.set_combat(False)
-                self._last_action = now
-                return True
-            self._suspected_corpse_tiles.pop(
-                (client.state.map.path, client.state.map.world_x,
-                 client.state.map.world_y), None)
-            hp = client.state.stats.get("hp", 0)
-            maxhp = max(1, client.state.stats.get("maxhp", 1))
-            if hp / maxhp < 0.50:
-                # Server-side trap resolution can still be hazardous on a
-                # failed automatic disarm. Leave the corpse in place until
-                # healing/regeneration makes opening it safe.
-                return True
-            contents = [client.state.items[tag]
-                        for tag in client.state.inventories.get(corpse.tag, [])
-                        if tag in client.state.items]
-            corpse_tile = (client.state.map.path,
-                           client.state.map.world_x,
-                           client.state.map.world_y)
-            if corpse.tag in self._unsafe_corpses:
-                continue
-            if "searched, empty" in corpse.name.casefold():
-                # This server-authored suffix survives bot restarts and is
-                # stronger evidence than our per-process tag memory. Avoid a
-                # new trap/apply/take cycle for a corpse already exhausted by
-                # Sera, but only suppress the tile if every stacked corpse is
-                # likewise terminal so fresh loot beneath it remains reachable.
-                first_observation = corpse.tag not in self._opened_corpses
-                self._opened_corpses.add(corpse.tag)
-                self._corpse_take_all.pop(corpse.tag, None)
-                if all("searched, empty" in candidate.name.casefold()
-                       for candidate in corpses):
-                    self._ignored_corpse_tiles.add(corpse_tile)
-                record = getattr(client, "record_action", None)
-                if first_observation and record is not None:
-                    record("corpse-empty-skip", f"corpse={corpse.tag}")
-                continue
-            if (corpse_tile in self._ignored_corpse_tiles and
-                    corpse.tag not in self._opened_corpses):
-                # The old corpse decayed and a new tagged corpse now occupies
-                # the same spawn tile.
-                self._ignored_corpse_tiles.discard(corpse_tile)
-            if corpse_tile in self._ignored_corpse_tiles and not contents:
-                self._corpse_take_all.pop(corpse.tag, None)
-                continue
-            if (corpse.tag in self._opened_corpses and
-                    corpse.tag not in self._corpse_take_all and not contents):
-                # Terminal completion belongs to the corpse tag, not merely
-                # its tile. A newer corpse on this tile may clear the tile
-                # ignore; never recreate a zero-age take timer for the older
-                # searched corpse on every tick.
-                continue
-            if (corpse.tag in self._opened_corpses and
-                    corpse.tag not in self._corpse_take_all_done):
-                take_phase, take_at = self._corpse_take_all.get(
-                    corpse.tag, (0, now))
-                if take_phase == 0 and now - take_at >= 0.55:
-                    await client.execute_client_command("/take all")
-                    self._corpse_take_all[corpse.tag] = (1, now)
-                    self._last_action = now
-                    log.info("corpse %s: opened; sent /take all", corpse.tag)
-                    return True
-                if take_phase == 0 or (
-                        take_phase == 1 and now - take_at < 0.80):
-                    return True
-                # Done with this corpse, even with an untakeable leftover:
-                # once she steps off, the server closes it and its contents
-                # are no longer listed, so without the ignore she would walk
-                # back onto it until it decays. A newer corpse tag on the
-                # tile clears the ignore.
-                self._ignored_corpse_tiles.add(
-                    (client.state.map.path,
-                     client.state.map.world_x,
-                     client.state.map.world_y))
-                # Completed phases must not keep service detours (food,
-                # banking, selling) or the skill-cap review marked busy for
-                # the rest of a farm, even when /take all left something
-                # behind (too heavy, say): the open corpse keeps it listed.
-                self._corpse_take_all.pop(corpse.tag, None)
-                self._corpse_take_all_done.add(corpse.tag)
-            wanted = [item for item in contents
-                      if self.loot.wants(item) and
-                      self._loot_move_attempts.get(item.tag, 0) < 3]
-            if wanted:
-                for item in wanted[:5]:
-                    await client.move_item(
-                        client.state.player_tag, item.tag, item.quantity)
-                    self._loot_move_attempts[item.tag] = (
-                        self._loot_move_attempts.get(item.tag, 0) + 1)
-                self._last_action = time.monotonic()
-                return True
-            if corpse.tag not in self._opened_corpses:
-                # Current servers run traps_auto_disarm() inside container
-                # opening before sending the corpse inventory. Explicit find
-                # and remove-traps skill fires only delay looting and can be
-                # rejected while the preceding melee timer is active.
-                await client.apply(corpse.tag)
-                self._opened_corpses.add(corpse.tag)
-                self._corpse_take_all[corpse.tag] = (0, now)
-                self._last_action = time.monotonic()
-                log.info("corpse %s: opening with server trap handling",
-                         corpse.tag)
-                return True
-        # Map packets identify visible objects by face rather than item tag.
-        # The corpse tag only appears in the below inventory after standing
-        # on it, so first take one direct step onto an adjacent corpse.
-        if self._corpse_step_attempt is not None:
-            path, from_x, from_y, target_x, target_y, sent_at = (
-                self._corpse_step_attempt)
-            if (m.path, m.world_x, m.world_y) == (path, target_x, target_y):
-                self._corpse_step_attempt = None
-            elif ((m.path, m.world_x, m.world_y) !=
-                  (path, from_x, from_y) or now - sent_at >= 0.65):
-                self._ignored_corpse_tiles.add((path, target_x, target_y))
-                self._corpse_step_attempt = None
-            else:
-                return True
-        visible_corpses = []
-        for (view_x, view_y), tile in m.tiles.items():
-            if max(abs(view_x - cx), abs(view_y - cy)) != 1:
-                continue
-            if not self.within_farm_map(client, view_x, view_y):
-                continue
-            if not any(
-                    "corpse" in
-                    map_object_semantic(client, obj).casefold()
-                    for obj in tile.objects.values()):
-                continue
-            world_x = m.world_x + view_x - cx
-            world_y = m.world_y + view_y - cy
-            if (m.path, world_x, world_y) in self._ignored_corpse_tiles:
-                continue
-            if not self.corpse_tile_standable(m.path, world_x, world_y):
-                continue
-            visible_corpses.append((view_x, view_y, world_x, world_y))
-        if visible_corpses:
-            hp = client.state.stats.get("hp", 0)
-            maxhp = max(1, client.state.stats.get("maxhp", 1))
-            if hp / maxhp < 0.50:
-                return True
-            view_x, view_y, world_x, world_y = visible_corpses[0]
-            delta = (view_x - cx, view_y - cy)
-            direction = next((
-                direction for direction, value in c.DIRECTION_DELTAS.items()
-                if value == delta), 0)
-            if direction:
-                await client.clear_actions()
-                await client.move(direction)
-                self._corpse_step_attempt = (
-                    m.path, m.world_x, m.world_y, world_x, world_y, now)
-                self._last_action = now
-                return True
         # A corpse can be hidden in the map packet by a higher-priority object
         # on the same layer. Probe the last tile of a target which disappeared
         # while engaged; arriving there exposes every below-inventory object.
@@ -10220,6 +10425,12 @@ class TaskEngine:
         # Set only while the owner's operator assist runs (web dashboard):
         # nothing of hers acts, so she stands still on her square.
         self.operator_hold = ""
+        # Idle looting (_loot_idle): its rules, and the square she stood on
+        # before stepping onto a corpse beside her (with when, and the
+        # steps back tried).
+        self._idle_loot_host = CorpseLootHost()
+        self._idle_loot_origin: tuple[
+            tuple[str, int, int], float, int] | None = None
         self._normalized_stack_locks: set[int] = set()
         # The last engine step error, its unreported repeats and when it
         # was last reported (``_report_step_error``).
@@ -10318,9 +10529,90 @@ class TaskEngine:
                 self.client.action_context = ""
         self.client.action_context = "idle-safety"
         try:
-            return not await self.idle_safety.enforce(self.client)
+            if not await self.idle_safety.enforce(self.client):
+                return True
         finally:
             self.client.action_context = ""
+        self.client.action_context = "idle-loot"
+        try:
+            return await self._loot_idle()
+        finally:
+            self.client.action_context = ""
+
+    # An idle step onto a corpse beside her is undone within this long, or
+    # not at all (_loot_idle).
+    IDLE_LOOT_RETURN_SECONDS = 60.0
+
+    async def _loot_idle(self) -> bool:
+        """Loot a fresh kill of hers while no task runs (COMBAT.md, "She
+        loots every kill").
+
+        Idle (no task, also after the owner's Stop) she defends herself
+        where she stands, and live stood there for hours killing respawns
+        without looting. Now she opens the corpse under her, or steps onto
+        one beside her, loots it and steps back to the square she stood
+        on: never further, and never more than that one step away. Only
+        her fresh kills (CorpseLootHost.may_loot), never with something on
+        her or a hostile within two squares, nor below half health; the
+        CorpseLooter's trap, ignore and unstandable-tile rules apply. The
+        operator assist hold (``operator_hold``) stops the whole engine
+        step, this included. True while it acts.
+        """
+        client = self.client
+        state = client.state
+        m = getattr(state, "map", None)
+        if (m is None or not getattr(m, "path", "") or
+                not hasattr(client, "move")):
+            return False
+        host = self._idle_loot_host
+        looter = corpse_looter(client)
+        here = (m.path, m.world_x, m.world_y)
+        if self._idle_loot_origin is None and not host.may_loot(client):
+            return False
+        graph = getattr(self.idle_survival, "graph", None)
+        host.map_node = getattr(graph, "nodes", {}).get(m.path)
+        stepping = looter.step_attempt is not None
+        handled = await looter.loot_here_and_adjacent(client, host)
+        if (handled and not stepping and looter.step_attempt is not None and
+                self._idle_loot_origin is None):
+            # She stepped onto a corpse beside her: remember where she stood.
+            self._idle_loot_origin = (here, time.monotonic(), 0)
+        if handled is not None:
+            return bool(handled)
+        return await self._idle_loot_return(client, host, looter)
+
+    async def _idle_loot_return(self, client: AtrinikClient,
+                                host: CorpseLootHost,
+                                looter: CorpseLooter) -> bool:
+        """Step back to the square she stood on before an idle loot step."""
+        if self._idle_loot_origin is None:
+            return False
+        origin, since, attempts = self._idle_loot_origin
+        m = client.state.map
+        now = time.monotonic()
+        delta = (origin[1] - m.world_x, origin[2] - m.world_y)
+        if (origin[0] != m.path or delta == (0, 0) or
+                max(abs(delta[0]), abs(delta[1])) > 1 or attempts >= 3 or
+                now - since > self.IDLE_LOOT_RETURN_SECONDS):
+            self._idle_loot_origin = None
+            return False
+        if (looter.busy(client) or host.under_hostile_contact(client) or
+                now - host._last_action < 0.65):
+            return False
+        direction = next((
+            value for value, step in c.DIRECTION_DELTAS.items()
+            if step == delta), 0)
+        if not direction:
+            self._idle_loot_origin = None
+            return False
+        await client.clear_actions()
+        await client.move(direction)
+        host._last_action = now
+        self._idle_loot_origin = (origin, since, attempts + 1)
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("idle-loot-return", f"{origin[0]} ({origin[1]}, {origin[2]})")
+        return True
 
     def _end_task(self, task: BotTask) -> None:
         """Clear ``task``, if it is still the task, and record its end.
