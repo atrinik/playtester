@@ -7541,16 +7541,18 @@ class NavigateThenTask(BotTask):
         """Who loots on this walk now, or None (COMBAT.md, "She loots
         every kill").
 
-        A farm child always does, as before. Any other walk (an errand, a
-        shop or bank trip, a quest step) loots with its own
-        CorpseLootHost, but only her fresh kills (CorpseLootHost.may_loot)
-        and never on an urgent trip: an essential or critical one (food,
+        A farm child always does, as before, detour included. Any other
+        walk (an errand, a shop or bank trip, a quest step) loots with its
+        own CorpseLootHost: the corpse under her or one beside her (no
+        detour: it would walk past whatever stands between), only her
+        fresh kills (CorpseLootHost.may_loot) and never on an urgent trip: an essential or critical one (food,
         cure, depletion, savebed, funding, home, an aborted expedition's
         retreat, recovery's errands), one that is essential now
         (is_essential), staging for or crossing with care, nor while an
         approach stand or lead-away holds her or she is hungry.
         """
         if isinstance(self.task, FarmTask):
+            self.task._bind_looter(client)
             return self.task
         host = self._loot_host
         if host is None:
@@ -7614,8 +7616,10 @@ class NavigateThenTask(BotTask):
             return
         # Finish a corpse before pulling another distant group. An immediate
         # enemy still has priority, and the looter refuses trapped-corpse
-        # work below half health. A farm walk always loots; any other walk
-        # loots her fresh kills unless it is urgent (_transit_loot_host).
+        # work below half health. A farm walk always loots, with a detour of
+        # up to 6 squares; any other walk loots only the corpse under her or
+        # beside her, of her fresh kills, unless it is urgent
+        # (_transit_loot_host).
         looter_host = self._transit_loot_host(client)
         if looter_host is not None:
             m = client.state.map
@@ -7627,7 +7631,7 @@ class NavigateThenTask(BotTask):
             ) or looter_host.under_hostile_contact(client)
             if not immediate and await looter_host.loot_nearby(client):
                 return
-            if not immediate:
+            if not immediate and isinstance(self.task, FarmTask):
                 ignored = corpse_looter(client).ignored_tiles
                 corpses = []
                 for (view_x, view_y), tile in m.tiles.items():

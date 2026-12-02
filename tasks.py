@@ -1673,6 +1673,9 @@ class LootPolicy:
 # or while idle, not every corpse she passes (COMBAT.md, "She loots every
 # kill").
 FRESH_KILL_LOOT_SECONDS = 120.0
+# Outside a farm, nothing new is opened at or above this share of her
+# weight limit: an errand or an idle stand has no sell trip to unload it.
+LOOT_BURDEN_RATIO = 0.80
 
 
 class CorpseLooter:
@@ -1705,6 +1708,8 @@ class CorpseLooter:
         self.step_attempt: tuple[str, int, int, int, int, float] | None = None
         self.ignored_tiles: set[tuple[str, int, int]] = set()
         self.move_attempts: dict[int, int] = {}
+        # When each corpse with a /take all phase was last under her.
+        self.under_seen: dict[int, float] = {}
 
     def absorb(self, other: "CorpseLooter") -> None:
         """Take over ``other``'s bookkeeping (a task's own looter, before
@@ -1723,12 +1728,47 @@ class CorpseLooter:
 
     def busy(self, client: AtrinikClient) -> bool:
         """Whether a corpse operation is under way: a step onto a corpse,
-        or a corpse under her whose /take all has not finished."""
+        or a corpse under her whose /take all has not finished. Stale
+        operations end first (expire)."""
+        self.expire(client)
         if self.step_attempt is not None:
             return True
         ground = getattr(client.state, "ground", ()) or ()
         return any(item.tag in self.take_all for item in ground
                    if "corpse" in item.name.casefold())
+
+    # A corpse operation left this long with the corpse not under her (she
+    # was driven off it) is abandoned: it no longer counts as under way.
+    STALE_SECONDS = 10.0
+
+    def expire(self, client: AtrinikClient) -> None:
+        """Abandon corpse operations she was driven away from.
+
+        A /take all phase whose corpse has not been under her for
+        STALE_SECONDS ends, and the corpse counts as unopened again, so it
+        is opened afresh if she comes back to it. A step onto a corpse
+        that old ends too. Otherwise one interrupted corpse (contact, low
+        health) would keep every later farm busy (FarmTask's skill-cap
+        completion) until she stood on it again."""
+        now = time.monotonic()
+        ground = {item.tag for item in
+                  getattr(client.state, "ground", ()) or ()
+                  if "corpse" in item.name.casefold()}
+        for tag, (_, started) in tuple(self.take_all.items()):
+            if tag in ground:
+                self.under_seen[tag] = now
+                continue
+            if now - max(started, self.under_seen.get(tag, 0.0)) >= \
+                    self.STALE_SECONDS:
+                self.take_all.pop(tag, None)
+                self.under_seen.pop(tag, None)
+                self.opened.discard(tag)
+        for tag in tuple(self.under_seen):
+            if tag not in self.take_all:
+                del self.under_seen[tag]
+        if (self.step_attempt is not None and
+                now - self.step_attempt[5] >= self.STALE_SECONDS):
+            self.step_attempt = None
 
     def prune(self, client: AtrinikClient) -> None:
         """Forget corpses long out of view, so a run of days stays small.
@@ -1751,7 +1791,8 @@ class CorpseLooter:
                                   if key[0] == path}
 
     async def loot_here_and_adjacent(self, client: AtrinikClient,
-                                     host: Any) -> bool | None:
+                                     host: Any, *, open_new: bool = True,
+                                     step: bool = True) -> bool | None:
         """Open and empty the corpse under her, or step onto one beside her.
 
         True: a loot action was sent or one is awaited. False: nothing may
@@ -1762,8 +1803,12 @@ class CorpseLooter:
         were queued with three attackers on her. Never below half health:
         server-side trap resolution can still hurt on a failed automatic
         disarm.
+
+        ``open_new`` False: only a corpse already opened is finished, no
+        new one opened. ``step`` False: no step onto a corpse beside her.
         """
         now = time.monotonic()
+        self.expire(client)
         if time.monotonic() - host._last_action < 0.30:
             return False
         if host.under_hostile_contact(client):
@@ -1886,7 +1931,7 @@ class CorpseLooter:
                         self.move_attempts.get(item.tag, 0) + 1)
                 host._last_action = time.monotonic()
                 return True
-            if corpse.tag not in self.opened:
+            if corpse.tag not in self.opened and open_new:
                 # Current servers run traps_auto_disarm() inside container
                 # opening before sending the corpse inventory. Explicit find
                 # and remove-traps skill fires only delay looting and can be
@@ -1930,7 +1975,7 @@ class CorpseLooter:
             if not host.corpse_tile_standable(m.path, world_x, world_y):
                 continue
             visible_corpses.append((view_x, view_y, world_x, world_y))
-        if visible_corpses:
+        if visible_corpses and step:
             hp = client.state.stats.get("hp", 0)
             maxhp = max(1, client.state.stats.get("maxhp", 1))
             if hp / maxhp < 0.50:
@@ -1975,9 +2020,13 @@ class CorpseLootHost:
     any other child (NavigateThenTask) and the idle engine (TaskEngine).
 
     Something on her is any unresolved hostile contact or a hostile in
-    view within two squares; ``map_node`` (the caller sets it for the map
-    she is on) bounds the squares and rules out water. Only the corpse
-    under her and one beside her: a walk's longer detour is the walk's.
+    view within two squares. Only the corpse under her and one beside
+    her, never a longer detour. A step needs the authored node of the map
+    she is on (``map_node``, set by the caller): the square must be on
+    that map, walkable, and no exit, door or automatic exit, so a loot
+    step never leaves the map or takes an exit. A new corpse is opened,
+    or stepped onto, only for a fresh kill of hers and while she is not
+    burdened (``may_open``); one under way is finished.
     """
 
     def __init__(self) -> None:
@@ -1999,24 +2048,45 @@ class CorpseLootHost:
                         view_y: int) -> bool:
         node = self._node(client)
         if node is None:
-            return True
+            return False
         m = client.state.map
         world_x = m.world_x + view_x - m.width // 2
         world_y = m.world_y + view_y - m.height // 2
         return 0 <= world_x < node.width and 0 <= world_y < node.height
 
     def corpse_tile_standable(self, path: str, x: int, y: int) -> bool:
-        return corpse_tile_standable(self.map_node, path, x, y)
+        node = self.map_node
+        if node is None or node.path != path:
+            return False
+        point = (x, y)
+        if (point in node.doors or point in node.automatic_exits or
+                any((edge.x, edge.y) == point for edge in node.edges)):
+            return False
+        return node.walkable(x, y)
+
+    @staticmethod
+    def fresh_kill(client: AtrinikClient) -> bool:
+        return recent_player_kill(client, FRESH_KILL_LOOT_SECONDS)
+
+    @staticmethod
+    def burdened(client: AtrinikClient) -> bool:
+        """At or above LOOT_BURDEN_RATIO of her weight limit. Without a
+        known weight limit (no stats yet) she counts as unburdened."""
+        return InventoryPolicy().weight_ratio(client) >= LOOT_BURDEN_RATIO
+
+    def may_open(self, client: AtrinikClient) -> bool:
+        """Whether a new corpse may be opened or stepped onto."""
+        return self.fresh_kill(client) and not self.burdened(client)
 
     def may_loot(self, client: AtrinikClient) -> bool:
-        """Outside a farm: only a fresh kill of hers, or a corpse
-        operation under way (FRESH_KILL_LOOT_SECONDS)."""
-        return (recent_player_kill(client, FRESH_KILL_LOOT_SECONDS) or
-                corpse_looter(client).busy(client))
+        """Outside a farm: a fresh kill of hers, or a corpse operation
+        under way (FRESH_KILL_LOOT_SECONDS)."""
+        return self.fresh_kill(client) or corpse_looter(client).busy(client)
 
     async def loot_nearby(self, client: AtrinikClient) -> bool:
+        opening = self.may_open(client)
         return bool(await corpse_looter(client).loot_here_and_adjacent(
-            client, self))
+            client, self, open_new=opening, step=opening))
 
 
 # The server's stat bonus tables, indexed by the stat (0-30). Max mana gains
@@ -7574,6 +7644,9 @@ class FarmTask(BotTask):
     async def tick(self, client: AtrinikClient) -> None:
         if self.status == TaskStatus.READY:
             await self.start(client)
+        # One corpse store from her first tick: the walk's corpse detour
+        # reads the client's.
+        self._bind_looter(client)
         if self.status != TaskStatus.RUNNING or client.state.phase != "playing":
             return
         if self.level_until and client.state.stats.get("level", 0) >= self.level_until:
@@ -7945,8 +8018,7 @@ class FarmTask(BotTask):
         if (self.combat_skill_until_level and self.combat_skill and
                 not self.training_active(client) and engaged is None and
                 not recent_hostile_contact(client) and
-                not self._corpse_step_attempt and
-                not self._corpse_take_all and
+                not self._looter.busy(client) and
                 not self._suspected_corpse_tiles and
                 not self._suspected_corpse_probe):
             # The circuit parent can only review a newly reached skill cap
@@ -10430,7 +10502,8 @@ class TaskEngine:
         # steps back tried).
         self._idle_loot_host = CorpseLootHost()
         self._idle_loot_origin: tuple[
-            tuple[str, int, int], float, int] | None = None
+            tuple[str, int, int], float, int,
+            tuple[str, int, int]] | None = None
         self._normalized_stack_locks: set[int] = set()
         # The last engine step error, its unreported repeats and when it
         # was last reported (``_report_step_error``).
@@ -10551,10 +10624,13 @@ class TaskEngine:
         where she stands, and live stood there for hours killing respawns
         without looting. Now she opens the corpse under her, or steps onto
         one beside her, loots it and steps back to the square she stood
-        on: never further, and never more than that one step away. Only
-        her fresh kills (CorpseLootHost.may_loot), never with something on
-        her or a hostile within two squares, nor below half health; the
-        CorpseLooter's trap, ignore and unstandable-tile rules apply. The
+        on: never further, and never more than that one step away (no
+        second step before she is back). Only her fresh kills, and nothing
+        new while she is burdened (CorpseLootHost.may_open), never with
+        something on her or a hostile within two squares, nor below half
+        health; the CorpseLooter's trap, ignore and unstandable-tile rules
+        apply, and a step needs the world graph's node (no exit, door or
+        off-map square). The
         operator assist hold (``operator_hold``) stops the whole engine
         step, this included. True while it acts.
         """
@@ -10567,16 +10643,29 @@ class TaskEngine:
         host = self._idle_loot_host
         looter = corpse_looter(client)
         here = (m.path, m.world_x, m.world_y)
-        if self._idle_loot_origin is None and not host.may_loot(client):
+        away = self._idle_loot_origin
+        if away is None and not host.may_loot(client):
             return False
         graph = getattr(self.idle_survival, "graph", None)
         host.map_node = getattr(graph, "nodes", {}).get(m.path)
-        stepping = looter.step_attempt is not None
-        handled = await looter.loot_here_and_adjacent(client, host)
-        if (handled and not stepping and looter.step_attempt is not None and
-                self._idle_loot_origin is None):
-            # She stepped onto a corpse beside her: remember where she stood.
-            self._idle_loot_origin = (here, time.monotonic(), 0)
+        if away is None:
+            opening = stepping = host.may_open(client)
+        else:
+            # Stepped off her square: only the corpses on the square she
+            # stepped onto are opened, and no second step is taken before
+            # she is back (no drift across the field).
+            opening = here == away[3] and host.may_open(client)
+            stepping = False
+        stepped = looter.step_attempt is not None
+        handled = await looter.loot_here_and_adjacent(
+            client, host, open_new=opening, step=stepping)
+        if (handled and not stepped and away is None and
+                looter.step_attempt is not None):
+            # She stepped onto a corpse beside her: remember where she
+            # stood, and the square stepped onto.
+            target = (looter.step_attempt[0], looter.step_attempt[3],
+                      looter.step_attempt[4])
+            self._idle_loot_origin = (here, time.monotonic(), 0, target)
         if handled is not None:
             return bool(handled)
         return await self._idle_loot_return(client, host, looter)
@@ -10587,7 +10676,7 @@ class TaskEngine:
         """Step back to the square she stood on before an idle loot step."""
         if self._idle_loot_origin is None:
             return False
-        origin, since, attempts = self._idle_loot_origin
+        origin, since, attempts, target = self._idle_loot_origin
         m = client.state.map
         now = time.monotonic()
         delta = (origin[1] - m.world_x, origin[2] - m.world_y)
@@ -10608,7 +10697,7 @@ class TaskEngine:
         await client.clear_actions()
         await client.move(direction)
         host._last_action = now
-        self._idle_loot_origin = (origin, since, attempts + 1)
+        self._idle_loot_origin = (origin, since, attempts + 1, target)
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("idle-loot-return", f"{origin[0]} ({origin[1]}, {origin[2]})")
