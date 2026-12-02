@@ -255,6 +255,11 @@ class BotMetrics:
             "Unix time the last operator assist whose coin left the operator ended.")
         self.operator_assist_running = gauge(
             "operator_assist_running", "1 while an operator assist holds her still.")
+        # The owner's dashboard Stop, while it leaves her without a task:
+        # alerts tell it from a task that failed or ended on its own.
+        self.operator_stopped = gauge(
+            "operator_stopped",
+            "1 while the owner's dashboard Stop holds her idle (no task runs).")
 
         # Counters, from what the client observes and sends.
         self.kills = counter("kills_total", "Kills reported by the server, by monster.",
@@ -577,6 +582,7 @@ class BotMetrics:
                        self.depletion, self.predicted_xp, self.task_info, self.phase_info,
                        self.operator_assisted, self.operator_assist_copper,
                        self.operator_assist_last, self.operator_assist_running,
+                       self.operator_stopped,
                        self.route_plan_cost, self.route_learned_subjects,
                        *self.vitals.values(), *self.regen.values()):
             # Gauges describe now: an earlier character's or task's are gone.
@@ -625,6 +631,15 @@ class BotMetrics:
             except Exception:
                 log.exception("learned route subjects unavailable")
         task = getattr(self.engine, "task", None)
+        stopped = getattr(client, "operator_stopped", None)
+        if callable(stopped):
+            try:
+                held = task is None and stopped() is True
+            except Exception:
+                # Unknown: no sample, so an alert treats her as not stopped.
+                log.exception("operator stop unavailable")
+            else:
+                self.operator_stopped.set(base, 1 if held else 0)
         if task is not None:
             self.task_info.set((*base, self.tasks(type(task).__name__)), 1)
             phase = getattr(task, "phase", "")

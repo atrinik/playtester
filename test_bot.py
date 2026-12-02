@@ -30708,10 +30708,26 @@ class MetricsTests(unittest.TestCase):
         self.assertNotIn("atrinik_playtester_money_banked_copper{", text)
         # No task runs: no task or phase is current.
         self.assertNotIn("atrinik_playtester_task_info{", text)
+        # Without a persisted Stop, idle is not the owner's stop.
+        self.assertIn(f'atrinik_playtester_operator_stopped{labels}}} 0\n', text)
+        client.operator_stopped = lambda: True
+        text = m.render()
+        self.assertIn(f'atrinik_playtester_operator_stopped{labels}}} 1\n', text)
         engine.task = task
         text = m.render()
         self.assertIn('task="BotTask"} 1\n', text)
         self.assertIn('phase="adaptive-farming"} 1\n', text)
+        # A task started while the Stop is still persisted (a quest) runs.
+        self.assertIn(f'atrinik_playtester_operator_stopped{labels}}} 0\n', text)
+
+        def unreadable():
+            raise sqlite3.OperationalError("locked")
+
+        client.operator_stopped = unreadable
+        engine.task = None
+        with self.assertLogs("atrinik_bot.metrics", "ERROR"):
+            text = m.render()
+        self.assertNotIn("atrinik_playtester_operator_stopped{", text)
 
 
 class MetricsRouteTests(unittest.IsolatedAsyncioTestCase):
