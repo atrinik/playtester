@@ -782,6 +782,8 @@ async def main_async(args: argparse.Namespace) -> None:
                 logging.getLogger(__name__).warning(
                     "autoplay not started: %s; use Start autoplay on the "
                     "dashboard to resume", held)
+                engine.owner_stop_hold = held.startswith(
+                    "stopped by operator")
                 now = time.time()
                 engine.last_task = {
                     "name": "autoplay", "status": "failed", "error": held,

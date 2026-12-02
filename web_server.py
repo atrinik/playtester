@@ -1517,6 +1517,8 @@ class WebControlServer:
         survival = getattr(self.engine, "idle_survival", None)
         if survival is not None:
             survival.drop()
+        # Any task the dashboard starts ends the owner's Stop hold.
+        self.engine.owner_stop_hold = False
         previous = self.engine.task
         if previous is not None:
             previous.fail("replaced by operator")
@@ -1554,6 +1556,7 @@ class WebControlServer:
             # stays idle until Start autoplay (systemd restarted a crashed
             # bot straight back into autoplay).
             unkept = self._persist_operator_stop(True)
+            self.engine.owner_stop_hold = True
             previous = self.engine.task
             if previous:
                 previous.fail("stopped by operator")
