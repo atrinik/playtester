@@ -13037,6 +13037,22 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn("navigation-no-step",
                       [action for action, _ in client.recorded])
 
+    def test_a_gap_in_ticks_restarts_the_no_step_count(self):
+        # Time she was not walking (not playing, or not ticked) does not
+        # count towards the no-step stall.
+        from .navigation import PLANNING
+
+        client, task, _ = self._standing_pack_trip()
+        with patch.object(NavigateTask, "_plan_off_loop",
+                          lambda *_a, **_k: PLANNING):
+            asyncio.run(task.tick(client))
+            task._still_since -= task.TRANSIT_NO_STEP_SECONDS + 60
+            task._still_tick -= task.NO_STEP_TICK_GAP_SECONDS + 1
+            asyncio.run(task.tick(client))
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        self.assertNotIn("navigation-no-step",
+                         [action for action, _ in client.recorded])
+
     def test_failed_first_route_under_attack_leaves_room_to_defend(self):
         client = self._combat_client()
         client.state.map.tiles.clear()

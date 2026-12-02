@@ -5443,6 +5443,8 @@ class NavigateThenTask(BotTask):
     # purpose (an approach stand, APPROACH_STAND_HARD_SECONDS; a care
     # wait, CARE_WAIT_SECONDS; a plan, BackgroundPlans.MAX_PENDING_SECONDS).
     TRANSIT_NO_STEP_SECONDS = 20 * 60.0
+    # Ticks further apart than this restart the no-step count.
+    NO_STEP_TICK_GAP_SECONDS = 5.0
     # A hostile whose authored level is more than this many levels below
     # hers does not count toward a pack (_outclassed_ids): she still fights
     # it, but two of them do not make her split and retreat.
@@ -5600,6 +5602,7 @@ class NavigateThenTask(BotTask):
         # TRANSIT_NO_STEP_SECONDS ends (navigation-no-step).
         self._still_at: tuple[str, int, int] | None = None
         self._still_since = 0.0
+        self._still_tick = 0.0
         self._pack_exit_stall: tuple[
             tuple[str, str, int, int], float] | None = None
         # Pack-held exits kept because they were the last way on, and when
@@ -5655,8 +5658,12 @@ class NavigateThenTask(BotTask):
         m = client.state.map
         position = (m.path, m.world_x, m.world_y)
         now = time.monotonic()
+        last_tick, self._still_tick = self._still_tick, now
         if (position != self._still_at or
+                now - last_tick > self.NO_STEP_TICK_GAP_SECONDS or
                 self.navigation.status == TaskStatus.COMPLETE):
+            # A gap in ticks (not playing, or not ticked) starts the count
+            # again: only time spent walking counts.
             # Moved, or arrived: the task at the destination owns her time.
             self._still_at, self._still_since = position, now
             return False
@@ -7209,7 +7216,10 @@ class NavigateThenTask(BotTask):
                     # (_click_path). Live: two orcs standing five tiles off
                     # dropped her route on every tick, so the route each
                     # off-loop plan brought back was never walked and she
-                    # stood for days, clearing and combat off.
+                    # stood for days, clearing and combat off. Fire stays
+                    # held while she passes it.
+                    if getattr(client.state, "combat", False):
+                        await client.set_combat(False)
                     self._defending = False
                     return False
                 await client.clear_actions()
