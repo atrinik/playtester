@@ -5434,6 +5434,17 @@ class NavigateThenTask(BotTask):
     TRANSIT_CORNERED_SECONDS = 4.0
     # A held-fire halo that alone leaves no route yields after this long.
     HALO_YIELD_SECONDS = 5.0
+    # A pack avoidance replans once for a halo; its ticks this close
+    # together are one avoidance, which replans only for new halo squares.
+    PACK_AVOID_MEMORY_SECONDS = 2.0
+    # A walk that has not moved her one square in this long has stalled,
+    # whatever refreshed its own progress clock meanwhile: it fails, so
+    # the task above moves on. Longer than any hold the walk makes on
+    # purpose (an approach stand, APPROACH_STAND_HARD_SECONDS; a care
+    # wait, CARE_WAIT_SECONDS; a plan, BackgroundPlans.MAX_PENDING_SECONDS).
+    TRANSIT_NO_STEP_SECONDS = 20 * 60.0
+    # Ticks further apart than this restart the no-step count.
+    NO_STEP_TICK_GAP_SECONDS = 5.0
     # A hostile whose authored level is more than this many levels below
     # hers does not count toward a pack (_outclassed_ids): she still fights
     # it, but two of them do not make her split and retreat.
@@ -5582,6 +5593,16 @@ class NavigateThenTask(BotTask):
         self._halo_closed_for: frozenset[int] = frozenset()
         self._last_danger_target = 0
         self._last_pack_signature: tuple[int, ...] = ()
+        # The pack-avoidance replan's last tick: the map, every halo square
+        # a replan has been made around since it began, and when. A halo
+        # within it is not planned again (PACK_AVOID_MEMORY_SECONDS).
+        self._pack_avoided: tuple[
+            str, frozenset[tuple[int, int]], float] | None = None
+        # Where she last stood and since when: a walk with no step for
+        # TRANSIT_NO_STEP_SECONDS ends (navigation-no-step).
+        self._still_at: tuple[str, int, int] | None = None
+        self._still_since = 0.0
+        self._still_tick = 0.0
         self._pack_exit_stall: tuple[
             tuple[str, str, int, int], float] | None = None
         # Pack-held exits kept because they were the last way on, and when
@@ -5624,6 +5645,38 @@ class NavigateThenTask(BotTask):
         self._cornered_logged.clear()
         self._cornered_hold_since = 0.0
         self._split_hold = None
+        self._pack_avoided = None
+        self._still_at = None
+
+    def _no_step_stall(self, client: AtrinikClient) -> bool:
+        """Fail the walk once she has stood on one square for
+        TRANSIT_NO_STEP_SECONDS while it is under way.
+
+        The walk's own progress clock (NavigateTask._last_progress) is
+        refreshed by every replan, hold and avoidance, so a cycle of them
+        that never steps hides from it; her square does not."""
+        m = client.state.map
+        position = (m.path, m.world_x, m.world_y)
+        now = time.monotonic()
+        last_tick, self._still_tick = self._still_tick, now
+        if (position != self._still_at or
+                now - last_tick > self.NO_STEP_TICK_GAP_SECONDS or
+                self.navigation.status == TaskStatus.COMPLETE):
+            # A gap in ticks (not playing, or not ticked) starts the count
+            # again: only time spent walking counts.
+            # Moved, or arrived: the task at the destination owns her time.
+            self._still_at, self._still_since = position, now
+            return False
+        still = now - self._still_since
+        if still < self.TRANSIT_NO_STEP_SECONDS:
+            return False
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("navigation-no-step",
+                     f"{m.path} at={m.world_x},{m.world_y} for {still:.0f}s")
+        self.fail(f"no step towards {self.navigation.destination} for "
+                  f"{still:.0f}s at {m.path} {m.world_x},{m.world_y}")
+        return True
 
     async def _bypass_pack_blocked_exit(
             self, client: AtrinikClient) -> bool:
@@ -7124,6 +7177,7 @@ class NavigateThenTask(BotTask):
             if node is not None:
                 signature = tuple(sorted(
                     threat[3].target_id for threat in pull_pack))
+                halo: set[tuple[int, int]] = set()
                 for _, view_x, view_y, _ in pull_pack:
                     world_x = m.world_x + view_x - cx
                     world_y = m.world_y + view_y - cy
@@ -7139,7 +7193,8 @@ class NavigateThenTask(BotTask):
                                     node.walkable(
                                         *point, allow_locked=
                                         self.navigation._allow_locked(client))):
-                                self.navigation._threat_blocked.add(point)
+                                halo.add(point)
+                self.navigation._threat_blocked.update(halo)
                 if signature != self._last_pack_signature:
                     recorder = getattr(client, "record_action", None)
                     if recorder is not None:
@@ -7147,12 +7202,32 @@ class NavigateThenTask(BotTask):
                             "navigation-pack-avoid",
                             f"targets={','.join(map(str, signature))}")
                     self._last_pack_signature = signature
+                now = time.monotonic()
+                avoided = self._pack_avoided
+                if (avoided is not None and avoided[0] == m.path and
+                        now - avoided[2] <= self.PACK_AVOID_MEMORY_SECONDS):
+                    covered = avoided[1]
+                else:
+                    covered = frozenset()
+                self._pack_avoided = (m.path, covered | halo, now)
+                if halo <= covered:
+                    # Her route was already planned (or is being planned)
+                    # around this halo, and her walk keeps clear of it
+                    # (_click_path). Live: two orcs standing five tiles off
+                    # dropped her route on every tick, so the route each
+                    # off-loop plan brought back was never walked and she
+                    # stood for days, clearing and combat off. Fire stays
+                    # held while she passes it.
+                    if getattr(client.state, "combat", False):
+                        await client.set_combat(False)
+                    self._defending = False
+                    return False
                 await client.clear_actions()
                 await client.set_combat(False)
                 self.navigation.route = []
                 self.navigation._issued_goal = None
                 self.navigation._issued_click = None
-                self.navigation._last_progress = time.monotonic()
+                self.navigation._last_progress = now
                 self._defending = False
                 return False
         if (safe and nearest is not None and nearest[0] > 2 and
@@ -7462,6 +7537,9 @@ class NavigateThenTask(BotTask):
         if self.status == TaskStatus.READY:
             await self.start(client)
         if client.state.phase != "playing":
+            return
+        if self._no_step_stall(client):
+            await client.clear_actions()
             return
         self._record_trail(client)
         # Noted before a defence clears the route (_way_out).

@@ -12938,6 +12938,121 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
         self.assertTrue(client.targets)
 
+    def _standing_pack_trip(self):
+        """Live 2026-11-28: on her way to bed a pack (an orc captain and a
+        warlord) stood five tiles off, never hitting her, with her route
+        out of the map clear of it. Plans come from the planner worker one
+        tick after they are asked for (_plan_off_loop)."""
+        from .navigation import PLANNING
+
+        client = self._combat_client()
+        client.state.map.tiles.clear()
+        client.state.map.world_x = 12
+        client.state.map.world_y = 12
+        client.state.messages = []
+        client.state.map.tile(13, 8).objects[3] = MapObject(
+            3, 1, 0, 0, name="orc captain", target_id=300, target_hp=100)
+        client.state.map.tile(13, 9).objects[3] = MapObject(
+            3, 2, 0, 0, name="orc warlord", target_id=301, target_hp=100)
+        self._record_actions(client)
+        node = MapNode(path="/test", width=25, height=25)
+        node.terrain = {(x, y): 1 for x in range(25) for y in range(25)}
+        graph = WorldGraph()
+        graph.nodes = {"/test": node,
+                       "/bed": MapNode(path="/bed", width=5, height=5)}
+        task = NavigateThenTask(
+            graph, "/bed", BuyGroundItemsTask(r"^staple food$", 5),
+            combat_approach=True)
+        task.status = TaskStatus.RUNNING
+        task.navigation.status = TaskStatus.RUNNING
+        plans = []
+
+        def plan_off_loop(navigation, client, *, live=False, vary=False):
+            if not plans:
+                plans.append("asked")
+                return PLANNING
+            plans.clear()
+            return [MapEdge("/test", "/bed", 12, 2)]
+
+        return client, task, plan_off_loop
+
+    def test_a_standing_pack_beside_the_route_does_not_hold_her_for_ever(self):
+        # Each tick the pack avoidance dropped the route, so each tick
+        # either asked for a plan or collected one (and took no step on
+        # that tick): she cleared and turned combat off seven times a
+        # second for days and never stepped.
+        client, task, plan_off_loop = self._standing_pack_trip()
+        with patch.object(NavigateTask, "_plan_off_loop", plan_off_loop):
+            for _ in range(8):
+                asyncio.run(task.tick(client))
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        self.assertIn("navigation-pack-avoid",
+                      [action for action, _ in client.recorded])
+        # Planned once around the pack, then walked: north, away from it.
+        self.assertTrue(task.navigation.route)
+        self.assertTrue(client.direct_moves)
+        for direction, _ in client.direct_moves:
+            self.assertEqual(c.DIRECTION_DELTAS[direction][1], -1)
+        # The halo still stands on every tick.
+        self.assertIn((17, 12), task.navigation._threat_blocked)
+        # One clear and one combat off for the replan, not one per tick.
+        self.assertLessEqual(client.combat.count(False), 1)
+
+    def test_a_pack_that_moves_is_planned_around_again(self):
+        client, task, plan_off_loop = self._standing_pack_trip()
+        with patch.object(NavigateTask, "_plan_off_loop", plan_off_loop):
+            for _ in range(3):
+                asyncio.run(task.tick(client))
+            self.assertTrue(task.navigation.route)
+            # The captain steps closer to her route: new halo squares.
+            captain = client.state.map.tile(13, 8).objects.pop(3)
+            client.state.map.tile(11, 7).objects[3] = captain
+            asyncio.run(task.tick(client))
+        self.assertEqual(task.navigation.route, [])
+        self.assertEqual(client.combat.count(False), 2)
+
+    def test_a_walk_with_no_step_for_twenty_minutes_fails(self):
+        # Whatever keeps refreshing the walk's own progress clock, standing
+        # on one square that long ends the trip so the task above moves on.
+        from .navigation import PLANNING
+
+        client, task, _ = self._standing_pack_trip()
+        with patch.object(NavigateTask, "_plan_off_loop",
+                          lambda *_a, **_k: PLANNING):
+            asyncio.run(task.tick(client))
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            task._still_since -= task.TRANSIT_NO_STEP_SECONDS - 60
+            asyncio.run(task.tick(client))
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            # A step restarts the count.
+            client.state.map.world_y -= 1
+            asyncio.run(task.tick(client))
+            task._still_since -= task.TRANSIT_NO_STEP_SECONDS - 60
+            asyncio.run(task.tick(client))
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            task._still_since -= 61
+            asyncio.run(task.tick(client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertIn("no step towards /bed", task.error)
+        self.assertIn("navigation-no-step",
+                      [action for action, _ in client.recorded])
+
+    def test_a_gap_in_ticks_restarts_the_no_step_count(self):
+        # Time she was not walking (not playing, or not ticked) does not
+        # count towards the no-step stall.
+        from .navigation import PLANNING
+
+        client, task, _ = self._standing_pack_trip()
+        with patch.object(NavigateTask, "_plan_off_loop",
+                          lambda *_a, **_k: PLANNING):
+            asyncio.run(task.tick(client))
+            task._still_since -= task.TRANSIT_NO_STEP_SECONDS + 60
+            task._still_tick -= task.NO_STEP_TICK_GAP_SECONDS + 1
+            asyncio.run(task.tick(client))
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        self.assertNotIn("navigation-no-step",
+                         [action for action, _ in client.recorded])
+
     def test_failed_first_route_under_attack_leaves_room_to_defend(self):
         client = self._combat_client()
         client.state.map.tiles.clear()
