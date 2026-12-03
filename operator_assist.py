@@ -23,10 +23,10 @@ Server facts it relies on (Classic server and ``atrinik/content@main``):
   that includes ``/console``, a server Python console.
 - Logging the operator in disconnects any other session of that character
   (``player_login``), and its logout saves it on Sera's square.
-- The operator drops the coin on that square and logs out; Sera picks it
-  up. A drop and a pickup are journaled item moves like any other.
+- The operator drops the coins on that square and logs out; Sera picks
+  them up. A drop and a pickup are journaled item moves like any other.
 - The ground (look) window leaves out item types (``esrv_draw_look``,
-  server ``socket/item.c``, sends no ``UPD_TYPE``), so a coin underfoot is
+  server ``socket/item.c``, sends no ``UPD_TYPE``), so gold underfoot is
   known by its name alone.
 - A pickup is refused unless ``carrying + weight < weight_limit[Str]``
   (``player_can_carry``, ``types/player.c``). Depletion lowers Str, so a
@@ -356,7 +356,7 @@ class OperatorAssist:
                       for item in state.inventory)
         if limit > 0 and carried + gold * GOLD_WEIGHT_GRAMS >= limit:
             # player_can_carry: the server would refuse her pickup.
-            return (f"she cannot pick up the coin: she carries "
+            return (f"she cannot pick up the coins: she carries "
                     f"{carried / 1000:.2f} kg of her {limit / 1000:.2f} kg "
                     "limit; free some weight first")
         return ""

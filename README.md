@@ -832,7 +832,7 @@ no `atrinik-playtester` on sudo's secure PATH.
 
 Give `--key-file` when the key is elsewhere. The command posts to the
 running bot's loopback dashboard, prints the audit record, and exits 0 only
-when the coin reached her. The running bot then:
+when the coins reached her. The running bot then:
 
 1. refuses unless the feature is enabled, `--to` names the character it
    plays, the amount is 1 to 10 gold coins (the cap per run; there is no
@@ -841,7 +841,7 @@ when the coin reached her. The running bot then:
    in the last 10 seconds, health at least 90% and food at least 300 (not
    checked where food is obsolete, see Run); and
    she can carry the coins (the server refuses a pickup unless what she
-   carries plus the coin stays under her weight limit, which depletion
+   carries plus the coins stays under her weight limit, which depletion
    lowers with Str: on 2026-11-18 Sera carried 40.6 kg against 25 kg, so
    shed weight first);
 2. holds her still (`TaskEngine.operator_hold`: no task, idle survival or
@@ -859,9 +859,9 @@ when the coin reached her. The running bot then:
    `/create goldcoin`, or `/create N goldcoin` for N coins (10,000 copper
    each, into the operator's inventory, where they stack), drops exactly
    those coins and logs out;
-5. has her pick the coin up from her square, then releases the hold. The
-   ground window sends no item types, so the coin underfoot is the item
-   named `gold coin`.
+5. has her pick the coins up from her square, then releases the hold. The
+   ground window sends no item types, so the gold underfoot is the item
+   named `gold coin` (or `gold coins` for a stack).
 
 Each step has a timeout, and before every order and on every poll it checks
 that holding her is still safe (no target or combat, no hit on her, health
@@ -880,9 +880,10 @@ record cannot be saved never sends `/create`.
 
 Every run and refusal while enabled is an audit record in her memory
 database (`memory.sqlite3`, kind `operator_assist`) and in the decision log
-(`operator-assist`). The list keeps 200 records, trimming only refusals and
-runs that never reached `/create`, so the evidence of given gold and the
-assisted mark can never be pushed out. Gold counts as given once the coin left the
+(`operator-assist`). The list trims refusals and runs that never reached
+`/create` beyond 200 records, oldest first, and never trims runs that did,
+so the evidence of given gold and the assisted mark can never be pushed out
+(each such run adds one record for good). Gold counts as given once the coin left the
 operator (it reached her square or her pack) or may have (`unknown`). From then on, the dashboard shows
 an `Operator-assisted since …` header notice and the coins given next to her
 wealth, and the metrics above mark her as assisted: progress after it is not

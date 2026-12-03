@@ -31781,11 +31781,14 @@ class FakeOperatorSession:
 
     def __init__(self, sera, *, listed=True, permitted=True, drops=True,
                  after_drop=None, denied=(), stall=False, after_teleport=None,
-                 unknown=(), silent=(), sub_layer=None, split_create=False):
+                 unknown=(), silent=(), sub_layer=None, split_create=False,
+                 operator_gold=0):
         from .protocol import Event
 
         # split_create: /create N leaves N single-coin stacks unmerged.
         self.split_create = split_create
+        # operator_gold: gold the operator already carries in stack 900.
+        self.operator_gold, self.drops_sent = operator_gold, []
         self.Event = Event
         self.sera, self.listed, self.permitted, self.drops = sera, listed, permitted, drops
         self.after_drop, self.denied, self.stall = after_drop, denied, stall
@@ -31813,6 +31816,10 @@ class FakeOperatorSession:
             self.state.player_name = "Opal"
             self.state.player_tag = 500
             self.state.inventories[500] = []
+            if self.operator_gold:
+                self.state.items[900] = Item(900, location=500, item_type=c.TYPE_MONEY,
+                                             name="gold coins", quantity=self.operator_gold)
+                self.state.inventories[500].append(900)
             self.state.map.path = "/hall_of_dms"
             self.state.map.world_x = self.state.map.world_y = 2
         await self.closed.wait()
@@ -31841,7 +31848,11 @@ class FakeOperatorSession:
             count = int(words[1]) if len(words) == 3 else 1
             stacks = [1] * count if self.split_create else [count]
             for offset, quantity in enumerate(stacks):
-                tag = 900 + 10 * offset if offset else 900
+                tag = 900 + 10 * offset
+                if tag in self.state.items:
+                    # Money merges into the operator's existing stack.
+                    self.state.items[tag].quantity += quantity
+                    continue
                 self.state.items[tag] = Item(
                     tag, location=500, item_type=c.TYPE_MONEY,
                     name="gold coin" if quantity == 1 else "gold coins",
@@ -31851,7 +31862,12 @@ class FakeOperatorSession:
     async def move_item(self, destination, tag, quantity=0):
         if destination != 0 or not self.drops:
             return
-        self.state.remove_item(tag)
+        self.drops_sent.append((tag, quantity))
+        stack = self.state.items[tag]
+        if quantity and quantity < stack.quantity:
+            stack.quantity -= quantity
+        else:
+            self.state.remove_item(tag)
         sera = self.sera.state
         # The look window sends no item type (esrv_draw_look); coins dropped
         # on one square merge into one stack (object_insert_map).
@@ -32142,7 +32158,19 @@ class OperatorAssistTests(unittest.IsolatedAsyncioTestCase):
         record = await self.assist.run(10, "Sera")
         self.assertEqual(record["outcome"], "completed", record)
         self.assertEqual(record["carried_after"], 100_000)
-        self.assertEqual(self.sessions[0].state.inventories[500], [])
+        session = self.sessions[0]
+        self.assertEqual(session.state.inventories[500], [])
+        self.assertEqual(session.drops_sent, [(900 + 10 * i, 1) for i in range(10)])
+
+    async def test_the_operators_own_gold_stays_with_the_operator(self):
+        self.session_options = {"operator_gold": 3}
+        record = await self.assist.run(10, "Sera")
+        self.assertEqual(record["outcome"], "completed", record)
+        self.assertEqual(record["operator_gold_before"], 3)
+        session = self.sessions[0]
+        self.assertEqual(session.drops_sent, [(900, 10)])
+        self.assertEqual(session.state.items[900].quantity, 3)
+        self.assertEqual(record["carried_after"], 100_000)
 
     async def test_ten_coins_need_room_for_their_weight(self):
         self.client.state.stats["weight_limit"] = 1.0
