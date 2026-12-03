@@ -15,18 +15,18 @@ Server facts it relies on (Classic server and ``atrinik/content@main``):
   connections. So Sera stays logged in, and a second connection plays the
   operator character.
 - ``/tp NAME`` puts the operator on Sera's exact square
-  (``commands/permission/tp.c``); ``/create goldcoin`` puts one gold coin
-  in the operator's inventory (``maps/python/commands/create.py``). Both are
+  (``commands/permission/tp.c``); ``/create N goldcoin`` puts N gold coins
+  in the operator's inventory, where they stack (``maps/python/commands/create.py``). Both are
   permission commands: grant the operator character exactly ``tp`` and
   ``create`` (``/cmd_permission NAME add tp``, ``/cmd_permission NAME add
   create``). Never give a character this bot logs into ``[OP]`` or ``*``:
   that includes ``/console``, a server Python console.
 - Logging the operator in disconnects any other session of that character
   (``player_login``), and its logout saves it on Sera's square.
-- The operator drops the coin on that square and logs out; Sera picks it
-  up. A drop and a pickup are journaled item moves like any other.
+- The operator drops the coins on that square and logs out; Sera picks
+  them up. A drop and a pickup are journaled item moves like any other.
 - The ground (look) window leaves out item types (``esrv_draw_look``,
-  server ``socket/item.c``, sends no ``UPD_TYPE``), so a coin underfoot is
+  server ``socket/item.c``, sends no ``UPD_TYPE``), so gold underfoot is
   known by its name alone.
 - A pickup is refused unless ``carrying + weight < weight_limit[Str]``
   (``player_can_carry``, ``types/player.c``). Depletion lowers Str, so a
@@ -68,9 +68,10 @@ from .tasks import unresolved_hostile_contact
 log = logging.getLogger(__name__)
 
 MEMORY_KIND = "operator_assist"
-# Owner decision (2026-11-16): at most one gold coin per run, one run a day.
-MAX_GOLD_PER_RUN = 1
-COOLDOWN_SECONDS = 24 * 60 * 60
+# Owner decisions: at most one gold coin per run, one run a day
+# (2026-11-16); then at most ten gold coins per run, with no wait between
+# runs (2026-12-03, to fund Sera's Firestorm build).
+MAX_GOLD_PER_RUN = 10
 GOLD_ARCHETYPE = "goldcoin"
 GOLD_COPPER = COIN_VALUES["gold"]
 # coin_gold.arc: weight 10 (grams).
@@ -158,7 +159,7 @@ def _well_formed(record: Any) -> bool:
 
 
 def _keeps_evidence(record: dict) -> bool:
-    """Whether a record bounds the daily limit or proves she was given gold:
+    """Whether a record reached /create or proves she was given gold:
     such records are never trimmed."""
     return bool(record.get("counts")) or record.get("coin") in GIVEN_COIN_STATES
 
@@ -292,9 +293,6 @@ class OperatorAssist:
         # is hers to loot, so it counts too.
         completed = [record for record in records
                      if record.get("coin") in GIVEN_COIN_STATES]
-        counted = [float(record.get("started_at", 0.0))
-                   for record in records if record.get("counts")]
-        last = max(counted) if counted else None
         return {
             "enabled": self.enabled,
             "running": self.running,
@@ -307,7 +305,6 @@ class OperatorAssist:
                                       for record in completed) if completed else None),
             "last_assisted_at": (max(float(record.get("ended_at", record.get("started_at", 0.0)))
                                      for record in completed) if completed else None),
-            "next_allowed_at": last + COOLDOWN_SECONDS if last is not None else None,
             "max_gold_per_run": MAX_GOLD_PER_RUN,
             "records": [dict(record) for record in records[-10:]],
         }
@@ -332,13 +329,6 @@ class OperatorAssist:
             return f"only {name}, the character this bot plays, can be assisted"
         if self.operator_character.casefold() == name.casefold():
             return "the operator character must not be the assisted character"
-        now = self.clock()
-        counted = [float(record.get("started_at", 0.0))
-                   for record in self.records() if record.get("counts")]
-        if counted and now - max(counted) < COOLDOWN_SECONDS:
-            wait = COOLDOWN_SECONDS - (now - max(counted))
-            return (f"one run per 24 h: the next is allowed in "
-                    f"{wait / 3600:.1f} h")
         if not state.inventory_replay_complete or not state.map.path:
             return "the character's inventory or map is not loaded yet"
         task = getattr(self.engine, "task", None)
@@ -366,7 +356,7 @@ class OperatorAssist:
                       for item in state.inventory)
         if limit > 0 and carried + gold * GOLD_WEIGHT_GRAMS >= limit:
             # player_can_carry: the server would refuse her pickup.
-            return (f"she cannot pick up the coin: she carries "
+            return (f"she cannot pick up the coins: she carries "
                     f"{carried / 1000:.2f} kg of her {limit / 1000:.2f} kg "
                     "limit; free some weight first")
         return ""
@@ -416,7 +406,7 @@ class OperatorAssist:
             "map": state.map.path, "x": state.map.world_x, "y": state.map.world_y,
             "sub_layer": state.map.player_sub_layer,
             "outcome": "running",
-            # Whether it counts toward the daily limit: from the /create on.
+            # Whether a coin may exist (kept as evidence): from the /create on.
             "counts": False,
             # Where the coin is: none, operator-inventory, ground, character.
             "coin": "none",
@@ -600,8 +590,8 @@ class OperatorAssist:
                    f"/create {gold} {GOLD_ARCHETYPE}")
         self._step(record, "create", command)
         self._ensure_safe("create")
-        # From here a coin may exist: the run counts toward the daily limit,
-        # and it must not start unless that is on record.
+        # From here a coin may exist: it must not start unless that is on
+        # record, and the record is then never trimmed.
         record["counts"] = True
         if not self._save(record):
             record["counts"] = False
@@ -629,16 +619,23 @@ class OperatorAssist:
 
         if not on_square():
             raise OperatorAssistAborted("drop", "the operator left her square")
-        # The stack the new coin landed in (a fresh one, or one that grew).
-        grown = [item for item in ops.inventory
+        # The stacks the new coins landed in (fresh ones, or ones that
+        # grew); /create inserts them one by one and they normally merge.
+        grown = [(item.tag, item.quantity - stacks_before.get(item.tag, 0))
+                 for item in ops.inventory
                  if item.item_type == c.TYPE_MONEY and
                  item.quantity > stacks_before.get(item.tag, 0) and
                  gold_stack([item])[0] and not item.flags & c.ITEM_LOCKED]
-        if not grown:
+        if sum(added for _, added in grown) < gold:
             raise OperatorAssistAborted("drop", "cannot tell which gold stack is new")
         self._step(record, "drop", f"{gold} gold coin(s) at {square}")
         self._ensure_safe("drop")
-        await session.move_item(0, grown[0].tag, gold)
+        left = gold
+        for tag, added in grown:
+            if left <= 0:
+                break
+            await session.move_item(0, tag, min(added, left))
+            left -= min(added, left)
         await self._wait("drop", lambda: gold_stack(ops.inventory)[0] <= before,
                          runner=runner)
         record["coin"] = "ground"

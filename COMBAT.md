@@ -1841,6 +1841,8 @@ Sera needed 2,865 copper for the temple's remove-depletion prayer and had
 1,038 banked. The owner's answer is the owner-only `operator-assist` command
 ([README](README.md#operator-assist)): an operator character on her account
 drops one gold coin on her square, at most once a day, and she picks it up.
+On 2026-12-03 the owner raised the cap to 10 gold coins a run, with no wait
+between runs, to fund her Firestorm build.
 It never runs from autoplay or a task, and while it runs nothing of hers
 fights or moves:
 
