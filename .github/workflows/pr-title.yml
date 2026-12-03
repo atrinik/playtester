@@ -1,7 +1,11 @@
 name: Pull Request Policy
 
 on:
-  pull_request_target:
+  # pull_request, not pull_request_target: GitHub blocks pull_request_target
+  # on public repositories by default since 2026-12-03, and this check only
+  # reads the title and body, so it needs no write token or secrets. The
+  # policy script still comes from the default branch, not the PR.
+  pull_request:
     types:
       - opened
       - edited
@@ -22,14 +26,14 @@ jobs:
     timeout-minutes: 2
     steps:
       - name: Check out trusted policy
-        if: github.event_name == 'pull_request_target'
+        if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Validate pull request metadata
-        if: github.event_name == 'pull_request_target'
+        if: github.event_name == 'pull_request'
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
