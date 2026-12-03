@@ -69,7 +69,10 @@ class PullRequestMetadataTests(unittest.TestCase):
         self.assertIn("name: Playtester validation", validation_workflow)
         # Queued merge results carry no pull-request metadata; only the
         # pull-request run may validate the title and body.
-        guard = "if: github.event_name == 'pull_request_target'"
+        # GitHub blocks pull_request_target on public repositories by default.
+        self.assertIn("\n  pull_request:\n", policy_workflow)
+        self.assertNotIn("\n  pull_request_target:", policy_workflow)
+        guard = "if: github.event_name == 'pull_request'"
         self.assertEqual(2, policy_workflow.count(guard))
         self.assertIn(
             guard + "\n        env:\n          PR_TITLE:", policy_workflow
