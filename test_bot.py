@@ -31781,9 +31781,11 @@ class FakeOperatorSession:
 
     def __init__(self, sera, *, listed=True, permitted=True, drops=True,
                  after_drop=None, denied=(), stall=False, after_teleport=None,
-                 unknown=(), silent=(), sub_layer=None):
+                 unknown=(), silent=(), sub_layer=None, split_create=False):
         from .protocol import Event
 
+        # split_create: /create N leaves N single-coin stacks unmerged.
+        self.split_create = split_create
         self.Event = Event
         self.sera, self.listed, self.permitted, self.drops = sera, listed, permitted, drops
         self.after_drop, self.denied, self.stall = after_drop, denied, stall
@@ -31833,20 +31835,32 @@ class FakeOperatorSession:
                                                if self.sub_layer is None else self.sub_layer)
             if self.after_teleport is not None:
                 self.after_teleport()
-        elif command == "/create goldcoin":
-            self.state.items[900] = Item(900, location=500, item_type=c.TYPE_MONEY,
-                                         name="gold coin", quantity=1)
-            self.state.inventories[500].append(900)
+        elif command == "/create goldcoin" or (
+                command.startswith("/create ") and command.endswith(" goldcoin")):
+            words = command.split()
+            count = int(words[1]) if len(words) == 3 else 1
+            stacks = [1] * count if self.split_create else [count]
+            for offset, quantity in enumerate(stacks):
+                tag = 900 + 10 * offset if offset else 900
+                self.state.items[tag] = Item(
+                    tag, location=500, item_type=c.TYPE_MONEY,
+                    name="gold coin" if quantity == 1 else "gold coins",
+                    quantity=quantity)
+                self.state.inventories[500].append(tag)
 
     async def move_item(self, destination, tag, quantity=0):
         if destination != 0 or not self.drops:
             return
         self.state.remove_item(tag)
         sera = self.sera.state
-        # The look window sends no item type (esrv_draw_look).
-        sera.items[901] = Item(901, location=0, weight=0.01,
-                               name="gold coin", quantity=quantity)
-        sera.inventories.setdefault(0, []).append(901)
+        # The look window sends no item type (esrv_draw_look); coins dropped
+        # on one square merge into one stack (object_insert_map).
+        if 901 in sera.items:
+            sera.items[901].quantity += quantity
+        else:
+            sera.items[901] = Item(901, location=0, weight=0.01,
+                                   name="gold coin", quantity=quantity)
+            sera.inventories.setdefault(0, []).append(901)
         if self.after_drop is not None:
             self.after_drop()
 
@@ -31945,7 +31959,8 @@ class OperatorAssistTests(unittest.IsolatedAsyncioTestCase):
         status = self.assist.status()
         self.assertTrue(status["assisted"])
         self.assertEqual(status["copper_total"], 10_000)
-        self.assertEqual(status["next_allowed_at"], self.now[0] + 24 * 3600)
+        self.assertNotIn("next_allowed_at", status)
+        self.assertEqual(status["max_gold_per_run"], 10)
         # Metrics and the dashboard mark her as assisted from now on.
         metrics = self.client.metrics.render(operator_assist=status)
         self.assertIn('atrinik_playtester_operator_assisted{character="sera",'
@@ -32007,8 +32022,8 @@ class OperatorAssistTests(unittest.IsolatedAsyncioTestCase):
         self.engine.set_task(None)
         state.target_id, state.phase, state.messages = 0, "playing", []
         state.stats.update(hp=300, food=900)
-        for gold, to, expected in ((2, "Sera", "1 to 1 gold"), (0, "Sera", "1 to 1 gold"),
-                                   ("1", "Sera", "1 to 1 gold"), (1, "Mallory", "only Sera")):
+        for gold, to, expected in ((11, "Sera", "1 to 10 gold"), (0, "Sera", "1 to 10 gold"),
+                                   ("1", "Sera", "1 to 10 gold"), (1, "Mallory", "only Sera")):
             with self.subTest(gold=gold, to=to):
                 with self.assertRaisesRegex(OperatorAssistRefused, expected):
                     await self.assist.run(gold, to)
@@ -32096,24 +32111,46 @@ class OperatorAssistTests(unittest.IsolatedAsyncioTestCase):
         # In an inventory the type is always sent: untyped items never count.
         self.assertEqual(gold_stack(ground), (0, None))
 
-    async def test_one_run_per_24_hours(self):
-        from .operator_assist import OperatorAssistRefused
-
+    async def test_runs_need_no_wait_between_them(self):
+        # Owner decision (2026-12-03): no wait between runs.
         self.assertEqual((await self.assist.run(1, "Sera"))["outcome"], "completed")
-        self.now[0] += 23 * 3600
-        with self.assertRaisesRegex(OperatorAssistRefused, "one run per 24 h"):
-            await self.assist.run(1, "Sera")
-        self.assertEqual(len(self.sessions), 1)
-        self.now[0] += 3600 + 1
+        self.now[0] += 60
+        self.assertEqual(self.assist.refusal(1, "Sera"), "")
         self.assertEqual((await self.assist.run(1, "Sera"))["outcome"], "completed")
         self.assertEqual(self.assist.status()["copper_total"], 20_000)
-        # The limit also holds across a restart: it is read from memory.
-        from .operator_assist import OperatorAssist
 
-        fresh = SeraClient(self.memory_path)
-        restarted = OperatorAssist(fresh, TaskEngine(fresh),
-                                   "Opal", clock=lambda: self.now[0] + 60)
-        self.assertIn("one run per 24 h", restarted.refusal(1, "Sera"))
+    async def test_up_to_ten_gold_coins_a_run(self):
+        from .operator_assist import OperatorAssistRefused
+
+        for gold in (0, 11, -1):
+            with self.subTest(gold=gold):
+                self.assertIn("1 to 10 gold coin(s) per run",
+                              self.assist.refusal(gold, "Sera"))
+                with self.assertRaises(OperatorAssistRefused):
+                    await self.assist.run(gold, "Sera")
+        self.assertEqual(self.sessions, [])
+        record = await self.assist.run(10, "Sera")
+        self.assertEqual(record["outcome"], "completed", record)
+        self.assertEqual(self.sessions[0].commands, ["/tp Sera", "/create 10 goldcoin"])
+        self.assertEqual(self.client.moves[-1], (100, 901, 10))
+        self.assertEqual((record["copper"], record["carried_after"]), (100_000, 100_000))
+        self.assertEqual(BuyShopUpgradeTask.carried_wallet_value(self.client), 100_000)
+        self.assertEqual(self.assist.status()["copper_total"], 100_000)
+
+    async def test_ten_coins_in_unmerged_stacks_are_all_dropped(self):
+        self.session_options = {"split_create": True}
+        record = await self.assist.run(10, "Sera")
+        self.assertEqual(record["outcome"], "completed", record)
+        self.assertEqual(record["carried_after"], 100_000)
+        self.assertEqual(self.sessions[0].state.inventories[500], [])
+
+    async def test_ten_coins_need_room_for_their_weight(self):
+        self.client.state.stats["weight_limit"] = 1.0
+        self.client.state.items[50] = Item(50, location=100, weight=0.95, quantity=1,
+                                           name="rock")
+        self.client.state.inventories[100].append(50)
+        self.assertEqual(self.assist.refusal(1, "Sera"), "")
+        self.assertIn("cannot pick up", self.assist.refusal(10, "Sera"))
 
     async def test_abort_mid_sequence_logs_the_operator_out_and_restores_her(self):
         # The operator lacks the tp permission: nothing was created, so the
@@ -32203,7 +32240,7 @@ class OperatorAssistTests(unittest.IsolatedAsyncioTestCase):
                          ("create", True, "unknown"))
         status = self.assist.status()
         self.assertTrue(status["assisted"])
-        self.assertIn("one run per 24 h", self.assist.refusal(1, "Sera"))
+        self.assertEqual(self.assist.refusal(1, "Sera"), "")
 
     async def test_the_operator_must_reach_her_sub_layer(self):
         self.client.state.map.player_sub_layer = 1
@@ -32243,12 +32280,12 @@ class OperatorAssistTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.assist.run(1, "Sera"))["outcome"], "completed")
         for _ in range(MAX_RECORDS + 20):
             with self.assertRaises(OperatorAssistRefused):
-                await self.assist.run(1, "Sera")
+                await self.assist.run(11, "Sera")
         stored = self.stored()
         self.assertEqual(len(stored), MAX_RECORDS)
         self.assertEqual(stored[0]["outcome"], "completed")
         self.assertTrue(self.assist.status()["assisted"])
-        self.assertIn("one run per 24 h", self.assist.refusal(1, "Sera"))
+        self.assertEqual(self.assist.status()["copper_total"], 10_000)
 
     async def test_disabled_by_default(self):
         from .cli import parser
@@ -32396,11 +32433,14 @@ class OperatorAssistRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["economy"]["operator_assisted_copper"], 10_000)
         self.assertTrue(snapshot["operator_assist"]["assisted"])
         self.assertIn("operator-assist", [alert["id"] for alert in snapshot["alerts"]])
-        # A second request the same day is refused.
+        # More than ten coins a run is refused; there is no wait between runs.
         self.server.engine.set_task(None)
-        status, payload = await self.assist_post({"gold": 1, "to": "Sera"})
+        status, payload = await self.assist_post({"gold": 11, "to": "Sera"})
         self.assertEqual(status, 409, payload)
-        self.assertIn("24 h", json.loads(payload)["error"])
+        self.assertIn("1 to 10 gold coin(s) per run", json.loads(payload)["error"])
+        status, payload = await self.assist_post({"gold": 2, "to": "Sera"})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self.sessions[-1].commands, ["/tp Sera", "/create 2 goldcoin"])
 
     async def test_dashboard_orders_wait_while_she_is_held(self):
         self.server.engine.operator_hold = "operator-assist"

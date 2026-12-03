@@ -789,7 +789,9 @@ the key, its path, the JWT or the token. One-time setup before live filing:
 The owner can have an operator character hand the played character gold.
 This is the one, narrow exception to playing only through ordinary player
 capabilities (owner decision, 2026-11-16, when Sera was 1,827 copper short
-of the temple's remove-depletion fee). Nothing automatic ever starts it:
+of the temple's remove-depletion fee; raised to 10 gold a run with no wait
+between runs on 2026-12-03, to fund her Firestorm build). Nothing automatic
+ever starts it:
 autoplay, tasks, the client and the task engine hold no reference to it.
 
 It is disabled until `ATRINIK_BOT_OPERATOR_CHARACTER` (or
@@ -833,12 +835,12 @@ running bot's loopback dashboard, prints the audit record, and exits 0 only
 when the coin reached her. The running bot then:
 
 1. refuses unless the feature is enabled, `--to` names the character it
-   plays, the amount is 1 gold coin (the cap), the last run that reached
-   `/create` was more than 24 hours ago, and she is idle at a safe square:
+   plays, the amount is 1 to 10 gold coins (the cap per run; there is no
+   wait between runs), and she is idle at a safe square:
    logged in, no task or idle food trip, no target or combat, nothing hit her
    in the last 10 seconds, health at least 90% and food at least 300 (not
    checked where food is obsolete, see Run); and
-   she can carry the coin (the server refuses a pickup unless what she
+   she can carry the coins (the server refuses a pickup unless what she
    carries plus the coin stays under her weight limit, which depletion
    lowers with Str: on 2026-11-18 Sera carried 40.6 kg against 25 kg, so
    shed weight first);
@@ -854,8 +856,9 @@ when the coin reached her. The running bot then:
 4. as the operator, sends `/tp Sera` (onto her exact square), waits until
    the operator is on her square and her sub-layer (a drop lands on the
    dropper's sub-layer, and `/tp` does not set it), then sends
-   `/create goldcoin` (one gold coin, 10,000 copper, into the operator's
-   inventory), drops exactly that coin and logs out;
+   `/create goldcoin`, or `/create N goldcoin` for N coins (10,000 copper
+   each, into the operator's inventory, where they stack), drops exactly
+   those coins and logs out;
 5. has her pick the coin up from her square, then releases the hold. The
    ground window sends no item types, so the coin underfoot is the item
    named `gold coin`.
@@ -872,14 +875,14 @@ neither accounts for, such as one whose `/create` went unanswered, is
 `unknown`. If her own connection drops meanwhile, her normal reconnect
 restores her and the pickup waits for her. A run that failed before
 `/create`, or whose `/create` the server refused (no permission, or
-`'/create' is not a valid command.`), does not count toward the daily
-limit; a run whose counted record cannot be saved never sends `/create`.
+`'/create' is not a valid command.`), is not counted; a run whose counted
+record cannot be saved never sends `/create`.
 
 Every run and refusal while enabled is an audit record in her memory
 database (`memory.sqlite3`, kind `operator_assist`) and in the decision log
 (`operator-assist`). The list keeps 200 records, trimming only refusals and
-runs that never reached `/create`, so the daily limit and the assisted mark
-can never be pushed out. Gold counts as given once the coin left the
+runs that never reached `/create`, so the evidence of given gold and the
+assisted mark can never be pushed out. Gold counts as given once the coin left the
 operator (it reached her square or her pack) or may have (`unknown`). From then on, the dashboard shows
 an `Operator-assisted since …` header notice and the coins given next to her
 wealth, and the metrics above mark her as assisted: progress after it is not

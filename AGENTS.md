@@ -10,12 +10,12 @@
   operation and a future client automation API must not own campaign policy.
 - Behave only through ordinary player capabilities. Never depend on privileged
   server state, save-file edits, or validation bypasses.
-- One explicit, narrow exception (owner decision, 2026-11-16): the
+- One explicit, narrow exception (owner decisions, 2026-11-16 and
+  2026-12-03): the
   owner-triggered `operator-assist` command (`operator_assist.py`). An
   operator character on the same account logs in on a second connection,
-  uses the real `/tp` and `/create goldcoin` commands, and drops at most one
-  gold coin on the played character's square, once per 24 hours; she picks
-  it up. Only the owner starts it, through the loopback dashboard; autoplay,
+  uses the real `/tp` and `/create goldcoin` commands, and drops at most ten
+  gold coins per run on the played character's square; she picks them up. Only the owner starts it, through the loopback dashboard; autoplay,
   tasks, the client and the task engine must never reference or call it.
   Its dashboard route requires an owner-only key file (mode 0600), and the
   operator character gets only the `tp` and `create` permissions, never

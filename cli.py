@@ -183,7 +183,7 @@ def parser() -> argparse.ArgumentParser:
     assist = sub.add_parser(
         "operator-assist",
         help="owner only: have the operator character give the running bot's "
-             "character gold (at most 1 gold coin, once a day; audited)")
+             "character gold (at most 10 gold coins per run; audited)")
     assist.add_argument("--give-gold", type=int, required=True, metavar="COINS")
     assist.add_argument("--to", required=True, metavar="CHARACTER",
                         help="the character the running bot plays")
