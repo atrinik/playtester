@@ -4,7 +4,9 @@ on:
   # pull_request, not pull_request_target: GitHub blocks pull_request_target
   # on public repositories by default since 2026-12-03, and this check only
   # reads the title and body, so it needs no write token or secrets. The
-  # policy script still comes from the default branch, not the PR.
+  # policy script comes from the default branch, but this workflow file runs
+  # from the PR's merge ref: a PR can change it, so review every edit under
+  # .github/workflows.
   pull_request:
     types:
       - opened
