@@ -1035,7 +1035,7 @@ class DashboardState:
                 **{key: spot.get(key) for key in SUMMARY_FIELDS},
                 "approach_risky": risky_approach(spot),
                 "spot_risky": risky_spot(spot),
-                # Warn only (farm_analyzer.encounter_warning).
+                # The encounter verdict (farm_analyzer.encounter_warning).
                 "encounter_warning": encounter_warning(spot),
                 "rank": (ranked.index(spot.get("path")) + 1
                          if spot.get("path") in ranked else None)}

@@ -9559,6 +9559,16 @@ def _analyzer_farm_choice(
     kit; those with the fewest recent failures (recent_kit_failures) first,
     then the safest, then the least dangerous (the analyzer's danger). With
     none left, it waits. It skips the strict town check above.
+
+    Every choice, the funding farm's included, then respects the analyzer's
+    encounter verdict (owner decision, 2026-12-05): of the spots left, only
+    those it does not warn about (farm_analyzer.encounter_passes; unrated
+    spots pass) are farmed, from the objectives' views, else (outside
+    depletion) from the safety view. When none passes anywhere, the warned
+    spots that are not deadly (farm_analyzer.encounter_deadly) are the
+    fallback, the highest encounter safety first, and only then the kit
+    hazard fallback above, never with a deadly spot. A deadly spot is never
+    farmed: with nothing else left, it waits.
     """
     analyzer = getattr(client, "farm_analyzer", None)
     if analyzer is None:
@@ -9568,6 +9578,9 @@ def _analyzer_farm_choice(
     now = time.time()
     usable = []
     hazardous = []
+    # The safety view's usable spots, read only when the objectives' views
+    # offer none that passes the encounter verdict (below).
+    spare = []
     # No pick, the fallbacks included, may send her back across a map that
     # just killed her; with no route death recorded, nothing is searched.
     blocked = route_death_blocked_maps(
@@ -9583,7 +9596,10 @@ def _analyzer_farm_choice(
     # A spot whose every resident kind is marked out of her league would
     # be quarantined as soon as she arrived (_observe_out_of_league).
     marked = out_of_league_marks(client)
-    for position, objective in enumerate(objectives):
+    views = (objectives if funding or "safety" in objectives
+             else (*objectives, "safety"))
+    for position, objective in enumerate(views):
+        extra = position >= len(objectives)
         for rank, spot in enumerate(seam_ranking(client, graph, objective)):
             legs = analyzer_spot_legs(spot, graph)
             if (legs and all(float(quarantine.get(path, 0.0) or 0.0) <= now
@@ -9593,20 +9609,11 @@ def _analyzer_farm_choice(
                         graph, (path for path, _ in legs), marked)):
                 entry = (objective, legs, spot)
                 order[id(entry)] = (position, rank)
-                (hazardous if kit_hazardous_spot(client, spot, legs, graph)
-                 else usable).append(entry)
-    if not usable and hazardous and not funding:
-        # Every usable spot is hazardous for her kit: farm the least
-        # dangerous one rather than idle until the hazard ages out, the
-        # one with the safer approach on a tie; a spot whose own
-        # encounters stay under her health (not risky_spot, seam exposure
-        # included) before any that do not. Never on the cure-funding
-        # farm: depleted, she waits for a spot that is not (the 2026-11-17
-        # death spiral farmed exactly that fallback).
-        usable = [min(hazardous, key=lambda entry: (
-            plan.risky_spot(entry[2]),
-            float(entry[2].get("danger", 0.0) or 0.0),
-            -plan.approach_safety(entry[2]), order[id(entry)]))]
+                if kit_hazardous_spot(client, spot, legs, graph):
+                    if not extra:
+                        hazardous.append(entry)
+                else:
+                    (spare if extra else usable).append(entry)
     if funding:
         # The cure-funding farm takes only a spot with a safe approach and
         # a safe spot (neither risky_approach nor risky_spot, seam exposure
@@ -9637,6 +9644,41 @@ def _analyzer_farm_choice(
                   if not plan.risky_approach(entry[2]) and
                   not plan.risky_spot(entry[2]) and
                   _spot_danger(entry[2]) < cap]
+    # The encounter verdict (owner decision, 2026-12-05): live, from 2 to 5
+    # December, the Burnt Forest circuits, rated 0.003 with a bad pull of
+    # 18, ranked first to fifth and she died to their packs about ten
+    # times. Only spots the encounter model does not warn about
+    # (encounter_passes: an unrated spot passes) are farmed: the
+    # objectives' own, else the safety view's. When none passes anywhere,
+    # the fallback is the warned spots that are not deadly
+    # (encounter_deadly), the highest encounter safety first; a deadly
+    # spot is never farmed. The cure-funding farm applies the same verdict
+    # to the spots its own rules leave.
+    gate_fallback = False
+    passing = ([entry for entry in usable if plan.encounter_passes(entry[2])] or
+               [entry for entry in spare if plan.encounter_passes(entry[2])])
+    if passing:
+        usable = passing
+    else:
+        usable = [entry for entry in (*usable, *spare)
+                  if not plan.encounter_deadly(entry[2])]
+        gate_fallback = bool(usable)
+    if not usable and hazardous and not funding:
+        # Every usable spot is hazardous for her kit (or deadly): farm the
+        # least dangerous hazardous one that is not deadly rather than idle
+        # until the hazard ages out, the one with the safer approach on a
+        # tie; a spot whose own encounters stay under her health (not
+        # risky_spot, seam exposure included) before any that do not.
+        # Never on the cure-funding farm: depleted, she waits for a spot
+        # that is not (the 2026-11-17 death spiral farmed exactly that
+        # fallback).
+        survivable = [entry for entry in hazardous
+                      if not plan.encounter_deadly(entry[2])]
+        usable = [min(survivable, key=lambda entry: (
+            plan.risky_spot(entry[2]),
+            float(entry[2].get("danger", 0.0) or 0.0),
+            -plan.approach_safety(entry[2]), order[id(entry)]))] if survivable else []
+    if funding:
         failures = recent_kit_failures(client)
         recent = {id(entry): sum(1 for maps in failures
                                  if maps & {path for path, _ in entry[1]})
@@ -9689,20 +9731,23 @@ def _analyzer_farm_choice(
         overall = spot.get("safety_score")
         safety = (float(overall) if isinstance(overall, (int, float)) and
                   not isinstance(overall, bool) else plan.approach_safety(spot))
+        # On the encounter fallback (no spot passes), the highest
+        # encounter safety first.
+        encounter = -plan.encounter_safety(spot) if gate_fallback else 0.0
         if funding:
             # The cure-funding farm wants the easiest spot, not the safety
             # view's order: its score is capped at 1, and the analyzer
             # orders those ties by its balanced score (FarmAnalyzer.
             # SAFETY_TOP). So the fewest recent failures first, then the
             # safest, and among equally safe spots the least dangerous.
-            return (position, recent[id(entry)], -safety,
+            return (position, recent[id(entry)], encounter, -safety,
                     _spot_danger(spot), rank)
         # Risky spots tied on safety (one approach caps them all) go by
         # their own safety, seam exposure included, then by rank. Safe
         # ones go nearest first among comparable spots (travel), then by
         # rank.
         own = plan.spot_safety(spot) if risky else 0.0
-        return (position, risky, -safety if risky else 0.0, -own,
+        return (encounter, position, risky, -safety if risky else 0.0, -own,
                 *((1, 0.0) if risky else travel(entry, position, risky)),
                 rank)
 
@@ -11579,7 +11624,8 @@ class FarmCircuitTask(BotTask):
     def _note_encounter(self, client: AtrinikClient, spot: dict) -> None:
         """Keep her spot's encounter warning current: on the spot she starts
         on, after a switch, and when a new analysis re-rates the same spot.
-        Warn only (owner decision, 2026-11-25). The warning
+        A warned spot is farmed only as the encounter fallback (owner
+        decision, 2026-12-05; _analyzer_farm_choice). The warning
         (farm_analyzer.encounter_warning) is kept on the client as
         ``farm_encounter_warning`` with this circuit, for the dashboard's
         farm-encounter alert while autoplay farms this circuit; a spot left

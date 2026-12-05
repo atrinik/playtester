@@ -187,7 +187,8 @@ def active(state: Any, decisions: Iterable[dict], watch: ProgressWatch, *,
         if not waiting_explained and now - since >= STUCK_SECONDS:
             alerts.append({"id": "stuck", "level": "warn",
                            "text": f"No XP or movement for {int((now - since) // 60)} min"})
-        # Warn only (owner decision, 2026-11-25): the pick stands.
+        # Since 2026-12-05 a warned spot is farmed only as the fallback
+        # when none passes (navigation._analyzer_farm_choice); it warns.
         if farm_encounter:
             alerts.append({"id": "farm-encounter", "level": "warn",
                            "text": "Farm spot rated dangerous by the encounter model: "
