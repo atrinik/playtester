@@ -1388,6 +1388,11 @@ class FarmAnalyzer:
         current = (self.ranking_build(client) or
                    str(getattr(client, "active_build", "") or "melee"))
         own = self._build_profile(client, current, builds.get(current, ""), profile)
+        fielded = str(getattr(client, "active_build", "") or "melee")
+        if own is None and current != fielded:
+            # The ranking's build cannot be described: the build she fields.
+            current = fielded
+            own = self._build_profile(client, current, builds.get(current, ""), profile)
         if own is None:
             # Her numbers cannot describe the build she fields yet: its
             # warnings come from her ordinary profile, kept as melee's, and
@@ -1522,6 +1527,11 @@ class FarmAnalyzer:
             fields = found.get(FarmAnalyzer.spot_key(spot))
             if fields:
                 spot.update(fields, analyzer_schema_version=version)
+            elif spot.get("encounter_carried"):
+                # A carried rating this run did not replace (_carry_encounters)
+                # lapses: the spot is unrated, never judged by an old rating.
+                spot["encounter_applied"] = False
+            spot.pop("encounter_carried", None)
         return report
 
     @staticmethod
@@ -1542,7 +1552,7 @@ class FarmAnalyzer:
         for spot in FarmAnalyzer._spots(report):
             fields = carried.get(FarmAnalyzer.spot_key(spot))
             if fields and not encounter_rated(spot):
-                spot.update(fields)
+                spot.update(fields, encounter_carried=True)
         return report
 
     @staticmethod

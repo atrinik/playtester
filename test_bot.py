@@ -22848,6 +22848,37 @@ class FarmAnalyzerTests(unittest.TestCase):
         self.assertFalse(encounter_rated(dict(
             encounter, analyzer_schema_version=2, encounter_applied=False)))
 
+    def test_carried_encounter_ratings_last_only_until_the_next_run(self):
+        from .farm_analyzer import FarmAnalyzer, encounter_passes, encounter_rated
+
+        def spot(name, **fields):
+            return {"path": "/" + name, "map_paths": ["maps/" + name], "name": name,
+                    "analyzer_schema_version": 2, "encounter_applied": False, **fields}
+
+        rated = dict(encounter_applied=True, encounter_safety=0.003, worst_pack=18.0,
+                     encounter_style="aoe-kite")
+        previous = {"rankings": {"xp": [spot("burnt", **rated), spot("quiet")]}}
+        report = {"rankings": {"xp": [spot("burnt"), spot("quiet"), spot("new")]}}
+        FarmAnalyzer._carry_encounters(previous, report)
+        burnt, quiet, new = report["rankings"]["xp"]
+        # Until the new ranking's encounter run is in, the old rating holds.
+        self.assertTrue(encounter_rated(burnt))
+        self.assertFalse(encounter_passes(burnt))
+        self.assertFalse(encounter_rated(quiet) or encounter_rated(new))
+        # A run that rates another spot but not this one: it lapses, unrated.
+        styled = {"schema_version": 2, "results": [
+            spot("quiet", encounter_applied=True, encounter_safety=0.9, worst_pack=3.0)]}
+        FarmAnalyzer._merge_encounters(report, styled)
+        self.assertFalse(encounter_rated(burnt))
+        self.assertNotIn("encounter_carried", burnt)
+        self.assertTrue(encounter_rated(quiet) and encounter_passes(quiet))
+        # A run that does rate it replaces the carried rating.
+        report = {"rankings": {"xp": [spot("burnt")]}}
+        FarmAnalyzer._carry_encounters(previous, report)
+        FarmAnalyzer._merge_encounters(report, {"schema_version": 2, "results": [
+            spot("burnt", encounter_applied=True, encounter_safety=0.85, worst_pack=4.0)]})
+        self.assertTrue(encounter_passes(report["rankings"]["xp"][0]))
+
     def test_encounter_ratings_attach_only_to_the_same_spot(self):
         from .farm_analyzer import FarmAnalyzer
 
@@ -23670,11 +23701,20 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(circuit.status, TaskStatus.COMPLETE)
         self.assertIn("rated deadly", [entry["detail"] for entry in client.decision_history
                                        if entry["action"] == "farm-spots-exhausted"][-1])
-        # Unrated, she keeps it.
-        client = self.client({"xp": [bare(burnt)]})
+        # Unrated, she keeps it, though nothing else is usable.
+        elsewhere = self.encounter_spot("Elsewhere", self.POCKET, worst=18.0,
+                                        safety=0.003, xp=5.9e6)
+        client = self.client({"xp": [elsewhere]})
         circuit = self.circuit(client, bare(burnt))
+        self.assertIsNone(analyzer_farm_selection(client, graph))
         self.assertFalse(circuit._upgrade_progression(client, circuit.child.task))
         self.assertNotEqual(circuit.status, TaskStatus.COMPLETE)
+        # Every spot hazardous for her kit: the fallback takes one that
+        # passes over a warned one, though more dangerous.
+        safe_but_dangerous = dict(quiet, danger=200.0)
+        with patch("atrinik_bot.navigation.kit_hazardous_spot", lambda *args: True):
+            client = self.client({"xp": [fair, safe_but_dangerous]})
+            self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Quiet")
         # Seam exposure folds in as before, encounter fields or not.
         exposure = SeamExposure(5, 3, 1, ("/x",))
         profile = self.kit(max_health=333)

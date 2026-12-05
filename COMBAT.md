@@ -2255,7 +2255,8 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
   older analyzer, or before the encounter run for a new ranking is in)
   passes, so nothing changes until a rating arrives; a new ranking keeps
   the previous one's ratings by spot identity until its own encounter run
-  replaces them (`_carry_encounters`). A circuit whose spot is re-rated
+  is in (`_carry_encounters`); a carried rating that run does not replace
+  lapses. A circuit whose spot is re-rated
   deadly while nothing else is usable is left (`farm-spots-exhausted`), as
   a quarantined one is. When nothing passes
   anywhere, the warned spots whose encounter safety is at least 0.40 are

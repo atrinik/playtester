@@ -11639,12 +11639,12 @@ class FarmCircuitTask(BotTask):
     def _ranked_spot(self, client: AtrinikClient) -> dict | None:
         """Her spot as the analyzer's current ranking holds it (its latest
         encounter rating), by spot identity; None when no view ranks it."""
-        analyzer = getattr(client, "farm_analyzer", None)
-        if analyzer is None or not self.spot:
+        ranking = getattr(getattr(client, "farm_analyzer", None), "ranking", None)
+        if not callable(ranking) or not self.spot:
             return None
         key = farm_analyzer_plan.FarmAnalyzer.spot_key(self.spot)
         for objective in farm_analyzer_plan.OBJECTIVES:
-            for spot in analyzer.ranking(objective):
+            for spot in ranking(objective):
                 if farm_analyzer_plan.FarmAnalyzer.spot_key(spot) == key:
                     return spot
         return None
