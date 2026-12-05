@@ -22878,6 +22878,15 @@ class FarmAnalyzerTests(unittest.TestCase):
         FarmAnalyzer._merge_encounters(report, {"schema_version": 2, "results": [
             spot("burnt", encounter_applied=True, encounter_safety=0.85, worst_pack=4.0)]})
         self.assertTrue(encounter_passes(report["rankings"]["xp"][0]))
+        # One hop: a carried rating is not carried to a third ranking.
+        middle = {"rankings": {"xp": [spot("burnt")]}}
+        FarmAnalyzer._carry_encounters(previous, middle)
+        third = {"rankings": {"xp": [spot("burnt")]}}
+        FarmAnalyzer._carry_encounters(middle, third)
+        self.assertFalse(encounter_rated(third["rankings"]["xp"][0]))
+        # A schema-less run report lapses carried ratings too.
+        FarmAnalyzer._merge_encounters(middle, {"results": []})
+        self.assertFalse(encounter_rated(middle["rankings"]["xp"][0]))
 
     def test_encounter_ratings_attach_only_to_the_same_spot(self):
         from .farm_analyzer import FarmAnalyzer

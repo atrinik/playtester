@@ -1390,7 +1390,9 @@ class FarmAnalyzer:
         own = self._build_profile(client, current, builds.get(current, ""), profile)
         fielded = str(getattr(client, "active_build", "") or "melee")
         if own is None and current != fielded:
-            # The ranking's build cannot be described: the build she fields.
+            # The ranking's build cannot be described (the ranking then uses
+            # her ordinary profile): the verdict rates the build she fields.
+            self.style_ratings.pop(current, None)
             current = fielded
             own = self._build_profile(client, current, builds.get(current, ""), profile)
         if own is None:
@@ -1521,6 +1523,9 @@ class FarmAnalyzer:
         fields, which encounter_rated ignores."""
         version = styled.get("schema_version")
         if not (isinstance(version, int) and not isinstance(version, bool)):
+            for spot in FarmAnalyzer._spots(report):
+                if spot.pop("encounter_carried", None):
+                    spot["encounter_applied"] = False
             return report
         found = FarmAnalyzer._found(styled, ENCOUNTER_FIELDS)
         for spot in FarmAnalyzer._spots(report):
@@ -1543,7 +1548,8 @@ class FarmAnalyzer:
         did not rate stays unrated."""
         carried: dict[tuple, dict] = {}
         for spot in FarmAnalyzer._spots(previous):
-            if encounter_rated(spot):
+            # One hop: a rating carried itself is not carried again.
+            if encounter_rated(spot) and not spot.get("encounter_carried"):
                 carried.setdefault(FarmAnalyzer.spot_key(spot), {
                     **{name: spot[name] for name in ENCOUNTER_FIELDS if name in spot},
                     "analyzer_schema_version": spot["analyzer_schema_version"]})
