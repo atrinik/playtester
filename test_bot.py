@@ -22708,11 +22708,16 @@ class FarmAnalyzerTests(unittest.TestCase):
             self.assertFalse(analyzer.running)
             self.assertEqual(analyzer.ranking("xp")[0]["name"], "grind")
             self.assertTrue(analyzer.snapshot("xp")["encounter_running"])
-            # A ranking that falls due stops it: the two never run at once,
-            # and nothing is attached to the new ranking.
+            # A ranking that falls due waits for it ENCOUNTER_GRACE_SECONDS
+            # (a slow run still rates her spots), then stops it: the two
+            # never run at once, and nothing is attached to the new ranking.
             hung, generation = analyzer._encounter_task, analyzer.report_generation
             analyzer._last_attempt_at -= analyzer.REFRESH_SECONDS
             analyzer.reported_at -= analyzer.REFRESH_SECONDS
+            self.assertFalse(analyzer.poll(client))
+            self.assertFalse(analyzer.running)
+            self.assertFalse(hung.done())
+            analyzer._encounter_started_at -= analyzer.ENCOUNTER_GRACE_SECONDS
             self.assertTrue(analyzer.poll(client))
             self.assertTrue(analyzer.running)
             await analyzer._task
@@ -22735,6 +22740,8 @@ class FarmAnalyzerTests(unittest.TestCase):
 
             analyzer._encounter_process = Unreaped()
             analyzer._encounter_task = asyncio.get_running_loop().create_task(asyncio.sleep(30))
+            analyzer._encounter_started_at = (analyzer.clock() -
+                                              analyzer.ENCOUNTER_GRACE_SECONDS)
             analyzer._last_attempt_at -= analyzer.REFRESH_SECONDS
             analyzer.reported_at -= analyzer.REFRESH_SECONDS
             self.assertTrue(analyzer.poll(client))
@@ -22878,12 +22885,14 @@ class FarmAnalyzerTests(unittest.TestCase):
         FarmAnalyzer._merge_encounters(report, {"schema_version": 2, "results": [
             spot("burnt", encounter_applied=True, encounter_safety=0.85, worst_pack=4.0)]})
         self.assertTrue(encounter_passes(report["rankings"]["xp"][0]))
-        # One hop: a carried rating is not carried to a third ranking.
+        # While merged runs fail (no merge), it carries on to the next
+        # ranking rather than leave the spot unrated.
         middle = {"rankings": {"xp": [spot("burnt")]}}
         FarmAnalyzer._carry_encounters(previous, middle)
         third = {"rankings": {"xp": [spot("burnt")]}}
         FarmAnalyzer._carry_encounters(middle, third)
-        self.assertFalse(encounter_rated(third["rankings"]["xp"][0]))
+        self.assertTrue(encounter_rated(third["rankings"]["xp"][0]))
+        self.assertFalse(encounter_passes(third["rankings"]["xp"][0]))
         # A schema-less run report lapses carried ratings too.
         FarmAnalyzer._merge_encounters(middle, {"results": []})
         self.assertFalse(encounter_rated(middle["rankings"]["xp"][0]))
@@ -23696,6 +23705,29 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
             self.assertIsNone(analyzer_farm_selection(client, graph))
             client = self.client({"xp": [burnt, hard]})
             self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Hard")
+        # Once any rating is known, an unrated spot no longer passes: a
+        # re-ranking's unrated permutation never beats a rated spot...
+        permutation = dict(bare(burnt), name="Burnt permutation", path="permutation")
+        client = self.client({"xp": [permutation, sparse]})
+        self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Sparse")
+        client = self.client({"xp": [permutation, fair]})
+        self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Fair")
+        # ...nor, once a merged run has rated anything, do spots left all
+        # unrated (encounter runs failing) open the gate: they are the
+        # fallback, and she still farms rather than idles.
+        client = self.client({"xp": [bare(sparse), bare(dense)]})
+        client.farm_analyzer.ratings_known = True
+        self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Sparse")
+        # The fallback takes the spot with the fewest recent failures first:
+        # Fair, though safer, failed her twice today (under the kit hazard).
+        client = self.client({"xp": [burnt, hard, fair]})
+        kit = self.kit(max_health=333)
+        client.farm_analyzer.profile = kit
+        client.state.farm_adaptations = {fair["path"]: {
+            "maps": [self.UPPER],
+            "kit_failures": [{"time": time.time() - 60, "cause": "pack",
+                              "map": self.UPPER, "kit": kit.describe()}] * 2}}
+        self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Hard")
         # Every objective spot hazardous for her kit: the safety view's
         # passing spot comes before the kit-hazard fallback.
         with patch("atrinik_bot.navigation.kit_hazardous_spot",
@@ -43787,6 +43819,18 @@ class BuildPerSpotTests(unittest.TestCase):
         # One she cannot field (or whose numbers do not describe it): hers.
         client.fieldable_builds = {"melee": ""}
         self.assertEqual(analyzer.ranking_profile(client, ordinary), ordinary)
+        # After a restart no farm circuit has listed her builds yet: her own
+        # state and the world graph's spell levels say she can field it, so
+        # the first ranking already rates it.
+        from types import SimpleNamespace
+        client.fieldable_builds = {}
+        client.world_graph = SimpleNamespace(spell_levels=lambda: {"firestorm": 16})
+        self.assertEqual(analyzer.ranking_build(client), ("", ""))
+        client.world_graph = SimpleNamespace(spell_levels=lambda: {"firestorm": 15})
+        self.assertEqual(analyzer.ranking_build(client), ("aoe", "firestorm"))
+        self.assertEqual(analyzer.ranking_profile(client, ordinary).combat_style,
+                         "aoe-kite")
+        # The farm circuit lists the builds the other encounter runs rate.
         client.fieldable_builds = {"melee": "", "aoe": "firestorm"}
 
         async def scenario():

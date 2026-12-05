@@ -2044,8 +2044,9 @@ unchanged.
   onto the ranking's spots of the same identity (`spot_key`: the path,
   which for a circuit names only its maps' basenames, and the map paths)
   and stamped with its `schema_version` (`analyzer_schema_version`); an
-  identity it rates two ways is skipped. A ranking that falls due kills a
-  running encounter run first (`_cancel_encounters`), so the two never
+  identity it rates two ways is skipped. A ranking that falls due waits
+  for a running encounter run up to `ENCOUNTER_GRACE_SECONDS` (since
+  2026-12-05), then kills it (`_cancel_encounters`), so the two never
   share her host's cores, and a result that outlives its ranking is
   dropped. A failed encounter run is logged, shown on the Farming tab
   and retried after `RETRY_SECONDS` (15 minutes). Each run takes about 15
@@ -2251,17 +2252,20 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
   about (encounter safety under 0.8 or a bad pull over 6) is not farmed
   while another passes. The choice looks in the objectives' own rankings
   first; outside depletion, when none of theirs passes, the safety
-  ranking's passing spots are next (in its order). An unrated spot (an
-  older analyzer, or before the encounter run for a new ranking is in)
+  ranking's passing spots are next (in its order). Until any rating is
+  known (an older analyzer, or right after a start) an unrated spot
   passes, so nothing changes until a rating arrives; a new ranking keeps
   the previous one's ratings by spot identity until its own encounter run
-  is in (`_carry_encounters`, one ranking only); a carried rating that run
-  does not replace lapses, and while merged runs keep failing it lapses at
-  the next re-ranking. A circuit whose spot is re-rated
+  succeeds (`_carry_encounters`; while merged runs fail or are cancelled
+  the ratings carry on); a carried rating that run does not replace
+  lapses. Once any rating is known (`FarmAnalyzer.ratings_known`, since
+  she started), an unrated spot no longer passes: it joins the fallback
+  below every rated warned spot. A circuit whose spot is re-rated
   deadly while nothing else is usable is left (`farm-spots-exhausted`), as
   a quarantined one is. When nothing passes
   anywhere, the warned spots whose encounter safety is at least 0.40 are
-  the fallback, the highest encounter safety first; then the kit-hazard
+  the fallback, the fewest recent failures (`recent_kit_failures`, as on
+  the funding farm) and then the highest encounter safety first; then the kit-hazard
   fallback, also without a deadly spot. A spot under 0.40
   (`ENCOUNTER_DEADLY_SAFETY`, the analyzer's own "deadly" band: an
   expected pull costs at least two thirds of her health) is never farmed,
@@ -2279,7 +2283,12 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
   funding farm had nothing. A replay of her state at 0 ranks 309: 96 with a
   known approach, danger under 71 and no encounter warning, 58 of them
   earning over 2,000 copper an hour (the Eld Woods and Strakewood
-  islands). Runs take longer (about 46 s instead of 18 s in the replay).
+  islands). Runs take longer: in the replay, one at a time, her melee
+  ranking and encounter runs took 50 and 58 s (live: 18 s for the
+  ranking), the Firestorm build's 273 and 275 s. So a new ranking waits up
+  to ten minutes (`ENCOUNTER_GRACE_SECONDS`) for a running encounter run
+  before it cancels it, instead of cancelling it at once: re-rankings at
+  most every ten minutes can no longer cancel every encounter run.
 - **The ranking rates the operator's caster build**
   (`FarmAnalyzer.ranking_profile`). While the operator fields the AoE or
   single-target build on every spot (`build_choices["*"]`) and she can
@@ -2301,11 +2310,14 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
   islands) rate 0.84 to 1.
 
 Accepted limits: the thresholds are the warning's, calibrated on one
-character and one zone. Spots are unrated, and pass, until an encounter
-run has rated them: after a restart (her heal samples are not persisted)
-or for a character without a landed heal spell no encounter run starts, so
-she may start towards a spot the rating then rules out; the next farm tick
-re-chooses, and a deadly one is left. A caster ranking profile that her
+character and one zone. Until the first encounter run since she started
+has rated a spot, unrated spots pass: after a restart (her heal samples
+are not persisted) or for a character without a landed heal spell no
+encounter run starts, so she may start towards a spot the rating then
+rules out; the next farm tick re-chooses, and a deadly one is left. While
+merged runs keep failing, carried ratings may be stale. A caster ranking
+profile is judged from her own state and the world graph's spell levels,
+so it applies from the first ranking after a restart. A caster ranking profile that her
 bar stops paying (depletion lowers her SP) switches the ranking back to her
 ordinary profile, a re-ranking at most every ten minutes. When every spot
 is deadly outside the funding farm she waits with the

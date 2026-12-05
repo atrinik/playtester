@@ -9653,10 +9653,26 @@ def _analyzer_farm_choice(
     # the fallback is the warned spots that are not deadly
     # (encounter_deadly), the highest encounter safety first; a deadly
     # spot is never farmed. The cure-funding farm applies the same verdict
-    # to the spots its own rules leave.
+    # to the spots its own rules leave. Once any rating is known (on a
+    # spot here, or from any merged encounter run since she started:
+    # FarmAnalyzer.ratings_known), an unrated spot no longer passes: it
+    # joins the fallback, below every rated warned spot, so a re-ranking's
+    # unrated permutations, or encounter runs that keep failing, never
+    # open the gate.
+    ratings_known = bool(getattr(analyzer, "ratings_known", False)) or any(
+        plan.encounter_rated(entry[2]) for entry in (*usable, *spare, *hazardous))
+
+    def passes(spot: dict) -> bool:
+        return plan.encounter_passes(spot) and (
+            plan.encounter_rated(spot) or not ratings_known)
+
+    def fallback_safety(spot: dict) -> float:
+        return (plan.encounter_safety(spot) if plan.encounter_rated(spot)
+                else plan.ENCOUNTER_DEADLY_SAFETY)
+
     gate_fallback = False
-    passing = ([entry for entry in usable if plan.encounter_passes(entry[2])] or
-               [entry for entry in spare if plan.encounter_passes(entry[2])])
+    passing = ([entry for entry in usable if passes(entry[2])] or
+               [entry for entry in spare if passes(entry[2])])
     if passing:
         usable = passing
     else:
@@ -9676,15 +9692,16 @@ def _analyzer_farm_choice(
         survivable = [entry for entry in hazardous
                       if not plan.encounter_deadly(entry[2])]
         usable = [min(survivable, key=lambda entry: (
-            not plan.encounter_passes(entry[2]),
+            not passes(entry[2]),
             plan.risky_spot(entry[2]),
             float(entry[2].get("danger", 0.0) or 0.0),
             -plan.approach_safety(entry[2]), order[id(entry)]))] if survivable else []
-    if funding:
-        failures = recent_kit_failures(client)
-        recent = {id(entry): sum(1 for maps in failures
-                                 if maps & {path for path, _ in entry[1]})
-                  for entry in usable}
+    # The funding farm, and the encounter fallback, put the spots with the
+    # fewest recent failures first (recent_kit_failures).
+    failures = recent_kit_failures(client) if funding or gate_fallback else []
+    recent = {id(entry): sum(1 for maps in failures
+                             if maps & {path for path, _ in entry[1]})
+              for entry in usable}
     # Travel from where she stands: among comparable spots (each tier's
     # measure at least FARM_COMPARABLE_SHARE of its first-ranked spot's),
     # fewest map transitions to the circuit's first map first (map_hops).
@@ -9733,9 +9750,11 @@ def _analyzer_farm_choice(
         overall = spot.get("safety_score")
         safety = (float(overall) if isinstance(overall, (int, float)) and
                   not isinstance(overall, bool) else plan.approach_safety(spot))
-        # On the encounter fallback (no spot passes), the highest
-        # encounter safety first.
-        encounter = -plan.encounter_safety(spot) if gate_fallback else 0.0
+        # On the encounter fallback (no spot passes), the fewest recent
+        # failures, then the highest encounter safety first (unrated just
+        # above deadly).
+        encounter = -fallback_safety(spot) if gate_fallback else 0.0
+        failed = recent[id(entry)] if gate_fallback else 0
         if funding:
             # The cure-funding farm wants the easiest spot, not the safety
             # view's order: its score is capped at 1, and the analyzer
@@ -9749,7 +9768,7 @@ def _analyzer_farm_choice(
         # ones go nearest first among comparable spots (travel), then by
         # rank.
         own = plan.spot_safety(spot) if risky else 0.0
-        return (encounter, position, risky, -safety if risky else 0.0, -own,
+        return (failed, encounter, position, risky, -safety if risky else 0.0, -own,
                 *((1, 0.0) if risky else travel(entry, position, risky)),
                 rank)
 

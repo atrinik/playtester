@@ -959,6 +959,14 @@ class FarmAnalyzer:
     # After a failure, retry no sooner than this.
     RETRY_SECONDS = 900.0
     TIMEOUT_SECONDS = 900.0
+    # A new ranking waits this long for a running encounter run before it
+    # cancels it (_cancel_encounters), so re-rankings at MIN_INTERVAL_SECONDS
+    # never cancel every encounter run, while a hung one holds the ranking
+    # up for at most this long. Live, a ranking run took 18 s with her
+    # melee profile; in a replay of her state with --min-xp-fraction 0
+    # (nice'd, one run at a time) her melee ranking and encounter runs took
+    # 50 and 58 s, the Firestorm build's 273 and 275 s (482 candidates).
+    ENCOUNTER_GRACE_SECONDS = 600.0
     # Results kept per objective. Raw rankings list every permutation of a
     # circuit: at Sera's level 36 profile the XP view holds 23 Underground
     # City circuits behind one dangerous entrance (and one unreachable spot)
@@ -1033,8 +1041,13 @@ class FarmAnalyzer:
         self._encounter_process: asyncio.subprocess.Process | None = None
         self.encounter_error = ""
         self._encounter_attempt_at = 0.0
+        # When the running encounter run (merged or per build) started.
+        self._encounter_started_at = 0.0
         self.encounter_profile: CombatProfile | None = None
         self.encounter_generation = -1
+        # Whether a merged encounter run has rated any spot since she
+        # started (the verdict then stops passing unrated spots).
+        self.ratings_known = False
         # Bumped each time a ranking run replaces the report.
         self.report_generation = 0
         # HP of her recent landed heal-spell casts (healing_rate).
@@ -1136,6 +1149,11 @@ class FarmAnalyzer:
         if profile is None or self.running:
             return False
         now = self.clock()
+        if (self.encounter_running and
+                now - self._encounter_started_at < self.ENCOUNTER_GRACE_SECONDS):
+            # A running encounter run finishes first (the verdict needs its
+            # ratings); only one past ENCOUNTER_GRACE_SECONDS is cancelled.
+            return False
         if now - self._last_attempt_at < self.MIN_INTERVAL_SECONDS and self.runs:
             return False
         if self.status == "failed":
@@ -1238,8 +1256,8 @@ class FarmAnalyzer:
         origin = self.approach_origin(client.state)
         if not self.due(profile, origin):
             return self._poll_encounters(client, ordinary)
-        # A new ranking would drop an encounter run's result anyway: stop it
-        # so the two never share her host's cores.
+        # A new ranking would drop an encounter run's result anyway: stop
+        # one past its grace (due) so the two never share her host's cores.
         self._cancel_encounters()
         self._last_attempt_at = self.clock()
         # Report the run as soon as it is scheduled, not when it first runs.
@@ -1261,7 +1279,7 @@ class FarmAnalyzer:
         """The profile the ranking run ranks for: while the operator has
         chosen a caster build for every spot (GameState.build_choices,
         builds.EVERY_SPOT; owner decision, 2026-12-05) and she can field
-        it (``fieldable_builds``), that build's own profile (build_profile:
+        it (ranking_build), that build's own profile (build_profile:
         its spell's damage, cost, her SP and regeneration, its pack and
         reach), so the spots she ranks are rated for the spell she fights
         with everywhere; otherwise, or while her numbers cannot describe
@@ -1274,21 +1292,32 @@ class FarmAnalyzer:
         15) rated 0.013 at best; ranked for the Firestorm build, the spots
         of level 11 to 25 it handles (Slime Tunnels, Strakewood and Eld
         Woods Island) rate 0.84 to 1."""
-        build = self.ranking_build(client)
+        build, spell = self.ranking_build(client)
         if not build:
             return ordinary
-        spell = dict(getattr(client, "fieldable_builds", None) or {})[build]
         return self._build_profile(client, build, spell, ordinary) or ordinary
 
-    def ranking_build(self, client) -> str:
-        """The caster build the operator fields on every spot and she can
-        field (ranking_profile), or ""."""
+    def ranking_build(self, client) -> tuple[str, str]:
+        """The caster build the operator fields on every spot and its
+        spell, when she can field it, else ("", ""). Judged from her own
+        state (builds.build_spell, with the spell levels of the world graph
+        on the client, ``world_graph``), not from the farm circuit's
+        ``fieldable_builds``, which only a running analyzer circuit keeps:
+        right after a restart the first ranking already rates the build.
+        Without a graph, the circuit's list."""
         from . import builds
 
-        choices = getattr(getattr(client, "state", None), "build_choices", None) or {}
+        state = getattr(client, "state", None)
+        choices = getattr(state, "build_choices", None) or {}
         build = choices.get(builds.EVERY_SPOT)
-        fieldable = dict(getattr(client, "fieldable_builds", None) or {})
-        return build if build in self.RANKED_BUILDS and build in fieldable else ""
+        if build not in self.RANKED_BUILDS:
+            return "", ""
+        levels = getattr(getattr(client, "world_graph", None), "spell_levels", None)
+        if callable(levels):
+            spell = builds.build_spell(build, state, levels())
+        else:
+            spell = dict(getattr(client, "fieldable_builds", None) or {}).get(build, "")
+        return (build, spell) if spell else ("", "")
 
     @property
     def encounter_running(self) -> bool:
@@ -1385,8 +1414,10 @@ class FarmAnalyzer:
         # (ranking_profile), the merged run rates the same build, so the
         # verdict judges the spots that ranking kept (its pack cap among
         # them), even before the circuit fields it.
-        current = (self.ranking_build(client) or
-                   str(getattr(client, "active_build", "") or "melee"))
+        ranked, spell = self.ranking_build(client)
+        if ranked:
+            builds[ranked] = spell
+        current = ranked or str(getattr(client, "active_build", "") or "melee")
         own = self._build_profile(client, current, builds.get(current, ""), profile)
         fielded = str(getattr(client, "active_build", "") or "melee")
         if own is None and current != fielded:
@@ -1409,6 +1440,7 @@ class FarmAnalyzer:
                  self.clock() - self._encounter_attempt_at >= self.RETRY_SECONDS)):
             self._encounter_attempt_at = self.clock()
             self.encounter_key = current
+            self._encounter_started_at = self.clock()
             self._encounter_task = asyncio.get_running_loop().create_task(
                 self._run_encounters(own, self.report_generation, key=current))
             return True
@@ -1423,6 +1455,7 @@ class FarmAnalyzer:
                 self.style_generation[build] = self.report_generation
                 continue
             self._style_attempt_at[build] = self.clock()
+            self._encounter_started_at = self.clock()
             self._encounter_task = asyncio.get_running_loop().create_task(
                 self._run_encounters(styled, self.report_generation, merge=False,
                                      key=build))
@@ -1458,6 +1491,10 @@ class FarmAnalyzer:
             if generation == self.report_generation and self.report is not None:
                 if merge:
                     self._merge_encounters(self.report, styled)
+                    # From now on an unrated spot no longer passes the
+                    # verdict (navigation._analyzer_farm_choice).
+                    self.ratings_known = self.ratings_known or any(
+                        encounter_rated(spot) for spot in self._spots(self.report))
                     self.encounter_profile = profile
                     self.encounter_generation = generation
                 ratings = self._rated(styled)
@@ -1548,8 +1585,10 @@ class FarmAnalyzer:
         did not rate stays unrated."""
         carried: dict[tuple, dict] = {}
         for spot in FarmAnalyzer._spots(previous):
-            # One hop: a rating carried itself is not carried again.
-            if encounter_rated(spot) and not spot.get("encounter_carried"):
+            # A carried rating carries on while merged runs fail or are
+            # cancelled; the first that succeeds lapses what it does not
+            # replace (_merge_encounters).
+            if encounter_rated(spot):
                 carried.setdefault(FarmAnalyzer.spot_key(spot), {
                     **{name: spot[name] for name in ENCOUNTER_FIELDS if name in spot},
                     "analyzer_schema_version": spot["analyzer_schema_version"]})

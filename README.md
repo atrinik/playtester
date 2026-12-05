@@ -898,7 +898,8 @@ it reads. During `web` and `autoplay`, a background task checks the character
 every 30 seconds. When the killing weapon school's level, the player doll's DAM,
 WC, weapon speed, movement speed, max HP, AC or protections change materially, or the last
 ranking is six hours old, it starts one `nice` analyzer process with
-`--ranking all --json --min-xp-fraction 0` (about 20 to 60 seconds) while
+`--ranking all --json --min-xp-fraction 0` (about a minute; several for a
+caster build's profile) while
 the bot keeps playing: the analyzer then scores spots below her level too,
 rather than hiding those whose XP per kill is under its default fraction.
 Runs are at least ten minutes apart, failures back off for fifteen minutes, and
@@ -927,7 +928,8 @@ her measured healing (`--healing-per-second`, below) and her displayed
 speed (`--character-speed`), and its encounter fields (`encounter_safety`,
 `expected_pack`, `worst_pack`, `encounter_reasons` and the rest) are copied
 onto the ranked spots with the same path and map paths. Her ranking never
-waits for it, and a ranking that falls due stops it first. It does not run until one heal has landed: with no healing
+waits for it, and a ranking that falls due waits up to ten minutes for it,
+then stops it. It does not run until one heal has landed: with no healing
 every pull would rate as unhealed. A new ranking, another style or a 15%
 change in her healing re-runs only the encounter run; a failed one keeps the
 ranking, shows on the Farming tab and is retried after 15 minutes. Each run
@@ -946,9 +948,11 @@ autoplay farms that circuit and the spot still warns.
 
 That warning is also the spot choice's verdict (COMBAT.md, "The encounter
 verdict"): autoplay, the cure-funding farm included, farms only spots it
-does not warn about (an unrated spot passes), from the objective's ranking,
-else from the safety ranking. When none passes anywhere, the warned spots
-whose encounter safety is 0.40 or more are the fallback, the safest first;
+does not warn about (an unrated spot passes only until any rating is
+known), from the objective's ranking, else from the safety ranking. When
+none passes anywhere, the warned spots whose encounter safety is 0.40 or
+more, then unrated ones, are the fallback, the fewest recent failures and
+then the safest first;
 a spot rated under 0.40 (the analyzer's "deadly") is never farmed, and with
 nothing else she waits.
 
