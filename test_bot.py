@@ -22824,11 +22824,16 @@ class FarmAnalyzerTests(unittest.TestCase):
             self.assertFalse(analyzer.running)
             self.assertEqual(analyzer.ranking("xp")[0]["name"], "grind")
             self.assertTrue(analyzer.snapshot("xp")["encounter_running"])
-            # A ranking that falls due stops it: the two never run at once,
-            # and nothing is attached to the new ranking.
+            # A ranking that falls due waits for it ENCOUNTER_GRACE_SECONDS
+            # (a slow run still rates her spots), then stops it: the two
+            # never run at once, and nothing is attached to the new ranking.
             hung, generation = analyzer._encounter_task, analyzer.report_generation
             analyzer._last_attempt_at -= analyzer.REFRESH_SECONDS
             analyzer.reported_at -= analyzer.REFRESH_SECONDS
+            self.assertFalse(analyzer.poll(client))
+            self.assertFalse(analyzer.running)
+            self.assertFalse(hung.done())
+            analyzer._encounter_started_at -= analyzer.ENCOUNTER_GRACE_SECONDS
             self.assertTrue(analyzer.poll(client))
             self.assertTrue(analyzer.running)
             await analyzer._task
@@ -22851,6 +22856,8 @@ class FarmAnalyzerTests(unittest.TestCase):
 
             analyzer._encounter_process = Unreaped()
             analyzer._encounter_task = asyncio.get_running_loop().create_task(asyncio.sleep(30))
+            analyzer._encounter_started_at = (analyzer.clock() -
+                                              analyzer.ENCOUNTER_GRACE_SECONDS)
             analyzer._last_attempt_at -= analyzer.REFRESH_SECONDS
             analyzer.reported_at -= analyzer.REFRESH_SECONDS
             self.assertTrue(analyzer.poll(client))
@@ -22963,6 +22970,48 @@ class FarmAnalyzerTests(unittest.TestCase):
         # Without a combat style the model did not rate the spot.
         self.assertFalse(encounter_rated(dict(
             encounter, analyzer_schema_version=2, encounter_applied=False)))
+
+    def test_carried_encounter_ratings_last_only_until_the_next_run(self):
+        from .farm_analyzer import FarmAnalyzer, encounter_passes, encounter_rated
+
+        def spot(name, **fields):
+            return {"path": "/" + name, "map_paths": ["maps/" + name], "name": name,
+                    "analyzer_schema_version": 2, "encounter_applied": False, **fields}
+
+        rated = dict(encounter_applied=True, encounter_safety=0.003, worst_pack=18.0,
+                     encounter_style="aoe-kite")
+        previous = {"rankings": {"xp": [spot("burnt", **rated), spot("quiet")]}}
+        report = {"rankings": {"xp": [spot("burnt"), spot("quiet"), spot("new")]}}
+        FarmAnalyzer._carry_encounters(previous, report)
+        burnt, quiet, new = report["rankings"]["xp"]
+        # Until the new ranking's encounter run is in, the old rating holds.
+        self.assertTrue(encounter_rated(burnt))
+        self.assertFalse(encounter_passes(burnt))
+        self.assertFalse(encounter_rated(quiet) or encounter_rated(new))
+        # A run that rates another spot but not this one: it lapses, unrated.
+        styled = {"schema_version": 2, "results": [
+            spot("quiet", encounter_applied=True, encounter_safety=0.9, worst_pack=3.0)]}
+        FarmAnalyzer._merge_encounters(report, styled)
+        self.assertFalse(encounter_rated(burnt))
+        self.assertNotIn("encounter_carried", burnt)
+        self.assertTrue(encounter_rated(quiet) and encounter_passes(quiet))
+        # A run that does rate it replaces the carried rating.
+        report = {"rankings": {"xp": [spot("burnt")]}}
+        FarmAnalyzer._carry_encounters(previous, report)
+        FarmAnalyzer._merge_encounters(report, {"schema_version": 2, "results": [
+            spot("burnt", encounter_applied=True, encounter_safety=0.85, worst_pack=4.0)]})
+        self.assertTrue(encounter_passes(report["rankings"]["xp"][0]))
+        # While merged runs fail (no merge), it carries on to the next
+        # ranking rather than leave the spot unrated.
+        middle = {"rankings": {"xp": [spot("burnt")]}}
+        FarmAnalyzer._carry_encounters(previous, middle)
+        third = {"rankings": {"xp": [spot("burnt")]}}
+        FarmAnalyzer._carry_encounters(middle, third)
+        self.assertTrue(encounter_rated(third["rankings"]["xp"][0]))
+        self.assertFalse(encounter_passes(third["rankings"]["xp"][0]))
+        # A schema-less run report lapses carried ratings too.
+        FarmAnalyzer._merge_encounters(middle, {"results": []})
+        self.assertFalse(encounter_rated(middle["rankings"]["xp"][0]))
 
     def test_encounter_ratings_attach_only_to_the_same_spot(self):
         from .farm_analyzer import FarmAnalyzer
@@ -23713,14 +23762,15 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
             encounter_reasons=[f"{name}: bad pull {worst:g}"])
         return spot
 
-    def test_spot_choice_is_unchanged_by_encounter_fields(self):
+    def test_spot_choice_respects_the_encounter_verdict(self):
         from .farm_analyzer import SeamExposure, encounter_warning, seam_adjusted
-        from .navigation import analyzer_farm_selection, seam_ranking
+        from .navigation import analyzer_farm_choice, analyzer_farm_selection, seam_ranking
 
-        # Owner decision, 2026-11-25: keep the XP choice, warn only. Live,
-        # she died on world_16_74 (8 treants, a bear and a deer on 24x24),
-        # rated direct pack 1 and safety 1.0; the encounter model rates its
-        # bad pull 9 and the spot 0.79. She still farms what main would.
+        # Owner decision, 2026-12-05 (replacing warn only, 2026-11-25):
+        # she farms only spots the encounter model does not warn about.
+        # Live, she died on world_16_74 (8 treants, a bear and a deer on
+        # 24x24), rated direct pack 1 and safety 1.0; the encounter model
+        # rates its bad pull 9 and the spot 0.79.
         graph = built_graph()
         dense = self.encounter_spot("Dense", self.TREES, worst=9.0, safety=0.79,
                                     xp=2.1e6, expected=1.7)
@@ -23735,14 +23785,104 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
 
         for kit in (self.kit(max_health=333), self.kit(max_health=333, max_aggro_pack=2),
                     self.kit(max_health=333, max_aggro_pack=1)):
-            picks = []
-            for spots in ([dense, sparse], [bare(dense), bare(sparse)]):
-                client = self.client({"xp": spots})
-                client.farm_analyzer.profile = kit
-                picks.append((analyzer_farm_selection(client, graph)[1]["name"],
-                              [spot["name"] for spot in seam_ranking(client, graph, "xp")]))
-            self.assertEqual(picks[0], picks[1], kit)
-            self.assertEqual(picks[0][0], "Dense")
+            client = self.client({"xp": [dense, sparse]})
+            client.farm_analyzer.profile = kit
+            # The ranking's order is the analyzer's; the choice passes it.
+            self.assertEqual([spot["name"] for spot in seam_ranking(client, graph, "xp")],
+                             ["Dense", "Sparse"])
+            self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Sparse")
+            # Unrated (an older analyzer, or before the encounter run), the
+            # ranking applies as before.
+            client = self.client({"xp": [bare(dense), bare(sparse)]})
+            client.farm_analyzer.profile = kit
+            self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Dense")
+        # Live, 2 to 5 December 2026: the Burnt Forest circuits, rated 0.003
+        # with a bad pull of 18, ranked first in every view but safety's
+        # deeper list, and she died to their packs about ten times. A spot
+        # only the safety view holds that passes is farmed instead.
+        burnt = self.encounter_spot("Burnt Forest circuit", self.TREES, worst=18.0,
+                                    safety=0.003, xp=5.9e6, expected=7.0)
+        quiet = self.encounter_spot("Quiet", self.UPPER, worst=4.0, safety=1.0,
+                                    xp=0.4e6)
+        client = self.client({"xp": [burnt], "safety": [burnt, quiet]})
+        choice = analyzer_farm_choice(client, graph, search=False)
+        self.assertEqual((choice[0], choice[2]["name"]), ("safety", "Quiet"))
+        # None passes anywhere: a warned spot that is not deadly, the
+        # highest encounter safety first, whatever its rank.
+        hard = self.encounter_spot("Hard", self.POCKET, worst=7.0, safety=0.55, xp=1e6)
+        fair = self.encounter_spot("Fair", self.UPPER, worst=8.0, safety=0.70, xp=0.8e6)
+        client = self.client({"xp": [burnt, hard, fair], "safety": [burnt, hard]})
+        self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Fair")
+        # A deadly spot is never farmed: with nothing else she waits.
+        client = self.client({"xp": [burnt], "safety": [burnt]})
+        self.assertIsNone(analyzer_farm_selection(client, graph))
+        # Nor as the kit-hazard fallback, which keeps the survivable ones.
+        with patch("atrinik_bot.navigation.kit_hazardous_spot", lambda *args: True):
+            self.assertIsNone(analyzer_farm_selection(client, graph))
+            client = self.client({"xp": [burnt, hard]})
+            self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Hard")
+        # Once any rating is known, an unrated spot no longer passes: a
+        # re-ranking's unrated permutation never beats a rated spot...
+        permutation = dict(bare(burnt), name="Burnt permutation", path="permutation")
+        client = self.client({"xp": [permutation, sparse]})
+        self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Sparse")
+        client = self.client({"xp": [permutation, fair]})
+        self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Fair")
+        # ...nor, once a merged run has rated anything, do spots left all
+        # unrated (encounter runs failing) open the gate: they are the
+        # fallback, and she still farms rather than idles.
+        kit = self.kit(max_health=333)
+        failed_once = {bare(sparse)["path"]: {
+            "maps": [self.POCKET],
+            "kit_failures": [{"time": time.time() - 60, "cause": "pack",
+                              "map": self.POCKET, "kit": kit.describe()}]}}
+        for known, expected in ((False, "Sparse"), (True, "Dense")):
+            client = self.client({"xp": [bare(sparse), bare(dense)]})
+            client.farm_analyzer.profile = kit
+            client.state.farm_adaptations = failed_once
+            client.farm_analyzer.ratings_known = known
+            # Unknown: both pass, in rank order. Known: both are the
+            # fallback, where Sparse's recent failure puts Dense first.
+            self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"],
+                             expected, known)
+        # The fallback takes the spot with the fewest recent failures first:
+        # Fair, though safer, failed her twice today (under the kit hazard).
+        client = self.client({"xp": [burnt, hard, fair]})
+        kit = self.kit(max_health=333)
+        client.farm_analyzer.profile = kit
+        client.state.farm_adaptations = {fair["path"]: {
+            "maps": [self.UPPER],
+            "kit_failures": [{"time": time.time() - 60, "cause": "pack",
+                              "map": self.UPPER, "kit": kit.describe()}] * 2}}
+        self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Hard")
+        # Every objective spot hazardous for her kit: the safety view's
+        # passing spot comes before the kit-hazard fallback.
+        with patch("atrinik_bot.navigation.kit_hazardous_spot",
+                   lambda client, spot, legs, graph=None: spot["name"] == "Fair"):
+            client = self.client({"xp": [fair], "safety": [fair, quiet]})
+            self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Quiet")
+        # A circuit picked while unrated and then rated deadly is left when
+        # nothing else is usable, as a quarantined one is.
+        client = self.client({"xp": [burnt]})
+        circuit = self.circuit(client, bare(burnt))
+        self.assertTrue(circuit._upgrade_progression(client, circuit.child.task))
+        self.assertEqual(circuit.status, TaskStatus.COMPLETE)
+        self.assertIn("rated deadly", [entry["detail"] for entry in client.decision_history
+                                       if entry["action"] == "farm-spots-exhausted"][-1])
+        # Unrated, she keeps it, though nothing else is usable.
+        elsewhere = self.encounter_spot("Elsewhere", self.POCKET, worst=18.0,
+                                        safety=0.003, xp=5.9e6)
+        client = self.client({"xp": [elsewhere]})
+        circuit = self.circuit(client, bare(burnt))
+        self.assertIsNone(analyzer_farm_selection(client, graph))
+        self.assertFalse(circuit._upgrade_progression(client, circuit.child.task))
+        self.assertNotEqual(circuit.status, TaskStatus.COMPLETE)
+        # Every spot hazardous for her kit: the fallback takes one that
+        # passes over a warned one, though more dangerous.
+        safe_but_dangerous = dict(quiet, danger=200.0)
+        with patch("atrinik_bot.navigation.kit_hazardous_spot", lambda *args: True):
+            client = self.client({"xp": [fair, safe_but_dangerous]})
+            self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Quiet")
         # Seam exposure folds in as before, encounter fields or not.
         exposure = SeamExposure(5, 3, 1, ("/x",))
         profile = self.kit(max_health=333)
@@ -23750,7 +23890,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         without = seam_adjusted(bare(dense), exposure, profile)
         self.assertEqual(bare(with_fields), without)
         self.assertLess(without["spot_safety_score"], 1.0)
-        # It is only warned about.
+        # The verdict is the warning.
         self.assertTrue(encounter_warning(dense))
         self.assertEqual(encounter_warning(sparse), "")
 
@@ -28112,6 +28252,67 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(alerts[0]["level"], "critical")
         self.assertIn("no farm spot is usable yet", alerts[0]["text"])
         self.assertTrue(waiting)
+
+    def test_the_funding_farm_funds_the_cure_where_she_survives(self):
+        # Live, 2026-12-04 20:01 (level 41, 362 health): depletion 7, the
+        # cure 31s 90c against her 12s 40c and nothing to sell, so a
+        # cure-funding farm started, and she waited 13 hours ("no farm spot
+        # is usable yet"). The analyzer (--min-xp-fraction 0.35) ranked 15
+        # spots for her slash weapon: Burnt Forest maps her kit had failed
+        # on (encounter safety 0.003, bad pull 18) and spots behind an
+        # unmodelled approach (Hemlock Cave). Scored at 0 it also ranks the
+        # lower-level spots below her, and she funds the cure on the safest.
+        from .farm_analyzer import FarmAnalyzer
+        from .navigation import (CURE_FUNDING_FARM_DEATHS, analyzer_farm_choice,
+                                 start_cure_funding_farm)
+
+        command = FarmAnalyzer(Path("a"), Path("c"), Path("s")).command(
+            AnalyzerFarmSelectionTests.kit())
+        self.assertEqual(command[command.index("--min-xp-fraction") + 1], "0")
+        client, _ = self.client(depletion=7, bank=1_240)
+        client.state.stats.update(hp=362, maxhp=362)
+        spot = AnalyzerFarmSelectionTests.encounter_spot
+        burnt = spot("Burnt Forest circuit", "/shattered_islands/world_18_73",
+                     worst=18.0, safety=0.003, xp=5.9e6, expected=7.0)
+        burnt.update(danger=102.4)
+        hemlock = spot("Hemlock Cave", "/shattered_islands/world_17_76",
+                       worst=10.0, safety=0.013, xp=3.2e6)
+        hemlock.update(danger=102.1, approach_status="unreachable",
+                       approach_unknown=True, approach_safety_score=0.5,
+                       safety_score=0.5)
+        eld = spot("Eld Woods Island", "/shattered_islands/world_14_78",
+                   worst=3.0, safety=1.0, xp=0.0)
+        eld.update(danger=1.0, money_hour=2046.0)
+        start_cure_funding_farm(client, "short")
+        graph = built_graph()
+
+        def choice(*ranked):
+            client.farm_analyzer = StubAnalyzer({"xp": list(ranked),
+                                                 "safety": list(ranked)})
+            picked = analyzer_farm_choice(client, graph, search=False)
+            return picked and picked[2]["name"]
+
+        with patch("atrinik_bot.navigation.kit_hazardous_spot",
+                   lambda client, spot, legs, graph=None:
+                   spot["name"].startswith("Burnt")):
+            # Her live ranking: nothing she survives, so she waits.
+            self.assertIsNone(choice(burnt, hemlock))
+            # With the lower-level spots ranked, the one that passes.
+            self.assertEqual(choice(burnt, hemlock, eld), "Eld Woods Island")
+        # No spot passes: the safest warned one that is not deadly funds it
+        # (here the Burnt Forest is no kit hazard: its own verdict counts).
+        fair = spot("Fair", "/shattered_islands/world_14_79", worst=8.0,
+                    safety=0.70, xp=1e6)
+        fair.update(danger=30.0)
+        hard = spot("Hard", "/shattered_islands/world_14_77", worst=7.0,
+                    safety=0.45, xp=1e6)
+        hard.update(danger=20.0)
+        self.assertEqual(choice(burnt, hard, fair), "Fair")
+        self.assertEqual(choice(burnt, eld, fair), "Eld Woods Island")
+        # A deadly spot never funds it, even the only one; she waits.
+        self.assertIsNone(choice(burnt))
+        # Deaths while funding still stop it at three.
+        self.assertEqual(CURE_FUNDING_FARM_DEATHS, 3)
 
     def test_deaths_while_funding_back_off_to_parking(self):
         from .navigation import (CURE_FUNDING_FARM_BACKOFF,
@@ -43691,6 +43892,128 @@ class BuildPerSpotTests(unittest.TestCase):
             self.assertTrue(analyzer.poll(client))
             await analyzer._encounter_task
             self.assertNotIn("single", analyzer.style_errors)
+            await analyzer.close()
+            for cleanup, args, kwargs in reversed(helper._cleanups):
+                cleanup(*args, **kwargs)
+
+        asyncio.run(scenario())
+
+    def test_the_ranking_rates_the_caster_build_chosen_for_every_spot(self):
+        # Live, 2026-12-05: the operator set every spot to the AoE build
+        # (Firestorm, 82 SP, Wizardry 15), yet the Farming tab's profile
+        # read melee, spell damage 0, max mana 0, mana cost 0: the ranking
+        # rated her slash weapon, so it ranked only level 39 to 46 spots,
+        # which her Firestorm's encounter runs rated 0.013 at best.
+        from .farm_analyzer import combat_profile
+
+        helper = FarmAnalyzerTests()
+        helper._cleanups = []
+        analyzer = helper.analyzer()
+        include = analyzer.server_root / "include"
+        include.mkdir(parents=True)
+        (include / "spellist.h").write_text(SPELLIST_ROWS)
+        client = helper.client(level=40)
+        state = client.state
+        state.player_tag = 7
+        state.stats.update(regen_sp=1.4, maxsp=82, pow=12)
+        state.place_item(Item(tag=12, name="wizardry spells", item_type=c.TYPE_SKILL,
+                              extra={"level": 15}), 7)
+        state.place_item(Item(tag=13, name="firestorm", item_type=c.TYPE_SPELL,
+                              extra={"cost": 13}), 7)
+        state.place_item(Item(tag=14, name="minor healing", item_type=c.TYPE_SPELL,
+                              extra={"cost": 4}), 7)
+        analyzer.heal_samples = [12]
+        ordinary = combat_profile(client, heal=12.0)
+        self.assertEqual(ordinary.combat_style, "melee")
+        client.fieldable_builds = {"melee": "", "aoe": "firestorm"}
+        # Auto, melee, or a caster for one spot only: her ordinary profile.
+        for choices in ({}, {"*": "auto"}, {"*": "melee"}, {"/spot": "aoe"}):
+            state.build_choices = choices
+            self.assertEqual(analyzer.ranking_profile(client, ordinary), ordinary)
+        # A caster build for every spot: that build's own profile, from her
+        # sampled hits (else the server formula's estimate).
+        state.build_choices = {"*": "aoe"}
+        aoe = analyzer.ranking_profile(client, ordinary)
+        self.assertEqual((aoe.skill, aoe.skill_level, aoe.spell_damage,
+                          aoe.damage_estimated), ("wizardry spells", 15, 12.0, True))
+        analyzer.samples_by_spell["firestorm"] = [11, 11, 13, 11]
+        analyzer.attack_by_spell["firestorm"] = "fire"
+        aoe = analyzer.ranking_profile(client, ordinary)
+        self.assertEqual((aoe.spell_damage, aoe.mana_cost, aoe.max_mana, aoe.mana_regen,
+                          aoe.spell_attack, aoe.combat_style, aoe.max_aggro_pack,
+                          aoe.aoe_radius),
+                         (11.0, 13, 70, 1.4, "fire", "aoe-kite", 6, 3))
+        # One she cannot field (or whose numbers do not describe it): hers.
+        client.fieldable_builds = {"melee": ""}
+        self.assertEqual(analyzer.ranking_profile(client, ordinary), ordinary)
+        # After a restart no farm circuit has listed her builds yet: her own
+        # state and the world graph's spell levels say she can field it, so
+        # the first ranking already rates it.
+        from types import SimpleNamespace
+        del client.fieldable_builds
+        client.world_graph = SimpleNamespace(spell_levels=lambda: {"firestorm": 16})
+        self.assertEqual(analyzer.ranking_build(client), ("", ""))
+        client.world_graph = SimpleNamespace(spell_levels=lambda: {"firestorm": 15})
+        self.assertEqual(analyzer.ranking_build(client), ("aoe", "firestorm"))
+        self.assertEqual(analyzer.ranking_profile(client, ordinary).combat_style,
+                         "aoe-kite")
+        # A circuit that lists her builds without it (an explicit circuit
+        # lists none) is not ranked for it.
+        client.fieldable_builds = {}
+        self.assertEqual(analyzer.ranking_build(client), ("", ""))
+        # The farm circuit lists the builds the other encounter runs rate.
+        client.fieldable_builds = {"melee": "", "aoe": "firestorm"}
+
+        async def scenario():
+            # The ranking run ranks for the Firestorm build...
+            self.assertTrue(analyzer.poll(client))
+            await analyzer._task
+            args = analyzer.report["args"]
+            self.assertEqual(args[0], "15")
+            self.assertEqual(args[args.index("--damage-per-attack") + 1], "11")
+            self.assertEqual(args[args.index("--mana-cost") + 1], "13")
+            self.assertEqual(args[args.index("--max-mana") + 1], "70")
+            self.assertEqual(args[args.index("--attack-type") + 1], "fire")
+            self.assertEqual(args[args.index("--aoe-radius") + 1], "3")
+            self.assertEqual(args[args.index("--max-aggro-pack") + 1], "6")
+            self.assertNotIn("--melee-damage", args)
+            self.assertNotIn("--combat-style", args)
+            # ...and the dashboard shows it.
+            shown = analyzer.snapshot("xp")["profile"]
+            self.assertEqual((shown["combat_style"], shown["spell_damage"],
+                              shown["max_mana"], shown["mana_cost"],
+                              shown["spell_attack"]), ("aoe-kite", 11.0, 70, 13, "fire"))
+            # The merged (verdict) run rates the same build, even before
+            # any circuit has listed her builds (right after a restart).
+            client.active_build = "melee"
+            del client.fieldable_builds
+            self.assertFalse(analyzer.ratings_known)
+            self.assertTrue(analyzer.poll(client))
+            await analyzer._encounter_task
+            self.assertEqual(analyzer.encounter_key, "aoe")
+            self.assertEqual(analyzer.ranking("xp")[0]["encounter_style"], "aoe-kite")
+            self.assertEqual(analyzer.encounter_profile.combat_style, "aoe-kite")
+            self.assertEqual(analyzer.encounter_profile.spell_damage, 11.0)
+            # A merged run that rated spots: unrated ones no longer pass.
+            self.assertTrue(analyzer.ratings_known)
+            client.fieldable_builds = {"melee": "", "aoe": "firestorm"}
+            # The other builds are rated from her ordinary profile.
+            self.assertTrue(analyzer.poll(client))
+            await analyzer._encounter_task
+            self.assertEqual(analyzer.spot_ratings(analyzer.ranking("xp")[0])
+                             ["melee"]["encounter_style"], "melee")
+            # Back on auto, her ordinary profile re-ranks; the earlier
+            # ratings stay on its spots until its own encounter run.
+            state.build_choices = {}
+            analyzer._last_attempt_at -= analyzer.MIN_INTERVAL_SECONDS
+            self.assertTrue(analyzer.poll(client))
+            await analyzer._task
+            self.assertIn("--melee-damage", analyzer.report["args"])
+            self.assertEqual(analyzer.profile.combat_style, "melee")
+            self.assertEqual(analyzer.ranking("xp")[0]["encounter_style"], "aoe-kite")
+            self.assertTrue(analyzer.poll(client))
+            await analyzer._encounter_task
+            self.assertEqual(analyzer.ranking("xp")[0]["encounter_style"], "melee")
             await analyzer.close()
             for cleanup, args, kwargs in reversed(helper._cleanups):
                 cleanup(*args, **kwargs)

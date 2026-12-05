@@ -4,7 +4,7 @@ Raised for repeated deaths, starvation, an idle character that cannot reach
 food, a character that is stuck while autoplay runs, a lost connection, a
 task engine whose steps keep failing, and an event loop that stalled. Autoplay adds its own while farming
 is unsafe, and its non-blocking recall note (AutoplayTask.recovery_alerts),
-and a warn-only note while the farm spot it farms rates dangerous by the
+and a warning note while the farm spot it farms rates dangerous by the
 analyzer's encounter model (``farm_encounter``).
 The client keeps a ``ProgressWatch`` current; the dashboard serves the active
 alerts on every live poll.
@@ -135,7 +135,7 @@ def active(state: Any, decisions: Iterable[dict], watch: ProgressWatch, *,
     itself (cure-unfunded and the like), so no stuck alert; a stalled
     errand still raises one. ``farm_encounter``: the encounter warning for
     the circuit autoplay farms now (farm_analyzer.encounter_warning, kept
-    by FarmCircuitTask._note_encounter), "" for none; warn only.
+    by FarmCircuitTask._note_encounter), "" for none; it never blocks.
     """
     now = time.time() if now is None else now
     alerts: list[dict[str, str]] = []
@@ -187,7 +187,8 @@ def active(state: Any, decisions: Iterable[dict], watch: ProgressWatch, *,
         if not waiting_explained and now - since >= STUCK_SECONDS:
             alerts.append({"id": "stuck", "level": "warn",
                            "text": f"No XP or movement for {int((now - since) // 60)} min"})
-        # Warn only (owner decision, 2026-11-25): the pick stands.
+        # Since 2026-12-05 a warned spot is farmed only as the fallback
+        # when none passes (navigation._analyzer_farm_choice); it warns.
         if farm_encounter:
             alerts.append({"id": "farm-encounter", "level": "warn",
                            "text": "Farm spot rated dangerous by the encounter model: "
