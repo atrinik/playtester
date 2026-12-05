@@ -2050,7 +2050,8 @@ unchanged.
   dropped. A failed encounter run is logged, shown on the Farming tab
   and retried after `RETRY_SECONDS` (15 minutes). Each run takes about 15
   to 30 seconds.
-- **Warn only.** `farm-spot-selected` stays as on main. The farm circuit
+- **Warnings** (warn only until 2026-12-05; since then also the spot
+  choice's verdict, below). The farm circuit
   (`FarmCircuitTask._note_encounter`) records a `farm-spot-encounter`
   decision with the style, encounter safety, expected and bad pull's packs
   and the first three `encounter_reasons` whenever that rating changes: for
@@ -2166,14 +2167,14 @@ gap says so.
   for a spot clears its own choice); it applies at once. On auto, the
   analyzer rates her spot for every build she can field with that build's
   own profile (`farm_analyzer.build_profile`, `FarmAnalyzer.style_ratings`
-  by build: after the warn-only run of the build she fields, one run per
+  by build: after the merged run of the build she fields, one run per
   other build, once per ranking, kept apart from the ranking). A build
   whose profile her real numbers cannot give (a spell never sampled, a
   launcher not examined, a bar that cannot pay the spell beyond the
   healing reserve) is not rated, even while she fields it (its warn-only
   run then uses her ordinary profile, kept as melee's), and only a rating
   `encounter_rated` accepts counts. Fielding another build re-runs the
-  warn-only run for it. She fields the safest: a build without an encounter
+  merged run for it. She fields the safest: a build without an encounter
   warning before one with, then the most XP; among warned builds the
   highest encounter safety. She keeps the build she fields unless another
   is safer (hers warns and the other does not, or both warn and it is
@@ -2252,7 +2253,11 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
   first; outside depletion, when none of theirs passes, the safety
   ranking's passing spots are next (in its order). An unrated spot (an
   older analyzer, or before the encounter run for a new ranking is in)
-  passes, so nothing changes until a rating arrives. When nothing passes
+  passes, so nothing changes until a rating arrives; a new ranking keeps
+  the previous one's ratings by spot identity until its own encounter run
+  replaces them (`_carry_encounters`). A circuit whose spot is re-rated
+  deadly while nothing else is usable is left (`farm-spots-exhausted`), as
+  a quarantined one is. When nothing passes
   anywhere, the warned spots whose encounter safety is at least 0.40 are
   the fallback, the highest encounter safety first; then the kit-hazard
   fallback, also without a deadly spot. A spot under 0.40
@@ -2282,7 +2287,9 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
   shows it. Before, the ranking always rated her weapon: the tab read
   "melee", spell damage 0, max mana 0. Auto, a melee or bow choice, a
   per-spot choice or a build she cannot field keep her ordinary profile.
-  The encounter runs still derive every build from her ordinary profile.
+  The merged (verdict) encounter run then rates that same build, even
+  before the circuit fields it; the per-build runs still derive every
+  build from her ordinary profile.
   This is not why the Burnt Forest rated near zero: its merged rating was
   already the Firestorm build's (`encounter_style` "aoe-kite"). Firestorm
   at Wizardry 15 hits for about 11 (estimate 12) on a 13 SP cast, five
@@ -2292,10 +2299,16 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
   islands) rate 0.84 to 1.
 
 Accepted limits: the thresholds are the warning's, calibrated on one
-character and one zone; a new ranking's spots are unrated until its
-encounter run is in (about half a minute), so she may start towards a spot
-the rating then rules out, and the next farm tick re-chooses. The farm
-score's shadow (`farm_shadow_snapshot`) does not apply the verdict.
+character and one zone. Spots are unrated, and pass, until an encounter
+run has rated them: after a restart (her heal samples are not persisted)
+or for a character without a landed heal spell no encounter run starts, so
+she may start towards a spot the rating then rules out; the next farm tick
+re-chooses, and a deadly one is left. A caster ranking profile that her
+bar stops paying (depletion lowers her SP) switches the ranking back to her
+ordinary profile, a re-ranking at most every ten minutes. When every spot
+is deadly outside the funding farm she waits with the
+`awaiting-farm-ranking` decision and no dedicated alert. The farm score's
+shadow (`farm_shadow_snapshot`) does not apply the verdict.
 
 ## Packs on a walk: cornered and outclassed (2026-11-24)
 

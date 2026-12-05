@@ -1026,7 +1026,7 @@ class FarmAnalyzer:
         self.spell_samples: list[int] = []
         self.spell_attack = ""
         self.spell_name = ""
-        # The encounter run (warn only): its task and process, why it last
+        # The merged encounter run: its task and process, why it last
         # failed ("" when it did not), when it last started, the profile it
         # rated and the ranking (report_generation) it was merged into.
         self._encounter_task: asyncio.Task | None = None
@@ -1056,12 +1056,12 @@ class FarmAnalyzer:
         # circuit keeps the builds and their spells on the client as
         # ``fieldable_builds``, and the one she fields as ``active_build``):
         # build -> spot_key -> encounter fields and xp_hour. Only the run of
-        # the build she fields is merged into the ranking (warn only); the
+        # the build she fields is merged into the ranking (the verdict); the
         # others feed the build choice (builds.choose). A build whose
         # profile her real numbers cannot describe is not rated. Per build:
         # the ranking it rated, when it last started and why it last failed.
         self.style_ratings: dict[str, dict[tuple, dict]] = {}
-        # The build the merged (warn-only) encounter run last rated for:
+        # The build the merged encounter run last rated for:
         # another build she fields re-runs it.
         self.encounter_key = "melee"
         self.style_generation: dict[str, int] = {}
@@ -1274,21 +1274,28 @@ class FarmAnalyzer:
         15) rated 0.013 at best; ranked for the Firestorm build, the spots
         of level 11 to 25 it handles (Slime Tunnels, Strakewood and Eld
         Woods Island) rate 0.84 to 1."""
+        build = self.ranking_build(client)
+        if not build:
+            return ordinary
+        spell = dict(getattr(client, "fieldable_builds", None) or {})[build]
+        return self._build_profile(client, build, spell, ordinary) or ordinary
+
+    def ranking_build(self, client) -> str:
+        """The caster build the operator fields on every spot and she can
+        field (ranking_profile), or ""."""
         from . import builds
 
         choices = getattr(getattr(client, "state", None), "build_choices", None) or {}
         build = choices.get(builds.EVERY_SPOT)
         fieldable = dict(getattr(client, "fieldable_builds", None) or {})
-        if build not in self.RANKED_BUILDS or build not in fieldable:
-            return ordinary
-        return self._build_profile(client, build, fieldable[build], ordinary) or ordinary
+        return build if build in self.RANKED_BUILDS and build in fieldable else ""
 
     @property
     def encounter_running(self) -> bool:
         return self._encounter_task is not None and not self._encounter_task.done()
 
     def encounter_due(self, profile: CombatProfile | None) -> bool:
-        """Whether the warn-only encounter run should rate the current
+        """Whether the merged encounter run should rate the current
         ranking: never while either run is running, for a profile without a
         style, or before one heal has landed (healing_per_second 0 would
         rate every pull as unhealed and warn about nearly every spot). Then
@@ -1370,11 +1377,16 @@ class FarmAnalyzer:
                              spell_table(str(self.server_root)))
 
     def _poll_encounters(self, client, profile: CombatProfile) -> bool:
-        """The encounter run of the build she fields (merged, warn only;
+        """The encounter run of the build she fields (merged, the verdict;
         her ordinary profile while that build's cannot be derived), then one
         per other build she can field."""
         builds = dict(getattr(client, "fieldable_builds", None) or {})
-        current = str(getattr(client, "active_build", "") or "melee")
+        # While the ranking rates the operator's every-spot caster build
+        # (ranking_profile), the merged run rates the same build, so the
+        # verdict judges the spots that ranking kept (its pack cap among
+        # them), even before the circuit fields it.
+        current = (self.ranking_build(client) or
+                   str(getattr(client, "active_build", "") or "melee"))
         own = self._build_profile(client, current, builds.get(current, ""), profile)
         if own is None:
             # Her numbers cannot describe the build she fields yet: its
@@ -1427,7 +1439,7 @@ class FarmAnalyzer:
                 with contextlib.suppress(ProcessLookupError):
                     self._encounter_process.kill()
             raise
-        except Exception as error:  # Warn only: the ranking stands.
+        except Exception as error:  # The ranking stands, unrated or carried.
             if merge:
                 self.encounter_error = str(error)
             self.style_errors[style] = str(error)
@@ -1510,6 +1522,27 @@ class FarmAnalyzer:
             fields = found.get(FarmAnalyzer.spot_key(spot))
             if fields:
                 spot.update(fields, analyzer_schema_version=version)
+        return report
+
+    @staticmethod
+    def _carry_encounters(previous: dict, report: dict) -> dict:
+        """Copy the previous ranking's merged encounter ratings onto the
+        new ranking's spots of the same identity until the new encounter
+        run replaces them, so the spot choice's verdict (encounter_passes)
+        does not lapse at every re-ranking. A spot the previous ranking
+        did not rate stays unrated."""
+        carried: dict[tuple, dict] = {}
+        for spot in FarmAnalyzer._spots(previous):
+            if encounter_rated(spot):
+                carried.setdefault(FarmAnalyzer.spot_key(spot), {
+                    **{name: spot[name] for name in ENCOUNTER_FIELDS if name in spot},
+                    "analyzer_schema_version": spot["analyzer_schema_version"]})
+        if not carried:
+            return report
+        for spot in FarmAnalyzer._spots(report):
+            fields = carried.get(FarmAnalyzer.spot_key(spot))
+            if fields and not encounter_rated(spot):
+                spot.update(fields)
         return report
 
     @staticmethod
@@ -1635,6 +1668,8 @@ class FarmAnalyzer:
             self.error = str(error)
             log.warning("farming analyzer failed: %s", error)
         else:
+            if self.report is not None:
+                self._carry_encounters(self.report, report)
             self.report = report
             self.report_generation += 1
             self.profile = profile

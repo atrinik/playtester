@@ -23656,6 +23656,25 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
             self.assertIsNone(analyzer_farm_selection(client, graph))
             client = self.client({"xp": [burnt, hard]})
             self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Hard")
+        # Every objective spot hazardous for her kit: the safety view's
+        # passing spot comes before the kit-hazard fallback.
+        with patch("atrinik_bot.navigation.kit_hazardous_spot",
+                   lambda client, spot, legs, graph=None: spot["name"] == "Fair"):
+            client = self.client({"xp": [fair], "safety": [fair, quiet]})
+            self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Quiet")
+        # A circuit picked while unrated and then rated deadly is left when
+        # nothing else is usable, as a quarantined one is.
+        client = self.client({"xp": [burnt]})
+        circuit = self.circuit(client, bare(burnt))
+        self.assertTrue(circuit._upgrade_progression(client, circuit.child.task))
+        self.assertEqual(circuit.status, TaskStatus.COMPLETE)
+        self.assertIn("rated deadly", [entry["detail"] for entry in client.decision_history
+                                       if entry["action"] == "farm-spots-exhausted"][-1])
+        # Unrated, she keeps it.
+        client = self.client({"xp": [bare(burnt)]})
+        circuit = self.circuit(client, bare(burnt))
+        self.assertFalse(circuit._upgrade_progression(client, circuit.child.task))
+        self.assertNotEqual(circuit.status, TaskStatus.COMPLETE)
         # Seam exposure folds in as before, encounter fields or not.
         exposure = SeamExposure(5, 3, 1, ("/x",))
         profile = self.kit(max_health=333)
@@ -28039,9 +28058,9 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         from .navigation import (CURE_FUNDING_FARM_DEATHS, analyzer_farm_choice,
                                  start_cure_funding_farm)
 
-        self.assertIn("--min-xp-fraction", FarmAnalyzer(
-            Path("a"), Path("c"), Path("s")).command(
-                AnalyzerFarmSelectionTests.kit()))
+        command = FarmAnalyzer(Path("a"), Path("c"), Path("s")).command(
+            AnalyzerFarmSelectionTests.kit())
+        self.assertEqual(command[command.index("--min-xp-fraction") + 1], "0")
         client, _ = self.client(depletion=7, bank=1_240)
         client.state.stats.update(hp=362, maxhp=362)
         spot = AnalyzerFarmSelectionTests.encounter_spot
@@ -43740,20 +43759,30 @@ class BuildPerSpotTests(unittest.TestCase):
             self.assertEqual((shown["combat_style"], shown["spell_damage"],
                               shown["max_mana"], shown["mana_cost"],
                               shown["spell_attack"]), ("aoe-kite", 11.0, 70, 13, "fire"))
-            # The encounter runs still derive each build from her ordinary
-            # profile: the build she fields, melee here, rates as melee.
+            # The merged (verdict) run rates the same build, even before
+            # the circuit fields it.
             client.active_build = "melee"
             self.assertTrue(analyzer.poll(client))
             await analyzer._encounter_task
-            self.assertEqual(analyzer.ranking("xp")[0]["encounter_style"], "melee")
-            self.assertEqual(analyzer.encounter_profile, ordinary)
-            # Back on auto, her ordinary profile re-ranks.
+            self.assertEqual(analyzer.ranking("xp")[0]["encounter_style"], "aoe-kite")
+            self.assertEqual(analyzer.encounter_profile.combat_style, "aoe-kite")
+            # The other builds are rated from her ordinary profile.
+            self.assertTrue(analyzer.poll(client))
+            await analyzer._encounter_task
+            self.assertEqual(analyzer.spot_ratings(analyzer.ranking("xp")[0])
+                             ["melee"]["encounter_style"], "melee")
+            # Back on auto, her ordinary profile re-ranks; the earlier
+            # ratings stay on its spots until its own encounter run.
             state.build_choices = {}
             analyzer._last_attempt_at -= analyzer.MIN_INTERVAL_SECONDS
             self.assertTrue(analyzer.poll(client))
             await analyzer._task
             self.assertIn("--melee-damage", analyzer.report["args"])
             self.assertEqual(analyzer.profile.combat_style, "melee")
+            self.assertEqual(analyzer.ranking("xp")[0]["encounter_style"], "aoe-kite")
+            self.assertTrue(analyzer.poll(client))
+            await analyzer._encounter_task
+            self.assertEqual(analyzer.ranking("xp")[0]["encounter_style"], "melee")
             await analyzer.close()
             for cleanup, args, kwargs in reversed(helper._cleanups):
                 cleanup(*args, **kwargs)

@@ -9665,7 +9665,8 @@ def _analyzer_farm_choice(
         gate_fallback = bool(usable)
     if not usable and hazardous and not funding:
         # Every usable spot is hazardous for her kit (or deadly): farm the
-        # least dangerous hazardous one that is not deadly rather than idle
+        # least dangerous hazardous one that is not deadly (one that passes
+        # the verdict first) rather than idle
         # until the hazard ages out, the one with the safer approach on a
         # tie; a spot whose own encounters stay under her health (not
         # risky_spot, seam exposure included) before any that do not.
@@ -9675,6 +9676,7 @@ def _analyzer_farm_choice(
         survivable = [entry for entry in hazardous
                       if not plan.encounter_deadly(entry[2])]
         usable = [min(survivable, key=lambda entry: (
+            not plan.encounter_passes(entry[2]),
             plan.risky_spot(entry[2]),
             float(entry[2].get("danger", 0.0) or 0.0),
             -plan.approach_safety(entry[2]), order[id(entry)]))] if survivable else []
@@ -11592,6 +11594,19 @@ class FarmCircuitTask(BotTask):
                 log.warning("every ranked farm spot is quarantined; holding")
                 self.complete()
                 return True
+            # Nor a spot the encounter model has since rated deadly (owner
+            # decision, 2026-12-05): picked while unrated, it is left once
+            # its rating arrives, though nothing else is usable.
+            current = self._ranked_spot(client) or self.spot or {}
+            if farm_analyzer_plan.encounter_deadly(current):
+                recorder = getattr(client, "record_action", None)
+                if recorder is not None:
+                    recorder("farm-spots-exhausted",
+                             f"{current.get('name', '?')}: rated deadly by the "
+                             "encounter model, and no other spot is usable")
+                log.warning("farm spot rated deadly and no other usable; holding")
+                self.complete()
+                return True
             return False
         objective, desired, spot = choice
         if desired == self.legs:
@@ -11620,6 +11635,19 @@ class FarmCircuitTask(BotTask):
                      + ", ".join(path for path, _ in self.legs))
         self._note_encounter(client, spot)
         return True
+
+    def _ranked_spot(self, client: AtrinikClient) -> dict | None:
+        """Her spot as the analyzer's current ranking holds it (its latest
+        encounter rating), by spot identity; None when no view ranks it."""
+        analyzer = getattr(client, "farm_analyzer", None)
+        if analyzer is None or not self.spot:
+            return None
+        key = farm_analyzer_plan.FarmAnalyzer.spot_key(self.spot)
+        for objective in farm_analyzer_plan.OBJECTIVES:
+            for spot in analyzer.ranking(objective):
+                if farm_analyzer_plan.FarmAnalyzer.spot_key(spot) == key:
+                    return spot
+        return None
 
     def _note_encounter(self, client: AtrinikClient, spot: dict) -> None:
         """Keep her spot's encounter warning current: on the spot she starts
