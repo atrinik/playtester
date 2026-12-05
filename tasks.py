@@ -1170,8 +1170,8 @@ def cure_sale_valuables(client: AtrinikClient) -> list[Item]:
     ("nothing left to sell"). Every shop floor buys them, at a fifth of
     their value.
 
-    Only ordinary identified loot: unapplied, paid, unlocked, not cursed
-    or damned, carried directly (not in a bag). A named item (a capital
+    Only ordinary identified loot: unapplied, paid, unlocked, not magical,
+    cursed or damned, carried directly (not in a bag). A named item (a capital
     letter or a possessive, such as the Clearhaven emerald or Silmedsen's
     potion bottle, both gem-typed quest items), a name with a reserve word
     and anything a formal quest asks for is kept, as obsolete_food keeps
@@ -1196,7 +1196,7 @@ def cure_sale_valuables(client: AtrinikClient) -> list[Item]:
         if (item.item_type not in storage.GEM_TYPES or
                 not policy.identified(item) or
                 item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID | c.ITEM_LOCKED |
-                              c.ITEM_CURSED | c.ITEM_DAMNED) or
+                              c.ITEM_CURSED | c.ITEM_DAMNED | c.ITEM_MAGICAL) or
                 item.name != name or "'" in name or
                 any(word in name for word in reserve) or
                 any(quest_name in name for quest_name in wanted)):

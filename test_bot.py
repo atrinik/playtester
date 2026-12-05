@@ -17179,6 +17179,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             Item(56, item_type=c.TYPE_GEM, quality=100,
                  name="silmedsen's potion bottle"),
             Item(57, item_type=c.TYPE_JEWEL, quality=255, name="jewel"),
+            Item(60, item_type=c.TYPE_PEARL, quality=80, flags=c.ITEM_MAGICAL,
+                 name="pearl of medium quality"),
             Item(58, item_type=c.TYPE_GEM, quality=100,
                  name="zircon gems of medium size", quantity=2),
             # Ordinary junk sells first.
@@ -17195,6 +17197,11 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             self.assertFalse(circuit._needs_cure_funding(client))
             self.assertFalse({50, 51, 52, 53} & {
                 item.tag for item in circuit._storable_items(client)})
+            # None goes into a bag of holding while it is for sale.
+            bag = Item(70, item_type=c.TYPE_CONTAINER, quality=80,
+                       name="bag of minor holding")
+            with patch("atrinik_bot.navigation.storage.bag_wanted", return_value=True):
+                self.assertEqual(circuit._bag_fill_item(client, bag), None)
             sale = circuit._new_junk_sale(client).task
             self.assertEqual(sale.funding_tags, frozenset({50, 51, 52, 53}))
             # Able to pay, none of them is for sale.

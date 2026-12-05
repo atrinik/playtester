@@ -12753,7 +12753,9 @@ class FarmCircuitTask(BotTask):
 
     def _storable_items(self, client: AtrinikClient, *,
                         keep_unknown: bool = False) -> list[Item]:
-        return self._cached(client, ("storable", keep_unknown),
+        # The cure shortfall decides what is sold instead (_cure_sale_tags).
+        return self._cached(client, ("storable", keep_unknown,
+                                     self._cure_shortfall(client)),
                             lambda: self._find_storable(client, keep_unknown))
 
     def _find_storable(self, client: AtrinikClient, keep_unknown: bool) -> list[Item]:
@@ -12889,14 +12891,18 @@ class FarmCircuitTask(BotTask):
         """The next item for her bag of holding while she needs it: an
         identified gem (not a valuable-looking one: magical or quality 90
         or more, which stays where storage and cure funding see it) or
-        ammo her build does not shoot; never coins or heals."""
+        ammo her build does not shoot; never coins or heals, nor a gem
+        she sells for the cure (_cure_sale_tags): the sale never reaches
+        into the bag."""
         state = client.state
         if not storage.bag_wanted(state, carried=True):
             return None
         policy = InventoryPolicy()
         build = self._build(client)
+        for_sale = self._cure_sale_tags(client)
         return next((item for item in state.inventory
                      if item.tag != bag.tag and item.tag not in self._bag_fill_tried and
+                     item.tag not in for_sale and
                      storage.bag_fill(item) and policy.identified(item) and
                      not item.flags & c.ITEM_MAGICAL and
                      not (item.quality != 255 and item.quality >= 90) and
