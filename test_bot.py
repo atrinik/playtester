@@ -17155,6 +17155,82 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertFalse(circuit._needs_cure_funding(client))
         self.assertFalse(circuit._needs_junk_sale(client))
 
+    def test_cure_shortfall_sells_carried_gems_until_the_cure_is_affordable(self):
+        # Live, 2026-12-04: short of the cure, she started the cure-funding
+        # farm ("nothing left to sell") with dozens of gems, jewels, pearls
+        # and nuggets carried: nothing ever sold them.
+        client = self._depleted_client(851)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")],
+                                  clock=lambda: 1_000.0)
+        items = [
+            Item(50, item_type=c.TYPE_GEM, quality=100,
+                 name="aquamarine gems of small size", quantity=5),
+            Item(51, item_type=c.TYPE_PEARL, quality=80,
+                 name="pearls of poor quality", quantity=6),
+            Item(52, item_type=c.TYPE_JEWEL, quality=100,
+                 name="ruby jewel of very small size"),
+            Item(53, item_type=c.TYPE_NUGGET, quality=100,
+                 name="tin nuggets of big size", quantity=2),
+            # Kept: a locked one, a named quest gem, a possessive one, an
+            # unidentified one, and one a quest asks for.
+            Item(54, item_type=c.TYPE_NUGGET, quality=100, flags=c.ITEM_LOCKED,
+                 name="bronze nugget of small size"),
+            Item(55, item_type=c.TYPE_GEM, quality=100, name="Clearhaven emerald"),
+            Item(56, item_type=c.TYPE_GEM, quality=100,
+                 name="silmedsen's potion bottle"),
+            Item(57, item_type=c.TYPE_JEWEL, quality=255, name="jewel"),
+            Item(58, item_type=c.TYPE_GEM, quality=100,
+                 name="zircon gems of medium size", quantity=2),
+            # Ordinary junk sells first.
+            Item(59, item_type=c.TYPE_BOOK, quality=80, name="book of tales"),
+        ]
+        for item in items:
+            client.state.place_item(item, 7)
+        with patch("atrinik_bot.quests.quest_item_names",
+                   return_value=frozenset({"zircon gem"})):
+            self.assertEqual(sorted(item.tag for item in circuit._identified_junk(client)),
+                             [50, 51, 52, 53, 59])
+            # The sale replaces the cure-funding farm and chest trip.
+            self.assertTrue(circuit._needs_junk_sale(client))
+            self.assertFalse(circuit._needs_cure_funding(client))
+            self.assertFalse({50, 51, 52, 53} & {
+                item.tag for item in circuit._storable_items(client)})
+            sale = circuit._new_junk_sale(client).task
+            self.assertEqual(sale.funding_tags, frozenset({50, 51, 52, 53}))
+            # Able to pay, none of them is for sale.
+            client.state.bank_balance = 50_000
+            self.assertEqual([item.tag for item in circuit._identified_junk(client)], [59])
+            self.assertFalse(sale.funded is None or not sale.funded(client))
+            client.state.bank_balance = 851
+        # Unreadable quest data keeps them all.
+        with patch("atrinik_bot.quests.quest_item_names", return_value=None):
+            fresh = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+            self.assertEqual([item.tag for item in fresh._identified_junk(client)], [59])
+
+        # The sale: the book first, then valuables until funded; the rest stay.
+        sold = []
+        funded = [False]
+
+        async def move_item(location, tag, quantity):
+            sold.append(tag)
+            client.state.remove_item(tag)
+
+        client.move_item = move_item
+        task = SellJunkTask("shop", JunkPolicy(sell_identified_junk=True,
+                                               sell_tags=frozenset({50, 51, 52, 53})),
+                            funding_tags=frozenset({50, 51, 52, 53}),
+                            funded=lambda client: funded[0])
+        for _ in range(8):
+            task._last_action = 0.0
+            asyncio.run(task.tick(client))
+            if len(sold) == 2:
+                funded[0] = True
+        self.assertEqual(sold[0], 59)
+        self.assertEqual(len(sold), 2)
+        self.assertEqual(task.status, TaskStatus.COMPLETE)
+        self.assertEqual(sum(1 for tag in (50, 51, 52, 53)
+                             if tag in client.state.items), 3)
+
     def test_cure_identify_all_needs_a_batch_and_keeps_it_out_of_storage(self):
         client = self._depleted_client(2_450)
         # From level 30 the cure (2,540 here) costs more than identify-all

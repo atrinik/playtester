@@ -83,7 +83,7 @@ from .tasks import (BankBalanceTask, BankTask, BindSavebedTask, BotTask,
                     MAX_AGGRO_RANGE, safe_square_route)
 from .terrain import features as terrain_features, tile_directions
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
-                    reads_scrolls)
+                    reads_scrolls, cure_sale_valuables)
 log = logging.getLogger(__name__)
 
 
@@ -12715,8 +12715,10 @@ class FarmCircuitTask(BotTask):
     def _sell_tags(self, client: AtrinikClient) -> set[int]:
         """Sold although otherwise preserved: cursed or damned potions,
         spare recall wands known empty (one recall wand is kept, and
-        recharged: recharge_recall_wand), and duplicate plain containers
-        (one of each name is kept; only an empty-weight duplicate goes)."""
+        recharged: recharge_recall_wand), duplicate plain containers
+        (one of each name is kept; only an empty-weight duplicate goes),
+        and, while she is short of the cure, her ordinary gems, jewels,
+        pearls and nuggets (_cure_sale_tags)."""
         policy = InventoryPolicy()
         tags = {item.tag for item in client.state.inventory
                 if item.item_type == c.TYPE_POTION and policy.identified(item) and
@@ -12739,7 +12741,15 @@ class FarmCircuitTask(BotTask):
             spare = members[1:]
             tags.update(item.tag for item in spare
                         if float(item.weight or 0) <= lightest + 1e-6)
-        return tags
+        return tags | self._cure_sale_tags(client)
+
+    def _cure_sale_tags(self, client: AtrinikClient) -> set[int]:
+        """While short of the cure: the gems, jewels, pearls and nuggets
+        she may sell for it (tasks.cure_sale_valuables). The sale stops
+        once the cure is affordable (_new_junk_sale), so the rest stay."""
+        if not self._cure_shortfall(client):
+            return set()
+        return {item.tag for item in cure_sale_valuables(client)}
 
     def _storable_items(self, client: AtrinikClient, *,
                         keep_unknown: bool = False) -> list[Item]:
@@ -13323,7 +13333,9 @@ class FarmCircuitTask(BotTask):
         def find() -> list[Item]:
             policy = self._sale_policy(client)
             return [item for item in client.state.inventory if policy.junk(item)]
-        return self._cached(client, ("junk",), find)
+        # The cure shortfall (bank balance, depletion) is outside the
+        # inventory signature, and decides what _cure_sale_tags adds.
+        return self._cached(client, ("junk", self._cure_shortfall(client)), find)
 
     def _needs_junk_sale(self, client: AtrinikClient) -> bool:
         """A sale once STORE_BATCH items wait, she carries much, or she is
@@ -13341,7 +13353,11 @@ class FarmCircuitTask(BotTask):
             self.graph, "/shattered_islands/world_0_69",
             SellJunkTask(
                 "Brynknot shop floor",
-                self._sale_policy(client)),
+                self._sale_policy(client),
+                # Valuables sold for the cure go last, and only while it
+                # is still unaffordable.
+                funding_tags=frozenset(self._cure_sale_tags(client)),
+                funded=lambda client: not self._cure_shortfall(client)),
             destination_xy=(15, 7), combat_approach=True)
         task.navigation.strict_safety = True
         return optional_trip(task)
