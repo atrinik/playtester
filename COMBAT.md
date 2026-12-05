@@ -2260,7 +2260,8 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
   the ratings carry on); a carried rating that run does not replace
   lapses. Once any rating is known (`FarmAnalyzer.ratings_known`, since
   she started), an unrated spot no longer passes: it joins the fallback
-  below every rated warned spot. A circuit whose spot is re-rated
+  as if rated just at the deadly boundary (0.40; recent failures still
+  come first). A circuit whose spot is re-rated
   deadly while nothing else is usable is left (`farm-spots-exhausted`), as
   a quarantined one is. When nothing passes
   anywhere, the warned spots whose encounter safety is at least 0.40 are
@@ -2315,7 +2316,9 @@ has rated a spot, unrated spots pass: after a restart (her heal samples
 are not persisted) or for a character without a landed heal spell no
 encounter run starts, so she may start towards a spot the rating then
 rules out; the next farm tick re-chooses, and a deadly one is left. While
-merged runs keep failing, carried ratings may be stale. A caster ranking
+merged runs keep failing, or stop starting (no heal landed since a
+restart is not this case: then nothing was rated), carried ratings may be
+stale, from another build too. A caster ranking
 profile is judged from her own state and the world graph's spell levels,
 so it applies from the first ranking after a restart. A caster ranking profile that her
 bar stops paying (depletion lowers her SP) switches the ranking back to her

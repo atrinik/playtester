@@ -9563,11 +9563,13 @@ def _analyzer_farm_choice(
     Every choice, the funding farm's included, then respects the analyzer's
     encounter verdict (owner decision, 2026-12-05): of the spots left, only
     those it does not warn about (farm_analyzer.encounter_passes; unrated
-    spots pass) are farmed, from the objectives' views, else (outside
-    depletion) from the safety view. When none passes anywhere, the warned
-    spots that are not deadly (farm_analyzer.encounter_deadly) are the
-    fallback, the highest encounter safety first, and only then the kit
-    hazard fallback above, never with a deadly spot. A deadly spot is never
+    spots pass only until any rating is known) are farmed, from the
+    objectives' views, else (outside depletion) from the safety view. When
+    none passes anywhere, the spots that are not deadly
+    (farm_analyzer.encounter_deadly; an unrated one counts as rated at the
+    deadly boundary) are the fallback, the fewest recent failures and then
+    the highest encounter safety first, and only then the kit hazard
+    fallback above, never with a deadly spot. A deadly spot is never
     farmed: with nothing else left, it waits.
     """
     analyzer = getattr(client, "farm_analyzer", None)
@@ -9656,7 +9658,8 @@ def _analyzer_farm_choice(
     # to the spots its own rules leave. Once any rating is known (on a
     # spot here, or from any merged encounter run since she started:
     # FarmAnalyzer.ratings_known), an unrated spot no longer passes: it
-    # joins the fallback, below every rated warned spot, so a re-ranking's
+    # joins the fallback as if rated at the deadly boundary (recent
+    # failures still come first), so a re-ranking's
     # unrated permutations, or encounter runs that keep failing, never
     # open the gate.
     ratings_known = bool(getattr(analyzer, "ratings_known", False)) or any(

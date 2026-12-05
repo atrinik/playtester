@@ -23715,9 +23715,20 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         # ...nor, once a merged run has rated anything, do spots left all
         # unrated (encounter runs failing) open the gate: they are the
         # fallback, and she still farms rather than idles.
-        client = self.client({"xp": [bare(sparse), bare(dense)]})
-        client.farm_analyzer.ratings_known = True
-        self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"], "Sparse")
+        kit = self.kit(max_health=333)
+        failed_once = {bare(sparse)["path"]: {
+            "maps": [self.POCKET],
+            "kit_failures": [{"time": time.time() - 60, "cause": "pack",
+                              "map": self.POCKET, "kit": kit.describe()}]}}
+        for known, expected in ((False, "Sparse"), (True, "Dense")):
+            client = self.client({"xp": [bare(sparse), bare(dense)]})
+            client.farm_analyzer.profile = kit
+            client.state.farm_adaptations = failed_once
+            client.farm_analyzer.ratings_known = known
+            # Unknown: both pass, in rank order. Known: both are the
+            # fallback, where Sparse's recent failure puts Dense first.
+            self.assertEqual(analyzer_farm_selection(client, graph)[1]["name"],
+                             expected, known)
         # The fallback takes the spot with the fewest recent failures first:
         # Fair, though safer, failed her twice today (under the kit hazard).
         client = self.client({"xp": [burnt, hard, fair]})
@@ -43823,13 +43834,17 @@ class BuildPerSpotTests(unittest.TestCase):
         # state and the world graph's spell levels say she can field it, so
         # the first ranking already rates it.
         from types import SimpleNamespace
-        client.fieldable_builds = {}
+        del client.fieldable_builds
         client.world_graph = SimpleNamespace(spell_levels=lambda: {"firestorm": 16})
         self.assertEqual(analyzer.ranking_build(client), ("", ""))
         client.world_graph = SimpleNamespace(spell_levels=lambda: {"firestorm": 15})
         self.assertEqual(analyzer.ranking_build(client), ("aoe", "firestorm"))
         self.assertEqual(analyzer.ranking_profile(client, ordinary).combat_style,
                          "aoe-kite")
+        # A circuit that lists her builds without it (an explicit circuit
+        # lists none) is not ranked for it.
+        client.fieldable_builds = {}
+        self.assertEqual(analyzer.ranking_build(client), ("", ""))
         # The farm circuit lists the builds the other encounter runs rate.
         client.fieldable_builds = {"melee": "", "aoe": "firestorm"}
 
@@ -43853,12 +43868,19 @@ class BuildPerSpotTests(unittest.TestCase):
                               shown["max_mana"], shown["mana_cost"],
                               shown["spell_attack"]), ("aoe-kite", 11.0, 70, 13, "fire"))
             # The merged (verdict) run rates the same build, even before
-            # the circuit fields it.
+            # any circuit has listed her builds (right after a restart).
             client.active_build = "melee"
+            del client.fieldable_builds
+            self.assertFalse(analyzer.ratings_known)
             self.assertTrue(analyzer.poll(client))
             await analyzer._encounter_task
+            self.assertEqual(analyzer.encounter_key, "aoe")
             self.assertEqual(analyzer.ranking("xp")[0]["encounter_style"], "aoe-kite")
             self.assertEqual(analyzer.encounter_profile.combat_style, "aoe-kite")
+            self.assertEqual(analyzer.encounter_profile.spell_damage, 11.0)
+            # A merged run that rated spots: unrated ones no longer pass.
+            self.assertTrue(analyzer.ratings_known)
+            client.fieldable_builds = {"melee": "", "aoe": "firestorm"}
             # The other builds are rated from her ordinary profile.
             self.assertTrue(analyzer.poll(client))
             await analyzer._encounter_task

@@ -1303,14 +1303,21 @@ class FarmAnalyzer:
         state (builds.build_spell, with the spell levels of the world graph
         on the client, ``world_graph``), not from the farm circuit's
         ``fieldable_builds``, which only a running analyzer circuit keeps:
-        right after a restart the first ranking already rates the build.
-        Without a graph, the circuit's list."""
+        right after a restart, before any circuit has listed her builds,
+        the first ranking already rates the build. Once a circuit has listed
+        them, a build missing from that list is not ranked for (an explicit
+        circuit lists none). Without a graph, the circuit's list."""
         from . import builds
 
         state = getattr(client, "state", None)
         choices = getattr(state, "build_choices", None) or {}
         build = choices.get(builds.EVERY_SPOT)
         if build not in self.RANKED_BUILDS:
+            return "", ""
+        listed = getattr(client, "fieldable_builds", None)
+        if listed is not None and build not in listed:
+            # A circuit has listed her builds without it (she cannot field
+            # it, or an explicit circuit fields none): not ranked for it.
             return "", ""
         levels = getattr(getattr(client, "world_graph", None), "spell_levels", None)
         if callable(levels):
