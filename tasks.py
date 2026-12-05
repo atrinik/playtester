@@ -1170,8 +1170,13 @@ def cure_sale_valuables(client: AtrinikClient) -> list[Item]:
     ("nothing left to sell"). Every shop floor buys them, at a fifth of
     their value.
 
-    Only ordinary identified loot: unapplied, paid, unlocked, not magical,
-    cursed or damned, carried directly (not in a bag). A named item (a capital
+    Only ordinary identified loot: unapplied, paid, not magical, cursed or
+    damned, carried directly (not in a bag). Locked only where her own
+    protector would lock it (InventoryPolicy.should_lock: a single jewel,
+    pearl or nugget of quality 90 or more is locked as preserved); the
+    sale unlocks it (SellJunkTask). The protector already removes every
+    lock should_lock would not place, so a lock is not taken as the
+    owner's. A named item (a capital
     letter or a possessive, such as the Clearhaven emerald or Silmedsen's
     potion bottle, both gem-typed quest items), a name with a reserve word
     and anything a formal quest asks for is kept, as obsolete_food keeps
@@ -1195,8 +1200,9 @@ def cure_sale_valuables(client: AtrinikClient) -> list[Item]:
         name = item.name.casefold()
         if (item.item_type not in storage.GEM_TYPES or
                 not policy.identified(item) or
-                item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID | c.ITEM_LOCKED |
+                item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID |
                               c.ITEM_CURSED | c.ITEM_DAMNED | c.ITEM_MAGICAL) or
+                (item.flags & c.ITEM_LOCKED and not policy.should_lock(item)) or
                 item.name != name or "'" in name or
                 any(word in name for word in reserve) or
                 any(quest_name in name for quest_name in wanted)):
@@ -9692,9 +9698,14 @@ class SellJunkTask(BotTask):
         self._feedback_start = 0
         # The item whose lock she toggled off, and when.
         self._unlocking: tuple[int, float] | None = None
+        # When the last sale was confirmed (monotonic).
+        self._confirmed_at = float("-inf")
 
     # A lock toggle not shown within this long leaves that item unsold.
     UNLOCK_SECONDS = 3.0
+    # After a confirmed sale, the payment's coins may follow the removal
+    # by a packet: ``funded`` is asked only this long after it.
+    COIN_SETTLE_SECONDS = 0.5
 
     async def start(self, client: AtrinikClient) -> None:
         await super().start(client)
@@ -9708,11 +9719,18 @@ class SellJunkTask(BotTask):
         if self._pending is not None:
             if await _confirm_shop_sale(self, client):
                 self._pending = None
+                self._confirmed_at = time.monotonic()
             return
         while self._queue and self._queue[0] not in client.state.items:
             self._queue.pop(0)
         if (self._queue and self._queue[0] in self.funding_tags and
-                self.funded is not None and self.funded(client)):
+                self.funded is not None):
+            if time.monotonic() - self._confirmed_at < self.COIN_SETTLE_SECONDS:
+                return
+            funded = self.funded(client)
+        else:
+            funded = False
+        if funded:
             # Funded: the valuables left (all at the end) stay.
             self._queue = [tag for tag in self._queue
                            if tag not in self.funding_tags]

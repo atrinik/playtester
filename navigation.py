@@ -13345,10 +13345,20 @@ class FarmCircuitTask(BotTask):
 
     def _needs_junk_sale(self, client: AtrinikClient) -> bool:
         """A sale once STORE_BATCH items wait, she carries much, or she is
-        short of the cure."""
+        short of the cure. On the cure-funding farm, gems sold only for
+        the cure (_cure_sale_tags) do not send her alone until
+        STORE_BATCH stacks wait: each looted gem would otherwise walk her
+        to the shop, past the farm's own spacing of trips home
+        (CURE_FUNDING_FARM_HOME_SECONDS). They ride along with any other
+        junk, and sell at her next break home (cure_funding_farm_home)."""
         if self.clock() < self._selling_retry_at:
             return False
         junk = self._identified_junk(client)
+        if junk and cure_funding_farm(client):
+            funding = self._cure_sale_tags(client)
+            if (all(item.tag in funding for item in junk) and
+                    len(junk) < self.STORE_BATCH):
+                return False
         return bool(junk) and (
             self._cure_shortfall(client) or len(junk) >= self.STORE_BATCH or
             InventoryPolicy().weight_ratio(client) >=

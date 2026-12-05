@@ -540,9 +540,13 @@ consumables. The rest goes to her apartment chest, and some is sold:
   Short of her depletion cure, she also sells her carried gems, jewels,
   pearls and nuggets (any shop floor pays a fifth of their value), after
   the rest and only until the cure is affordable; the rest stay (none
-  goes into her bag meanwhile). Never a locked or magical one, one in a
-  bag, a named one (a capital letter or a possessive: the Clearhaven
-  emerald, Silmedsen's potion bottle) or one a quest asks for.
+  goes into her bag meanwhile). On the cure-funding farm they send her
+  to the shop alone only once 8 stacks wait; else they go with other
+  junk or at her break home. A lock her protector placed (a single
+  preserved jewel, pearl or nugget) is undone for the sale. Never a
+  magical one, one in a bag, a named one (a capital letter or a
+  possessive: the Clearhaven emerald, Silmedsen's potion bottle) or one
+  a quest asks for.
 - **Recall wands.** She keeps one: one not known empty, else the most
   charges, else the highest level. Only that wand is recharged, once it
   is empty, with a scroll of recharge (recall shopping buys one); none is

@@ -17171,10 +17171,15 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                  name="ruby jewel of very small size"),
             Item(53, item_type=c.TYPE_NUGGET, quality=100,
                  name="tin nuggets of big size", quantity=2),
-            # Kept: a locked one, a named quest gem, a possessive one, an
-            # unidentified one, and one a quest asks for.
+            # Locked by her own protector (a single preserved nugget,
+            # InventoryPolicy.should_lock): sold, the sale unlocks it.
             Item(54, item_type=c.TYPE_NUGGET, quality=100, flags=c.ITEM_LOCKED,
-                 name="bronze nugget of small size"),
+                 name="tin nugget of big size"),
+            # Kept: a lock the protector would not place (gems stack), a
+            # named quest gem, a possessive one, an unidentified one, a
+            # magical one, and one a quest asks for.
+            Item(61, item_type=c.TYPE_GEM, quality=100, flags=c.ITEM_LOCKED,
+                 name="jade gems of small size", quantity=3),
             Item(55, item_type=c.TYPE_GEM, quality=100, name="Clearhaven emerald"),
             Item(56, item_type=c.TYPE_GEM, quality=100,
                  name="silmedsen's potion bottle"),
@@ -17190,12 +17195,13 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             client.state.place_item(item, 7)
         with patch("atrinik_bot.quests.quest_item_names",
                    return_value=frozenset({"zircon gem"})):
+            self.assertTrue(InventoryPolicy().should_lock(client.state.items[54]))
             self.assertEqual(sorted(item.tag for item in circuit._identified_junk(client)),
-                             [50, 51, 52, 53, 59])
+                             [50, 51, 52, 53, 54, 59])
             # The sale replaces the cure-funding farm and chest trip.
             self.assertTrue(circuit._needs_junk_sale(client))
             self.assertFalse(circuit._needs_cure_funding(client))
-            self.assertFalse({50, 51, 52, 53} & {
+            self.assertFalse({50, 51, 52, 53, 54} & {
                 item.tag for item in circuit._storable_items(client)})
             # None goes into a bag of holding while it is for sale.
             bag = Item(70, item_type=c.TYPE_CONTAINER, quality=80,
@@ -17203,7 +17209,24 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             with patch("atrinik_bot.navigation.storage.bag_wanted", return_value=True):
                 self.assertEqual(circuit._bag_fill_item(client, bag), None)
             sale = circuit._new_junk_sale(client).task
-            self.assertEqual(sale.funding_tags, frozenset({50, 51, 52, 53}))
+            self.assertEqual(sale.funding_tags, frozenset({50, 51, 52, 53, 54}))
+            # On the cure-funding farm, gems alone wait for STORE_BATCH
+            # stacks (or her break home); with other junk they ride along.
+            with patch("atrinik_bot.navigation.cure_funding_farm", return_value=True):
+                self.assertTrue(circuit._needs_junk_sale(client))
+                book = client.state.items[59]
+                client.state.remove_item(59)
+                self.assertFalse(circuit._needs_junk_sale(client))
+                for tag in range(80, 80 + circuit.STORE_BATCH - 5):
+                    client.state.place_item(Item(
+                        tag, item_type=c.TYPE_PEARL, quality=80,
+                        name="pearls of poor quality"), 7)
+                self.assertTrue(circuit._needs_junk_sale(client))
+                for tag in range(80, 80 + circuit.STORE_BATCH - 5):
+                    client.state.remove_item(tag)
+                client.state.place_item(book, 7)
+            # Off the farm (at her savebed, before it starts) they sell at once.
+            self.assertTrue(circuit._needs_junk_sale(client))
             # Able to pay, none of them is for sale.
             client.state.bank_balance = 50_000
             self.assertEqual([item.tag for item in circuit._identified_junk(client)], [59])
@@ -17224,19 +17247,29 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
         client.move_item = move_item
         task = SellJunkTask("shop", JunkPolicy(sell_identified_junk=True,
-                                               sell_tags=frozenset({50, 51, 52, 53})),
-                            funding_tags=frozenset({50, 51, 52, 53}),
+                                               sell_tags=frozenset({50, 51, 52, 53, 54})),
+                            funding_tags=frozenset({50, 51, 52, 53, 54}),
                             funded=lambda client: funded[0])
-        for _ in range(8):
+        for _ in range(4):
             task._last_action = 0.0
+            task._confirmed_at = float("-inf")
             asyncio.run(task.tick(client))
-            if len(sold) == 2:
-                funded[0] = True
-        self.assertEqual(sold[0], 59)
-        self.assertEqual(len(sold), 2)
+        self.assertEqual(sold, [59, 50])
+        # Confirmed (the item is gone), funded is asked only once the
+        # payment's coins had time to arrive.
+        funded[0] = True
+        task._last_action = 0.0
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        for _ in range(2):
+            task._confirmed_at = time.monotonic()
+            asyncio.run(task.tick(client))
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+        task._confirmed_at = float("-inf")
+        asyncio.run(task.tick(client))
+        self.assertEqual(sold, [59, 50])
         self.assertEqual(task.status, TaskStatus.COMPLETE)
-        self.assertEqual(sum(1 for tag in (50, 51, 52, 53)
-                             if tag in client.state.items), 3)
+        self.assertEqual(sum(1 for tag in (50, 51, 52, 53, 54)
+                             if tag in client.state.items), 4)
 
     def test_cure_identify_all_needs_a_batch_and_keeps_it_out_of_storage(self):
         client = self._depleted_client(2_450)
