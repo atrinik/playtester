@@ -167,9 +167,9 @@ nearly unchanged. Live, Wizardry XP did not move for hours.
   planned spell ("You hit X for N (P)
   with ..." gives raw damage N - P; one line per hit, so a Firestorm cast
   that burns a monster three times gives three lines); her measured cast
-  cadence (the mean gap between consecutive casts of the spell, 0.5 to 3 s,
-  with no other cast or apply between them, in `FarmAnalyzer.gaps_by_spell`;
-  the server's 1.125 s until measured);
+  cadence (the median gap between consecutive casts of the spell, 0.5 to
+  2.25 s, with no other cast or apply between them, in
+  `FarmAnalyzer.gaps_by_spell`; the server's 1.125 s until measured);
   the spell's mana cost; `regen_sp` (the client shows it per second); her
   max mana and the three-heal reserve; her mana crystal's capacity;
   `regen_hp`; her heal spell; and `--meditation` when she has that skill.

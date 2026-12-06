@@ -664,6 +664,7 @@ class AtrinikClient:
                 }
             else:
                 self.state.farm_zone_quarantine = {}
+            self.state.farm_xp_yield = load_xp_yield(record.get("farm_xp_yield", {}))
             holds = record.get("farm_train_holds", {})
             now = time.time()
             self.state.farm_train_holds = {
@@ -790,6 +791,7 @@ class AtrinikClient:
             self.state.route_map_visits, self.state.route_edge_uses = {}, {}
             self.state.vendor_quotes = {}
             self.state.farm_zone_quarantine = {}
+            self.state.farm_xp_yield = {}
             self.state.farm_train_holds = {}
             self.state.farm_zone_last_checked = {}
             self.state.lore_attempt_counts = {}
@@ -1394,6 +1396,16 @@ class AtrinikClient:
         self._runtime_memory.setdefault(character, {})[
             "farm_zone_quarantine"] = dict(
                 self.state.farm_zone_quarantine)
+        self._persist_character_memory()
+
+    def set_farm_xp_yield(self, entries: dict) -> None:
+        """Persist her spots' live-XP records (load_xp_yield bounds them)."""
+        self.state.farm_xp_yield = load_xp_yield(entries)
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})["farm_xp_yield"] = {
+            key: dict(value) for key, value in self.state.farm_xp_yield.items()}
         self._persist_character_memory()
 
     def note_farm_train_hold(self, path: str, at: float) -> None:
@@ -3712,3 +3724,33 @@ class AtrinikClient:
             await self.execute_client_command(label)
         else:
             await self.talk(label, interface.title or None)
+
+
+# Live-XP records kept per analyzer spot (GameState.farm_xp_yield).
+MAX_XP_YIELD_SPOTS = 50
+
+
+def load_xp_yield(value) -> dict[str, dict]:
+    """Her spots' live-XP records, validated: finite non-negative numbers,
+    at most MAX_XP_YIELD_SPOTS spots, the newest kept."""
+    if not isinstance(value, dict):
+        return {}
+
+    def number(entry: dict, name: str) -> float:
+        item = entry.get(name, 0)
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return 0.0
+        item = float(item)
+        return item if item >= 0 and item == item and item != float("inf") else 0.0
+
+    records: dict[str, dict] = {}
+    for key, entry in list(value.items())[-MAX_XP_YIELD_SPOTS:]:
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        record = {"seconds": number(entry, "seconds"), "exp": int(number(entry, "exp")),
+                  "strikes": min(16, int(number(entry, "strikes"))),
+                  "until": number(entry, "until")}
+        if "ratio" in entry:
+            record["ratio"] = number(entry, "ratio")
+        records[key[:512]] = record
+    return records

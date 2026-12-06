@@ -337,7 +337,7 @@ def load_spell_samples(value: Any) -> dict[str, dict]:
         # farm_analyzer.CADENCE_MIN_SECONDS and CADENCE_MAX_SECONDS.
         gaps = [float(gap) for gap in entry.get("gaps", ()) or ()
                 if isinstance(gap, (int, float)) and not isinstance(gap, bool) and
-                0.5 <= gap <= 3.0]
+                0.5 <= gap <= 2.25]
         if hits and isinstance(attack, str):
             samples[spell.casefold()[:64]] = {"hits": hits[-MAX_SPELL_SAMPLES:],
                                               "attack": attack[:32]}

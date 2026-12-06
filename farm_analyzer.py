@@ -97,13 +97,15 @@ CAST_DELAY_FALLBACK = 1.125
 # Her measured cast cadence (FarmAnalyzer.observe_spells): the gaps between
 # consecutive casts of one spell in a fight with no other cast or apply
 # between them (a heal or a crystal draw), the newest CADENCE_SAMPLES of
-# them. A longer gap is a pause (a retreat, a rest, the next pull). The
-# server allows no cast sooner than CAST_DELAY_FALLBACK; the lower bound
-# only leaves room for the client's stamps. A cadence change over
+# them; her cadence is their median. A gap over twice the server's time
+# between casts is a pause (a step, a retreat, a rest, the next pull),
+# which the analyzer charges itself (its per-kill and route overheads).
+# The server allows no cast sooner than CAST_DELAY_FALLBACK; the lower
+# bound only leaves room for the client's stamps. A cadence change over
 # CADENCE_TOLERANCE calls for a new ranking (CombatProfile.materially_differs).
 CADENCE_SAMPLES = 60
 CADENCE_MIN_SECONDS = 0.5
-CADENCE_MAX_SECONDS = 3.0
+CADENCE_MAX_SECONDS = 2 * CAST_DELAY_FALLBACK
 CADENCE_TOLERANCE = 0.15
 # The locked analyzer's server spell model (atrinik/tools, after v3.11.0):
 # a cast's hits by ring (--spell, --damage-per-hit), the mana kept for heals
@@ -112,7 +114,8 @@ CADENCE_TOLERANCE = 0.15
 # flags, so they are passed only when the locked analyzer's parser has all
 # of them (analyzer_has_spell_model).
 SPELL_MODEL_FLAGS = ("--spell", "--damage-per-hit", "--mana-reserve",
-                     "--health-regen", "--heal-amount", "--heal-cost", "--heal-delay")
+                     "--health-regen", "--rest-health", "--heal-amount", "--heal-cost",
+                     "--heal-delay")
 # The server's answer to every heal that lands (tasks.HEALED_MESSAGE).
 HEALED_TEXT = re.compile(r"^The spell heals you for (\d{1,9}) hp", re.I)
 # A heal answer this soon after her FIRE of a healing spell is that spell's.
@@ -532,6 +535,9 @@ class CombatProfile:
     heal_amount: float = 0.0
     heal_cost: int = 0
     heal_delay: float = 0.0
+    # The health share she rests to between pulls (FarmTask.PULL_REST_HEALTH;
+    # the analyzer's --rest-health).
+    rest_health: float = 0.0
 
     @property
     def offence_mana(self) -> int:
@@ -593,6 +599,8 @@ class CombatProfile:
                  self.heal_delay > 0)
         if modelled and self.health_regen > 0:
             args += ["--health-regen", f"{self.health_regen:g}"]
+            if self.rest_health > 0:
+                args += ["--rest-health", f"{self.rest_health:g}"]
         if self.combat_style:
             if styled:
                 args += ["--combat-style", self.combat_style]
@@ -726,6 +734,7 @@ class CombatProfile:
             "mana_crystal": self.mana_crystal, "crystal_charge": self.crystal_charge,
             "health_regen": self.health_regen, "heal_amount": self.heal_amount,
             "heal_cost": self.heal_cost, "heal_delay": self.heal_delay,
+            "rest_health": self.rest_health,
         }
 
 
@@ -861,7 +870,9 @@ def combat_profile(client, spell_damage: float = 0.0,
 def carried_crystal(state) -> tuple[int, int]:
     """Her mana crystal's (capacity, stored mana) once examined, else (0, 0):
     the largest one she carries and has paid for, as tasks.ManaCrystal
-    banks and draws (its examine and applies keep them in its extras)."""
+    banks and draws (its examine and applies keep them in its extras).
+    Without food she cannot bank it (mana regenerates only with food;
+    ManaCrystal.bank), so its capacity is then only what it holds."""
     best = (0, 0)
     for item in state.inventory:
         if item.item_type != c.TYPE_POWER_CRYSTAL or item.flags & c.ITEM_UNPAID:
@@ -873,7 +884,11 @@ def carried_crystal(state) -> tuple[int, int]:
             continue
         if capacity > best[0]:
             best = (capacity, max(0, min(stored, capacity)))
-    return best
+    try:
+        fed = int(state.stats.get("food", 1) or 0) > 0
+    except (TypeError, ValueError):
+        fed = True
+    return best if fed else (best[1], best[1])
 
 
 def caster_inputs(state, spell: str, cadence: float, heal: float,
@@ -887,7 +902,8 @@ def caster_inputs(state, spell: str, cadence: float, heal: float,
     - her whole bar and the healing reserve FarmTask keeps from offence
       (three casts of her cheapest heal spell, tasks.healing_mana_reserve);
     - her mana crystal's capacity and current charge (carried_crystal);
-    - her base health regeneration (the client's regen_hp);
+    - her base health regeneration (the client's regen_hp), and the
+      health share she rests to between pulls (FarmTask.PULL_REST_HEALTH);
     - her heal spell: the mean HP of her landed casts (``heal``), its mana
       cost, and a cast's seconds: the same action timer as the spell's.
     """
@@ -903,11 +919,14 @@ def caster_inputs(state, spell: str, cadence: float, heal: float,
     heal_cost = min(heal_costs, default=0)
     delay = round(cadence, 3) if cadence > 0 else CAST_DELAY_FALLBACK
     capacity, charge = carried_crystal(state)
+    from .tasks import FarmTask
+
     return dict(
         spell=spell if spell in table else "", cast_delay=delay,
         max_mana=maxsp, mana_reserve=heal_cost * 3,
         mana_crystal=capacity, crystal_charge=charge,
         health_regen=round(max(0.0, regen_hp), 3),
+        rest_health=FarmTask.PULL_REST_HEALTH,
         heal_amount=round(heal, 1) if heal > 0 and heal_cost else 0.0,
         heal_cost=heal_cost, heal_delay=delay if heal > 0 and heal_cost else 0.0,
         meditation=any(item.item_type == c.TYPE_SKILL and
@@ -1046,7 +1065,7 @@ def build_profile(client, build: str, spell: str, base: "CombatProfile",
             return None
         reach = table.get(spell, (0, 0))[1] if area else 0
         gaps = (cadence or {}).get(spell) or ()
-        inputs = caster_inputs(state, spell, statistics.fmean(gaps) if gaps else 0.0,
+        inputs = caster_inputs(state, spell, statistics.median(gaps) if gaps else 0.0,
                                heal, table)
         return dataclasses.replace(
             base, skill="wizardry spells", skill_level=level,
@@ -1091,7 +1110,7 @@ def build_profile(client, build: str, spell: str, base: "CombatProfile",
             cast_delay=0.0, mana_cost=0, mana_regen=0.0, max_mana=0, spell_attack="",
             combat_style=RANGED_KITE_STYLE, spell="", mana_reserve=0, mana_crystal=0,
             crystal_charge=0, health_regen=0.0, heal_amount=0.0, heal_cost=0,
-            heal_delay=0.0)
+            heal_delay=0.0, rest_health=0.0)
     return None
 
 
@@ -1117,6 +1136,10 @@ def spot_affordable(profile: "CombatProfile", rating: dict) -> bool | None:
     regenerated = (profile.mana_regen * max(0, needed - 1) * profile.cast_delay /
                    profile.mana_cost)
     return profile.bar_casts + regenerated >= needed
+
+
+class _SpellRefused(RuntimeError):
+    """The analyzer refused the --spell it was given (FarmAnalyzer.refused_spells)."""
 
 
 class _OriginRejected(RuntimeError):
@@ -1239,8 +1262,13 @@ class FarmAnalyzer:
         # (her cadence, observe_spells), and the newest cast already read.
         self.gaps_by_spell: dict[str, list[float]] = {}
         self._last_cast_read: tuple | None = None
-        # Whether the locked analyzer takes the server spell model's flags.
+        # Whether the locked analyzer takes the server spell model's flags,
+        # logged once; spells it refused are passed by their mean hit only.
         self.spell_model = analyzer_has_spell_model(self.analyzer_root)
+        self.refused_spells: set[str] = set()
+        log.info("farming analyzer at %s: %s", self.analyzer_root,
+                 "server spell model" if self.spell_model else
+                 "legacy caster inputs (no server spell model)")
         # Loaded from and saved to her character memory (_load_samples).
         # The character whose samples are loaded ("" before any).
         self._samples_loaded = ""
@@ -1264,6 +1292,8 @@ class FarmAnalyzer:
         self.style_generation: dict[str, int] = {}
         self._style_attempt_at: dict[str, float] = {}
         self.style_errors: dict[str, str] = {}
+        # The profile each build was last rated with (_build_inputs_changed).
+        self._style_profiles: dict[str, CombatProfile] = {}
 
     @classmethod
     def from_bundle(cls, installed: dict, **kwargs) -> "FarmAnalyzer":
@@ -1307,6 +1337,8 @@ class FarmAnalyzer:
         judged from there alone, as she actually travels. ``styled`` is the
         encounter run (CombatProfile.arguments).
         """
+        if profile.spell in self.refused_spells:
+            profile = dataclasses.replace(profile, spell="")
         bootstrap = (
             "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
             "sys.argv[0] = 'farming_analyzer'; "
@@ -1465,7 +1497,7 @@ class FarmAnalyzer:
         ordinary = combat_profile(
             client, mean(observed), self.attack_by_spell.get(planned, ""),
             mean(self.heal_samples),
-            cadence=statistics.fmean(gaps) if gaps else 0.0,
+            cadence=statistics.median(gaps) if gaps else 0.0,
             table=spell_table(str(self.server_root)))
         if ordinary is None:
             if self.report is None and not self.running:
@@ -1567,8 +1599,11 @@ class FarmAnalyzer:
             return elapsed >= self.RETRY_SECONDS
         if self.encounter_generation != self.report_generation:
             return True
-        return (elapsed >= self.MIN_INTERVAL_SECONDS and
-                profile.encounters_differ(self.encounter_profile, self.spell_model))
+        # The build she fields has its own measured inputs (cadence,
+        # crystal, heal): their change re-rates it too.
+        return (elapsed >= self.MIN_INTERVAL_SECONDS and (
+            profile.encounters_differ(self.encounter_profile, self.spell_model) or
+            profile.materially_differs(self.encounter_profile, self.spell_model)))
 
     def _cancel_encounters(self) -> None:
         """Kill a running encounter run's process and cancel its task. A
@@ -1633,6 +1668,19 @@ class FarmAnalyzer:
         return elapsed >= (self.RETRY_SECONDS if self.style_errors.get(build)
                            else self.MIN_INTERVAL_SECONDS)
 
+    def _build_inputs_changed(self, build: str, styled: CombatProfile | None) -> bool:
+        """Whether a rated build's own measured inputs (cadence, crystal,
+        heal, ...) changed enough since its rating to re-rate it within the
+        same ranking, at most every MIN_INTERVAL_SECONDS and never while a
+        run is going."""
+        rated = self._style_profiles.get(build)
+        if (styled is None or rated is None or self.running or self.encounter_running or
+                self.clock() - self._style_attempt_at.get(build, float("-inf")) <
+                self.MIN_INTERVAL_SECONDS):
+            return False
+        return (styled.materially_differs(rated, self.spell_model) or
+                styled.encounters_differ(rated, self.spell_model))
+
     def _build_profile(self, client, build: str, spell: str,
                        base: CombatProfile) -> CombatProfile | None:
         return build_profile(client, build, spell, base,
@@ -1680,9 +1728,11 @@ class FarmAnalyzer:
                 self._run_encounters(own, self.report_generation, key=current))
             return True
         for build, spell in builds.items():
-            if build == current or not self.build_due(own, build):
+            if build == current:
                 continue
             styled = self._build_profile(client, build, spell, profile)
+            if not self.build_due(own, build) and not self._build_inputs_changed(build, styled):
+                continue
             if styled is None:
                 # Not describable from her real numbers: never rated, so
                 # auto never fields it on a rating.
@@ -1706,8 +1756,12 @@ class FarmAnalyzer:
         one."""
         style = key or "melee"
         try:
-            styled = await self._analyze(
-                self.command(profile, self.origin, styled=True), encounter=True)
+            try:
+                styled = await self._analyze(
+                    self.command(profile, self.origin, styled=True), encounter=True)
+            except _SpellRefused:
+                styled = await self._analyze(
+                    self.command(profile, self.origin, styled=True), encounter=True)
         except asyncio.CancelledError:
             if (self._encounter_process is not None and
                     self._encounter_process.returncode is None):
@@ -1742,6 +1796,7 @@ class FarmAnalyzer:
                     rating["damage_estimated"] = profile.damage_estimated
                 self.style_ratings[style] = ratings
                 self.style_generation[style] = generation
+                self._style_profiles[style] = profile
         finally:
             self._encounter_process = None
 
@@ -1766,6 +1821,14 @@ class FarmAnalyzer:
         if process.returncode != 0:
             text = stderr.decode(errors="replace")
             detail = text.strip().splitlines()[-1:] or [""]
+            spell = (command[command.index("--spell") + 1]
+                     if "--spell" in command else "")
+            if spell and spell in detail[0]:
+                # The analyzer refused the spell (a race-limited cone, say):
+                # never named again; the caller retries with its mean hit.
+                self.refused_spells.add(spell)
+                log.warning("farming analyzer refused spell %s: %s", spell, detail[0][:300])
+                raise _SpellRefused(detail[0][:300])
             error = (_OriginRejected if ORIGIN_REJECTED_TEXT in text
                      else RuntimeError)
             raise error(
@@ -1936,7 +1999,10 @@ class FarmAnalyzer:
         log.info("farming analyzer started for %s %d", profile.skill, profile.skill_level)
         try:
             try:
-                report = await self._analyze(self.command(profile, origin))
+                try:
+                    report = await self._analyze(self.command(profile, origin))
+                except _SpellRefused:
+                    report = await self._analyze(self.command(profile, origin))
             except _OriginRejected as error:
                 if not origin:
                     raise
@@ -2001,6 +2067,7 @@ class FarmAnalyzer:
             "finished_at": self.finished_at or None,
             "duration": round(self.duration, 1) if self.duration else None,
             "profile": self.profile.describe() if self.profile else None,
+            "spell_model": self.spell_model,
             "approach_origin": self.origin or None,
             "rejected_origins": sorted(self.rejected_origins),
             "encounter_error": self.encounter_error,

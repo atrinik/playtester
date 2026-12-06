@@ -199,7 +199,8 @@ function renderFarming() {
     : "";
   $("#fa-profile").textContent = override + (p
     ? `Simulating ${p.skill} ${p.skill_level}${p.max_aggro_pack ? ` (≤${p.max_aggro_pack} aggro)` : ''} · ${p.spell_damage > 0 ? `spells only${p.spell ? ` (${p.spell})` : ''}: ${p.spell_damage} ${p.spell_attack}/hit · ${p.cast_delay}s/cast · ${p.mana_cost} of ${p.max_mana} SP${p.mana_reserve ? ` (${p.mana_reserve} kept for heals)` : ''}${p.mana_crystal ? ` + crystal ${p.crystal_charge}/${p.mana_crystal}` : ''} · ${p.mana_regen} SP/s${p.health_regen ? ` · ${p.health_regen} HP/s` : ''}${p.heal_amount ? ` · heal ${p.heal_amount} HP for ${p.heal_cost} SP` : ''}` : `DAM ${p.damage} · WC ${p.weapon_class} · ${p.weapon_speed}s/swing`} · HP ${p.max_health} · AC ${p.armour_class}${p.combat_style ? ` · ${p.combat_style}, heals ${p.healing_per_second} HP/s, speed ${p.speed}` : ""}`
-    : "") + (fa.approach_origin ? ` · approach from ${String(fa.approach_origin).replace(/^.*\//, "")}` : "");
+    : "") + (fa.approach_origin ? ` · approach from ${String(fa.approach_origin).replace(/^.*\//, "")}` : "")
+    + (fa.spell_model === undefined ? "" : fa.spell_model ? " · analyzer: server spell model" : " · analyzer: legacy caster inputs");
   // Mark the spot autoplay farms; list it first when it ranks below the top five.
   const farmed = fa.farmed_spot;
   const shown = (fa.ranking || []).map((r, i) => [r, i + 1]);
