@@ -357,7 +357,8 @@ def recent_player_kill(client: AtrinikClient, seconds: float = 2.5) -> bool:
 # launched: fire_bolt and fire_arch_from_position (server/spell_util.c) pass
 # it to projectile3d_launch, which turns the heading straight at it. They
 # therefore fly at it from any angle, not only along the eight FIRE lines.
-# Cones (firestorm, icestorm, holy word) and swarms keep the FIRE direction.
+# Cones are aimed at the selected target too (cast_cone, cone_spell; the
+# fielded cone caster's rules); swarms keep the FIRE direction.
 AIMED_PROJECTILE_SPELL = re.compile(
     r"\b(?:magic bullet|magic missile|cause light wounds|frostbolt|firebolt|"
     r"lightning|negative energy bolt|meteor|asteroid)\b", re.I)
@@ -477,6 +478,19 @@ CONE_SPELL = re.compile(r"\b(?:firestorm|icestorm)\b", re.I)
 # this leaves out.
 CONE_RING_HITS = (3, 3, 2, 2, 1)
 CONE_REACH = len(CONE_RING_HITS)
+# The attack type each cone deals (server/attack.c attack_name): what its
+# hit lines name ("You hit X for N (P) with fire.") and what protects from it.
+CONE_ELEMENTS = (("firestorm", "fire"), ("icestorm", "cold"))
+# The action timer a cone cast answers with: Wizardry's skill time (1 tick)
+# plus the spell's time (8, spellist.h), at 8 ticks a second
+# (socket_command_fire). A cast whose cone found no clear first step fails
+# without its SP and answers with the skill tick alone.
+CONE_TIMER_SECONDS = 9 / 8
+CONE_FAILED_TIMER_SECONDS = 1 / 8
+# Any answer within half a server tick of those is the cone's.
+CONE_TIMER_TOLERANCE = 1 / 16
+CONE_HIT_MESSAGE = re.compile(
+    r"^You hit .+? for (\d{1,9}) \(-?\d{1,9}\) with (.+?)\.$", re.I)
 
 
 def cone_spell(spell: Item | None) -> bool:
@@ -553,6 +567,66 @@ def cone_hits(ring: int | None) -> int:
     return CONE_RING_HITS[ring - 1] if ring and 0 < ring <= CONE_REACH else 0
 
 
+def cone_element(spell_name: str) -> str:
+    """The attack type a cone spell deals ("fire", "cold"), or ""."""
+    folded = spell_name.casefold()
+    return next((element for name, element in CONE_ELEMENTS
+                 if name in folded), "")
+
+
+@lru_cache(maxsize=1)
+def authored_cone_immunities() -> dict[str, frozenset[str]]:
+    """Folded monster names -> the cone elements (fire, cold) the locked
+    content makes them immune to (protect_fire or protect_cold 100 or more
+    on the monster archetype: the seraph, fire demons and dragons, the lava
+    golem, fire elementals, ...). The server resets a monster's protections
+    to its archetype's on every update (living_update_monster), so the
+    archetype is authoritative; a monster renamed on its map is matched
+    only by its archetype's name. Loaded once; without content, none."""
+    try:
+        records = load_archetypes()
+    except Exception as error:
+        log.warning("authored immunities unavailable: %s", error)
+        return {}
+    immune: dict[str, frozenset[str]] = {}
+    for arch, record in records.items():
+        attrs = record.get("attrs", {}) or {}
+        if str(attrs.get("type", "")).strip() != str(c.TYPE_MONSTER):
+            continue
+        elements = set()
+        for element in ("fire", "cold"):
+            try:
+                if int(attrs.get(f"protect_{element}", 0) or 0) >= 100:
+                    elements.add(element)
+            except (TypeError, ValueError):
+                continue
+        if not elements:
+            continue
+        for name in (str(attrs.get("name") or ""), arch.replace("_", " ")):
+            folded = name.casefold().strip()
+            if folded:
+                immune[folded] = frozenset(elements)
+    return immune
+
+
+def cone_damage_since(client: AtrinikClient, since: float,
+                      element: str) -> tuple[bool, bool]:
+    """Whether her hit lines with ``element`` since ``since`` (wall clock)
+    exist, and whether any did damage: an immune creature still gets a line,
+    "for 0" (send_attack_msg)."""
+    lines = damage = False
+    for entry in reversed(getattr(client.state, "messages", ())):
+        if len(entry) <= 3 or float(entry[0]) < since:
+            break
+        match = CONE_HIT_MESSAGE.match(str(entry[3]))
+        if match and match.group(2).casefold() == element:
+            lines = True
+            if int(match.group(1)) > 0:
+                damage = True
+                break
+    return lines, damage
+
+
 @dataclass(frozen=True)
 class ConeShot:
     """One cone cast aimed at a target (FarmTask.cone_shot).
@@ -560,7 +634,10 @@ class ConeShot:
     ``x``, ``y`` are the target's view square and ``ring`` its ring (its
     hits are cone_hits(ring)); ``covered`` holds the fighters inside the
     cone, the target first, and ``hits`` their hits summed; ``bystanders``
-    counts the other hostiles inside, which the cast would wake.
+    counts the other hostiles inside, which the cast would wake, and
+    ``dangerous`` those of them that are authored casters or out-of-league
+    kinds. A fighter the cone cannot hurt (immune, or casts at it did
+    nothing) is covered for no hits.
     """
     target_id: int
     x: int
@@ -572,6 +649,8 @@ class ConeShot:
     covered: tuple[int, ...]
     hits: int
     bystanders: int
+    # Bystanders inside that are authored casters or out-of-league kinds.
+    dangerous: int = 0
 
 
 def cover_cells(dx: int, dy: int) -> list[tuple[int, int]]:
@@ -947,6 +1026,42 @@ def caster_combat_hold(client: AtrinikClient) -> bool:
     back on, since an automatic swing would switch her skill and hold her
     next cast for her weapon's delay."""
     return float(getattr(client, "caster_combat_hold_until", 0.0) or 0.0) > time.monotonic()
+
+
+def offensive_cast_pending(client: AtrinikClient) -> bool:
+    """Whether a fielded cone caster's cast still awaits the server's
+    answer (FarmTask.send_cone_cast, cast_timer_ready). A healing cast sent
+    meanwhile would be dropped if the cone was taken, or answer for it if
+    the cone was dropped, so it waits (SafetyPolicy._heal)."""
+    return float(getattr(client, "offensive_cast_pending_until", 0.0) or 0.0) > time.monotonic()
+
+
+def install_caster_combat_guard(client: AtrinikClient) -> None:
+    """Answer the server's retarget at once while a fielded cone caster
+    keeps combat off (caster_combat_hold).
+
+    A damaging hit while her combat mode is off selects the attacker and
+    turns it on (attack_player_retarget: no target is active with combat
+    off), and her next player tick runs her queued commands and then the
+    automatic swing (socket_server_handle_client, then the auto-melee
+    check). Her farm tick may come too late for the swing at the end of her
+    action timer; this handler sends combat off as the target packet
+    arrives. Installed once per client; it acts only during the hold.
+    """
+    if getattr(client, "_caster_combat_guard", False):
+        return
+    add_handler = getattr(client, "add_handler", None)
+    if add_handler is None:
+        return
+
+    async def guard(event) -> None:
+        if (getattr(event, "kind", "") == "target" and
+                getattr(client.state, "combat", False) and
+                caster_combat_hold(client) and combat_allowed(client)):
+            await client.set_combat(False)
+
+    add_handler(guard)
+    _set_client(client, "_caster_combat_guard", True)
 
 
 def _set_client(client: AtrinikClient, name: str, value) -> None:
@@ -1688,6 +1803,12 @@ class SafetyPolicy:
                     effective_action_time(client, now - HEAL_TIMER_MARGIN)):
                 _set_client(client, "heal_waiting_until", now + 1.0)
                 return False
+            if offensive_cast_pending(client):
+                # A cone cast awaits its answer: until it comes the timer
+                # it set is unknown (offensive_cast_pending).
+                _set_client(client, "heal_waiting_until", float(getattr(
+                    client, "offensive_cast_pending_until", now)))
+                return False
         # Cancel navigation before firing, so Clear Actions cannot cancel
         # the heal which follows it in the same tick, and a queued
         # click-to-move path cannot carry a low-health character deeper
@@ -1708,7 +1829,16 @@ class SafetyPolicy:
         await self._restore_heal_combat(client)
         return True
 
-    async def enforce(self, client: AtrinikClient) -> bool:
+    async def enforce(self, client: AtrinikClient, *,
+                      top_up: bool = True) -> bool:
+        """Heal, eat and hold for her health; True when she is safe to act.
+
+        Without ``top_up`` (a fielded cone caster fighting back,
+        FarmTask.cone_fighting) she heals only at the flee threshold; heals
+        are still settled and she still eats.
+        """
+        heal_below = (self.heal_below if top_up else
+                      min(self.heal_below, self.flee_below))
         stats = client.state.stats
         hp, maxhp = stats.get("hp", 0), stats.get("maxhp", 0)
         # Login marks the character playing just before the first stats
@@ -1720,7 +1850,7 @@ class SafetyPolicy:
         ratio = hp / maxhp
         now = time.monotonic()
         self._settle_heal(client, now)
-        heal = self._usable_heal(client) if ratio <= self.heal_below else None
+        heal = self._usable_heal(client) if ratio <= heal_below else None
         if heal is not None:
             if (self._heal_pending is None and now >= self._heal_retry_at and
                     now - self._last_heal >= self.heal_cooldown):
@@ -1749,7 +1879,7 @@ class SafetyPolicy:
         # walking deeper into the next encounter below the recovery margin.
         # A spell blocked on this square is no reason to wait here.
         waiting = ratio <= self.flee_below or (
-            ratio <= self.heal_below and
+            ratio <= heal_below and
             self._known_heal(client) is not None)
         if ratio <= self.flee_below:
             now = time.monotonic()
@@ -3075,6 +3205,18 @@ class FarmTask(BotTask):
     # pack as before.
     PACK_CAST_MIN_CASTS = 2
     PACK_CAST_MAX_PACK = 4
+    # A fielded cone caster's flee line with three or more active threats
+    # within 4 tiles (pack_flee_line; owner decision, 2026-12-06): above it
+    # she casts into the pack, at or below it she heals or splits it. Other
+    # builds keep pack_flee's 0.94.
+    CONE_PACK_FLEE = 0.85
+    # Cone casts that did no damage (_settle_cone_effect), judged this long
+    # after each (the cone burns five ticks), before the fighters they
+    # covered are futile for cones from her square, or for
+    # CONE_FUTILE_SECONDS anywhere when every hit line said 0 (immune).
+    CONE_EFFECT_SECONDS = 0.75
+    CONE_FUTILE_LIMIT = 2
+    CONE_FUTILE_SECONDS = 300.0
     # A cone cast the server has not answered with a new action timer this
     # long was dropped (socket_command_fire drops a fire while the timer
     # runs, without a word): it is sent again (cast_timer_ready).
@@ -3086,6 +3228,11 @@ class FarmTask(BotTask):
     # it stands aside after a breakout or stand turned to the sword.
     COMBAT_GUARD_SECONDS = 0.25
     MELEE_FALLBACK_SECONDS = 2.0
+    # How long each tick's caster combat hold lasts (caster_combat_hold),
+    # and how long before her timer runs out the engine wakes her for one
+    # guard pass (_cone_wake_at): one server tick.
+    CASTER_HOLD_SECONDS = 0.6
+    GUARD_LEAD_SECONDS = 0.125
     # Caster first (caster_first): an authored caster hitting her this
     # close is fought before melee attackers. Across a seam only an
     # adjacent one is, since the farm does not walk onto another map.
@@ -3199,6 +3346,14 @@ class FarmTask(BotTask):
         # Why the last pack she met was split rather than cast at, for the
         # farm-pack-split record ("" when the cone rules did not apply).
         self._pack_split_reason = ""
+        # The last cone cast still to be judged (_settle_cone_effect):
+        # (sent, wall clock; covered ids; sent, monotonic; their line keys
+        # from her square; the cone's element), the casts in a row that did
+        # no damage, and fighters immune to her cones -> until when.
+        self._cone_effect: tuple[float, tuple[int, ...], float,
+                                 tuple[tuple, ...], str] | None = None
+        self._cone_futile_casts = 0
+        self._cone_futile_ids: dict[int, float] = {}
         self.allow_launchers = (
             not bool(self.combat_spell)
             if allow_launchers is None else bool(allow_launchers))
@@ -3606,11 +3761,12 @@ class FarmTask(BotTask):
         return 0 if self.authored_caster(client, obj) else 1
 
     def cover_allowed(self, client: AtrinikClient, ratio: float,
-                      flee: float) -> bool:
+                      flee: float, *, top_up: bool = True) -> bool:
         """Whether a cover step may take this tick: above the flee
         threshold, with no heal in flight and none due (a usable heal at
-        the heal threshold, its retry time reached). A cover step never
-        pre-empts a heal. A safety that tracks its sent heal
+        the heal threshold, its retry time reached; without ``top_up``, a
+        fielded cone caster fighting back, at the flee threshold). A cover
+        step never pre-empts a heal. A safety that tracks its sent heal
         (heal_in_flight) answers for one in flight; otherwise one sent
         within the heal cooldown counts."""
         safety = self.safety
@@ -3622,9 +3778,11 @@ class FarmTask(BotTask):
         else:
             busy = now - safety._last_heal < safety.heal_cooldown
             ready = True
+        heal_below = (safety.heal_below if top_up else
+                      min(safety.heal_below, safety.flee_below))
         return bool(
             ratio > flee and not busy and
-            not (ready and ratio <= safety.heal_below and
+            not (ready and ratio <= heal_below and
                  safety._usable_heal(client) is not None))
 
     async def break_caster_sight(self, client: AtrinikClient) -> bool:
@@ -5343,25 +5501,57 @@ class FarmTask(BotTask):
         if ring is None:
             return None
         covered = [target_id]
-        hits = cone_hits(ring)
-        bystanders = 0
+        hits = 0
+        bystanders = dangerous = 0
+        target_seen = False
         for other_x, other_y, other in m.targets(friendly=False):
             if other.target_id == target_id:
+                target_seen = True
+                if not self.cone_useless(client, other, origin):
+                    hits += cone_hits(ring)
                 continue
             other_ring = rings.get((other_x - origin[0], other_y - origin[1]))
             if other_ring is None:
                 continue
             if other.target_id in fight_ids:
                 covered.append(other.target_id)
-                hits += cone_hits(other_ring)
+                if not self.cone_useless(client, other, origin):
+                    hits += cone_hits(other_ring)
             else:
                 bystanders += 1
+                if (self.authored_caster(client, other) or
+                        self.out_of_league(client, other)):
+                    dangerous += 1
+        if not target_seen:
+            # Nothing on that square to judge: the geometry alone.
+            hits += cone_hits(ring)
         return ConeShot(
             target_id=target_id, x=x, y=y,
             direction=self._attack_direction(origin[0], origin[1], x, y),
             distance=max(abs(axis[0]), abs(axis[1])), ring=ring,
             aligned=cone_aligned(*axis), covered=tuple(covered), hits=hits,
-            bystanders=bystanders)
+            bystanders=bystanders, dangerous=dangerous)
+
+    def cone_useless(self, client: AtrinikClient, obj,
+                     origin: tuple[int, int] | None = None) -> bool:
+        """Whether her cone cannot hurt this creature: authored immune to
+        its element (authored_cone_immunities), immune by her own casts
+        (_cone_futile_ids), or casts at it from ``origin`` did nothing
+        (_futile_lines)."""
+        now = time.monotonic()
+        if self._cone_futile_ids.get(obj.target_id, 0.0) > now:
+            return True
+        element = cone_element(self.combat_spell)
+        immunities = authored_cone_immunities()
+        if element and any(
+                element in immunities.get(name.casefold().strip(), ())
+                for name in (obj.name, map_object_visual_name(client, obj),
+                             map_object_semantic(client, obj))
+                if name):
+            return True
+        m = client.state.map
+        origin = origin or (m.width // 2, m.height // 2)
+        return self._line_key(client, obj.target_id, origin) in self._futile_lines
 
     def finisher_cone_shot(self, client: AtrinikClient, x: int, y: int,
                            target_id: int, *,
@@ -5370,13 +5560,16 @@ class FarmTask(BotTask):
         """A fielded cone caster's shot at one target, or None: the target
         within CONE_MAX_RANGE rings, not from a square whose casts at it did
         nothing, and on a neutral farm with no bystander inside, as the
-        aimed rules keep other creatures off the ray there."""
+        aimed rules keep other creatures off the ray there. Never one the
+        cone cannot hurt (cone_useless), nor one that would wake an
+        authored caster or an out-of-league kind behind it."""
         m = client.state.map
         origin = origin or (m.width // 2, m.height // 2)
         if self._line_key(client, target_id, origin) in self._futile_lines:
             return None
         shot = self.cone_shot(client, x, y, target_id, origin=origin)
         if (shot is None or shot.ring > self.CONE_MAX_RANGE or
+                not shot.hits or shot.dangerous or
                 (self.neutral_targets and shot.bystanders)):
             return None
         return shot
@@ -5388,7 +5581,8 @@ class FarmTask(BotTask):
         in view x, y, object): the most hits, then an aligned (wider) cone,
         then the nearer target ring, then the most wounded target. Only
         shots worth a finisher cast (the hits of ring CONE_MAX_RANGE)
-        count, and, unless ``bystanders``, none that would wake one."""
+        count, none that would wake an authored caster or an out-of-league
+        kind, and, unless ``bystanders``, none that would wake anyone."""
         m = client.state.map
         origin = (m.width // 2, m.height // 2)
         worth = cone_hits(self.CONE_MAX_RANGE)
@@ -5398,7 +5592,7 @@ class FarmTask(BotTask):
             if self._line_key(client, obj.target_id, origin) in self._futile_lines:
                 continue
             shot = self.cone_shot(client, x, y, obj.target_id, fight_ids)
-            if (shot is None or shot.hits < worth or
+            if (shot is None or shot.hits < worth or shot.dangerous or
                     (shot.bystanders and not bystanders)):
                 continue
             shots.append(((shot.hits, shot.aligned, -shot.ring,
@@ -5413,32 +5607,58 @@ class FarmTask(BotTask):
         The server drops a fire, without a word, while her action timer
         runs (socket_command_fire), and answers one it takes with a new
         timer (the action_time stat). So a cast sent and not yet answered
-        holds the next one for CAST_ACK_SECONDS; unanswered by then it was
-        dropped, and she casts again (cast-dropped). Otherwise she casts
-        once the timer as last reported has run out, plus one server tick
+        holds the next one for CAST_ACK_SECONDS. Only an answer of the
+        cone's own timer (CONE_TIMER_SECONDS) is its acknowledgement; the
+        skill tick alone (CONE_FAILED_TIMER_SECONDS) means the cone failed
+        without its SP. Any other timer answering after the send (an
+        automatic swing) means the cone was dropped, and so does no answer
+        in time: she casts again (cast-dropped). A healing cast in flight
+        holds the cone until its own answer, for at most CAST_ACK_SECONDS,
+        so the two answers are never confused (SafetyPolicy._heal waits for
+        a cone in flight the same way). Otherwise she casts once the timer
+        as last reported has run out, plus one server tick
         (HEAL_TIMER_MARGIN), as heals wait.
         """
         now = time.monotonic() if now is None else now
+        observed = float(getattr(client.state, "stat_observed_at", {}).get(
+            "action_time", 0.0) or 0.0)
         sent = self._cone_cast_sent
         if sent is not None:
-            observed = float(getattr(client.state, "stat_observed_at", {}).get(
-                "action_time", 0.0) or 0.0)
             if observed < sent[0]:
                 if now - sent[0] < self.CAST_ACK_SECONDS:
                     return False
                 self._cone_cast_dropped(client, sent)
+            else:
+                timer = float(client.state.stats.get("action_time", 0) or 0)
+                if abs(timer - CONE_FAILED_TIMER_SECONDS) <= CONE_TIMER_TOLERANCE:
+                    # Taken, but it found no clear first step: no SP spent.
+                    self._refund_cone_cast(sent)
+                elif abs(timer - CONE_TIMER_SECONDS) > CONE_TIMER_TOLERANCE:
+                    self._cone_cast_dropped(client, sent)
             self._cone_cast_sent = None
+            _set_client(client, "offensive_cast_pending_until", 0.0)
+        heal = getattr(self.safety, "_heal_pending", None)
+        if (heal is not None and observed < heal[0] and
+                now - heal[0] < self.CAST_ACK_SECONDS):
+            return False
         return not effective_action_time(client, now - HEAL_TIMER_MARGIN)
+
+    def _refund_cone_cast(self, sent: tuple[float, int, int]) -> None:
+        """Credit back the SP a cone cast reserved that the server did not
+        spend (_sync_offensive_spell_budget never credits more than her SP)."""
+        if self._spell_budget_sp is not None:
+            self._spell_budget_sp += sent[1]
 
     def _cone_cast_dropped(self, client: AtrinikClient,
                            sent: tuple[float, int, int]) -> None:
         """Undo a dropped cast's bookkeeping: the SP it reserved, and its
         feedback and line, so it neither holds the finisher nor counts as a
         cast that did nothing."""
-        _, cost, target_id = sent
-        if self._spell_budget_sp is not None:
-            # _sync_offensive_spell_budget never credits more than her SP.
-            self._spell_budget_sp += cost
+        sent_at, _, target_id = sent
+        self._refund_cone_cast(sent)
+        effect = self._cone_effect
+        if effect is not None and effect[2] == sent_at:
+            self._cone_effect = None
         fired = self._finisher_fired_line
         if fired is not None and fired[0][0] == target_id:
             self._finisher_fired_line = None
@@ -5448,8 +5668,8 @@ class FarmTask(BotTask):
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("cast-dropped",
-                     f"target={target_id}: no action timer within "
-                     f"{self.CAST_ACK_SECONDS:g} s; casting again")
+                     f"target={target_id}: no answer of its own timer "
+                     f"within {self.CAST_ACK_SECONDS:g} s; casting again")
 
     def cone_cast_due(self, client: AtrinikClient, now: float) -> bool:
         """Whether a fielded cone caster mid-fight (a cone cast within
@@ -5461,7 +5681,8 @@ class FarmTask(BotTask):
 
     def _cone_wake_at(self, client: AtrinikClient, now: float) -> float:
         """When the engine should tick next for a fielded cone caster's next
-        cast (TaskEngine.run), or 0 out of a cone fight."""
+        cast (TaskEngine.run): a guard pass just before her timer runs out,
+        then the cast; 0 out of a cone fight."""
         if (not self._last_cone_cast_at or
                 now - self._last_cone_cast_at > self.CONE_FIGHT_SECONDS):
             return 0.0
@@ -5469,25 +5690,35 @@ class FarmTask(BotTask):
             return self._cone_cast_sent[0] + self.CAST_ACK_SECONDS
         observed = float(getattr(client.state, "stat_observed_at", {}).get(
             "action_time", 0.0) or 0.0)
-        timer = float(client.state.stats.get("action_time", 0) or 0)
-        return observed + timer + HEAL_TIMER_MARGIN
+        expiry = observed + float(client.state.stats.get("action_time", 0) or 0)
+        # One guard pass a server tick before the timer runs out, so combat
+        # is off again before the server's automatic swing could come, then
+        # the cast.
+        if now < expiry - self.GUARD_LEAD_SECONDS:
+            return expiry - self.GUARD_LEAD_SECONDS
+        return expiry + HEAL_TIMER_MARGIN
 
     async def hold_caster_combat_off(self, client: AtrinikClient,
                                      now: float) -> None:
         """Keep a fielded cone caster's combat mode off.
 
-        Every hit with no active target turns it on and selects the
+        Every damaging hit while combat is off turns it on and selects the
         attacker (attack_player_retarget); an automatic swing would then
-        switch her skill and hold her next cast for her weapon's delay. So
-        each tick turns it off again, at most every COMBAT_GUARD_SECONDS,
-        and caster_combat_hold stops a heal from turning it back on
-        (SafetyPolicy._restore_heal_combat). A breakout or stand that found
-        no cone shot and turned to the sword is left alone for
-        MELEE_FALLBACK_SECONDS after its last swing order.
+        switch her skill and hold her next cast for her weapon's delay. The
+        hold (caster_combat_hold, renewed here for CASTER_HOLD_SECONDS)
+        makes install_caster_combat_guard's handler answer each such target
+        packet at once, and stops a heal from turning combat back on
+        (SafetyPolicy._restore_heal_combat). Each tick also turns it off,
+        at most every COMBAT_GUARD_SECONDS, should a packet have slipped
+        by. A breakout or stand that found no cone shot and turned to the
+        sword is left alone for MELEE_FALLBACK_SECONDS after its last swing
+        order.
         """
         if now - self._melee_fallback_at < self.MELEE_FALLBACK_SECONDS:
             return
-        _set_client(client, "caster_combat_hold_until", now + 1.0)
+        install_caster_combat_guard(client)
+        _set_client(client, "caster_combat_hold_until",
+                    now + self.CASTER_HOLD_SECONDS)
         if (getattr(client.state, "combat", False) and
                 now - self._combat_guard_at >= self.COMBAT_GUARD_SECONDS):
             self._combat_guard_at = now
@@ -5510,6 +5741,15 @@ class FarmTask(BotTask):
         now = time.monotonic()
         self._cone_cast_sent = (
             now, int(spell.extra.get("cost", 0) or 0), shot.target_id)
+        _set_client(client, "offensive_cast_pending_until",
+                    now + self.CAST_ACK_SECONDS)
+        m = client.state.map
+        origin = (m.width // 2, m.height // 2)
+        self._cone_effect = (
+            time.time(), shot.covered, now,
+            tuple(self._line_key(client, target_id, origin)
+                  for target_id in shot.covered),
+            cone_element(spell.name))
         await client.fire(shot.direction, spell.tag)
         self.commit_offensive_spell(client, spell)
         self._note_side_cast(shot.target_id)
@@ -5520,13 +5760,51 @@ class FarmTask(BotTask):
         self._pursued_retreats = 0
         return True
 
+    def _settle_cone_effect(self, client: AtrinikClient, now: float) -> None:
+        """Judge the last cone cast once its cone has burnt out.
+
+        A cast with a damaging hit line of its element resets the count.
+        After CONE_FUTILE_LIMIT casts in a row with none, the fighters the
+        last one covered are futile for cones from that square (its line
+        keys, as the finisher's futile lines), and when hit lines came but
+        all for 0 (immune) for CONE_FUTILE_SECONDS anywhere
+        (_cone_futile_ids). cone_useless then scores them for no hits, so a
+        pack of them is split ("futile") instead of draining her SP.
+        """
+        pending = self._cone_effect
+        if pending is None or now - pending[2] < self.CONE_EFFECT_SECONDS:
+            return
+        self._cone_effect = None
+        fired_at, covered, _, lines, element = pending
+        hit_lines, damage = cone_damage_since(client, fired_at, element)
+        if damage:
+            self._cone_futile_casts = 0
+            return
+        self._cone_futile_casts += 1
+        if self._cone_futile_casts < self.CONE_FUTILE_LIMIT:
+            return
+        self._cone_futile_casts = 0
+        self._futile_lines.update(lines)
+        if hit_lines:
+            for target_id in covered:
+                self._cone_futile_ids[target_id] = now + self.CONE_FUTILE_SECONDS
+        self._cone_futile_ids = {
+            target_id: until for target_id, until in self._cone_futile_ids.items()
+            if until > now}
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("cone-futile",
+                     "targets=" + ",".join(str(target_id) for target_id in covered) +
+                     f" casts={self.CONE_FUTILE_LIMIT} " +
+                     ("immune" if hit_lines else "no hits"))
+
     def cone_pack_hopeless(self, client: AtrinikClient, pack: list,
                            spell: Item) -> str:
         """Why a fielded cone caster splits this pack rather than cast at
         it, or "": more than PACK_CAST_MAX_PACK, an authored caster or an
-        out-of-league kind among them, or SP for fewer than
-        PACK_CAST_MIN_CASTS casts beyond the healing reserve with no charge
-        in her mana crystal."""
+        out-of-league kind among them, none her cone can hurt
+        (cone_useless), or SP for fewer than PACK_CAST_MIN_CASTS casts
+        beyond the healing reserve with no charge in her mana crystal."""
         if len(pack) > self.PACK_CAST_MAX_PACK:
             return f"pack-of-{len(pack)}"
         for entry in pack:
@@ -5535,6 +5813,8 @@ class FarmTask(BotTask):
                 return "caster"
             if self.out_of_league(client, obj):
                 return "out-of-league"
+        if all(self.cone_useless(client, entry[3]) for entry in pack):
+            return "futile"
         cost = int(spell.extra.get("cost", 0) or 0)
         spare = (self._sync_offensive_spell_budget(client) -
                  self.healing_mana_reserve(client))
@@ -5650,6 +5930,13 @@ class FarmTask(BotTask):
                      f"hits={shot.hits} ring={shot.ring} hp={ratio:.0%} "
                      f"sp={client.state.stats.get('sp', 0)}")
         return True
+
+    def _note_melee_fallback(self, client: AtrinikClient, now: float) -> None:
+        """A breakout or stand turned to the sword: the caster combat
+        guard stands aside (MELEE_FALLBACK_SECONDS) and its hold ends at
+        once, so the server's combat-on answer is not turned off."""
+        self._melee_fallback_at = now
+        _set_client(client, "caster_combat_hold_until", 0.0)
 
     def _stand_targets(self, client: AtrinikClient, visible_threats) -> list:
         """The attackers beside her a cone stand may aim at ((x, y, object),
@@ -7222,9 +7509,20 @@ class FarmTask(BotTask):
     @staticmethod
     def pack_flee(flee_below: float, near: int) -> float:
         """The flee line for this many threats within 4 tiles: the farm
-        tick's dynamic_flee."""
+        tick's dynamic_flee, but for a fielded cone caster
+        (pack_flee_line)."""
         return max(flee_below,
                    0.94 if near >= 3 else 0.80 if near >= 2 else 0.0)
+
+    def pack_flee_line(self, client: AtrinikClient, near: int) -> float:
+        """The farm tick's flee line for this many active threats within 4
+        tiles (dynamic_flee, and the pursuit cast's floor): pack_flee, but
+        a fielded cone caster who can cast faces three or more down to
+        CONE_PACK_FLEE (owner decision, 2026-12-06), never below her own
+        flee threshold."""
+        if near >= 3 and self.cone_caster_spell(client) is not None:
+            return max(self.safety.flee_below, self.CONE_PACK_FLEE)
+        return self.pack_flee(self.safety.flee_below, near)
 
     async def low_health_retreat(self, client: AtrinikClient,
                                  gain_only: bool = False) -> bool:
@@ -7307,7 +7605,7 @@ class FarmTask(BotTask):
             await client.clear_actions()
             if await select_target(client, x, y, obj.target_id):
                 await client.set_combat(True, force=True)
-                self._melee_fallback_at = now
+                self._note_melee_fallback(client, now)
                 self._last_action = now
                 return True
             # The blocker cannot be selected: fall back to retreating.
@@ -7532,7 +7830,7 @@ class FarmTask(BotTask):
                     await client.set_combat(False)
                     return False
                 await client.set_combat(True, force=True)
-                self._melee_fallback_at = now
+                self._note_melee_fallback(client, now)
                 recorder = getattr(client, "record_action", None)
                 if recorder is not None:
                     recorder("cornered-breakout",
@@ -7591,8 +7889,7 @@ class FarmTask(BotTask):
         spell = (self.combat_spell_item(client)
                  if self.spell_only_training(client) else None)
         near = sum(max(abs(tx - cx), abs(ty - cy)) <= 4 for tx, ty in threats)
-        cast_floor = max(self.safety.flee_below,
-                         0.94 if near >= 3 else 0.80 if near >= 2 else 0.0)
+        cast_floor = self.pack_flee_line(client, near)
         castable = [
             (entry, cast_direction) for entry in stand_candidates
             if (cast_direction := self.aimed_fire_direction(
@@ -7678,7 +7975,7 @@ class FarmTask(BotTask):
             await client.clear_actions()
             if await select_target(client, x, y, obj.target_id):
                 await client.set_combat(True, force=True)
-                self._melee_fallback_at = now
+                self._note_melee_fallback(client, now)
                 if recorder is not None:
                     recorder("pursued-stand",
                              f"target={obj.target_id} adjacent={len(adjacent)} "
@@ -8434,12 +8731,17 @@ class FarmTask(BotTask):
         cone_cast_due = False
         if self.cone_caster_spell(client) is not None:
             # A fielded cone caster: combat mode stays off (no auto-melee),
-            # and mid-fight her next cast goes as soon as the server takes
-            # it, throttle or not, with the engine woken for it.
+            # the last cone is judged once it has burnt out, and mid-fight
+            # her next cast goes as soon as the server takes it, throttle
+            # or not, with the engine woken for it.
             await self.hold_caster_combat_off(client, now)
+            self._settle_cone_effect(client, now)
             cone_cast_due = self.cone_cast_due(client, now)
             _set_client(client, "engine_wake_at", self._cone_wake_at(client, now))
         else:
+            # Not (or no longer) able to cast: no hold, so her weapon's
+            # rules may turn combat on (a dry caster).
+            _set_client(client, "caster_combat_hold_until", 0.0)
             _set_client(client, "engine_wake_at", 0.0)
         if now - self._last_action < 0.30 and not cone_cast_due:
             return
@@ -8613,10 +8915,7 @@ class FarmTask(BotTask):
                 return
             await self.invisible_contact_retreat(client)
             return
-        dynamic_flee = max(
-            self.safety.flee_below,
-            0.94 if nearby_count >= 3 else
-            0.80 if nearby_count >= 2 else 0.0)
+        dynamic_flee = self.pack_flee_line(client, nearby_count)
         isolated_kite = bool(
             self.neutral_targets and nearby_count == 1 and
             self._engaged_target is not None and
@@ -8635,11 +8934,17 @@ class FarmTask(BotTask):
             # below decide, as before.
             if await self.low_health_retreat(client, gain_only=True):
                 return
+        # Above the flee line a fielded cone caster with SP fights back
+        # rather than stop to top up (cone_fighting): a heal would cost the
+        # cast it shares her action timer with.
+        top_up = not self.cone_fighting(
+            client, initial_threats, active_threat, hostile_contact)
         # With two threats near (the pack-split retreat's count), that
         # retreat decides: a cover step between its steps only
         # alternates with them.
         if (not out_healed and nearby_count <= 1 and
-                self.cover_allowed(client, ratio, dynamic_flee) and
+                self.cover_allowed(client, ratio, dynamic_flee,
+                                   top_up=top_up) and
                 await self.break_caster_sight(client)):
             # Shot at by a caster she is not going for: out of its line.
             return
@@ -8667,14 +8972,10 @@ class FarmTask(BotTask):
                 return
             self._last_action = time.monotonic()
             return
-        # Above the flee line a fielded cone caster with SP fights back
-        # rather than stop to top up (cone_fighting): a heal would cost the
-        # cast it shares her action timer with. The flee line above still
-        # heals or retreats.
+        # Without a top-up (cone_fighting) safety still settles heals and
+        # feeds her; the flee line above still heals or retreats.
         if (not finish_before_healing and not isolated_kite and
-                not self.cone_fighting(client, initial_threats,
-                                       active_threat, hostile_contact) and
-                not await self.safety.enforce(client)):
+                not await self.safety.enforce(client, top_up=top_up)):
             self._last_action = time.monotonic()
             return
 

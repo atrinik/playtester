@@ -679,12 +679,23 @@ The rules:
   server's flood, with the farm map's authored walls and doors. A shot
   covers the fighters inside (the active threats and her engaged target)
   and sums their hits; any other hostile inside is a bystander it would
-  wake.
+  wake, and a bystander that is an authored caster or an out-of-league
+  kind is a dangerous one. A fighter her cone cannot hurt counts for no
+  hits (`cone_useless`): a kind the content makes immune to its element
+  (`protect_fire` or `protect_cold` 100 on the monster archetype, such as
+  fire elementals, lava golems and fire dragons), or one her cones did
+  nothing to (below).
+- **Caster pack line** (`pack_flee_line`; owner decision, 2026-12-06).
+  With three or more active threats within 4 tiles a fielded cone caster's
+  flee line is `CONE_PACK_FLEE` (0.85, never below her own flee threshold)
+  instead of the 0.94 other builds keep: above it she casts into the pack,
+  at or below it she heals or splits it as before. With two the line stays
+  at 0.80, and the pursuit cast uses the same lines.
 - **Pack cast** (`cone_pack_cast`). With two or more active threats within
-  4 tiles and her health above the pack flee line, she casts at the pack
-  member whose cone is worth the most: the most hits, then an aligned
-  (wider) cone, then the nearer ring, then the most wounded target. The
-  shot must be worth a finisher cast (2 hits) and wake no bystander.
+  4 tiles and her health above that line, she casts at the pack member
+  whose cone is worth the most: the most hits, then an aligned (wider)
+  cone, then the nearer ring, then the most wounded target. The shot must
+  be worth a finisher cast (2 hits) and wake no bystander.
   `farm-pack-cast` records the target, `covered`, `hits`, `distance`,
   `ring`, `aligned`, the pack size, her health and her SP. Short of SP for
   the cast, she draws on a charged mana crystal.
@@ -697,9 +708,19 @@ The rules:
   (`PACK_CAST_MAX_PACK`), an authored caster or an out-of-league kind, or
   when her SP pays fewer than two casts beyond the healing reserve
   (`PACK_CAST_MIN_CASTS`) and her crystal holds no charge. She also splits
-  it when no shot is worth casting, or when the server never acknowledges
-  the shot's target. `farm-pack-split` then adds `reason=`: `pack-of-N`,
-  `caster`, `out-of-league`, `low-sp`, `no-shot` or `unselectable`.
+  it when her cone can hurt none of them, when no shot is worth casting,
+  or when the server never acknowledges the shot's target.
+  `farm-pack-split` then adds `reason=`: `pack-of-N`, `caster`,
+  `out-of-league`, `futile`, `low-sp`, `no-shot` or `unselectable`.
+- **Casts that do nothing** (`_settle_cone_effect`). Each cone cast is
+  judged once its cone has burnt out (0.75 s): a hit line of its element
+  for more than 0 damage counts. After two casts in a row with none
+  (`CONE_FUTILE_LIMIT`) she records `cone-futile`, and the fighters the
+  last one covered are futile for cones from her square (the finisher's
+  futile lines); when hit lines came but all for 0 (an immune kind the
+  content does not name) they are futile anywhere for five minutes. Live
+  that would have been a cast every 1.3 s for no damage, draining her SP
+  and crystal.
 - **Range and position.** The finisher casts at a single target whose ring
   is 4 or less, from any angle (`finisher_cone_shot`); alignment is only a
   preference among pack shots. `caster_kite` holds the target 2 to 4 tiles
@@ -707,12 +728,20 @@ The rules:
   her: at two tiles the cone's three hits land and it cannot reach her. She
   closes in one step at a time on one beyond four. On a neutral farm no
   bystander may be inside the cone, as the old ray rule kept other
-  creatures off the line. A cone pull reaches four tiles, at any angle.
+  creatures off the line, and no single cast, pull or stand anywhere wakes
+  a dangerous bystander: the kite steps to a square whose cone stops short
+  of it. A cone pull reaches four tiles, at any angle.
 - **Cadence** (`cast_timer_ready`). She casts once the server's timer as
-  last reported has run out, plus one server tick (the heals' margin). A
-  cast that no new timer answers within `CAST_ACK_SECONDS` (0.5 s) was
-  dropped: she records `cast-dropped`, credits its SP back, does not count
-  it as a cast that did nothing, and casts again. The cone has burnt out (5
+  last reported has run out, plus one server tick (the heals' margin). Only
+  an answer of the cone's own timer (`CONE_TIMER_SECONDS`, 9 ticks) is its
+  acknowledgement; one tick alone means the cone failed without its SP.
+  Any other timer answering (an automatic swing), or none within
+  `CAST_ACK_SECONDS` (0.5 s), means it was dropped: she records
+  `cast-dropped`, credits its SP back, does not count it as a cast that did
+  nothing, and casts again. A cone and a healing cast are never in flight
+  together, so their answers (both 9 ticks) cannot be confused: a heal
+  waits for a cone's answer (`offensive_cast_pending`), and a cone for a
+  heal's. The cone has burnt out (5
   ticks) before her timer runs out (9), so the finisher judges the last
   cast then instead of waiting for feedback. Mid-fight her next cast skips
   the farm's 0.3 s tick throttle, and the engine wakes for it
@@ -722,27 +751,39 @@ The rules:
   the queue of player commands read with it
   (`socket_server_command_queue_reset`), so a target sent just before a
   clear is lost and the cone would follow the old selection.
-- **No auto-melee** (`hold_caster_combat_off`, `caster_combat_hold`). Each
-  farm tick turns combat mode off when a hit turned it on, and no heal turns
-  it back on. A dry caster still fights with her weapon
-  ([combat builds](#combat-builds-per-spot-2026-11-26)). A breakout or stand
-  that found no cone shot and turned to the sword is left alone for 2 s.
-- **Offence while hurt** (`cone_fighting`). Above the flee line she does not
-  stop to top up her health while a cast will follow: she has SP for one
-  (or a charged crystal), and either a pack she does not split with a shot
-  worth casting, or a single active threat within 4 tiles that she fights
-  (her engaged target when she has one) and has a shot at. A healing spell, rod or wand and a cast share her
-  action timer, so each top-up cost a cast. A potion or scroll, which no
-  timer gates, is still used as before, and so is any heal when no cast
-  follows (a pack she splits, no shot). Eating waits for the end of the
-  fight too, as safety eats only when no heal is due. At the flee line
-  (the pack flee line with two or more near) she heals or retreats as
-  before. The flee lines and the recall, out-healed and healing-outpaced
-  rules are unchanged.
+- **No auto-melee** (`install_caster_combat_guard`, `caster_combat_hold`).
+  With combat off no target is active, so every damaging hit selects the
+  attacker and turns combat on (`attack_player_retarget`), and her next
+  player tick runs her queued commands, then the automatic swing. Her
+  casts come a tick or two after her timer runs out, so a hit just before
+  that would draw a swing: her skill switches and the next cast waits 3 s.
+  So while the farm holds combat off (renewed each tick), a client event
+  handler answers that target packet with combat off as it arrives, which
+  her server tick then runs before its swing check. Each farm tick also
+  turns it off should one slip by, the engine wakes her for one such pass
+  a server tick before her timer runs out, and no heal turns combat back
+  on. A dry caster still fights with her weapon
+  ([combat builds](#combat-builds-per-spot-2026-11-26)), and a breakout or
+  stand that found no cone shot and turned to the sword ends the hold and
+  is left alone for 2 s.
+- **Offence while hurt** (`cone_fighting`, `SafetyPolicy.enforce` without
+  `top_up`). Above the flee line she does not stop to top up her health
+  while a cast will follow: she has SP for one (or a charged crystal), and
+  either a pack she does not split with a shot worth casting, or a single
+  active threat within 4 tiles that she fights (her engaged target when
+  she has one) and has a shot at. A healing spell, rod or wand and a cast
+  share her action timer, so each top-up cost a cast. Only the top-up is
+  skipped: safety still settles a heal in flight, still eats, and heals at
+  the flee threshold, and the cover step does not wait for a top-up that
+  will not come. A potion or scroll, which no timer gates, is still used
+  as before, and so is any heal when no cast follows (a pack she splits,
+  no shot). At the flee line (the pack flee line with two or more near)
+  she heals or retreats as before. The flee thresholds and the recall,
+  out-healed and healing-outpaced rules are unchanged.
 - **Breakouts** (`cone_stand`). The cornered breakout, the pursued stand and
   its latch cast the cone at the attackers beside her (an authored caster
-  first, then the cone covering the most, bystanders or not) instead of
-  swinging, and hold between casts with combat off. They record
+  first, then the cone covering the most, any bystander but a dangerous
+  one) instead of swinging, and hold between casts with combat off. They record
   `cornered-breakout-cast` and `pursued-stand-cast`. The pursuit cast
   (`pursued-cast`) aims the cone that covers the most and records
   `covered=`. Without SP for a cast, or with no cone that reaches any of
@@ -761,18 +802,18 @@ Accepted limits:
 
 - The hits assume the monsters stand still. One that walks onto a burning
   tile takes an extra hit; one that walks out takes fewer.
-- Bystanders block only a pack cast, and every cone on a neutral farm. A
-  single-target cone on an aggressive farm may still wake one in its wedge,
-  as the exact-line cone could.
-- With three or more within 4 tiles she casts only above the 94% pack flee
-  line, which is unchanged. So she casts into a pack of three once or twice
-  and then splits it. Lowering that line for a fielded caster would be an
-  owner decision.
+- Ordinary bystanders block only a pack cast, and every cone on a neutral
+  farm. A single-target cone on an aggressive farm may still wake one in
+  its wedge, as the exact-line cone could; only dangerous ones block it.
+- An immune kind is known from its archetype's name only: one renamed on
+  its map is found by her own casts, two of them, instead.
 - Pulls still need a lone target and gather no packs; that is the pull
   planner's job. The analyzer still rates one hit per cast; that belongs to
   the spot model.
-- The combat guard runs on the farm tick, so a swing can still land between
-  a hit and her next tick, at most a quarter of a second later.
+- The combat guard answers as fast as the connection: a hit in the server
+  tick just before her timer runs out can still draw a swing when the
+  round trip is longer than the rest of that tick, or while her event loop
+  is stalled.
 - Terrain is the authored map's: a door opened in game still counts as
   closed, and a wall the terrain data misses makes casts that do nothing
   (the futile-line rule then moves her). The cone is modelled on her own
@@ -780,10 +821,9 @@ Accepted limits:
   floors allow, which on stacked maps can carry it past a wall.
 - An acknowledgement slower than `CAST_ACK_SECONDS` (server lag) is taken
   for a drop: the cast is sent again and the server drops that one. Her
-  SP budget nets out, but the fire metric and the analyzer's spell
-  attribution count the second send. A healing spell sent in the moment
-  between a cast and its acknowledgement is still dropped by the server,
-  as before this change.
+  SP budget nets out once her SP arrives, but the fire metric and the
+  analyzer's spell attribution count the second send. A swing with the
+  cone's exact timer (9 ticks) would pass for its acknowledgement.
 
 ## Stop: no tasks except survival
 
