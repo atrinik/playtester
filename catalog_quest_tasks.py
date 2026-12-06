@@ -1377,14 +1377,19 @@ class QuestErrandTask(CatalogQuestTask):
     The trip leaves the farm circuit, whose death and recall handling
     never sees it, so like ManaCrystalUpgradeTask it fails itself on a
     death or emergency recall during the trip (trip_failure) and after
-    MAX_SECONDS; autoplay then backs off for a day.
+    ``max_seconds`` (MAX_SECONDS unless autoplay sizes it to the route:
+    AutoplayTask._errand_seconds); autoplay then backs off for a day.
+    Unlike the crystal trip it has no walk-out: autoplay's walk home
+    before farming (farm_home_first) takes her out of a dungeon.
     """
 
     MAX_SECONDS = 30 * 60
 
     def __init__(self, graph: WorldGraph, policy: QuestPolicy,
-                 catalog: dict[str, QuestDefinition] | None = None):
+                 catalog: dict[str, QuestDefinition] | None = None, *,
+                 max_seconds: float | None = None):
         super().__init__(graph, policy, catalog)
+        self.max_seconds = float(max_seconds or self.MAX_SECONDS)
         self._started_at = 0.0
         self._started_epoch = 0.0
 
@@ -1401,8 +1406,8 @@ class QuestErrandTask(CatalogQuestTask):
         if failure:
             self.fail(failure)
             return
-        if now - self._started_at > self.MAX_SECONDS:
-            self.fail(f"trip took over {self.MAX_SECONDS // 60} minutes")
+        if now - self._started_at > self.max_seconds:
+            self.fail(f"trip took over {self.max_seconds // 60:.0f} minutes")
             return
         await super().tick(client)
 

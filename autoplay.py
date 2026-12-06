@@ -60,6 +60,13 @@ class AutoplayTask(BotTask):
     GALANN_QUEST = "Galann's Revenge"
     GALANN_LEVEL = MANA_CRYSTAL_UPGRADE_LEVEL
     GALANN_RETRY = 24 * 60 * 60
+    # Its time cap follows its route: the crystal trip's 30 minutes
+    # (ManaCrystalUpgradeTask.MAX_SECONDS) cover its 14 transitions from
+    # Gandyld to the pool and back, about 128 s each; Galann's legs are
+    # counted (_mana_crystal_errand_maps, 23 from Brynknot to Torathog and
+    # back), plus ERRAND_APPROACH_TRANSITIONS from where she farms.
+    ERRAND_SECONDS_PER_TRANSITION = 128
+    ERRAND_APPROACH_TRANSITIONS = 10
     # A mana-crystal errand is skipped while a map it crosses saw a death,
     # or a pack or out-damaged failure, this recently. A week: her Old
     # Outpost deaths came one to three days apart (2026-11-18, 11-19,
@@ -112,6 +119,9 @@ class AutoplayTask(BotTask):
         # circuit (AutoplayTask.HANDOVER_SECONDS).
         self._handover_since: float | None = None
         self.safety = SafetyPolicy()
+        # Per errand, the transitions its fixed legs took when its route
+        # was last checked (_mana_crystal_errand_maps).
+        self._errand_transitions: dict[str, int] = {}
 
     def _needs_temple_food(self, client: AtrinikClient) -> bool:
         """Starving where nothing else will feed her.
@@ -357,15 +367,19 @@ class AutoplayTask(BotTask):
             access = unlocks.unlock_state(client, self.graph).access
         except Exception:
             access = None
+        transitions = 0
         for source, destination in zip(stops, stops[1:]):
             try:
                 route = self.graph.route(source, destination, access=access,
                                          source_xy=source_xy)
             except (ValueError, KeyError):
                 route = []
+            transitions += len(route)
             maps.update(edge.source for edge in route)
             maps.update(edge.destination for edge in route)
             source_xy = None
+        # Its legs' length sizes a quest errand's time cap (_start_galann).
+        self._errand_transitions[detour] = transitions
         if not fixed and stops[0] not in stops[1:]:
             maps.discard(stops[0])
         maps.discard("")
@@ -524,12 +538,25 @@ class AutoplayTask(BotTask):
             int(client.state.stats.get("level", 0) or 0) >= self.GALANN_LEVEL and
             not self._mana_crystal_backed_off(client, "galann"))
 
+    def _errand_seconds(self, client: AtrinikClient, detour: str) -> float:
+        """A quest errand's time cap, sized to its route: its legs'
+        transitions (counted by the route check, _mana_crystal_errand_maps)
+        and ERRAND_APPROACH_TRANSITIONS, at ERRAND_SECONDS_PER_TRANSITION;
+        never below the crystal trip's 30 minutes."""
+        if detour not in self._errand_transitions:
+            self._mana_crystal_errand_maps(client, detour)
+        transitions = (self._errand_transitions.get(detour, 0) +
+                       self.ERRAND_APPROACH_TRANSITIONS)
+        return max(float(QuestErrandTask.MAX_SECONDS),
+                   transitions * float(self.ERRAND_SECONDS_PER_TRANSITION))
+
     async def _start_galann(self, client: AtrinikClient) -> None:
         await client.clear_actions()
         await client.set_combat(False)
         await client.clear_target()
-        await self._set_child(client, "galann-revenge",
-                              QuestErrandTask(self.graph, POLICIES[self.GALANN_QUEST]))
+        await self._set_child(client, "galann-revenge", QuestErrandTask(
+            self.graph, POLICIES[self.GALANN_QUEST],
+            max_seconds=self._errand_seconds(client, "galann")))
 
     async def _start_mana_crystal_upgrade(
             self, client: AtrinikClient) -> None:

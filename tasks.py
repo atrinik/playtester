@@ -1176,33 +1176,44 @@ def _quest_wanted_names() -> frozenset[str] | None:
     return quest_item_names()
 
 
-def _plain_sale_candidates(client: AtrinikClient) -> list[Item]:
-    """Carried items an ordinary-loot sale may consider (sellable_valuables,
-    dead_weight_consumables): identified, unapplied, paid, neither cursed
-    nor damned, carried directly (not in a bag), and locked only where her
-    own protector would lock it (InventoryPolicy.should_lock: a single
-    jewel, pearl or nugget of quality 90 or more, a magical wand); the
-    sale unlocks it (SellJunkTask). The protector already removes every
-    lock should_lock would not place, so a lock is not taken as the
-    owner's. A named item (a capital letter or a possessive, such as the
-    Clearhaven emerald or Silmedsen's potion bottle, both gem-typed quest
-    items), a name with a reserve word and anything a formal quest asks
-    for is kept, as obsolete_food keeps them. Unreadable quest data keeps
-    them all."""
+# A gem's or pearl's quality title (content arch/artifacts.art) that holds
+# a reserve word ("exceptional"): no reason to keep the stone.
+GEM_QUALITY_TITLE_RESERVE = "of exceptional beauty"
+
+
+def _plain_sale_candidates(client: AtrinikClient, items: Sequence[Item] | None = None,
+                           *, protector_locks: bool = True) -> list[Item]:
+    """Carried items (or ``items``, a chest's) an ordinary-loot sale may
+    consider (sellable_valuables, dead_weight_consumables): identified,
+    unapplied, paid, neither cursed nor damned and, carried, directly (not
+    in a bag). A locked item only with ``protector_locks``, and only where
+    her own protector would lock it (InventoryPolicy.should_lock: a single
+    jewel, pearl or nugget of quality 90 or more); the sale unlocks it
+    (SellJunkTask). The protector already removes every lock should_lock
+    would not place, so such a lock is not taken as the owner's; any
+    other lock is. A named item (a capital letter or a possessive, such
+    as the Clearhaven emerald or Silmedsen's potion bottle, both
+    gem-typed quest items), a name with a reserve word (a gem's quality
+    title "of exceptional beauty" is none: GEM_QUALITY_TITLE_RESERVE) and
+    anything a formal quest asks for is kept, as obsolete_food keeps
+    them. Unreadable quest data keeps them all."""
     wanted = _quest_wanted_names()
     if wanted is None:
         return []
     policy = InventoryPolicy()
     reserve = policy.reserve_words + JunkPolicy().keep_patterns
     found = []
-    for item in client.state.inventory:
+    for item in (client.state.inventory if items is None else items):
         name = item.name.casefold()
+        checked = (name.replace(GEM_QUALITY_TITLE_RESERVE, "")
+                   if item.item_type in storage.GEM_TYPES else name)
         if (not policy.identified(item) or
                 item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID |
                               c.ITEM_CURSED | c.ITEM_DAMNED) or
-                (item.flags & c.ITEM_LOCKED and not policy.should_lock(item)) or
+                (item.flags & c.ITEM_LOCKED and
+                 not (protector_locks and policy.should_lock(item))) or
                 item.name != name or "'" in name or
-                any(word in name for word in reserve) or
+                any(word in checked for word in reserve) or
                 any(quest_name in name for quest_name in wanted)):
             continue
         found.append(item)
@@ -1225,38 +1236,56 @@ def sellable_valuables(client: AtrinikClient) -> list[Item]:
             not item.flags & c.ITEM_MAGICAL]
 
 
-# What identifying an unknown gem, jewel, pearl or nugget is worth: a shop
-# pays a fifth of the identified value (server shop.c), here averaged over
-# the artifacts the item can become (content arch/artifacts.art, weighted
-# by chance, each allowed from its difficulty: server artifact.c), by
-# treasure difficulty. Unknown, any of them sells for its base value only,
-# 1 copper (UNIDENTIFIED_VALUABLE_PAYOUT).
-VALUABLE_PAYOUTS: tuple[tuple[int, dict[int, int]], ...] = (
-    (20, {c.TYPE_GEM: 102, c.TYPE_JEWEL: 3_959, c.TYPE_PEARL: 33,
-          c.TYPE_NUGGET: 61}),
-    (10, {c.TYPE_GEM: 102, c.TYPE_JEWEL: 371, c.TYPE_PEARL: 17,
-          c.TYPE_NUGGET: 30}),
-    (0, {c.TYPE_GEM: 102, c.TYPE_JEWEL: 104, c.TYPE_PEARL: 8,
-         c.TYPE_NUGGET: 24}),
-)
+# What an unknown gem, jewel, pearl or nugget pays once identified, by the
+# treasure difficulty it dropped at, as (difficulty from, copper) steps:
+# the expected shop price over how the server makes one. A random_gem roll
+# (content arch/treasures.trs) tries an artifact 90% of the time, or 1 in
+# 20 otherwise (artifact_chance 90, CHANCE_FOR_ARTIFACT: server
+# treasure.c), so 90.5%. artifact_generate (server artifact.c) draws twice
+# by chance from every artifact of the item's type, keeps the first one
+# allowed at the difficulty, and else takes the first allowed one of the
+# type's list (the file's last: the loader prepends). An artifact adds its
+# value to the base value (gem 3, jewel 5, pearl 40, nugget 5), and a shop
+# pays a fifth of it, at least 1 (server shop.c). Treasure affinity is
+# taken as none. Unknown, any of them sells for 1 copper (shop.c values it
+# at 3): UNIDENTIFIED_VALUABLE_PAYOUT. Derived from the pinned content
+# (test_identify_payouts_follow_the_server_model checks every step).
+VALUABLE_PAYOUTS: dict[int, tuple[tuple[int, int], ...]] = {
+    c.TYPE_GEM: ((0, 1), (1, 26), (3, 92)),
+    c.TYPE_JEWEL: ((0, 1), (2, 89), (9, 367), (20, 3_770), (30, 6_976),
+                   (50, 8_424)),
+    c.TYPE_PEARL: ((0, 8), (1, 10), (5, 18), (10, 19), (15, 22), (20, 37),
+                   (25, 60), (30, 68), (35, 81), (40, 95), (45, 109),
+                   (50, 150), (60, 176)),
+    c.TYPE_NUGGET: ((0, 14), (5, 24), (7, 26), (10, 31), (12, 40), (18, 49),
+                    (20, 62), (25, 60), (30, 79), (50, 92), (60, 101),
+                    (85, 104), (90, 109), (95, 113)),
+}
 UNIDENTIFIED_VALUABLE_PAYOUT = 1
 VALUABLE_DIFFICULTY_MARGIN = 10
 
 
+def valuable_payout(item_type: int, difficulty: int) -> int:
+    """The expected identified shop price of a gem, jewel, pearl or nugget
+    dropped at treasure ``difficulty`` (VALUABLE_PAYOUTS); 0 for anything
+    else."""
+    steps = VALUABLE_PAYOUTS.get(item_type, ())
+    return next((payout for floor, payout in reversed(steps)
+                 if difficulty >= floor), 0)
+
+
 def identify_payoff(level: int, item_type: int, quantity: int = 1) -> int:
     """What identifying a stack of unknown valuables adds to its sale: the
-    expected identified payout (VALUABLE_PAYOUTS) less what it fetches
-    unknown; 0 for anything but a gem, jewel, pearl or nugget. The
-    treasure difficulty (a map's: content map headers) is taken as
-    VALUABLE_DIFFICULTY_MARGIN below her level, a conservative stand-in
-    for where she farms: her spots' monsters are near her level, and
-    their maps' difficulty a few below theirs (the Underground City's
-    level 30-38 monsters on difficulty 35, the Burnt Forest's 26-30 on
-    22, Eld Woods' 19-21 on 18)."""
+    expected identified payout (valuable_payout) less what it fetches
+    unknown; 0 for anything but a gem, jewel, pearl or nugget. A
+    monster's loot is made at its own level (server types/spawn_point.c,
+    and the fallback loot at attack.c), so the treasure difficulty is the
+    level of what she killed, taken as VALUABLE_DIFFICULTY_MARGIN below
+    hers: a conservative stand-in, since the spots she farms hold
+    monsters near her level (level 36-38 in the Underground City at her
+    level 42)."""
     difficulty = max(0, int(level or 0) - VALUABLE_DIFFICULTY_MARGIN)
-    payouts = next(table for floor, table in VALUABLE_PAYOUTS
-                   if difficulty >= floor)
-    payout = payouts.get(item_type, 0)
+    payout = valuable_payout(item_type, difficulty)
     if payout <= UNIDENTIFIED_VALUABLE_PAYOUT:
         return 0
     return (payout - UNIDENTIFIED_VALUABLE_PAYOUT) * max(1, int(quantity or 1))
@@ -1291,14 +1320,18 @@ def weaker_than_her_cast(client: AtrinikClient, name: str) -> bool:
             for spell in builds.AREA_SPELLS + builds.SINGLE_SPELLS))
 
 
-def dead_weight_consumables(client: AtrinikClient) -> list[Item]:
-    """Carried consumables she never uses, sold on her junk sales: the
-    potions DEAD_WEIGHT_POTION names, and wands, rods and scrolls weaker
-    than her own cast (weaker_than_her_cast). Recall, heal, cure,
-    identify, depletion, recharge and remove curse or damnation items
-    never match, nor anything _plain_sale_candidates keeps."""
+def dead_weight_consumables(client: AtrinikClient,
+                            items: Sequence[Item] | None = None) -> list[Item]:
+    """Carried consumables (or ``items``, a chest's) she never uses, sold
+    on her junk sales: the potions DEAD_WEIGHT_POTION names, and wands,
+    rods and scrolls weaker than her own cast (weaker_than_her_cast).
+    Recall, heal, cure, identify, depletion, recharge and remove curse or
+    damnation items never match, nor anything _plain_sale_candidates
+    keeps, nor any locked item: only the valuables sale undoes her
+    protector's locks, and her protector never locks one of these
+    (FarmTask.maintain_inventory)."""
     found = []
-    for item in _plain_sale_candidates(client):
+    for item in _plain_sale_candidates(client, items, protector_locks=False):
         if item.item_type == c.TYPE_POTION:
             if DEAD_WEIGHT_POTION.search(item.name):
                 found.append(item)
@@ -5655,7 +5688,11 @@ class FarmTask(BotTask):
                 return True
             if (item.tag not in self._protected_items and
                     self.inventory_policy.should_lock(item) and
-                    not item.flags & c.ITEM_LOCKED):
+                    not item.flags & c.ITEM_LOCKED and
+                    # A device weaker than her cast is for sale
+                    # (dead_weight_consumables): no lock of hers keeps it.
+                    not (item.item_type in (c.TYPE_WAND, c.TYPE_ROD) and
+                         weaker_than_her_cast(client, item.name))):
                 await client.lock_item(item.tag)
                 self._protected_items.add(item.tag)
                 self._last_action = time.monotonic()

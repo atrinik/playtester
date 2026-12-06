@@ -8537,13 +8537,23 @@ def spell_goal(graph: "WorldGraph", client: AtrinikClient) -> "SpellOffer | None
         if offer.spell in builds.SPELL_GOALS and offer.spell not in given_up])
 
 
+# A recall's price before any merchant quoted one (spell_goal_reserve). No
+# merchant stocks a fixed recall: wands of word of recall come from random
+# rolls (the Asteria sage's random_wand at merchant level 35: wand level
+# 15-30, 14-32 charges), priced 19 x (1 + level x charges) (her quote of
+# 2026-12-06, a level-17 wand, was 9,063). 10,000 is about that range's
+# middle (4,009 to 18,259).
+RECALL_PRICE_ESTIMATE = 10_000
+
+
 def spell_goal_reserve(client: AtrinikClient) -> int:
     """What buying her spell goal never spends: her spending reserve
     (FarmCircuitTask._spending_reserve) and, while no recall of hers works
     from RECALL_REQUIRED_LEVEL, the price of the recall she was last
-    quoted (RECALL_QUOTE_KEY), however old: a way out comes before an
-    upgrade, and the learn errand runs before recall shopping, whose
-    next quote may not have come yet."""
+    quoted (RECALL_QUOTE_KEY), however old, or RECALL_PRICE_ESTIMATE
+    before any quote: a way out comes before an upgrade, and the learn
+    errand runs before recall shopping, whose next quote may not have
+    come yet."""
     reserve = FarmCircuitTask._spending_reserve(client)
     level = int((getattr(client.state, "stats", {}) or {}).get("level", 0) or 0)
     if level < RECALL_REQUIRED_LEVEL or has_working_recall(client):
@@ -8552,8 +8562,8 @@ def spell_goal_reserve(client: AtrinikClient) -> int:
         RECALL_QUOTE_KEY) or {}
     cost = quote.get("unit_cost")
     if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0:
-        reserve += int(cost)
-    return reserve
+        return reserve + int(cost)
+    return reserve + RECALL_PRICE_ESTIMATE
 
 
 def spell_goal_alerts(graph: "WorldGraph", client: AtrinikClient
@@ -13086,10 +13096,13 @@ class FarmCircuitTask(BotTask):
         """What a storage visit takes out of the chest besides sellable
         stock: her active build's best stored items that beat what she
         wears in their slot (by the equip loop's margin), its consumables
-        (_consumable), and her best bag of holding while she needs one and
-        carries none. On a build change's swap trip, items deposited
-        earlier this session may come back too: the build that put them
-        away no longer applies."""
+        (_consumable), her best bag of holding while she needs one and
+        carries none, and, while she is below her cash buffer (_cash_short),
+        up to STORE_BATCH consumables she never uses
+        (tasks.dead_weight_consumables), for the next junk sale: an earlier
+        swap trip stored her weak area wands. On a build change's swap
+        trip, items deposited earlier this session may come back too: the
+        build that put them away no longer applies."""
         state = client.state
         build = self._build(client)
         level = int(state.stats.get("level", 0) or 0)
@@ -13115,6 +13128,10 @@ class FarmCircuitTask(BotTask):
             bag = storage.best_bag(contents)
             if bag is not None:
                 wants.add(bag.tag)
+        if self._cash_short(client):
+            dead = dead_weight_consumables(
+                client, [item for item in contents if item.tag in chest])
+            wants.update(item.tag for item in dead[:self.STORE_BATCH])
         return wants
 
     # Applies the unready sequence (open, then close) may take in all,
@@ -13478,13 +13495,15 @@ class FarmCircuitTask(BotTask):
                 self.clock() >= self._cure_funding_retry_at)
 
     def _cure_funding_wants(self, client: AtrinikClient) -> Callable[[Item], bool]:
-        """What to take from the chest: identified sellable junk, and the
+        """What to take from the chest: identified sellable junk and
+        consumables she never uses (tasks.dead_weight_consumables), and the
         unidentified stock too once identify-all is affordable."""
         policy = InventoryPolicy()
         identify = (BuyShopUpgradeTask.wallet_value(client) >=
                     self.MASS_IDENTIFY_COST + 1_000)
         return lambda item: (
             policy.sellable_junk(item) or
+            bool(dead_weight_consumables(client, [item])) or
             (identify and policy.apartment_unidentified(item)))
 
     def _new_cure_funding(self, client: AtrinikClient) -> NavigateThenTask:

@@ -302,11 +302,23 @@ Getting the crystal and upgrading it:
   carried items, as after the opening crystal. It has the trip guards
   below but no walk-out: a failed trip leaves her where it ended, and
   autoplay's walk home before farming (`farm_home_first`) takes her out
-  of the Old Outpost. Owner request, 2026-12-06.
+  of the Old Outpost. Its time cap follows its route: the crystal trip's
+  30 minutes cover 14 transitions (about 128 s each), and Galann's legs
+  (23 transitions from Brynknot to Torathog and back, counted by the
+  route check) plus 10 for the way from her farm give about 70 minutes.
+  Owner request, 2026-12-06.
+  - **Watch item.** `old_outpost_0202` holds lava golems (level 16,
+    immune to fire, 80% fire attack) and the route runs past them, while
+    she has no fire protection. The quest kill fights with her default
+    farm routine (her weapon: Firestorm would not hurt them). Beyond the
+    route-danger skip (deaths and pack failures on its maps within a
+    week), nothing steers around fire-immune kinds: avoiding them needs
+    the farm's per-kind tactics, which belong to the combat work. Watch
+    the first live trip.
 - **Trip guards.** The trip runs outside the farm circuit, whose death and
   recall handling never sees it. It fails on a death or emergency recall
-  recorded after it started, and after 30 minutes. A failed trip waits a
-  day before it is tried again.
+  recorded after it started, and after 30 minutes (Galann's: sized to its
+  route, above). A failed trip waits a day before it is tried again.
 - **Start gates (all four errands).** None starts while she is
   unprepared (`unprepared_for_trips`) or farms to fund her cure. Each also
   needs a ready recall source (`FarmTask.emergency_recall_candidates`; a

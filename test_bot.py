@@ -26899,6 +26899,15 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(autoplay.phase, "galann-revenge")
         self.assertIsInstance(autoplay.child, QuestErrandTask)
         self.assertEqual(autoplay.child.policy.name, AutoplayTask.GALANN_QUEST)
+        # Its time cap follows its route: the legs' transitions (counted by
+        # the route check) and the way from her farm, at the crystal
+        # trip's pace.
+        legs = autoplay._errand_transitions["galann"]
+        self.assertGreaterEqual(legs, 20)
+        self.assertEqual(autoplay.child.max_seconds,
+                         (legs + AutoplayTask.ERRAND_APPROACH_TRANSITIONS) *
+                         AutoplayTask.ERRAND_SECONDS_PER_TRANSITION)
+        self.assertGreater(autoplay.child.max_seconds, 60 * 60)
         # A failed trip waits a day, persisted.
         autoplay.child.fail("death during the trip")
         asyncio.run(autoplay.tick(client))
@@ -42636,6 +42645,9 @@ class InventoryStorageTests(unittest.TestCase):
             # A single preserved nugget her protector locked: sold, unlocked.
             Item(53, item_type=c.TYPE_NUGGET, quality=100, flags=c.ITEM_LOCKED,
                  name="copper nugget of medium size"),
+            # A quality title with a reserve word is no reserve.
+            Item(54, item_type=c.TYPE_JEWEL, quality=100,
+                 name="diamond jewel of exceptional beauty"),
         ]
         kept = [
             # A lock her protector would not place (gems stack): the owner's.
@@ -42645,32 +42657,37 @@ class InventoryStorageTests(unittest.TestCase):
             Item(62, item_type=c.TYPE_PEARL, quality=80, flags=c.ITEM_MAGICAL,
                  name="pearl of medium quality"),
             Item(63, item_type=c.TYPE_JEWEL, quality=255, name="jewel"),
+            # Any other reserve word still keeps one.
+            Item(64, item_type=c.TYPE_GEM, quality=100, name="exceptional star gem"),
         ]
         for item in valuables + kept:
             client.state.place_item(item, 7)
         with patch("atrinik_bot.quests.quest_item_names", return_value=frozenset()):
-            # Her buffer: the cure and her errands' reserves (no seller
-            # known here, so no spell goal).
-            self.assertEqual(circuit._cash_buffer(client), circuit._spending_reserve(client))
+            # Her buffer: the cure and her errands' reserves, and a recall's
+            # estimated price while none works and none was quoted (no
+            # seller known here, so no spell goal).
+            from .navigation import RECALL_PRICE_ESTIMATE
+            self.assertEqual(circuit._cash_buffer(client),
+                             circuit._spending_reserve(client) + RECALL_PRICE_ESTIMATE)
             self.assertTrue(circuit._cash_short(client))
             self.assertEqual(sorted(item.tag for item in circuit._identified_junk(client)),
-                             [50, 51, 52, 53])
-            self.assertFalse({50, 51, 52, 53} & {
+                             [50, 51, 52, 53, 54])
+            self.assertFalse({50, 51, 52, 53, 54} & {
                 item.tag for item in circuit._storable_items(client)})
             # A few stacks ride along with a sale; alone they wait ...
             self.assertFalse(circuit._needs_junk_sale(client))
             # ... for STORE_BATCH items.
-            for tag in range(70, 70 + circuit.STORE_BATCH - 4):
+            for tag in range(70, 70 + circuit.STORE_BATCH - 5):
                 client.state.place_item(Item(tag, item_type=c.TYPE_BOOK, quality=80,
                                              name="book of tales"), 7)
             self.assertTrue(circuit._needs_junk_sale(client))
             sale = circuit._new_junk_sale(client).task
             # Sold after the rest, and only while she is below the buffer.
-            self.assertEqual(sale.funding_tags, frozenset({50, 51, 52, 53}))
+            self.assertEqual(sale.funding_tags, frozenset({50, 51, 52, 53, 54}))
             self.assertFalse(sale.funded(client))
             client.state.bank_balance = circuit._cash_buffer(client)
             self.assertTrue(sale.funded(client))
-            self.assertFalse({50, 51, 52, 53} & {
+            self.assertFalse({50, 51, 52, 53, 54} & {
                 item.tag for item in circuit._identified_junk(client)})
             # An unknown balance sells nothing for it.
             client.state.bank_balance, client.state.bank_balance_known = 0, False
@@ -42697,10 +42714,9 @@ class InventoryStorageTests(unittest.TestCase):
                  name="potion of freezing (lvl 16)"),
             Item(14, item_type=c.TYPE_POTION, quality=80, flags=magical,
                  name="glass dust of icestorm (lvl 5)"),
-            # Locked by her protector (a magical wand): the sale unlocks it.
-            Item(15, item_type=c.TYPE_WAND, quality=80, flags=magical | c.ITEM_LOCKED,
+            Item(15, item_type=c.TYPE_WAND, quality=80, flags=magical,
                  name="pine wand of firestorm (lvl 2)"),
-            Item(16, item_type=c.TYPE_WAND, quality=80, flags=magical | c.ITEM_LOCKED,
+            Item(16, item_type=c.TYPE_WAND, quality=80, flags=magical,
                  name="pine wand of icestorm (lvl 5)"),
             Item(17, item_type=c.TYPE_SCROLL, quality=80, flags=magical,
                  name="paper scroll of cause light wounds (lvl 13)"),
@@ -42725,6 +42741,10 @@ class InventoryStorageTests(unittest.TestCase):
             # Potions stack, so her protector never locks one: the owner did.
             Item(28, item_type=c.TYPE_POTION, quality=100, flags=magical | c.ITEM_LOCKED,
                  name="potion of minor dexterity (lvl 3)"),
+            # Nor a device weaker than her cast (FarmTask.maintain_inventory):
+            # a lock on one is the owner's too.
+            Item(29, item_type=c.TYPE_WAND, quality=80, flags=magical | c.ITEM_LOCKED,
+                 name="pine wand of firestorm (lvl 2)"),
         ]
         for item in sold + kept:
             client.state.place_item(item, 7)
@@ -42740,20 +42760,142 @@ class InventoryStorageTests(unittest.TestCase):
             circuit._build_name = "aoe"
             self.assertFalse(circuit._consumable(client, client.state.items[15]))
             self.assertTrue(circuit._consumable(client, client.state.items[21]))
+            # Stored at home (by an earlier swap trip), they come back out
+            # on a storage visit or a cure-funding chest trip while she is
+            # below her buffer, at most STORE_BATCH at a time.
+            chest = [Item(40 + index, item_type=c.TYPE_WAND, quality=80, flags=magical,
+                          name="pine wand of firestorm (lvl 2)") for index in range(10)]
+            chest += [Item(51, item_type=c.TYPE_WAND, quality=80, flags=magical,
+                           name="oak wand of firestorm (lvl 30)"),
+                      Item(52, item_type=c.TYPE_POTION, quality=100, flags=magical,
+                           name="potion of cure illness (lvl 24)")]
+            # Above her buffer only her AoE kit's strong wand comes out.
+            self.assertFalse(circuit._cash_short(client))
+            self.assertEqual(circuit._chest_wants(client, chest), {51})
+            client.state.bank_balance = 0
+            wants = circuit._chest_wants(client, chest) - {51}
+            self.assertEqual(len(wants), circuit.STORE_BATCH)
+            self.assertTrue(wants <= set(range(40, 50)))
+            funding = circuit._cure_funding_wants(client)
+            self.assertEqual([funding(item) for item in (chest[0], chest[-2], chest[-1])],
+                             [True, False, False])
             # Without Wizardry no device is weaker than her cast.
             client.state.remove_item(1)
             self.assertEqual(sorted(item.tag for item in dead_weight_consumables(client)),
                              list(range(10, 15)))
 
+    def test_her_protector_never_locks_a_device_weaker_than_her_cast(self):
+        # Dead weight is never sold locked (dead_weight_consumables), so
+        # her protector leaves a weak device unlocked for the sale; a
+        # stronger one is locked as before.
+        weak = Item(31, item_type=c.TYPE_WAND, quality=80, flags=c.ITEM_MAGICAL,
+                    name="pine wand of firestorm (lvl 2)")
+        strong = Item(32, item_type=c.TYPE_WAND, quality=80, flags=c.ITEM_MAGICAL,
+                      name="oak wand of firestorm (lvl 30)")
+        wizardry = Item(30, item_type=c.TYPE_SKILL, name="wizardry spells",
+                        extra={"level": 16})
+
+        class FakeClient:
+            def __init__(self):
+                items = [wizardry, weak, strong]
+                self.state = type("State", (), {
+                    "stats": {"level": 42}, "inventory": items,
+                    "items": {item.tag: item for item in items}, "equipment": {},
+                })()
+                self.locked = []
+
+            async def lock_item(self, tag):
+                self.locked.append(tag)
+
+        client = FakeClient()
+        task = FarmTask()
+        self.assertTrue(asyncio.run(task.maintain_inventory(client)))
+        self.assertEqual(client.locked, [strong.tag])
+        asyncio.run(task.maintain_inventory(client))
+        self.assertNotIn(weak.tag, client.locked)
+
+    def test_identify_payouts_follow_the_server_model(self):
+        # Every step of VALUABLE_PAYOUTS, derived again from the pinned
+        # content by the server's rules: artifacts start at "Allowed" and
+        # are prepended to their type's list (server artifact.c); a
+        # random_gem roll tries one 90% of the time or 1 in 20 otherwise
+        # (treasure.c); two draws by chance over the whole list, then the
+        # first allowed one; the value adds to the base and a shop pays a
+        # fifth, at least 1 (shop.c).
+        from collections import defaultdict
+        from .navigation import CONTENT_ROOT, load_archetypes
+        from .tasks import valuable_payout
+
+        archetypes = load_archetypes()
+
+        def attr(name, key):
+            value = ((archetypes.get(name) or {}).get("attrs") or {}).get(key)
+            if isinstance(value, (list, tuple)):
+                value = value[-1] if value else None
+            return int(value) if value not in (None, "") else None
+
+        by_type = defaultdict(list)
+        for path in sorted(Path(CONTENT_ROOT).glob("arch/**/*.art")):
+            art, body = None, False
+            for line in path.read_text(errors="replace").splitlines():
+                text = line.strip()
+                if not text or text.startswith("#"):
+                    continue
+                key, _, value = text.partition(" ")
+                if body:
+                    if text == "end":
+                        kind = 0 if art["allowed"] == "none" else attr(art["def_arch"], "type")
+                        by_type[kind].insert(0, art)
+                        art, body = None, False
+                    else:
+                        art["attrs"].setdefault(key, value)
+                elif key == "Allowed":
+                    art = {"allowed": value, "chance": 0, "difficulty": 0, "attrs": {}}
+                elif key in ("chance", "difficulty"):
+                    art[key] = int(value)
+                elif key == "def_arch":
+                    art["def_arch"] = value
+                elif key == "Object":
+                    body = True
+
+        def sale(value):
+            return max(1, int(value * 0.2)) if value > 0 else 0
+
+        generic = {c.TYPE_GEM: "gem_generic", c.TYPE_JEWEL: "jewel_generic",
+                   c.TYPE_PEARL: "pearl_generic", c.TYPE_NUGGET: "nugget_generic"}
+        attempt = 1 - (1 - 1 / 20) * (1 - 0.90)
+        for kind, arch in generic.items():
+            base = attr(arch, "value") or 0
+            arts = by_type[kind]
+            self.assertTrue(arts, kind)
+            total = sum(art["chance"] for art in arts)
+            for difficulty in range(0, 101):
+                allowed = [art for art in arts if art["difficulty"] <= difficulty and
+                           art["chance"] > 0 and art["allowed"] == "all"]
+                if not allowed:
+                    expected = sale(base)
+                else:
+                    missed = 1 - sum(art["chance"] for art in allowed) / total
+                    drawn = sum(
+                        (art["chance"] / total * (1 + missed) +
+                         (missed ** 2 if art is allowed[0] else 0)) *
+                        sale(int(art["attrs"].get("value") or 0) + base)
+                        for art in allowed)
+                    expected = attempt * drawn + (1 - attempt) * sale(base)
+                self.assertEqual(valuable_payout(kind, difficulty), int(expected),
+                                 (kind, difficulty))
+        # Below difficulty 3 only the small gems are allowed.
+        self.assertEqual(valuable_payout(c.TYPE_GEM, 2), 26)
+
     def test_identify_all_goes_once_unknown_valuables_pay_more_than_the_fee(self):
         from . import storage
         from .navigation import identify_alerts
         from .tasks import identify_payoff
-        # The content's averages, at treasure difficulty 20 (from level 30)
-        # and 10 (from level 20), less the copper an unknown one fetches.
-        self.assertEqual(identify_payoff(42, c.TYPE_JEWEL), 3_958)
-        self.assertEqual(identify_payoff(42, c.TYPE_PEARL, 3), 96)
-        self.assertEqual(identify_payoff(25, c.TYPE_JEWEL), 370)
+        # The expected payouts (VALUABLE_PAYOUTS) at treasure difficulty 10
+        # below her level, less the copper an unknown one fetches.
+        self.assertEqual(identify_payoff(42, c.TYPE_JEWEL), 6_975)
+        self.assertEqual(identify_payoff(42, c.TYPE_PEARL, 3), 201)
+        self.assertEqual(identify_payoff(25, c.TYPE_JEWEL), 366)
         self.assertEqual(identify_payoff(42, c.TYPE_RING), 0)
         client = self._client(bank=2_450)
         client.actions = []
@@ -42809,10 +42951,10 @@ class InventoryStorageTests(unittest.TestCase):
         self.assertFalse(getattr(circuit._new_mass_identification(client),
                                  "identify_fetch", False))
         client.state.remove_item(36)
-        # Pack and chest are weighed apart: 30 carried pearls (960) and 20
-        # stored (640) buy no fee neither half is worth.
+        # Pack and chest are weighed apart: 20 carried pearls (1,180) and
+        # 20 stored (1,180) buy no fee neither half is worth.
         client.state.place_item(Item(37, item_type=c.TYPE_PEARL, quality=255,
-                                     quantity=30, name="pearls"), 7)
+                                     quantity=20, name="pearls"), 7)
         client.state.apartment_storage = [storage.entry(
             Item(38, item_type=c.TYPE_PEARL, quality=255, quantity=20, name="pearls"),
             identified=False)]
@@ -43850,8 +43992,8 @@ class BuildPerSpotTests(unittest.TestCase):
         # Owner goal, 2026-12-06: firebolt (6g 50s from Galion, Wizardry 20)
         # once she is on the caster's path. Learning it only makes it known.
         from .client import format_money
-        from .navigation import (RECALL_QUOTE_KEY, LearnSpellTask, SpellOffer,
-                                 spell_goal_alerts, spell_goal_reserve)
+        from .navigation import (RECALL_PRICE_ESTIMATE, RECALL_QUOTE_KEY, LearnSpellTask,
+                                 SpellOffer, spell_goal_alerts, spell_goal_reserve)
         client = self._client(gold=1)
         circuit = self._circuit(client)
         galion = SpellOffer("Galion", "/shattered_islands/world_17_2_2", 9, 22,
@@ -43860,26 +44002,30 @@ class BuildPerSpotTests(unittest.TestCase):
             SpellOffer("Dunowen", "/shattered_islands/world_17_2_2", 5, 9,
                        "firestorm", 15, 50_000), galion]
         reserve = circuit._spending_reserve(client)
+        # No recall works and none was quoted: a recall's estimated price
+        # comes first.
+        held = reserve + RECALL_PRICE_ESTIMATE
+        self.assertEqual(spell_goal_reserve(client), held)
         # No area spell known: no goal yet.
         self.assertIsNone(circuit._spell_goal(client))
-        self.assertEqual(circuit._cash_buffer(client), reserve)
+        self.assertEqual(circuit._cash_buffer(client), held)
         self.assertEqual(spell_goal_alerts(circuit.graph, client), [])
         client.state.place_item(Item(300, item_type=c.TYPE_SPELL, name="firestorm"), 7)
         self.assertEqual(circuit._spell_goal(client), galion)
         # Saving: its price is part of the buffer her valuables sell for.
-        self.assertEqual(circuit._cash_buffer(client), reserve + 65_000)
+        self.assertEqual(circuit._cash_buffer(client), held + 65_000)
         self.assertTrue(circuit._cash_short(client))
         # Wizardry 15: no trip; the dashboard shows the saving (info).
         self.assertIsNone(circuit._learn_offer(client))
         self.assertFalse(circuit._needs_learn_spell(client))
-        spare = 10_000 - reserve
+        spare = max(0, 10_000 - held)
         [alert] = spell_goal_alerts(circuit.graph, client)
         self.assertEqual((alert["id"], alert["level"]), ("spell-goal", "info"))
         self.assertEqual(
             alert["text"],
             "Saving for Firebolt from Galion: needs Wizardry 20 (she has 15) and "
             f"{format_money(65_000 - spare)} more ({format_money(spare)} of 6g 50s "
-            f"saved above her {format_money(reserve)} reserves)")
+            f"saved above her {format_money(held)} reserves)")
         # Wizardry 20, still short: only the saving, never a build gap.
         wizardry = next(item for item in client.state.inventory
                         if item.name == "wizardry spells")
@@ -43890,7 +44036,7 @@ class BuildPerSpotTests(unittest.TestCase):
         [alert] = spell_goal_alerts(circuit.graph, client)
         self.assertNotIn("Wizardry", alert["text"])
         # Paid above her reserves: the errand learns it from Galion.
-        client.state.place_item(Item(401, item_type=c.TYPE_MONEY, quantity=7,
+        client.state.place_item(Item(401, item_type=c.TYPE_MONEY, quantity=8,
                                      name="gold coins"), 7)
         self.assertEqual(spell_goal_alerts(circuit.graph, client), [])
         self.assertTrue(circuit._needs_learn_spell(client))
@@ -43898,9 +44044,9 @@ class BuildPerSpotTests(unittest.TestCase):
         self.assertIsInstance(trip.task, LearnSpellTask)
         self.assertEqual((trip.task.npc, trip.task.spell, trip.navigation.destination_xy),
                          ("Galion", "firebolt", (9, 22)))
-        self.assertEqual(trip.task.cash_reserve, reserve)
+        self.assertEqual(trip.task.cash_reserve, held)
         self.assertTrue(trip.navigation.strict_safety)
-        # With no working recall, the recall she was quoted comes first.
+        # A quote replaces the estimate.
         client.state.vendor_quotes = {RECALL_QUOTE_KEY: {
             "unit_cost": 9_063, "observed_at": time.time(),
             "item": "pine wand of word of recall (lvl 17)"}}
