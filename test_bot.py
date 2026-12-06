@@ -47708,6 +47708,12 @@ class StormWorld:
         self.view()
 
 
+def world_object(client, target_id):
+    """The creature with this target id in her view."""
+    return next(obj for _, _, obj in client.state.map.targets(friendly=False)
+                if obj.target_id == target_id)
+
+
 def orc_object(client):
     """The first creature in her view (a MapObject)."""
     return next(obj for _, _, obj in client.state.map.targets(friendly=False))
@@ -47871,6 +47877,37 @@ class StormPullPlannerTests(unittest.TestCase):
                   if name == "storm-pull-done"][0]
         return detail.rsplit("seconds=", 1)[1]
 
+    def test_a_chaser_out_of_view_is_costed_at_its_last_health(self):
+        # One of three chasers is out of view: its health when last seen,
+        # not a full bar, goes into the recost after the turn.
+        from .tasks import StormPull
+
+        orcs = (StormWorld.orc(100, 22, 20), StormWorld.orc(101, 22, 21))
+        client, task, world = self.farm(*orcs, crystal=None)
+        spell = task.combat_spell_item(client)
+        now = world.clock[0]
+        task._storm_chasers = {100: now, 101: now, 102: now}
+        task._storm_health[102] = 30
+        chasers = [(2, 10, 8, world_object(client, 100)),
+                   (2, 10, 9, world_object(client, 101))]
+        need = task.storm_need(client, [(331, "orc"), (331, "orc"),
+                                        (30, "orc")], spare=False)
+        self.assertLess(need, task.storm_need(
+            client, [(331, "orc")] * 3, spare=False))
+        client.state.stats.update(sp=12 + 13 * need, maxsp=300)
+        task._spell_budget_sp = None
+        storm = StormPull(started=now - 5, planned=3, budget=need,
+                          need=need, most=3, turned_at=now - 1)
+        with patch("atrinik_bot.tasks.time.monotonic",
+                   lambda: world.clock[0]):
+            self.assertEqual(task.storm_budget(client, spell), need)
+            self.assertEqual(
+                task._storm_abort_reason(client, spell, storm, chasers), "")
+            task._storm_health.pop(102)
+            self.assertEqual(
+                task._storm_abort_reason(client, spell, storm, chasers),
+                "budget")
+
     def test_a_fight_she_can_no_longer_pay_for_is_fled(self):
         # After the turn the chasers' health left is costed every tick:
         # with her SP spent (heals) and her crystal empty, two orcs barely
@@ -47893,6 +47930,29 @@ class StormPullPlannerTests(unittest.TestCase):
         self.run_world(client, task, world, 2)
         self.assertEqual(len(world.casts), casts)
         self.assertTrue(self.records(client, "storm-pull-flee"))
+
+    def test_an_escape_never_stands_under_a_chasers_hits(self):
+        # Escaping after an abort with an orc beside her, walls all round
+        # but one square west, which lies in another spawn's radius: no
+        # flee step, so the farm retreat takes the tick (its step or its
+        # breakout). Before, she held there and took the hits.
+        from .tasks import StormPull
+
+        walls = {(19, 19), (20, 19), (21, 19), (19, 21), (20, 21),
+                 (21, 21)}
+        orcs = (StormWorld.orc(100, 21, 20, speed=0),)
+        client, task, world = self.farm(*orcs, walls=walls, damage=30)
+        task.resident_spawns.append((16, 20, 3))
+        now = world.clock[0]
+        task._storm_chasers = {100: now}
+        task._storm_abort = ("joined", now + task.STORM_ABORT_SECONDS)
+        hp = client.state.stats["hp"]
+        self.run_world(client, task, world, 1.5)
+        self.assertEqual(self.records(client, "storm-pull-flee"), [])
+        acted = bool(world.casts or client.direct_moves or
+                     True in client.combat)
+        self.assertTrue(acted, client.recorded)
+        self.assertLessEqual(client.state.stats["hp"], hp)
 
     def test_she_gathers_and_kills_a_pair_that_hits_back(self):
         # The pair hits her for 30 on every fifth move beside her (an orc
@@ -48276,14 +48336,24 @@ class StormPullPlannerTests(unittest.TestCase):
             task.note_storm_chasers(client, threats, at)
 
         # On the corner of its radius (3, 3) it does not sense her: the
-        # server measures isqrt(18) = 4 > 3. No candidate.
+        # server measures isqrt(18) = 4 > 3. It is watched, not counted on;
+        # a step that does not bring it nearer is no chase...
         note(0.0)
-        self.assertEqual((task._storm_seen, task._storm_chasers), ({}, {}))
+        self.assertEqual((task._storm_seen, task._storm_chasers),
+                         ({100: ((23, 23), 3, False)}, {}))
+        note(0.1, 23, 22)
+        self.assertEqual(task._storm_chasers, {})
+        # ...one that does is, whatever the map's sight says (the server's
+        # may differ).
+        note(0.2, 22, 22)
+        self.assertEqual(task._storm_chasers, {100: 0.2})
+        task._forget_storm_chaser(100)
+        task._storm_seen.clear()
         # Seen within its Euclidean range it may chase; once it moves, it
         # does.
         note(0.0, 22, 20)
         self.assertEqual((task._storm_seen, task._storm_chasers),
-                         ({100: (22, 20)}, {}))
+                         ({100: ((22, 20), 2, True)}, {}))
         note(0.5, 21, 20)
         self.assertEqual((task._storm_seen, task._storm_chasers),
                          ({}, {100: 0.5}))

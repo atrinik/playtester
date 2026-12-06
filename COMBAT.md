@@ -984,14 +984,17 @@ The rules:
     (`storm_immune`).
   - She tops up her health meanwhile, and while she gathers: no cast
     follows yet (`storm_holding`).
-- **Chasers** (`note_storm_chasers`). One that would sense her (`senses`)
-  and then leaves its square, stands beside her or is her engaged target
-  chases her. It stays a chaser, and an active threat wherever it is, until
+- **Chasers** (`note_storm_chasers`). A monster within its radius is
+  watched. One that would sense her (`senses`) and then leaves its square,
+  one that comes nearer whatever `senses` says (the map's sight counts
+  every blocking tile, furniture and water included; the server's only
+  those that block view), one beside her and her engaged target chase her. It stays a chaser, and an active threat wherever it is, until
   it has been 9 tiles away or out of view as long as 13 of its chase moves
   take (`storm_forget`, by its kind's arch speed), never under 15 s
   (`STORM_CHASER_SECONDS`). One gone
   from view within 5 tiles of her just after "You killed" was killed and is
-  forgotten at once; one only hidden (behind a corner) stays.
+  forgotten at once; one only hidden (behind a corner) stays, costed at
+  its health when last seen.
 - **Gather** (`_storm_gather`). Two or more chasers before her first cast
   start a pull: `storm-pull-gather` (chasers, planned, need, budget, kinds,
   square).
@@ -1043,8 +1046,9 @@ The rules:
   (`storm-pull-flee`), never within 2 tiles of one and away from them
   before anything else, faster than they follow, until the leash drops
   them and she has forgotten them, for at most 30 s
-  (`STORM_ABORT_SECONDS`). Only cornered (one beside her, no free square
-  that gains distance) does the farm retreat's breakout fight her way out.
+  (`STORM_ABORT_SECONDS`). With one beside her and no flee step, the farm
+  retreat takes the tick (its step, or its breakout with her cone or her
+  weapon) rather than leave her standing under its hits.
   Going dry meanwhile does not end it. She tops up rather than fights on
   (`cone_pack_hopeless` gives `storm-` and the reason), and no new pull
   starts until nobody chases her.

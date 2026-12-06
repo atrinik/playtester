@@ -3752,10 +3752,13 @@ class FarmTask(BotTask):
         # gather (storm_holding); and her cone casts sent.
         self._storm: StormPull | None = None
         self._storm_chasers: dict[int, float] = {}
-        self._storm_seen: dict[int, tuple[int, int]] = {}
+        self._storm_seen: dict[int, tuple[tuple[int, int], int, bool]] = {}
         self._storm_far_since: dict[int, float] = {}
         self._storm_reach: dict[int, int] = {}
         self._storm_forget: dict[int, float] = {}
+        # Each chaser's health left when last seen (out of view, it is
+        # costed at that).
+        self._storm_health: dict[int, int] = {}
         self._storm_quiet_at = 0.0
         self._storm_abort: tuple[str, float] | None = None
         self._storm_step_dir = 0
@@ -6651,11 +6654,13 @@ class FarmTask(BotTask):
         keeps her as its enemy until it dies or she has been
         MAX_AGGRO_RANGE (Euclidean, as the server measures) or more away
         for MAX_AGGRO_TIME of its moves. It has no threat table and losing
-        sight of her does not end it. So a monster that would sense her
-        (_storm_senses: Euclidean range and sight) is a candidate
-        (_storm_seen, with its square), and
-        a chaser once it has left that square, stands beside her or is her
-        engaged target. A chaser stays one while in view and nearer than
+        sight of her does not end it. So a monster within its detection
+        radius is watched (_storm_seen: its square, distance and whether it
+        would sense her there, _storm_senses), and is a chaser once it has
+        left that square (if it would not sense her, only by coming
+        nearer: the graph's sight counts every blocking tile, the server's
+        only those that block view), stands beside her or is her engaged
+        target. A chaser stays one while in view and nearer than
         that, and is forgotten after storm_forget out of view or that far
         away, or at once when it is gone from view within
         STORM_KILL_TILES of her just after "You killed" (killed: one only
@@ -6674,21 +6679,28 @@ class FarmTask(BotTask):
             square = (m.world_x + x - cx, m.world_y + y - cy)
             first = self._storm_seen.get(target_id)
             if first is None:
-                if self._storm_senses(client, square, obj):
-                    self._storm_seen[target_id] = first = square
-                else:
+                if distance > self.detection_radius(client, obj):
                     continue
-            if first != square or distance <= 1 or target_id == engaged:
+                self._storm_seen[target_id] = first = (
+                    square, distance, self._storm_senses(client, square, obj))
+            moved = first[0] != square and (first[2] or distance < first[1])
+            if moved or distance <= 1 or target_id == engaged:
                 self._storm_seen.pop(target_id, None)
                 self._storm_chasers[target_id] = now
                 self._storm_forget[target_id] = self.storm_forget(
                     client, obj)
-        for target_id in list(self._storm_seen):
+        for target_id, (first_square, first_distance, _) in list(
+                self._storm_seen.items()):
             entry = visible.get(target_id)
-            if entry is None or not self._storm_senses(
-                    client, (m.world_x + entry[1] - cx,
-                             m.world_y + entry[2] - cy), entry[3]):
+            if (entry is None or
+                    entry[0] > self.detection_radius(client, entry[3])):
                 self._storm_seen.pop(target_id, None)
+                continue
+            # Whether it would sense her where she stands now.
+            self._storm_seen[target_id] = (
+                first_square, first_distance, self._storm_senses(
+                    client, (m.world_x + entry[1] - cx,
+                             m.world_y + entry[2] - cy), entry[3]))
         chasers = []
         for target_id, seen in list(self._storm_chasers.items()):
             entry = visible.get(target_id)
@@ -6702,6 +6714,8 @@ class FarmTask(BotTask):
                     self._forget_storm_chaser(target_id)
                 continue
             self._storm_reach[target_id] = entry[0]
+            self._storm_health[target_id] = self.resident_health(
+                client, entry[3])
             dx, dy = entry[1] - cx, entry[2] - cy
             if math.isqrt(dx * dx + dy * dy) >= MAX_AGGRO_RANGE:
                 far = self._storm_far_since.setdefault(target_id, now)
@@ -6716,7 +6730,8 @@ class FarmTask(BotTask):
 
     def _forget_storm_chaser(self, target_id: int) -> None:
         for store in (self._storm_chasers, self._storm_far_since,
-                      self._storm_reach, self._storm_forget):
+                      self._storm_reach, self._storm_forget,
+                      self._storm_health):
             store.pop(target_id, None)
 
     def storm_forget(self, client: AtrinikClient, obj) -> float:
@@ -6782,6 +6797,7 @@ class FarmTask(BotTask):
             self._storm_far_since.clear()
             self._storm_reach.clear()
             self._storm_forget.clear()
+            self._storm_health.clear()
             return False
         chasers = self.note_storm_chasers(client, threats, now)
         if not self._storm_chasers:
@@ -6880,8 +6896,10 @@ class FarmTask(BotTask):
         turned = bool(storm.turned_at or
                       self._last_cone_cast_at > storm.started)
         members = self._storm_members(client, chasers)
-        members += [(max(self.resident_hp.values()), "")] * (
-            count - len(chasers))
+        seen = {entry[3].target_id for entry in chasers}
+        members += [(self._storm_health.get(
+            target_id, max(self.resident_hp.values())), "")
+            for target_id in self._storm_chasers if target_id not in seen]
         if self.storm_need(client, members, spare=not turned) > \
                 self.storm_budget(client, spell):
             return "joined" if joined else "budget"
@@ -6913,43 +6931,20 @@ class FarmTask(BotTask):
         nobody else), faster than they follow, so they fall
         MAX_AGGRO_RANGE behind long enough to drop her. With them all out
         of view she keeps on in the same direction while she can. With no
-        step she holds, unless cornered (_storm_cornered: one beside her
-        and no free square that gains distance): then the farm retreat's
-        breakout (low_health_retreat) fights her way out."""
+        step and one beside her the farm retreat takes the tick
+        (low_health_retreat: its step, or its breakout); with none beside
+        her she holds."""
         fight_ids = {entry[3].target_id for entry in chasers}
         if not chasers:
             await self._storm_keep_going(client, now)
         elif (not await self._storm_step(client, chasers, fight_ids, now,
                                          flee=True) and
-              self._storm_cornered(client, chasers)):
-            # Cornered: the farm retreat's breakout (her cone or her weapon)
-            # beats standing to be hit.
+              any(entry[0] <= 1 for entry in chasers)):
+            # One beside her and no flee step: the farm retreat (its step
+            # or its breakout with her cone or her weapon) beats standing
+            # to be hit.
             await self.low_health_retreat(client)
         self._last_action = now
-        return True
-
-    def _storm_cornered(self, client: AtrinikClient, chasers) -> bool:
-        """Whether a chaser stands beside her and no walkable, empty square
-        beside her takes her farther from the nearest chaser."""
-        m = client.state.map
-        cx, cy = m.width // 2, m.height // 2
-        if not any(entry[0] <= 1 for entry in chasers):
-            return False
-        nearest = min(entry[0] for entry in chasers)
-        node = self._current_map_node(client)
-        for direction, (dx, dy) in c.DIRECTION_DELTAS.items():
-            if not direction:
-                continue
-            world_x, world_y = m.world_x + dx, m.world_y + dy
-            tile = m.tiles.get((cx + dx, cy + dy))
-            if ((node is not None and (not node.walkable(world_x, world_y) or
-                                       (world_x, world_y) in node.occupied))
-                    or not self.within_farm_map(client, cx + dx, cy + dy) or
-                    (tile is not None and tile.targets)):
-                continue
-            if min(max(abs(entry[1] - cx - dx), abs(entry[2] - cy - dy))
-                   for entry in chasers) > nearest:
-                return False
         return True
 
     async def _storm_keep_going(self, client: AtrinikClient,
@@ -7306,9 +7301,10 @@ class FarmTask(BotTask):
         waking_objects = [obj for _, _, obj in m.targets(friendly=False)
                           if obj.target_id in self._storm_seen or
                           obj.target_id == chaser_id]
+        # Those that would sense her where she stands (_storm_seen).
         candidates = [(x, y, self.detection_radius(client, obj))
                       for x, y, obj in m.targets(friendly=False)
-                      if obj.target_id in self._storm_seen]
+                      if self._storm_seen.get(obj.target_id, (0, 0, False))[2]]
         if any(max(abs(x - cx), abs(y - cy)) <= 1
                for x, y, obj in m.targets(friendly=False)
                if obj.target_id != chaser_id):
