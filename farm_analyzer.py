@@ -95,12 +95,16 @@ SPELL_CAST_DELAY = 1.0
 # magic bullet and minor healing alike. Live, her casts came every 1.36 s.
 CAST_DELAY_FALLBACK = 1.125
 # Her measured cast cadence (FarmAnalyzer.observe_spells): the gaps between
-# consecutive casts of one spell in a fight, the newest CADENCE_SAMPLES of
-# them. A longer gap is a pause (a retreat, a rest, the next pull); a
-# shorter one cannot be a server cast (CAST_DELAY_FALLBACK).
-CADENCE_SAMPLES = 30
+# consecutive casts of one spell in a fight with no other cast or apply
+# between them (a heal or a crystal draw), the newest CADENCE_SAMPLES of
+# them. A longer gap is a pause (a retreat, a rest, the next pull). The
+# server allows no cast sooner than CAST_DELAY_FALLBACK; the lower bound
+# only leaves room for the client's stamps. A cadence change over
+# CADENCE_TOLERANCE calls for a new ranking (CombatProfile.materially_differs).
+CADENCE_SAMPLES = 60
 CADENCE_MIN_SECONDS = 0.5
 CADENCE_MAX_SECONDS = 3.0
+CADENCE_TOLERANCE = 0.15
 # The locked analyzer's server spell model (atrinik/tools, after v3.11.0):
 # a cast's hits by ring (--spell, --damage-per-hit), the mana kept for heals
 # (--mana-reserve), health regeneration (--health-regen) and her heal spell
@@ -601,18 +605,25 @@ class CombatProfile:
                 args += ["--healing-per-second", f"{self.healing_per_second:g}"]
         return args
 
-    def materially_differs(self, other: "CombatProfile | None") -> bool:
+    def materially_differs(self, other: "CombatProfile | None",
+                           spell_model: bool = False) -> bool:
         """Whether a new analysis could rank spots differently. Her combat
         style and healing feed only the encounter run (encounters_differ),
-        never the ranking."""
+        never the ranking. Without ``spell_model`` (the locked analyzer
+        takes no SPELL_MODEL_FLAGS) the spell's name, the reserve apart
+        from the bar it leaves, and her health regeneration are never
+        passed, so they never call for a run. Her cadence is a mean of
+        noisy gaps: only a change over CADENCE_TOLERANCE counts."""
         if other is None:
             return True
         if (self.skill, self.skill_level, self.attack, self.character_level,
                 self.max_aggro_pack, self.spell_attack, self.mana_cost,
-                self.meditation, self.spell, self.mana_reserve) != (
+                self.meditation, self.offence_mana) != (
                 other.skill, other.skill_level, other.attack, other.character_level,
                 other.max_aggro_pack, other.spell_attack, other.mana_cost,
-                other.meditation, other.spell, other.mana_reserve):
+                other.meditation, other.offence_mana):
+            return True
+        if spell_model and (self.spell, self.mana_reserve) != (other.spell, other.mana_reserve):
             return True
         if (self.spell_damage > 0) != (other.spell_damage > 0):
             return True
@@ -621,9 +632,10 @@ class CombatProfile:
             return abs(new - old) > fraction * max(abs(old), 1.0)
 
         if (relative(self.spell_damage, other.spell_damage, 0.15) or
-                relative(self.cast_delay, other.cast_delay, 0.10) or
+                relative(self.cast_delay, other.cast_delay, CADENCE_TOLERANCE) or
                 relative(self.mana_crystal, other.mana_crystal, 0.10) or
-                relative(self.health_regen, other.health_regen, 0.10) or
+                (spell_model and
+                 relative(self.health_regen, other.health_regen, 0.10)) or
                 relative(self.mana_regen, other.mana_regen, 0.10) or
                 relative(self.max_mana, other.max_mana, 0.10) or
                 relative(self.damage, other.damage, 0.10) or
@@ -638,19 +650,24 @@ class CombatProfile:
         return any(abs(new.get(name, 0) - old.get(name, 0)) >= 5
                    for name in set(old) | set(new))
 
-    def encounters_differ(self, other: "CombatProfile | None") -> bool:
+    def encounters_differ(self, other: "CombatProfile | None",
+                          spell_model: bool = False) -> bool:
         """Whether the encounter run could rate spots differently: another
-        style, or healing more than 15% off."""
+        style, or healing more than 15% off; with ``spell_model``, also her
+        heal spell (cost, its HP more than 15% off, its delay over
+        CADENCE_TOLERANCE off), which only that analyzer is passed."""
         if other is None:
             return True
-        return (self.combat_style != other.combat_style or
-                self.heal_cost != other.heal_cost or
+        if (self.combat_style != other.combat_style or
                 abs(self.healing_per_second - other.healing_per_second) >
-                0.15 * max(abs(other.healing_per_second), 1.0) or
-                abs(self.heal_amount - other.heal_amount) >
-                0.15 * max(abs(other.heal_amount), 1.0) or
-                abs(self.heal_delay - other.heal_delay) >
-                0.10 * max(abs(other.heal_delay), 1.0))
+                0.15 * max(abs(other.healing_per_second), 1.0)):
+            return True
+        return spell_model and (
+            self.heal_cost != other.heal_cost or
+            abs(self.heal_amount - other.heal_amount) >
+            0.15 * max(abs(other.heal_amount), 1.0) or
+            abs(self.heal_delay - other.heal_delay) >
+            CADENCE_TOLERANCE * max(abs(other.heal_delay), 1.0))
 
     def no_survivability_gain(self, earlier: "CombatProfile") -> bool:
         """Whether a failure she had with ``earlier`` still applies to her now.
@@ -715,7 +732,7 @@ def healing_rate(state, heal: float, swing: float) -> float:
     """The HP per second her healing spell sustains in a fight, for the
     analyzer's --healing-per-second; 0 until a heal of it has landed.
 
-    ``heal`` is the median of her landed heal-spell casts
+    ``heal`` is the mean of her landed heal-spell casts
     (FarmAnalyzer.observe_spells; potions and scrolls do not count: they
     run out). In a fight a cast waits for her action timer (COMBAT.md,
     heals in melee), so one lands about every ``swing`` (her weapon's
@@ -1071,7 +1088,9 @@ def build_profile(client, build: str, spell: str, base: "CombatProfile",
             weapon_class=int(base.weapon_class + launched.missile_wc + fired.missile_wc),
             weapon_speed=round(delay, 3), max_aggro_pack=1, spell_damage=0.0,
             cast_delay=0.0, mana_cost=0, mana_regen=0.0, max_mana=0, spell_attack="",
-            combat_style=RANGED_KITE_STYLE)
+            combat_style=RANGED_KITE_STYLE, spell="", mana_reserve=0, mana_crystal=0,
+            crystal_charge=0, health_regen=0.0, heal_amount=0.0, heal_cost=0,
+            heal_delay=0.0)
     return None
 
 
@@ -1218,7 +1237,7 @@ class FarmAnalyzer:
         # Seconds between her consecutive casts of each spell in a fight
         # (her cadence, observe_spells), and the newest cast already read.
         self.gaps_by_spell: dict[str, list[float]] = {}
-        self._casts_read_until = float("-inf")
+        self._last_cast_read: tuple | None = None
         # Whether the locked analyzer takes the server spell model's flags.
         self.spell_model = analyzer_has_spell_model(self.analyzer_root)
         # Loaded from and saved to her character memory (_load_samples).
@@ -1326,7 +1345,7 @@ class FarmAnalyzer:
             return now - self._last_attempt_at >= self.RETRY_SECONDS
         if self.report is None:
             return True
-        return (profile.materially_differs(self.profile) or
+        return (profile.materially_differs(self.profile, self.spell_model) or
                 origin != self.origin or
                 now - self.reported_at >= self.REFRESH_SECONDS)
 
@@ -1347,16 +1366,30 @@ class FarmAnalyzer:
         entries = state.messages_since(self._message_position)
         self._message_position = state.message_count
         casts = list(getattr(client, "offensive_casts", ()))
-        for (earlier_at, earlier), (cast_at, name) in zip(casts, casts[1:]):
-            if cast_at <= self._casts_read_until:
-                continue
+        # The casts after the newest one already read (by identity, so a
+        # wall-clock step never hides new ones; all of them once it has
+        # left the bounded deque).
+        start = next((index for index in range(len(casts) - 1, -1, -1)
+                      if casts[index] == self._last_cast_read), 0)
+        # Her other casts and applies (a heal, a crystal draw) take the
+        # action timer too: a gap around one is not her cadence.
+        others = sorted(
+            float(record.get("time", 0) or 0)
+            for record in list(getattr(client, "action_history", ()) or ())
+            if isinstance(record, dict) and (
+                record.get("action") == "apply" or
+                (record.get("action") == "fire" and not any(
+                    str(record.get("detail", "")).casefold().startswith(name + " ")
+                    for _, name in casts))))
+        for (earlier_at, earlier), (cast_at, name) in zip(casts[start:], casts[start + 1:]):
             gap = cast_at - earlier_at
-            if name == earlier and CADENCE_MIN_SECONDS <= gap <= CADENCE_MAX_SECONDS:
+            if (name == earlier and CADENCE_MIN_SECONDS <= gap <= CADENCE_MAX_SECONDS and
+                    not any(earlier_at < other < cast_at for other in others)):
                 self.gaps_by_spell[name] = (
                     self.gaps_by_spell.pop(name, []) + [round(gap, 3)])[-CADENCE_SAMPLES:]
                 self._sample_count += 1
         if casts:
-            self._casts_read_until = max(self._casts_read_until, casts[-1][0])
+            self._last_cast_read = casts[-1]
         heal_spells = {item.name.casefold() for item in state.inventory
                        if item.item_type == c.TYPE_SPELL and
                        "heal" in item.name.casefold()}
@@ -1526,7 +1559,7 @@ class FarmAnalyzer:
         if self.encounter_generation != self.report_generation:
             return True
         return (elapsed >= self.MIN_INTERVAL_SECONDS and
-                profile.encounters_differ(self.encounter_profile))
+                profile.encounters_differ(self.encounter_profile, self.spell_model))
 
     def _cancel_encounters(self) -> None:
         """Kill a running encounter run's process and cancel its task. A

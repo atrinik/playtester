@@ -22645,10 +22645,30 @@ class FarmAnalyzerTests(unittest.TestCase):
         client.offensive_casts.append((now - 16.4, "magic bullet"))
         analyzer.observe_spells(client)
         self.assertEqual(analyzer.gaps_by_spell["magic bullet"], [1.4])
+        # A heal or a crystal draw between two casts takes the action timer
+        # too: that gap is not her cadence; her own casts' FIREs are.
+        client.action_history = [
+            {"time": now - 14.8, "action": "fire", "detail": "magic bullet direction=3"},
+            {"time": now - 14.2, "action": "fire", "detail": "minor healing direction=0"},
+            {"time": now - 12.2, "action": "apply", "detail": "Gandyld's Mana Crystal"}]
+        client.offensive_casts.extend([(now - 14.8, "magic bullet"),
+                                       (now - 13.4, "magic bullet"),
+                                       (now - 12.0, "magic bullet"),
+                                       (now - 10.6, "magic bullet")])
+        analyzer.observe_spells(client)
+        # 16.4 -> 14.8 (1.6) and 12.0 -> 10.6 (1.4) count; around the heal
+        # (14.8 -> 13.4) and the crystal (13.4 -> 12.0) they do not.
+        self.assertEqual(analyzer.gaps_by_spell["magic bullet"], [1.4, 1.6, 1.4])
+        # A wall-clock step back never hides new casts: they are read by
+        # identity after the newest one already read.
+        client.offensive_casts.extend([(now - 500.0, "magic bullet"),
+                                       (now - 498.7, "magic bullet")])
+        analyzer.observe_spells(client)
+        self.assertEqual(analyzer.gaps_by_spell["magic bullet"], [1.4, 1.6, 1.4, 1.3])
         # Her memory keeps the gaps with the hits (bounded, validated).
         self.assertEqual(builds.load_spell_samples({
             "firestorm": {"hits": [12], "attack": "fire",
-                          "gaps": [1.3, "x", -1, True, 70, float("nan"), 1.4]},
+                          "gaps": [1.3, "x", -1, True, 0.2, 3.5, float("nan"), 1.4]},
             "magic bullet": {"hits": [30], "attack": "magic"}}), {
             "firestorm": {"hits": [12], "attack": "fire", "gaps": [1.3, 1.4]},
             "magic bullet": {"hits": [30], "attack": "magic"}})
@@ -25809,6 +25829,49 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         # The one-leg circuit moves on to the next ranked spot.
         self.assertTrue(circuit._upgrade_progression(client, farm))
         self.assertEqual(circuit.spot["name"], "Pocket")
+
+    def test_she_stays_on_an_underperforming_spot_when_nothing_else_is_usable(self):
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        client.farm_analyzer = StubAnalyzer({"xp": [circuit.spot]})
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(30, 0))
+        self.assertEqual(client.state.farm_zone_quarantine, {})
+        recorded = [entry["detail"] for entry in client.decision_history
+                    if entry["action"] == "farm-underperforming"]
+        self.assertEqual(len(recorded), 1)
+        self.assertTrue(recorded[0].endswith("; staying: no other spot is usable"),
+                        recorded[0])
+
+    def test_the_fielded_builds_own_rating_is_the_prediction(self):
+        # Every spot is set to the AoE build (the ranking rates it), but a
+        # gap left her fielding melee here: its own rating is the measure.
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        circuit._build_name = "melee"
+        client.farm_analyzer.spot_ratings = lambda spot: {
+            "aoe": {"xp_hour": 1_000_000.0}, "melee": {"xp_hour": 400_000.0}}
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        # 0.3M XP/h is 75% of melee's 0.4M: kept.
+        self.assertFalse(farm_for(30, 5_000))
+        self.assertNotIn(self.TREES, client.state.farm_zone_quarantine)
+        # Unrated, the ranking's own number stands.
+        client.farm_analyzer.spot_ratings = lambda spot: {"melee": None}
+        self.assertTrue(farm_for(30, 5_000))
+
+    def test_the_analyzer_choice_sets_the_objective_and_a_switch_restarts_the_window(self):
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        circuit._objective = ""
+        self.assertFalse(circuit._upgrade_progression(client, farm))
+        self.assertEqual(circuit._objective, "xp")
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(20, 0))
+        self.assertEqual(circuit._yield_seconds, 20 * 60)
+        # Another spot ranks well ahead: she switches, and its window starts
+        # over.
+        client.farm_analyzer.rankings["xp"][1]["xp_hour"] = 10_000_000.0
+        client.farm_analyzer.rankings["xp"].reverse()
+        self.assertTrue(circuit._upgrade_progression(client, farm))
+        self.assertEqual(circuit.spot["name"], "Pocket")
+        self.assertEqual((circuit._yield_seconds, circuit._yield_at), (0.0, None))
 
     def test_only_time_on_the_spot_counts_against_its_rating(self):
         client, circuit, farm, farm_for, now = self.underperforming_circuit()
@@ -43911,17 +43974,26 @@ class BuildPerSpotTests(unittest.TestCase):
                              healing_per_second=3.0, spell="firestorm", mana_reserve=12,
                              mana_crystal=100, health_regen=1.2, heal_amount=17.5,
                              heal_cost=4, heal_delay=1.36)
-        # Noise, and the crystal's charge (shown, never ranked by), do not.
-        same = dataclasses.replace(base, cast_delay=1.4, crystal_charge=10, heal_amount=18.0)
-        self.assertFalse(base.materially_differs(same))
-        self.assertFalse(base.encounters_differ(same))
+        # Noise (her cadence within 15%), and the crystal's charge (shown,
+        # never ranked by), do not.
+        same = dataclasses.replace(base, cast_delay=1.5, crystal_charge=10, heal_amount=18.0,
+                                   heal_delay=1.5)
+        for spell_model in (False, True):
+            self.assertFalse(base.materially_differs(same, spell_model))
+            self.assertFalse(base.encounters_differ(same, spell_model))
         for change in (dict(cast_delay=1.125), dict(mana_crystal=0), dict(mana_crystal=200),
-                       dict(health_regen=2.0), dict(spell=""), dict(mana_reserve=0)):
+                       dict(mana_reserve=0)):
             self.assertTrue(dataclasses.replace(base, **change).materially_differs(base),
                             change)
+        # What only the server spell model is passed: only with it.
+        for change in (dict(health_regen=2.0), dict(spell="")):
+            changed = dataclasses.replace(base, **change)
+            self.assertFalse(changed.materially_differs(base), change)
+            self.assertTrue(changed.materially_differs(base, spell_model=True), change)
         for change in (dict(heal_amount=12.0), dict(heal_cost=6), dict(heal_delay=2.0)):
-            self.assertTrue(dataclasses.replace(base, **change).encounters_differ(base),
-                            change)
+            changed = dataclasses.replace(base, **change)
+            self.assertFalse(changed.encounters_differ(base), change)
+            self.assertTrue(changed.encounters_differ(base, spell_model=True), change)
         self.assertEqual(CombatProfile.from_description(base.describe()), base)
 
     def test_an_unsampled_spell_is_estimated_by_the_server_formula(self):

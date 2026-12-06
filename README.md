@@ -954,8 +954,9 @@ at a pull's lowest point.
 
 A caster profile (Wizardry training, or a fielded caster build) feeds the
 analyzer her measured numbers: the mean raw damage of her spell's hit
-lines (one line per hit), her cast cadence (the mean gap between her
-consecutive casts of the spell, from 0.5 to 3 s; 1.125 s, the server's
+lines (one line per hit), her cast cadence (the mean of up to 60 gaps
+between her consecutive casts of the spell, from 0.5 to 3 s, with no heal,
+crystal draw or other cast or apply between them; 1.125 s, the server's
 action timer, until one is measured), her whole bar with the three-heal
 reserve, her mana crystal's capacity once examined (she banks it full
 before every pull), her `regen_sp` and `regen_hp`, Meditation, and her
@@ -1080,11 +1081,13 @@ next-ranked spot, after:
 - a route there that the world graph cannot plan.
 
 A spot farmed for XP (the `xp` or `balanced` objective) whose live XP rate
-stays under 40% of the analyzer's predicted `xp_hour` for 30 minutes spent on
-its maps (time away on services or travel does not count) is recorded as
-`farm-underperforming`, with both rates, and its maps are quarantined for
-three hours, so autoplay farms the next-ranked spot. This also moves a
-one-leg circuit, which otherwise never leaves its only leg. Live, on
+stays under 40% of the analyzer's predicted `xp_hour` (the fielded build's own
+rating when it has one) for 30 minutes spent on its maps (time away on
+services or travel does not count) is recorded as `farm-underperforming`,
+with both rates, and its maps are quarantined for three hours, so autoplay
+farms the next-ranked spot. This also moves a one-leg circuit, which
+otherwise never leaves its only leg. When no other spot is usable she stays
+(farming at a low rate beats holding idle), and the record says so. Live, on
 2026-12-06, underground_city_0_0 yielded 0.30M XP/h against a 1.45M rating
 for hours.
 
