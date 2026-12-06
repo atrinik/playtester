@@ -10749,6 +10749,19 @@ class FarmCircuitTask(BotTask):
     FARM_NO_PROGRESS_SECONDS = 10 * 60
     # Time off the farm restarts the no-XP clock instead of counting against it.
     FARM_OBSERVATION_GAP_SECONDS = 60
+    # Live XP against the analyzer's prediction (_observe_underperforming_spot):
+    # on an analyzer spot farmed for XP, a window of this much time spent on
+    # its maps whose live XP rate stays under UNDERPERFORMING_SHARE of the
+    # spot's predicted xp_hour quarantines its maps for
+    # UNDERPERFORMING_QUARANTINE_SECONDS, so the next ranked spot is farmed.
+    # Live, on 2026-12-06, a one-leg circuit farmed underground_city_0_0 at
+    # 0.30M XP/h, a fifth of its 1.45M rating, for hours: one pudding's
+    # respawn while its orcs were never pulled.
+    UNDERPERFORMING_WINDOW_SECONDS = 30 * 60
+    UNDERPERFORMING_SHARE = 0.4
+    UNDERPERFORMING_QUARANTINE_SECONDS = 3 * 60 * 60
+    # The objectives whose spots are judged by their XP rate.
+    UNDERPERFORMING_OBJECTIVES = ("xp", "balanced")
     OPTIONAL_RARE_DETOUR_INTERVAL = 30 * 60
     # Margins for analyzer picks with aggressive residents, and for the rest.
     AGGRESSIVE_SAFETY = (0.80, 0.95)
@@ -10945,6 +10958,15 @@ class FarmCircuitTask(BotTask):
                                       ROUTE_DEATH_VERDICT_WAIT_SECONDS)
         self._verdict_hold = False
         self._tier_progress_exp = 0
+        # The live-XP window on the current spot (_observe_underperforming_spot):
+        # seconds and character XP counted so far, and the last observation
+        # (time and XP; None before the first or after time away). The
+        # objective the analyzer choice last farmed for.
+        self._yield_seconds = 0.0
+        self._yield_exp = 0
+        self._yield_at: float | None = None
+        self._yield_last_exp = 0
+        self._objective = ""
         # Priests to pass over for temple food (autoplay's failed trips).
         self.avoid_priests = avoid_priests
         # A rebuilt circuit starts with fresh service tasks but keeps the
@@ -11415,6 +11437,70 @@ class FarmCircuitTask(BotTask):
         self._tier_progress_at = None
         return True
 
+    def _reset_yield(self) -> None:
+        """Start a new live-XP window (_observe_underperforming_spot)."""
+        self._yield_seconds = 0.0
+        self._yield_exp = 0
+        self._yield_at = None
+
+    def _observe_underperforming_spot(self, client: AtrinikClient,
+                                      farm: FarmTask) -> bool:
+        """Leave an analyzer spot whose live XP stays well below its prediction.
+
+        While she is on the current leg's map, the time and character XP of
+        each tick count towards a window; time away (a service trip, a
+        reconnect: a gap over FARM_OBSERVATION_GAP_SECONDS) does not. Once
+        the window holds UNDERPERFORMING_WINDOW_SECONDS, its XP rate is
+        compared with the spot's predicted xp_hour (its current rating,
+        _ranked_spot): under UNDERPERFORMING_SHARE of it, the gap is recorded
+        (farm-underperforming) and every leg of the spot is quarantined for
+        UNDERPERFORMING_QUARANTINE_SECONDS, so the analyzer choice
+        (_upgrade_progression) farms the next ranked spot; a one-leg circuit
+        is no longer held on its only leg. Otherwise a new window starts.
+        Only spots farmed for an XP objective (UNDERPERFORMING_OBJECTIVES)
+        are judged, never one held to fund a cure or for money. A window
+        that ends mid-fight or mid-loot waits until that is finished.
+        """
+        if (not self.analyzer_driven or self.child is None or
+                self._objective not in self.UNDERPERFORMING_OBJECTIVES or
+                client.state.map.path != self.child.navigation.destination):
+            self._yield_at = None
+            return False
+        now = self.clock()
+        exp = self._current_exp
+        if (self._yield_at is None or
+                now - self._yield_at > self.FARM_OBSERVATION_GAP_SECONDS):
+            self._yield_at, self._yield_last_exp = now, exp
+            return False
+        self._yield_seconds += now - self._yield_at
+        self._yield_exp += max(0, exp - self._yield_last_exp)
+        self._yield_at, self._yield_last_exp = now, exp
+        if (self._yield_seconds < self.UNDERPERFORMING_WINDOW_SECONDS or
+                self._busy_finishing_fight_or_loot(client, farm)):
+            return False
+        spot = self._ranked_spot(client) or self.spot or {}
+        predicted = spot.get("xp_hour")
+        live = self._yield_exp * 3600.0 / self._yield_seconds
+        minutes = self._yield_seconds / 60.0
+        # The next window counts on from this observation.
+        self._yield_seconds, self._yield_exp = 0.0, 0
+        if (not isinstance(predicted, (int, float)) or isinstance(predicted, bool) or
+                not predicted > 0 or live >= self.UNDERPERFORMING_SHARE * predicted):
+            return False
+        name = spot.get("name") or self._spot_key()
+        detail = (f"{name}: live {live:,.0f} XP/h over {minutes:.0f} min is "
+                  f"{live / predicted:.0%} of the predicted {predicted:,.0f} XP/h")
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("farm-underperforming", detail)
+        log.warning("farm spot underperforms its rating: %s", detail)
+        for path, _ in self.legs:
+            self._quarantine_farm_path(
+                client, path,
+                f"live XP under {self.UNDERPERFORMING_SHARE:.0%} of its predicted rate",
+                seconds=self.UNDERPERFORMING_QUARANTINE_SECONDS)
+        return True
+
     @staticmethod
     def _combat_progression_level(client: AtrinikClient) -> int:
         """Use the equipped weapon school's level for authored farm bands."""
@@ -11564,6 +11650,8 @@ class FarmCircuitTask(BotTask):
         self._empty_spawn_since = 0.0
         self._tier_progress_at = None
         self._tier_progress_exp = self._current_exp
+        # Another build earns at another rate: a new live-XP window.
+        self._reset_yield()
         detail = (f"{desired[0]} via {desired[1]} until L{desired[2]}"
                   if desired[0] else "main weapon XP")
         if build != "melee":
@@ -11631,6 +11719,7 @@ class FarmCircuitTask(BotTask):
                 return True
             return False
         objective, desired, spot = choice
+        self._objective = objective
         if desired == self.legs:
             self.spot = spot
             self._note_encounter(client, spot)
@@ -11645,6 +11734,7 @@ class FarmCircuitTask(BotTask):
         self._empty_spawn_since = 0.0
         self._tier_progress_at = None
         self._tier_progress_exp = self._current_exp
+        self._reset_yield()
         self.name = "farm-circuit:" + "+".join(
             path.rsplit("/", 1)[-1] for path, _ in self.legs)
         log.info("farming analyzer selected %s for %s: %s",
@@ -15487,7 +15577,8 @@ class FarmCircuitTask(BotTask):
             self._farm_started_at = 0.0
             return
         if (isinstance(farm, FarmTask) and
-                self._observe_stalled_farm(client, farm)):
+                (self._observe_stalled_farm(client, farm) or
+                 self._observe_underperforming_spot(client, farm))):
             if self._upgrade_progression(client, farm):
                 return
         now = self.clock()

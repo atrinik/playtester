@@ -331,9 +331,15 @@ def load_spell_samples(value: Any) -> dict[str, dict]:
         hits = [int(hit) for hit in entry.get("hits", ()) or ()
                 if isinstance(hit, int) and not isinstance(hit, bool) and 0 < hit <= 100_000]
         attack = entry.get("attack", "")
+        # Her cadence: seconds between consecutive casts (observe_spells).
+        gaps = [float(gap) for gap in entry.get("gaps", ()) or ()
+                if isinstance(gap, (int, float)) and not isinstance(gap, bool) and
+                0 < gap <= 60]
         if hits and isinstance(attack, str):
             samples[spell.casefold()[:64]] = {"hits": hits[-MAX_SPELL_SAMPLES:],
                                               "attack": attack[:32]}
+            if gaps:
+                samples[spell.casefold()[:64]]["gaps"] = gaps[-MAX_SPELL_SAMPLES:]
     return samples
 
 

@@ -943,10 +943,30 @@ then stops it. It does not run until one heal has landed: with no healing
 every pull would rate as unhealed. A new ranking, another style or a 15%
 change in her healing re-runs only the encounter run; a failed one keeps the
 ranking, shows on the Farming tab and is retried after 15 minutes. Each run
-takes about 15 to 30 seconds. Her healing is the median of her landed
+takes about 15 to 30 seconds. Her healing is the mean of her landed
 heal-spell casts over a weapon swing plus a one-second cast (an upper bound:
 casts also wait out other actions), within what her SP regeneration pays at
-her cheapest heal spell's cost.
+her cheapest heal spell's cost. A caster profile run by an analyzer with
+the server spell model (below) passes her heal spell and health
+regeneration instead (`--heal-amount`, `--heal-cost`, `--heal-delay`,
+`--health-regen`), and the analyzer casts the heals her healing reserve pays
+at a pull's lowest point.
+
+A caster profile (Wizardry training, or a fielded caster build) feeds the
+analyzer her measured numbers: the mean raw damage of her spell's hit
+lines (one line per hit), her cast cadence (the mean gap between her
+consecutive casts of the spell, from 0.5 to 3 s; 1.125 s, the server's
+action timer, until one is measured), her whole bar with the three-heal
+reserve, her mana crystal's capacity once examined (she banks it full
+before every pull), her `regen_sp` and `regen_hp`, Meditation, and her
+heal spell. The analyzer after v3.11.0 counts the hits a cast lands from
+the spell's server data (a Firestorm cone hits three times at one or two
+tiles), so the bot passes the spell (`--spell`, `--damage-per-hit`),
+`--mana-reserve`, `--health-regen` and the heal flags only when the locked
+analyzer's parser takes them; the locked v3.11.0 gets the mean hit as
+`--damage-per-attack`, the bar beyond the reserve as `--max-mana` and the
+crystal as `--mana-crystal`. The Farming tab's profile shows these numbers,
+and the crystal's current charge.
 
 The farm circuit records a `farm-spot-encounter` decision with the style,
 encounter safety, expected and bad pull's packs and reasons whenever her
@@ -1058,6 +1078,15 @@ next-ranked spot, after:
 
 - ten minutes there without any character XP;
 - a route there that the world graph cannot plan.
+
+A spot farmed for XP (the `xp` or `balanced` objective) whose live XP rate
+stays under 40% of the analyzer's predicted `xp_hour` for 30 minutes spent on
+its maps (time away on services or travel does not count) is recorded as
+`farm-underperforming`, with both rates, and its maps are quarantined for
+three hours, so autoplay farms the next-ranked spot. This also moves a
+one-leg circuit, which otherwise never leaves its only leg. Live, on
+2026-12-06, underground_city_0_0 yielded 0.30M XP/h against a 1.45M rating
+for hours.
 
 Explicitly configured circuits keep the old behaviour: a death or emergency
 recall there quarantines the spot.

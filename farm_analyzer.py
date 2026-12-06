@@ -87,10 +87,28 @@ SPELL_ATTACK_ALIASES = {"weapon magic": "magic"}
 SPELL_SAMPLES = 30
 # Hit text this soon after her own offensive cast is that spell's damage.
 SPELL_HIT_WINDOW_SECONDS = 3.0
-# Seconds per cast in the caster model. The client's action_time is the delay
-# of whatever she did last (a sword swing included), and mana, not the cast
-# rate, bounds a spell-only kill rate, so a fixed second is used.
+# Seconds per heal cast in her melee healing estimate (healing_rate).
 SPELL_CAST_DELAY = 1.0
+# Seconds per cast in the caster model until her cadence is measured: the
+# server's action timer after a wizardry cast, skill time 1 plus the spell's
+# 8 ticks of 0.125 s (server/request.c, include/spellist.h) for firestorm,
+# magic bullet and minor healing alike. Live, her casts came every 1.36 s.
+CAST_DELAY_FALLBACK = 1.125
+# Her measured cast cadence (FarmAnalyzer.observe_spells): the gaps between
+# consecutive casts of one spell in a fight, the newest CADENCE_SAMPLES of
+# them. A longer gap is a pause (a retreat, a rest, the next pull); a
+# shorter one cannot be a server cast (CAST_DELAY_FALLBACK).
+CADENCE_SAMPLES = 30
+CADENCE_MIN_SECONDS = 0.5
+CADENCE_MAX_SECONDS = 3.0
+# The locked analyzer's server spell model (atrinik/tools, after v3.11.0):
+# a cast's hits by ring (--spell, --damage-per-hit), the mana kept for heals
+# (--mana-reserve), health regeneration (--health-regen) and her heal spell
+# (--heal-amount, --heal-cost, --heal-delay). Older analyzers reject these
+# flags, so they are passed only when the locked analyzer's parser has all
+# of them (analyzer_has_spell_model).
+SPELL_MODEL_FLAGS = ("--spell", "--damage-per-hit", "--mana-reserve",
+                     "--health-regen", "--heal-amount", "--heal-cost", "--heal-delay")
 # The server's answer to every heal that lands (tasks.HEALED_MESSAGE).
 HEALED_TEXT = re.compile(r"^The spell heals you for (\d{1,9}) hp", re.I)
 # A heal answer this soon after her FIRE of a healing spell is that spell's.
@@ -99,6 +117,22 @@ HEAL_SAMPLES = 30
 # The analyzer's combat styles (--combat-style) for her two kits.
 MELEE_STYLE = "melee"
 RANGED_KITE_STYLE = "ranged-kite"
+
+
+def analyzer_has_spell_model(analyzer_root: Path) -> bool:
+    """Whether the locked analyzer's CLI takes SPELL_MODEL_FLAGS."""
+    try:
+        source = (Path(analyzer_root) / "farming_analyzer" / "cli.py").read_text(
+            errors="replace")
+    except OSError:
+        return False
+    return all(f'"{flag}"' in source for flag in SPELL_MODEL_FLAGS)
+
+
+def mean(values) -> float:
+    """The mean of a non-empty sample, rounded to 0.1; 0 when empty."""
+    values = list(values)
+    return round(statistics.fmean(values), 1) if values else 0.0
 
 
 def owned_skill_level(state, name: str) -> int:
@@ -451,9 +485,11 @@ class CombatProfile:
     # a secondary skill trains one target at a time, spots must not pack;
     # otherwise her single-target kit holds SINGLE_TARGET_MAX_AGGRO_PACK.
     max_aggro_pack: int = 0
-    # Spell-only training: raw damage per cast (0 simulates the weapon),
-    # seconds per cast, mana per cast, mana regenerated per second, the mana
-    # usable for offence (max mana less the healing reserve), attack type.
+    # Spell-only training: her mean raw damage per hit of the spell (0
+    # simulates the weapon; the analyzer's spell model counts the hits a
+    # cast lands), seconds per cast (her measured cadence), mana per cast,
+    # mana regenerated per second, her whole bar (offence_mana is what the
+    # healing reserve leaves), attack type.
     spell_damage: float = 0.0
     cast_delay: float = 0.0
     mana_cost: int = 0
@@ -470,27 +506,63 @@ class CombatProfile:
     healing_per_second: float = 0.0
     # A fielded build's encounter profile (build_profile): an area spell's
     # reach (--aoe-radius), the casts her bar beyond the healing reserve
-    # pays (with its regeneration over a fight; _spot_affordable), and
+    # and her crystal pay (with its regeneration over a fight;
+    # spot_affordable), and
     # whether its spell damage is the server formula's estimate rather
     # than her sampled hits.
     aoe_radius: int = 0
     bar_casts: float = 0.0
     damage_estimated: bool = False
+    # Her measured caster inputs (caster_inputs): the server spell she casts
+    # ("" when the server's table lacks it), the mana of her bar kept for
+    # three heals (max_mana is her whole bar), her mana crystal's capacity
+    # and the charge it held when the profile was read (the dashboard's:
+    # she banks it full before every pull, so the analyzer's laps start and
+    # end with it full), her base health regeneration, and her heal spell's
+    # mean landed HP, mana cost and seconds per cast.
+    spell: str = ""
+    mana_reserve: int = 0
+    mana_crystal: int = 0
+    crystal_charge: int = 0
+    health_regen: float = 0.0
+    heal_amount: float = 0.0
+    heal_cost: int = 0
+    heal_delay: float = 0.0
 
-    def arguments(self, styled: bool = False) -> list[str]:
+    @property
+    def offence_mana(self) -> int:
+        """Her bar beyond the healing reserve."""
+        return self.max_mana - self.mana_reserve
+
+    def arguments(self, styled: bool = False, spell_model: bool = False) -> list[str]:
         """The analyzer's profile arguments; without ``styled`` (the
         ranking run) no --combat-style, which would change the fields she
-        ranks by."""
+        ranks by. ``spell_model``: the locked analyzer takes
+        SPELL_MODEL_FLAGS (analyzer_has_spell_model). Then a caster passes
+        her spell and its mean damage per hit (the analyzer counts the hits
+        a cast lands), her whole bar with its healing reserve, her health
+        regeneration and her heal spell; otherwise her mean hit as the
+        damage per cast and her bar beyond the reserve, as the older
+        analyzer models a spell."""
+        modelled = spell_model and self.spell_damage > 0
         if self.spell_damage > 0:
-            args = [
-                str(self.skill_level),
-                "--damage-per-attack", f"{self.spell_damage:g}",
+            if modelled and self.spell:
+                args = [str(self.skill_level), "--spell", self.spell,
+                        "--damage-per-hit", f"{self.spell_damage:g}"]
+            else:
+                args = [str(self.skill_level),
+                        "--damage-per-attack", f"{self.spell_damage:g}"]
+            args += [
                 "--attack-delay", f"{self.cast_delay:g}",
                 "--mana-cost", str(self.mana_cost),
                 "--mana-regen", f"{self.mana_regen:g}",
-                "--max-mana", str(self.max_mana),
-                "--attack-type", self.spell_attack,
+                "--max-mana", str(self.max_mana if modelled else self.offence_mana),
             ]
+            if modelled and self.mana_reserve:
+                args += ["--mana-reserve", str(self.mana_reserve)]
+            if self.mana_crystal and self.offence_mana >= 2:
+                args += ["--mana-crystal", str(self.mana_crystal)]
+            args += ["--attack-type", self.spell_attack]
             if self.meditation:
                 args.append("--meditation")
         else:
@@ -513,10 +585,20 @@ class CombatProfile:
             args += ["--max-aggro-pack", str(self.max_aggro_pack)]
         if self.aoe_radius:
             args += ["--aoe-radius", str(self.aoe_radius)]
+        heals = (modelled and self.heal_amount > 0 and self.heal_cost > 0 and
+                 self.heal_delay > 0)
+        if modelled and self.health_regen > 0:
+            args += ["--health-regen", f"{self.health_regen:g}"]
         if self.combat_style:
             if styled:
                 args += ["--combat-style", self.combat_style]
-            args += ["--healing-per-second", f"{self.healing_per_second:g}"]
+            if heals:
+                # Her heal spell and regeneration replace the estimate.
+                args += ["--heal-amount", f"{self.heal_amount:g}",
+                         "--heal-cost", str(self.heal_cost),
+                         "--heal-delay", f"{self.heal_delay:g}"]
+            else:
+                args += ["--healing-per-second", f"{self.healing_per_second:g}"]
         return args
 
     def materially_differs(self, other: "CombatProfile | None") -> bool:
@@ -527,10 +609,10 @@ class CombatProfile:
             return True
         if (self.skill, self.skill_level, self.attack, self.character_level,
                 self.max_aggro_pack, self.spell_attack, self.mana_cost,
-                self.meditation) != (
+                self.meditation, self.spell, self.mana_reserve) != (
                 other.skill, other.skill_level, other.attack, other.character_level,
                 other.max_aggro_pack, other.spell_attack, other.mana_cost,
-                other.meditation):
+                other.meditation, other.spell, other.mana_reserve):
             return True
         if (self.spell_damage > 0) != (other.spell_damage > 0):
             return True
@@ -539,6 +621,9 @@ class CombatProfile:
             return abs(new - old) > fraction * max(abs(old), 1.0)
 
         if (relative(self.spell_damage, other.spell_damage, 0.15) or
+                relative(self.cast_delay, other.cast_delay, 0.10) or
+                relative(self.mana_crystal, other.mana_crystal, 0.10) or
+                relative(self.health_regen, other.health_regen, 0.10) or
                 relative(self.mana_regen, other.mana_regen, 0.10) or
                 relative(self.max_mana, other.max_mana, 0.10) or
                 relative(self.damage, other.damage, 0.10) or
@@ -559,8 +644,13 @@ class CombatProfile:
         if other is None:
             return True
         return (self.combat_style != other.combat_style or
+                self.heal_cost != other.heal_cost or
                 abs(self.healing_per_second - other.healing_per_second) >
-                0.15 * max(abs(other.healing_per_second), 1.0))
+                0.15 * max(abs(other.healing_per_second), 1.0) or
+                abs(self.heal_amount - other.heal_amount) >
+                0.15 * max(abs(other.heal_amount), 1.0) or
+                abs(self.heal_delay - other.heal_delay) >
+                0.10 * max(abs(other.heal_delay), 1.0))
 
     def no_survivability_gain(self, earlier: "CombatProfile") -> bool:
         """Whether a failure she had with ``earlier`` still applies to her now.
@@ -614,6 +704,10 @@ class CombatProfile:
             "meditation": self.meditation,
             "combat_style": self.combat_style,
             "healing_per_second": self.healing_per_second,
+            "spell": self.spell, "mana_reserve": self.mana_reserve,
+            "mana_crystal": self.mana_crystal, "crystal_charge": self.crystal_charge,
+            "health_regen": self.health_regen, "heal_amount": self.heal_amount,
+            "heal_cost": self.heal_cost, "heal_delay": self.heal_delay,
         }
 
 
@@ -646,12 +740,17 @@ def healing_rate(state, heal: float, swing: float) -> float:
 
 
 def combat_profile(client, spell_damage: float = 0.0,
-                   spell_attack: str = "", heal: float = 0.0) -> CombatProfile | None:
+                   spell_attack: str = "", heal: float = 0.0, *,
+                   cadence: float = 0.0,
+                   table: dict[str, tuple[int, int]] | None = None) -> CombatProfile | None:
     """Read the killing skill and player doll, or None if unsupported.
 
-    ``spell_damage``/``spell_attack`` are the observed raw damage per hit of
-    her damage spell and its attack type, ``heal`` the median of her landed
-    heal-spell casts (see FarmAnalyzer.observe_spells).
+    ``spell_damage``/``spell_attack`` are the observed mean raw damage per
+    hit of her damage spell and its attack type, ``heal`` the mean of her
+    landed heal-spell casts and ``cadence`` her measured seconds per cast
+    (see FarmAnalyzer.observe_spells; caster_inputs). ``table`` is the
+    server's spell table (spell_table), so the analyzer is told the spell
+    only when the server knows it.
 
     Her combat style for the analyzer's encounter model: ``ranged-kite``
     while she trains with spells only (caster_kite holds one target at
@@ -726,14 +825,9 @@ def combat_profile(client, spell_damage: float = 0.0,
         if (spell_damage > 0 and spell_attack in SPELL_ATTACKS and
                 0 < cost <= offence and regen > 0):
             caster = dict(
-                spell_damage=round(spell_damage, 1),
-                cast_delay=SPELL_CAST_DELAY, mana_cost=cost,
-                mana_regen=round(regen, 3), max_mana=offence,
-                spell_attack=spell_attack,
-                meditation=any(
-                    item.item_type == c.TYPE_SKILL and
-                    item.name.casefold() == "meditation"
-                    for item in state.inventory))
+                spell_damage=round(spell_damage, 1), mana_cost=cost,
+                mana_regen=round(regen, 3), spell_attack=spell_attack,
+                **caster_inputs(state, spell_name, cadence, heal, table or {}))
     swing = SPELL_CAST_DELAY if spells_only else weapon_speed
     style = RANGED_KITE_STYLE if spells_only else MELEE_STYLE
     return CombatProfile(
@@ -744,6 +838,63 @@ def combat_profile(client, spell_damage: float = 0.0,
         max_aggro_pack=max_aggro_pack,
         combat_style=style,
         healing_per_second=healing_rate(state, heal, swing), **caster)
+
+
+def carried_crystal(state) -> tuple[int, int]:
+    """Her mana crystal's (capacity, stored mana) once examined, else (0, 0):
+    the largest one she carries and has paid for, as tasks.ManaCrystal
+    banks and draws (its examine and applies keep them in its extras)."""
+    best = (0, 0)
+    for item in state.inventory:
+        if item.item_type != c.TYPE_POWER_CRYSTAL or item.flags & c.ITEM_UNPAID:
+            continue
+        try:
+            capacity = int(item.extra.get("crystal_capacity", 0) or 0)
+            stored = int(item.extra.get("crystal_stored", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if capacity > best[0]:
+            best = (capacity, max(0, min(stored, capacity)))
+    return best
+
+
+def caster_inputs(state, spell: str, cadence: float, heal: float,
+                  table: dict[str, tuple[int, int]]) -> dict[str, Any]:
+    """Her measured caster inputs, shared by her Wizardry training profile
+    (combat_profile) and a fielded caster build's (build_profile).
+
+    - the spell, when the server's table knows it (the analyzer's --spell);
+    - seconds per cast: her measured cadence (``cadence``), or the server's
+      CAST_DELAY_FALLBACK before one is measured;
+    - her whole bar and the healing reserve FarmTask keeps from offence
+      (three casts of her cheapest heal spell, tasks.healing_mana_reserve);
+    - her mana crystal's capacity and current charge (carried_crystal);
+    - her base health regeneration (the client's regen_hp);
+    - her heal spell: the mean HP of her landed casts (``heal``), its mana
+      cost, and a cast's seconds: the same action timer as the spell's.
+    """
+    stats = state.stats
+    try:
+        maxsp = int(stats.get("maxsp", 0) or 0)
+        regen_hp = float(stats.get("regen_hp", 0) or 0)
+    except (TypeError, ValueError):
+        maxsp, regen_hp = 0, 0.0
+    heal_costs = [int(item.extra.get("cost", 0) or 0) for item in state.inventory
+                  if item.item_type == c.TYPE_SPELL and "heal" in item.name.casefold() and
+                  int(item.extra.get("cost", 0) or 0) > 0]
+    heal_cost = min(heal_costs, default=0)
+    delay = round(cadence, 3) if cadence > 0 else CAST_DELAY_FALLBACK
+    capacity, charge = carried_crystal(state)
+    return dict(
+        spell=spell if spell in table else "", cast_delay=delay,
+        max_mana=maxsp, mana_reserve=heal_cost * 3,
+        mana_crystal=capacity, crystal_charge=charge,
+        health_regen=round(max(0.0, regen_hp), 3),
+        heal_amount=round(heal, 1) if heal > 0 and heal_cost else 0.0,
+        heal_cost=heal_cost, heal_delay=delay if heal > 0 and heal_cost else 0.0,
+        meditation=any(item.item_type == c.TYPE_SKILL and
+                       item.name.casefold() == "meditation"
+                       for item in state.inventory))
 
 
 # The most monsters at once an AoE caster's profile allows (the analyzer's
@@ -815,25 +966,29 @@ def estimated_spell_damage(state, spell: str, table: dict[str, tuple[int, int]])
 
 def build_profile(client, build: str, spell: str, base: "CombatProfile",
                   samples: dict[str, list[int]], attacks: dict[str, str],
-                  table: dict[str, tuple[int, int]] | None = None
-                  ) -> "CombatProfile | None":
+                  table: dict[str, tuple[int, int]] | None = None, *,
+                  cadence: dict[str, list[float]] | None = None,
+                  heal: float = 0.0) -> "CombatProfile | None":
     """Her profile fighting with a build (builds.py), for its encounter
     run; None when her real numbers cannot describe it, and then autoplay
     never fields it on its rating.
 
     - melee: her ordinary profile (combat_profile), whose style is her
       kit's.
-    - single / aoe: the build's spell: the median of her observed hits of
-      it (``samples``, FarmAnalyzer.observe_spells), or before one is
-      sampled the server formula's estimate from ``table``
-      (estimated_spell_damage; ``damage_estimated``); its SP cost, her SP
-      regeneration and her bar beyond the healing reserve (three casts of
-      her cheapest heal), cast with spells only. A single-target caster
-      takes one monster at a time (pack 1, as Wizardry training does); an
-      AoE caster up to AOE_MAX_PACK, with the spell's reach as
-      --aoe-radius (half its base range: a 90-degree cone that deep covers
-      about a circle half as wide). Whether one bar kills a spot's
-      monsters is judged from its rating (spot_affordable).
+    - single / aoe: the build's spell: the mean of her observed hits of
+      it (``samples``, FarmAnalyzer.observe_spells; the analyzer counts
+      the hits a cast lands), or before one is sampled the server
+      formula's estimate from ``table`` (estimated_spell_damage;
+      ``damage_estimated``); its SP cost, her SP regeneration, her bar,
+      its healing reserve (three casts of her cheapest heal), her crystal,
+      health regeneration, heal spell (``heal``: her landed heals' mean)
+      and measured cadence (``cadence``, gaps per spell; caster_inputs),
+      cast with spells only. A single-target caster takes one monster at a
+      time (pack 1, as Wizardry training does); an AoE caster up to
+      AOE_MAX_PACK, with the spell's reach as --aoe-radius (half its base
+      range: a 90-degree cone that deep covers about a circle half as
+      wide). Whether her bar and crystal kill a spot's monsters is judged
+      from its rating (spot_affordable).
     - bow: her launcher's and its ammunition's examined missile damage and
       WC (equipment.item_effective_stats), its delay, at her archery
       skill's level, one monster at a time.
@@ -853,8 +1008,7 @@ def build_profile(client, build: str, spell: str, base: "CombatProfile",
                      if item.item_type == c.TYPE_SPELL and item.name.casefold() == spell), None)
         hits = samples.get(spell) or []
         attack = attacks.get(spell, "") if hits else SPELL_ATTACK_BY_NAME.get(spell, "")
-        damage = (round(statistics.median(hits), 1) if hits
-                  else estimated_spell_damage(state, spell, table))
+        damage = mean(hits) if hits else estimated_spell_damage(state, spell, table)
         if item is None or damage <= 0 or attack not in SPELL_ATTACKS or regen <= 0:
             return None
         cost = int(item.extra.get("cost", 0) or 0)
@@ -873,18 +1027,21 @@ def build_profile(client, build: str, spell: str, base: "CombatProfile",
             # Without the server's table its reach is unknown: not rated.
             return None
         reach = table.get(spell, (0, 0))[1] if area else 0
+        gaps = (cadence or {}).get(spell) or ()
+        inputs = caster_inputs(state, spell, statistics.fmean(gaps) if gaps else 0.0,
+                               heal, table)
         return dataclasses.replace(
             base, skill="wizardry spells", skill_level=level,
             max_aggro_pack=AOE_MAX_PACK if area else 1,
-            spell_damage=damage, cast_delay=SPELL_CAST_DELAY, mana_cost=cost,
-            mana_regen=round(regen, 3), max_mana=offence, spell_attack=attack,
-            meditation=any(other.item_type == c.TYPE_SKILL and
-                           other.name.casefold() == "meditation"
-                           for other in state.inventory),
+            spell_damage=damage, mana_cost=cost,
+            mana_regen=round(regen, 3), spell_attack=attack,
             combat_style="aoe-kite" if area else RANGED_KITE_STYLE,
             aoe_radius=(0 if not area else SWARM_RADIUS if spell in SWARM_SPELLS
                         else max(1, math.ceil(reach / 2))),
-            bar_casts=offence / cost, damage_estimated=not hits)
+            # Her crystal refills the bar mid-fight (tasks.ManaCrystal draws
+            # when a cast is unaffordable; she banks it before each pull).
+            bar_casts=(offence + inputs["mana_crystal"]) / cost,
+            damage_estimated=not hits, **inputs)
     if build == "bow":
         from . import builds
         from .equipment import item_effective_stats
@@ -923,9 +1080,10 @@ def spot_affordable(profile: "CombatProfile", rating: dict) -> bool | None:
     casts one kill takes there (the rating's average kill time over her
     cast delay, rounded up; an area cast hits the whole pack, so that is
     also the pack's) against the casts her bar beyond the healing reserve
-    pays plus what her SP regenerates over those casts. The analyzer
-    reports only the average monster's kill, not the toughest's. None
-    when the rating lacks those fields; True for a build without spells."""
+    and her mana crystal pay (bar_casts) plus what her SP regenerates over
+    those casts. The analyzer reports only the average monster's kill, not
+    the toughest's. None when the rating lacks those fields; True for a
+    build without spells."""
     if profile.mana_cost <= 0:
         return True
     # The spell path's kill time is its casts x the cast delay (the
@@ -1057,6 +1215,12 @@ class FarmAnalyzer:
         # cast, by spell (build_profile).
         self.samples_by_spell: dict[str, list[int]] = {}
         self.attack_by_spell: dict[str, str] = {}
+        # Seconds between her consecutive casts of each spell in a fight
+        # (her cadence, observe_spells), and the newest cast already read.
+        self.gaps_by_spell: dict[str, list[float]] = {}
+        self._casts_read_until = float("-inf")
+        # Whether the locked analyzer takes the server spell model's flags.
+        self.spell_model = analyzer_has_spell_model(self.analyzer_root)
         # Loaded from and saved to her character memory (_load_samples).
         # The character whose samples are loaded ("" before any).
         self._samples_loaded = ""
@@ -1129,7 +1293,7 @@ class FarmAnalyzer:
             "runpy.run_module('farming_analyzer', run_name='__main__', alter_sys=True)")
         command = [
             self.python, "-E", "-s", "-c", bootstrap, str(self.analyzer_root),
-            *profile.arguments(styled),
+            *profile.arguments(styled, spell_model=self.spell_model),
             "--content-root", str(self.content_root),
             "--server-root", str(self.server_root),
             "--ranking", "all",
@@ -1168,7 +1332,10 @@ class FarmAnalyzer:
 
     def observe_spells(self, client) -> None:
         """Record the raw damage of her damage spell from her own hit text,
-        and the HP of each heal-spell cast that lands (healing_rate).
+        the HP of each heal-spell cast that lands (healing_rate), and her
+        cadence: the seconds between consecutive casts of one spell, kept
+        when within CADENCE_MIN_SECONDS to CADENCE_MAX_SECONDS (a fight's
+        rotation, its steps included; a longer gap is a pause).
 
         Only hit text within a few seconds of her own offensive cast counts,
         so elemental melee (rings of fire and the like) is never sampled.
@@ -1180,6 +1347,16 @@ class FarmAnalyzer:
         entries = state.messages_since(self._message_position)
         self._message_position = state.message_count
         casts = list(getattr(client, "offensive_casts", ()))
+        for (earlier_at, earlier), (cast_at, name) in zip(casts, casts[1:]):
+            if cast_at <= self._casts_read_until:
+                continue
+            gap = cast_at - earlier_at
+            if name == earlier and CADENCE_MIN_SECONDS <= gap <= CADENCE_MAX_SECONDS:
+                self.gaps_by_spell[name] = (
+                    self.gaps_by_spell.pop(name, []) + [round(gap, 3)])[-CADENCE_SAMPLES:]
+                self._sample_count += 1
+        if casts:
+            self._casts_read_until = max(self._casts_read_until, casts[-1][0])
         heal_spells = {item.name.casefold() for item in state.inventory
                        if item.item_type == c.TYPE_SPELL and
                        "heal" in item.name.casefold()}
@@ -1242,11 +1419,12 @@ class FarmAnalyzer:
         # kept per spell: a fielded caster's other spell never resets them.
         planned = automatic_training_plan(client.state)[1]
         observed = self.samples_by_spell.get(planned) or []
+        gaps = self.gaps_by_spell.get(planned) or []
         ordinary = combat_profile(
-            client,
-            statistics.median(observed) if observed else 0.0,
-            self.attack_by_spell.get(planned, ""),
-            statistics.median(self.heal_samples) if self.heal_samples else 0.0)
+            client, mean(observed), self.attack_by_spell.get(planned, ""),
+            mean(self.heal_samples),
+            cadence=statistics.fmean(gaps) if gaps else 0.0,
+            table=spell_table(str(self.server_root)))
         if ordinary is None:
             if self.report is None and not self.running:
                 self.status = "unsupported"
@@ -1377,11 +1555,14 @@ class FarmAnalyzer:
         if self._samples_loaded != character:
             self._samples_loaded = character
             self.samples_by_spell, self.attack_by_spell = {}, {}
+            self.gaps_by_spell = {}
             self._samples_saved = -1
             saved = getattr(state, "spell_samples", None) or {}
             for spell, entry in saved.items():
                 self.samples_by_spell[spell] = list(entry.get("hits", ()))
                 self.attack_by_spell[spell] = str(entry.get("attack", ""))
+                if entry.get("gaps"):
+                    self.gaps_by_spell[spell] = list(entry["gaps"])
         if not save:
             return
         saver = getattr(client, "set_spell_samples", None)
@@ -1389,7 +1570,8 @@ class FarmAnalyzer:
         if (saver is not None and signature != self._samples_saved and
                 self.clock() - self._samples_saved_at >= self.SAMPLE_SAVE_SECONDS):
             self._samples_saved, self._samples_saved_at = signature, self.clock()
-            saver({spell: {"hits": list(hits), "attack": self.attack_by_spell.get(spell, "")}
+            saver({spell: {"hits": list(hits), "attack": self.attack_by_spell.get(spell, ""),
+                           "gaps": list(self.gaps_by_spell.get(spell, ()))}
                    for spell, hits in self.samples_by_spell.items() if hits})
 
     def build_due(self, profile: CombatProfile | None, build: str) -> bool:
@@ -1410,7 +1592,8 @@ class FarmAnalyzer:
                        base: CombatProfile) -> CombatProfile | None:
         return build_profile(client, build, spell, base,
                              self.samples_by_spell, self.attack_by_spell,
-                             spell_table(str(self.server_root)))
+                             spell_table(str(self.server_root)),
+                             cadence=self.gaps_by_spell, heal=mean(self.heal_samples))
 
     def _poll_encounters(self, client, profile: CombatProfile) -> bool:
         """The encounter run of the build she fields (merged, the verdict;
