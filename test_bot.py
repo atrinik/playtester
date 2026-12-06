@@ -45758,5 +45758,533 @@ class RouteVarietyTests(unittest.TestCase):
         self.assertFalse(NavigateTask(graph, "/d").vary_route)
 
 
+class FirestormPackTacticsTests(unittest.TestCase):
+    """A fielded Firestorm caster's tactics (COMBAT.md, "Firestorm pack
+    tactics"), against a fake that keeps the server's rules: the cone is
+    aimed at the selected target from any angle (cast_cone) and spreads as
+    propagation_cone does; a fire sent while her action timer runs is
+    dropped without a word (socket_command_fire); one the server takes is
+    answered with a new 1.125 s timer (the action_time stat). Target,
+    combat and fire wait in the server's queue until her next server tick,
+    and a clear read with them empties it (socket_server_command_queue_reset),
+    so a target sent before a clear is lost; ``aimed`` is the target the
+    server had selected for each fire it took."""
+
+    ACTION_TIME = 1.125
+    HEAL = 43
+    FIRESTORM = 44
+
+    def farm(self, *kobolds, hp=370, sp=86, heal=True, fielded=True):
+        """She stands at view (8, 8), world (20, 20), on open authored
+        ground; each kobold is a view square, target ids from 100."""
+        client = QuestTests._combat_client()
+        client.state.map.tiles.clear()
+        for target_id, (x, y) in enumerate(kobolds, start=100):
+            client.state.map.tile(x, y).objects[3] = MapObject(
+                3, 1, 0, 0, name="kobold", target_id=target_id,
+                target_hp=100)
+        client.state.stats.update(hp=hp, maxhp=370, sp=sp, maxsp=86)
+        client.state.messages = []
+        client.state.inventory.extend((
+            Item(41, item_type=c.TYPE_SKILL, name="wizardry spells"),
+            Item(self.FIRESTORM, item_type=c.TYPE_SPELL, name="firestorm",
+                 extra={"flags": c.SPELL_DESC_DIRECTION, "cost": 13}),
+        ))
+        if heal:
+            client.state.inventory.append(Item(
+                self.HEAL, item_type=c.TYPE_SPELL, name="minor healing",
+                extra={"cost": 4}))
+        client.fired, client.dropped, client.aimed = [], [], []
+        client.server_ready_at = 0.0
+        client.queued = []
+
+        async def target(x, y, target_id=0):
+            client.targets.append((x, y, target_id))
+            client.queued.append(target_id)
+
+        async def clear_actions():
+            client.clears += 1
+            client.queued.clear()
+
+        async def fire(direction, tag=0):
+            self.drain(client)
+            now = time.monotonic()
+            if now < client.server_ready_at:
+                client.dropped.append((direction, tag))
+                return
+            client.fired.append((direction, tag))
+            client.aimed.append(getattr(client.state, "target_id", 0))
+            client.server_ready_at = now + self.ACTION_TIME
+            client.state.stats["action_time"] = self.ACTION_TIME
+            client.state.stat_observed_at["action_time"] = now
+
+        client.fire = fire
+        client.target = target
+        client.clear_actions = clear_actions
+        QuestTests._record_actions(client)
+        task = FarmTask(zone="/test", target="kobold",
+                        combat_skill="wizardry spells",
+                        combat_spell="firestorm")
+        task.fielded_caster = fielded
+        QuestTests._open_farm(task, client)
+        return client, task
+
+    @staticmethod
+    def drain(client):
+        """The server's tick runs the queued target selection."""
+        if client.queued:
+            client.state.target_id = client.queued[-1]
+        client.queued.clear()
+
+    def tick(self, client, task):
+        asyncio.run(task.tick(client))
+        self.drain(client)
+
+    @staticmethod
+    def wait(client, task, seconds=2.0):
+        """Let ``seconds`` pass for her timers and the server's; the last
+        cone's hits have landed meanwhile."""
+        client.server_ready_at -= seconds
+        for name in client.state.stat_observed_at:
+            client.state.stat_observed_at[name] -= seconds
+        task._last_action -= seconds
+        task._last_spell_at -= seconds
+        task._last_finisher_at -= seconds
+        if task._last_cone_cast_at:
+            task._last_cone_cast_at -= seconds
+        if task._cone_cast_sent is not None:
+            sent_at, cost, target_id = task._cone_cast_sent
+            task._cone_cast_sent = (sent_at - seconds, cost, target_id)
+        task._retreat_attempt = task._kite_step_attempt = None
+        task._last_retreat_step_at = 0.0
+        client.state.messages.append(
+            (time.time(), 0, "", "You hit kobold for 12 (0) with fire."))
+
+    def casts(self, client):
+        return [entry for entry in client.fired if entry[1] == self.FIRESTORM]
+
+    @staticmethod
+    def actions(client):
+        return [action for action, _ in client.recorded]
+
+    @staticmethod
+    def surround(client, *, hp=100):
+        """A kobold on each of the eight squares around her: no step."""
+        client.state.map.tiles.clear()
+        for index, (dx, dy) in enumerate(c.DIRECTION_DELTAS.values()):
+            client.state.map.tile(8 + dx, 8 + dy).objects[3] = MapObject(
+                3, 1, 0, 0, name="kobold", target_id=100 + index,
+                target_hp=hp)
+
+    def test_cone_geometry_follows_the_server(self):
+        from .tasks import CONE_RING_HITS, cone_aligned, cone_rings
+
+        def open_ground(x, y):
+            return False
+
+        def rings(axis, blocked=open_ground):
+            cells = cone_rings(axis, blocked)
+            return [sorted(cell for cell, ring in cells.items() if ring == k)
+                    for k in range(1, 6)]
+
+        # On one of the eight lines three steps pass in_cone: a 90-degree
+        # wedge of 3, 5, 7, 9 and 11 tiles, 35 in all.
+        for axis in ((1, 0), (0, -3), (2, 2), (-4, 4)):
+            with self.subTest(axis=axis):
+                self.assertTrue(cone_aligned(*axis))
+                self.assertEqual([len(ring) for ring in rings(axis)],
+                                 [3, 5, 7, 9, 11])
+        self.assertEqual(rings((3, 0))[1], [(2, y) for y in range(-2, 3)])
+        # At any other angle two do: a 45-degree wedge of 2 to 6, 20 in all.
+        for axis in ((3, 1), (2, 1), (1, -2), (5, 1), (-4, -1)):
+            with self.subTest(axis=axis):
+                self.assertFalse(cone_aligned(*axis))
+                self.assertEqual([len(ring) for ring in rings(axis)],
+                                 [2, 3, 4, 5, 6])
+        self.assertEqual(rings((3, 1))[:2],
+                         [[(1, 0), (1, 1)], [(2, 0), (2, 1), (2, 2)]])
+        # The target is inside, in the ring of its distance.
+        for axis in ((3, 1), (5, 2), (1, 4), (2, -2)):
+            self.assertEqual(cone_rings(axis, open_ground)[axis],
+                             max(map(abs, axis)))
+        # A wall straight ahead leaves no clear first step, as a diagonal
+        # step needs both cells beside it clear: the cast fails.
+        self.assertEqual(cone_rings((1, 0), lambda x, y: (x, y) == (1, 0)), {})
+        # A wall two tiles east shades the tile behind it: the cone never
+        # steps sideways and cannot cut the wall's corners. Ring 4 is clear
+        # of it again.
+        shaded = cone_rings((5, 0), lambda x, y: (x, y) == (2, 0))
+        self.assertNotIn((2, 0), shaded)
+        self.assertNotIn((3, 0), shaded)
+        self.assertEqual((shaded[(3, 1)], shaded[(4, 0)]), (3, 4))
+
+        # Hits per ring from the fire tiles' own rules (types/cone.c,
+        # propagation.c): each tick a tile hits its square, loses 2 hp and
+        # dies below zero; on its first tick it spreads, its children
+        # starting at its hp then plus one. Ring 1 starts at bdur 5.
+        def server_hits(strength):
+            hits, hp = [], strength
+            while hp is not None:
+                count, child, tile = 0, None, hp
+                while True:
+                    count += 1
+                    tile -= 2
+                    if tile < 0:
+                        break
+                    if child is None:
+                        child = tile + 1
+                hits.append(count)
+                hp = child
+            return tuple(hits)
+
+        self.assertEqual(server_hits(5), CONE_RING_HITS)
+
+    def test_a_cone_shot_covers_the_fight_and_counts_bystanders(self):
+        # East at two tiles. The kobold behind it burns too (creatures do
+        # not stop the cone); one at (12, 10), not in the fight, is a
+        # bystander the cast would wake.
+        client, task = self.farm((10, 8), (11, 8), (12, 10))
+        shot = task.cone_shot(client, 10, 8, 100, {100, 101})
+        self.assertEqual(
+            (shot.direction, shot.ring, shot.aligned, shot.covered, shot.hits,
+             shot.bystanders), (3, 2, True, (100, 101), 3 + 2, 1))
+        # The server aims at the target from any angle: off every line she
+        # still has a shot, the narrower wedge, here over all three.
+        spell = task.combat_spell_item(client)
+        client.state.map.tile(11, 9).objects[3] = client.state.map.tile(
+            12, 10).objects.pop(3)
+        self.assertEqual(
+            task.aimed_fire_direction(client, spell, 11, 9, 102), 4)
+        shot = task.cone_shot(client, 11, 9, 102, {100, 101, 102})
+        self.assertEqual((shot.aligned, shot.ring, shot.covered[0],
+                          set(shot.covered), shot.hits),
+                         (False, 3, 102, {100, 101, 102}, 2 + 3 + 2))
+        # A farm that does not field the build keeps the old exact lines.
+        task.fielded_caster = False
+        self.assertIsNone(
+            task.aimed_fire_direction(client, spell, 11, 9, 102))
+        task.fielded_caster = True
+        # A target five tiles off is beyond her cone range (one hit).
+        self.assertIsNone(task.finisher_cone_shot(client, 13, 8, 100))
+        # On a neutral farm no bystander may be inside.
+        task.neutral_targets = True
+        self.assertIsNone(task.finisher_cone_shot(client, 10, 8, 100))
+        for x, y in ((11, 8), (11, 9)):
+            client.state.map.tile(x, y).objects.clear()
+        self.assertIsNotNone(task.finisher_cone_shot(client, 10, 8, 100))
+
+    def test_a_pack_cast_aims_where_the_cone_covers_the_most(self):
+        # East (10, 8), south-south-east (9, 10) and south-east (10, 10):
+        # only the diagonal cone at (10, 10) takes in all three.
+        client, task = self.farm((10, 8), (9, 10), (10, 10))
+        self.tick(client, task)
+        self.assertEqual(self.casts(client), [(4, self.FIRESTORM)])
+        self.assertEqual(client.targets[-1], (10, 10, 102))
+        # Selected after the clear, so the server aims the cone at it.
+        self.assertEqual(client.aimed, [102])
+        self.assertIn(("farm-pack-cast",
+                       "target=102 covered=3 hits=9 distance=2 ring=2 "
+                       "aligned=1 pack=3 hp=370/370 sp=86"), client.recorded)
+        self.assertNotIn("farm-pack-split", self.actions(client))
+        self.assertEqual(client.direct_moves, [])
+        self.assertNotIn(True, client.combat)
+
+    def test_she_casts_at_a_pack_instead_of_splitting_it(self):
+        # Two kobolds within four tiles, one beside her. Before, anything
+        # but an aimed bullet's line meant a farm-pack-split retreat.
+        client, task = self.farm((9, 8), (10, 9))
+        self.tick(client, task)
+        self.assertEqual(len(self.casts(client)), 1)
+        self.assertEqual(client.direct_moves, [])
+        # Her timer runs: one step back from the kobold beside her, so the
+        # pack stays in the cone's reach without melee contact.
+        task._last_action -= 0.5
+        self.tick(client, task)
+        self.assertEqual((len(self.casts(client)), client.dropped), (1, []))
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertNotIn("farm-pack-split", self.actions(client))
+        # With none beside her she holds her square.
+        client.state.map.tile(10, 8).objects[3] = client.state.map.tile(
+            9, 8).objects.pop(3)
+        task._last_action -= 0.5
+        task._retreat_attempt = None
+        self.tick(client, task)
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertEqual(len(self.casts(client)), 1)
+        # Once the server takes a cast, she casts again.
+        self.wait(client, task)
+        self.tick(client, task)
+        self.assertEqual((len(self.casts(client)), client.dropped), (2, []))
+        self.assertEqual(self.actions(client).count("farm-pack-cast"), 2)
+        self.assertNotIn(True, client.combat)
+
+    def test_a_pack_she_cannot_win_is_still_split(self):
+        for name, kobolds, sp, casters, reason in (
+                ("one cast of SP and no crystal", ((9, 8), (10, 9)), 25, (),
+                 "low-sp"),
+                ("an authored caster", ((9, 8), (10, 9)), 86, ("kobold",),
+                 "caster"),
+                ("five of them", ((9, 8), (10, 9), (10, 7), (7, 10), (6, 8)),
+                 86, (), "pack-of-5")):
+            with self.subTest(name):
+                client, task = self.farm(*kobolds, sp=sp)
+                task.map_node.caster_identities.update(casters)
+                self.tick(client, task)
+                self.assertEqual(self.casts(client), [])
+                split = [detail for action, detail in client.recorded
+                         if action == "farm-pack-split"]
+                self.assertEqual(len(split), 1)
+                self.assertTrue(split[0].endswith(f" reason={reason}"), split)
+                self.assertTrue(client.direct_moves)
+        # Short of a cast with a charged crystal, she draws on it instead.
+        client, task = self.farm((9, 8), (10, 9), sp=20)
+        crystal = Item(60, item_type=c.TYPE_POWER_CRYSTAL,
+                       name="Gandyld's Mana Crystal",
+                       extra={"crystal_capacity": 100, "crystal_stored": 100})
+        client.state.inventory.append(crystal)
+        client.state.items[60] = crystal
+        self.tick(client, task)
+        self.assertIn("mana-crystal-draw", self.actions(client))
+        self.assertNotIn("farm-pack-split", self.actions(client))
+
+    def test_a_farm_without_the_fielded_build_still_splits_packs(self):
+        client, task = self.farm((9, 8), (10, 9), fielded=False)
+        self.tick(client, task)
+        self.assertEqual(self.casts(client), [])
+        self.assertIn("targets=100,101", [
+            detail for action, detail in client.recorded
+            if action == "farm-pack-split"])
+
+    def test_she_holds_a_cone_target_two_to_four_tiles_off(self):
+        # Off every exact line, three tiles out, she casts: the server aims
+        # the cone at the target. Before, she stepped to an exact line.
+        client, task = self.farm((11, 9))
+        self.tick(client, task)
+        self.assertEqual(self.casts(client), [(4, self.FIRESTORM)])
+        self.assertEqual(client.aimed, [100])
+        self.assertEqual(client.direct_moves, [])
+        # Beside her, between casts, she steps back to two tiles (three
+        # hits, out of reach), not to four.
+        client, task = self.farm((9, 8))
+        self.tick(client, task)
+        self.assertEqual(self.casts(client), [(3, self.FIRESTORM)])
+        task._last_action -= 0.5
+        self.tick(client, task)
+        dx, dy = c.DIRECTION_DELTAS[client.direct_moves[-1][0]]
+        self.assertEqual(max(abs(1 - dx), abs(dy)), 2)
+        self.assertEqual(len(self.casts(client)), 1)
+        # Six tiles off, beyond her cone: no cast; she closes in a step.
+        client, task = self.farm((14, 8))
+        target = client.state.map.tile(14, 8).objects[3]
+        task.remember_engagement(client, 14, 8, 100)
+        self.assertTrue(asyncio.run(
+            task.training_finisher(client, 14, 8, target)))
+        self.assertEqual(client.fired, [])
+        dx, dy = c.DIRECTION_DELTAS[client.direct_moves[-1][0]]
+        self.assertEqual(max(abs(6 - dx), abs(dy)), 5)
+
+    def test_above_the_flee_line_she_casts_rather_than_top_up(self):
+        def fired(hp, *kobolds):
+            client, task = self.farm(*kobolds, hp=hp)
+            task.safety.heal_below, task.safety.flee_below = 0.95, 0.80
+            self.tick(client, task)
+            return [tag for _, tag in client.fired]
+
+        # 85% with a kobold two tiles off: before, the 95% heal line held
+        # every cast while she topped up.
+        self.assertEqual(fired(315, (10, 8)), [self.FIRESTORM])
+        # At the flee line she heals first, as before.
+        self.assertEqual(fired(290, (10, 8)), [self.HEAL])
+        # With nothing within her cone range she tops up.
+        self.assertEqual(fired(315, (14, 8)), [self.HEAL])
+        # So she does by a pack she will only split (here with a caster),
+        # since no cast follows.
+        client, task = self.farm((9, 8), (10, 9), hp=315)
+        task.safety.heal_below, task.safety.flee_below = 0.95, 0.80
+        task.map_node.caster_identities.add("kobold")
+        self.tick(client, task)
+        self.assertEqual([tag for _, tag in client.fired], [self.HEAL])
+        # So she does with a kobold she has not engaged at four tiles while
+        # her engaged target is out of reach: she casts at neither now.
+        client, task = self.farm((12, 8), (8, 14), hp=315)
+        task.safety.heal_below, task.safety.flee_below = 0.95, 0.80
+        task.remember_engagement(client, 8, 14, 101)
+        self.tick(client, task)
+        self.assertEqual([tag for _, tag in client.fired], [self.HEAL])
+        # And a potion, which no action timer gates, is drunk as before.
+        client, task = self.farm((10, 8), hp=315, heal=False)
+        task.safety.heal_below, task.safety.flee_below = 0.95, 0.80
+        potion = Item(45, item_type=c.TYPE_POTION, quality=80, condition=80,
+                      quantity=3, name="balm of minor healing")
+        client.state.inventory.append(potion)
+        client.state.items[45] = potion
+        client.applied = []
+
+        async def apply(tag, apply_action=0):
+            client.applied.append(tag)
+
+        client.apply = apply
+        self.tick(client, task)
+        self.assertEqual((client.applied, client.fired), ([45], []))
+
+    def test_combat_mode_stays_off_for_a_fielded_cone_caster(self):
+        from .tasks import caster_combat_hold
+
+        # A hit turned combat on and selected the attacker
+        # (attack_player_retarget): her next tick turns it off before an
+        # automatic swing switches her skill and holds her next cast.
+        client, task = self.farm()
+        client.state.combat = True
+        self.tick(client, task)
+        self.assertEqual(client.combat[:1], [False])
+        # A heal's combat-off is not undone while she keeps it off...
+        client.combat.clear()
+        client.heal_combat_force = False
+        asyncio.run(task.safety._restore_heal_combat(client))
+        self.assertEqual(client.combat, [])
+        # ...and is once her farm no longer holds it.
+        client.caster_combat_hold_until = 0.0
+        client.heal_combat_force = False
+        asyncio.run(task.safety._restore_heal_combat(client))
+        self.assertEqual(client.combat, [True])
+        # Latched dry with a sword, she fights by the melee rules: no hold.
+        client, task = self.farm(sp=0)
+        sword = Item(50, flags=c.ITEM_APPLIED, item_type=c.TYPE_WEAPON,
+                     quality=80, condition=80, name="long sword")
+        client.state.inventory.append(sword)
+        client.state.items[50] = sword
+        client.state.equipment[c.EQUIP_WEAPON] = 50
+        self.assertIsNone(task.cone_caster_spell(client))
+        self.tick(client, task)
+        self.assertFalse(caster_combat_hold(client))
+
+    def test_a_cast_the_server_dropped_is_sent_again(self):
+        client, task = self.farm((10, 8))
+        self.tick(client, task)
+        self.assertEqual(len(self.casts(client)), 1)
+        # Her cast's timer has run out, but an automatic swing she has not
+        # seen restarted the server's: the next fire is dropped.
+        self.wait(client, task)
+        client.server_ready_at = time.monotonic() + 3.0
+        self.tick(client, task)
+        self.assertEqual(client.dropped, [(3, self.FIRESTORM)])
+        # Unanswered, it holds the next cast for CAST_ACK_SECONDS...
+        task._last_action -= 0.5
+        self.tick(client, task)
+        self.assertEqual(len(client.dropped), 1)
+        # ...then counts as dropped: its SP was not spent, it is no cast
+        # that did nothing, and she casts again once the server takes it.
+        self.wait(client, task, task.CAST_ACK_SECONDS + 3.0)
+        self.tick(client, task)
+        self.assertIn("cast-dropped", self.actions(client))
+        self.assertEqual(len(self.casts(client)), 2)
+        self.assertEqual(client.aimed, [100, 100])
+        self.assertEqual(task._spell_budget_sp, 86 - 2 * 13)
+        self.assertEqual(task._futile_counts, {})
+
+    def test_her_next_cast_goes_as_soon_as_the_server_takes_it(self):
+        from .tasks import HEAL_TIMER_MARGIN
+
+        client, task = self.farm((10, 8))
+        self.tick(client, task)
+        # Mid-fight the engine is woken when the server will take the next
+        # cast: her timer as answered plus one server tick.
+        task._last_action -= 0.5
+        self.tick(client, task)
+        observed = client.state.stat_observed_at["action_time"]
+        wake = observed + self.ACTION_TIME + HEAL_TIMER_MARGIN
+        self.assertAlmostEqual(client.engine_wake_at, wake)
+        engine = TaskEngine(client)
+        self.assertAlmostEqual(engine.sleep_seconds(wake - 0.1), 0.1)
+        self.assertEqual(engine.sleep_seconds(wake + 0.01), engine.tick_rate)
+        self.assertEqual(engine.sleep_seconds(wake - 1.0), engine.tick_rate)
+        # The timer ran out a moment after she stepped: the tick throttle
+        # does not hold the cast.
+        client.server_ready_at -= 2.0
+        client.state.stat_observed_at["action_time"] -= 2.0
+        client.state.messages.append(
+            (time.time(), 0, "", "You hit kobold for 12 (0) with fire."))
+        task._last_action = time.monotonic()
+        self.tick(client, task)
+        self.assertEqual(len(self.casts(client)), 2)
+        self.assertEqual(client.dropped, [])
+
+    def test_a_cornered_breakout_casts_the_cone_instead_of_the_sword(self):
+        client, task = self.farm()
+        self.surround(client)
+        self.assertTrue(asyncio.run(task.low_health_retreat(client)))
+        self.assertEqual(len(self.casts(client)), 1)
+        detail = [detail for action, detail in client.recorded
+                  if action == "cornered-breakout-cast"][0]
+        self.assertIn("covered=3 hits=9", detail)
+        self.assertEqual(f"target={client.aimed[0]} ",
+                         detail[:len(f"target={client.aimed[0]} ")])
+        self.assertNotIn(True, client.combat)
+        # While her timer runs she holds: no swing.
+        self.assertTrue(asyncio.run(task.low_health_retreat(client)))
+        self.assertEqual((len(self.casts(client)), client.dropped), (1, []))
+        self.assertNotIn(True, client.combat)
+        # Once the server takes a cast, the latched breakout casts again.
+        self.wait(client, task)
+        self.assertTrue(asyncio.run(task.low_health_retreat(client)))
+        self.assertEqual(len(self.casts(client)), 2)
+        # Dry, with a sword, she breaks out with it as before.
+        client, task = self.farm(sp=0)
+        sword = Item(50, flags=c.ITEM_APPLIED, item_type=c.TYPE_WEAPON,
+                     quality=80, condition=80, name="long sword")
+        client.state.inventory.append(sword)
+        client.state.items[50] = sword
+        client.state.equipment[c.EQUIP_WEAPON] = 50
+        self.surround(client)
+        self.assertTrue(asyncio.run(task.low_health_retreat(client)))
+        self.assertEqual(client.fired, [])
+        self.assertEqual(client.combat[-1], True)
+        self.assertIn("cornered-breakout", self.actions(client))
+        # With SP but no cone that does anything from here (every line
+        # futile), the sword's breakout goes on without combat flipping off
+        # between swings, and the combat guard leaves it alone.
+        client, task = self.farm()
+        self.surround(client)
+        for target_id in range(100, 108):
+            task._futile_lines.add(task._line_key(client, target_id, (8, 8)))
+        for _ in range(2):
+            self.assertTrue(asyncio.run(task.low_health_retreat(client)))
+        self.assertEqual((client.fired, client.combat), ([], [True, True]))
+        client.state.combat = True
+        asyncio.run(task.hold_caster_combat_off(client, time.monotonic()))
+        self.assertEqual(client.combat, [True, True])
+
+    def test_a_pursuer_gets_the_cone_not_the_sword(self):
+        def retreat(client, task):
+            result = asyncio.run(task.low_health_retreat(client))
+            task._retreat_attempt = None
+            task._last_retreat_step_at = 0.0
+            return result
+
+        # Above the pursuit cast line, after one step with two kobolds still
+        # beside her, the cone that covers both.
+        client, task = self.farm((9, 8), (9, 9), hp=340)
+        retreat(client, task)
+        self.assertEqual(client.fired, [])
+        retreat(client, task)
+        self.assertEqual(len(self.casts(client)), 1)
+        detail = [detail for action, detail in client.recorded
+                  if action == "pursued-cast"][0]
+        self.assertIn("covered=2", detail)
+        self.assertTrue(detail.startswith(f"target={client.aimed[0]} "))
+        # Below it, the pursued stand after three steps casts too (it was
+        # the sword), and keeps casting through its latch.
+        client, task = self.farm((9, 8), hp=180)
+        for _ in range(task.PURSUIT_STAND_STEPS + 1):
+            retreat(client, task)
+        self.assertEqual(len(self.casts(client)), 1)
+        self.assertIn("pursued-stand-cast", self.actions(client))
+        self.assertTrue(task._stand_latch)
+        self.assertNotIn(True, client.combat)
+        self.wait(client, task)
+        retreat(client, task)
+        self.assertEqual(len(self.casts(client)), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
