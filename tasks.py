@@ -3495,6 +3495,10 @@ class FarmTask(BotTask):
     STORM_ABORT_SECONDS = 20.0
     STORM_TAG_TILES = 3
     STORM_TAG_SECONDS = 4.0
+    # Aborts that hand the chasers to the usual rules at once: below the
+    # flee line, a pull with no cone to cast for STORM_GATHER_SECONDS, and
+    # out of SP (dry). The others keep her escaping (_storm_escape).
+    STORM_HANDBACK_REASONS = frozenset({"health", "stalled", "dry"})
     # The kite step bookkeeping's target id for storm pull steps.
     STORM_STEP_ID = -1
     # A cone cast the server has not answered with a new action timer this
@@ -6202,9 +6206,11 @@ class FarmTask(BotTask):
         (cone_useless), or SP for fewer than PACK_CAST_MIN_CASTS casts
         beyond the healing reserve with no charge in her mana crystal.
         While an aborted storm pull keeps her escaping (storm_pull_abort),
-        "storm-" and its reason."""
+        "storm-" and its reason: then she tops up rather than fights on
+        (cone_fighting)."""
         abort = self._storm_abort
-        if (abort is not None and abort[0] != "health" and
+        if (abort is not None and
+                abort[0] not in self.STORM_HANDBACK_REASONS and
                 time.monotonic() < abort[1]):
             return f"storm-{abort[0]}"
         if len(pack) > self.PACK_CAST_MAX_PACK:
@@ -6372,10 +6378,12 @@ class FarmTask(BotTask):
         tick chooses one (her engaged target when she has one; else one
         hitting her, one within 3 tiles or one the farm hunts; never one set
         aside as a pull or out of league), with a shot (finisher_cone_shot).
-        The flee line's heal or retreat still comes first.
+        The flee line's heal or retreat still comes first. While a storm
+        pull wakes or gathers its group (storm_holding) no cast follows yet,
+        so she tops up.
         """
         spell = self.cone_caster_spell(client)
-        if spell is None or not (
+        if spell is None or self.storm_holding() or not (
                 self.offensive_spell_affordable(client, spell) or
                 ManaCrystal.has_charge(client)):
             return False
@@ -6441,14 +6449,20 @@ class FarmTask(BotTask):
         return (storm_casts_needed(list(healths), self.storm_hit(client)) +
                 self.STORM_SPARE_CASTS)
 
+    def storm_kind(self, client: AtrinikClient, obj) -> str:
+        """A visible monster's resident kind: the most specific kind of
+        resident_hp that names it, else its own name."""
+        semantic = map_object_semantic(client, obj).casefold()
+        return max((kind for kind in self.resident_hp
+                    if _same_semantic_identity(kind, semantic)),
+                   key=len, default=str(obj.name).casefold())
+
     def resident_health(self, client: AtrinikClient, obj) -> int:
         """A visible monster's health left: its kind's authored maximum
         (resident_hp; the toughest resident's for a kind the map does not
         list) times its health bar."""
-        semantic = map_object_semantic(client, obj).casefold()
-        hp = max((value for kind, value in self.resident_hp.items()
-                  if _same_semantic_identity(kind, semantic)),
-                 default=max(self.resident_hp.values()))
+        hp = self.resident_hp.get(self.storm_kind(client, obj),
+                                  max(self.resident_hp.values()))
         share = min(100, int(getattr(obj, "target_hp", 0) or 100))
         return max(1, hp * share // 100)
 
@@ -6456,11 +6470,13 @@ class FarmTask(BotTask):
                           goal: tuple[int, int]) -> bool:
         """Whether the patrol passes its next square ``goal``: a storm
         group's square (storm_groups) whose gathered kill her SP and crystal
-        cannot pay now (storm_need against storm_budget), or with a kind
-        out of her league (out_of_league: it out-healed her lately).
+        cannot pay now (storm_need against storm_budget), with a kind out
+        of her league (out_of_league: it out-healed her lately), or any
+        while she casts no cone (dry).
 
         Passing one she records storm-pull-skip with its reason
-        (``budget``, ``out-of-league``); stepping toward one she can pull,
+        (``budget``, ``out-of-league``, ``no-cone``); stepping toward one
+        she can pull,
         storm-pull-plan (note_storm_plan). Each names the square, the
         group's size, the casts it needs, her budget, the most of its
         toughest kind she could gather on it (``cap``, 2 to
@@ -6469,10 +6485,19 @@ class FarmTask(BotTask):
         patrol cycles past records nothing more.
         """
         group = self.storm_groups.get(goal)
-        spell = self.storm_spell(client) if group else None
-        if spell is None:
-            self._storm_goal = None
+        self._storm_goal = None
+        if not group:
             return False
+        names = "+".join(sorted({member[2] for member in group}))
+        spell = self.storm_spell(client)
+        if spell is None:
+            # Not a cone caster's farm now (dry): the square would walk her
+            # into the whole group's radii.
+            self._note_storm_patrol(
+                client, goal, "storm-pull-skip",
+                f"goal={goal[0]},{goal[1]} group={len(group)} "
+                f"kinds={names} reason=no-cone")
+            return True
         healths = [member[3] for member in group]
         need = self.storm_need(client, healths)
         budget = self.storm_budget(client, spell)
@@ -6489,7 +6514,6 @@ class FarmTask(BotTask):
         cap = storm_group_cap(
             max(healths), budget, self.storm_hit(client),
             self.STORM_SPARE_CASTS, self.PACK_CAST_MAX_PACK)
-        names = "+".join(sorted({member[2] for member in group}))
         self._storm_plan = (goal, (
             f"goal={goal[0]},{goal[1]} group={len(group)} need={need} "
             f"budget={budget} cap={cap} kinds={names}"))
@@ -6532,8 +6556,9 @@ class FarmTask(BotTask):
         engaged target. A chaser stays one while in view and nearer than
         that, and is forgotten after STORM_CHASER_SECONDS out of view or
         that far away, or at once when it is gone from view within
-        STORM_KILL_TILES of her (killed); a candidate when it is out of
-        view or out of its radius again.
+        STORM_KILL_TILES of her just after "You killed" (killed: one only
+        hidden, behind a corner, stays); a candidate when it is out of view
+        or out of its radius again.
         """
         m = client.state.map
         cx, cy = m.width // 2, m.height // 2
@@ -6564,8 +6589,9 @@ class FarmTask(BotTask):
             entry = visible.get(target_id)
             if entry is None:
                 if (now - seen > self.STORM_CHASER_SECONDS or
-                        self._storm_reach.get(target_id, 99) <=
-                        self.STORM_KILL_TILES):
+                        (self._storm_reach.get(target_id, 99) <=
+                         self.STORM_KILL_TILES and
+                         recent_player_kill(client))):
                     self._storm_chasers.pop(target_id, None)
                     self._storm_far_since.pop(target_id, None)
                     self._storm_reach.pop(target_id, None)
@@ -6629,7 +6655,7 @@ class FarmTask(BotTask):
             return await self._storm_tag(client, chasers, now)
         abort = self._storm_abort
         if abort is not None:
-            if abort[0] == "health" or now >= abort[1]:
+            if abort[0] in self.STORM_HANDBACK_REASONS or now >= abort[1]:
                 return False
             return await self._storm_escape(client, chasers, now)
         storm = self._storm
@@ -6661,7 +6687,7 @@ class FarmTask(BotTask):
         group = self.storm_groups.get(goal) if goal is not None else None
         if group is not None and max(
                 abs(goal[0] - m.world_x),
-                abs(goal[1] - m.world_y)) > self.STORM_TAG_TILES:
+                abs(goal[1] - m.world_y)) > self._storm_group_reach(group):
             goal, group = None, None
         count = len(self._storm_chasers)
         healths = [self.resident_health(client, entry[3])
@@ -6676,9 +6702,8 @@ class FarmTask(BotTask):
         self._storm_tag_since = 0.0
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
-            kinds = "+".join(sorted({
-                map_object_semantic(client, entry[3]).casefold()
-                for entry in chasers}))
+            kinds = "+".join(sorted({self.storm_kind(client, entry[3])
+                                     for entry in chasers}))
             recorder("storm-pull-gather",
                      f"chasers={count} planned={storm.planned} "
                      f"need={storm.need} budget={storm.budget} "
@@ -6772,11 +6797,11 @@ class FarmTask(BotTask):
 
     def storm_pull_abort(self, client: AtrinikClient, reason: str) -> None:
         """Stop the storm pull in progress (storm-pull-abort with the
-        reason). The farm's escape and recall rules then decide: below the
-        flee line ("health") as they do anyway; otherwise she escapes
-        (_storm_escape) and splits any pack (cone_pack_hopeless) for at
-        most STORM_ABORT_SECONDS. No new pull starts until nobody chases
-        her."""
+        reason). After STORM_HANDBACK_REASONS (below the flee line, no cone
+        to cast, dry) the usual rules decide at once; after the others she
+        escapes (_storm_escape) and tops up rather than fights on
+        (cone_pack_hopeless) for at most STORM_ABORT_SECONDS. No new pull
+        starts until nobody chases her."""
         storm = self._storm
         if storm is None:
             return
@@ -6836,16 +6861,16 @@ class FarmTask(BotTask):
             return await self._storm_turn(client, spell, storm, shot,
                                           chasers, now)
         if late:
-            # Nothing in reach after the whole gather: the usual rules.
-            storm.turned_at = now
+            # Nothing to cast at after the whole gather: the usual rules.
+            self.storm_pull_abort(client, "stalled")
             return False
         if not adjacent and one_wedge(
                 [(entry[1] - cx, entry[2] - cy) for entry in chasers]):
             # They come at her from one side: let them close.
             self._last_action = now
             return True
-        if await self._storm_step(client, chasers, fight_ids, now):
-            storm.steps += 1
+        if await self._storm_counted_step(client, storm, chasers, fight_ids,
+                                          now):
             return True
         if shot is not None:
             return await self._storm_turn(client, spell, storm, shot,
@@ -6927,15 +6952,56 @@ class FarmTask(BotTask):
                          f"hits={shot.hits} ring={shot.ring} "
                          f"aligned={int(shot.aligned)}")
             return True
-        if shot is None and adjacent:
+        if shot is None and (adjacent or now - max(
+                storm.turned_at, self._last_cone_cast_at) >=
+                self.STORM_GATHER_SECONDS):
+            if not adjacent:
+                # No cone to cast for as long as a gather may take: the
+                # chasers do not come (a wall, a pen). The usual rules.
+                self.storm_pull_abort(client, "stalled")
             return False
         if adjacent or not one_wedge(
                 [(entry[1] - cx, entry[2] - cy) for entry in chasers]):
-            if await self._storm_step(client, chasers, fight_ids, now):
-                storm.steps += 1
+            if await self._storm_counted_step(client, storm, chasers,
+                                              fight_ids, now):
                 return True
         self._last_action = now
         return True
+
+    async def _storm_counted_step(self, client: AtrinikClient,
+                                  storm: StormPull, chasers,
+                                  fight_ids: set[int], now: float) -> bool:
+        """_storm_step, counting a step sent (not one still in flight) in
+        the pull's ``steps``."""
+        attempt = self._kite_step_attempt
+        if not await self._storm_step(client, chasers, fight_ids, now):
+            return False
+        if self._kite_step_attempt is not attempt:
+            storm.steps += 1
+        return True
+
+    def storm_holding(self) -> bool:
+        """Whether a storm pull is waking or gathering its group (no cast
+        at it yet), when no cast follows at once."""
+        storm = self._storm
+        if storm is not None:
+            return not storm.turned_at and not (
+                self._last_cone_cast_at > storm.started)
+        return bool(
+            self._storm_tag_since and
+            time.monotonic() - self._storm_tag_since <=
+            self.STORM_TAG_SECONDS and
+            not (self._last_cone_cast_at and
+                 self._last_cone_cast_at >= self._storm_quiet_at))
+
+    def _storm_group_reach(self, group) -> int:
+        """How close to a storm group's square she wakes it from: at least
+        STORM_TAG_TILES, or the widest radius of its members (a member with
+        a radius of 5 notices her 5 tiles out)."""
+        members = {(x, y) for x, y, _, _ in group}
+        return max([self.STORM_TAG_TILES] + [
+            radius for x, y, radius in self.resident_spawns
+            if (x, y) in members])
 
     async def _storm_step(self, client: AtrinikClient, chasers,
                           fight_ids: set[int], now: float, *,
@@ -7029,8 +7095,10 @@ class FarmTask(BotTask):
         being slower), never out of the radius of one yet to notice her.
         Her steps keep 2 tiles from the chaser and out of the radius of
         any other resident. It lasts until two chase her (the gather) or
-        STORM_TAG_SECONDS have passed (the usual rules), and never with
-        another creature beside her.
+        STORM_TAG_SECONDS have passed (the usual rules), never with another
+        creature beside her, an authored caster or an out-of-league kind to
+        wake, nor for a group square she can no longer pay for. "Close" is
+        STORM_TAG_TILES, or the widest radius of its members.
         """
         if len(chasers) > 1:
             return False
@@ -7038,6 +7106,9 @@ class FarmTask(BotTask):
         cx, cy = m.width // 2, m.height // 2
         chaser = chasers[0] if chasers else None
         chaser_id = chaser[3].target_id if chaser else 0
+        waking_objects = [obj for _, _, obj in m.targets(friendly=False)
+                          if obj.target_id in self._storm_seen or
+                          obj.target_id == chaser_id]
         candidates = [(x, y, self.detection_radius(client, obj))
                       for x, y, obj in m.targets(friendly=False)
                       if obj.target_id in self._storm_seen]
@@ -7045,11 +7116,21 @@ class FarmTask(BotTask):
                for x, y, obj in m.targets(friendly=False)
                if obj.target_id != chaser_id):
             return False
+        if any(self.authored_caster(client, obj) or
+               self.out_of_league(client, obj) for obj in waking_objects):
+            # Never wait for those: the pack rules split them.
+            return False
         goal = self._storm_goal
         group = self.storm_groups.get(goal) if goal is not None else None
         remaining = (max(abs(goal[0] - m.world_x), abs(goal[1] - m.world_y))
                      if group is not None else 0)
-        if remaining > self.STORM_TAG_TILES:
+        spell = self.storm_spell(client)
+        if group is not None and (
+                remaining > self._storm_group_reach(group) or
+                spell is None or
+                self.storm_need(client, [member[3] for member in group]) >
+                self.storm_budget(client, spell)):
+            # Too far, or no longer paid for (a pull there just spent it).
             group, remaining = None, 0
         if group is None and len(chasers) + len(candidates) < 2:
             return False
@@ -7065,10 +7146,19 @@ class FarmTask(BotTask):
         if self._kite_step_pending(client, self.STORM_STEP_ID, now):
             return True
         node = self._current_map_node(client)
-        # The spawns of those she is waking are theirs, not hazards.
+        # The spawns of those she is waking are theirs, not hazards, and so
+        # are the group's members in view (by their spawns); any other
+        # hostile in view is one by its radius.
         waking = [(x, y) for x, y, _ in candidates] + (
             [chaser[1:3]] if chaser else [])
         members = {(x, y) for x, y, _, _ in group or ()}
+        others = [(x, y, self.detection_radius(client, obj))
+                  for x, y, obj in m.targets(friendly=False)
+                  if obj not in waking_objects and
+                  not self.authored_peaceful(client, obj) and not any(
+                      max(abs(cx + spawn_x - m.world_x - x),
+                          abs(cy + spawn_y - m.world_y - y)) <= 1
+                      for spawn_x, spawn_y in members)]
         steps = []
         for direction, (dx, dy) in c.DIRECTION_DELTAS.items():
             if not direction:
@@ -7091,6 +7181,9 @@ class FarmTask(BotTask):
                 continue
             if beside and any(max(abs(x - nx), abs(y - ny)) > radius
                               for x, y, radius in candidates):
+                continue
+            if any(max(abs(x - nx), abs(y - ny)) <= radius
+                   for x, y, radius in others):
                 continue
             if any(max(abs(spawn_x - world_x), abs(spawn_y - world_y)) <=
                    radius

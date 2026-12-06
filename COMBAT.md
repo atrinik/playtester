@@ -902,8 +902,10 @@ What the server does (atrinik/classic, read in the code):
 - **Help calls** (`monster_enemy_signal`). On taking an enemy and on each
   move after, there is a 1 in N chance (by Int: 1 in 9 for orcs). The call
   reaches floor(1.5 × item_power) less the caller's Manhattan distance to
-  her. At item_power 3 only a caller within 3 tiles of her calls at all, and
-  only idle allies 1 to 3 tiles from it hear.
+  her. At item_power 3 only a caller within a Manhattan distance of 3 of her
+  calls at all, and only idle allies 1 to 3 tiles from it hear. Spawn points
+  linked by a shared `title` hear each other at any distance; five exist in
+  all of content.
 - **Health** (`living_update_monster`): maxhp × (level + 3) + (level / 2) ×
   maxhp, over 10. An orc fighter at L30 has 331; a brown cave pudding at
   L32 has 290.
@@ -938,14 +940,17 @@ The rules:
     two slime triples).
   - The farm gets `storm_groups` (square → spawns, each with its kind and
     health) and `resident_hp` (kind → health), from the authored maxhp and
-    level (`NamedSpawn.max_hp`).
+    level (`NamedSpawn.max_hp`). A spawn whose level the server rerolls
+    from the map's difficulty (`item_condition`), or whose spawn point is
+    linked by title, counts as of unknown health and is left out.
 - **Plan or pass** (`storm_patrol_skip`). Heading for a group's square, she
   checks the group's casts against her budget and its kinds against her
   out-of-league marks.
   - She records `storm-pull-plan` (the square, the group's size, `need`,
     `budget`, `cap` and kinds) when she steps toward a group she can pull.
-  - Otherwise she records `storm-pull-skip` with `reason=budget` or
-    `out-of-league`, and the patrol passes the square.
+  - Otherwise she records `storm-pull-skip` with `reason=budget`,
+    `out-of-league` or `no-cone` (she casts no cone: dry), and the patrol
+    passes the square.
   - Each is recorded once until that square's verdict changes, so a square
     the patrol cannot reach and cycles past records nothing more.
   - With no square she can pull, she holds. She rests to a full bar and
@@ -954,17 +959,24 @@ The rules:
   its radius may not have noticed her yet, and the pack rules would cast at
   the first two within reach before they come.
   - So she holds while she has at most one chaser and either two or more
-    that may chase her or a group's square within 3 tiles.
+    that may chase her or a group's square close by: within 3 tiles, or
+    the widest radius of its members. The square must still be paid for.
   - Short of the square she steps onto it, which wakes the whole group.
   - She steps off a lone chaser beside her, but never out of the radius of
     one that has yet to notice her.
-  - This lasts at most 4 s (`STORM_TAG_SECONDS`), and never with another
-    creature beside her.
+  - Her steps keep out of the radius of any other hostile in view and any
+    other resident's spawn.
+  - This lasts at most 4 s (`STORM_TAG_SECONDS`), never with another
+    creature beside her, and never to wake an authored caster or an
+    out-of-league kind.
+  - She tops up her health meanwhile, and while she gathers: no cast
+    follows yet (`storm_holding`).
 - **Chasers** (`note_storm_chasers`). One seen within its radius that then
   leaves its square, stands beside her or is her engaged target chases her.
   It stays a chaser, and an active threat wherever it is, until it has been
   9 tiles away or out of view for 12 s (`STORM_CHASER_SECONDS`). One gone
-  from view within 5 tiles of her was killed and is forgotten at once.
+  from view within 5 tiles of her just after "You killed" was killed and is
+  forgotten at once; one only hidden (behind a corner) stays.
 - **Gather** (`_storm_gather`). Two or more chasers before her first cast
   start a pull: `storm-pull-gather` (chasers, planned, need, budget, kinds,
   square).
@@ -981,15 +993,17 @@ The rules:
     two cones.
 - **Turn** (`_storm_turn`, `storm-pull-turn`). She casts when one cone
   covers every chaser in view at rings 1 and 2, or one is beside her. After
-  6 s (`STORM_GATHER_SECONDS`) she casts the best cone there is. The record
-  gives `covered=N/M`, hits, ring, aligned, and the gather's seconds and
-  steps.
+  6 s (`STORM_GATHER_SECONDS`) she casts the best cone there is, or with
+  none the pull ends (`stalled`). The record gives `covered=N/M`, hits,
+  ring, aligned, and the gather's seconds and steps.
 - **Fight** (`_storm_fight`, `storm-pull-cast`). After the turn, with two or
   more in view:
   - She casts the best cone (`best_cone_shot`) whenever the server takes a
     cast.
   - Between casts she steps away from one beside her, or to bring them back
     into one cone.
+  - With no cone to cast for 6 s since the turn or her last cast (they do
+    not come: a wall, a pen), the pull ends (`stalled`).
   - With one left, the finisher fights it. `storm-pull-done` (chasers,
     casts, seconds) follows once nobody chases her.
 - **Abort** (`storm_pull_abort`, `storm-pull-abort` with a `reason=`):
@@ -1001,13 +1015,15 @@ The rules:
   - `caster`, `out-of-league`: never pulled. The pack rules split these too.
   - `dry`: out of SP for a cast with no crystal charge; her dry fallback
     decides.
+  - `stalled`: no cone to cast for 6 s; the usual rules decide.
 
-  Except after `health`, she then never engages them. The farm retreat
-  steps away from one within 2 tiles; otherwise she flees in a straight line
+  After `health`, `dry` or `stalled` the usual rules take over at once.
+  After the others she never engages them. The farm retreat steps away from
+  one within 2 tiles; otherwise she flees in a straight line
   (`storm-pull-flee`), faster than they follow, until the leash drops them.
-  This lasts at most 20 s (`STORM_ABORT_SECONDS`). Meanwhile a pack is split
-  with `reason=storm-joined` (or the abort's reason), and she tops up rather
-  than fights on. No new pull starts until nobody chases her.
+  This lasts at most 20 s (`STORM_ABORT_SECONDS`), and she tops up rather
+  than fights on (`cone_pack_hopeless` gives `storm-` and the reason). No
+  new pull starts until nobody chases her.
 
 The tests run against `StormWorld` in `test_bot.py`, a fake that keeps the
 server's rules. Monsters notice her on their own moves by Euclidean sensing
@@ -1036,12 +1052,16 @@ Accepted limits, and the rest of the plan:
 - **Noticing is approximate.** It is modelled by the authored radius
   (Chebyshev, a little wider than the server's range) without line of
   sight. A member behind a wall counts in the plan and may never come; the
-  4 s wake and 6 s gather limits end the wait. A sleeping member (half
-  range) comes only on a help call, and a monster that wanders into her
-  radius and moves counts as a chaser.
-- **The budget is a worst case.** It leaves out regeneration during the
-  fight, Pow and fire attunement, and assumes a column. A fire-protected
-  resident would make it optimistic; none on today's spots is.
+  4 s wake limit and the 6 s `stalled` rule end the wait. A sleeping member
+  (half range) comes only on a help call, and a monster that wanders into
+  her radius and moves counts as a chaser.
+- **The budget errs low on damage, not on her SP.** It leaves out
+  regeneration during the fight, Pow and fire attunement, and assumes a
+  column. But heals beyond the three-heal reserve come from the same SP,
+  and after the turn the budget is checked again only when more join:
+  short of SP she then falls back to the pack rules' low-SP split. A
+  fire-protected resident would make it optimistic; none on today's spots
+  is.
 - **Escapes on small maps.** A straight flee meets walls soon. The farm
   retreat then steps, and after 20 s the pack rules fight whatever still
   chases her.

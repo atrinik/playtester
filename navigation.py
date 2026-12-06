@@ -154,8 +154,10 @@ class NamedSpawn:
     level: int = 0
     peaceful: bool = False
     aggro_radius: int = 0
-    # The monster's maximum health at its level (tasks.monster_max_hp), 0
-    # when not authored: the storm pull planner's budget.
+    # The monster's maximum health at its level (tasks.monster_max_hp): the
+    # storm pull planner's budget. 0 when not authored, when its level is
+    # rerolled from the map's difficulty, or when its spawn point is linked
+    # by title; the planner leaves such a spawn out of its groups.
     max_hp: int = 0
 
     def available_at(self, minute: float) -> bool:
@@ -982,14 +984,24 @@ class WorldGraph:
                         end_minute = eh * 60 + em
                     spawn_level = int(
                         one(attrs, "level", base.get("level")) or 0)
+                    # Its health, unless spawn_point_generate rerolls its
+                    # level from the map's difficulty (item_condition) or
+                    # its spawn point is linked by title, which a help call
+                    # reaches at any distance: the storm pull planner then
+                    # leaves it out.
+                    spawn_hp = 0 if (
+                        str(one(attrs, "item_condition",
+                                base.get("item_condition")) or "0").strip()
+                        not in ("", "0") or
+                        one(parent["attrs"], "title")) else monster_max_hp(
+                            int(one(attrs, "maxhp", base.get("maxhp")) or 0),
+                            spawn_level)
                     spawn = NamedSpawn(
                         source, x, y, str(explicit_name or name),
                         tuple(dict.fromkeys(candidates)),
                         start_minute, end_minute, spawn_level,
                         authored_peaceful, max(aggro_radii, default=0),
-                        monster_max_hp(int(one(
-                            attrs, "maxhp", base.get("maxhp")) or 0),
-                            spawn_level))
+                        spawn_hp)
                     if spawn not in self.named_spawns[source]:
                         self.named_spawns[source].append(spawn)
                 destination = one(attrs, "slaying", base.get("slaying"))
