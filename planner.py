@@ -27,20 +27,30 @@ navigation.BackgroundPlans runs route rankings this way.
 
 ``LoopWatchdog`` measures how late the loop wakes up and records each
 stall over ``STALL_SECONDS`` (``event-loop-stall``), so any planner still
-on the loop shows up on the dashboard.
+on the loop shows up on the dashboard. Each record says where the loop was
+held (``StallSampler``: the loop thread's sampled Python stack) and how
+long garbage collection ran in it, so a stall names its code.
+
+``freeze_startup_heap`` takes the world data built at startup out of the
+garbage collector's full passes (gc.freeze), which otherwise walk every
+one of its objects each time.
 """
 
 from __future__ import annotations
 
 import asyncio
+import collections
 import concurrent.futures
 import copy
 import dataclasses
+import gc
 import inspect
 import itertools
 import logging
+import os
 import queue
 import signal
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -308,6 +318,138 @@ class PlanningClient:
             recorder(action, detail)
 
 
+# The package's own source files: a sampled stack names these frames.
+_PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def stack_summary(frame: Any, depth: int = 6) -> tuple[str, ...]:
+    """``frame``'s stack as ``file:line function`` entries, innermost
+    first: the innermost frame wherever it is (the standard library call a
+    stall sits in), then up to ``depth`` frames of this package's own
+    code, which say whose call it was."""
+    out: list[str] = []
+    own = 0
+    first = True
+    while frame is not None and own < depth:
+        code = frame.f_code
+        path = os.path.abspath(code.co_filename)
+        mine = os.path.dirname(path) == _PACKAGE_DIR
+        if first or mine:
+            out.append(f"{os.path.basename(path)}:{frame.f_lineno} {code.co_name}")
+            own += mine
+        first = False
+        frame = frame.f_back
+    return tuple(out)
+
+
+class StallSampler:
+    """Where the loop's thread was while the loop was late (LoopWatchdog).
+
+    A daemon thread wakes every ``period`` seconds. While the loop is more
+    than ``late`` seconds past its ``beat`` (when it should have woken) it
+    samples the loop thread's
+    Python stack (sys._current_frames) and counts each distinct stack, and
+    the innermost frames of the other threads (the planner worker can hold
+    the interpreter lock too). The loop's next beat takes the episode's
+    counts (``take``). It reads frames only, never her state; while the
+    loop keeps up a wake is one subtraction.
+
+    A Python thread cannot run while another holds the interpreter lock in
+    one long C call (a json.dumps, a full garbage collection): it samples
+    as soon as the call returns, still inside the caller that made it.
+    Garbage collection is timed apart (LoopWatchdog._on_gc).
+    """
+
+    PERIOD_SECONDS = 0.1
+    LATE_SECONDS = 0.25
+    DEPTH = 6
+
+    def __init__(self, *, late: float = LATE_SECONDS,
+                 period: float = PERIOD_SECONDS,
+                 clock: Callable[[], float] = time.monotonic):
+        self.late = late
+        self.period = period
+        self.clock = clock
+        self.beat = clock()
+        self.loop_thread: int | None = None
+        self._lock = threading.Lock()
+        self._loop_stacks: collections.Counter = collections.Counter()
+        self._others: collections.Counter = collections.Counter()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self, loop_thread: int) -> None:
+        """Sample ``loop_thread`` from now on (one daemon thread)."""
+        self.loop_thread = loop_thread
+        self.beat = self.clock()
+        self._stop.clear()
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(
+                target=self._run, name="sera-stall-sampler", daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _run(self) -> None:
+        _block_signals()
+        while not self._stop.wait(self.period):
+            if self.clock() - self.beat > self.late:
+                try:
+                    self.sample()
+                except Exception:  # a diagnostic never ends itself
+                    log.debug("stall sample failed", exc_info=True)
+
+    def sample(self) -> None:
+        """Count where the loop thread (and each other thread) is now."""
+        frames = sys._current_frames()
+        frame = frames.get(self.loop_thread)
+        stack = stack_summary(frame, self.DEPTH) if frame is not None else ()
+        me = threading.get_ident()
+        others = tuple(sorted(
+            f"{thread_names().get(ident, ident)}: {' < '.join(stack_summary(other, 2))}"
+            for ident, other in frames.items()
+            if ident not in (self.loop_thread, me)))
+        with self._lock:
+            if stack:
+                self._loop_stacks[stack] += 1
+            for entry in others:
+                self._others[entry] += 1
+
+    def take(self) -> tuple[tuple[str, ...], int, int, list[str]]:
+        """The episode since the last take: the loop thread's most sampled
+        stack, its sample count, all loop samples, and the other threads'
+        most sampled frames; the counts start over."""
+        with self._lock:
+            stacks, self._loop_stacks = self._loop_stacks, collections.Counter()
+            others, self._others = self._others, collections.Counter()
+        if not stacks:
+            return (), 0, 0, [entry for entry, _ in others.most_common(2)]
+        stack, hits = stacks.most_common(1)[0]
+        return stack, hits, sum(stacks.values()), [
+            entry for entry, _ in others.most_common(2)]
+
+
+def thread_names() -> dict[int, str]:
+    return {thread.ident: thread.name for thread in threading.enumerate()
+            if thread.ident is not None}
+
+
+def freeze_startup_heap() -> int:
+    """Take what startup built (her world graph, the authored-text and gear
+    indexes: millions of objects that live as long as the process) out of
+    the garbage collector's passes, and answer how many objects that is.
+
+    A full collection walks every tracked object: about 0.6 s of each
+    full pass in CT 130 (Python 3.13) for this heap alone, about every two
+    minutes while she farms (docs/ROUTING.md 1.12). Frozen objects are
+    never walked or collected; they are never garbage anyway. A collection
+    first, so no startup garbage is frozen with them."""
+    gc.collect()
+    gc.freeze()
+    return gc.get_freeze_count()
+
+
 class LoopWatchdog:
     """Measure how late the event loop wakes up (module doc).
 
@@ -315,34 +457,55 @@ class LoopWatchdog:
     ``threshold`` it logs a warning and records ``event-loop-stall`` with
     the lag and what runs as the loop resumes (``describe``: the stalled
     code has returned by then, but a tick's task is usually the same),
-    which the dashboard turns into an alert (alerts.loop_stall). A
-    suspended process reads as a stall too. The worst lag seen is kept in
-    ``worst`` and the last in ``last``.
+    which the dashboard turns into an alert (alerts.loop_stall). The
+    record adds where the loop thread was held (``sampler``, a
+    StallSampler; ``blocked in``, innermost first) and the garbage
+    collection time in the stall (``gc``). A suspended process reads as a
+    stall too. The worst lag seen is kept in ``worst`` and the last in
+    ``last``.
     """
 
     INTERVAL_SECONDS = 0.5
     STALL_SECONDS = 1.0
     # A ledger save never holds the loop it is reporting on for long.
     SAVE_TIMEOUT = 0.2
+    # Garbage collection shorter than this is not worth a mention.
+    GC_REPORT_SECONDS = 0.1
+    DETAIL_LIMIT = 480
 
     def __init__(self, client: Any = None, *,
                  describe: Callable[[], str] | None = None,
                  interval: float = INTERVAL_SECONDS,
                  threshold: float = STALL_SECONDS,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 sampler: StallSampler | None = None):
         self.client = client
         self.describe = describe
         self.interval = interval
         self.threshold = threshold
         self.clock = clock
+        self.sampler = sampler if sampler is not None else StallSampler(clock=clock)
         self.stalls = 0
         self.last = 0.0
         self.worst = 0.0
+        # Garbage collection time since the loop last woke (_on_gc).
+        self.gc_seconds = 0.0
+        self._gc_started: float | None = None
+
+    def _on_gc(self, phase: str, info: dict) -> None:
+        """gc.callbacks: time each collection, whichever thread runs it."""
+        if phase == "start":
+            self._gc_started = time.perf_counter()
+        elif self._gc_started is not None:
+            self.gc_seconds += time.perf_counter() - self._gc_started
+            self._gc_started = None
 
     def observe(self, lag: float) -> bool:
         """Account one measured lag; True when it was a stall."""
         self.last = lag
         self.worst = max(self.worst, lag)
+        gc_seconds, self.gc_seconds = self.gc_seconds, 0.0
+        stack, hits, samples, others = self.sampler.take()
         if lag <= self.threshold:
             return False
         self.stalls += 1
@@ -353,7 +516,16 @@ class LoopWatchdog:
             except Exception:  # a report never ends the watchdog
                 running = ""
         detail = f"{lag:.1f}s late" + (f" in {running}" if running else "")
+        causes = []
+        if stack:
+            causes.append(f"blocked in {' < '.join(stack)} ({hits}/{samples} samples)")
+        if gc_seconds >= self.GC_REPORT_SECONDS:
+            causes.append(f"gc {gc_seconds:.1f}s")
+        if causes:
+            detail = (detail + "; " + "; ".join(causes))[:self.DETAIL_LIMIT]
         log.warning("event loop stalled: %s", detail)
+        if others:
+            log.warning("event loop stall: other threads: %s", " | ".join(others))
         recorder = getattr(self.client, "record_action", None)
         if recorder is not None:
             try:
@@ -371,7 +543,16 @@ class LoopWatchdog:
         return True
 
     async def run(self) -> None:
-        while True:
-            started = self.clock()
-            await asyncio.sleep(self.interval)
-            self.observe(max(0.0, self.clock() - started - self.interval))
+        self.sampler.start(threading.get_ident())
+        gc.callbacks.append(self._on_gc)
+        try:
+            while True:
+                started = self.clock()
+                # When the loop should wake; the sampler samples past it.
+                self.sampler.beat = started + self.interval
+                await asyncio.sleep(self.interval)
+                self.observe(max(0.0, self.clock() - started - self.interval))
+        finally:
+            if self._on_gc in gc.callbacks:
+                gc.callbacks.remove(self._on_gc)
+            self.sampler.stop()

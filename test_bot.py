@@ -1,9 +1,12 @@
 import asyncio
 import collections
 import dataclasses
+import gc
 import json
 import os
 import re
+import sys
+import threading
 import time
 import tempfile
 import types
@@ -42107,9 +42110,13 @@ class PlanningOffLoopTests(unittest.TestCase):
         from . import alerts
         from .planner import LoopWatchdog
 
+        from .planner import StallSampler
+
         client = self.client()
         watchdog = LoopWatchdog(client, describe=lambda: "autoplay:level-115",
-                                interval=0.02, threshold=0.15)
+                                interval=0.02, threshold=0.15,
+                                sampler=StallSampler(late=0.05, period=0.01))
+        gc_callbacks = list(gc.callbacks)
 
         async def stall():
             watching = asyncio.create_task(watchdog.run())
@@ -42117,6 +42124,7 @@ class PlanningOffLoopTests(unittest.TestCase):
             time.sleep(0.3)  # a planner holding the loop
             await asyncio.sleep(0.05)
             watching.cancel()
+            await asyncio.sleep(0)
 
         with self.assertLogs("atrinik_bot.planner", "WARNING"):
             asyncio.run(stall())
@@ -42126,8 +42134,15 @@ class PlanningOffLoopTests(unittest.TestCase):
         stalls = [record["detail"] for record in client.decision_history
                   if record["action"] == "event-loop-stall"]
         self.assertEqual(len(stalls), watchdog.stalls)
-        self.assertTrue(any(re.fullmatch(r"\d+\.\ds late in autoplay:level-115", detail)
+        self.assertTrue(any(re.fullmatch(r"\d+\.\ds late in autoplay:level-115(; .*)?", detail)
                             for detail in stalls), stalls)
+        # It names the code that held the loop: this test's coroutine.
+        self.assertTrue(any(re.search(
+            r"; blocked in test_bot\.py:\d+ stall .*\(\d+/\d+ samples\)", detail)
+            for detail in stalls), stalls)
+        # Cancelled, it leaves no garbage-collection hook and stops sampling.
+        self.assertEqual(gc.callbacks, gc_callbacks)
+        self.assertTrue(watchdog.sampler._stop.is_set())
         # The dashboard alerts it for a while.
         found = alerts.active(client.state, client.decision_history, alerts.ProgressWatch(),
                               autoplay_started_at=None)
@@ -42136,6 +42151,132 @@ class PlanningOffLoopTests(unittest.TestCase):
                               autoplay_started_at=None,
                               now=time.time() + alerts.LOOP_STALL_ALERT_SECONDS + 1)
         self.assertEqual(later, [])
+
+    def test_a_stall_reports_its_garbage_collection_time(self):
+        from .planner import LoopWatchdog
+
+        client = self.client()
+        watchdog = LoopWatchdog(client, describe=lambda: "idle", threshold=1.0)
+        watchdog.gc_seconds = 0.4
+        with self.assertLogs("atrinik_bot.planner", "WARNING"):
+            self.assertTrue(watchdog.observe(1.6))
+        self.assertEqual(client.decision_history[-1]["detail"],
+                         "1.6s late in idle; gc 0.4s")
+        # Collection time is the stall's own: the next wake starts over,
+        # and a short one is not mentioned.
+        self.assertEqual(watchdog.gc_seconds, 0.0)
+        watchdog.gc_seconds = 0.05
+        with self.assertLogs("atrinik_bot.planner", "WARNING"):
+            self.assertTrue(watchdog.observe(1.2))
+        self.assertEqual(client.decision_history[-1]["detail"], "1.2s late in idle")
+        # A lag under the threshold reports nothing and drops what it saw.
+        watchdog.gc_seconds = 0.3
+        self.assertFalse(watchdog.observe(0.4))
+        self.assertEqual(watchdog.gc_seconds, 0.0)
+
+    def test_the_watchdog_times_garbage_collection(self):
+        from .planner import LoopWatchdog
+
+        watchdog = LoopWatchdog(self.client())
+        gc.callbacks.append(watchdog._on_gc)
+        try:
+            gc.collect()
+        finally:
+            gc.callbacks.remove(watchdog._on_gc)
+        self.assertGreater(watchdog.gc_seconds, 0.0)
+        self.assertIsNone(watchdog._gc_started)
+
+    def test_a_stack_summary_names_the_innermost_call_and_her_own_code(self):
+        import json as json_module
+        from .planner import stack_summary
+
+        captured = []
+
+        def default(value):
+            captured.append(sys._getframe())
+            return str(value)
+
+        def inner_caller():
+            json_module.dumps({"x": object()}, default=default)
+
+        inner_caller()
+        summary = stack_summary(captured[0], depth=2)
+        # Innermost first: the hook itself, then its package caller; the
+        # json module between them is not her code.
+        self.assertRegex(summary[0], r"^test_bot\.py:\d+ default$")
+        self.assertRegex(summary[1], r"^test_bot\.py:\d+ inner_caller$")
+        self.assertEqual(len(summary), 2)
+        self.assertFalse(any("encoder" in entry for entry in summary))
+
+        def from_stdlib():
+            return stack_summary(sys._getframe(1), depth=1)
+
+        # A frame outside the package is named when it is the innermost.
+        frames = []
+        sorted([2, 1], key=lambda value: frames.append(sys._getframe()) or value)
+        self.assertRegex(stack_summary(frames[0], depth=1)[0],
+                         r"^test_bot\.py:\d+ <lambda>$")
+        self.assertRegex(from_stdlib()[0], r"^test_bot\.py:\d+ ")
+
+    def test_the_sampler_reports_what_other_threads_run(self):
+        from .planner import StallSampler
+
+        release = threading.Event()
+
+        def held_worker():
+            release.wait(5)
+
+        worker = threading.Thread(target=held_worker, name="sera-planner-test", daemon=True)
+        worker.start()
+        try:
+            sampler = StallSampler()
+            sampler.loop_thread = threading.get_ident()
+            for _ in range(2):  # the same line: one stack, sampled twice
+                sampler.sample()
+            stack, hits, samples, others = sampler.take()
+        finally:
+            release.set()
+            worker.join(5)
+        self.assertEqual((hits, samples), (2, 2))
+        self.assertTrue(any(entry.endswith("test_the_sampler_reports_what_other_threads_run")
+                            for entry in stack), stack)
+        self.assertTrue(any(entry.startswith("sera-planner-test: ") and "held_worker" in entry
+                            for entry in others), others)
+        # Taken, the counts start over.
+        self.assertEqual(sampler.take(), ((), 0, 0, []))
+
+    def test_the_sampler_samples_only_while_the_loop_is_late(self):
+        from .planner import StallSampler
+
+        now = [100.0]
+        sampler = StallSampler(late=0.25, period=0.01, clock=lambda: now[0])
+        sampled = []
+        sampler.sample = lambda: sampled.append(now[0])
+        sampler.start(threading.get_ident())
+        try:
+            sampler.beat = 100.0
+            now[0] = 100.2  # 0.2 s past the expected wake: on time enough
+            time.sleep(0.05)
+            self.assertEqual(sampled, [])
+            now[0] = 100.4
+            deadline = time.monotonic() + 2
+            while not sampled and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(sampled)
+        finally:
+            sampler.stop()
+            sampler._thread.join(2)
+        self.assertFalse(sampler._thread.is_alive())
+
+    def test_startup_objects_are_frozen_out_of_garbage_collection(self):
+        from .planner import freeze_startup_heap
+
+        try:
+            frozen = freeze_startup_heap()
+            self.assertGreater(frozen, 0)
+            self.assertEqual(frozen, gc.get_freeze_count())
+        finally:
+            gc.unfreeze()
 
     def test_the_engine_names_what_it_runs(self):
         client = self.client()
