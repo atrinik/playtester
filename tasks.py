@@ -684,17 +684,52 @@ def monster_max_hp(base_maxhp: int, level: int) -> int:
     return (base * (level + 3) + (level // 2) * base) // 10
 
 
-def cone_hit_damage(skill_level: int) -> float:
-    """The mean damage of one cone hit at this Wizardry level.
+def cone_hit_damage(skill_level: int, protection: int = 0) -> float:
+    """The mean damage of one cone hit at this Wizardry level on a monster
+    with this protection against the cone's element.
 
     SP_level_dam_adjust (server/spell_util.c): bdam times LEVEL_DAMAGE
     (0.75 + level / 4), rolled once a cast between 80% (rounded) and all of
-    it. Pow from 16 and fire attunement add to it, and a monster's fire
-    protection takes from it; leaving them all out errs low against the
-    unprotected residents the planner pulls.
+    it; then the target's protection takes its share (attack.c: dam x
+    (100 - protection) / 100; a negative one adds). Pow from 16 and fire
+    attunement add to it; leaving them out errs low.
     """
     damage = CONE_BASE_DAMAGE * (0.75 + 0.25 * max(0, int(skill_level)))
-    return (int(damage * 0.8 + 0.5) + int(damage)) / 2
+    mean = (int(damage * 0.8 + 0.5) + int(damage)) / 2
+    return mean * (100 - min(100, int(protection))) / 100
+
+
+@lru_cache(maxsize=1)
+def authored_cone_protections() -> dict[str, dict[str, int]]:
+    """Folded monster names -> their archetype's protection against each
+    cone element (fire, cold) where it is not 0: the server resets a
+    monster's protections to its archetype's (living_update_monster).
+    Loaded once; without content, none."""
+    try:
+        records = load_archetypes()
+    except Exception as error:
+        log.warning("authored protections unavailable: %s", error)
+        return {}
+    table: dict[str, dict[str, int]] = {}
+    for arch, record in records.items():
+        attrs = record.get("attrs", {}) or {}
+        if str(attrs.get("type", "")).strip() != str(c.TYPE_MONSTER):
+            continue
+        values = {}
+        for element in ("fire", "cold"):
+            try:
+                value = int(attrs.get(f"protect_{element}", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if value:
+                values[element] = value
+        if not values:
+            continue
+        for name in (str(attrs.get("name") or ""), arch.replace("_", " ")):
+            folded = name.casefold().strip()
+            if folded:
+                table[folded] = values
+    return table
 
 
 def storm_casts_needed(healths: Sequence[int], hit: float) -> int:
@@ -727,6 +762,20 @@ def storm_group_cap(health: int, casts: int, hit: float, spare: int,
     return max((size for size in range(2, largest + 1)
                 if storm_casts_needed((health,) * size, hit) + spare <= casts),
                default=0)
+
+
+def senses(node, monster: tuple[int, int], her: tuple[int, int],
+           radius: int) -> bool:
+    """Whether a monster on world square ``monster`` senses her on ``her``
+    (find_nearest_enemy, server/monster.c): within its range measured as
+    isqrt(dx^2 + dy^2), and in sight. Sight is the authored map's: no wall
+    or door on the ray between them (terrain.covered over cover_cells; the
+    server's ray stops at tiles that block view, perception.c). Without a
+    map node, range alone."""
+    dx, dy = her[0] - monster[0], her[1] - monster[1]
+    if math.isqrt(dx * dx + dy * dy) > radius:
+        return False
+    return not terrain.covered(node, monster, her, cover_cells)
 
 
 def one_wedge(offsets: Sequence[tuple[int, int]]) -> bool:
@@ -3476,13 +3525,13 @@ class FarmTask(BotTask):
     #   one cone, and gathers for at most STORM_GATHER_SECONDS;
     # - she keeps every chaser within STORM_LEASH_TILES (two inside the
     #   server's MAX_AGGRO_RANGE), so none gives up mid-gather;
-    # - a chaser MAX_AGGRO_RANGE or more away, or out of view, for
-    #   STORM_CHASER_SECONDS has given up (orcs take about 8 s, the slow
-    #   puddings about 12); one gone from view within STORM_KILL_TILES of
-    #   her was killed;
-    # - after an abort she escapes, never engaging, for at most
-    #   STORM_ABORT_SECONDS (orcs give up about 8 s after she is 9 tiles
-    #   away);
+    # - a chaser MAX_AGGRO_RANGE or more away, or out of view, has given
+    #   up after the server's MAX_AGGRO_TIME + 1 of its chase moves at its
+    #   kind's speed (storm_forget: orcs about 8.5 s, puddings 13), and
+    #   never sooner than STORM_CHASER_SECONDS; one gone from view within
+    #   STORM_KILL_TILES of her was killed;
+    # - after an abort she escapes, never engaging unless cornered, until
+    #   she has forgotten them (the leash) or STORM_ABORT_SECONDS;
     # - before a fight she waits for a group to show it chases her, and
     #   walks onto a storm group's square within STORM_TAG_TILES, for at
     #   most STORM_TAG_SECONDS: the square wakes the whole group.
@@ -3490,9 +3539,9 @@ class FarmTask(BotTask):
     STORM_TURN_RING = 2
     STORM_GATHER_SECONDS = 6.0
     STORM_LEASH_TILES = MAX_AGGRO_RANGE - 2
-    STORM_CHASER_SECONDS = 12.0
+    STORM_CHASER_SECONDS = 15.0
     STORM_KILL_TILES = 5
-    STORM_ABORT_SECONDS = 20.0
+    STORM_ABORT_SECONDS = 30.0
     STORM_TAG_TILES = 3
     STORM_TAG_SECONDS = 4.0
     # Aborts that hand the chasers to the usual rules at once: below the
@@ -3591,6 +3640,7 @@ class FarmTask(BotTask):
                  allow_launchers: bool | None = None,
                  resident_spawns: list[tuple[int, int, int]] | None = None,
                  resident_hp: dict[str, int] | None = None,
+                 resident_speed: dict[str, float] | None = None,
                  storm_groups: dict[
                      tuple[int, int],
                      Sequence[tuple[int, int, str, int]]] | None = None):
@@ -3681,6 +3731,11 @@ class FarmTask(BotTask):
         self.resident_hp = {
             str(kind).casefold(): int(hp)
             for kind, hp in (resident_hp or {}).items() if int(hp) > 0}
+        # Their slowest arch speed by kind: a chase's length (storm_forget).
+        self.resident_speed = {
+            str(kind).casefold(): float(speed)
+            for kind, speed in (resident_speed or {}).items()
+            if float(speed) > 0}
         self.storm_groups = {
             (int(goal[0]), int(goal[1])): tuple(
                 (int(x), int(y), str(kind), int(hp))
@@ -3700,6 +3755,7 @@ class FarmTask(BotTask):
         self._storm_seen: dict[int, tuple[int, int]] = {}
         self._storm_far_since: dict[int, float] = {}
         self._storm_reach: dict[int, int] = {}
+        self._storm_forget: dict[int, float] = {}
         self._storm_quiet_at = 0.0
         self._storm_abort: tuple[str, float] | None = None
         self._storm_step_dir = 0
@@ -3707,6 +3763,7 @@ class FarmTask(BotTask):
         self._storm_plan: tuple[tuple[int, int], str] | None = None
         self._storm_notes: dict[tuple[int, int], str] = {}
         self._storm_tag_since = 0.0
+        self._storm_tag_goal: tuple[int, int] | None = None
         self._storm_held = False
         self._cone_cast_count = 0
         # Squares she stood on without hostile contact (path, x, y) ->
@@ -6429,13 +6486,17 @@ class FarmTask(BotTask):
         return self.cone_caster_spell(client)
 
     @staticmethod
-    def storm_hit(client: AtrinikClient) -> float:
+    def storm_level(client: AtrinikClient) -> int:
+        """Her Wizardry level."""
+        return max((int(item.extra.get("level", 0) or 0)
+                    for item in client.state.inventory
+                    if item.item_type == c.TYPE_SKILL and
+                    item.name.casefold() == "wizardry spells"), default=0)
+
+    @classmethod
+    def storm_hit(cls, client: AtrinikClient) -> float:
         """Her cone's mean damage a hit at her Wizardry level."""
-        level = max((int(item.extra.get("level", 0) or 0)
-                     for item in client.state.inventory
-                     if item.item_type == c.TYPE_SKILL and
-                     item.name.casefold() == "wizardry spells"), default=0)
-        return cone_hit_damage(level)
+        return cone_hit_damage(cls.storm_level(client))
 
     def storm_budget(self, client: AtrinikClient, spell: Item) -> int:
         """The casts her SP beyond the healing reserve and her crystal's
@@ -6445,11 +6506,28 @@ class FarmTask(BotTask):
                     self.healing_mana_reserve(client))
         return (spare + max(0, ManaCrystal.known_charge(client) or 0)) // cost
 
-    def storm_need(self, client: AtrinikClient, healths) -> int:
-        """The casts a gathered group with these healths needs
-        (storm_casts_needed, plus STORM_SPARE_CASTS)."""
-        return (storm_casts_needed(list(healths), self.storm_hit(client)) +
-                self.STORM_SPARE_CASTS)
+    def storm_need(self, client: AtrinikClient, members, *,
+                   spare: bool = True) -> int:
+        """The casts a gathered group needs (storm_casts_needed, plus
+        STORM_SPARE_CASTS with ``spare``). ``members`` are (health, kind):
+        each kind's authored protection against the cone's element cuts
+        the damage its hits take (cone_hit_damage), counted as that much
+        more health at the unprotected hit."""
+        level = self.storm_level(client)
+        hit = cone_hit_damage(level)
+        element = cone_element(self.combat_spell)
+        protections = authored_cone_protections()
+        healths = []
+        for health, kind in members:
+            protection = protections.get(
+                str(kind).casefold().strip(), {}).get(element, 0)
+            if protection >= 100:
+                healths.append(10 ** 6)
+                continue
+            healths.append(health * hit / max(
+                1e-9, cone_hit_damage(level, protection)))
+        return (storm_casts_needed(healths, hit) +
+                (self.STORM_SPARE_CASTS if spare else 0))
 
     def storm_kind(self, client: AtrinikClient, obj) -> str:
         """A visible monster's resident kind: the most specific kind of
@@ -6519,7 +6597,8 @@ class FarmTask(BotTask):
                 f"kinds={names} reason=no-cone")
             return True
         healths = [member[3] for member in group]
-        need = self.storm_need(client, healths)
+        need = self.storm_need(client, [(member[3], member[2])
+                                        for member in group])
         budget = self.storm_budget(client, spell)
         now = time.monotonic()
         kinds = {self._kind_key(member[2]) for member in group}
@@ -6572,12 +6651,13 @@ class FarmTask(BotTask):
         keeps her as its enemy until it dies or she has been
         MAX_AGGRO_RANGE (Euclidean, as the server measures) or more away
         for MAX_AGGRO_TIME of its moves. It has no threat table and losing
-        sight of her does not end it. So a monster seen within its
-        detection radius is a candidate (_storm_seen, with its square), and
+        sight of her does not end it. So a monster that would sense her
+        (_storm_senses: Euclidean range and sight) is a candidate
+        (_storm_seen, with its square), and
         a chaser once it has left that square, stands beside her or is her
         engaged target. A chaser stays one while in view and nearer than
-        that, and is forgotten after STORM_CHASER_SECONDS out of view or
-        that far away, or at once when it is gone from view within
+        that, and is forgotten after storm_forget out of view or that far
+        away, or at once when it is gone from view within
         STORM_KILL_TILES of her just after "You killed" (killed: one only
         hidden, behind a corner, stays); a candidate when it is out of view
         or out of its radius again.
@@ -6594,44 +6674,75 @@ class FarmTask(BotTask):
             square = (m.world_x + x - cx, m.world_y + y - cy)
             first = self._storm_seen.get(target_id)
             if first is None:
-                if distance <= self.detection_radius(client, obj):
+                if self._storm_senses(client, square, obj):
                     self._storm_seen[target_id] = first = square
                 else:
                     continue
             if first != square or distance <= 1 or target_id == engaged:
                 self._storm_seen.pop(target_id, None)
                 self._storm_chasers[target_id] = now
+                self._storm_forget[target_id] = self.storm_forget(
+                    client, obj)
         for target_id in list(self._storm_seen):
             entry = visible.get(target_id)
-            if (entry is None or
-                    entry[0] > self.detection_radius(client, entry[3])):
+            if entry is None or not self._storm_senses(
+                    client, (m.world_x + entry[1] - cx,
+                             m.world_y + entry[2] - cy), entry[3]):
                 self._storm_seen.pop(target_id, None)
         chasers = []
         for target_id, seen in list(self._storm_chasers.items()):
             entry = visible.get(target_id)
+            forget = self._storm_forget.get(
+                target_id, self.STORM_CHASER_SECONDS)
             if entry is None:
-                if (now - seen > self.STORM_CHASER_SECONDS or
+                if (now - seen > forget or
                         (self._storm_reach.get(target_id, 99) <=
                          self.STORM_KILL_TILES and
                          recent_player_kill(client))):
-                    self._storm_chasers.pop(target_id, None)
-                    self._storm_far_since.pop(target_id, None)
-                    self._storm_reach.pop(target_id, None)
+                    self._forget_storm_chaser(target_id)
                 continue
             self._storm_reach[target_id] = entry[0]
             dx, dy = entry[1] - cx, entry[2] - cy
             if math.isqrt(dx * dx + dy * dy) >= MAX_AGGRO_RANGE:
                 far = self._storm_far_since.setdefault(target_id, now)
-                if now - far > self.STORM_CHASER_SECONDS:
-                    self._storm_chasers.pop(target_id, None)
-                    self._storm_far_since.pop(target_id, None)
-                    self._storm_reach.pop(target_id, None)
+                if now - far > forget:
+                    self._forget_storm_chaser(target_id)
                     continue
             else:
                 self._storm_far_since.pop(target_id, None)
                 self._storm_chasers[target_id] = now
             chasers.append(entry)
         return chasers
+
+    def _forget_storm_chaser(self, target_id: int) -> None:
+        for store in (self._storm_chasers, self._storm_far_since,
+                      self._storm_reach, self._storm_forget):
+            store.pop(target_id, None)
+
+    def storm_forget(self, client: AtrinikClient, obj) -> float:
+        """How long a chaser of this kind keeps chasing with her out of its
+        reach: the server drops her on its MAX_AGGRO_TIME + 1st chase move
+        9 tiles or more away, and it chases at four times its arch speed a
+        server tick (resident_speed; the slowest resident's for a kind the
+        map does not list). Never less than STORM_CHASER_SECONDS."""
+        speed = self.resident_speed.get(
+            self.storm_kind(client, obj),
+            min(self.resident_speed.values(), default=0.0))
+        if speed <= 0:
+            return self.STORM_CHASER_SECONDS
+        return max(self.STORM_CHASER_SECONDS,
+                   (MAX_AGGRO_TIME + 1) * SERVER_TICK_SECONDS / (4 * speed))
+
+    def _storm_senses(self, client: AtrinikClient, square: tuple[int, int],
+                      obj) -> bool:
+        """Whether the monster on world ``square`` would sense her where
+        she stands (senses: its detection radius as a Euclidean range, in
+        sight on the farm map's authored walls)."""
+        m = client.state.map
+        node = self.map_node if (self.map_node is not None and
+                                 self.map_node.path == m.path) else None
+        return senses(node, square, (m.world_x, m.world_y),
+                      self.detection_radius(client, obj))
 
     def storm_chaser(self, target_id: int) -> bool:
         """Whether this monster chases her in a storm pull (an active
@@ -6657,14 +6768,20 @@ class FarmTask(BotTask):
         spell = self.storm_spell(client)
         now = time.monotonic()
         self._storm_held = False
-        if spell is None:
-            # Not (or no longer: dry) a cone caster's farm.
+        abort = self._storm_abort
+        escaping = bool(abort is not None and
+                        abort[0] not in self.STORM_HANDBACK_REASONS and
+                        now < abort[1])
+        if spell is None and not escaping:
+            # Not (or no longer: dry) a cone caster's farm. An escape goes
+            # on dry: the chasers still chase her.
             self.storm_pull_abort(client, "dry")
             self._storm_abort = None
             self._storm_chasers.clear()
             self._storm_seen.clear()
             self._storm_far_since.clear()
             self._storm_reach.clear()
+            self._storm_forget.clear()
             return False
         chasers = self.note_storm_chasers(client, threats, now)
         if not self._storm_chasers:
@@ -6716,12 +6833,12 @@ class FarmTask(BotTask):
                 abs(goal[1] - m.world_y)) > self._storm_group_reach(group):
             goal, group = None, None
         count = len(self._storm_chasers)
-        healths = [self.resident_health(client, entry[3])
-                   for entry in chasers]
         storm = StormPull(
             started=now, planned=len(group) if group else count,
             budget=self.storm_budget(client, spell),
-            need=self.storm_need(client, healths), goal=goal, most=count,
+            need=self.storm_need(client, self._storm_members(client,
+                                                             chasers)),
+            goal=goal, most=count,
             casts_at_start=self._cone_cast_count)
         self._storm = storm
         self._storm_step_dir = 0
@@ -6743,10 +6860,12 @@ class FarmTask(BotTask):
         she casts at ("joined"), an authored caster or an out-of-league
         kind, one her cone cannot hurt ("futile", storm_immune), or chasers
         her SP and crystal do not pay (storm_need against
-        storm_budget): before she turns, whatever their number ("budget",
-        or "joined" with more than planned); after it, only once more than
-        planned chase her (help calls). More than planned that she can pay
-        become the plan."""
+        storm_budget): before she turns, with a spare cast ("budget", or
+        "joined" with more than planned); after it, their health left
+        without the spare, so a fight she can no longer pay for (heals spent
+        her SP, the cones covered fewer than planned) is fled rather than
+        handed to the pack rules. More than planned that she can pay become
+        the plan."""
         count = len(self._storm_chasers)
         if count > self.PACK_CAST_MAX_PACK:
             return "joined"
@@ -6758,34 +6877,79 @@ class FarmTask(BotTask):
             if self.storm_immune(client, entry[3]):
                 return "futile"
         joined = count > storm.planned
-        if (storm.turned_at or self._last_cone_cast_at > storm.started) and \
-                not joined:
-            return ""
-        healths = [self.resident_health(client, entry[3]) for entry in chasers]
-        healths += [max(self.resident_hp.values())] * (count - len(chasers))
-        if self.storm_need(client, healths) > self.storm_budget(client, spell):
+        turned = bool(storm.turned_at or
+                      self._last_cone_cast_at > storm.started)
+        members = self._storm_members(client, chasers)
+        members += [(max(self.resident_hp.values()), "")] * (
+            count - len(chasers))
+        if self.storm_need(client, members, spare=not turned) > \
+                self.storm_budget(client, spell):
             return "joined" if joined else "budget"
         storm.planned = max(storm.planned, count)
         return ""
 
+    async def _storm_unpaid(self, client: AtrinikClient, chasers,
+                            now: float) -> bool:
+        """A storm cast that did not go: out of SP with no crystal charge,
+        the pull ends as unpaid ("budget") and she escapes; a target that
+        could not be selected leaves the tick to the pack rules."""
+        spell = self.storm_spell(client)
+        if spell is not None and (
+                self.offensive_spell_affordable(client, spell) or
+                ManaCrystal.has_charge(client)):
+            return False
+        self.storm_pull_abort(client, "budget")
+        return await self._storm_escape(client, chasers, now)
+
+    def _storm_members(self, client: AtrinikClient, chasers) -> list:
+        """The chasers in view as storm_need's (health left, kind)."""
+        return [(self.resident_health(client, entry[3]),
+                 self.storm_kind(client, entry[3])) for entry in chasers]
+
     async def _storm_escape(self, client: AtrinikClient, chasers,
                             now: float) -> bool:
-        """After an abort she never engages the chasers. With one within 2
-        tiles the farm retreat steps away (low_health_retreat, with its
-        stands and breakouts); otherwise she flees in a straight line
-        (_storm_step), faster than they follow, so they fall
+        """After an abort she does not engage the chasers: she flees in a
+        straight line (_storm_step, never within 2 tiles of one and waking
+        nobody else), faster than they follow, so they fall
         MAX_AGGRO_RANGE behind long enough to drop her. With them all out
-        of view she keeps on in the same direction while she can; else she
-        holds."""
+        of view she keeps on in the same direction while she can. With no
+        step she holds, unless cornered (_storm_cornered: one beside her
+        and no free square that gains distance): then the farm retreat's
+        breakout (low_health_retreat) fights her way out."""
         fight_ids = {entry[3].target_id for entry in chasers}
         if not chasers:
             await self._storm_keep_going(client, now)
-        elif any(entry[0] <= 2 for entry in chasers):
-            await self.low_health_retreat(client)
-        elif not await self._storm_step(client, chasers, fight_ids, now,
-                                        flee=True):
+        elif (not await self._storm_step(client, chasers, fight_ids, now,
+                                         flee=True) and
+              self._storm_cornered(client, chasers)):
+            # Cornered: the farm retreat's breakout (her cone or her weapon)
+            # beats standing to be hit.
             await self.low_health_retreat(client)
         self._last_action = now
+        return True
+
+    def _storm_cornered(self, client: AtrinikClient, chasers) -> bool:
+        """Whether a chaser stands beside her and no walkable, empty square
+        beside her takes her farther from the nearest chaser."""
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        if not any(entry[0] <= 1 for entry in chasers):
+            return False
+        nearest = min(entry[0] for entry in chasers)
+        node = self._current_map_node(client)
+        for direction, (dx, dy) in c.DIRECTION_DELTAS.items():
+            if not direction:
+                continue
+            world_x, world_y = m.world_x + dx, m.world_y + dy
+            tile = m.tiles.get((cx + dx, cy + dy))
+            if ((node is not None and (not node.walkable(world_x, world_y) or
+                                       (world_x, world_y) in node.occupied))
+                    or not self.within_farm_map(client, cx + dx, cy + dy) or
+                    (tile is not None and tile.targets)):
+                continue
+            if min(max(abs(entry[1] - cx - dx), abs(entry[2] - cy - dy))
+                   for entry in chasers) > nearest:
+                return False
         return True
 
     async def _storm_keep_going(self, client: AtrinikClient,
@@ -6942,8 +7106,10 @@ class FarmTask(BotTask):
         """Turn and cast the gathered group's cone (_storm_cast):
         storm-pull-turn. False when she can neither cast nor draw."""
         cast = await self._storm_cast(client, spell, shot, now)
+        if cast is False:
+            return await self._storm_unpaid(client, chasers, now)
         if not cast:
-            return cast is None
+            return True
         storm.turned_at = now
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
@@ -6979,7 +7145,7 @@ class FarmTask(BotTask):
         if shot is not None and self.cast_timer_ready(client, now):
             cast = await self._storm_cast(client, spell, shot, now)
             if cast is False:
-                return False
+                return await self._storm_unpaid(client, chasers, now)
             recorder = getattr(client, "record_action", None)
             if cast and recorder is not None:
                 recorder("storm-pull-cast",
@@ -7041,7 +7207,8 @@ class FarmTask(BotTask):
         gather step also keeps every chaser within STORM_LEASH_TILES
         (Euclidean). Among those: for a gather step one that puts every
         chaser in one cone (one_wedge); then one with room to go on (no dead
-        end), then one away from the chasers, then an orthogonal step
+        end) and one away from the chasers, away first when fleeing; then
+        an orthogonal step
         (chasers following her along a line arrive in a column or side by
         side behind her, one cone; after diagonal steps they arrive at
         right angles), then the last step's direction (no dithering), then
@@ -7084,8 +7251,10 @@ class FarmTask(BotTask):
                                      blocked={(m.world_x, m.world_y)},
                                      depth=3)[0]
             away = (nx - mean_x) ** 2 + (ny - mean_y) ** 2 - here
+            room, gains = depth >= 3, away > 0
             candidates.append((
-                not flee and one_wedge(offsets), depth >= 3, away > 0,
+                not flee and one_wedge(offsets),
+                gains if flee else room, room if flee else gains,
                 not (dx and dy), direction == self._storm_step_dir, away,
                 -direction, direction, world_x, world_y))
         if not candidates:
@@ -7157,12 +7326,18 @@ class FarmTask(BotTask):
         if group is not None and (
                 remaining > self._storm_group_reach(group) or
                 spell is None or
-                self.storm_need(client, [member[3] for member in group]) >
+                self.storm_need(client, [(member[3], member[2])
+                                         for member in group]) >
                 self.storm_budget(client, spell)):
             # Too far, or no longer paid for (a pull there just spent it).
             group, remaining = None, 0
         if group is None and len(chasers) + len(candidates) < 2:
             return False
+        tag_goal = goal if group is not None else None
+        if tag_goal != self._storm_tag_goal:
+            # Each square gets its own STORM_TAG_SECONDS.
+            self._storm_tag_goal = tag_goal
+            self._storm_tag_since = 0.0
         if not self._storm_tag_since:
             self._storm_tag_since = now
         if now - self._storm_tag_since > self.STORM_TAG_SECONDS:

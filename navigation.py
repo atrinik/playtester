@@ -82,7 +82,7 @@ from .tasks import (BankBalanceTask, BankTask, BindSavebedTask, BotTask,
                     area_caster_identities, tiled_neighbours,
                     MAX_AGGRO_RANGE, safe_square_route,
                     CONE_SPELL, authored_cone_immunities, cone_element,
-                    monster_max_hp)
+                    monster_max_hp, senses)
 from .terrain import features as terrain_features, tile_directions
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
                     reads_scrolls, sellable_valuables, dead_weight_consumables,
@@ -160,6 +160,9 @@ class NamedSpawn:
     # rerolled from the map's difficulty, or when its spawn point is linked
     # by title; the planner leaves such a spawn out of its groups.
     max_hp: int = 0
+    # Its arch speed (moves a server tick idle, half its chase speed), 0
+    # when not authored: how long a chase lasts before the leash drops it.
+    speed: float = 0.0
 
     def available_at(self, minute: float) -> bool:
         if self.start_minute is None or self.end_minute is None:
@@ -997,12 +1000,17 @@ class WorldGraph:
                         one(parent["attrs"], "title")) else monster_max_hp(
                             int(one(attrs, "maxhp", base.get("maxhp")) or 0),
                             spawn_level)
+                    try:
+                        spawn_speed = abs(float(
+                            one(attrs, "speed", base.get("speed")) or 0))
+                    except (TypeError, ValueError):
+                        spawn_speed = 0.0
                     spawn = NamedSpawn(
                         source, x, y, str(explicit_name or name),
                         tuple(dict.fromkeys(candidates)),
                         start_minute, end_minute, spawn_level,
                         authored_peaceful, max(aggro_radii, default=0),
-                        spawn_hp)
+                        spawn_hp, spawn_speed)
                     if spawn not in self.named_spawns[source]:
                         self.named_spawns[source].append(spawn)
                 destination = one(attrs, "slaying", base.get("slaying"))
@@ -12218,7 +12226,8 @@ class FarmCircuitTask(BotTask):
 
             A square on the spawn's perimeter inside the clearance radius
             of 2 to PACK_CAST_MAX_PACK resident squares (the spawn's own
-            included), none of them a ranged attacker, an authored caster,
+            included), each of which senses her there (senses: its
+            Euclidean range, in sight), none of them a ranged attacker, an authored caster,
             immune to the build's cone or of unknown health, and clear of
             every other resident as a lone pull square is. The fewest members first (a cluster split
             into small groups), then no member beside the square, then the
@@ -12234,6 +12243,13 @@ class FarmCircuitTask(BotTask):
                                  abs(point[1] - other.y)) <=
                           other.pull_clearance_radius]
                 squares = {(other.x, other.y) for other in inside}
+                if any(not senses(node, (other.x, other.y), point,
+                                  max(1, other.aggro_radius))
+                       for other in inside):
+                    # One within its radius that would not sense her there
+                    # (out of its Euclidean range or sight) may or may not
+                    # come: no plan can count it.
+                    continue
                 if (not 2 <= len(squares) <= FarmTask.PACK_CAST_MAX_PACK or
                         any(other.ranged or caster_spawn(other) or
                             immune_spawn(other) or
@@ -12332,13 +12348,18 @@ class FarmCircuitTask(BotTask):
             for x, y, _, _ in members:
                 grouped.add((x, y))
                 pull_squares.setdefault((x, y), goal)
-        # Every resident kind's maximum health: the storm pull budget.
+        # Every resident kind's maximum health (the storm pull budget) and
+        # slowest arch speed (how long its chase lasts).
         resident_hp: dict[str, int] = {}
+        resident_speed: dict[str, float] = {}
         for spawn in residents if storm_pulls else ():
             semantic = self.graph._semantic_name(spawn.named)
             if semantic and spawn.max_hp > 0:
                 resident_hp[semantic] = max(
                     resident_hp.get(semantic, 0), spawn.max_hp)
+            if semantic and spawn.speed > 0:
+                resident_speed[semantic] = min(
+                    resident_speed.get(semantic, spawn.speed), spawn.speed)
         aggressive_detection_ranges: dict[str, int] = {}
         if isolated_radius_pulls:
             for spawn in priorities:
@@ -12385,6 +12406,7 @@ class FarmCircuitTask(BotTask):
             # A fielded cone caster's storm pulls (COMBAT.md, "Storm pull
             # planner"): the residents' health and the storm groups.
             resident_hp=resident_hp or None,
+            resident_speed=resident_speed or None,
             storm_groups=storm_groups or None,
             allow_launchers=(
                 (not self._auto_combat_build and not bool(self.combat_spell)) or

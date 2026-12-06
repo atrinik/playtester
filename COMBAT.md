@@ -897,8 +897,9 @@ What the server does (atrinik/classic, read in the code):
   speed: orcs about 1.5 tiles a second, goblins about 2, puddings about 1.
   She walks about 7 a second, about 3 at the farm's tick.
 - **Leash.** Each of its moves with her 9 tiles or more away
-  (`MAX_AGGRO_RANGE`) counts, and past 12 (`MAX_AGGRO_TIME`) it drops her:
-  about 8 s for an orc, 12 for a pudding. Losing sight of her does not.
+  (`MAX_AGGRO_RANGE`) counts, and it drops her on the 13th (more than
+  `MAX_AGGRO_TIME`, 12): about 8.5 s for an orc, 13 for a pudding. Losing
+  sight of her does not.
 - **Help calls** (`monster_enemy_signal`). On taking an enemy and on each
   move after, there is a 1 in N chance (by Int: 1 in 9 for orcs). The call
   reaches floor(1.5 × item_power) less the caller's Manhattan distance to
@@ -922,14 +923,24 @@ The rules:
     line up in her cone one a ring, the weakest in front. The nearest two
     take 3 hits a cast and the next two take 2. One spare cast is added
     (`STORM_SPARE_CASTS`).
+  - Each member's authored protection against the cone's element takes its
+    share of the damage (`cone_hit_damage`, `authored_cone_protections`).
   - One orc takes 9 casts (live, a pudding took 9). Two take 9 (10 with the
     spare), and three or four take 12 (13).
+  - After the turn the chasers' health left (their health bars) is costed
+    again every tick, without the spare. A fight she can no longer pay for
+    (heals spent her SP, the cones covered fewer than planned) ends as
+    `budget` and she escapes; so does a cast she can neither pay nor draw
+    for.
   - `storm_group_cap` is the most of one kind, 2 to 4, that her casts pay:
     4 orcs with a full crystal, none without one.
 - **Storm groups** (`FarmCircuitTask._new_child`, `storm_group`). A spawn
   with no clear pull square is pulled with its neighbours from one square.
   - The square is on the spawn's perimeter and inside the clearance radius
-    of 2 to 4 (`PACK_CAST_MAX_PACK`) resident spawns. None of them may be
+    of 2 to 4 (`PACK_CAST_MAX_PACK`) resident spawns, each of which senses
+    her there as the server does (`senses`: within its Euclidean range, no
+    authored wall or door between). A square with one inside its radius
+    that would not sense her there is not used. None of them may be
     ranged, an authored caster, immune to the build's cone (a lava golem to
     Firestorm, `authored_cone_immunities`) or of unknown health. It is
     clear of every other resident, as a lone square is.
@@ -967,15 +978,18 @@ The rules:
     one that has yet to notice her.
   - Her steps keep out of the radius of any other hostile in view and any
     other resident's spawn.
-  - This lasts at most 4 s (`STORM_TAG_SECONDS`), never with another
-    creature beside her, and never to wake an authored caster, an
-    out-of-league kind or one her cone cannot hurt (`storm_immune`).
+  - This lasts at most 4 s for each square (`STORM_TAG_SECONDS`), never
+    with another creature beside her, and never to wake an authored
+    caster, an out-of-league kind or one her cone cannot hurt
+    (`storm_immune`).
   - She tops up her health meanwhile, and while she gathers: no cast
     follows yet (`storm_holding`).
-- **Chasers** (`note_storm_chasers`). One seen within its radius that then
-  leaves its square, stands beside her or is her engaged target chases her.
-  It stays a chaser, and an active threat wherever it is, until it has been
-  9 tiles away or out of view for 12 s (`STORM_CHASER_SECONDS`). One gone
+- **Chasers** (`note_storm_chasers`). One that would sense her (`senses`)
+  and then leaves its square, stands beside her or is her engaged target
+  chases her. It stays a chaser, and an active threat wherever it is, until
+  it has been 9 tiles away or out of view as long as 13 of its chase moves
+  take (`storm_forget`, by its kind's arch speed), never under 15 s
+  (`STORM_CHASER_SECONDS`). One gone
   from view within 5 tiles of her just after "You killed" was killed and is
   forgotten at once; one only hidden (behind a corner) stays.
 - **Gather** (`_storm_gather`). Two or more chasers before her first cast
@@ -1014,7 +1028,8 @@ The rules:
     near). Healing and retreat go on as before.
   - `joined`: more chasers than planned (help calls, a wanderer) that her
     casts do not pay, or more than 4.
-  - `budget`: chasers she cannot pay for, before she turns.
+  - `budget`: chasers she cannot pay for: before she turns, or after it
+    with their health left.
   - `caster`, `out-of-league`: never pulled. The pack rules split these too.
   - `futile`: a chaser her cone cannot hurt, by the content's immunities or
     her own casts (`cone-futile`, `storm_immune`). The pack rules split a
@@ -1024,18 +1039,22 @@ The rules:
   - `stalled`: no cone to cast for 6 s; the usual rules decide.
 
   After `health`, `dry` or `stalled` the usual rules take over at once.
-  After the others she never engages them. The farm retreat steps away from
-  one within 2 tiles; otherwise she flees in a straight line
-  (`storm-pull-flee`), faster than they follow, until the leash drops them.
-  This lasts at most 20 s (`STORM_ABORT_SECONDS`), and she tops up rather
-  than fights on (`cone_pack_hopeless` gives `storm-` and the reason). No
-  new pull starts until nobody chases her.
+  After the others she does not engage them: she flees in a straight line
+  (`storm-pull-flee`), never within 2 tiles of one and away from them
+  before anything else, faster than they follow, until the leash drops
+  them and she has forgotten them, for at most 30 s
+  (`STORM_ABORT_SECONDS`). Only cornered (one beside her, no free square
+  that gains distance) does the farm retreat's breakout fight her way out.
+  Going dry meanwhile does not end it. She tops up rather than fights on
+  (`cone_pack_hopeless` gives `storm-` and the reason), and no new pull
+  starts until nobody chases her.
 
 The tests run against `StormWorld` in `test_bot.py`, a fake that keeps the
 server's rules. Monsters notice her on their own moves by Euclidean sensing
-range, chase at four times arch speed and stop beside her. They give up
-after 12 moves 9 tiles away and call for help with the server's reach. Her
-casts burn by the cone's rings and hits.
+range in sight (walls block it and their steps), chase at four times arch
+speed, stop beside her and swing there. They drop her on the 13th move 9
+tiles away and call for help with the server's reach. Her casts burn by the
+cone's rings and hits.
 
 Expected effect: every spawn at `underground_city_0_0` is pulled, the orc
 pairs and slime groups as well as the lone pudding. In the tests a pair of
@@ -1055,21 +1074,18 @@ Accepted limits, and the rest of the plan:
 - **No doorways or corridors.** She gathers on whatever ground the squares
   give, stepping orthogonally, and walls only stop her steps. Fighting from
   the analyzer's doorway chokepoints comes next.
-- **Noticing is approximate.** It is modelled by the authored radius
-  (Chebyshev, a little wider than the server's range) without line of
-  sight. A member behind a wall counts in the plan and may never come; the
-  4 s wake limit and the 6 s `stalled` rule end the wait. A sleeping member
+- **Sight is the authored map's.** Walls and doors on the ray block it;
+  the server's tiles that block view may differ, and a door opened in game
+  still counts as closed. A member that does not come anyway is ended by
+  the 4 s wake limit and the 6 s `stalled` rule. A sleeping member
   (half range) comes only on a help call, and a monster that wanders into
   her radius and moves counts as a chaser.
-- **The budget errs low on damage, not on her SP.** It leaves out
-  regeneration during the fight, Pow and fire attunement, and assumes a
-  column. But heals beyond the three-heal reserve come from the same SP,
-  and after the turn the budget is checked again only when more join:
-  short of SP she then falls back to the pack rules' low-SP split. A
-  fire-protected resident would make it optimistic; none on today's spots
-  is.
-- **Escapes on small maps.** A straight flee meets walls soon. The farm
-  retreat then steps, and after 20 s the pack rules fight whatever still
+- **The budget errs low on damage.** It leaves out regeneration during
+  the fight, Pow and fire attunement, and assumes a column. Heals beyond
+  the three-heal reserve come from the same SP; the recheck after the turn
+  catches that.
+- **Escapes on small maps.** A straight flee meets walls soon. In a dead
+  end she breaks out, and after 30 s the pack rules fight whatever still
   chases her.
 - **The analyzer still rates one monster a pull.** That belongs to the spot
   model.
