@@ -9714,9 +9714,9 @@ def _analyzer_farm_choice(
     # are skipped only while she farms for XP, never by the cure-funding
     # farm or the money, loot and safety objectives.
     xp_yield = getattr(client.state, "farm_xp_yield", {}) or {}
-    xp_held = {key for key, entry in xp_yield.items()
-               if isinstance(entry, dict) and
-               float(entry.get("until", 0.0) or 0.0) > now}
+    xp_held = {path for entry in xp_yield.values()
+               if isinstance(entry, dict) and float(entry.get("until", 0.0) or 0.0) > now
+               for path in entry.get("maps", ())}
     usable = []
     hazardous = []
     # The safety view's usable spots, read only when the objectives' views
@@ -9739,13 +9739,16 @@ def _analyzer_farm_choice(
     marked = out_of_league_marks(client)
     views = (objectives if funding or "safety" in objectives
              else (*objectives, "safety"))
-    xp_farm = not funding and chosen in FarmCircuitTask.UNDERPERFORMING_OBJECTIVES
+    # By map: any spot sharing a held map (a circuit containing it) is held.
+    xp_farm = (not funding and effective_farm_objective(client.state) in
+               FarmCircuitTask.UNDERPERFORMING_OBJECTIVES)
     for position, objective in enumerate(views):
         extra = position >= len(objectives)
         for rank, spot in enumerate(seam_ranking(client, graph, objective)):
-            if xp_farm and str(spot.get("path")) in xp_held:
-                continue
             legs = analyzer_spot_legs(spot, graph)
+            if (xp_farm and objective != "safety" and
+                    any(path in xp_held for path, _ in legs)):
+                continue
             if (legs and all(float(quarantine.get(path, 0.0) or 0.0) <= now
                              for path, _ in legs) and
                     not any(path in blocked for path, _ in legs) and
@@ -11581,13 +11584,23 @@ class FarmCircuitTask(BotTask):
         self._tier_progress_at = None
         return True
 
-    def _predicted_xp_hour(self, client: AtrinikClient, spot: dict) -> float | None:
-        """The XP rate predicted for her spot with the build she fields: its
-        own encounter run's rating (FarmAnalyzer.spot_ratings), else the
-        ranking's, which rates the operator's every-spot build or her
-        ordinary kit. None without a number."""
+    def _build_there(self, client: AtrinikClient, spot: dict) -> str:
+        """The build she would field on ``spot``: the operator's choice for
+        it or for every spot (builds.EVERY_SPOT), else the one she fields."""
+        choices = getattr(client.state, "build_choices", None) or {}
+        build = choices.get(str(spot.get("path"))) or choices.get(builds.EVERY_SPOT)
+        return build if build in builds.BUILD_NAMES else self._build_name
+
+    def _predicted_xp_hour(self, client: AtrinikClient, spot: dict,
+                           build: str | None = None) -> float | None:
+        """The XP rate predicted for a spot with a build (default: the one
+        she fields): its own encounter run's rating
+        (FarmAnalyzer.spot_ratings), else the ranking's, which rates the
+        operator's every-spot build or her ordinary kit. None without a
+        number."""
         ratings = getattr(getattr(client, "farm_analyzer", None), "spot_ratings", None)
-        own = (ratings(spot) or {}).get(self._build_name) if callable(ratings) else None
+        own = ((ratings(spot) or {}).get(build or self._build_name)
+               if callable(ratings) else None)
         for source in (own or {}, spot):
             value = source.get("xp_hour")
             if (isinstance(value, (int, float)) and not isinstance(value, bool) and
@@ -11600,9 +11613,12 @@ class FarmCircuitTask(BotTask):
         window's seconds and XP, the last live/predicted ratio, how often
         it underperformed in a row (strikes) and its XP quarantine."""
         store = client.state.farm_xp_yield
-        entry = store.get(key)
+        entry = store.pop(key, None)
         if not isinstance(entry, dict):
-            entry = store[key] = {"seconds": 0.0, "exp": 0, "strikes": 0, "until": 0.0}
+            entry = {"seconds": 0.0, "exp": 0, "strikes": 0, "until": 0.0}
+        # The newest record last: the bounded store (client.load_xp_yield)
+        # never evicts the spot she is on.
+        store[key] = entry
         return entry
 
     def _save_xp_yield(self, client: AtrinikClient, force: bool = False) -> None:
@@ -11628,13 +11644,18 @@ class FarmCircuitTask(BotTask):
         if route_death_blocked_maps(client, self.graph, search=False) is None:
             return None, "a route-death verdict is pending"
         entry = self._xp_yield(client, self._yield_key())
-        held = entry.get("until", 0.0)
+        held = (entry.get("until", 0.0), entry.get("maps"))
         entry["until"] = time.time() + self.UNDERPERFORMING_QUARANTINE_SECONDS
+        entry["maps"] = [path for path, _ in self.legs]
         try:
             choice = _analyzer_farm_choice(client, self.graph,
                                            current_legs=tuple(self.legs))
         finally:
-            entry["until"] = held
+            entry["until"] = held[0]
+            if held[1] is None:
+                entry.pop("maps", None)
+            else:
+                entry["maps"] = held[1]
         if choice is None or choice[1] == self.legs:
             return None, "no other spot is usable"
         _objective, legs, other = choice
@@ -11719,13 +11740,17 @@ class FarmCircuitTask(BotTask):
                   f"{ratio:.0%} of the predicted {predicted:,.0f} XP/h")
         other, reason = self._alternative_spot(client)
         if other is not None:
-            other_predicted = self._predicted_xp_hour(client, other)
+            other_predicted = self._predicted_xp_hour(
+                client, other, self._build_there(client, other))
             other_ratio = (client.state.farm_xp_yield.get(str(other.get("path")), {})
                            or {}).get("ratio")
             if not isinstance(other_ratio, (int, float)) or isinstance(other_ratio, bool):
                 other_ratio = ratio
             expected = (other_predicted or 0.0) * other_ratio
-            if expected <= live:
+            if not other_predicted:
+                reason = f"{other.get('name', '?')} has no XP rating"
+                other = None
+            elif expected <= live:
                 reason = (f"{other.get('name', '?')} would likely yield "
                           f"{expected:,.0f} XP/h ({other_predicted or 0:,.0f} predicted "
                           f"x {other_ratio:.0%}), no more than here")
@@ -11742,6 +11767,7 @@ class FarmCircuitTask(BotTask):
         seconds = min(self.UNDERPERFORMING_QUARANTINE_MAX_SECONDS,
                       self.UNDERPERFORMING_QUARANTINE_SECONDS * 2 ** (entry["strikes"] - 1))
         entry["until"] = max(float(entry.get("until", 0.0) or 0.0), time.time() + seconds)
+        entry["maps"] = [path for path, _ in self.legs]
         detail += (f"; leaving for {other.get('name', '?')}, XP quarantine "
                    f"{seconds / 3600:g} h (strike {entry['strikes']})")
         if recorder is not None:

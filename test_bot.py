@@ -22859,9 +22859,12 @@ class FarmAnalyzerTests(unittest.TestCase):
             # The refused spell is dropped and the run retried at once.
             await upgraded._run(profile)
             self.assertEqual(upgraded.status, "ready", upgraded.error)
-            self.assertEqual(upgraded.refused_spells, {"firestorm"})
+            self.assertEqual(set(upgraded.refused_spells), {"firestorm"})
             self.assertIn("--damage-per-attack", upgraded.report["args"])
             self.assertNotIn("--spell", upgraded.command(profile))
+            # Named again once the refusal has aged out.
+            upgraded.refused_spells["firestorm"] -= upgraded.SPELL_REFUSAL_SECONDS
+            self.assertIn("--spell", upgraded.command(profile))
 
         asyncio.run(scenario())
 
@@ -25981,6 +25984,49 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
     def xp_held(self, client, path):
         """The spot's XP quarantine end (0 when none)."""
         return float((client.state.farm_xp_yield.get(path) or {}).get("until", 0.0))
+
+    def test_the_xp_hold_covers_every_spot_sharing_a_held_map(self):
+        from .navigation import _analyzer_farm_choice
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        circuit_spot = analyzer_spot("Trees circuit", [self.TREES, self.UPPER],
+                                     ["evil treant L13"])
+        circuit_spot["xp_hour"] = 2_000_000.0
+        client.farm_analyzer.rankings["xp"].insert(1, circuit_spot)
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertTrue(farm_for(30, 5_000))
+        self.assertEqual(client.state.farm_xp_yield[self.TREES]["maps"], [self.TREES])
+        # The circuit containing Trees is held too: Pocket is next.
+        self.assertTrue(self.records(client)[-1].endswith(
+            "leaving for Pocket, XP quarantine 3 h (strike 1)"), self.records(client))
+        self.assertEqual(_analyzer_farm_choice(client, built_graph())[2]["name"], "Pocket")
+        # The safety view, read when nothing else passes, never applies it.
+        client.farm_analyzer.rankings = {"safety": [circuit_spot]}
+        self.assertEqual(_analyzer_farm_choice(client, built_graph())[2]["name"],
+                         "Trees circuit")
+
+    def test_an_unrated_alternative_is_named_as_such(self):
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit(
+            pocket_xp_hour=None)
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(30, 5_000))
+        self.assertTrue(self.records(client)[-1].endswith(
+            "staying: Pocket has no XP rating"), self.records(client))
+        # Rated with the build she would field there.
+        client.state.build_choices = {self.POCKET: "aoe"}
+        client.farm_analyzer.spot_ratings = lambda spot: {"aoe": {"xp_hour": 3_000_000.0}}
+        self.assertTrue(farm_for(30, 5_000))
+
+    def test_the_bounded_records_keep_the_spot_she_is_on(self):
+        from .client import MAX_XP_YIELD_SPOTS, load_xp_yield
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(5, 5_000))
+        for index in range(MAX_XP_YIELD_SPOTS + 5):
+            client.state.farm_xp_yield[f"/other_{index}"] = {"seconds": 1.0}
+        self.assertFalse(farm_for(1, 5_000))
+        kept = load_xp_yield(client.state.farm_xp_yield)
+        self.assertEqual(len(kept), MAX_XP_YIELD_SPOTS)
+        self.assertEqual(kept[self.TREES]["seconds"], 6 * 60)
 
     def records(self, client):
         return [entry["detail"] for entry in client.decision_history
@@ -44946,10 +44992,15 @@ class BuildPerSpotTests(unittest.TestCase):
         self.assertNotIn("--spell", unknown_args)
         self.assertEqual(value(unknown_args, "--damage-per-attack"), "30")
         self.assertEqual(value(unknown_args, "--mana-reserve"), "12")
-        # Without food she cannot bank it: only its charge counts.
+        # Without food she cannot bank it: only its charge counts, unless
+        # food never drains on her server (hunger.food_obsolete).
         state.stats["food"] = 0
         hungry = build_profile(client, "aoe", "firestorm", base, samples, attacks, table)
         self.assertEqual((hungry.mana_crystal, hungry.crystal_charge), (43, 43))
+        state.food_obsolete = "on"
+        self.assertEqual(build_profile(client, "aoe", "firestorm", base, samples, attacks,
+                                       table).mana_crystal, 100)
+        state.food_obsolete = "off"
         state.stats["food"] = 300
         # An unpaid crystal, or one never examined, adds nothing.
         crystal.flags |= c.ITEM_UNPAID

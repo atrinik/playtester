@@ -3752,5 +3752,8 @@ def load_xp_yield(value) -> dict[str, dict]:
                   "until": number(entry, "until")}
         if "ratio" in entry:
             record["ratio"] = number(entry, "ratio")
+        maps = entry.get("maps")
+        if isinstance(maps, list):
+            record["maps"] = [str(path)[:512] for path in maps[:16] if isinstance(path, str)]
         records[key[:512]] = record
     return records

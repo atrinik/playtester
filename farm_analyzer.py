@@ -871,8 +871,9 @@ def carried_crystal(state) -> tuple[int, int]:
     """Her mana crystal's (capacity, stored mana) once examined, else (0, 0):
     the largest one she carries and has paid for, as tasks.ManaCrystal
     banks and draws (its examine and applies keep them in its extras).
-    Without food she cannot bank it (mana regenerates only with food;
-    ManaCrystal.bank), so its capacity is then only what it holds."""
+    Without food, where food matters (hunger.food_obsolete), she cannot
+    bank it (mana regenerates only with food; bank_mana_crystal), so its
+    capacity is then only what it holds."""
     best = (0, 0)
     for item in state.inventory:
         if item.item_type != c.TYPE_POWER_CRYSTAL or item.flags & c.ITEM_UNPAID:
@@ -884,8 +885,10 @@ def carried_crystal(state) -> tuple[int, int]:
             continue
         if capacity > best[0]:
             best = (capacity, max(0, min(stored, capacity)))
+    from .hunger import food_obsolete
+
     try:
-        fed = int(state.stats.get("food", 1) or 0) > 0
+        fed = int(state.stats.get("food", 1) or 0) > 0 or food_obsolete(state)
     except (TypeError, ValueError):
         fed = True
     return best if fed else (best[1], best[1])
@@ -1265,7 +1268,9 @@ class FarmAnalyzer:
         # Whether the locked analyzer takes the server spell model's flags,
         # logged once; spells it refused are passed by their mean hit only.
         self.spell_model = analyzer_has_spell_model(self.analyzer_root)
-        self.refused_spells: set[str] = set()
+        # Spell -> when the analyzer refused it; named again after
+        # SPELL_REFUSAL_SECONDS (a new lock means a new process anyway).
+        self.refused_spells: dict[str, float] = {}
         log.info("farming analyzer at %s: %s", self.analyzer_root,
                  "server spell model" if self.spell_model else
                  "legacy caster inputs (no server spell model)")
@@ -1337,7 +1342,8 @@ class FarmAnalyzer:
         judged from there alone, as she actually travels. ``styled`` is the
         encounter run (CombatProfile.arguments).
         """
-        if profile.spell in self.refused_spells:
+        refused = self.refused_spells.get(profile.spell)
+        if refused is not None and self.clock() - refused < self.SPELL_REFUSAL_SECONDS:
             profile = dataclasses.replace(profile, spell="")
         bootstrap = (
             "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
@@ -1616,6 +1622,8 @@ class FarmAnalyzer:
         if self.encounter_running:
             self._encounter_task.cancel()
 
+    # How long a spell the analyzer refused is passed by its mean hit only.
+    SPELL_REFUSAL_SECONDS = 6 * 3600.0
     # How long before a cast's commit its own FIRE may be recorded
     # (observe_spells).
     OWN_FIRE_SECONDS = 1.0
@@ -1823,10 +1831,12 @@ class FarmAnalyzer:
             detail = text.strip().splitlines()[-1:] or [""]
             spell = (command[command.index("--spell") + 1]
                      if "--spell" in command else "")
-            if spell and spell in detail[0]:
+            refused = detail[0].strip()
+            if spell and (refused == f"unknown spell: {spell}" or
+                          refused.startswith(f"{spell} hurts only ")):
                 # The analyzer refused the spell (a race-limited cone, say):
                 # never named again; the caller retries with its mean hit.
-                self.refused_spells.add(spell)
+                self.refused_spells[spell] = self.clock()
                 log.warning("farming analyzer refused spell %s: %s", spell, detail[0][:300])
                 raise _SpellRefused(detail[0][:300])
             error = (_OriginRejected if ORIGIN_REJECTED_TEXT in text
