@@ -292,11 +292,34 @@ Getting the crystal and upgrading it:
   her way back to Gandyld's map on a defended leg (the plain dialogue route
   finds no way out of the Outpost) and reports, which completes the part
   and starts "A Stronger Crystal".
+- **Galann's Revenge (`QuestErrandTask`).** From level 30, until the quest
+  is completed, the same detour runs the quest's catalog policy: Galann
+  Strongfist in Brynknot (`world_1_67`) starts it, she kills Torathog
+  (stone giant, level 19) at `old_outpost_0202` (12,20), and Galann gives
+  her the ring of the prayers (mana regeneration +1, poison +8%; content
+  `galann_revenge/quest.xml`), which the equip loop wears where it beats
+  one of her rings. A reconnect afterwards moves the reward into her
+  carried items, as after the opening crystal. It has the trip guards
+  below but no walk-out: a failed trip leaves her where it ended, and
+  autoplay's walk home before farming (`farm_home_first`) takes her out
+  of the Old Outpost. Its time cap follows its route: the crystal trip's
+  30 minutes cover 14 transitions (about 128 s each), and Galann's legs
+  (23 transitions from Brynknot to Torathog and back, counted by the
+  route check) plus 10 for the way from her farm give about 70 minutes.
+  Owner request, 2026-12-06.
+  - **Watch item.** `old_outpost_0202` holds lava golems (level 16,
+    immune to fire, 80% fire attack) and the route runs past them, while
+    she has no fire protection. The quest kill fights with her default
+    farm routine (her weapon: Firestorm would not hurt them). Beyond the
+    route-danger skip (deaths and pack failures on its maps within a
+    week), nothing steers around fire-immune kinds: avoiding them needs
+    the farm's per-kind tactics, which belong to the combat work. Watch
+    the first live trip.
 - **Trip guards.** The trip runs outside the farm circuit, whose death and
   recall handling never sees it. It fails on a death or emergency recall
-  recorded after it started, and after 30 minutes. A failed trip waits a
-  day before it is tried again.
-- **Start gates (all three errands).** None starts while she is
+  recorded after it started, and after 30 minutes (Galann's: sized to its
+  route, above). A failed trip waits a day before it is tried again.
+- **Start gates (all four errands).** None starts while she is
   unprepared (`unprepared_for_trips`) or farms to fund her cure. Each also
   needs a ready recall source (`FarmTask.emergency_recall_candidates`; a
   wand known to be empty is none), however she can heal: live, on
@@ -306,8 +329,9 @@ Getting the crystal and upgrading it:
   where she stands (the road from her farm is the farm's): her savebed to
   Gandyld (opening reward) or to the apartment chest (recovery), from
   `route_death_origin` as the route-death checks use it (an apartment
-  savebed is left by its recorded return), and Gandyld's map to the pool
-  and back (upgrade), along their fewest-transition routes. Without a
+  savebed is left by its recorded return), Gandyld's map to the pool
+  and back (upgrade), and Galann's map to Torathog and back (Galann),
+  along their fewest-transition routes. Without a
   savebed the leg starts where she stands, and that map is left out. A death on any of those maps (post-mortems
   and route events' deaths in transit, not to another player), or a pack
   or out-damaged failure (farm reviews and kit failures) on one of its
@@ -321,7 +345,7 @@ Getting the crystal and upgrading it:
 - **Backoffs survive restarts.** The failure and danger backoffs are
   wall-clock deadlines in her character memory
   (`GameState.mana_crystal_retry_until`, per errand: `start`, `recovery`,
-  `upgrade`), not an in-process timer or the bounded decision history,
+  `upgrade`, `galann`), not an in-process timer or the bounded decision history,
   which a loop's records can fill. A failure recorded only in that
   history before this change no longer backs an errand off; the route
   check still sees its deaths.
@@ -342,7 +366,15 @@ Getting the crystal and upgrading it:
   vault (`old_outpost_a_0204`), behind a locked door. The key is carried by
   King Rhun, level 30, among level 25-30 guards. The well entrance needs an
   orange stone giant key. The task stops after the first upgrade, and the
-  quest policy's vault step is left for a later change.
+  quest policy's vault step is left for a later change. Only King Rhun
+  gives the key: his is in a quest container (`QUEST_TYPE_ITEM_DROP`,
+  server `quest.c`), granted to the player who kills him if she does not
+  carry one; the keys of the lords Relurgh and Chrordir are start
+  equipment, destroyed with them (server `object.c`). The plan: a key leg
+  before the pool, a quest kill of "stone giant king Rhun" on
+  `old_outpost_a_0203` (2,7) until the key is carried, then the dip at
+  (7,17) and the report, under the same gates; first proving that the
+  route planner opens the vault door with the key in her access set.
 
 ## Caster kiting (implemented)
 

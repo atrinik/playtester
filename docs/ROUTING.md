@@ -607,6 +607,40 @@ starvations.
   raises the `loop-stall` warning, with the count, for 15 minutes. A
   suspended process reads as a stall too.
 
+- **A stall names its code (2026-12-06).** The task name was all a stall
+  said. Live on v1.123.0 to v1.126.0 she stalled 1.5 to 2.2 s about once an
+  hour while she idled, with nothing else logged, and 1.1 to 2.9 s in
+  bursts while she farmed (90 in three hours in Hemlock Cave on
+  2026-12-05, some at 4-10 % health). The disk (a 400 KB ledger save,
+  about 6 ms), swap (none) and the dashboard's state requests (about
+  60 ms) were too fast to explain them. Now:
+  - `planner.StallSampler`, a daemon thread, samples the loop thread's
+    Python stack every 0.1 s while the loop is more than 0.25 s past its
+    wake. The stall's record adds the most sampled stack, innermost first
+    ("1.6s late in idle; blocked in copy.py:… deepcopy < navigation.py:…
+    planning_client < … (9/12 samples)"). The warning log adds what each
+    other thread was running, the planner workers first. A Python thread
+    cannot run during one long C call that holds the interpreter lock, so
+    the stack is the one that made the call, sampled when it returns.
+  - `LoopWatchdog` times garbage collection (`gc.callbacks`, a running
+    collection included) and adds "gc 0.4s", before the stack, when a
+    stall held 0.1 s or more of it.
+  - `planner.freeze_startup_heap` (gc.freeze) takes what startup builds
+    out of the collector's full passes: the world graph and the
+    authored-text and gear indexes, about 2.1 million tracked objects. A
+    full collection walks every tracked object. On that heap one took
+    0.38 to 0.41 s on a desktop under Python 3.11, whose collector works
+    as 3.13's (CT 130) does, and CT 130 ran the same collection benchmark
+    1.4 to 1.6 times slower: about 0.6 s of each full pass, before
+    anything she adds while she plays. Python 3.13 runs a full pass when
+    enough new objects have outlived younger ones, which matches the
+    stalls' rhythm: about every two minutes while she farmed and about
+    hourly while she idled. Frozen, the startup heap costs a full pass
+    nothing (0.000 s): the cycle collector never walks it. Reference
+    counting still frees what is released; only a cycle among frozen
+    objects is never reclaimed, and they live as long as the process
+    anyway.
+
 - **A trip's own route plans off the loop too (2026-11-26).** Live after
   #136 the remaining stalls (1.3 to 4.5 s) were each one trip's own
   `_plan` on the loop, failing every hazard tier and then retrying with

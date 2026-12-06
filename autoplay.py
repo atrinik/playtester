@@ -11,13 +11,13 @@ import time
 from . import route_events, self_improvement, storage, unlocks
 from .client import AtrinikClient
 from .catalog_quest_tasks import (CatalogQuestTask, ManaCrystalUpgradeTask,
-                                  POLICIES)
+                                  POLICIES, QuestErrandTask)
 from .navigation import (RECALL_REQUIRED_LEVEL, FarmCircuitTask,
                          NavigateThenTask, RecoveryTask,
                          cure_funding_farm, cure_funding_farm_alerts,
                          cure_funding_farm_home,
                          has_working_recall, heal_restock_alerts, identify_alerts, bag_alerts,
-                         recall_alerts, route_death_origin,
+                         recall_alerts, route_death_origin, spell_goal_alerts,
                          settle_cure_funding_farm,
                          WorldGraph, analyzer_farm_selection,
                          farm_home_first, farm_home_walk,
@@ -52,6 +52,21 @@ class AutoplayTask(BotTask):
     # level 24 (troll elite soldiers): wait until she outlevels them well.
     MANA_CRYSTAL_UPGRADE_LEVEL = 30
     MANA_CRYSTAL_UPGRADE_RETRY = 24 * 60 * 60
+    # Galann's Revenge: Torathog (level 19) hides in the Old Outpost, past
+    # the same level-24 trolls as the crystal's pool, so from the same
+    # level. Its reward, the ring of the prayers (mana regeneration +1,
+    # poison +8%), is worn by the equip loop where it beats a ring she
+    # wears (owner request, 2026-12-06).
+    GALANN_QUEST = "Galann's Revenge"
+    GALANN_LEVEL = MANA_CRYSTAL_UPGRADE_LEVEL
+    GALANN_RETRY = 24 * 60 * 60
+    # Its time cap follows its route: the crystal trip's 30 minutes
+    # (ManaCrystalUpgradeTask.MAX_SECONDS) cover its 14 transitions from
+    # Gandyld to the pool and back, about 128 s each; Galann's legs are
+    # counted (_mana_crystal_errand_maps, 23 from Brynknot to Torathog and
+    # back), plus ERRAND_APPROACH_TRANSITIONS from where she farms.
+    ERRAND_SECONDS_PER_TRANSITION = 128
+    ERRAND_APPROACH_TRANSITIONS = 10
     # A mana-crystal errand is skipped while a map it crosses saw a death,
     # or a pack or out-damaged failure, this recently. A week: her Old
     # Outpost deaths came one to three days apart (2026-11-18, 11-19,
@@ -104,6 +119,9 @@ class AutoplayTask(BotTask):
         # circuit (AutoplayTask.HANDOVER_SECONDS).
         self._handover_since: float | None = None
         self.safety = SafetyPolicy()
+        # Per errand, the transitions its fixed legs took when its route
+        # was last checked (_mana_crystal_errand_maps).
+        self._errand_transitions: dict[str, int] = {}
 
     def _needs_temple_food(self, client: AtrinikClient) -> bool:
         """Starving where nothing else will feed her.
@@ -250,6 +268,10 @@ class AutoplayTask(BotTask):
             detour, start = "recovery", self._start_mana_crystal_recovery
         elif self._needs_mana_crystal_upgrade(client):
             detour, start = "upgrade", self._start_mana_crystal_upgrade
+        elif self._needs_galann(client):
+            # Galann's Revenge, through the same Old Outpost and under the
+            # same recall, route and backoff rules ("galann").
+            detour, start = "galann", self._start_galann
         else:
             return False
         if not self._mana_crystal_recall_ready(client, detour):
@@ -310,6 +332,12 @@ class AutoplayTask(BotTask):
         savebed, an apartment one left by its recorded return; without
         one, where she stands, which is then not fixed."""
         gandyld = ManaCrystalUpgradeTask.GANDYLD_MAP
+        if detour == "galann":
+            # From Galann, to Torathog and back.
+            policy = POLICIES[self.GALANN_QUEST]
+            galann = policy.start.place
+            target = policy.parts["Enemy of the Past"].action.place
+            return [galann.map_path, target.map_path, galann.map_path], None, True
         if detour == "upgrade":
             pool = POLICIES[self.MANA_CRYSTAL_QUEST].parts[
                 ManaCrystalUpgradeTask.PART].action.place
@@ -339,15 +367,19 @@ class AutoplayTask(BotTask):
             access = unlocks.unlock_state(client, self.graph).access
         except Exception:
             access = None
+        transitions = 0
         for source, destination in zip(stops, stops[1:]):
             try:
                 route = self.graph.route(source, destination, access=access,
                                          source_xy=source_xy)
             except (ValueError, KeyError):
                 route = []
+            transitions += len(route)
             maps.update(edge.source for edge in route)
             maps.update(edge.destination for edge in route)
             source_xy = None
+        # Its legs' length sizes a quest errand's time cap (_start_galann).
+        self._errand_transitions[detour] = transitions
         if not fixed and stops[0] not in stops[1:]:
             maps.discard(stops[0])
         maps.discard("")
@@ -495,6 +527,37 @@ class AutoplayTask(BotTask):
             self.MANA_CRYSTAL_UPGRADE_LEVEL and
             not self._mana_crystal_backed_off(client, "upgrade"))
 
+    def _needs_galann(self, client: AtrinikClient) -> bool:
+        """Galann's Revenge, until it is completed: start it with Galann,
+        kill Torathog and take the ring (QuestErrandTask)."""
+        if not getattr(client.state, "quests_loaded", False):
+            return False
+        quest = (getattr(client.state, "quests", None) or {}).get(self.GALANN_QUEST)
+        return bool(
+            (quest is None or quest.status != "completed") and
+            int(client.state.stats.get("level", 0) or 0) >= self.GALANN_LEVEL and
+            not self._mana_crystal_backed_off(client, "galann"))
+
+    def _errand_seconds(self, client: AtrinikClient, detour: str) -> float:
+        """A quest errand's time cap, sized to its route: its legs'
+        transitions (counted by the route check, _mana_crystal_errand_maps)
+        and ERRAND_APPROACH_TRANSITIONS, at ERRAND_SECONDS_PER_TRANSITION;
+        never below the crystal trip's 30 minutes."""
+        if detour not in self._errand_transitions:
+            self._mana_crystal_errand_maps(client, detour)
+        transitions = (self._errand_transitions.get(detour, 0) +
+                       self.ERRAND_APPROACH_TRANSITIONS)
+        return max(float(QuestErrandTask.MAX_SECONDS),
+                   transitions * float(self.ERRAND_SECONDS_PER_TRANSITION))
+
+    async def _start_galann(self, client: AtrinikClient) -> None:
+        await client.clear_actions()
+        await client.set_combat(False)
+        await client.clear_target()
+        await self._set_child(client, "galann-revenge", QuestErrandTask(
+            self.graph, POLICIES[self.GALANN_QUEST],
+            max_seconds=self._errand_seconds(client, "galann")))
+
     async def _start_mana_crystal_upgrade(
             self, client: AtrinikClient) -> None:
         await client.clear_actions()
@@ -570,7 +633,8 @@ class AutoplayTask(BotTask):
         whether she is waiting at her savebed on an alerted blocker (then
         the stuck alert would say nothing new). Also, in any phase, the
         recall note (recall_alerts), the heal-restock note
-        (heal_restock_alerts), the identify note (identify_alerts) and the
+        (heal_restock_alerts), the identify note (identify_alerts), the
+        spell goal's savings (spell_goal_alerts) and the
         readied-bag warning (bag_alerts), none
         of which blocks farming, and while she farms to fund her cure, its
         cure-unfunded warning (cure_funding_farm_alerts).
@@ -581,7 +645,8 @@ class AutoplayTask(BotTask):
         if self.status != TaskStatus.RUNNING:
             return [], False
         recall = (bag_alerts(client) + recall_alerts(client) +
-                  heal_restock_alerts(client) + identify_alerts(client))
+                  heal_restock_alerts(client) + identify_alerts(client) +
+                  spell_goal_alerts(self.graph, client))
         reason = farming_unsafe_reason(client)
         if not reason:
             # Farming to fund the cure: its cure-unfunded warning, critical
@@ -743,6 +808,9 @@ class AutoplayTask(BotTask):
                     self._back_off_mana_crystal(
                         client, "recovery",
                         time.time() + self.MANA_CRYSTAL_RECOVERY_RETRY)
+                elif self.phase == "galann-revenge":
+                    self._back_off_mana_crystal(
+                        client, "galann", time.time() + self.GALANN_RETRY)
                 await self._recover_child_failure(client)
                 return
             completed_phase = self.phase
@@ -754,7 +822,7 @@ class AutoplayTask(BotTask):
             self._retry_at = 0.0
             if completed_phase == "intro-quest":
                 self._intro_complete = True
-            elif completed_phase == "mana-crystal-starter":
+            elif completed_phase in ("mana-crystal-starter", "galann-revenge"):
                 # Interface reward objects are already in the server-side
                 # inventory, but a reconnect is the authoritative replay
                 # barrier which moves them from the transient dialog model
