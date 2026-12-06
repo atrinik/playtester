@@ -15177,11 +15177,8 @@ class FarmCircuitTask(BotTask):
             elif (trip.status == TaskStatus.COMPLETE and
                   getattr(trip, "identify_fetch", False)):
                 # Stored unknown gear is out of the chest: now the smith,
-                # for unknown gear or unknown valuables worth the fee (a
-                # fetch that brought nothing never pays it for a stray
-                # pearl or potion).
-                if (unidentified_gear(client) or valuables_worth_identifying(
-                        client, identify_smith(client)[3], stored=False)[1]):
+                # if she carries anything unknown.
+                if unidentified_gear(client) or self._unidentified_items(client):
                     smith = self._new_mass_identification(client, fetch=False)
                     smith.navigation.essential = trip.navigation.essential
                     self._identification = smith
