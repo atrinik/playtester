@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import hunger
 from .build_info import build_info
-from .planner import LoopWatchdog
+from .planner import LoopWatchdog, freeze_startup_heap
 from .compatibility import (CompatibilityError, configure_cached_bundle,
                             default_cache_root, doctor, install_bundle,
                             load_lock, preflight_lock)
@@ -768,6 +768,11 @@ async def main_async(args: argparse.Namespace) -> None:
         # And the disease names her fight records ignore, now too (never raises).
         from .tasks import disease_names
         disease_names()
+        # What startup built lives as long as she does: keep it out of the
+        # garbage collector's full passes (planner.freeze_startup_heap).
+        logging.getLogger(__name__).info(
+            "froze %d startup objects out of garbage collection",
+            freeze_startup_heap())
         bundle = getattr(args, "bundle", None)
         if bundle is not None:
             client.farm_analyzer = FarmAnalyzer.from_bundle(bundle)
