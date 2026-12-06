@@ -42808,6 +42808,24 @@ class InventoryStorageTests(unittest.TestCase):
         self.assertTrue(circuit._needs_mass_identification(client))
         self.assertFalse(getattr(circuit._new_mass_identification(client),
                                  "identify_fetch", False))
+        client.state.remove_item(36)
+        # Pack and chest are weighed apart: 30 carried pearls (960) and 20
+        # stored (640) buy no fee neither half is worth.
+        client.state.place_item(Item(37, item_type=c.TYPE_PEARL, quality=255,
+                                     quantity=30, name="pearls"), 7)
+        client.state.apartment_storage = [storage.entry(
+            Item(38, item_type=c.TYPE_PEARL, quality=255, quantity=20, name="pearls"),
+            identified=False)]
+        self.assertFalse(circuit._needs_mass_identification(client))
+        self.assertEqual(identify_alerts(client), [])
+        # A failed fetch goes on to the smith only for carried unknowns
+        # worth the fee: the pearls are not.
+        circuit._identification = types.SimpleNamespace(
+            status=TaskStatus.FAILED, error="storage container is not visible",
+            identify_fetch=True, navigation=types.SimpleNamespace(essential=""),
+            tick=AsyncMock())
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(circuit._identification)
 
     def test_recall_wands_keep_one_and_sell_or_store_the_rest(self):
         from .tasks import empty_recall_wand, wand_charges
@@ -43889,6 +43907,8 @@ class BuildPerSpotTests(unittest.TestCase):
         self.assertEqual(spell_goal_reserve(client), reserve + 9_063)
         self.assertEqual(circuit._new_learn_spell(client).task.cash_reserve,
                          reserve + 9_063)
+        # Her valuables keep selling for it too.
+        self.assertEqual(circuit._cash_buffer(client), reserve + 9_063 + 65_000)
         # However old: recall shopping, after the learn errand, may not
         # have quoted again yet.
         client.state.vendor_quotes[RECALL_QUOTE_KEY]["observed_at"] -= 2 * 86400

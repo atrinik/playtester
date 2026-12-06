@@ -8452,18 +8452,28 @@ def unidentified_valuables(client: AtrinikClient) -> list[Item]:
             not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID)]
 
 
-def valuables_identify_payoff(client: AtrinikClient, *,
-                              stored: bool = True) -> tuple[int, int, int]:
-    """What identifying her unknown valuables adds to their sale
-    (tasks.identify_payoff), carried and (with ``stored``) at home, and
-    how many stacks of each there are."""
+def valuables_worth_identifying(client: AtrinikClient, fee: int, *,
+                                stored: bool = True) -> tuple[int, int, int]:
+    """The unknown valuables an identify-all costing ``fee`` pays for, as
+    (what identifying them adds to their sale, tasks.identify_payoff;
+    carried stacks; stored stacks), or (0, 0, 0). The carried ones count
+    when they alone, or the stored ones (with ``stored``) alone, pay more
+    identified than the fee; the stored ones only in the second case,
+    when the trip fetches them first (_new_mass_identification), so a
+    batch split between her pack and her chest never buys a fee neither
+    half is worth."""
     level = int((getattr(client.state, "stats", {}) or {}).get("level", 0) or 0)
     carried = unidentified_valuables(client)
     rows = (storage.stored_unidentified(client.state, storage.GEM_TYPES)
             if stored else [])
-    payoff = (sum(identify_payoff(level, item.item_type, item.quantity)
-                  for item in carried) + stored_valuables_payoff(client, rows))
-    return payoff, len(carried), len(rows)
+    carried_payoff = sum(identify_payoff(level, item.item_type, item.quantity)
+                         for item in carried)
+    stored_payoff = stored_valuables_payoff(client, rows)
+    if stored_payoff >= fee and rows:
+        return carried_payoff + stored_payoff, len(carried), len(rows)
+    if carried_payoff >= fee and carried:
+        return carried_payoff, len(carried), 0
+    return 0, 0, 0
 
 
 def stored_valuables_payoff(client: AtrinikClient,
@@ -8489,7 +8499,7 @@ def identify_fetch_types() -> tuple[int, ...]:
 def identify_alerts(client: AtrinikClient) -> list[dict[str, str]]:
     """The dashboard's identify note: unknown gear, carried or stored at
     her apartment, or unknown valuables worth more identified than the
-    fee (valuables_identify_payoff), while her wallet cannot pay the
+    fee (valuables_worth_identifying), while her wallet cannot pay the
     cheapest smith she can reach plus IDENTIFY_RESERVE. Info only: the
     owner may drop gold on her feet, and she goes once she can pay."""
     if depleted_for_temple(client.state):
@@ -8499,10 +8509,9 @@ def identify_alerts(client: AtrinikClient) -> list[dict[str, str]]:
     carried = len(unidentified_gear(client))
     stored = len(storage.stored_unidentified(client.state, identify_gear_types()))
     name, _, _, cost = identify_smith(client)
-    payoff, carried_valuables, stored_valuables = valuables_identify_payoff(client)
-    if payoff >= cost:
-        carried += carried_valuables
-        stored += stored_valuables
+    _, carried_valuables, stored_valuables = valuables_worth_identifying(client, cost)
+    carried += carried_valuables
+    stored += stored_valuables
     if not carried and not stored:
         return []
     need = cost + IDENTIFY_RESERVE
@@ -12548,14 +12557,14 @@ class FarmCircuitTask(BotTask):
         """Whether her unknown gems, jewels, pearls and nuggets, carried
         and stored (as far as a fetch may take them now), are expected to
         sell for more identified than the identify-all fee
-        (valuables_identify_payoff; owner request, 2026-12-06): one
+        (valuables_worth_identifying; owner request, 2026-12-06): one
         unknown jewel is, a stray pearl is not. The decision is recorded
         (identify-valuables) once she can pay the fee and its reserve, and
         again only when the batch or the fee changes."""
         stored = self.clock() >= self._identify_fetch_retry_at
-        payoff, carried, at_home = valuables_identify_payoff(client, stored=stored)
         fee = identify_smith(client)[3]
-        if payoff < fee or not carried + at_home:
+        payoff, carried, at_home = valuables_worth_identifying(client, fee, stored=stored)
+        if not carried + at_home:
             return False
         noted = (carried, at_home, fee)
         if (getattr(client, "identify_valuables_noted", None) != noted and
@@ -12997,10 +13006,11 @@ class FarmCircuitTask(BotTask):
     def _cash_buffer(self, client: AtrinikClient) -> int:
         """The money her valuables are sold for (owner request,
         2026-12-06): her spending reserve (the depletion cure and her
-        errands' reserves, _spending_reserve) and, while she saves for it,
-        the price of her spell goal (_spell_goal)."""
+        errands' reserves), the recall she was last quoted while none of
+        hers works (spell_goal_reserve), and, while she saves for it, the
+        price of her spell goal (_spell_goal)."""
         goal = self._spell_goal(client)
-        return self._spending_reserve(client) + (goal.price if goal is not None else 0)
+        return spell_goal_reserve(client) + (goal.price if goal is not None else 0)
 
     def _cash_short(self, client: AtrinikClient) -> bool:
         """Whether her wallet, by a known bank balance, is below her cash
@@ -15142,7 +15152,8 @@ class FarmCircuitTask(BotTask):
                 self._identify_fetch_retry_at = (
                     self.clock() + self.failure_backoff(trip.error, 1800.0))
                 self._strict_trip_refused(client, "identify fetch", trip.error)
-                if unidentified_gear(client) or unidentified_valuables(client):
+                if (unidentified_gear(client) or valuables_worth_identifying(
+                        client, identify_smith(client)[3], stored=False)[1]):
                     smith = self._new_mass_identification(client, fetch=False)
                     smith.navigation.essential = trip.navigation.essential
                     self._identification = smith

@@ -554,7 +554,8 @@ consumables. The rest goes to her apartment chest, and some is sold:
   than her own spell, and the farm never fires a device). Recall, heal,
   cure, identify, depletion, recharge and remove curse or damnation items
   stay. While her wallet is below her cash buffer (the depletion cure,
-  her errands' 3,000 copper of reserves and the price of her spell goal),
+  her errands' 3,000 copper of reserves, the recall she was last quoted
+  while none of hers works, and the price of her spell goal),
   she also sells her carried gems, jewels, pearls and nuggets (any shop
   floor pays a fifth of their value) on any junk sale, after the rest
   and only until the buffer is met; the rest stay (none goes into her
@@ -584,9 +585,10 @@ consumables. The rest goes to her apartment chest, and some is sold:
   1 copper for any of them; identified, a fifth of an artifact value
   averaged from the content at a treasure difficulty 10 below her level
   (at 20 and above: gem 102, jewel 3,959, pearl 33, nugget 61 copper). So
-  one unknown jewel is worth Kulgar's fee, a stray pearl is not. Stored
-  unknown valuables count, and are fetched first only when they alone
-  are worth the fee. The smiths: Kulgar (world_8_79, 1,450), John Markor (world_5_58,
+  one unknown jewel is worth Kulgar's fee, a stray pearl is not. Those
+  she carries and those stored at home are weighed apart: stored ones
+  count only when they alone are worth the fee, and are then fetched
+  first. The smiths: Kulgar (world_8_79, 1,450), John Markor (world_5_58,
   2,200) or Conbran Strongfist (world_0_69, 3,200); a smith she cannot
   reach is passed over for 6 hours. Stored unknown gear is taken out of
   the chest first, and the next storage trip puts it back; if that fetch
