@@ -42826,6 +42826,12 @@ class InventoryStorageTests(unittest.TestCase):
             tick=AsyncMock())
         asyncio.run(circuit._tick_running_service(client))
         self.assertIsNone(circuit._identification)
+        # So does a fetch that brought nothing back.
+        circuit._identification = types.SimpleNamespace(
+            status=TaskStatus.COMPLETE, error="", identify_fetch=True,
+            navigation=types.SimpleNamespace(essential=""), tick=AsyncMock())
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(circuit._identification)
 
     def test_recall_wands_keep_one_and_sell_or_store_the_rest(self):
         from .tasks import empty_recall_wand, wand_charges
