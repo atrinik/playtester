@@ -42756,6 +42756,11 @@ class InventoryStorageTests(unittest.TestCase):
                              list(range(10, 18)))
             # Eight of them are a sale of their own.
             self.assertTrue(circuit._needs_junk_sale(client))
+            # A locked one (her protector's from before, or the owner's: they
+            # cannot be told apart) is never sold, but goes home on the next
+            # storage visit, whose deposit unlocks it (DepositItemsTask); a
+            # later visit brings it back for sale.
+            self.assertIn(29, {item.tag for item in circuit._storable_items(client)})
             # Her AoE kit keeps only an area wand not weaker than her cast.
             circuit._build_name = "aoe"
             self.assertFalse(circuit._consumable(client, client.state.items[15]))
