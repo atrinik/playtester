@@ -47,6 +47,7 @@ import gc
 import inspect
 import itertools
 import logging
+import math
 import os
 import queue
 import signal
@@ -374,7 +375,8 @@ class StallSampler:
         self.loop_thread: int | None = None
         self._lock = threading.Lock()
         self._loop_stacks: collections.Counter = collections.Counter()
-        self._others: collections.Counter = collections.Counter()
+        # Per other thread (by name), its sampled innermost frames.
+        self._others: dict[str, collections.Counter] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -406,28 +408,35 @@ class StallSampler:
         frame = frames.get(self.loop_thread)
         stack = stack_summary(frame, self.DEPTH) if frame is not None else ()
         me = threading.get_ident()
-        others = tuple(sorted(
-            f"{thread_names().get(ident, ident)}: {' < '.join(stack_summary(other, 2))}"
-            for ident, other in frames.items()
-            if ident not in (self.loop_thread, me)))
+        names = thread_names()
+        others = [(str(names.get(ident, ident)), " < ".join(stack_summary(other, 2)))
+                  for ident, other in frames.items()
+                  if ident not in (self.loop_thread, me)]
         with self._lock:
             if stack:
                 self._loop_stacks[stack] += 1
-            for entry in others:
-                self._others[entry] += 1
+            for name, where in others:
+                self._others.setdefault(name, collections.Counter())[where] += 1
+
+    # Other threads named in a report: the planner workers first.
+    OTHER_THREADS = 4
 
     def take(self) -> tuple[tuple[str, ...], int, int, list[str]]:
         """The episode since the last take: the loop thread's most sampled
-        stack, its sample count, all loop samples, and the other threads'
-        most sampled frames; the counts start over."""
+        stack, its sample count, all loop samples, and each other thread's
+        most sampled frames ("name: frames", the planner workers first, at
+        most OTHER_THREADS); the counts start over."""
         with self._lock:
             stacks, self._loop_stacks = self._loop_stacks, collections.Counter()
-            others, self._others = self._others, collections.Counter()
+            others, self._others = self._others, {}
+        threads = sorted(others.items(), key=lambda item: (
+            not item[0].startswith("sera-planner"), item[0]))
+        reported = [f"{name}: {counter.most_common(1)[0][0]}"
+                    for name, counter in threads[:self.OTHER_THREADS]]
         if not stacks:
-            return (), 0, 0, [entry for entry, _ in others.most_common(2)]
+            return (), 0, 0, reported
         stack, hits = stacks.most_common(1)[0]
-        return stack, hits, sum(stacks.values()), [
-            entry for entry, _ in others.most_common(2)]
+        return stack, hits, sum(stacks.values()), reported
 
 
 def thread_names() -> dict[int, str]:
@@ -488,23 +497,34 @@ class LoopWatchdog:
         self.stalls = 0
         self.last = 0.0
         self.worst = 0.0
-        # Garbage collection time since the loop last woke (_on_gc).
-        self.gc_seconds = 0.0
-        self._gc_started: float | None = None
+        # (seconds of finished collections, start of the running one or
+        # None): _on_gc is its only writer, one assignment at a time.
+        self._gc_state: tuple[float, float | None] = (0.0, None)
+        # gc_elapsed() at the last wake: a stall's collection time is the
+        # difference.
+        self._gc_seen = 0.0
 
     def _on_gc(self, phase: str, info: dict) -> None:
         """gc.callbacks: time each collection, whichever thread runs it."""
+        total, started = self._gc_state
+        now = time.perf_counter()
         if phase == "start":
-            self._gc_started = time.perf_counter()
-        elif self._gc_started is not None:
-            self.gc_seconds += time.perf_counter() - self._gc_started
-            self._gc_started = None
+            self._gc_state = (total, now)
+        elif started is not None:
+            self._gc_state = (total + now - started, None)
+
+    def gc_elapsed(self) -> float:
+        """Seconds spent collecting so far, a running collection included:
+        the loop can wake before the collecting thread's stop callback."""
+        total, started = self._gc_state
+        return total + (time.perf_counter() - started if started is not None else 0.0)
 
     def observe(self, lag: float) -> bool:
         """Account one measured lag; True when it was a stall."""
         self.last = lag
         self.worst = max(self.worst, lag)
-        gc_seconds, self.gc_seconds = self.gc_seconds, 0.0
+        elapsed = self.gc_elapsed()
+        gc_seconds, self._gc_seen = max(0.0, elapsed - self._gc_seen), elapsed
         stack, hits, samples, others = self.sampler.take()
         if lag <= self.threshold:
             return False
@@ -517,10 +537,11 @@ class LoopWatchdog:
                 running = ""
         detail = f"{lag:.1f}s late" + (f" in {running}" if running else "")
         causes = []
-        if stack:
-            causes.append(f"blocked in {' < '.join(stack)} ({hits}/{samples} samples)")
+        # The collection time first: the cap shortens the stack, not it.
         if gc_seconds >= self.GC_REPORT_SECONDS:
             causes.append(f"gc {gc_seconds:.1f}s")
+        if stack:
+            causes.append(f"blocked in {' < '.join(stack)} ({hits}/{samples} samples)")
         if causes:
             detail = (detail + "; " + "; ".join(causes))[:self.DETAIL_LIMIT]
         log.warning("event loop stalled: %s", detail)
@@ -551,6 +572,8 @@ class LoopWatchdog:
                 # When the loop should wake; the sampler samples past it.
                 self.sampler.beat = started + self.interval
                 await asyncio.sleep(self.interval)
+                # Awake: recording the stall is not part of it.
+                self.sampler.beat = math.inf
                 self.observe(max(0.0, self.clock() - started - self.interval))
         finally:
             if self._on_gc in gc.callbacks:
