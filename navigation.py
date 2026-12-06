@@ -8462,11 +8462,20 @@ def valuables_identify_payoff(client: AtrinikClient, *,
     rows = (storage.stored_unidentified(client.state, storage.GEM_TYPES)
             if stored else [])
     payoff = (sum(identify_payoff(level, item.item_type, item.quantity)
-                  for item in carried) +
-              sum(identify_payoff(level, int(row["type"]),
-                                  int(row.get("quantity", 1) or 1))
-                  for row in rows))
+                  for item in carried) + stored_valuables_payoff(client, rows))
     return payoff, len(carried), len(rows)
+
+
+def stored_valuables_payoff(client: AtrinikClient,
+                            rows: list[dict] | None = None) -> int:
+    """What identifying the unknown valuables stored at her apartment
+    (``rows``, else her index's) adds to their sale."""
+    level = int((getattr(client.state, "stats", {}) or {}).get("level", 0) or 0)
+    if rows is None:
+        rows = storage.stored_unidentified(client.state, storage.GEM_TYPES)
+    return sum(identify_payoff(level, int(row["type"]),
+                               int(row.get("quantity", 1) or 1))
+               for row in rows)
 
 
 def identify_fetch_types() -> tuple[int, ...]:
@@ -8522,14 +8531,19 @@ def spell_goal(graph: "WorldGraph", client: AtrinikClient) -> "SpellOffer | None
 def spell_goal_reserve(client: AtrinikClient) -> int:
     """What buying her spell goal never spends: her spending reserve
     (FarmCircuitTask._spending_reserve) and, while no recall of hers works
-    from RECALL_REQUIRED_LEVEL, the recall she was last quoted
-    (recall_quote): a way out comes before an upgrade."""
+    from RECALL_REQUIRED_LEVEL, the price of the recall she was last
+    quoted (RECALL_QUOTE_KEY), however old: a way out comes before an
+    upgrade, and the learn errand runs before recall shopping, whose
+    next quote may not have come yet."""
     reserve = FarmCircuitTask._spending_reserve(client)
     level = int((getattr(client.state, "stats", {}) or {}).get("level", 0) or 0)
-    quote = recall_quote(client)
-    if (quote is not None and level >= RECALL_REQUIRED_LEVEL and
-            not has_working_recall(client)):
-        reserve += quote[1]
+    if level < RECALL_REQUIRED_LEVEL or has_working_recall(client):
+        return reserve
+    quote = (getattr(client.state, "vendor_quotes", {}) or {}).get(
+        RECALL_QUOTE_KEY) or {}
+    cost = quote.get("unit_cost")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost > 0:
+        reserve += int(cost)
     return reserve
 
 
@@ -12536,14 +12550,16 @@ class FarmCircuitTask(BotTask):
         sell for more identified than the identify-all fee
         (valuables_identify_payoff; owner request, 2026-12-06): one
         unknown jewel is, a stray pearl is not. The decision is recorded
-        once per batch (identify-valuables)."""
+        (identify-valuables) once she can pay the fee and its reserve, and
+        again only when the batch or the fee changes."""
         stored = self.clock() >= self._identify_fetch_retry_at
         payoff, carried, at_home = valuables_identify_payoff(client, stored=stored)
         fee = identify_smith(client)[3]
         if payoff < fee or not carried + at_home:
             return False
         noted = (carried, at_home, fee)
-        if getattr(client, "identify_valuables_noted", None) != noted:
+        if (getattr(client, "identify_valuables_noted", None) != noted and
+                BuyShopUpgradeTask.wallet_value(client) >= fee + IDENTIFY_RESERVE):
             _set_attr(client, "identify_valuables_noted", noted)
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
@@ -12622,10 +12638,17 @@ class FarmCircuitTask(BotTask):
         (``identify_fetch``); the smith follows (_tick_running_service),
         and the next storage trip puts it back."""
         smith = identify_smith(client) if client is not None else IDENTIFY_SMITHS[0]
+        types = identify_gear_types()
+        if client is not None:
+            # Stored unknown valuables come out only when they alone pay
+            # more identified than the fee: a stray stored pearl is no
+            # reason for an apartment leg.
+            if stored_valuables_payoff(client) >= smith[3]:
+                types = identify_fetch_types()
         if (fetch and client is not None and
                 self.clock() >= self._identify_fetch_retry_at and
-                storage.stored_unidentified(client.state, identify_fetch_types())):
-            policy, types = InventoryPolicy(), identify_fetch_types()
+                storage.stored_unidentified(client.state, types)):
+            policy = InventoryPolicy()
             task = NavigateThenTask(
                 self.graph, self.APARTMENT,
                 RetrieveItemsTask(
@@ -15119,7 +15142,7 @@ class FarmCircuitTask(BotTask):
                 self._identify_fetch_retry_at = (
                     self.clock() + self.failure_backoff(trip.error, 1800.0))
                 self._strict_trip_refused(client, "identify fetch", trip.error)
-                if unidentified_gear(client):
+                if unidentified_gear(client) or unidentified_valuables(client):
                     smith = self._new_mass_identification(client, fetch=False)
                     smith.navigation.essential = trip.navigation.essential
                     self._identification = smith

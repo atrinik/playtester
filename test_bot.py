@@ -26906,10 +26906,23 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertGreater(client.state.mana_crystal_retry_until["galann"],
                            time.time() + AutoplayTask.GALANN_RETRY - 60)
         self.assertFalse(autoplay._needs_galann(client))
-        # Completed, it never runs again.
+        # Completed, the ring (an interface reward) is picked up by a
+        # reconnect, and the errand never runs again.
         client.state.mana_crystal_retry_until = {}
+        self.assertTrue(asyncio.run(autoplay._start_mana_crystal_detours(client)))
         client.state.quests[AutoplayTask.GALANN_QUEST] = QuestProgress(
             AutoplayTask.GALANN_QUEST, status="completed")
+        reconnects = []
+
+        async def checkpoint():
+            reconnects.append(autoplay.phase)
+            return True
+
+        client.checkpoint_reconnect = checkpoint
+        autoplay._retry_at = 0.0
+        asyncio.run(autoplay.tick(client))
+        self.assertEqual(reconnects, ["galann-revenge"])
+        self.assertIsNone(autoplay.child)
         self.assertFalse(autoplay._needs_galann(client))
 
     def test_mana_crystal_errand_ignores_farm_fights_on_its_overworld_road(self):
@@ -42752,9 +42765,13 @@ class InventoryStorageTests(unittest.TestCase):
                                      name="pearl"), 7)
         self.assertFalse(circuit._needs_mass_identification(client))
         self.assertEqual(identify_alerts(client), [])
-        # An unknown jewel is: identify-all goes, recorded once.
+        # An unknown jewel is: identify-all goes, recorded once she can pay.
         client.state.place_item(Item(31, item_type=c.TYPE_JEWEL, quality=255,
                                      name="jewel"), 7)
+        client.state.bank_balance = 0
+        self.assertFalse(circuit._needs_mass_identification(client))
+        self.assertEqual(client.actions, [])
+        client.state.bank_balance = 2_450
         self.assertTrue(circuit._needs_mass_identification(client))
         self.assertTrue(circuit._needs_mass_identification(client))
         self.assertEqual([action for action, _ in client.actions], ["identify-valuables"])
@@ -42783,6 +42800,14 @@ class InventoryStorageTests(unittest.TestCase):
         self.assertTrue(fetch.identify_fetch)
         self.assertTrue(fetch.task.predicate(Item(33, item_type=c.TYPE_JEWEL, quality=255)))
         self.assertFalse(fetch.task.predicate(Item(34, item_type=c.TYPE_JEWEL, quality=100)))
+        # A stored pearl alone is no reason for an apartment leg: an
+        # identify-all for carried gear goes straight to the smith.
+        client.state.apartment_storage = [storage.entry(
+            Item(35, item_type=c.TYPE_PEARL, quality=255, name="pearl"), identified=False)]
+        client.state.place_item(Item(36, item_type=c.TYPE_RING, quality=255, name="ring"), 7)
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertFalse(getattr(circuit._new_mass_identification(client),
+                                 "identify_fetch", False))
 
     def test_recall_wands_keep_one_and_sell_or_store_the_rest(self):
         from .tasks import empty_recall_wand, wand_charges
@@ -43864,6 +43889,14 @@ class BuildPerSpotTests(unittest.TestCase):
         self.assertEqual(spell_goal_reserve(client), reserve + 9_063)
         self.assertEqual(circuit._new_learn_spell(client).task.cash_reserve,
                          reserve + 9_063)
+        # However old: recall shopping, after the learn errand, may not
+        # have quoted again yet.
+        client.state.vendor_quotes[RECALL_QUOTE_KEY]["observed_at"] -= 2 * 86400
+        self.assertEqual(spell_goal_reserve(client), reserve + 9_063)
+        # A working recall needs no reserve.
+        client.state.place_item(Item(402, item_type=c.TYPE_ROD, quality=80, condition=80,
+                                     name="rod of word of recall"), 7)
+        self.assertEqual(spell_goal_reserve(client), reserve)
         # Known: no goal, and the buffer drops back to her reserves.
         client.state.place_item(Item(301, item_type=c.TYPE_SPELL, name="firebolt"), 7)
         self.assertIsNone(circuit._spell_goal(client))

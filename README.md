@@ -482,8 +482,9 @@ works towards her spell goal (`builds.SPELL_GOALS`, the owner's goal of
 2026-12-06: firebolt, 6g 50s from Galion in the Wizards' Tower, Wizardry
 20): she saves for it (its price is part of the cash buffer her
 valuables are sold for) and learns it once her Wizardry casts it and she
-can pay it above her reserves, plus the recall she was last quoted while
-no recall of hers works. Until then the dashboard shows `spell-goal`
+can pay it above her reserves, plus the price of the recall she was last
+quoted (however old) while no recall of hers works: the learn errand
+runs before recall shopping. Until then the dashboard shows `spell-goal`
 ("Saving for Firebolt from Galion: needs Wizardry 20 (she has 16) and
 ...", info). Learning it only makes it known: which spell fights a spot
 stays her build's. A build change of gear style makes one apartment trip
@@ -584,7 +585,8 @@ consumables. The rest goes to her apartment chest, and some is sold:
   averaged from the content at a treasure difficulty 10 below her level
   (at 20 and above: gem 102, jewel 3,959, pearl 33, nugget 61 copper). So
   one unknown jewel is worth Kulgar's fee, a stray pearl is not. Stored
-  unknown valuables count and are fetched like stored gear. The smiths: Kulgar (world_8_79, 1,450), John Markor (world_5_58,
+  unknown valuables count, and are fetched first only when they alone
+  are worth the fee. The smiths: Kulgar (world_8_79, 1,450), John Markor (world_5_58,
   2,200) or Conbran Strongfist (world_0_69, 3,200); a smith she cannot
   reach is passed over for 6 hours. Stored unknown gear is taken out of
   the chest first, and the next storage trip puts it back; if that fetch

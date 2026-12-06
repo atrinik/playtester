@@ -299,7 +299,10 @@ Getting the crystal and upgrading it:
   her the ring of the prayers (mana regeneration +1, poison +8%; content
   `galann_revenge/quest.xml`), which the equip loop wears where it beats
   one of her rings. A reconnect afterwards moves the reward into her
-  carried items, as after the opening crystal. Owner request, 2026-12-06.
+  carried items, as after the opening crystal. It has the trip guards
+  below but no walk-out: a failed trip leaves her where it ended, and
+  autoplay's walk home before farming (`farm_home_first`) takes her out
+  of the Old Outpost. Owner request, 2026-12-06.
 - **Trip guards.** The trip runs outside the farm circuit, whose death and
   recall handling never sees it. It fails on a death or emergency recall
   recorded after it started, and after 30 minutes. A failed trip waits a
