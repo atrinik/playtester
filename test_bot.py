@@ -48085,6 +48085,79 @@ class StormPullPlannerTests(unittest.TestCase):
         self.assertEqual(self.records(client, "storm-pull-tag"),
                          ["goal=20,20 step=18,19 chaser=0"])
 
+    def test_three_chasers_hold_to_the_caster_pack_line(self):
+        # Owner decision, 2026-12-06: with three or more near, a fielded
+        # cone caster's flee line is CONE_PACK_FLEE (0.85), not 0.94. A
+        # storm pull of three goes on at 88% and gives way at 84%.
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 23, 22),
+                StormWorld.orc(102, 17, 21))
+        client, task, world = self.farm(*orcs)
+        task.safety.heal_below, task.safety.flee_below = 0.95, 0.80
+        self.assertEqual(task.CONE_PACK_FLEE, 0.85)
+        self.run_world(client, task, world, 6, until=lambda: self.records(
+            client, "storm-pull-gather"))
+        self.assertTrue(self.records(client, "storm-pull-gather")[0]
+                        .startswith("chasers=3 planned=3 need=13 budget=13 "))
+        pack = [(max(abs(x - 8), abs(y - 8)), x, y, obj)
+                for x, y, obj in client.state.map.targets(friendly=False)
+                if max(abs(x - 8), abs(y - 8)) <= 4]
+        self.assertEqual(len(pack), 3)
+        self.assertEqual(task.pack_flee_line(client, pack), 0.85)
+        client.state.stats["hp"] = 326
+        self.run_world(client, task, world, world.DT)
+        self.assertEqual(self.records(client, "storm-pull-abort"), [])
+        self.assertIsNotNone(task._storm)
+        client.state.stats["hp"] = 311
+        self.run_world(client, task, world, world.DT)
+        abort = self.records(client, "storm-pull-abort")
+        self.assertEqual(len(abort), 1)
+        self.assertTrue(abort[0].startswith("reason=health chasers=3 "),
+                        abort)
+
+    def test_she_never_gathers_what_her_cone_cannot_hurt(self):
+        # Lava golems are immune to fire (protect_fire 100): she does not
+        # wait for them to chase her (the wake phase), and the pack rules
+        # split them at once; no pull starts and no cone is cast.
+        golems = (StormWorld.orc(100, 23, 18, name="lava golem"),
+                  StormWorld.orc(101, 17, 22, name="lava golem"))
+        client, task, world = self.farm(*golems)
+        task.aggressive_detection_ranges["lava golem"] = 3
+        self.run_world(client, task, world, 4)
+        self.assertFalse([action for action, _ in client.recorded
+                          if action.startswith("storm-pull")])
+        self.assertTrue(self.records(client, "farm-pack-split")[0].endswith(
+            " reason=futile"))
+        self.assertEqual(world.casts, [])
+        # One her own casts found immune likewise ends a pull.
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 17, 22))
+        client, task, world = self.farm(*orcs)
+        self.run_world(client, task, world, 6, until=lambda: self.records(
+            client, "storm-pull-gather"))
+        task._cone_futile_ids[101] = world.clock[0] + 300
+        self.run_world(client, task, world, world.DT)
+        self.assertTrue(self.records(client, "storm-pull-abort")[0]
+                        .startswith("reason=futile "))
+
+    def test_no_storm_cast_wakes_a_dangerous_bystander(self):
+        # A wall at her back, two orcs coming from the east and an orc
+        # shaman (an authored caster) idle five tiles east: every cone at
+        # the orcs would reach the shaman, so none is cast. Storm casts wake
+        # no bystander at all (best_cone_shot without bystanders), stricter
+        # than the pack rules' refusal of dangerous ones only.
+        orcs = (StormWorld.orc(100, 23, 19), StormWorld.orc(101, 23, 21),
+                StormWorld.orc(102, 25, 20, name="orc shaman", sense=0))
+        client, task, world = self.farm(*orcs)
+        task.map_node.caster_identities.add("orc shaman")
+        for y in range(10, 31):
+            task.map_node.terrain[(19, y)] = 0
+        for y in (19, 21):
+            task.map_node.terrain[(20, y)] = 0
+        self.run_world(client, task, world, 10)
+        self.assertTrue(self.records(client, "storm-pull-gather"))
+        self.assertFalse([cast for cast in world.casts if 102 in cast[2]])
+        self.assertTrue(102 in world.monsters and
+                        not world.monsters[102]["enemy"])
+
     def test_chasers_are_forgotten_as_the_server_drops_them(self):
         from .tasks import MAX_AGGRO_RANGE
 
@@ -48227,6 +48300,16 @@ class StormPullPlannerTests(unittest.TestCase):
                                                members})
                     self.assertNotIn(name, {kind for _, _, kind, _ in
                                             members})
+        # Nor one immune to the build's cone: a lava golem for Firestorm,
+        # but not for Icestorm.
+        golem = NamedSpawn("/camp", 11, 8, "lava golem", ("lava golem",),
+                           aggro_radius=3, max_hp=400)
+        for spell, excluded in (("firestorm", True), ("icestorm", False)):
+            with self.subTest(spell=spell):
+                farm = circuit(*cluster, golem, spell=spell)
+                members = {kind for group in farm.storm_groups.values()
+                           for _, _, kind, _ in group}
+                self.assertEqual("lava golem" not in members, excluded)
         # Nor one of unknown health, which the budget cannot count: the
         # middle goblin is pulled with the west one only.
         farm = circuit(*cluster[:2], dataclasses.replace(cluster[2],

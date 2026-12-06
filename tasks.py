@@ -6459,6 +6459,21 @@ class FarmTask(BotTask):
                     if _same_semantic_identity(kind, semantic)),
                    key=len, default=str(obj.name).casefold())
 
+    def storm_immune(self, client: AtrinikClient, obj) -> bool:
+        """Whether her cone cannot hurt this monster anywhere: the content
+        makes its kind immune to the cone's element
+        (authored_cone_immunities), or her own casts found it immune
+        (_cone_futile_ids, from _settle_cone_effect). A storm pull never
+        gathers one: no cast of hers would kill it."""
+        if self._cone_futile_ids.get(obj.target_id, 0.0) > time.monotonic():
+            return True
+        element = cone_element(self.combat_spell)
+        immunities = authored_cone_immunities()
+        return bool(element) and any(
+            element in immunities.get(name.casefold().strip(), ())
+            for name in (obj.name, map_object_visual_name(client, obj))
+            if name)
+
     def resident_health(self, client: AtrinikClient, obj) -> int:
         """A visible monster's health left: the authored maximum of the
         toughest resident kind that names it (resident_hp; the toughest
@@ -6726,7 +6741,8 @@ class FarmTask(BotTask):
                             storm: StormPull, chasers) -> str:
         """Why the storm pull must stop, or "": more chasers than a pack
         she casts at ("joined"), an authored caster or an out-of-league
-        kind, or chasers her SP and crystal do not pay (storm_need against
+        kind, one her cone cannot hurt ("futile", storm_immune), or chasers
+        her SP and crystal do not pay (storm_need against
         storm_budget): before she turns, whatever their number ("budget",
         or "joined" with more than planned); after it, only once more than
         planned chase her (help calls). More than planned that she can pay
@@ -6739,6 +6755,8 @@ class FarmTask(BotTask):
                 return "caster"
             if self.out_of_league(client, entry[3]):
                 return "out-of-league"
+            if self.storm_immune(client, entry[3]):
+                return "futile"
         joined = count > storm.planned
         if (storm.turned_at or self._last_cone_cast_at > storm.started) and \
                 not joined:
@@ -7105,8 +7123,9 @@ class FarmTask(BotTask):
         Her steps keep 2 tiles from the chaser and out of the radius of
         any other resident. It lasts until two chase her (the gather) or
         STORM_TAG_SECONDS have passed (the usual rules), never with another
-        creature beside her, an authored caster or an out-of-league kind to
-        wake, nor for a group square she can no longer pay for. "Close" is
+        creature beside her, an authored caster, an out-of-league kind or
+        one her cone cannot hurt to wake, nor for a group square she can no
+        longer pay for. "Close" is
         STORM_TAG_TILES, or the widest radius of its members.
         """
         if len(chasers) > 1:
@@ -7126,7 +7145,8 @@ class FarmTask(BotTask):
                if obj.target_id != chaser_id):
             return False
         if any(self.authored_caster(client, obj) or
-               self.out_of_league(client, obj) for obj in waking_objects):
+               self.out_of_league(client, obj) or
+               self.storm_immune(client, obj) for obj in waking_objects):
             # Never wait for those: the pack rules split them.
             return False
         goal = self._storm_goal

@@ -81,7 +81,8 @@ from .tasks import (BankBalanceTask, BankTask, BindSavebedTask, BotTask,
                     usable_recharge_scroll, wand_charges, wand_known_empty, recall_wands,
                     area_caster_identities, tiled_neighbours,
                     MAX_AGGRO_RANGE, safe_square_route,
-                    CONE_SPELL, monster_max_hp)
+                    CONE_SPELL, authored_cone_immunities, cone_element,
+                    monster_max_hp)
 from .terrain import features as terrain_features, tile_directions
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
                     reads_scrolls, sellable_valuables, dead_weight_consumables,
@@ -12202,14 +12203,24 @@ class FarmCircuitTask(BotTask):
                 self.graph._semantic_name(name) in node.caster_identities
                 for name in (spawn.named, *spawn.candidates)))
 
+        element = cone_element(self._build_spell) if storm_pulls else ""
+        immunities = authored_cone_immunities() if element else {}
+
+        def immune_spawn(spawn: NamedSpawn) -> bool:
+            """Whether the content makes this spawn's kind immune to the
+            build's cone (a lava golem to Firestorm)."""
+            return any(element in immunities.get(
+                self.graph._semantic_name(name), ())
+                for name in (spawn.named, *spawn.candidates))
+
         def storm_group(spawn: NamedSpawn):
             """A clustered spawn's storm group: (square, members) or None.
 
             A square on the spawn's perimeter inside the clearance radius
             of 2 to PACK_CAST_MAX_PACK resident squares (the spawn's own
-            included), none of them a ranged attacker, an authored caster
-            or of unknown health, and clear of every other resident as a
-            lone pull square is. The fewest members first (a cluster split
+            included), none of them a ranged attacker, an authored caster,
+            immune to the build's cone or of unknown health, and clear of
+            every other resident as a lone pull square is. The fewest members first (a cluster split
             into small groups), then no member beside the square, then the
             most room from the other residents, then mobility. Members are
             (x, y, kind, maximum health), one per spawn square.
@@ -12225,6 +12236,7 @@ class FarmCircuitTask(BotTask):
                 squares = {(other.x, other.y) for other in inside}
                 if (not 2 <= len(squares) <= FarmTask.PACK_CAST_MAX_PACK or
                         any(other.ranged or caster_spawn(other) or
+                            immune_spawn(other) or
                             other.max_hp <= 0 for other in inside)):
                     continue
                 clearance = min((

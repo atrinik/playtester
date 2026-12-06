@@ -930,8 +930,9 @@ The rules:
   with no clear pull square is pulled with its neighbours from one square.
   - The square is on the spawn's perimeter and inside the clearance radius
     of 2 to 4 (`PACK_CAST_MAX_PACK`) resident spawns. None of them may be
-    ranged, an authored caster or of unknown health. It is clear of every
-    other resident, as a lone square is.
+    ranged, an authored caster, immune to the build's cone (a lava golem to
+    Firestorm, `authored_cone_immunities`) or of unknown health. It is
+    clear of every other resident, as a lone square is.
   - The preference: the fewest members (a cluster split into small groups),
     then no member beside the square, then room from the others, then
     mobility.
@@ -967,8 +968,8 @@ The rules:
   - Her steps keep out of the radius of any other hostile in view and any
     other resident's spawn.
   - This lasts at most 4 s (`STORM_TAG_SECONDS`), never with another
-    creature beside her, and never to wake an authored caster or an
-    out-of-league kind.
+    creature beside her, and never to wake an authored caster, an
+    out-of-league kind or one her cone cannot hurt (`storm_immune`).
   - She tops up her health meanwhile, and while she gathers: no cast
     follows yet (`storm_holding`).
 - **Chasers** (`note_storm_chasers`). One seen within its radius that then
@@ -992,7 +993,9 @@ The rules:
     one cone. After diagonal steps they arrive at right angles, which needs
     two cones.
 - **Turn** (`_storm_turn`, `storm-pull-turn`). She casts when one cone
-  covers every chaser in view at rings 1 and 2, or one is beside her. After
+  covers every chaser in view at rings 1 and 2, or one is beside her. Like
+  every storm cast it wakes no bystander (`best_cone_shot`), and it counts
+  no hits on a fighter the cone cannot hurt (`cone_useless`). After
   6 s (`STORM_GATHER_SECONDS`) she casts the best cone there is, or with
   none the pull ends (`stalled`). The record gives `covered=N/M`, hits,
   ring, aligned, and the gather's seconds and steps.
@@ -1013,6 +1016,9 @@ The rules:
     casts do not pay, or more than 4.
   - `budget`: chasers she cannot pay for, before she turns.
   - `caster`, `out-of-league`: never pulled. The pack rules split these too.
+  - `futile`: a chaser her cone cannot hurt, by the content's immunities or
+    her own casts (`cone-futile`, `storm_immune`). The pack rules split a
+    pack of them too.
   - `dry`: out of SP for a cast with no crystal charge; her dry fallback
     decides.
   - `stalled`: no cone to cast for 6 s; the usual rules decide.
@@ -1039,10 +1045,10 @@ game.
 
 Accepted limits, and the rest of the plan:
 
-- **The pack flee line is unchanged.** It is 0.94 with three or more within
-  4 tiles, so a group of three fights only from 94% health, and an orc's
-  first hit ends the pull (`health`). Pairs (flee line 0.80) are the useful
-  size today. Groups of three and four need an owner decision on that line.
+- **The caster pack line.** With three or more within 4 tiles the flee
+  line is the fielded cone caster's `CONE_PACK_FLEE`, 0.85 (owner decision,
+  2026-12-06; `pack_flee_line`), not 0.94. A group of three fights down to
+  85% before the pull ends (`health`); pairs keep the 0.80 line.
 - **No magic bullet tagging yet.** She wakes a group only by stepping onto
   its square. Tagging one member from range with magic bullet (11 SP, 12
   tiles) would split clusters further and pull from cover.
