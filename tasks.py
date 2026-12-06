@@ -3693,7 +3693,8 @@ class FarmTask(BotTask):
         # when nobody last chased her; an abort (reason, until); the last
         # storm step's direction; the storm group square the patrol heads
         # for, its plan's record, the last patrol record by square and when
-        # she began waking its group; and her cone casts sent.
+        # she began waking its group; whether its last tick held to wake or
+        # gather (storm_holding); and her cone casts sent.
         self._storm: StormPull | None = None
         self._storm_chasers: dict[int, float] = {}
         self._storm_seen: dict[int, tuple[int, int]] = {}
@@ -3706,6 +3707,7 @@ class FarmTask(BotTask):
         self._storm_plan: tuple[tuple[int, int], str] | None = None
         self._storm_notes: dict[tuple[int, int], str] = {}
         self._storm_tag_since = 0.0
+        self._storm_held = False
         self._cone_cast_count = 0
         # Squares she stood on without hostile contact (path, x, y) ->
         # monotonic time: the cleared trail a retreat backs out along.
@@ -6458,11 +6460,14 @@ class FarmTask(BotTask):
                    key=len, default=str(obj.name).casefold())
 
     def resident_health(self, client: AtrinikClient, obj) -> int:
-        """A visible monster's health left: its kind's authored maximum
-        (resident_hp; the toughest resident's for a kind the map does not
-        list) times its health bar."""
-        hp = self.resident_hp.get(self.storm_kind(client, obj),
-                                  max(self.resident_hp.values()))
+        """A visible monster's health left: the authored maximum of the
+        toughest resident kind that names it (resident_hp; the toughest
+        resident's for a kind the map does not list) times its health
+        bar."""
+        semantic = map_object_semantic(client, obj).casefold()
+        hp = max((value for kind, value in self.resident_hp.items()
+                  if _same_semantic_identity(kind, semantic)),
+                 default=max(self.resident_hp.values()))
         share = min(100, int(getattr(obj, "target_hp", 0) or 100))
         return max(1, hp * share // 100)
 
@@ -6534,9 +6539,11 @@ class FarmTask(BotTask):
     def _note_storm_patrol(self, client: AtrinikClient,
                            goal: tuple[int, int], action: str,
                            detail: str) -> None:
-        if self._storm_notes.get(goal) == action:
+        _, marked, reason = detail.rpartition(" reason=")
+        verdict = f"{action} {reason if marked else ''}"
+        if self._storm_notes.get(goal) == verdict:
             return
-        self._storm_notes[goal] = action
+        self._storm_notes[goal] = verdict
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder(action, detail)
@@ -6634,6 +6641,7 @@ class FarmTask(BotTask):
         """
         spell = self.storm_spell(client)
         now = time.monotonic()
+        self._storm_held = False
         if spell is None:
             # Not (or no longer: dry) a cone caster's farm.
             self.storm_pull_abort(client, "dry")
@@ -6652,7 +6660,8 @@ class FarmTask(BotTask):
             if not self._storm_seen:
                 self._storm_tag_since = 0.0
                 return False
-            return await self._storm_tag(client, chasers, now)
+            self._storm_held = await self._storm_tag(client, chasers, now)
+            return self._storm_held
         abort = self._storm_abort
         if abort is not None:
             if abort[0] in self.STORM_HANDBACK_REASONS or now >= abort[1]:
@@ -6665,7 +6674,9 @@ class FarmTask(BotTask):
                 # A fight already under way: the pack rules go on.
                 return False
             if len(chasers) < 2:
-                return await self._storm_tag(client, chasers, now)
+                self._storm_held = await self._storm_tag(
+                    client, chasers, now)
+                return self._storm_held
             storm = self._storm_begin(client, spell, chasers, now)
         reason = self._storm_abort_reason(client, spell, storm, chasers)
         if reason:
@@ -6861,16 +6872,22 @@ class FarmTask(BotTask):
             return await self._storm_turn(client, spell, storm, shot,
                                           chasers, now)
         if late:
-            # Nothing to cast at after the whole gather: the usual rules.
-            self.storm_pull_abort(client, "stalled")
+            # Nothing to cast at after the whole gather: the usual rules,
+            # as a fight (one beside her: no cone wakes nobody) or for good.
+            if adjacent:
+                storm.turned_at = now
+            else:
+                self.storm_pull_abort(client, "stalled")
             return False
         if not adjacent and one_wedge(
                 [(entry[1] - cx, entry[2] - cy) for entry in chasers]):
             # They come at her from one side: let them close.
             self._last_action = now
+            self._storm_held = True
             return True
         if await self._storm_counted_step(client, storm, chasers, fight_ids,
                                           now):
+            self._storm_held = True
             return True
         if shot is not None:
             return await self._storm_turn(client, spell, storm, shot,
@@ -6878,6 +6895,7 @@ class FarmTask(BotTask):
         if adjacent:
             return False
         self._last_action = now
+        self._storm_held = True
         return True
 
     async def _storm_cast(self, client: AtrinikClient, spell: Item,
@@ -6981,18 +6999,9 @@ class FarmTask(BotTask):
         return True
 
     def storm_holding(self) -> bool:
-        """Whether a storm pull is waking or gathering its group (no cast
-        at it yet), when no cast follows at once."""
-        storm = self._storm
-        if storm is not None:
-            return not storm.turned_at and not (
-                self._last_cone_cast_at > storm.started)
-        return bool(
-            self._storm_tag_since and
-            time.monotonic() - self._storm_tag_since <=
-            self.STORM_TAG_SECONDS and
-            not (self._last_cone_cast_at and
-                 self._last_cone_cast_at >= self._storm_quiet_at))
+        """Whether the storm pull's last tick held or stepped to wake or
+        gather its group, so no cast follows at once."""
+        return self._storm_held
 
     def _storm_group_reach(self, group) -> int:
         """How close to a storm group's square she wakes it from: at least

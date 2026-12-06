@@ -47809,6 +47809,11 @@ class StormPullPlannerTests(unittest.TestCase):
         turn = self.records(client, "storm-pull-turn")
         self.assertEqual(len(turn), 1)
         self.assertIn("covered=2/2 hits=6", turn[0])
+        # Its steps count steps sent, not ticks with one still in flight.
+        before = [name for name, _ in client.recorded[:client.recorded.index(
+            ("storm-pull-turn", turn[0]))]]
+        self.assertTrue(turn[0].endswith(
+            f" steps={before.count('storm-pull-step')}"), turn)
         first = world.casts[0][2]
         self.assertEqual(set(first), {100, 101})
         self.assertLessEqual(max(first.values()), 2)
@@ -48047,6 +48052,39 @@ class StormPullPlannerTests(unittest.TestCase):
         self.assertEqual(self.records(client, "storm-pull-tag"),
                          ["goal=20,20 step=17,20 chaser=0"])
 
+    def test_she_wakes_a_group_only_while_she_can_pay_for_it(self):
+        # Close to a group's square with one member noticing her, but with
+        # SP for five casts and no crystal charge (it needs ten): she does
+        # not hold to wake it (a pull there just spent her bar).
+        group = {(21, 20): ((23, 18, "orc", 331), (24, 22, "orc", 331))}
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 24, 22))
+        client, task, world = self.farm(*orcs, groups=group, crystal=None,
+                                        at=(20, 20))
+        task._storm_goal = (21, 20)
+        self.run_world(client, task, world, world.DT)
+        self.assertEqual(self.records(client, "storm-pull-tag"), [])
+        # With the budget she does.
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 24, 22))
+        client, task, world = self.farm(*orcs, groups=group, at=(20, 20))
+        task._storm_goal = (21, 20)
+        self.run_world(client, task, world, world.DT)
+        self.assertEqual(self.records(client, "storm-pull-tag"),
+                         ["goal=21,20 step=21,20 chaser=0"])
+
+    def test_waking_a_group_wakes_no_one_else(self):
+        # On her way to the square (20, 20) the straight step (18, 20) is
+        # inside the radius of an orc wandering at (21, 23), away from any
+        # spawn and not of the group: she steps to (18, 19) instead.
+        group = {(20, 20): ((19, 18, "orc", 331), (22, 21, "orc", 331))}
+        orcs = (StormWorld.orc(100, 19, 18), StormWorld.orc(101, 22, 21),
+                StormWorld.orc(102, 21, 23))
+        client, task, world = self.farm(*orcs, groups=group, at=(17, 20))
+        task.resident_spawns = [(19, 18, 3), (22, 21, 3)]
+        task._storm_goal = (20, 20)
+        self.run_world(client, task, world, world.DT)
+        self.assertEqual(self.records(client, "storm-pull-tag"),
+                         ["goal=20,20 step=18,19 chaser=0"])
+
     def test_chasers_are_forgotten_as_the_server_drops_them(self):
         from .tasks import MAX_AGGRO_RANGE
 
@@ -48224,6 +48262,12 @@ class StormPullPlannerTests(unittest.TestCase):
         kobolds = graph.named_spawns["/shattered_islands/world_5_80_-1"]
         self.assertEqual({(spawn.level, spawn.max_hp) for spawn in kobolds},
                          {(1, 0)})
+        # Nor one whose spawn point is linked by title (a call reaches it
+        # anywhere): Frevia and her fairies, beside fireflies that count.
+        frevia = {(spawn.named, spawn.max_hp) for spawn in
+                  graph.named_spawns["/shattered_islands/world_8_59"]}
+        self.assertEqual(frevia, {("Frevia's Fairy", 0), ("Frevia", 0),
+                                  ("fireflies", 24)})
 
         # Live she farmed one pudding for two hours: seven of the fifteen
         # spawns (the orc and slime clusters) had no pull square.
