@@ -9510,6 +9510,14 @@ def residents_out_of_league(graph: "WorldGraph", paths: Iterable[str],
     return tuple(sorted(kinds))
 
 
+def farm_verdict_passes(spot: dict, ratings_known: bool) -> bool:
+    """Whether the encounter verdict lets autoplay farm a spot outright
+    rather than only as a fallback (_analyzer_farm_choice): the model does
+    not warn about it, and once any rating is known it rated it."""
+    return farm_analyzer_plan.encounter_passes(spot) and (
+        farm_analyzer_plan.encounter_rated(spot) or not ratings_known)
+
+
 def _analyzer_farm_choice(
         client: AtrinikClient, graph: "WorldGraph", *, search: bool = True,
         search_verdict: bool | None = None,
@@ -9666,8 +9674,7 @@ def _analyzer_farm_choice(
         plan.encounter_rated(entry[2]) for entry in (*usable, *spare, *hazardous))
 
     def passes(spot: dict) -> bool:
-        return plan.encounter_passes(spot) and (
-            plan.encounter_rated(spot) or not ratings_known)
+        return farm_verdict_passes(spot, ratings_known)
 
     def fallback_safety(spot: dict) -> float:
         return (plan.encounter_safety(spot) if plan.encounter_rated(spot)
@@ -11477,8 +11484,12 @@ class FarmCircuitTask(BotTask):
             return False
         _objective, legs, other = choice
         current = self._ranked_spot(client) or self.spot or {}
-        if (farm_analyzer_plan.encounter_passes(current) and
-                not farm_analyzer_plan.encounter_passes(other)):
+        ratings_known = (
+            bool(getattr(getattr(client, "farm_analyzer", None), "ratings_known", False)) or
+            farm_analyzer_plan.encounter_rated(current) or
+            farm_analyzer_plan.encounter_rated(other))
+        if (farm_verdict_passes(current, ratings_known) and
+                not farm_verdict_passes(other, ratings_known)):
             return False
         return (kit_hazardous_spot(client, self.spot, self.legs, self.graph) or
                 not kit_hazardous_spot(client, other, legs, self.graph))

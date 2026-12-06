@@ -25869,8 +25869,16 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         recorded = [entry["detail"] for entry in client.decision_history
                     if entry["action"] == "farm-underperforming"]
         self.assertTrue(recorded[-1].endswith("staying: no other spot is usable"))
+        # Nor for an unrated one once ratings are known: the choice only
+        # falls back to it.
+        for key in rated:
+            pocket.pop(key)
+        pocket.pop("encounter_safety")
+        client.farm_analyzer.ratings_known = True
+        self.assertFalse(farm_for(30, 0))
+        self.assertEqual(client.state.farm_zone_quarantine, {})
         # A passing alternative is taken.
-        pocket.update(encounter_safety=0.90)
+        pocket.update(rated, encounter_safety=0.90)
         self.assertTrue(farm_for(30, 0))
         self.assertIn(self.TREES, client.state.farm_zone_quarantine)
 
