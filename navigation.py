@@ -83,7 +83,8 @@ from .tasks import (BankBalanceTask, BankTask, BindSavebedTask, BotTask,
                     MAX_AGGRO_RANGE, safe_square_route)
 from .terrain import features as terrain_features, tile_directions
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
-                    reads_scrolls, cure_sale_valuables)
+                    reads_scrolls, sellable_valuables, dead_weight_consumables,
+                    identify_payoff, weaker_than_her_cast)
 log = logging.getLogger(__name__)
 
 
@@ -8442,20 +8443,59 @@ def unidentified_gear(client: AtrinikClient) -> list[Item]:
             not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID)]
 
 
+def unidentified_valuables(client: AtrinikClient) -> list[Item]:
+    """Unknown gems, jewels, pearls and nuggets she carries: unknown, a
+    shop pays 1 copper for any of them (tasks.identify_payoff)."""
+    policy = InventoryPolicy()
+    return [item for item in client.state.inventory
+            if item.item_type in storage.GEM_TYPES and not policy.identified(item) and
+            not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID)]
+
+
+def valuables_identify_payoff(client: AtrinikClient, *,
+                              stored: bool = True) -> tuple[int, int, int]:
+    """What identifying her unknown valuables adds to their sale
+    (tasks.identify_payoff), carried and (with ``stored``) at home, and
+    how many stacks of each there are."""
+    level = int((getattr(client.state, "stats", {}) or {}).get("level", 0) or 0)
+    carried = unidentified_valuables(client)
+    rows = (storage.stored_unidentified(client.state, storage.GEM_TYPES)
+            if stored else [])
+    payoff = (sum(identify_payoff(level, item.item_type, item.quantity)
+                  for item in carried) +
+              sum(identify_payoff(level, int(row["type"]),
+                                  int(row.get("quantity", 1) or 1))
+                  for row in rows))
+    return payoff, len(carried), len(rows)
+
+
+def identify_fetch_types() -> tuple[int, ...]:
+    """What an identify trip takes out of her chest first: unknown gear
+    (identify_gear_types) and unknown valuables, which identify-all
+    turns from a copper each into their worth (owner request,
+    2026-12-06)."""
+    return (*identify_gear_types(), *storage.GEM_TYPES)
+
+
 def identify_alerts(client: AtrinikClient) -> list[dict[str, str]]:
     """The dashboard's identify note: unknown gear, carried or stored at
-    her apartment, while her wallet cannot pay the cheapest smith she can
-    reach plus IDENTIFY_RESERVE. Info only: the owner may drop gold on
-    her feet, and she goes once she can pay."""
+    her apartment, or unknown valuables worth more identified than the
+    fee (valuables_identify_payoff), while her wallet cannot pay the
+    cheapest smith she can reach plus IDENTIFY_RESERVE. Info only: the
+    owner may drop gold on her feet, and she goes once she can pay."""
     if depleted_for_temple(client.state):
         # The cure comes first (its own alert): no identify-all is bought
         # meanwhile but the cure's batch.
         return []
     carried = len(unidentified_gear(client))
     stored = len(storage.stored_unidentified(client.state, identify_gear_types()))
+    name, _, _, cost = identify_smith(client)
+    payoff, carried_valuables, stored_valuables = valuables_identify_payoff(client)
+    if payoff >= cost:
+        carried += carried_valuables
+        stored += stored_valuables
     if not carried and not stored:
         return []
-    name, _, _, cost = identify_smith(client)
     need = cost + IDENTIFY_RESERVE
     wallet = BuyShopUpgradeTask.wallet_value(client)
     if wallet >= need:
@@ -8465,6 +8505,57 @@ def identify_alerts(client: AtrinikClient) -> list[dict[str, str]]:
                      f"a {format_money(IDENTIFY_RESERVE)} reserve), she has "
                      f"{format_money(wallet)}, for {carried} carried and {stored} stored "
                      "unknown item(s); drop gold to help"}]
+
+
+def spell_goal(graph: "WorldGraph", client: AtrinikClient) -> "SpellOffer | None":
+    """Her spell goal (builds.goal_target) among the spell sellers the
+    graph knows, a spell the learn errand gave up on passed over."""
+    offers = getattr(graph, "spell_offers", None)
+    if offers is None:
+        return None
+    given_up = getattr(client, "learn_errand_failed", None) or {}
+    return builds.goal_target(client.state, [
+        offer for offer in offers()
+        if offer.spell in builds.SPELL_GOALS and offer.spell not in given_up])
+
+
+def spell_goal_reserve(client: AtrinikClient) -> int:
+    """What buying her spell goal never spends: her spending reserve
+    (FarmCircuitTask._spending_reserve) and, while no recall of hers works
+    from RECALL_REQUIRED_LEVEL, the recall she was last quoted
+    (recall_quote): a way out comes before an upgrade."""
+    reserve = FarmCircuitTask._spending_reserve(client)
+    level = int((getattr(client.state, "stats", {}) or {}).get("level", 0) or 0)
+    quote = recall_quote(client)
+    if (quote is not None and level >= RECALL_REQUIRED_LEVEL and
+            not has_working_recall(client)):
+        reserve += quote[1]
+    return reserve
+
+
+def spell_goal_alerts(graph: "WorldGraph", client: AtrinikClient
+                      ) -> list[dict[str, str]]:
+    """The dashboard's savings note for her spell goal (spell_goal) while
+    the learn errand cannot buy it yet: the Wizardry it needs, and what
+    she has saved above spell_goal_reserve. Info only."""
+    goal = spell_goal(graph, client)
+    if goal is None:
+        return []
+    wizardry = builds.skill_level(client.state, "wizardry spells")
+    reserve = spell_goal_reserve(client)
+    spare = max(0, BuyShopUpgradeTask.wallet_value(client) - reserve)
+    needs = []
+    if goal.level > wizardry:
+        needs.append(f"Wizardry {goal.level} (she has {wizardry})")
+    if spare < goal.price:
+        needs.append(f"{format_money(goal.price - spare)} more ("
+                     f"{format_money(spare)} of {format_money(goal.price)} saved "
+                     f"above her {format_money(reserve)} reserves)")
+    if not needs:
+        return []
+    return [{"id": "spell-goal", "level": "info",
+             "text": f"Saving for {goal.spell.title()} from {goal.seller}: needs "
+                     + " and ".join(needs)}]
 
 
 def bag_alerts(client: AtrinikClient) -> list[dict[str, str]]:
@@ -12439,17 +12530,43 @@ class FarmCircuitTask(BotTask):
     # ... or the first unknown piece has waited this long (wall clock).
     IDENTIFY_WAIT_SECONDS = 6 * 3600.0
 
+    def _valuables_worth_identifying(self, client: AtrinikClient) -> bool:
+        """Whether her unknown gems, jewels, pearls and nuggets, carried
+        and stored (as far as a fetch may take them now), are expected to
+        sell for more identified than the identify-all fee
+        (valuables_identify_payoff; owner request, 2026-12-06): one
+        unknown jewel is, a stray pearl is not. The decision is recorded
+        once per batch (identify-valuables)."""
+        stored = self.clock() >= self._identify_fetch_retry_at
+        payoff, carried, at_home = valuables_identify_payoff(client, stored=stored)
+        fee = identify_smith(client)[3]
+        if payoff < fee or not carried + at_home:
+            return False
+        noted = (carried, at_home, fee)
+        if getattr(client, "identify_valuables_noted", None) != noted:
+            _set_attr(client, "identify_valuables_noted", noted)
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder("identify-valuables",
+                         f"{carried} carried and {at_home} stored unknown "
+                         f"valuable(s) expected to add {format_money(payoff)}, "
+                         f"identify-all costs {format_money(fee)}")
+        return True
+
     def _identify_batch_due(self, client: AtrinikClient) -> bool:
         """Whether unknown gear is worth an identify-all now: the fee is
         flat (1,450c or more), so one stray piece waits (owner decision,
         2026-11-26: any unknown gear, without paying the full fee for one
-        common item)."""
+        common item). Unknown valuables go once identified they are
+        expected to pay more than the fee (_valuables_worth_identifying)."""
         now = time.time()
         wallet = BuyShopUpgradeTask.carried_wallet_value(client)
         seen = getattr(client, "identify_wallet_seen", None)
         if seen is not None and wallet - seen >= self.GIFT_COPPER:
             _set_attr(client, "identify_gift_at", now)
         _set_attr(client, "identify_wallet_seen", wallet)
+        if self._valuables_worth_identifying(client):
+            return True
         carried = unidentified_gear(client)
         stored = (storage.stored_unidentified(client.state, identify_gear_types())
                   if self.clock() >= self._identify_fetch_retry_at else [])
@@ -12507,8 +12624,8 @@ class FarmCircuitTask(BotTask):
         smith = identify_smith(client) if client is not None else IDENTIFY_SMITHS[0]
         if (fetch and client is not None and
                 self.clock() >= self._identify_fetch_retry_at and
-                storage.stored_unidentified(client.state, identify_gear_types())):
-            policy, types = InventoryPolicy(), identify_gear_types()
+                storage.stored_unidentified(client.state, identify_fetch_types())):
+            policy, types = InventoryPolicy(), identify_fetch_types()
             task = NavigateThenTask(
                 self.graph, self.APARTMENT,
                 RetrieveItemsTask(
@@ -12567,7 +12684,9 @@ class FarmCircuitTask(BotTask):
     def _consumable(self, client: AtrinikClient, item: Item,
                     build: str | None = None) -> bool:
         """Whether an item is a consumable of a build's kit: ammunition for
-        her launcher (bow), an area-spell wand or rod (AoE caster)."""
+        her launcher (bow), an area-spell wand or rod (AoE caster) not
+        weaker than her own cast (tasks.dead_weight_consumables sells
+        those)."""
         build = build or self._build_name
         name = item.name.casefold()
         if build == "bow" and item.item_type == c.TYPE_ARROW:
@@ -12575,7 +12694,8 @@ class FarmCircuitTask(BotTask):
             words = builds.AMMO_WORDS[found[1]] if found else ("arrow", "bolt", "stone")
             return any(word in name for word in words)
         return (build == "aoe" and item.item_type in (c.TYPE_WAND, c.TYPE_ROD) and
-                any(spell in name for spell in builds.AREA_SPELLS))
+                any(spell in name for spell in builds.AREA_SPELLS) and
+                not weaker_than_her_cast(client, name))
 
     def _end_swap(self, client: AtrinikClient) -> None:
         """After a storage trip: the swap it made is done, failed or not
@@ -12813,12 +12933,14 @@ class FarmCircuitTask(BotTask):
         spare recall wands known empty (one recall wand is kept, and
         recharged: recharge_recall_wand), duplicate plain containers
         (one of each name is kept; only an empty-weight duplicate goes),
-        and, while she is short of the cure, her ordinary gems, jewels,
-        pearls and nuggets (_cure_sale_tags)."""
+        consumables she never uses (tasks.dead_weight_consumables), and,
+        while her wallet is below her cash buffer, her ordinary gems,
+        jewels, pearls and nuggets (_valuable_sale_tags)."""
         policy = InventoryPolicy()
         tags = {item.tag for item in client.state.inventory
                 if item.item_type == c.TYPE_POTION and policy.identified(item) and
                 item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED)}
+        tags.update(item.tag for item in dead_weight_consumables(client))
         tags.update(item.tag for item in self._recall_wands(client)[1:]
                     if wand_known_empty(client, item))
         groups: dict[str, list[Item]] = {}
@@ -12837,21 +12959,38 @@ class FarmCircuitTask(BotTask):
             spare = members[1:]
             tags.update(item.tag for item in spare
                         if float(item.weight or 0) <= lightest + 1e-6)
-        return tags | self._cure_sale_tags(client)
+        return tags | self._valuable_sale_tags(client)
 
-    def _cure_sale_tags(self, client: AtrinikClient) -> set[int]:
-        """While short of the cure: the gems, jewels, pearls and nuggets
-        she may sell for it (tasks.cure_sale_valuables). The sale stops
-        once the cure is affordable (_new_junk_sale), so the rest stay."""
-        if not self._cure_shortfall(client):
+    def _valuable_sale_tags(self, client: AtrinikClient) -> set[int]:
+        """While her wallet is below her cash buffer (_cash_short): the
+        gems, jewels, pearls and nuggets she sells for it
+        (tasks.sellable_valuables), on any junk sale. They go after the
+        rest, and only until the buffer is met (_new_junk_sale), so the
+        rest stay; short of the cure she is always below it."""
+        if not self._cash_short(client):
             return set()
-        return {item.tag for item in cure_sale_valuables(client)}
+        return {item.tag for item in sellable_valuables(client)}
+
+    def _cash_buffer(self, client: AtrinikClient) -> int:
+        """The money her valuables are sold for (owner request,
+        2026-12-06): her spending reserve (the depletion cure and her
+        errands' reserves, _spending_reserve) and, while she saves for it,
+        the price of her spell goal (_spell_goal)."""
+        goal = self._spell_goal(client)
+        return self._spending_reserve(client) + (goal.price if goal is not None else 0)
+
+    def _cash_short(self, client: AtrinikClient) -> bool:
+        """Whether her wallet, by a known bank balance, is below her cash
+        buffer (_cash_buffer)."""
+        return bool(getattr(client.state, "bank_balance_known", False) and
+                    BuyShopUpgradeTask.wallet_value(client) <
+                    self._cash_buffer(client))
 
     def _storable_items(self, client: AtrinikClient, *,
                         keep_unknown: bool = False) -> list[Item]:
-        # The cure shortfall decides what is sold instead (_cure_sale_tags).
+        # The cash buffer decides what is sold instead (_valuable_sale_tags).
         return self._cached(client, ("storable", keep_unknown,
-                                     self._cure_shortfall(client)),
+                                     self._cash_short(client)),
                             lambda: self._find_storable(client, keep_unknown))
 
     def _find_storable(self, client: AtrinikClient, keep_unknown: bool) -> list[Item]:
@@ -12988,14 +13127,14 @@ class FarmCircuitTask(BotTask):
         identified gem (not a valuable-looking one: magical or quality 90
         or more, which stays where storage and cure funding see it) or
         ammo her build does not shoot; never coins or heals, nor a gem
-        she sells for the cure (_cure_sale_tags): the sale never reaches
-        into the bag."""
+        she sells (_valuable_sale_tags): the sale never reaches into the
+        bag."""
         state = client.state
         if not storage.bag_wanted(state, carried=True):
             return None
         policy = InventoryPolicy()
         build = self._build(client)
-        for_sale = self._cure_sale_tags(client)
+        for_sale = self._valuable_sale_tags(client)
         return next((item for item in state.inventory
                      if item.tag != bag.tag and item.tag not in self._bag_fill_tried and
                      item.tag not in for_sale and
@@ -13435,14 +13574,14 @@ class FarmCircuitTask(BotTask):
         def find() -> list[Item]:
             policy = self._sale_policy(client)
             return [item for item in client.state.inventory if policy.junk(item)]
-        # The cure shortfall (bank balance, depletion) is outside the
-        # inventory signature, and decides what _cure_sale_tags adds.
-        return self._cached(client, ("junk", self._cure_shortfall(client)), find)
+        # The cash buffer (bank balance, depletion) is outside the
+        # inventory signature, and decides what _valuable_sale_tags adds.
+        return self._cached(client, ("junk", self._cash_short(client)), find)
 
     def _needs_junk_sale(self, client: AtrinikClient) -> bool:
         """A sale once STORE_BATCH items wait, she carries much, or she is
         short of the cure. On the cure-funding farm, gems sold only for
-        the cure (_cure_sale_tags) do not send her alone until
+        money (_valuable_sale_tags) do not send her alone until
         STORE_BATCH stacks wait: each looted gem would otherwise walk her
         to the shop, past the farm's own spacing of trips home
         (CURE_FUNDING_FARM_HOME_SECONDS). They ride along with any other
@@ -13451,7 +13590,7 @@ class FarmCircuitTask(BotTask):
             return False
         junk = self._identified_junk(client)
         if junk and cure_funding_farm(client):
-            funding = self._cure_sale_tags(client)
+            funding = self._valuable_sale_tags(client)
             if (all(item.tag in funding for item in junk) and
                     len(junk) < self.STORE_BATCH):
                 return False
@@ -13466,10 +13605,10 @@ class FarmCircuitTask(BotTask):
             SellJunkTask(
                 "Brynknot shop floor",
                 self._sale_policy(client),
-                # Valuables sold for the cure go last, and only while it
-                # is still unaffordable.
-                funding_tags=frozenset(self._cure_sale_tags(client)),
-                funded=lambda client: not self._cure_shortfall(client)),
+                # Valuables go last, and only while her wallet is below
+                # her cash buffer.
+                funding_tags=frozenset(self._valuable_sale_tags(client)),
+                funded=lambda client: not self._cash_short(client)),
             destination_xy=(15, 7), combat_approach=True)
         task.navigation.strict_safety = True
         return optional_trip(task)
@@ -14284,15 +14423,39 @@ class FarmCircuitTask(BotTask):
 
     def _learn_offer(self, client: AtrinikClient) -> "SpellOffer | None":
         """The spell her wanted build needs (builds.Choice.wanted) from a
-        known seller, or None."""
+        known seller, else her spell goal once her Wizardry casts it
+        (_castable_goal), or None."""
         choice = self._build_choice
-        if not self._auto_combat_build or choice is None or not choice.wanted:
-            return None
-        # A spell given up (LEARN_ATTEMPTS failed trips) is passed over;
-        # another that fields the build may still be learnt.
-        given_up = getattr(client, "learn_errand_failed", None) or {}
-        return builds.learn_target(choice.wanted, client.state, [
-            offer for offer in self.graph.spell_offers() if offer.spell not in given_up])
+        if self._auto_combat_build and choice is not None and choice.wanted:
+            # A spell given up (LEARN_ATTEMPTS failed trips) is passed over;
+            # another that fields the build may still be learnt.
+            given_up = getattr(client, "learn_errand_failed", None) or {}
+            offer = builds.learn_target(choice.wanted, client.state, [
+                offer for offer in self.graph.spell_offers()
+                if offer.spell not in given_up])
+            if offer is not None:
+                return offer
+        return self._castable_goal(client)
+
+    def _spell_goal(self, client: AtrinikClient) -> "SpellOffer | None":
+        """The spell goal she saves for (spell_goal)."""
+        return spell_goal(self.graph, client)
+
+    def _castable_goal(self, client: AtrinikClient) -> "SpellOffer | None":
+        """Her spell goal once her Wizardry casts it: only then does the
+        errand learn it (the seller would sell it earlier, content
+        Merchant.py, and leave the money idle in a spell she cannot cast)."""
+        goal = self._spell_goal(client)
+        wizardry = builds.skill_level(client.state, "wizardry spells")
+        return goal if goal is not None and goal.level <= wizardry else None
+
+    def _learn_reserve(self, client: AtrinikClient, offer: "SpellOffer") -> int:
+        """What learning ``offer`` never spends: her spending reserve, and
+        for her spell goal also the recall she still has to buy
+        (spell_goal_reserve)."""
+        if offer == self._castable_goal(client):
+            return spell_goal_reserve(client)
+        return self._spending_reserve(client)
 
     # After this many failed trips (route or dialogue, not money) the
     # errand gives up until the operator retries it from the dashboard or
@@ -14300,19 +14463,23 @@ class FarmCircuitTask(BotTask):
     # learn_errand_failures: spell -> count).
     LEARN_ATTEMPTS = 3
 
-    def _spending_reserve(self, client: AtrinikClient) -> int:
+    @classmethod
+    def _spending_reserve(cls, client: AtrinikClient) -> int:
         """What a spell purchase never spends: her cure reserve (the
         depletion service's cost) and the flat reserves her other errands
         keep (heal restock, recall shopping, identify-all)."""
-        return (self._depletion_service_cost(client) + self.HEAL_RESTOCK_RESERVE +
-                self.RECALL_SHOP_RESERVE + IDENTIFY_RESERVE)
+        return (cls._depletion_service_cost(client) + cls.HEAL_RESTOCK_RESERVE +
+                cls.RECALL_SHOP_RESERVE + IDENTIFY_RESERVE)
 
     def _needs_learn_spell(self, client: AtrinikClient) -> bool:
         """The "get this build" errand: learn the spell her wanted build
         needs from its seller once she can pay it from true surplus
         (_spending_reserve). Until then the shortfall is shown on the
         dashboard ("need N for <spell> from <seller>"); the owner can drop
-        gold on her. Given up after LEARN_ATTEMPTS failed trips."""
+        gold on her. Given up after LEARN_ATTEMPTS failed trips. With no
+        build spell to learn, the same errand learns her spell goal once
+        her Wizardry casts it and she can pay it above spell_goal_reserve;
+        the dashboard shows that saving as spell_goal_alerts."""
         retry = _learn_retries(client)
         retried = getattr(client, "learn_errand_retry", None)
         if retried:
@@ -14327,8 +14494,13 @@ class FarmCircuitTask(BotTask):
         if offer is None:
             self._spell_shortfall = ""
             return False
-        reserve = self._spending_reserve(client)
+        reserve = self._learn_reserve(client, offer)
         spare = BuyShopUpgradeTask.wallet_value(client) - reserve
+        if offer.price > spare and offer == self._castable_goal(client):
+            # Saving for her spell goal is no build gap: spell_goal_alerts
+            # shows it.
+            self._spell_shortfall = ""
+            return False
         if offer.price > spare:
             self._spell_shortfall = (
                 f"need {format_money(offer.price)} for {offer.spell.title()} from "
@@ -14353,7 +14525,7 @@ class FarmCircuitTask(BotTask):
         task = NavigateThenTask(
             self.graph, offer.map_path,
             LearnSpellTask(offer.seller, offer.spell,
-                           cash_reserve=self._spending_reserve(client)),
+                           cash_reserve=self._learn_reserve(client, offer)),
             destination_xy=(offer.x, offer.y), combat_approach=True)
         task.navigation.tolerance = 1
         # The route policy of the other optional errands (storage, shops).

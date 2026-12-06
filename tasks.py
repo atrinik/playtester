@@ -1161,54 +1161,151 @@ def obsolete_food(client: AtrinikClient) -> list[Item]:
     return junk
 
 
-def cure_sale_valuables(client: AtrinikClient) -> list[Item]:
-    """Carried gems, jewels, pearls and nuggets she may sell to fund her
-    depletion cure (FarmCircuitTask._sell_tags, only while she is short
-    of it). Nothing else ever sells them: preserve() keeps every gem and
-    any item of quality 90 or more, and no junk pattern names them, so
-    without this the cure-funding farm started with dozens carried
-    ("nothing left to sell"). Every shop floor buys them, at a fifth of
-    their value.
-
-    Only ordinary identified loot: unapplied, paid, not magical, cursed or
-    damned, carried directly (not in a bag). Locked only where her own
-    protector would lock it (InventoryPolicy.should_lock: a single jewel,
-    pearl or nugget of quality 90 or more is locked as preserved); the
-    sale unlocks it (SellJunkTask). The protector already removes every
-    lock should_lock would not place, so a lock is not taken as the
-    owner's. A named item (a capital
-    letter or a possessive, such as the Clearhaven emerald or Silmedsen's
-    potion bottle, both gem-typed quest items), a name with a reserve word
-    and anything a formal quest asks for is kept, as obsolete_food keeps
-    them. Unreadable quest data keeps them all.
-    """
+def _quest_wanted_names() -> frozenset[str] | None:
+    """The item names a formal quest asks for, or None when the quest
+    data is unreadable (warned once): then nothing that could be one is
+    sold."""
     global _quest_catalog_warned
     try:
         from .quests import quest_item_names
     except ImportError as exc:
         if not _quest_catalog_warned:
             _quest_catalog_warned = True
-            log.warning("quest catalog unavailable (%s); keeping carried gems", exc)
-        return []
-    wanted = quest_item_names()
+            log.warning("quest catalog unavailable (%s); keeping carried loot", exc)
+        return None
+    return quest_item_names()
+
+
+def _plain_sale_candidates(client: AtrinikClient) -> list[Item]:
+    """Carried items an ordinary-loot sale may consider (sellable_valuables,
+    dead_weight_consumables): identified, unapplied, paid, neither cursed
+    nor damned, carried directly (not in a bag), and locked only where her
+    own protector would lock it (InventoryPolicy.should_lock: a single
+    jewel, pearl or nugget of quality 90 or more, a magical wand); the
+    sale unlocks it (SellJunkTask). The protector already removes every
+    lock should_lock would not place, so a lock is not taken as the
+    owner's. A named item (a capital letter or a possessive, such as the
+    Clearhaven emerald or Silmedsen's potion bottle, both gem-typed quest
+    items), a name with a reserve word and anything a formal quest asks
+    for is kept, as obsolete_food keeps them. Unreadable quest data keeps
+    them all."""
+    wanted = _quest_wanted_names()
     if wanted is None:
         return []
     policy = InventoryPolicy()
     reserve = policy.reserve_words + JunkPolicy().keep_patterns
-    sold = []
+    found = []
     for item in client.state.inventory:
         name = item.name.casefold()
-        if (item.item_type not in storage.GEM_TYPES or
-                not policy.identified(item) or
+        if (not policy.identified(item) or
                 item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID |
-                              c.ITEM_CURSED | c.ITEM_DAMNED | c.ITEM_MAGICAL) or
+                              c.ITEM_CURSED | c.ITEM_DAMNED) or
                 (item.flags & c.ITEM_LOCKED and not policy.should_lock(item)) or
                 item.name != name or "'" in name or
                 any(word in name for word in reserve) or
                 any(quest_name in name for quest_name in wanted)):
             continue
-        sold.append(item)
-    return sold
+        found.append(item)
+    return found
+
+
+def sellable_valuables(client: AtrinikClient) -> list[Item]:
+    """Carried gems, jewels, pearls and nuggets she may sell while her
+    wallet is below her cash buffer (FarmCircuitTask._valuable_sale_tags:
+    her depletion cure, her errands' reserves and her spell goal). Nothing
+    else ever sells them: preserve() keeps every gem and any item of
+    quality 90 or more, and no junk pattern names them, so without this
+    the cure-funding farm started with dozens carried ("nothing left to
+    sell"). Every shop floor buys them, at a fifth of their value.
+
+    Only ordinary loot (_plain_sale_candidates), never a magical one.
+    """
+    return [item for item in _plain_sale_candidates(client)
+            if item.item_type in storage.GEM_TYPES and
+            not item.flags & c.ITEM_MAGICAL]
+
+
+# What identifying an unknown gem, jewel, pearl or nugget is worth: a shop
+# pays a fifth of the identified value (server shop.c), here averaged over
+# the artifacts the item can become (content arch/artifacts.art, weighted
+# by chance, each allowed from its difficulty: server artifact.c), by
+# treasure difficulty. Unknown, any of them sells for its base value only,
+# 1 copper (UNIDENTIFIED_VALUABLE_PAYOUT).
+VALUABLE_PAYOUTS: tuple[tuple[int, dict[int, int]], ...] = (
+    (20, {c.TYPE_GEM: 102, c.TYPE_JEWEL: 3_959, c.TYPE_PEARL: 33,
+          c.TYPE_NUGGET: 61}),
+    (10, {c.TYPE_GEM: 102, c.TYPE_JEWEL: 371, c.TYPE_PEARL: 17,
+          c.TYPE_NUGGET: 30}),
+    (0, {c.TYPE_GEM: 102, c.TYPE_JEWEL: 104, c.TYPE_PEARL: 8,
+         c.TYPE_NUGGET: 24}),
+)
+UNIDENTIFIED_VALUABLE_PAYOUT = 1
+VALUABLE_DIFFICULTY_MARGIN = 10
+
+
+def identify_payoff(level: int, item_type: int, quantity: int = 1) -> int:
+    """What identifying a stack of unknown valuables adds to its sale: the
+    expected identified payout (VALUABLE_PAYOUTS) less what it fetches
+    unknown; 0 for anything but a gem, jewel, pearl or nugget. The
+    treasure difficulty (a map's: content map headers) is taken as
+    VALUABLE_DIFFICULTY_MARGIN below her level, a conservative stand-in
+    for where she farms: her spots' monsters are near her level, and
+    their maps' difficulty a few below theirs (the Underground City's
+    level 30-38 monsters on difficulty 35, the Burnt Forest's 26-30 on
+    22, Eld Woods' 19-21 on 18)."""
+    difficulty = max(0, int(level or 0) - VALUABLE_DIFFICULTY_MARGIN)
+    payouts = next(table for floor, table in VALUABLE_PAYOUTS
+                   if difficulty >= floor)
+    payout = payouts.get(item_type, 0)
+    if payout <= UNIDENTIFIED_VALUABLE_PAYOUT:
+        return 0
+    return (payout - UNIDENTIFIED_VALUABLE_PAYOUT) * max(1, int(quantity or 1))
+
+
+# Consumables no task of hers uses (owner request, 2026-12-06), sold on her
+# junk sales (FarmCircuitTask._sell_tags). Potions whose effect is a
+# temporary force, gone within about a minute (stat and resistance
+# potions: server types/potion.c), or a thrown spell (firestorm, freezing,
+# the dusts): no task drinks or throws one.
+DEAD_WEIGHT_POTION = re.compile(
+    r"\bof minor (?:strength|dexterity|constitution|intelligence|wisdom|"
+    r"power|charisma)\b|\bresistance\b|\bof (?:firestorm|icestorm|freezing)\b",
+    re.I)
+# A device's or scroll's level, as its identified name shows it.
+_CONSUMABLE_LEVEL = re.compile(r"\(lvl (\d+)\)", re.I)
+
+
+def weaker_than_her_cast(client: AtrinikClient, name: str) -> bool:
+    """Whether a wand, rod or scroll of this identified name casts a
+    damage spell (builds.AREA_SPELLS, SINGLE_SPELLS) at a level below her
+    Wizardry level. It casts at its own level (server types/wand.c: the
+    device is the caster), so it is weaker than her own spell; and the
+    farm casts, it never fires a device or reads a damage scroll."""
+    from . import builds
+    folded = name.casefold()
+    level = _CONSUMABLE_LEVEL.search(folded)
+    return bool(
+        level is not None and
+        int(level.group(1)) < builds.skill_level(client.state, "wizardry spells") and
+        any(re.search(rf"\bof {re.escape(spell)}\b", folded)
+            for spell in builds.AREA_SPELLS + builds.SINGLE_SPELLS))
+
+
+def dead_weight_consumables(client: AtrinikClient) -> list[Item]:
+    """Carried consumables she never uses, sold on her junk sales: the
+    potions DEAD_WEIGHT_POTION names, and wands, rods and scrolls weaker
+    than her own cast (weaker_than_her_cast). Recall, heal, cure,
+    identify, depletion, recharge and remove curse or damnation items
+    never match, nor anything _plain_sale_candidates keeps."""
+    found = []
+    for item in _plain_sale_candidates(client):
+        if item.item_type == c.TYPE_POTION:
+            if DEAD_WEIGHT_POTION.search(item.name):
+                found.append(item)
+        elif (item.item_type in (c.TYPE_WAND, c.TYPE_ROD, c.TYPE_SCROLL) and
+                weaker_than_her_cast(client, item.name)):
+            found.append(item)
+    return found
 
 
 # What the server answers a heal that it ran but that healed nothing
@@ -9679,7 +9776,7 @@ class JunkPolicy:
 class SellJunkTask(BotTask):
     """Sell configured junk by dropping it on an Atrinik shop floor.
 
-    ``funding_tags`` (FarmCircuitTask._cure_sale_tags) are sold after the
+    ``funding_tags`` (FarmCircuitTask._valuable_sale_tags) are sold after the
     rest, and only while ``funded`` says the need is not yet met: once it
     is, the remaining ones stay carried.
     """
