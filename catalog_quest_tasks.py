@@ -603,6 +603,20 @@ class ArrivedTask(BotTask):
         self.complete()
 
 
+def trip_failure(client: AtrinikClient, since: float) -> str:
+    """A death or emergency recall recorded since ``since`` (wall clock),
+    as the failure of an errand that left the farm circuit, whose death
+    and recall handling never sees it; "" when none."""
+    for record in reversed(getattr(client, "decision_history", ())):
+        if not isinstance(record, dict):
+            continue
+        if float(record.get("time", 0.0) or 0.0) < since:
+            break
+        if record.get("action") in ("death", "emergency-recall"):
+            return f"{record['action']} during the trip"
+    return ""
+
+
 class ManaCrystalUpgradeTask(BotTask):
     """Enhance Gandyld's mana crystal in the alchemists' pool, then report.
 
@@ -660,14 +674,7 @@ class ManaCrystalUpgradeTask(BotTask):
                    for part in quest.parts)
 
     def _trip_failure(self, client: AtrinikClient) -> str:
-        for record in reversed(getattr(client, "decision_history", ())):
-            if not isinstance(record, dict):
-                continue
-            if float(record.get("time", 0.0) or 0.0) < self._started_epoch:
-                break
-            if record.get("action") in ("death", "emergency-recall"):
-                return f"{record['action']} during the trip"
-        return ""
+        return trip_failure(client, self._started_epoch)
 
     def _hostile_here(self, client: AtrinikClient) -> bool:
         path = client.state.map.path
@@ -1361,6 +1368,48 @@ class CatalogQuestTask(BotTask):
             policy.action.choices or
             self._choices(npc, action="complete", uid=uid, spec=spec),
         )
+
+
+class QuestErrandTask(CatalogQuestTask):
+    """One optional formal quest run as an autoplay detour (Galann's
+    Revenge: AutoplayTask._needs_galann), from its live quest state.
+
+    The trip leaves the farm circuit, whose death and recall handling
+    never sees it, so like ManaCrystalUpgradeTask it fails itself on a
+    death or emergency recall during the trip (trip_failure) and after
+    ``max_seconds`` (MAX_SECONDS unless autoplay sizes it to the route:
+    AutoplayTask._errand_seconds); autoplay then backs off for a day.
+    Unlike the crystal trip it has no walk-out: autoplay's walk home
+    before farming (farm_home_first) takes her out of a dungeon.
+    """
+
+    MAX_SECONDS = 30 * 60
+
+    def __init__(self, graph: WorldGraph, policy: QuestPolicy,
+                 catalog: dict[str, QuestDefinition] | None = None, *,
+                 max_seconds: float | None = None):
+        super().__init__(graph, policy, catalog)
+        self.max_seconds = float(max_seconds or self.MAX_SECONDS)
+        self._started_at = 0.0
+        self._started_epoch = 0.0
+
+    async def tick(self, client: AtrinikClient) -> None:
+        if self.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
+            return
+        if self.status == TaskStatus.READY:
+            await self.start(client)
+        now = time.monotonic()
+        if not self._started_at:
+            self._started_at = now
+            self._started_epoch = time.time()
+        failure = trip_failure(client, self._started_epoch)
+        if failure:
+            self.fail(failure)
+            return
+        if now - self._started_at > self.max_seconds:
+            self.fail(f"trip took over {self.max_seconds // 60:.0f} minutes")
+            return
+        await super().tick(client)
 
 
 RECOMMENDED_QUEST_ORDER = (

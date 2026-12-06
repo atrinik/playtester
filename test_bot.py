@@ -1,9 +1,13 @@
 import asyncio
 import collections
 import dataclasses
+import gc
 import json
+import math
 import os
 import re
+import sys
+import threading
 import time
 import tempfile
 import types
@@ -1456,6 +1460,7 @@ class ProtocolTests(unittest.TestCase):
                     patch.object(TaskEngine, "run", engine_run), \
                     patch.object(web_server_module.WebControlServer, "serve",
                                  nothing), \
+                    patch.object(cli_module, "freeze_startup_heap", lambda: 0), \
                     self.assertLogs(cli_module.__name__, "WARNING") as logs:
                 asyncio.run(cli_module.main_async(args))
         self.assertIsNone(seen["task"])
@@ -16095,6 +16100,53 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(task.status, TaskStatus.FAILED)
         self.assertIn("30 minutes", task.error)
 
+    def test_a_quest_errand_aborts_on_death_recall_or_overrun(self):
+        from .catalog_quest_tasks import QuestErrandTask
+
+        async def noop(*args, **kwargs):
+            return None
+
+        policy = POLICIES[AutoplayTask.GALANN_QUEST]
+        for action in ("death", "emergency-recall"):
+            client = self._gandyld_client(level=42)
+            client.request_quests = noop
+            client.decision_history = [
+                {"time": time.time() - 60, "action": "death"}]
+            task = QuestErrandTask(built_graph(), policy)
+            asyncio.run(task.tick(client))
+            # An older death does not count; the start dialogue is next.
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            self.assertIsInstance(task.child, DialogAtTask)
+            client.decision_history.append(
+                {"time": time.time() + 1, "action": action})
+            asyncio.run(task.tick(client))
+            self.assertEqual(task.status, TaskStatus.FAILED)
+            self.assertIn(action, task.error)
+        client = self._gandyld_client(level=42)
+        client.request_quests = noop
+        task = QuestErrandTask(built_graph(), policy)
+        asyncio.run(task.tick(client))
+        task._started_at -= task.MAX_SECONDS + 1
+        asyncio.run(task.tick(client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertIn("30 minutes", task.error)
+
+    def test_galann_revenge_dialogue_starts_and_reports_the_kill(self):
+        # Galann's need_start pages (content galann_revenge/quest.xml):
+        # tellmore, tellgiant, then lookfor, which starts the kill; the
+        # need_complete page's takencare completes it with the ring.
+        definition = load_catalog()[AutoplayTask.GALANN_QUEST]
+        policy = POLICIES[AutoplayTask.GALANN_QUEST]
+        start = dialogue_choices(definition, policy.start.npc, action="start",
+                                 uid="kill_torathog")
+        self.assertTrue(start)
+        self.assertTrue(any("lookfor" in choice for choice in start))
+        complete = dialogue_choices(definition, policy.start.npc, action="complete",
+                                    uid="kill_torathog")
+        self.assertTrue(any("takencare" in choice for choice in complete))
+        kill = policy.parts["Enemy of the Past"].action
+        self.assertEqual((kill.kind, kill.target), ("kill", "Torathog"))
+
     def test_gandyld_report_routes_back_out_of_the_old_outpost(self):
         graph = built_graph()
         client = type("Client", (), {})()
@@ -26254,7 +26306,9 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             EscapingDesertedIslandTask.QUEST: QuestProgress(
                 EscapingDesertedIslandTask.QUEST, status="completed"),
             AutoplayTask.MANA_CRYSTAL_QUEST: QuestProgress(
-                AutoplayTask.MANA_CRYSTAL_QUEST, status="completed")}
+                AutoplayTask.MANA_CRYSTAL_QUEST, status="completed"),
+            AutoplayTask.GALANN_QUEST: QuestProgress(
+                AutoplayTask.GALANN_QUEST, status="completed")}
         self.moves = []
 
         async def send(packet):
@@ -27179,6 +27233,9 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.quests[AutoplayTask.MANA_CRYSTAL_QUEST] = QuestProgress(
             AutoplayTask.MANA_CRYSTAL_QUEST, status="incomplete",
             parts=[QuestPartProgress("A Better Crystal", status="active")])
+        # Galann's Revenge (the next Old Outpost errand) is done.
+        client.state.quests[AutoplayTask.GALANN_QUEST] = QuestProgress(
+            AutoplayTask.GALANN_QUEST, status="completed", parts=[])
         client.state.place_item(Item(
             90, item_type=c.TYPE_POWER_CRYSTAL, quality=100,
             name="Gandyld's Mana Crystal"), client.state.player_tag)
@@ -27251,6 +27308,78 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(asyncio.run(
             autoplay._start_mana_crystal_detours(client)))
         self.assertEqual(started, ["mana-crystal-upgrade"])
+
+    def test_galann_revenge_is_an_outpost_errand_under_the_same_gates(self):
+        # Owner request, 2026-12-06: the ring of the prayers (mana
+        # regeneration +1, poison +8%) from Galann's Revenge, whose
+        # Torathog waits in the same Old Outpost as the crystal's pool.
+        from .catalog_quest_tasks import QuestErrandTask
+        client, _ = self.client(level=29)
+        del client.state.quests[AutoplayTask.GALANN_QUEST]
+        autoplay = AutoplayTask(built_graph(), target_level=115)
+        self.assertFalse(autoplay._needs_galann(client))
+        client.state.stats["level"] = 42
+        self.assertTrue(autoplay._needs_galann(client))
+        # Its legs: from Galann in Brynknot to Torathog and back.
+        brynknot = "/shattered_islands/world_1_67"
+        self.assertEqual(autoplay._mana_crystal_legs(client, "galann"),
+                         ([brynknot, self.OUTPOST, brynknot], None, True))
+        self.assertIn(self.OUTPOST, autoplay._mana_crystal_errand_maps(client, "galann"))
+        # A recent death in the Old Outpost skips it for a week, persisted.
+        died = time.time() - 86400
+        client.post_mortems = [{"time": died, "map": self.OUTPOST, "cause": "out-damaged",
+                                "attackers": {"lava golem": 2}}]
+        self.assertFalse(asyncio.run(autoplay._start_mana_crystal_detours(client)))
+        self.assertAlmostEqual(client.state.mana_crystal_retry_until["galann"],
+                               died + AutoplayTask.MANA_CRYSTAL_DANGER_SECONDS, places=3)
+        self.assertFalse(autoplay._needs_galann(client))
+        client.state.mana_crystal_retry_until = {}
+        client.post_mortems = []
+        # Without a ready recall it waits.
+        rod = client.state.items[76]
+        client.state.remove_item(76)
+        self.assertFalse(asyncio.run(autoplay._start_mana_crystal_detours(client)))
+        self.assertIn("mana-crystal-wait", self.actions(client))
+        client.state.place_item(rod, client.state.player_tag)
+        # Then the quest runs as its own phase.
+        self.assertTrue(asyncio.run(autoplay._start_mana_crystal_detours(client)))
+        self.assertEqual(autoplay.phase, "galann-revenge")
+        self.assertIsInstance(autoplay.child, QuestErrandTask)
+        self.assertEqual(autoplay.child.policy.name, AutoplayTask.GALANN_QUEST)
+        # Its time cap follows its route: the legs' transitions (counted by
+        # the route check) and the way from her farm, at the crystal
+        # trip's pace.
+        legs = autoplay._errand_transitions["galann"]
+        self.assertGreaterEqual(legs, 20)
+        self.assertEqual(autoplay.child.max_seconds,
+                         (legs + AutoplayTask.ERRAND_APPROACH_TRANSITIONS) *
+                         AutoplayTask.ERRAND_SECONDS_PER_TRANSITION)
+        self.assertGreater(autoplay.child.max_seconds, 60 * 60)
+        # A failed trip waits a day, persisted.
+        autoplay.child.fail("death during the trip")
+        asyncio.run(autoplay.tick(client))
+        self.assertIsNone(autoplay.child)
+        self.assertGreater(client.state.mana_crystal_retry_until["galann"],
+                           time.time() + AutoplayTask.GALANN_RETRY - 60)
+        self.assertFalse(autoplay._needs_galann(client))
+        # Completed, the ring (an interface reward) is picked up by a
+        # reconnect, and the errand never runs again.
+        client.state.mana_crystal_retry_until = {}
+        self.assertTrue(asyncio.run(autoplay._start_mana_crystal_detours(client)))
+        client.state.quests[AutoplayTask.GALANN_QUEST] = QuestProgress(
+            AutoplayTask.GALANN_QUEST, status="completed")
+        reconnects = []
+
+        async def checkpoint():
+            reconnects.append(autoplay.phase)
+            return True
+
+        client.checkpoint_reconnect = checkpoint
+        autoplay._retry_at = 0.0
+        asyncio.run(autoplay.tick(client))
+        self.assertEqual(reconnects, ["galann-revenge"])
+        self.assertIsNone(autoplay.child)
+        self.assertFalse(autoplay._needs_galann(client))
 
     def test_mana_crystal_errand_ignores_farm_fights_on_its_overworld_road(self):
         # Review: from her farm, the road to Gandyld crosses farm maps whose
@@ -42549,9 +42678,13 @@ class PlanningOffLoopTests(unittest.TestCase):
         from . import alerts
         from .planner import LoopWatchdog
 
+        from .planner import StallSampler
+
         client = self.client()
         watchdog = LoopWatchdog(client, describe=lambda: "autoplay:level-115",
-                                interval=0.02, threshold=0.15)
+                                interval=0.02, threshold=0.15,
+                                sampler=StallSampler(late=0.05, period=0.01))
+        gc_callbacks = list(gc.callbacks)
 
         async def stall():
             watching = asyncio.create_task(watchdog.run())
@@ -42559,6 +42692,7 @@ class PlanningOffLoopTests(unittest.TestCase):
             time.sleep(0.3)  # a planner holding the loop
             await asyncio.sleep(0.05)
             watching.cancel()
+            await asyncio.sleep(0)
 
         with self.assertLogs("atrinik_bot.planner", "WARNING"):
             asyncio.run(stall())
@@ -42568,8 +42702,15 @@ class PlanningOffLoopTests(unittest.TestCase):
         stalls = [record["detail"] for record in client.decision_history
                   if record["action"] == "event-loop-stall"]
         self.assertEqual(len(stalls), watchdog.stalls)
-        self.assertTrue(any(re.fullmatch(r"\d+\.\ds late in autoplay:level-115", detail)
+        self.assertTrue(any(re.fullmatch(r"\d+\.\ds late in autoplay:level-115(; .*)?", detail)
                             for detail in stalls), stalls)
+        # It names the code that held the loop: this test's coroutine.
+        self.assertTrue(any(re.search(
+            r"; blocked in test_bot\.py:\d+ stall .*\(\d+/\d+ samples\)", detail)
+            for detail in stalls), stalls)
+        # Cancelled, it leaves no garbage-collection hook and stops sampling.
+        self.assertEqual(gc.callbacks, gc_callbacks)
+        self.assertTrue(watchdog.sampler._stop.is_set())
         # The dashboard alerts it for a while.
         found = alerts.active(client.state, client.decision_history, alerts.ProgressWatch(),
                               autoplay_started_at=None)
@@ -42578,6 +42719,203 @@ class PlanningOffLoopTests(unittest.TestCase):
                               autoplay_started_at=None,
                               now=time.time() + alerts.LOOP_STALL_ALERT_SECONDS + 1)
         self.assertEqual(later, [])
+
+    def test_a_stall_reports_its_garbage_collection_time(self):
+        from .planner import LoopWatchdog
+
+        client = self.client()
+        watchdog = LoopWatchdog(client, describe=lambda: "idle", threshold=1.0)
+        watchdog._gc_state = (0.4, None)
+        with self.assertLogs("atrinik_bot.planner", "WARNING"):
+            self.assertTrue(watchdog.observe(1.6))
+        self.assertEqual(client.decision_history[-1]["detail"],
+                         "1.6s late in idle; gc 0.4s")
+        # Collection time is the stall's own: the next wake counts only
+        # what came since, and a short one is not mentioned.
+        watchdog._gc_state = (0.45, None)
+        with self.assertLogs("atrinik_bot.planner", "WARNING"):
+            self.assertTrue(watchdog.observe(1.2))
+        self.assertEqual(client.decision_history[-1]["detail"], "1.2s late in idle")
+        # A lag under the threshold reports nothing and drops what it saw.
+        watchdog._gc_state = (0.75, None)
+        self.assertFalse(watchdog.observe(0.4))
+        with self.assertLogs("atrinik_bot.planner", "WARNING"):
+            self.assertTrue(watchdog.observe(1.1))
+        self.assertEqual(client.decision_history[-1]["detail"], "1.1s late in idle")
+
+    def test_a_running_collection_counts_once(self):
+        """The loop can wake before the collecting thread's stop callback:
+        the running collection counts, and its stop adds only the rest."""
+        from .planner import LoopWatchdog
+
+        client = self.client()
+        watchdog = LoopWatchdog(client, describe=lambda: "idle", threshold=1.0)
+        started = time.perf_counter() - 0.5
+        watchdog._gc_state = (0.0, started)
+        with self.assertLogs("atrinik_bot.planner", "WARNING"):
+            self.assertTrue(watchdog.observe(1.3))
+        self.assertRegex(client.decision_history[-1]["detail"], r"; gc 0\.[5-9]s$")
+        watchdog._gc_state = (time.perf_counter() - started, None)  # its stop
+        with self.assertLogs("atrinik_bot.planner", "WARNING"):
+            self.assertTrue(watchdog.observe(1.2))
+        self.assertEqual(client.decision_history[-1]["detail"], "1.2s late in idle")
+
+    def test_the_collection_time_survives_the_detail_cap(self):
+        from .planner import LoopWatchdog, StallSampler
+
+        client = self.client()
+        sampler = StallSampler()
+        long_stack = tuple(f"navigation.py:{index} {'a_long_function_name' * 3}"
+                           for index in range(7))
+        sampler.take = lambda: (long_stack, 3, 4, [])
+        watchdog = LoopWatchdog(client, describe=lambda: "autoplay:level-115 > " + "x" * 80,
+                                threshold=1.0, sampler=sampler)
+        watchdog._gc_state = (0.6, None)
+        with self.assertLogs("atrinik_bot.planner", "WARNING"):
+            watchdog.observe(1.5)
+        detail = client.decision_history[-1]["detail"]
+        self.assertLessEqual(len(detail), LoopWatchdog.DETAIL_LIMIT)
+        self.assertIn("; gc 0.6s; blocked in navigation.py:0 ", detail)
+
+    def test_recording_a_stall_is_not_sampled_into_the_next(self):
+        from .planner import LoopWatchdog, StallSampler
+
+        beats = []
+
+        class Recording(LoopWatchdog):
+            def observe(self, lag):
+                beats.append(self.sampler.beat)
+                return super().observe(lag)
+
+        watchdog = Recording(self.client(), interval=0.01,
+                             sampler=StallSampler(late=0.05, period=0.01))
+
+        async def run_briefly():
+            watching = asyncio.create_task(watchdog.run())
+            await asyncio.sleep(0.05)
+            watching.cancel()
+            await asyncio.sleep(0)
+
+        asyncio.run(run_briefly())
+        self.assertTrue(beats)
+        self.assertTrue(all(beat == math.inf for beat in beats), beats)
+
+    def test_the_watchdog_times_garbage_collection(self):
+        from .planner import LoopWatchdog
+
+        watchdog = LoopWatchdog(self.client())
+        gc.callbacks.append(watchdog._on_gc)
+        try:
+            gc.collect()
+        finally:
+            gc.callbacks.remove(watchdog._on_gc)
+        total, running = watchdog._gc_state
+        self.assertGreater(total, 0.0)
+        self.assertIsNone(running)
+        self.assertEqual(watchdog.gc_elapsed(), total)
+
+    def test_a_stack_summary_names_the_innermost_call_and_her_own_code(self):
+        import json as json_module
+        from .planner import stack_summary
+
+        captured = []
+
+        def default(value):
+            captured.append(sys._getframe())
+            return str(value)
+
+        def inner_caller():
+            json_module.dumps({"x": object()}, default=default)
+
+        inner_caller()
+        summary = stack_summary(captured[0], depth=2)
+        # Innermost first: the hook itself, then its package caller; the
+        # json module between them is not her code.
+        self.assertRegex(summary[0], r"^test_bot\.py:\d+ default$")
+        self.assertRegex(summary[1], r"^test_bot\.py:\d+ inner_caller$")
+        self.assertEqual(len(summary), 2)
+        self.assertFalse(any("encoder" in entry for entry in summary))
+
+        # Depth counts her own frames only: one of them, then it stops.
+        self.assertEqual(stack_summary(captured[0], depth=1),
+                         summary[:1])
+        # (A frame outside the package, named because it is the innermost:
+        # test_the_sampler_reports_what_other_threads_run.)
+
+    def test_the_sampler_reports_what_other_threads_run(self):
+        from .planner import StallSampler
+
+        release = threading.Event()
+
+        def held_worker():
+            release.wait(5)
+
+        worker = threading.Thread(target=held_worker, name="sera-planner-test", daemon=True)
+        worker.start()
+        # Idle threads that sort first never crowd out the planner worker.
+        idle = [threading.Thread(target=release.wait, args=(5,), name=f"Thread-{index}",
+                                 daemon=True) for index in range(5)]
+        for thread in idle:
+            thread.start()
+        try:
+            sampler = StallSampler()
+            sampler.loop_thread = threading.get_ident()
+            for _ in range(2):  # the same line: one stack, sampled twice
+                sampler.sample()
+            stack, hits, samples, others = sampler.take()
+        finally:
+            release.set()
+            worker.join(5)
+            for thread in idle:
+                thread.join(5)
+        self.assertEqual((hits, samples), (2, 2))
+        self.assertTrue(any(entry.endswith("test_the_sampler_reports_what_other_threads_run")
+                            for entry in stack), stack)
+        # Each thread once, the planner workers first, at most four. The
+        # worker's innermost frame is the standard library's wait, named
+        # though it is not her code.
+        self.assertLessEqual(len(others), StallSampler.OTHER_THREADS)
+        self.assertEqual(len({entry.split(": ", 1)[0] for entry in others}), len(others))
+        planners = [entry for entry in others if entry.startswith("sera-planner-test: ")]
+        self.assertEqual(len(planners), 1, others)
+        self.assertRegex(planners[0], r"^sera-planner-test: threading\.py:\d+ wait < "
+                                      r".*test_bot\.py:\d+ held_worker$")
+        self.assertTrue(others[0].startswith("sera-planner"), others)
+        # Taken, the counts start over.
+        self.assertEqual(sampler.take(), ((), 0, 0, []))
+
+    def test_the_sampler_samples_only_while_the_loop_is_late(self):
+        from .planner import StallSampler
+
+        now = [100.0]
+        sampler = StallSampler(late=0.25, period=0.01, clock=lambda: now[0])
+        sampled = []
+        sampler.sample = lambda: sampled.append(now[0])
+        sampler.start(threading.get_ident())
+        try:
+            sampler.beat = 100.0
+            now[0] = 100.2  # 0.2 s past the expected wake: on time enough
+            time.sleep(0.05)
+            self.assertEqual(sampled, [])
+            now[0] = 100.4
+            deadline = time.monotonic() + 2
+            while not sampled and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(sampled)
+        finally:
+            sampler.stop()
+            sampler._thread.join(2)
+        self.assertFalse(sampler._thread.is_alive())
+
+    def test_startup_objects_are_frozen_out_of_garbage_collection(self):
+        from .planner import freeze_startup_heap
+
+        try:
+            frozen = freeze_startup_heap()
+            self.assertGreater(frozen, 0)
+            self.assertEqual(frozen, gc.get_freeze_count())
+        finally:
+            gc.unfreeze()
 
     def test_the_engine_names_what_it_runs(self):
         client = self.client()
@@ -42753,7 +43091,9 @@ class InventoryStorageTests(unittest.TestCase):
 
     def test_bag_of_holding_is_carried_only_above_half_her_limit(self):
         from . import storage
-        client = self._client()
+        # Above her cash buffer: her gems are not for sale, so they may go
+        # into the bag (below it they stay out, where the sale sees them).
+        client = self._client(bank=50_000)
         bag = Item(10, item_type=c.TYPE_CONTAINER, quality=80, condition=80, weight=0.2,
                    flags=c.ITEM_MAGICAL, name="wool bag of medium holding")
         fine = Item(11, item_type=c.TYPE_CONTAINER, quality=80, condition=80, weight=0.05,
@@ -42943,6 +43283,350 @@ class InventoryStorageTests(unittest.TestCase):
         # Nothing came back: no smith.
         client.state.remove_item(20)
         circuit._identification = Done()
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(circuit._identification)
+
+    def test_valuables_sell_on_junk_sales_while_she_is_below_her_cash_buffer(self):
+        # Owner request, 2026-12-06: her gems sold only while she was short
+        # of the cure, so, not depleted, she carried some 40s of them and
+        # 16s of coins.
+        client = self._client(bank=1_646)
+        circuit = self._circuit()
+        valuables = [
+            Item(50, item_type=c.TYPE_GEM, quality=100, quantity=5,
+                 name="aquamarine gems of small size"),
+            Item(51, item_type=c.TYPE_JEWEL, quality=100, name="ruby jewel of very small size"),
+            Item(52, item_type=c.TYPE_PEARL, quality=80, quantity=6,
+                 name="pearls of poor quality"),
+            # A single preserved nugget her protector locked: sold, unlocked.
+            Item(53, item_type=c.TYPE_NUGGET, quality=100, flags=c.ITEM_LOCKED,
+                 name="copper nugget of medium size"),
+            # A quality title with a reserve word is no reserve.
+            Item(54, item_type=c.TYPE_JEWEL, quality=100,
+                 name="diamond jewel of exceptional beauty"),
+        ]
+        kept = [
+            # A lock her protector would not place (gems stack): the owner's.
+            Item(60, item_type=c.TYPE_GEM, quality=100, quantity=3, flags=c.ITEM_LOCKED,
+                 name="jade gems of small size"),
+            Item(61, item_type=c.TYPE_GEM, quality=100, name="Clearhaven emerald"),
+            Item(62, item_type=c.TYPE_PEARL, quality=80, flags=c.ITEM_MAGICAL,
+                 name="pearl of medium quality"),
+            Item(63, item_type=c.TYPE_JEWEL, quality=255, name="jewel"),
+            # Any other reserve word still keeps one.
+            Item(64, item_type=c.TYPE_GEM, quality=100, name="exceptional star gem"),
+        ]
+        for item in valuables + kept:
+            client.state.place_item(item, 7)
+        with patch("atrinik_bot.quests.quest_item_names", return_value=frozenset()):
+            # Her buffer: the cure and her errands' reserves, and a recall's
+            # estimated price while none works and none was quoted (no
+            # seller known here, so no spell goal).
+            from .navigation import RECALL_PRICE_ESTIMATE
+            self.assertEqual(circuit._cash_buffer(client),
+                             circuit._spending_reserve(client) + RECALL_PRICE_ESTIMATE)
+            self.assertTrue(circuit._cash_short(client))
+            self.assertEqual(sorted(item.tag for item in circuit._identified_junk(client)),
+                             [50, 51, 52, 53, 54])
+            self.assertFalse({50, 51, 52, 53, 54} & {
+                item.tag for item in circuit._storable_items(client)})
+            # A few stacks ride along with a sale; alone they wait ...
+            self.assertFalse(circuit._needs_junk_sale(client))
+            # ... for STORE_BATCH items.
+            for tag in range(70, 70 + circuit.STORE_BATCH - 5):
+                client.state.place_item(Item(tag, item_type=c.TYPE_BOOK, quality=80,
+                                             name="book of tales"), 7)
+            self.assertTrue(circuit._needs_junk_sale(client))
+            sale = circuit._new_junk_sale(client).task
+            # Sold after the rest, and only while she is below the buffer.
+            self.assertEqual(sale.funding_tags, frozenset({50, 51, 52, 53, 54}))
+            self.assertFalse(sale.funded(client))
+            client.state.bank_balance = circuit._cash_buffer(client)
+            self.assertTrue(sale.funded(client))
+            self.assertFalse({50, 51, 52, 53, 54} & {
+                item.tag for item in circuit._identified_junk(client)})
+            # An unknown balance sells nothing for it.
+            client.state.bank_balance, client.state.bank_balance_known = 0, False
+            self.assertFalse(circuit._cash_short(client))
+
+    def test_consumables_she_never_uses_are_sold_and_useful_ones_stay(self):
+        # Owner request, 2026-12-06: temporary stat potions, level-2
+        # firestorm and level-5 icestorm wands and dust were carried for
+        # nothing; remove curse and damnation scrolls and the recall wand
+        # stay.
+        from .tasks import dead_weight_consumables
+        client = self._client(bank=50_000)
+        client.state.place_item(Item(1, item_type=c.TYPE_SKILL, name="wizardry spells",
+                                     extra={"level": 16}), 7)
+        magical = c.ITEM_MAGICAL
+        sold = [
+            Item(10, item_type=c.TYPE_POTION, quality=100, flags=magical,
+                 name="potion of minor strength (lvl 15)"),
+            Item(11, item_type=c.TYPE_POTION, quality=100, flags=magical,
+                 name="potion of minor constitution (lvl 12)"),
+            Item(12, item_type=c.TYPE_POTION, quality=100, flags=magical,
+                 name="potion of minor acid resistance (lvl 9)"),
+            Item(13, item_type=c.TYPE_POTION, quality=100, flags=magical,
+                 name="potion of freezing (lvl 16)"),
+            Item(14, item_type=c.TYPE_POTION, quality=80, flags=magical,
+                 name="glass dust of icestorm (lvl 5)"),
+            Item(15, item_type=c.TYPE_WAND, quality=80, flags=magical,
+                 name="pine wand of firestorm (lvl 2)"),
+            Item(16, item_type=c.TYPE_WAND, quality=80, flags=magical,
+                 name="pine wand of icestorm (lvl 5)"),
+            Item(17, item_type=c.TYPE_SCROLL, quality=80, flags=magical,
+                 name="paper scroll of cause light wounds (lvl 13)"),
+        ]
+        kept = [
+            Item(20, item_type=c.TYPE_WAND, quality=95, flags=magical | c.ITEM_LOCKED,
+                 name="pine wand of word of recall (lvl 28)"),
+            # Stronger than her own cast.
+            Item(21, item_type=c.TYPE_WAND, quality=80, flags=magical,
+                 name="oak wand of firestorm (lvl 30)"),
+            Item(22, item_type=c.TYPE_POTION, quality=100, flags=magical,
+                 name="potion of cure illness (lvl 24)"),
+            Item(23, item_type=c.TYPE_SCROLL, quality=80, flags=magical, quantity=2,
+                 name="paper scrolls of remove curse (lvl 1)"),
+            Item(24, item_type=c.TYPE_SCROLL, quality=80, flags=magical, quantity=3,
+                 name="paper scrolls of remove damnation (lvl 3)"),
+            Item(25, item_type=c.TYPE_POTION, quality=100, flags=magical,
+                 name="potion of minor healing (lvl 3)"),
+            Item(26, item_type=c.TYPE_POTION, quality=100, flags=magical,
+                 name="potion of remove depletion (lvl 5)"),
+            Item(27, item_type=c.TYPE_POTION, quality=255, name="potion"),
+            # Potions stack, so her protector never locks one: the owner did.
+            Item(28, item_type=c.TYPE_POTION, quality=100, flags=magical | c.ITEM_LOCKED,
+                 name="potion of minor dexterity (lvl 3)"),
+            # Nor a device weaker than her cast (FarmTask.maintain_inventory):
+            # a lock on one is the owner's too.
+            Item(29, item_type=c.TYPE_WAND, quality=80, flags=magical | c.ITEM_LOCKED,
+                 name="pine wand of firestorm (lvl 2)"),
+        ]
+        for item in sold + kept:
+            client.state.place_item(item, 7)
+        circuit = self._circuit()
+        with patch("atrinik_bot.quests.quest_item_names", return_value=frozenset()):
+            self.assertEqual(sorted(item.tag for item in dead_weight_consumables(client)),
+                             list(range(10, 18)))
+            self.assertEqual(sorted(item.tag for item in circuit._identified_junk(client)),
+                             list(range(10, 18)))
+            # Eight of them are a sale of their own.
+            self.assertTrue(circuit._needs_junk_sale(client))
+            # A locked one (her protector's from before, or the owner's: they
+            # cannot be told apart) is never sold, but goes home on the next
+            # storage visit, whose deposit unlocks it (DepositItemsTask); a
+            # later visit brings it back for sale.
+            self.assertIn(29, {item.tag for item in circuit._storable_items(client)})
+            # Her AoE kit keeps only an area wand not weaker than her cast.
+            circuit._build_name = "aoe"
+            self.assertFalse(circuit._consumable(client, client.state.items[15]))
+            self.assertTrue(circuit._consumable(client, client.state.items[21]))
+            # Stored at home (by an earlier swap trip), they come back out
+            # on a storage visit or a cure-funding chest trip while she is
+            # below her buffer, at most STORE_BATCH at a time.
+            chest = [Item(40 + index, item_type=c.TYPE_WAND, quality=80, flags=magical,
+                          name="pine wand of firestorm (lvl 2)") for index in range(10)]
+            chest += [Item(51, item_type=c.TYPE_WAND, quality=80, flags=magical,
+                           name="oak wand of firestorm (lvl 30)"),
+                      Item(52, item_type=c.TYPE_POTION, quality=100, flags=magical,
+                           name="potion of cure illness (lvl 24)")]
+            # Above her buffer only her AoE kit's strong wand comes out.
+            self.assertFalse(circuit._cash_short(client))
+            self.assertEqual(circuit._chest_wants(client, chest), {51})
+            client.state.bank_balance = 0
+            wants = circuit._chest_wants(client, chest) - {51}
+            self.assertEqual(len(wants), circuit.STORE_BATCH)
+            self.assertTrue(wants <= set(range(40, 50)))
+            funding = circuit._cure_funding_wants(client)
+            self.assertEqual([funding(item) for item in (chest[0], chest[-2], chest[-1])],
+                             [True, False, False])
+            # Without Wizardry no device is weaker than her cast.
+            client.state.remove_item(1)
+            self.assertEqual(sorted(item.tag for item in dead_weight_consumables(client)),
+                             list(range(10, 15)))
+
+    def test_her_protector_never_locks_a_device_weaker_than_her_cast(self):
+        # Dead weight is never sold locked (dead_weight_consumables), so
+        # her protector leaves a weak device unlocked for the sale; a
+        # stronger one is locked as before.
+        weak = Item(31, item_type=c.TYPE_WAND, quality=80, flags=c.ITEM_MAGICAL,
+                    name="pine wand of firestorm (lvl 2)")
+        strong = Item(32, item_type=c.TYPE_WAND, quality=80, flags=c.ITEM_MAGICAL,
+                      name="oak wand of firestorm (lvl 30)")
+        wizardry = Item(30, item_type=c.TYPE_SKILL, name="wizardry spells",
+                        extra={"level": 16})
+
+        class FakeClient:
+            def __init__(self):
+                items = [wizardry, weak, strong]
+                self.state = type("State", (), {
+                    "stats": {"level": 42}, "inventory": items,
+                    "items": {item.tag: item for item in items}, "equipment": {},
+                })()
+                self.locked = []
+
+            async def lock_item(self, tag):
+                self.locked.append(tag)
+
+        client = FakeClient()
+        task = FarmTask()
+        self.assertTrue(asyncio.run(task.maintain_inventory(client)))
+        self.assertEqual(client.locked, [strong.tag])
+        asyncio.run(task.maintain_inventory(client))
+        self.assertNotIn(weak.tag, client.locked)
+
+    def test_identify_payouts_follow_the_server_model(self):
+        # Every step of VALUABLE_PAYOUTS, derived again from the pinned
+        # content by the server's rules: artifacts start at "Allowed" and
+        # are prepended to their type's list (server artifact.c); a
+        # random_gem roll tries one 90% of the time or 1 in 20 otherwise
+        # (treasure.c); two draws by chance over the whole list, then the
+        # first allowed one; the value adds to the base and a shop pays a
+        # fifth, at least 1 (shop.c).
+        from collections import defaultdict
+        from .navigation import CONTENT_ROOT, load_archetypes
+        from .tasks import valuable_payout
+
+        archetypes = load_archetypes()
+
+        def attr(name, key):
+            value = ((archetypes.get(name) or {}).get("attrs") or {}).get(key)
+            if isinstance(value, (list, tuple)):
+                value = value[-1] if value else None
+            return int(value) if value not in (None, "") else None
+
+        by_type = defaultdict(list)
+        for path in sorted(Path(CONTENT_ROOT).glob("arch/**/*.art")):
+            art, body = None, False
+            for line in path.read_text(errors="replace").splitlines():
+                text = line.strip()
+                if not text or text.startswith("#"):
+                    continue
+                key, _, value = text.partition(" ")
+                if body:
+                    if text == "end":
+                        kind = 0 if art["allowed"] == "none" else attr(art["def_arch"], "type")
+                        by_type[kind].insert(0, art)
+                        art, body = None, False
+                    else:
+                        art["attrs"].setdefault(key, value)
+                elif key == "Allowed":
+                    art = {"allowed": value, "chance": 0, "difficulty": 0, "attrs": {}}
+                elif key in ("chance", "difficulty"):
+                    art[key] = int(value)
+                elif key == "def_arch":
+                    art["def_arch"] = value
+                elif key == "Object":
+                    body = True
+
+        def sale(value):
+            return max(1, int(value * 0.2)) if value > 0 else 0
+
+        generic = {c.TYPE_GEM: "gem_generic", c.TYPE_JEWEL: "jewel_generic",
+                   c.TYPE_PEARL: "pearl_generic", c.TYPE_NUGGET: "nugget_generic"}
+        attempt = 1 - (1 - 1 / 20) * (1 - 0.90)
+        for kind, arch in generic.items():
+            base = attr(arch, "value") or 0
+            arts = by_type[kind]
+            self.assertTrue(arts, kind)
+            total = sum(art["chance"] for art in arts)
+            for difficulty in range(0, 101):
+                allowed = [art for art in arts if art["difficulty"] <= difficulty and
+                           art["chance"] > 0 and art["allowed"] == "all"]
+                if not allowed:
+                    expected = sale(base)
+                else:
+                    missed = 1 - sum(art["chance"] for art in allowed) / total
+                    drawn = sum(
+                        (art["chance"] / total * (1 + missed) +
+                         (missed ** 2 if art is allowed[0] else 0)) *
+                        sale(int(art["attrs"].get("value") or 0) + base)
+                        for art in allowed)
+                    expected = attempt * drawn + (1 - attempt) * sale(base)
+                self.assertEqual(valuable_payout(kind, difficulty), int(expected),
+                                 (kind, difficulty))
+        # Below difficulty 3 only the small gems are allowed.
+        self.assertEqual(valuable_payout(c.TYPE_GEM, 2), 26)
+
+    def test_identify_all_goes_once_unknown_valuables_pay_more_than_the_fee(self):
+        from . import storage
+        from .navigation import identify_alerts
+        from .tasks import identify_payoff
+        # The expected payouts (VALUABLE_PAYOUTS) at treasure difficulty 10
+        # below her level, less the copper an unknown one fetches.
+        self.assertEqual(identify_payoff(42, c.TYPE_JEWEL), 6_975)
+        self.assertEqual(identify_payoff(42, c.TYPE_PEARL, 3), 201)
+        self.assertEqual(identify_payoff(25, c.TYPE_JEWEL), 366)
+        self.assertEqual(identify_payoff(42, c.TYPE_RING), 0)
+        client = self._client(bank=2_450)
+        client.actions = []
+        client.record_action = lambda action, detail="": client.actions.append(
+            (action, detail))
+        circuit = self._circuit()
+        # A stray unknown pearl is not worth Kulgar's 1,450.
+        client.state.place_item(Item(30, item_type=c.TYPE_PEARL, quality=255,
+                                     name="pearl"), 7)
+        self.assertFalse(circuit._needs_mass_identification(client))
+        self.assertEqual(identify_alerts(client), [])
+        # An unknown jewel is: identify-all goes, recorded once she can pay.
+        client.state.place_item(Item(31, item_type=c.TYPE_JEWEL, quality=255,
+                                     name="jewel"), 7)
+        client.state.bank_balance = 0
+        self.assertFalse(circuit._needs_mass_identification(client))
+        self.assertEqual(client.actions, [])
+        client.state.bank_balance = 2_450
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual([action for action, _ in client.actions], ["identify-valuables"])
+        self.assertIn("2 carried and 0 stored unknown valuable(s)", client.actions[0][1])
+        # Unknown, it stays carried for the smith rather than going home.
+        self.assertEqual(circuit._storable_items(
+            client, keep_unknown=circuit._keep_unknown(client)), [])
+        # Too poor: the dashboard's identify note counts them.
+        client.state.bank_balance = 0
+        self.assertFalse(circuit._needs_mass_identification(client))
+        [alert] = identify_alerts(client)
+        self.assertIn("for 2 carried and 0 stored unknown item(s)", alert["text"])
+        # At level 25 (difficulty 15) an unknown jewel is not worth the fee.
+        client.state.bank_balance = 2_450
+        client.state.stats["level"] = 25
+        self.assertFalse(circuit._needs_mass_identification(client))
+        client.state.stats["level"] = 38
+        # Stored at home, an unknown jewel counts and is fetched first.
+        for tag in (30, 31):
+            client.state.remove_item(tag)
+        self.assertFalse(circuit._needs_mass_identification(client))
+        client.state.apartment_storage = [storage.entry(
+            Item(32, item_type=c.TYPE_JEWEL, quality=255, name="jewel"), identified=False)]
+        self.assertTrue(circuit._needs_mass_identification(client))
+        fetch = circuit._new_mass_identification(client)
+        self.assertTrue(fetch.identify_fetch)
+        self.assertTrue(fetch.task.predicate(Item(33, item_type=c.TYPE_JEWEL, quality=255)))
+        self.assertFalse(fetch.task.predicate(Item(34, item_type=c.TYPE_JEWEL, quality=100)))
+        # A stored pearl alone is no reason for an apartment leg: an
+        # identify-all for carried gear goes straight to the smith.
+        client.state.apartment_storage = [storage.entry(
+            Item(35, item_type=c.TYPE_PEARL, quality=255, name="pearl"), identified=False)]
+        client.state.place_item(Item(36, item_type=c.TYPE_RING, quality=255, name="ring"), 7)
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertFalse(getattr(circuit._new_mass_identification(client),
+                                 "identify_fetch", False))
+        client.state.remove_item(36)
+        # Pack and chest are weighed apart: 20 carried pearls (1,180) and
+        # 20 stored (1,180) buy no fee neither half is worth.
+        client.state.place_item(Item(37, item_type=c.TYPE_PEARL, quality=255,
+                                     quantity=20, name="pearls"), 7)
+        client.state.apartment_storage = [storage.entry(
+            Item(38, item_type=c.TYPE_PEARL, quality=255, quantity=20, name="pearls"),
+            identified=False)]
+        self.assertFalse(circuit._needs_mass_identification(client))
+        self.assertEqual(identify_alerts(client), [])
+        # A failed fetch goes on to the smith only for carried unknowns
+        # worth the fee: the pearls are not.
+        circuit._identification = types.SimpleNamespace(
+            status=TaskStatus.FAILED, error="storage container is not visible",
+            identify_fetch=True, navigation=types.SimpleNamespace(essential=""),
+            tick=AsyncMock())
         asyncio.run(circuit._tick_running_service(client))
         self.assertIsNone(circuit._identification)
 
@@ -43803,18 +44487,19 @@ class BuildPerSpotTests(unittest.TestCase):
             swap.worn = {tag: 0.0 for tag in swap.worn}
             asyncio.run(swap.tick(client))
         self.assertEqual(swap.status, TaskStatus.COMPLETE, swap.error)
-        # One visit: the caster girdle out and on, the melee one home, and
-        # the area-spell wands too (consumables of the AoE build only).
+        # One visit: the caster girdle out and on, the melee one home. Her
+        # area-spell wands, levels 2 and 5 below her Wizardry 15, are
+        # weaker than her own cast: they stay carried, for sale
+        # (tasks.dead_weight_consumables), not stored.
         moves = [entry for entry in server.log if entry[0] != "apply" or
                  entry[1] != chest.tag]
         self.assertEqual(moves[:2], [("move", 7, caster.tag), ("apply", caster.tag)])
         wands = {item.tag for item in client.state.items.values()
                  if item.item_type == c.TYPE_WAND}
-        self.assertEqual({entry[1:] for entry in moves[2:]},
-                         {(chest.tag, tag) for tag in {worn.tag, *wands}})
+        self.assertEqual({entry[1:] for entry in moves[2:]}, {(chest.tag, worn.tag)})
+        self.assertTrue(wands <= {item.tag for item in circuit._identified_junk(client)})
         self.assertEqual({row["name"] for row in client.state.apartment_storage},
-                         {"soft leather girdle +6", "wand of firestorm (lvl 2)",
-                          "wand of icestorm (lvl 5)"})
+                         {"soft leather girdle +6"})
         self.assertTrue(caster.flags & c.ITEM_APPLIED)
         self.assertFalse(worn.flags & c.ITEM_APPLIED)
         # The trip ends the swap: none is pending, and the routine wait
@@ -43963,6 +44648,87 @@ class BuildPerSpotTests(unittest.TestCase):
         circuit._choose_build(client)
         self.assertFalse(circuit._needs_learn_spell(client))
         self.assertIn("need 5g for Firestorm from Dunowen", circuit._spell_shortfall)
+
+    def test_she_saves_for_her_spell_goal_and_learns_it_at_its_wizardry(self):
+        # Owner goal, 2026-12-06: firebolt (6g 50s from Galion, Wizardry 20)
+        # once she is on the caster's path. Learning it only makes it known.
+        from .client import format_money
+        from .navigation import (RECALL_PRICE_ESTIMATE, RECALL_QUOTE_KEY, LearnSpellTask,
+                                 SpellOffer, spell_goal_alerts, spell_goal_reserve)
+        client = self._client(gold=1)
+        circuit = self._circuit(client)
+        galion = SpellOffer("Galion", "/shattered_islands/world_17_2_2", 9, 22,
+                            "firebolt", 20, 65_000)
+        circuit.graph.spell_offers = lambda: [
+            SpellOffer("Dunowen", "/shattered_islands/world_17_2_2", 5, 9,
+                       "firestorm", 15, 50_000), galion]
+        reserve = circuit._spending_reserve(client)
+        # No recall works and none was quoted: a recall's estimated price
+        # comes first.
+        held = reserve + RECALL_PRICE_ESTIMATE
+        self.assertEqual(spell_goal_reserve(client), held)
+        # No area spell known: no goal yet.
+        self.assertIsNone(circuit._spell_goal(client))
+        self.assertEqual(circuit._cash_buffer(client), held)
+        self.assertEqual(spell_goal_alerts(circuit.graph, client), [])
+        client.state.place_item(Item(300, item_type=c.TYPE_SPELL, name="firestorm"), 7)
+        self.assertEqual(circuit._spell_goal(client), galion)
+        # Saving: its price is part of the buffer her valuables sell for.
+        self.assertEqual(circuit._cash_buffer(client), held + 65_000)
+        self.assertTrue(circuit._cash_short(client))
+        # Wizardry 15: no trip; the dashboard shows the saving (info).
+        self.assertIsNone(circuit._learn_offer(client))
+        self.assertFalse(circuit._needs_learn_spell(client))
+        spare = max(0, 10_000 - held)
+        [alert] = spell_goal_alerts(circuit.graph, client)
+        self.assertEqual((alert["id"], alert["level"]), ("spell-goal", "info"))
+        self.assertEqual(
+            alert["text"],
+            "Saving for Firebolt from Galion: needs Wizardry 20 (she has 15) and "
+            f"{format_money(65_000 - spare)} more ({format_money(spare)} of 6g 50s "
+            f"saved above her {format_money(held)} reserves)")
+        # Wizardry 20, still short: only the saving, never a build gap.
+        wizardry = next(item for item in client.state.inventory
+                        if item.name == "wizardry spells")
+        wizardry.extra["level"] = 20
+        self.assertEqual(circuit._learn_offer(client), galion)
+        self.assertFalse(circuit._needs_learn_spell(client))
+        self.assertEqual(circuit._spell_shortfall, "")
+        [alert] = spell_goal_alerts(circuit.graph, client)
+        self.assertNotIn("Wizardry", alert["text"])
+        # Paid above her reserves: the errand learns it from Galion.
+        client.state.place_item(Item(401, item_type=c.TYPE_MONEY, quantity=8,
+                                     name="gold coins"), 7)
+        self.assertEqual(spell_goal_alerts(circuit.graph, client), [])
+        self.assertTrue(circuit._needs_learn_spell(client))
+        trip = circuit._new_learn_spell(client)
+        self.assertIsInstance(trip.task, LearnSpellTask)
+        self.assertEqual((trip.task.npc, trip.task.spell, trip.navigation.destination_xy),
+                         ("Galion", "firebolt", (9, 22)))
+        self.assertEqual(trip.task.cash_reserve, held)
+        self.assertTrue(trip.navigation.strict_safety)
+        # A quote replaces the estimate.
+        client.state.vendor_quotes = {RECALL_QUOTE_KEY: {
+            "unit_cost": 9_063, "observed_at": time.time(),
+            "item": "pine wand of word of recall (lvl 17)"}}
+        self.assertEqual(spell_goal_reserve(client), reserve + 9_063)
+        self.assertEqual(circuit._new_learn_spell(client).task.cash_reserve,
+                         reserve + 9_063)
+        # Her valuables keep selling for it too.
+        self.assertEqual(circuit._cash_buffer(client), reserve + 9_063 + 65_000)
+        # However old: recall shopping, after the learn errand, may not
+        # have quoted again yet.
+        client.state.vendor_quotes[RECALL_QUOTE_KEY]["observed_at"] -= 2 * 86400
+        self.assertEqual(spell_goal_reserve(client), reserve + 9_063)
+        # A working recall needs no reserve.
+        client.state.place_item(Item(402, item_type=c.TYPE_ROD, quality=80, condition=80,
+                                     name="rod of word of recall"), 7)
+        self.assertEqual(spell_goal_reserve(client), reserve)
+        # Known: no goal, and the buffer drops back to her reserves.
+        client.state.place_item(Item(301, item_type=c.TYPE_SPELL, name="firebolt"), 7)
+        self.assertIsNone(circuit._spell_goal(client))
+        self.assertIsNone(circuit._learn_offer(client))
+        self.assertEqual(circuit._cash_buffer(client), reserve)
 
     def test_the_learn_errand_gives_up_after_three_failed_trips(self):
         from .navigation import LearnSpellTask

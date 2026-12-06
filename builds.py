@@ -361,6 +361,34 @@ def load_build_state(value: Any) -> dict:
     return state
 
 
+# Spells she saves for and learns once her Wizardry casts them, whatever
+# build she fields, once she is on the caster's path (she knows an area
+# spell: Firestorm first, AREA_SPELLS). The owner's goal (2026-12-06):
+# firebolt (Wizardry 20) from Galion in the Wizards' Tower. Learning one
+# only makes it known and owned: which spell fights a spot stays her
+# build's (build_spell), whose choice belongs to the combat and analyzer
+# work.
+SPELL_GOALS = ("firebolt",)
+
+
+def goal_target(state: Any, offers: Iterable[Any]) -> Any | None:
+    """Her spell goal: the first of SPELL_GOALS she does not know that a
+    known seller sells (the cheapest such offer), castable yet or not.
+    None before she knows an area spell, when she knows them all, or
+    when no seller has one."""
+    known = known_spells(state)
+    if not known & set(AREA_SPELLS):
+        return None
+    offers = list(offers)
+    for name in SPELL_GOALS:
+        if name in known:
+            continue
+        found = [offer for offer in offers if offer.spell == name]
+        if found:
+            return min(found, key=lambda offer: (offer.price, offer.seller))
+    return None
+
+
 def learn_target(wanted: str, state: Any, offers: Iterable[Any]) -> Any | None:
     """The spell offer (navigation.SpellOffer) that fields ``wanted``: the
     first of its spells, in learning order, that a known seller sells and

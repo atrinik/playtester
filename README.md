@@ -477,7 +477,18 @@ field falls back with a "Build gap" alert, and a "get this build" errand
 learns the spell it needs from a spell seller (first Firestorm from
 Dunowen) once she can pay it from true surplus; until then the dashboard
 shows what she needs, and after three failed trips it gives up until the
-operator retries. A build change of gear style makes one apartment trip
+operator retries. Once she knows an area spell, the same errand also
+works towards her spell goal (`builds.SPELL_GOALS`, the owner's goal of
+2026-12-06: firebolt, 6g 50s from Galion in the Wizards' Tower, Wizardry
+20): she saves for it (its price is part of the cash buffer her
+valuables are sold for) and learns it once her Wizardry casts it and she
+can pay it above her reserves, plus the price of the recall she was last
+quoted (however old; 1g before any quote, about the middle of what a
+random recall wand costs) while no recall of hers works: the learn
+errand runs before recall shopping. Until then the dashboard shows `spell-goal`
+("Saving for Firebolt from Galion: needs Wizardry 20 (she has 16) and
+...", info). Learning it only makes it known: which spell fights a spot
+stays her build's. A build change of gear style makes one apartment trip
 to swap sets when the chest holds something better, and the Farming tab
 suggests the best owned set for the spot's build.
 
@@ -537,16 +548,30 @@ consumables. The rest goes to her apartment chest, and some is sold:
   that is no build's best), cursed or damned potions, spare recall wands
   known to be empty, identified books and worthless-plus items. Never a
   ring, an amulet, anything unidentified, or the best item of any build.
-  Short of her depletion cure, she also sells her carried gems, jewels,
-  pearls and nuggets (any shop floor pays a fifth of their value), after
-  the rest and only until the cure is affordable; the rest stay (none
-  goes into her bag meanwhile). On the cure-funding farm they send her
-  to the shop alone only once 8 stacks wait; else they go with other
-  junk or at her break home. A lock her protector placed (a single
-  preserved jewel, pearl or nugget) is undone for the sale. Never a
-  magical one, one in a bag, a named one (a capital letter or a
-  possessive: the Clearhaven emerald, Silmedsen's potion bottle) or one
-  a quest asks for.
+  Consumables she never uses go too (`tasks.dead_weight_consumables`):
+  temporary stat and resistance potions, firestorm, freezing and icestorm
+  potions and dusts, and wands, rods and scrolls of a damage spell below
+  her Wizardry level (they cast at their own level, so they are weaker
+  than her own spell, and the farm never fires a device). Recall, heal,
+  cure, identify, depletion, recharge and remove curse or damnation items
+  stay, and so does any locked one: her protector never locks one of
+  these, so a lock is the owner's. While she is below her cash buffer, a
+  storage visit (or a cure-funding chest trip) also takes up to 8 of
+  them back out of the chest for the next sale: an earlier swap trip
+  stored her weak area wands. While her wallet is below her cash buffer
+  (the depletion cure, her errands' 3,000 copper of reserves, the recall
+  she was last quoted, or 1g before any quote, while none of hers works,
+  and the price of her spell goal), she also sells her carried gems, jewels, pearls and nuggets (any shop
+  floor pays a fifth of their value) on any junk sale, after the rest
+  and only until the buffer is met; the rest stay (none goes into her
+  bag meanwhile). On the cure-funding farm they send her to the shop
+  alone only once 8 stacks wait; else they go with other junk or at her
+  break home. A lock her protector placed (a single preserved jewel,
+  pearl or nugget) is undone for the sale. Never a
+  magical gem, one in a bag, a named one (a capital letter or a
+  possessive: the Clearhaven emerald, Silmedsen's potion bottle), an
+  item locked where her protector would not lock it, or one a quest asks
+  for.
 - **Recall wands.** She keeps one: one not known empty, else the most
   charges, else the highest level. Only that wand is recharged, once it
   is empty, with a scroll of recharge (recall shopping buys one); none is
@@ -559,7 +584,20 @@ consumables. The rest goes to her apartment chest, and some is sold:
   at least one gold coin in her carried wallet (loot, a sale, a
   withdrawal, or the owner dropping gold, which she picks up like loot:
   they cannot be told apart), or once
-  the first unknown piece has waited 6 hours. The smiths: Kulgar (world_8_79, 1,450), John Markor (world_5_58,
+  the first unknown piece has waited 6 hours. Unknown gems, jewels, pearls
+  and nuggets go once identified they are expected to pay more than the
+  fee (`tasks.identify_payoff`, `identify-valuables`): unknown, a shop pays
+  1 copper for any of them; identified, the expected price of how the
+  server makes one (`tasks.VALUABLE_PAYOUTS`: a 90.5% artifact try, two
+  draws by chance and a fallback, a fifth of the artifact value plus
+  base), at a treasure difficulty, the killed monster's level, taken as
+  10 below hers (at 30-49: gem 92, jewel 6,976, pearl 68, nugget 79
+  copper). A pearl or jewel "of exceptional beauty" sells like any other
+  (that title is no reserve word). So
+  one unknown jewel is worth Kulgar's fee, a stray pearl is not. Those
+  she carries and those stored at home are weighed apart: stored ones
+  count only when they alone are worth the fee, and are then fetched
+  first. The smiths: Kulgar (world_8_79, 1,450), John Markor (world_5_58,
   2,200) or Conbran Strongfist (world_0_69, 3,200); a smith she cannot
   reach is passed over for 6 hours. Stored unknown gear is taken out of
   the chest first, and the next storage trip puts it back; if that fetch
