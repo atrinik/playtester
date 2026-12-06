@@ -956,7 +956,10 @@ not block her either.
   every ranked spot rated hazardous for her kit (the kit hazard's own
   three-failure rule), whether or not that spot is quarantined or behind
   a route death: the spot her kit just failed on still says what is too
-  much. With none left, it waits. Single failures never cap anything;
+  much. Of the spots left it takes only those that pass the encounter
+  verdict, else the safest warned one that is not deadly
+  ([the encounter verdict](#the-encounter-verdict-owner-decision-2026-12-05)).
+  With none left, it waits. Single failures never cap anything;
   they only order the rest: the spot with the fewest recent failures
   comes first (`recent_kit_failures`: her failures in the kit window,
   24 h, with the kit hazard's kit matching, any cause, emergency recalls
@@ -1978,8 +1981,10 @@ judge a map's and a circuit's pack, and its casters, in one coordinate
 frame with its tiled neighbours, the neighbours' spawns counted as
 uncleared, so its danger, pack filter and safety score agree with this.
 Then this post-adjustment goes.
-Analyzer v3.11.0's encounter model counts those neighbours, but she reads
-it only to warn ([below](#encounter-warnings-2026-11-25)), so this
+Analyzer v3.11.0's encounter model counts those neighbours, and since
+2026-12-05 its verdict gates the spot choice
+([below](#the-encounter-verdict-owner-decision-2026-12-05)), but the
+ranking she reads it with is still the unstyled one, so this
 post-adjustment stays.
 
 ## Encounter warnings (2026-11-25)
@@ -1995,7 +2000,8 @@ combat style, against her health and healing.
 
 Owner decision (2026-11-25), shown that ranking by it would cut her
 estimated XP from 6.1 to 0.76 million an hour: **keep the XP choice, warn
-only.** Her spot choice, risky floor, #130 pack cap and seam exposure are
+only.** (Superseded on 2026-12-05: the warning is now the spot choice's
+verdict, [below](#the-encounter-verdict-owner-decision-2026-12-05).) Her spot choice, risky floor, #130 pack cap and seam exposure are
 unchanged.
 
 - **Two runs.** With `--combat-style` the analyzer lowers
@@ -2038,13 +2044,15 @@ unchanged.
   onto the ranking's spots of the same identity (`spot_key`: the path,
   which for a circuit names only its maps' basenames, and the map paths)
   and stamped with its `schema_version` (`analyzer_schema_version`); an
-  identity it rates two ways is skipped. A ranking that falls due kills a
-  running encounter run first (`_cancel_encounters`), so the two never
+  identity it rates two ways is skipped. A ranking that falls due waits
+  for a running encounter run up to `ENCOUNTER_GRACE_SECONDS` (since
+  2026-12-05), then kills it (`_cancel_encounters`), so the two never
   share her host's cores, and a result that outlives its ranking is
   dropped. A failed encounter run is logged, shown on the Farming tab
   and retried after `RETRY_SECONDS` (15 minutes). Each run takes about 15
   to 30 seconds.
-- **Warn only.** `farm-spot-selected` stays as on main. The farm circuit
+- **Warnings** (warn only until 2026-12-05; since then also the spot
+  choice's verdict, below). The farm circuit
   (`FarmCircuitTask._note_encounter`) records a `farm-spot-encounter`
   decision with the style, encounter safety, expected and bad pull's packs
   and the first three `encounter_reasons` whenever that rating changes: for
@@ -2091,9 +2099,10 @@ Live on 2026-11-26 she fought several monsters at once in melee on a spot
 better suited to an area spell. The owner asked for a build per location,
 chosen automatically or by the operator, with the matching gear set worn.
 `builds.py` holds the builds; `FarmCircuitTask._choose_build` picks one for
-the spot autoplay farms. The spot itself is still chosen as before
-([encounter warnings](#encounter-warnings-2026-11-25) stay warn only): the
-build is chosen for the spot, never the spot for a build.
+the spot autoplay farms. The build is chosen for the spot, never the spot
+for a build; only a caster build the operator fields on every spot changes
+what the ranking rates
+([the encounter verdict](#the-encounter-verdict-owner-decision-2026-12-05)).
 
 | Build | Requirement | Routine (FarmTask) | Gear style | Encounter profile |
 | --- | --- | --- | --- | --- |
@@ -2159,14 +2168,14 @@ gap says so.
   for a spot clears its own choice); it applies at once. On auto, the
   analyzer rates her spot for every build she can field with that build's
   own profile (`farm_analyzer.build_profile`, `FarmAnalyzer.style_ratings`
-  by build: after the warn-only run of the build she fields, one run per
+  by build: after the merged run of the build she fields, one run per
   other build, once per ranking, kept apart from the ranking). A build
   whose profile her real numbers cannot give (a spell never sampled, a
   launcher not examined, a bar that cannot pay the spell beyond the
   healing reserve) is not rated, even while she fields it (its warn-only
   run then uses her ordinary profile, kept as melee's), and only a rating
   `encounter_rated` accepts counts. Fielding another build re-runs the
-  warn-only run for it. She fields the safest: a build without an encounter
+  merged run for it. She fields the safest: a build without an encounter
   warning before one with, then the most XP; among warned builds the
   highest encounter safety. She keeps the build she fields unless another
   is safer (hers warns and the other does not, or both warn and it is
@@ -2224,6 +2233,99 @@ gap says so.
 Not done: shop items that would improve the set (no examined shop stock is
 cached), choosing icestorm or another element per spot by monster
 protections, and fighting with wands.
+
+## The encounter verdict (owner decision, 2026-12-05)
+
+From 2 to 5 December (level 41, 362 health, slash 40, Wizardry 15 with
+Firestorm, the operator's AoE build on every spot) she died about ten
+times to packs in the Burnt Forest (`world_17_72` to `world_19_73`:
+charred treants, singed saplings, burnt drows; "2 attackers at once:
+charred treant, singed sapling"). The encounter model rated those
+circuits 0.003 with a bad pull of 18, yet they ranked first to fifth and
+she farmed them, since the rating only warned. After a death left
+depletion 7, the cure (31s 90c) was short of her 12s 40c with nothing to
+sell; the cure-funding farm started at 20:01 and she then waited 13 hours
+("no farm spot is usable yet"). The owner approved three fixes.
+
+- **The verdict gates the choice** (`farm_analyzer.encounter_passes`,
+  `navigation._analyzer_farm_choice`). A spot the encounter model warns
+  about (encounter safety under 0.8 or a bad pull over 6) is not farmed
+  while another passes. The choice looks in the objectives' own rankings
+  first; outside depletion, when none of theirs passes, the safety
+  ranking's passing spots are next (in its order). Until any rating is
+  known (an older analyzer, or right after a start) an unrated spot
+  passes, so nothing changes until a rating arrives; a new ranking keeps
+  the previous one's ratings by spot identity until its own encounter run
+  succeeds (`_carry_encounters`; while merged runs fail or are cancelled
+  the ratings carry on); a carried rating that run does not replace
+  lapses. Once any rating is known (`FarmAnalyzer.ratings_known`, since
+  she started), an unrated spot no longer passes: it joins the fallback
+  as if rated just at the deadly boundary (0.40; recent failures still
+  come first). A circuit whose spot is re-rated
+  deadly while nothing else is usable is left (`farm-spots-exhausted`), as
+  a quarantined one is. When nothing passes
+  anywhere, the warned spots whose encounter safety is at least 0.40 are
+  the fallback, the fewest recent failures (`recent_kit_failures`, as on
+  the funding farm) and then the highest encounter safety first; then the kit-hazard
+  fallback, also without a deadly spot. A spot under 0.40
+  (`ENCOUNTER_DEADLY_SAFETY`, the analyzer's own "deadly" band: an
+  expected pull costs at least two thirds of her health) is never farmed,
+  fallback or not; with nothing else she waits. The warning, its alert and
+  decisions are unchanged.
+- **The cure-funding farm** keeps every rule above (safe approach, safe
+  spot, the danger cap, no kit-hazard fallback, three deaths and the
+  24-hour backoff) and applies the same verdict to the spots they leave.
+- **Lower-level spots are ranked** (`MIN_XP_FRACTION`). Both analyzer runs
+  pass `--min-xp-fraction 0`. With its default (0.35), the analyzer
+  hid every spot whose XP per kill is under that share of her kill cap:
+  for her slash 40 it ranked 15 spots (monster level 39 to 46), each a
+  Burnt Forest map her kit had failed on or a spot behind an unmodelled
+  approach (Hemlock Cave, the Underground City, Dragons Island), so the
+  funding farm had nothing. A replay of her state at 0 ranks 309: 96 with a
+  known approach, danger under 71 and no encounter warning, 58 of them
+  earning over 2,000 copper an hour (the Eld Woods and Strakewood
+  islands). Runs take longer: in the replay, one at a time, her melee
+  ranking and encounter runs took 50 and 58 s (live: 18 s for the
+  ranking), the Firestorm build's 273 and 275 s. So a new ranking waits up
+  to ten minutes (`ENCOUNTER_GRACE_SECONDS`) for a running encounter run
+  before it cancels it, instead of cancelling it at once: re-rankings at
+  most every ten minutes can no longer cancel every encounter run.
+- **The ranking rates the operator's caster build**
+  (`FarmAnalyzer.ranking_profile`). While the operator fields the AoE or
+  single-target build on every spot (`build_choices["*"]`) and she can
+  field it, the ranking run uses that build's own profile (`build_profile`:
+  its spell's sampled or estimated damage, cost, her SP beyond the healing
+  reserve and regeneration, pack cap and reach), and the Farming tab
+  shows it. Before, the ranking always rated her weapon: the tab read
+  "melee", spell damage 0, max mana 0. Auto, a melee or bow choice, a
+  per-spot choice or a build she cannot field keep her ordinary profile.
+  The merged (verdict) encounter run then rates that same build, even
+  before the circuit fields it; the per-build runs still derive every
+  build from her ordinary profile.
+  This is not why the Burnt Forest rated near zero: its merged rating was
+  already the Firestorm build's (`encounter_style` "aoe-kite"). Firestorm
+  at Wizardry 15 hits for about 11 (estimate 12) on a 13 SP cast, five
+  casts a bar beyond the healing reserve, and her melee rates the same
+  circuits 0.045 in a replay. Ranked for that build, the spots it handles
+  (monster level 11 to 25: Slime Tunnels, the Strakewood and Eld Woods
+  islands) rate 0.84 to 1.
+
+Accepted limits: the thresholds are the warning's, calibrated on one
+character and one zone. Until the first encounter run since she started
+has rated a spot, unrated spots pass: after a restart (her heal samples
+are not persisted) or for a character without a landed heal spell no
+encounter run starts, so she may start towards a spot the rating then
+rules out; the next farm tick re-chooses, and a deadly one is left. While
+merged runs keep failing, or stop starting (no heal landed since a
+restart is not this case: then nothing was rated), carried ratings may be
+stale, from another build too. A caster ranking
+profile is judged from her own state and the world graph's spell levels,
+so it applies from the first ranking after a restart. A caster ranking profile that her
+bar stops paying (depletion lowers her SP) switches the ranking back to her
+ordinary profile, a re-ranking at most every ten minutes. When every spot
+is deadly outside the funding farm she waits with the
+`awaiting-farm-ranking` decision and no dedicated alert. The farm score's
+shadow (`farm_shadow_snapshot`) does not apply the verdict.
 
 ## Packs on a walk: cornered and outclassed (2026-11-24)
 

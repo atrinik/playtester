@@ -9559,6 +9559,18 @@ def _analyzer_farm_choice(
     kit; those with the fewest recent failures (recent_kit_failures) first,
     then the safest, then the least dangerous (the analyzer's danger). With
     none left, it waits. It skips the strict town check above.
+
+    Every choice, the funding farm's included, then respects the analyzer's
+    encounter verdict (owner decision, 2026-12-05): of the spots left, only
+    those it does not warn about (farm_analyzer.encounter_passes; unrated
+    spots pass only until any rating is known) are farmed, from the
+    objectives' views, else (outside depletion) from the safety view. When
+    none passes anywhere, the spots that are not deadly
+    (farm_analyzer.encounter_deadly; an unrated one counts as rated at the
+    deadly boundary) are the fallback, the fewest recent failures and then
+    the highest encounter safety first, and only then the kit hazard
+    fallback above, never with a deadly spot. A deadly spot is never
+    farmed: with nothing else left, it waits.
     """
     analyzer = getattr(client, "farm_analyzer", None)
     if analyzer is None:
@@ -9568,6 +9580,9 @@ def _analyzer_farm_choice(
     now = time.time()
     usable = []
     hazardous = []
+    # The safety view's usable spots, read only when the objectives' views
+    # offer none that passes the encounter verdict (below).
+    spare = []
     # No pick, the fallbacks included, may send her back across a map that
     # just killed her; with no route death recorded, nothing is searched.
     blocked = route_death_blocked_maps(
@@ -9583,7 +9598,10 @@ def _analyzer_farm_choice(
     # A spot whose every resident kind is marked out of her league would
     # be quarantined as soon as she arrived (_observe_out_of_league).
     marked = out_of_league_marks(client)
-    for position, objective in enumerate(objectives):
+    views = (objectives if funding or "safety" in objectives
+             else (*objectives, "safety"))
+    for position, objective in enumerate(views):
+        extra = position >= len(objectives)
         for rank, spot in enumerate(seam_ranking(client, graph, objective)):
             legs = analyzer_spot_legs(spot, graph)
             if (legs and all(float(quarantine.get(path, 0.0) or 0.0) <= now
@@ -9593,20 +9611,11 @@ def _analyzer_farm_choice(
                         graph, (path for path, _ in legs), marked)):
                 entry = (objective, legs, spot)
                 order[id(entry)] = (position, rank)
-                (hazardous if kit_hazardous_spot(client, spot, legs, graph)
-                 else usable).append(entry)
-    if not usable and hazardous and not funding:
-        # Every usable spot is hazardous for her kit: farm the least
-        # dangerous one rather than idle until the hazard ages out, the
-        # one with the safer approach on a tie; a spot whose own
-        # encounters stay under her health (not risky_spot, seam exposure
-        # included) before any that do not. Never on the cure-funding
-        # farm: depleted, she waits for a spot that is not (the 2026-11-17
-        # death spiral farmed exactly that fallback).
-        usable = [min(hazardous, key=lambda entry: (
-            plan.risky_spot(entry[2]),
-            float(entry[2].get("danger", 0.0) or 0.0),
-            -plan.approach_safety(entry[2]), order[id(entry)]))]
+                if kit_hazardous_spot(client, spot, legs, graph):
+                    if not extra:
+                        hazardous.append(entry)
+                else:
+                    (spare if extra else usable).append(entry)
     if funding:
         # The cure-funding farm takes only a spot with a safe approach and
         # a safe spot (neither risky_approach nor risky_spot, seam exposure
@@ -9637,10 +9646,65 @@ def _analyzer_farm_choice(
                   if not plan.risky_approach(entry[2]) and
                   not plan.risky_spot(entry[2]) and
                   _spot_danger(entry[2]) < cap]
-        failures = recent_kit_failures(client)
-        recent = {id(entry): sum(1 for maps in failures
-                                 if maps & {path for path, _ in entry[1]})
-                  for entry in usable}
+    # The encounter verdict (owner decision, 2026-12-05): live, from 2 to 5
+    # December, the Burnt Forest circuits, rated 0.003 with a bad pull of
+    # 18, ranked first to fifth and she died to their packs about ten
+    # times. Only spots the encounter model does not warn about
+    # (encounter_passes: an unrated spot passes) are farmed: the
+    # objectives' own, else the safety view's. When none passes anywhere,
+    # the fallback is the warned spots that are not deadly
+    # (encounter_deadly), the highest encounter safety first; a deadly
+    # spot is never farmed. The cure-funding farm applies the same verdict
+    # to the spots its own rules leave. Once any rating is known (on a
+    # spot here, or from any merged encounter run since she started:
+    # FarmAnalyzer.ratings_known), an unrated spot no longer passes: it
+    # joins the fallback as if rated at the deadly boundary (recent
+    # failures still come first), so a re-ranking's
+    # unrated permutations, or encounter runs that keep failing, never
+    # open the gate.
+    ratings_known = bool(getattr(analyzer, "ratings_known", False)) or any(
+        plan.encounter_rated(entry[2]) for entry in (*usable, *spare, *hazardous))
+
+    def passes(spot: dict) -> bool:
+        return plan.encounter_passes(spot) and (
+            plan.encounter_rated(spot) or not ratings_known)
+
+    def fallback_safety(spot: dict) -> float:
+        return (plan.encounter_safety(spot) if plan.encounter_rated(spot)
+                else plan.ENCOUNTER_DEADLY_SAFETY)
+
+    gate_fallback = False
+    passing = ([entry for entry in usable if passes(entry[2])] or
+               [entry for entry in spare if passes(entry[2])])
+    if passing:
+        usable = passing
+    else:
+        usable = [entry for entry in (*usable, *spare)
+                  if not plan.encounter_deadly(entry[2])]
+        gate_fallback = bool(usable)
+    if not usable and hazardous and not funding:
+        # Every usable spot is hazardous for her kit (or deadly): farm the
+        # least dangerous hazardous one that is not deadly (one that passes
+        # the verdict first) rather than idle
+        # until the hazard ages out, the one with the safer approach on a
+        # tie; a spot whose own encounters stay under her health (not
+        # risky_spot, seam exposure included) before any that do not.
+        # Never on the cure-funding farm: depleted, she waits for a spot
+        # that is not (the 2026-11-17 death spiral farmed exactly that
+        # fallback).
+        survivable = [entry for entry in hazardous
+                      if not plan.encounter_deadly(entry[2])]
+        usable = [min(survivable, key=lambda entry: (
+            not passes(entry[2]),
+            plan.risky_spot(entry[2]),
+            float(entry[2].get("danger", 0.0) or 0.0),
+            -plan.approach_safety(entry[2]), order[id(entry)]))] if survivable else []
+    # The funding farm, and the encounter fallback, put the spots with the
+    # fewest recent failures first (recent_kit_failures).
+    failures = recent_kit_failures(client) if funding or gate_fallback else []
+    recent = {id(entry): sum(1 for maps in failures
+                             if maps & {path for path, _ in entry[1]})
+              for entry in usable}
     # Travel from where she stands: among comparable spots (each tier's
     # measure at least FARM_COMPARABLE_SHARE of its first-ranked spot's),
     # fewest map transitions to the circuit's first map first (map_hops).
@@ -9689,20 +9753,25 @@ def _analyzer_farm_choice(
         overall = spot.get("safety_score")
         safety = (float(overall) if isinstance(overall, (int, float)) and
                   not isinstance(overall, bool) else plan.approach_safety(spot))
+        # On the encounter fallback (no spot passes), the fewest recent
+        # failures, then the highest encounter safety first (unrated just
+        # above deadly).
+        encounter = -fallback_safety(spot) if gate_fallback else 0.0
+        failed = recent[id(entry)] if gate_fallback else 0
         if funding:
             # The cure-funding farm wants the easiest spot, not the safety
             # view's order: its score is capped at 1, and the analyzer
             # orders those ties by its balanced score (FarmAnalyzer.
             # SAFETY_TOP). So the fewest recent failures first, then the
             # safest, and among equally safe spots the least dangerous.
-            return (position, recent[id(entry)], -safety,
+            return (position, recent[id(entry)], encounter, -safety,
                     _spot_danger(spot), rank)
         # Risky spots tied on safety (one approach caps them all) go by
         # their own safety, seam exposure included, then by rank. Safe
         # ones go nearest first among comparable spots (travel), then by
         # rank.
         own = plan.spot_safety(spot) if risky else 0.0
-        return (position, risky, -safety if risky else 0.0, -own,
+        return (failed, encounter, position, risky, -safety if risky else 0.0, -own,
                 *((1, 0.0) if risky else travel(entry, position, risky)),
                 rank)
 
@@ -11547,6 +11616,19 @@ class FarmCircuitTask(BotTask):
                 log.warning("every ranked farm spot is quarantined; holding")
                 self.complete()
                 return True
+            # Nor a spot the encounter model has since rated deadly (owner
+            # decision, 2026-12-05): picked while unrated, it is left once
+            # its rating arrives, though nothing else is usable.
+            current = self._ranked_spot(client) or self.spot or {}
+            if farm_analyzer_plan.encounter_deadly(current):
+                recorder = getattr(client, "record_action", None)
+                if recorder is not None:
+                    recorder("farm-spots-exhausted",
+                             f"{current.get('name', '?')}: rated deadly by the "
+                             "encounter model, and no other spot is usable")
+                log.warning("farm spot rated deadly and no other usable; holding")
+                self.complete()
+                return True
             return False
         objective, desired, spot = choice
         if desired == self.legs:
@@ -11576,10 +11658,24 @@ class FarmCircuitTask(BotTask):
         self._note_encounter(client, spot)
         return True
 
+    def _ranked_spot(self, client: AtrinikClient) -> dict | None:
+        """Her spot as the analyzer's current ranking holds it (its latest
+        encounter rating), by spot identity; None when no view ranks it."""
+        ranking = getattr(getattr(client, "farm_analyzer", None), "ranking", None)
+        if not callable(ranking) or not self.spot:
+            return None
+        key = farm_analyzer_plan.FarmAnalyzer.spot_key(self.spot)
+        for objective in farm_analyzer_plan.OBJECTIVES:
+            for spot in ranking(objective):
+                if farm_analyzer_plan.FarmAnalyzer.spot_key(spot) == key:
+                    return spot
+        return None
+
     def _note_encounter(self, client: AtrinikClient, spot: dict) -> None:
         """Keep her spot's encounter warning current: on the spot she starts
         on, after a switch, and when a new analysis re-rates the same spot.
-        Warn only (owner decision, 2026-11-25). The warning
+        A warned spot is farmed only as the encounter fallback (owner
+        decision, 2026-12-05; _analyzer_farm_choice). The warning
         (farm_analyzer.encounter_warning) is kept on the client as
         ``farm_encounter_warning`` with this circuit, for the dashboard's
         farm-encounter alert while autoplay farms this circuit; a spot left
