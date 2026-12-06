@@ -688,8 +688,11 @@ The rules:
 - **Caster pack line** (`pack_flee_line`; owner decision, 2026-12-06).
   With three or more active threats within 4 tiles a fielded cone caster's
   flee line is `CONE_PACK_FLEE` (0.85, never below her own flee threshold)
-  instead of the 0.94 other builds keep: above it she casts into the pack,
-  at or below it she heals or splits it as before. With two the line stays
+  instead of the 0.94 other builds keep while she fights the pack with
+  the cone: above it she casts into the pack, at or below it she heals or
+  splits it as before. A pack she would split anyway (`cone_pack_hopeless`:
+  five or more, a caster, an out-of-league kind, none she can hurt, low
+  SP) keeps 0.94. With two the line stays
   at 0.80, and the pursuit cast uses the same lines.
 - **Pack cast** (`cone_pack_cast`). With two or more active threats within
   4 tiles and her health above that line, she casts at the pack member
@@ -713,12 +716,16 @@ The rules:
   `farm-pack-split` then adds `reason=`: `pack-of-N`, `caster`,
   `out-of-league`, `futile`, `low-sp`, `no-shot` or `unselectable`.
 - **Casts that do nothing** (`_settle_cone_effect`). Each cone cast is
-  judged once its cone has burnt out (0.75 s): a hit line of its element
-  for more than 0 damage counts. After two casts in a row with none
-  (`CONE_FUTILE_LIMIT`) she records `cone-futile`, and the fighters the
-  last one covered are futile for cones from her square (the finisher's
-  futile lines); when hit lines came but all for 0 (an immune kind the
-  content does not name) they are futile anywhere for five minutes. Live
+  judged once the hit of its deepest covered ring can have arrived (that
+  ring's tick plus two, at the measured server tick, plus her round trip
+  twice) and its own answer has come, and at the latest when her next cone
+  goes: a hit line of its element for more than 0 damage counts. After two
+  casts in a row with none (`CONE_FUTILE_LIMIT`) she records `cone-futile`,
+  and the fighters the last one covered are futile for cones from her
+  square (the finisher's futile lines, which now expire after five
+  minutes); a fighter whose own named hit lines came but all said 0 (an
+  immune kind the content does not name) is futile anywhere for five
+  minutes. Live
   that would have been a cast every 1.3 s for no damage, draining her SP
   and crystal.
 - **Range and position.** The finisher casts at a single target whose ring
@@ -733,15 +740,18 @@ The rules:
   of it. A cone pull reaches four tiles, at any angle.
 - **Cadence** (`cast_timer_ready`). She casts once the server's timer as
   last reported has run out, plus one server tick (the heals' margin). Only
-  an answer of the cone's own timer (`CONE_TIMER_SECONDS`, 9 ticks) is its
-  acknowledgement; one tick alone means the cone failed without its SP.
+  an answer of the cone's own timer (`CONE_TIMER_TICKS`, 9 ticks, within
+  half a tick) is its acknowledgement; one tick alone means the cone
+  failed without its SP. The tick is measured from her acknowledged
+  cones (the first accepted when it implies a tick of 1/16 to 1/4 s).
   Any other timer answering (an automatic swing), or none within
   `CAST_ACK_SECONDS` (0.5 s), means it was dropped: she records
   `cast-dropped`, credits its SP back, does not count it as a cast that did
   nothing, and casts again. A cone and a healing cast are never in flight
   together, so their answers (both 9 ticks) cannot be confused: a heal
   waits for a cone's answer (`offensive_cast_pending`), and a cone for a
-  heal's. The cone has burnt out (5
+  healing spell's, rod's or wand's (a potion or scroll answers with no
+  timer, so it holds nothing). The cone has burnt out (5
   ticks) before her timer runs out (9), so the finisher judges the last
   cast then instead of waiting for feedback. Mid-fight her next cast skips
   the farm's 0.3 s tick throttle, and the engine wakes for it
@@ -762,10 +772,12 @@ The rules:
   her server tick then runs before its swing check. Each farm tick also
   turns it off should one slip by, the engine wakes her for one such pass
   a server tick before her timer runs out, and no heal turns combat back
-  on. A dry caster still fights with her weapon
-  ([combat builds](#combat-builds-per-spot-2026-11-26)), and a breakout or
-  stand that found no cone shot and turned to the sword ends the hold and
-  is left alone for 2 s.
+  on. Combat turned on on purpose stands the guard aside for 2 s
+  (`melee_intended`: the client notes each deliberate combat-on, whether a
+  sword breakout or stand that found no cone shot, which also ends the hold
+  before it sends it, navigation's travel defence or any survival fight),
+  and her next cone cast brings the guard back. A dry caster still fights
+  with her weapon ([combat builds](#combat-builds-per-spot-2026-11-26)).
 - **Offence while hurt** (`cone_fighting`, `SafetyPolicy.enforce` without
   `top_up`). Above the flee line she does not stop to top up her health
   while a cast will follow: she has SP for one (or a charged crystal), and
@@ -806,7 +818,8 @@ Accepted limits:
   farm. A single-target cone on an aggressive farm may still wake one in
   its wedge, as the exact-line cone could; only dangerous ones block it.
 - An immune kind is known from its archetype's name only: one renamed on
-  its map is found by her own casts, two of them, instead.
+  its map is found by her own casts, two of them, instead. Two fighters of
+  one name share their hit lines.
 - Pulls still need a lone target and gather no packs; that is the pull
   planner's job. The analyzer still rates one hit per cast; that belongs to
   the spot model.
@@ -823,7 +836,9 @@ Accepted limits:
   for a drop: the cast is sent again and the server drops that one. Her
   SP budget nets out once her SP arrives, but the fire metric and the
   analyzer's spell attribution count the second send. A swing with the
-  cone's exact timer (9 ticks) would pass for its acknowledgement.
+  cone's exact timer (9 ticks) would pass for its acknowledgement, and the
+  first answer of the cone's, if it implies a plausible tick, sets the
+  tick.
 
 ## Stop: no tasks except survival
 

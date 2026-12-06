@@ -45819,6 +45819,8 @@ class FirestormPackTacticsTests(unittest.TestCase):
         async def set_combat(enabled, force=False):
             client.combat.append(enabled)
             client.combat_force.append(force)
+            client.combat_on_requested_at = (
+                time.monotonic() if enabled else 0.0)
             client.queued.append(("combat", enabled))
 
         async def clear_actions():
@@ -45921,8 +45923,8 @@ class FirestormPackTacticsTests(unittest.TestCase):
         if getattr(client, "offensive_cast_pending_until", 0.0):
             client.offensive_cast_pending_until -= seconds
         if task._cone_effect is not None:
-            fired, covered, sent, lines, element = task._cone_effect
-            task._cone_effect = (fired, covered, sent - seconds, lines, element)
+            fired, covered, sent, *rest = task._cone_effect
+            task._cone_effect = (fired, covered, sent - seconds, *rest)
         if task.safety._heal_pending is not None:
             sent_at, *rest = task.safety._heal_pending
             task.safety._heal_pending = (sent_at - seconds, *rest)
@@ -45932,6 +45934,8 @@ class FirestormPackTacticsTests(unittest.TestCase):
             client.state.messages.append(
                 (time.time(), 0, "",
                  f"You hit kobold for {damage} (0) with fire."))
+        if getattr(client, "combat_on_requested_at", 0.0):
+            client.combat_on_requested_at -= seconds
 
     def casts(self, client):
         return [entry for entry in client.fired if entry[1] == self.FIRESTORM]
@@ -46378,14 +46382,33 @@ class FirestormPackTacticsTests(unittest.TestCase):
 
         self.assertEqual(fired(325), [self.FIRESTORM])  # 88%
         self.assertEqual(fired(310), [self.HEAL])  # 84%: heal or split
-        client, task = self.farm()
+        client, task = self.farm((9, 8), (10, 9), (10, 7))
+        pack = [(1, 9, 8, client.state.map.tile(9, 8).objects[3]),
+                (2, 10, 9, client.state.map.tile(10, 9).objects[3]),
+                (2, 10, 7, client.state.map.tile(10, 7).objects[3])]
         task.safety.flee_below = 0.80
-        self.assertEqual(task.pack_flee_line(client, 3), task.CONE_PACK_FLEE)
-        self.assertEqual(task.pack_flee_line(client, 2), 0.80)
+        self.assertEqual(task.pack_flee_line(client, pack),
+                         task.CONE_PACK_FLEE)
+        self.assertEqual(task.pack_flee_line(client, pack[:2]), 0.80)
         task.safety.flee_below = 0.90
-        self.assertEqual(task.pack_flee_line(client, 3), 0.90)
-        task.fielded_caster = False
+        self.assertEqual(task.pack_flee_line(client, pack), 0.90)
+        task.safety.flee_below = 0.80
+        # A pack she would split keeps the 0.94 line: here with a caster,
+        # and as a bare count; so does a farm without the fielded build.
+        task.map_node.caster_identities.add("kobold")
+        task._seam_cache = None
+        self.assertEqual(task.pack_flee_line(client, pack), 0.94)
+        task.map_node.caster_identities.clear()
+        task._seam_cache = None
         self.assertEqual(task.pack_flee_line(client, 3), 0.94)
+        task.fielded_caster = False
+        self.assertEqual(task.pack_flee_line(client, pack), 0.94)
+        # In the tick: 88% by three casters is below their 0.94 line.
+        client, task = self.farm((9, 8), (10, 9), (10, 7), hp=325)
+        task.safety.heal_below, task.safety.flee_below = 0.95, 0.80
+        task.map_node.caster_identities.add("kobold")
+        self.tick(client, task)
+        self.assertNotIn(self.FIRESTORM, [tag for _, tag in client.fired])
 
     def test_she_turns_combat_off_before_the_server_swings(self):
         # Late in her timer the kobold beside her hits: the server selects
@@ -46537,6 +46560,86 @@ class FirestormPackTacticsTests(unittest.TestCase):
         safety._last_heal = 0.0
         self.assertFalse(asyncio.run(safety.enforce(client, top_up=False)))
         self.assertEqual([tag for _, tag in client.fired], [self.HEAL])
+
+    def test_late_hit_lines_are_waited_for_and_immunity_is_per_name(self):
+        # Two fighters, the far one in ring 4: its first hit lands four
+        # ticks after the cast. A cast is not judged before that hit and a
+        # round trip can have come, so late lines still count.
+        client, task = self.farm((9, 8), (12, 8))
+        self.tick(client, task)
+        self.assertEqual(len(self.casts(client)), 1)
+        task._ack_latency = 0.2
+        sent = task._cone_effect[2]
+        due = sent + (4 + task.CONE_EFFECT_TICKS) * task._tick_seconds + 0.4
+        task._settle_cone_effect(client, due - 0.01)
+        self.assertIsNotNone(task._cone_effect)
+        task._settle_cone_effect(client, due + 0.01)
+        self.assertIsNone(task._cone_effect)
+        self.assertEqual(task._cone_futile_casts, 1)
+        # Immune anywhere only for a fighter whose own lines all said 0:
+        # the kobold's, not the troll beside it, which got no line at all.
+        client, task = self.farm((9, 8), (10, 9))
+        client.state.map.tile(10, 9).objects[3].name = "troll"
+        for _ in range(2):
+            self.tick(client, task)
+            client.state.messages.append(
+                (time.time(), 0, "", "You hit kobold for 0 (-12) with fire."))
+            self.wait(client, task)
+        self.tick(client, task)
+        self.assertEqual(set(task._cone_futile_ids), {100})
+        # Futile lines expire.
+        line = next(iter(task._futile_lines))
+        task._futile_line_at[line] -= task.FUTILE_LINE_SECONDS
+        self.assertFalse(task._line_futile(line))
+        self.assertNotIn(line, task._futile_lines)
+
+    def test_the_guard_comes_back_after_a_sword_fallback(self):
+        client, task = self.farm((9, 8))
+        now = time.monotonic()
+        task._note_melee_fallback(client, now)
+        self.assertFalse(getattr(client, "caster_combat_hold_until", 0.0))
+        client.state.combat = True
+        asyncio.run(task.hold_caster_combat_off(client, now))
+        self.assertEqual(client.combat, [])
+        # Casting the cone again ends the pause: combat goes off.
+        shot = task.finisher_cone_shot(client, 9, 8, 100)
+        asyncio.run(task.send_cone_cast(
+            client, task.combat_spell_item(client), shot))
+        client.combat.clear()
+        client.state.combat = True
+        asyncio.run(task.hold_caster_combat_off(client, time.monotonic()))
+        self.assertEqual(client.combat, [False])
+
+    def test_intended_melee_anywhere_releases_the_guard(self):
+        # Navigation's travel defence (or any survival fight) turns combat
+        # on on purpose: neither the handler nor the tick turns it off.
+        client, task = self.farm((9, 8))
+        self.tick(client, task)
+        asyncio.run(client.set_combat(True, force=True))
+        asyncio.run(self.server_tick(client, melee=False))
+        self.assertEqual(client.combat[-1], True)
+        asyncio.run(task.hold_caster_combat_off(client, time.monotonic()))
+        self.assertEqual(client.combat[-1], True)
+        self.assertFalse(getattr(client, "caster_combat_hold_until", 0.0))
+
+    def test_cone_answers_use_the_measured_tick(self):
+        # A server running 10 ticks a second answers a cone with 0.9 s:
+        # still the cone's nine ticks, and later swings of 3 s are not.
+        client, task = self.farm((10, 8))
+        self.ACTION_TIME, saved = 0.9, self.ACTION_TIME
+        try:
+            self.tick(client, task)
+            self.wait(client, task, 0.3)
+            self.assertFalse(task.cast_timer_ready(client))
+            self.assertNotIn("cast-dropped", self.actions(client))
+            self.assertAlmostEqual(task._tick_seconds, 0.1)
+        finally:
+            self.ACTION_TIME = saved
+        # A potion's pending heal never holds the cone.
+        client, task = self.farm((10, 8))
+        task.safety._heal_pending = (time.monotonic(), 0, 45,
+                                     c.TYPE_POTION, 1)
+        self.assertTrue(task.cast_timer_ready(client))
 
 if __name__ == "__main__":
     unittest.main()
