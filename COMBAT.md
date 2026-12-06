@@ -50,7 +50,9 @@ a pull square. Clearance is now measured against every aggressive resident
 of the map. Residents whose names contain "archer", "bowman", "slinger" or
 "mage" (`RANGED_RESIDENT_MARKERS`) are given a radius of at least 6, because
 they shoot from outside their detection range. The chosen squares are passed
-to `FarmTask` as `pull_squares`.
+to `FarmTask` as `pull_squares`. A spawn with no clear square is skipped,
+unless a fielded cone caster can pull it with its neighbours
+([storm pull planner](#storm-pull-planner-2026-12-06)).
 
 When she pulls, the farm records an anchor. It is the pull square of the
 target spawn nearest the target, provided that spawn is within 6 tiles of
@@ -853,9 +855,9 @@ Accepted limits:
 - An immune kind is known from its archetype's name only: one renamed on
   its map is found by her own casts, two of them, instead. Two fighters of
   one name share their hit lines.
-- Pulls still need a lone target and gather no packs; that is the pull
-  planner's job. The analyzer still rates one hit per cast; that belongs to
-  the spot model.
+- Pulling and gathering packs is the
+  [storm pull planner](#storm-pull-planner-2026-12-06)'s job. The analyzer
+  still rates one hit per cast; that belongs to the spot model.
 - The combat guard answers as fast as the connection: a hit in the server
   tick just before her timer runs out can still draw a swing when the
   round trip is longer than the rest of that tick, or while her event loop
@@ -870,6 +872,181 @@ Accepted limits:
   SP budget nets out once her SP arrives, but the fire metric and the
   analyzer's spell attribution count the second send. A swing with the
   cone's exact timer (9 ticks) would pass for its acknowledgement.
+
+## Storm pull planner (2026-12-06)
+
+Live at `underground_city_0_0` on 5 and 6 December she killed one
+respawning brown cave pudding 28 times in two hours, and none of the 11 orcs
+or three of the four slimes. Pull squares skipped every spawn with no square
+clear of the other residents: seven of the fifteen there, the orc and slime
+clusters. Pulls came one monster at a time, and orcs that came as two or
+three were split and run from. The planner lets a fielded cone caster pull
+a small group she can pay for, gather it into one cone and cast until it is
+dead. It applies when the farm's caster build casts a cone (Firestorm or
+Icestorm), on aggressive farms, with the residents' health from her circuit
+(`FarmTask.storm_spell`). Other builds keep the rules above.
+
+What the server does (atrinik/classic, read in the code):
+
+- **Noticing.** A monster with no enemy looks for one on each of its own
+  moves (`find_nearest_enemy`, `server/monster.c`). It notices her within
+  its sensing range (`item_power`: usually 3, some 4 to 6, halved asleep),
+  measured as `isqrt(dx² + dy²)`, with line of sight.
+- **Chasing.** It keeps its first enemy: there is no threat table, and a
+  hit does not change its enemy. With one it moves at four times its arch
+  speed: orcs about 1.5 tiles a second, goblins about 2, puddings about 1.
+  She walks about 7 a second, about 3 at the farm's tick.
+- **Leash.** Each of its moves with her 9 tiles or more away
+  (`MAX_AGGRO_RANGE`) counts, and past 12 (`MAX_AGGRO_TIME`) it drops her:
+  about 8 s for an orc, 12 for a pudding. Losing sight of her does not.
+- **Help calls** (`monster_enemy_signal`). On taking an enemy and on each
+  move after, there is a 1 in N chance (by Int: 1 in 9 for orcs). The call
+  reaches floor(1.5 × item_power) less the caller's Manhattan distance to
+  her. At item_power 3 only a caller within 3 tiles of her calls at all, and
+  only idle allies 1 to 3 tiles from it hear.
+- **Health** (`living_update_monster`): maxhp × (level + 3) + (level / 2) ×
+  maxhp, over 10. An orc fighter at L30 has 331; a brown cave pudding at
+  L32 has 290.
+- **Damage** (`SP_level_dam_adjust`): 3 × (0.75 + Wizardry / 4), rolled once
+  a cast between 80% and all of it. That is 12.5 a hit on average at
+  Wizardry 16, so about 37 a cast to each monster one or two tiles away.
+
+The rules:
+
+- **Budget** (`storm_budget`, `storm_need`).
+  - Her casts: her SP beyond the healing reserve plus her crystal's charge,
+    over the cast's cost. With 86 SP and a full crystal that is 13.
+  - A group's casts (`storm_casts_needed`) assume the worst: the chasers
+    line up in her cone one a ring, the weakest in front. The nearest two
+    take 3 hits a cast and the next two take 2. One spare cast is added
+    (`STORM_SPARE_CASTS`).
+  - One orc takes 9 casts (live, a pudding took 9). Two take 9 (10 with the
+    spare), and three or four take 12 (13).
+  - `storm_group_cap` is the most of one kind, 2 to 4, that her casts pay:
+    4 orcs with a full crystal, none without one.
+- **Storm groups** (`FarmCircuitTask._new_child`, `storm_group`). A spawn
+  with no clear pull square is pulled with its neighbours from one square.
+  - The square is on the spawn's perimeter and inside the clearance radius
+    of 2 to 4 (`PACK_CAST_MAX_PACK`) resident spawns. None of them may be
+    ranged, an authored caster or of unknown health. It is clear of every
+    other resident, as a lone square is.
+  - The preference: the fewest members (a cluster split into small groups),
+    then no member beside the square, then room from the others, then
+    mobility.
+  - Lone squares stay as they were. At `underground_city_0_0` all 15 spawns
+    now have a square: 8 lone and 7 groups (four orc pairs, a slime pair and
+    two slime triples).
+  - The farm gets `storm_groups` (square → spawns, each with its kind and
+    health) and `resident_hp` (kind → health), from the authored maxhp and
+    level (`NamedSpawn.max_hp`).
+- **Plan or pass** (`storm_patrol_skip`). Heading for a group's square, she
+  checks the group's casts against her budget and its kinds against her
+  out-of-league marks.
+  - She records `storm-pull-plan` (the square, the group's size, `need`,
+    `budget`, `cap` and kinds) when she steps toward a group she can pull.
+  - Otherwise she records `storm-pull-skip` with `reason=budget` or
+    `out-of-league`, and the patrol passes the square.
+  - Each is recorded once until that square's verdict changes, so a square
+    the patrol cannot reach and cycles past records nothing more.
+  - With no square she can pull, she holds. She rests to a full bar and
+    banks her crystal before a pull anyway.
+- **Waking the group** (`_storm_tag`, `storm-pull-tag`). A monster within
+  its radius may not have noticed her yet, and the pack rules would cast at
+  the first two within reach before they come.
+  - So she holds while she has at most one chaser and either two or more
+    that may chase her or a group's square within 3 tiles.
+  - Short of the square she steps onto it, which wakes the whole group.
+  - She steps off a lone chaser beside her, but never out of the radius of
+    one that has yet to notice her.
+  - This lasts at most 4 s (`STORM_TAG_SECONDS`), and never with another
+    creature beside her.
+- **Chasers** (`note_storm_chasers`). One seen within its radius that then
+  leaves its square, stands beside her or is her engaged target chases her.
+  It stays a chaser, and an active threat wherever it is, until it has been
+  9 tiles away or out of view for 12 s (`STORM_CHASER_SECONDS`). One gone
+  from view within 5 tiles of her was killed and is forgotten at once.
+- **Gather** (`_storm_gather`). Two or more chasers before her first cast
+  start a pull: `storm-pull-gather` (chasers, planned, need, budget, kinds,
+  square).
+  - While one cone aimed at one of them covers them all (`one_wedge`; the
+    server aims at the selected target) and none is beside her, she holds
+    and lets them close.
+  - Otherwise she steps away (`_storm_step`, `storm-pull-step`). The square
+    wakes nobody else, is 2 tiles or more from every chaser and keeps them
+    all within 7 tiles (`STORM_LEASH_TILES`, two inside the leash).
+  - She prefers a step that brings them into one cone, then room to go on,
+    then away from them, then an orthogonal step, then her last direction.
+    Chasers following her along a line arrive in a column or side by side,
+    one cone. After diagonal steps they arrive at right angles, which needs
+    two cones.
+- **Turn** (`_storm_turn`, `storm-pull-turn`). She casts when one cone
+  covers every chaser in view at rings 1 and 2, or one is beside her. After
+  6 s (`STORM_GATHER_SECONDS`) she casts the best cone there is. The record
+  gives `covered=N/M`, hits, ring, aligned, and the gather's seconds and
+  steps.
+- **Fight** (`_storm_fight`, `storm-pull-cast`). After the turn, with two or
+  more in view:
+  - She casts the best cone (`best_cone_shot`) whenever the server takes a
+    cast.
+  - Between casts she steps away from one beside her, or to bring them back
+    into one cone.
+  - With one left, the finisher fights it. `storm-pull-done` (chasers,
+    casts, seconds) follows once nobody chases her.
+- **Abort** (`storm_pull_abort`, `storm-pull-abort` with a `reason=`):
+  - `health`: below the flee line (the pack flee line with two or more
+    near). Healing and retreat go on as before.
+  - `joined`: more chasers than planned (help calls, a wanderer) that her
+    casts do not pay, or more than 4.
+  - `budget`: chasers she cannot pay for, before she turns.
+  - `caster`, `out-of-league`: never pulled. The pack rules split these too.
+  - `dry`: out of SP for a cast with no crystal charge; her dry fallback
+    decides.
+
+  Except after `health`, she then never engages them. The farm retreat
+  steps away from one within 2 tiles; otherwise she flees in a straight line
+  (`storm-pull-flee`), faster than they follow, until the leash drops them.
+  This lasts at most 20 s (`STORM_ABORT_SECONDS`). Meanwhile a pack is split
+  with `reason=storm-joined` (or the abort's reason), and she tops up rather
+  than fights on. No new pull starts until nobody chases her.
+
+The tests run against `StormWorld` in `test_bot.py`, a fake that keeps the
+server's rules. Monsters notice her on their own moves by Euclidean sensing
+range, chase at four times arch speed and stop beside her. They give up
+after 12 moves 9 tiles away and call for help with the server's reach. Her
+casts burn by the cone's rings and hits.
+
+Expected effect: every spawn at `underground_city_0_0` is pulled, the orc
+pairs and slime groups as well as the lone pudding. In the tests a pair of
+L30 orcs dies in 10 casts (a bar and part of the crystal), both in the cone
+on every cast, where one orc alone took 9. None of this has been checked in
+game.
+
+Accepted limits, and the rest of the plan:
+
+- **The pack flee line is unchanged.** It is 0.94 with three or more within
+  4 tiles, so a group of three fights only from 94% health, and an orc's
+  first hit ends the pull (`health`). Pairs (flee line 0.80) are the useful
+  size today. Groups of three and four need an owner decision on that line.
+- **No magic bullet tagging yet.** She wakes a group only by stepping onto
+  its square. Tagging one member from range with magic bullet (11 SP, 12
+  tiles) would split clusters further and pull from cover.
+- **No doorways or corridors.** She gathers on whatever ground the squares
+  give, stepping orthogonally, and walls only stop her steps. Fighting from
+  the analyzer's doorway chokepoints comes next.
+- **Noticing is approximate.** It is modelled by the authored radius
+  (Chebyshev, a little wider than the server's range) without line of
+  sight. A member behind a wall counts in the plan and may never come; the
+  4 s wake and 6 s gather limits end the wait. A sleeping member (half
+  range) comes only on a help call, and a monster that wanders into her
+  radius and moves counts as a chaser.
+- **The budget is a worst case.** It leaves out regeneration during the
+  fight, Pow and fire attunement, and assumes a column. A fire-protected
+  resident would make it optimistic; none on today's spots is.
+- **Escapes on small maps.** A straight flee meets walls soon. The farm
+  retreat then steps, and after 20 s the pack rules fight whatever still
+  chases her.
+- **The analyzer still rates one monster a pull.** That belongs to the spot
+  model.
 
 ## Stop: no tasks except survival
 
@@ -2979,7 +3156,9 @@ Open questions:
 
 - The route to Lyondale.
 - Storm damage against golem HP: how many casts a pack needs, and whether
-  she can afford them from one mana bar.
+  she can afford them from one mana bar. The
+  [storm pull planner](#storm-pull-planner-2026-12-06) counts it per group
+  from the authored health.
 - Whether one cone can hit the same monster more than once. Answered: yes,
   three times at one or two tiles, twice at three or four, once at five
   ([Firestorm pack tactics](#firestorm-pack-tactics-2026-12-06)).

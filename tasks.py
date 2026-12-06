@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import heapq
 import logging
+import math
 import random
 import re
 import time
@@ -662,6 +663,106 @@ class ConeShot:
     dangerous: int = 0
     # The deepest ring a covered fighter stands in (when its hit lands).
     deepest: int = 0
+
+
+# Storm pulls (COMBAT.md, "Storm pull planner"): a fielded cone caster
+# gathers a small group of chasers into one wedge and casts at it.
+#
+# A monster drops her as its enemy after this many of its own moves with
+# her MAX_AGGRO_RANGE tiles or more away (types/monster.c, global.h):
+# about 6 s for goblins and 8 s for orcs.
+MAX_AGGRO_TIME = 12
+# Firestorm's and Icestorm's base damage (spellist.h bdam).
+CONE_BASE_DAMAGE = 3
+
+
+def monster_max_hp(base_maxhp: int, level: int) -> int:
+    """A monster's maximum health from its authored maxhp and its level
+    (living_update_monster, server/living.c)."""
+    base = max(0, int(base_maxhp))
+    level = max(0, int(level))
+    return (base * (level + 3) + (level // 2) * base) // 10
+
+
+def cone_hit_damage(skill_level: int) -> float:
+    """The mean damage of one cone hit at this Wizardry level.
+
+    SP_level_dam_adjust (server/spell_util.c): bdam times LEVEL_DAMAGE
+    (0.75 + level / 4), rolled once a cast between 80% (rounded) and all of
+    it. Pow from 16 and fire attunement add to it, and a monster's fire
+    protection takes from it; leaving them all out errs low against the
+    unprotected residents the planner pulls.
+    """
+    damage = CONE_BASE_DAMAGE * (0.75 + 0.25 * max(0, int(skill_level)))
+    return (int(damage * 0.8 + 0.5) + int(damage)) / 2
+
+
+def storm_casts_needed(healths: Sequence[int], hit: float) -> int:
+    """Cone casts to kill a gathered group with these healths at ``hit``
+    damage a hit.
+
+    At worst the chasers line up behind each other in her wedge (a
+    corridor): one a ring, so the nearest two take 3 hits a cast and the
+    next two take 2 (CONE_RING_HITS), the weakest in front. Each death
+    moves the rest up. An open room bunches them closer, so this errs
+    high.
+    """
+    if hit <= 0:
+        return 10 ** 6
+    left = sorted(max(1, math.ceil(hp / hit)) for hp in healths if hp > 0)
+    casts = 0
+    while left:
+        casts += 1
+        left = [need - (CONE_RING_HITS[index] if index < CONE_REACH else 0)
+                for index, need in enumerate(left)]
+        left = [need for need in left if need > 0]
+    return casts
+
+
+def storm_group_cap(health: int, casts: int, hit: float, spare: int,
+                    largest: int) -> int:
+    """The most monsters of this health, from 2 to ``largest``, whose
+    gathered kill (storm_casts_needed, plus ``spare`` casts) ``casts``
+    pay; 0 when two are too many."""
+    return max((size for size in range(2, largest + 1)
+                if storm_casts_needed((health,) * size, hit) + spare <= casts),
+               default=0)
+
+
+def one_wedge(offsets: Sequence[tuple[int, int]]) -> bool:
+    """Whether one cone aimed at one of these offsets from her takes in
+    all of them on open ground, however far (cone_rings out to the
+    farthest): the server aims the cone at her selected target, so the
+    axis is one of theirs. Two chasers at right angles beside her (north
+    and west) fit no such cone."""
+    if not offsets:
+        return False
+    reach = max(max(abs(dx), abs(dy)) for dx, dy in offsets)
+    return any(
+        all(offset in rings for offset in offsets)
+        for rings in (cone_rings(axis, lambda x, y: False, reach)
+                      for axis in offsets if axis != (0, 0)))
+
+
+@dataclass
+class StormPull:
+    """A storm pull in progress (FarmTask.storm_pull_tick).
+
+    When it began; the chasers it planned for; the casts her SP and
+    crystal paid then and the casts the planned group needed; the storm
+    group's square she pulled from (None for a pack met elsewhere); the
+    most chasers seen; the gather steps taken; when she turned to cast (0
+    while gathering); and her cone cast count at the start.
+    """
+    started: float
+    planned: int
+    budget: int
+    need: int
+    goal: tuple[int, int] | None = None
+    most: int = 0
+    steps: int = 0
+    turned_at: float = 0.0
+    casts_at_start: int = 0
 
 
 def cover_cells(dx: int, dy: int) -> list[tuple[int, int]]:
@@ -3369,6 +3470,33 @@ class FarmTask(BotTask):
     CONE_EFFECT_TICKS = 2
     # A futile line (a target and her square) is futile this long.
     FUTILE_LINE_SECONDS = 300.0
+    # Storm pulls (storm_pull_tick; COMBAT.md, "Storm pull planner"):
+    # - a group's kill needs STORM_SPARE_CASTS beyond storm_casts_needed;
+    # - she turns once every chaser is at ring STORM_TURN_RING or nearer in
+    #   one cone, and gathers for at most STORM_GATHER_SECONDS;
+    # - she keeps every chaser within STORM_LEASH_TILES (two inside the
+    #   server's MAX_AGGRO_RANGE), so none gives up mid-gather;
+    # - a chaser MAX_AGGRO_RANGE or more away, or out of view, for
+    #   STORM_CHASER_SECONDS has given up (orcs take about 8 s, the slow
+    #   puddings about 12); one gone from view within STORM_KILL_TILES of
+    #   her was killed;
+    # - after an abort she escapes, never engaging, for at most
+    #   STORM_ABORT_SECONDS (orcs give up about 8 s after she is 9 tiles
+    #   away);
+    # - before a fight she waits for a group to show it chases her, and
+    #   walks onto a storm group's square within STORM_TAG_TILES, for at
+    #   most STORM_TAG_SECONDS: the square wakes the whole group.
+    STORM_SPARE_CASTS = 1
+    STORM_TURN_RING = 2
+    STORM_GATHER_SECONDS = 6.0
+    STORM_LEASH_TILES = MAX_AGGRO_RANGE - 2
+    STORM_CHASER_SECONDS = 12.0
+    STORM_KILL_TILES = 5
+    STORM_ABORT_SECONDS = 20.0
+    STORM_TAG_TILES = 3
+    STORM_TAG_SECONDS = 4.0
+    # The kite step bookkeeping's target id for storm pull steps.
+    STORM_STEP_ID = -1
     # A cone cast the server has not answered with a new action timer this
     # long was dropped (socket_command_fire drops a fire while the timer
     # runs, without a word): it is sent again (cast_timer_ready).
@@ -3457,7 +3585,11 @@ class FarmTask(BotTask):
                  pull_squares: dict[
                      tuple[int, int], tuple[int, int]] | None = None,
                  allow_launchers: bool | None = None,
-                 resident_spawns: list[tuple[int, int, int]] | None = None):
+                 resident_spawns: list[tuple[int, int, int]] | None = None,
+                 resident_hp: dict[str, int] | None = None,
+                 storm_groups: dict[
+                     tuple[int, int],
+                     Sequence[tuple[int, int, str, int]]] | None = None):
         super().__init__(f"farm:{target or item or zone or 'current-zone'}")
         self.zone = zone
         self.target_pattern = re.compile(target, re.I) if target else None
@@ -3538,6 +3670,39 @@ class FarmTask(BotTask):
         self.resident_spawns = [
             (int(x), int(y), max(1, int(radius)))
             for x, y, radius in (resident_spawns or ())]
+        # A fielded cone caster's storm pulls (COMBAT.md, "Storm pull
+        # planner"): the farm map's residents' authored maximum health by
+        # kind (the planner applies only with it), and its storm groups: a
+        # pull square -> the spawns (x, y, kind, maximum health) it wakes.
+        self.resident_hp = {
+            str(kind).casefold(): int(hp)
+            for kind, hp in (resident_hp or {}).items() if int(hp) > 0}
+        self.storm_groups = {
+            (int(goal[0]), int(goal[1])): tuple(
+                (int(x), int(y), str(kind), int(hp))
+                for x, y, kind, hp in members)
+            for goal, members in (storm_groups or {}).items()}
+        # The pull in progress; who chases her (target id -> when last seen
+        # chasing), who may (target id -> the square it stood on when seen
+        # within its radius), since when each chaser has been
+        # MAX_AGGRO_RANGE or more away and how far it was when last seen;
+        # when nobody last chased her; an abort (reason, until); the last
+        # storm step's direction; the storm group square the patrol heads
+        # for, its plan's record, the last patrol record by square and when
+        # she began waking its group; and her cone casts sent.
+        self._storm: StormPull | None = None
+        self._storm_chasers: dict[int, float] = {}
+        self._storm_seen: dict[int, tuple[int, int]] = {}
+        self._storm_far_since: dict[int, float] = {}
+        self._storm_reach: dict[int, int] = {}
+        self._storm_quiet_at = 0.0
+        self._storm_abort: tuple[str, float] | None = None
+        self._storm_step_dir = 0
+        self._storm_goal: tuple[int, int] | None = None
+        self._storm_plan: tuple[tuple[int, int], str] | None = None
+        self._storm_notes: dict[tuple[int, int], str] = {}
+        self._storm_tag_since = 0.0
+        self._cone_cast_count = 0
         # Squares she stood on without hostile contact (path, x, y) ->
         # monotonic time: the cleared trail a retreat backs out along.
         self._cleared_trail: dict[tuple[str, int, int], float] = {}
@@ -5952,6 +6117,7 @@ class FarmTask(BotTask):
         self.commit_offensive_spell(client, spell)
         self._note_side_cast(shot.target_id)
         self._last_cone_cast_at = now
+        self._cone_cast_count += 1
         self._caster_stall = None
         # A cast answers a pursuit, as the pursuit cast does: steps between
         # casts count towards a pursued stand afresh.
@@ -6034,7 +6200,13 @@ class FarmTask(BotTask):
         it, or "": more than PACK_CAST_MAX_PACK, an authored caster or an
         out-of-league kind among them, none her cone can hurt
         (cone_useless), or SP for fewer than PACK_CAST_MIN_CASTS casts
-        beyond the healing reserve with no charge in her mana crystal."""
+        beyond the healing reserve with no charge in her mana crystal.
+        While an aborted storm pull keeps her escaping (storm_pull_abort),
+        "storm-" and its reason."""
+        abort = self._storm_abort
+        if (abort is not None and abort[0] != "health" and
+                time.monotonic() < abort[1]):
+            return f"storm-{abort[0]}"
         if len(pack) > self.PACK_CAST_MAX_PACK:
             return f"pack-of-{len(pack)}"
         for entry in pack:
@@ -6234,6 +6406,721 @@ class FarmTask(BotTask):
             not self.out_of_league_idle(client, obj, hostile_contact) and
             self.finisher_cone_shot(client, x, y, obj.target_id) is not None
             for distance, x, y, obj in fighters)
+
+    # -- Storm pulls (COMBAT.md, "Storm pull planner") ---------------------
+
+    def storm_spell(self, client: AtrinikClient) -> Item | None:
+        """The cone a storm pull casts, or None when the planner does not
+        apply: it needs a fielded cone caster who can cast
+        (cone_caster_spell), an aggressive farm and the residents' health
+        from her circuit (resident_hp)."""
+        if self.neutral_targets or not self.resident_hp:
+            return None
+        return self.cone_caster_spell(client)
+
+    @staticmethod
+    def storm_hit(client: AtrinikClient) -> float:
+        """Her cone's mean damage a hit at her Wizardry level."""
+        level = max((int(item.extra.get("level", 0) or 0)
+                     for item in client.state.inventory
+                     if item.item_type == c.TYPE_SKILL and
+                     item.name.casefold() == "wizardry spells"), default=0)
+        return cone_hit_damage(level)
+
+    def storm_budget(self, client: AtrinikClient, spell: Item) -> int:
+        """The casts her SP beyond the healing reserve and her crystal's
+        charge pay together (a draw refills her SP for more casts)."""
+        cost = max(1, int(spell.extra.get("cost", 0) or 0))
+        spare = max(0, self._sync_offensive_spell_budget(client) -
+                    self.healing_mana_reserve(client))
+        return (spare + max(0, ManaCrystal.known_charge(client) or 0)) // cost
+
+    def storm_need(self, client: AtrinikClient, healths) -> int:
+        """The casts a gathered group with these healths needs
+        (storm_casts_needed, plus STORM_SPARE_CASTS)."""
+        return (storm_casts_needed(list(healths), self.storm_hit(client)) +
+                self.STORM_SPARE_CASTS)
+
+    def resident_health(self, client: AtrinikClient, obj) -> int:
+        """A visible monster's health left: its kind's authored maximum
+        (resident_hp; the toughest resident's for a kind the map does not
+        list) times its health bar."""
+        semantic = map_object_semantic(client, obj).casefold()
+        hp = max((value for kind, value in self.resident_hp.items()
+                  if _same_semantic_identity(kind, semantic)),
+                 default=max(self.resident_hp.values()))
+        share = min(100, int(getattr(obj, "target_hp", 0) or 100))
+        return max(1, hp * share // 100)
+
+    def storm_patrol_skip(self, client: AtrinikClient,
+                          goal: tuple[int, int]) -> bool:
+        """Whether the patrol passes its next square ``goal``: a storm
+        group's square (storm_groups) whose gathered kill her SP and crystal
+        cannot pay now (storm_need against storm_budget), or with a kind
+        out of her league (out_of_league: it out-healed her lately).
+
+        Passing one she records storm-pull-skip with its reason
+        (``budget``, ``out-of-league``); stepping toward one she can pull,
+        storm-pull-plan (note_storm_plan). Each names the square, the
+        group's size, the casts it needs, her budget, the most of its
+        toughest kind she could gather on it (``cap``, 2 to
+        PACK_CAST_MAX_PACK; 0 for none) and its kinds, and is recorded once
+        until that square's verdict changes: an unreachable square the
+        patrol cycles past records nothing more.
+        """
+        group = self.storm_groups.get(goal)
+        spell = self.storm_spell(client) if group else None
+        if spell is None:
+            self._storm_goal = None
+            return False
+        healths = [member[3] for member in group]
+        need = self.storm_need(client, healths)
+        budget = self.storm_budget(client, spell)
+        now = time.monotonic()
+        kinds = {self._kind_key(member[2]) for member in group}
+        reason = (
+            "out-of-league" if any(
+                until > now and self._kind_key(kind) in kinds
+                for kind, until in (getattr(
+                    client, "out_of_league_kinds", None) or {}).items()) else
+            "budget" if need > budget else "")
+        skip = bool(reason)
+        self._storm_goal = None if skip else goal
+        cap = storm_group_cap(
+            max(healths), budget, self.storm_hit(client),
+            self.STORM_SPARE_CASTS, self.PACK_CAST_MAX_PACK)
+        names = "+".join(sorted({member[2] for member in group}))
+        self._storm_plan = (goal, (
+            f"goal={goal[0]},{goal[1]} group={len(group)} need={need} "
+            f"budget={budget} cap={cap} kinds={names}"))
+        if skip:
+            self._note_storm_patrol(
+                client, goal, "storm-pull-skip",
+                f"{self._storm_plan[1]} reason={reason}")
+        return skip
+
+    def note_storm_plan(self, client: AtrinikClient,
+                        goal: tuple[int, int]) -> None:
+        """She steps toward ``goal``: storm-pull-plan, when it is the storm
+        group square storm_patrol_skip let her pull."""
+        plan = self._storm_plan
+        if plan is not None and plan[0] == goal and self._storm_goal == goal:
+            self._note_storm_patrol(client, goal, "storm-pull-plan", plan[1])
+
+    def _note_storm_patrol(self, client: AtrinikClient,
+                           goal: tuple[int, int], action: str,
+                           detail: str) -> None:
+        if self._storm_notes.get(goal) == action:
+            return
+        self._storm_notes[goal] = action
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder(action, detail)
+
+    def note_storm_chasers(self, client: AtrinikClient, threats,
+                           now: float) -> list:
+        """Remember who chases her; return those in view (threat entries).
+
+        A monster notices her within its sensing range (its detection
+        radius here), on one of its own moves, and then chases her: it
+        keeps her as its enemy until it dies or she has been
+        MAX_AGGRO_RANGE (Euclidean, as the server measures) or more away
+        for MAX_AGGRO_TIME of its moves. It has no threat table and losing
+        sight of her does not end it. So a monster seen within its
+        detection radius is a candidate (_storm_seen, with its square), and
+        a chaser once it has left that square, stands beside her or is her
+        engaged target. A chaser stays one while in view and nearer than
+        that, and is forgotten after STORM_CHASER_SECONDS out of view or
+        that far away, or at once when it is gone from view within
+        STORM_KILL_TILES of her (killed); a candidate when it is out of
+        view or out of its radius again.
+        """
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        engaged = self._engaged_target[0] if self._engaged_target else 0
+        visible = {entry[3].target_id: entry for entry in threats}
+        for distance, x, y, obj in threats:
+            target_id = obj.target_id
+            if (target_id in self._storm_chasers or
+                    self.authored_peaceful(client, obj)):
+                continue
+            square = (m.world_x + x - cx, m.world_y + y - cy)
+            first = self._storm_seen.get(target_id)
+            if first is None:
+                if distance <= self.detection_radius(client, obj):
+                    self._storm_seen[target_id] = first = square
+                else:
+                    continue
+            if first != square or distance <= 1 or target_id == engaged:
+                self._storm_seen.pop(target_id, None)
+                self._storm_chasers[target_id] = now
+        for target_id in list(self._storm_seen):
+            entry = visible.get(target_id)
+            if (entry is None or
+                    entry[0] > self.detection_radius(client, entry[3])):
+                self._storm_seen.pop(target_id, None)
+        chasers = []
+        for target_id, seen in list(self._storm_chasers.items()):
+            entry = visible.get(target_id)
+            if entry is None:
+                if (now - seen > self.STORM_CHASER_SECONDS or
+                        self._storm_reach.get(target_id, 99) <=
+                        self.STORM_KILL_TILES):
+                    self._storm_chasers.pop(target_id, None)
+                    self._storm_far_since.pop(target_id, None)
+                    self._storm_reach.pop(target_id, None)
+                continue
+            self._storm_reach[target_id] = entry[0]
+            dx, dy = entry[1] - cx, entry[2] - cy
+            if math.isqrt(dx * dx + dy * dy) >= MAX_AGGRO_RANGE:
+                far = self._storm_far_since.setdefault(target_id, now)
+                if now - far > self.STORM_CHASER_SECONDS:
+                    self._storm_chasers.pop(target_id, None)
+                    self._storm_far_since.pop(target_id, None)
+                    self._storm_reach.pop(target_id, None)
+                    continue
+            else:
+                self._storm_far_since.pop(target_id, None)
+                self._storm_chasers[target_id] = now
+            chasers.append(entry)
+        return chasers
+
+    def storm_chaser(self, target_id: int) -> bool:
+        """Whether this monster chases her in a storm pull (an active
+        threat wherever it is)."""
+        return target_id in self._storm_chasers
+
+    async def storm_pull_tick(self, client: AtrinikClient, threats) -> bool:
+        """A fielded cone caster's storm pull, before the pack rules.
+
+        ``threats`` are the tick's (distance, view x, view y, object). A
+        pull starts when two or more chasers come at her before her first
+        cast at them: she gathers them (_storm_gather) and turns to cast
+        once they are bunched in one cone (storm-pull-turn); after that
+        she fights it (_storm_fight). Before that she waits briefly for a
+        group to show it chases her, and wakes a storm group from its
+        square (_storm_tag). The pull aborts (storm_pull_abort) when more
+        chasers come than her SP and crystal pay or than a pack she casts at
+        (PACK_CAST_MAX_PACK), or with an authored caster or an
+        out-of-league kind among them; she then escapes (_storm_escape)
+        until they give up, for at most STORM_ABORT_SECONDS. True when it
+        took the tick.
+        """
+        spell = self.storm_spell(client)
+        now = time.monotonic()
+        if spell is None:
+            # Not (or no longer: dry) a cone caster's farm.
+            self.storm_pull_abort(client, "dry")
+            self._storm_abort = None
+            self._storm_chasers.clear()
+            self._storm_seen.clear()
+            self._storm_far_since.clear()
+            self._storm_reach.clear()
+            return False
+        chasers = self.note_storm_chasers(client, threats, now)
+        if not self._storm_chasers:
+            if self._storm is not None:
+                self._storm_done(client, now)
+            self._storm_quiet_at = now
+            self._storm_abort = None
+            if not self._storm_seen:
+                self._storm_tag_since = 0.0
+                return False
+            return await self._storm_tag(client, chasers, now)
+        abort = self._storm_abort
+        if abort is not None:
+            if abort[0] == "health" or now >= abort[1]:
+                return False
+            return await self._storm_escape(client, chasers, now)
+        storm = self._storm
+        if storm is None:
+            if (self._last_cone_cast_at and
+                    self._last_cone_cast_at >= self._storm_quiet_at):
+                # A fight already under way: the pack rules go on.
+                return False
+            if len(chasers) < 2:
+                return await self._storm_tag(client, chasers, now)
+            storm = self._storm_begin(client, spell, chasers, now)
+        reason = self._storm_abort_reason(client, spell, storm, chasers)
+        if reason:
+            self.storm_pull_abort(client, reason)
+            return await self._storm_escape(client, chasers, now)
+        storm.most = max(storm.most, len(self._storm_chasers))
+        if not storm.turned_at and self._last_cone_cast_at > storm.started:
+            # Another rule cast first (a breakout): the fight is on.
+            storm.turned_at = self._last_cone_cast_at
+        if storm.turned_at:
+            return await self._storm_fight(client, spell, storm, chasers, now)
+        return await self._storm_gather(client, spell, storm, chasers, now)
+
+    def _storm_begin(self, client: AtrinikClient, spell: Item, chasers,
+                     now: float) -> StormPull:
+        """Start a storm pull at the chasers in view: storm-pull-gather."""
+        m = client.state.map
+        goal = self._storm_goal
+        group = self.storm_groups.get(goal) if goal is not None else None
+        if group is not None and max(
+                abs(goal[0] - m.world_x),
+                abs(goal[1] - m.world_y)) > self.STORM_TAG_TILES:
+            goal, group = None, None
+        count = len(self._storm_chasers)
+        healths = [self.resident_health(client, entry[3])
+                   for entry in chasers]
+        storm = StormPull(
+            started=now, planned=len(group) if group else count,
+            budget=self.storm_budget(client, spell),
+            need=self.storm_need(client, healths), goal=goal, most=count,
+            casts_at_start=self._cone_cast_count)
+        self._storm = storm
+        self._storm_step_dir = 0
+        self._storm_tag_since = 0.0
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            kinds = "+".join(sorted({
+                map_object_semantic(client, entry[3]).casefold()
+                for entry in chasers}))
+            recorder("storm-pull-gather",
+                     f"chasers={count} planned={storm.planned} "
+                     f"need={storm.need} budget={storm.budget} "
+                     f"kinds={kinds}" +
+                     (f" goal={goal[0]},{goal[1]}" if goal else ""))
+        return storm
+
+    def _storm_abort_reason(self, client: AtrinikClient, spell: Item,
+                            storm: StormPull, chasers) -> str:
+        """Why the storm pull must stop, or "": more chasers than a pack
+        she casts at ("joined"), an authored caster or an out-of-league
+        kind, or chasers her SP and crystal do not pay (storm_need against
+        storm_budget): before she turns, whatever their number ("budget",
+        or "joined" with more than planned); after it, only once more than
+        planned chase her (help calls). More than planned that she can pay
+        become the plan."""
+        count = len(self._storm_chasers)
+        if count > self.PACK_CAST_MAX_PACK:
+            return "joined"
+        for entry in chasers:
+            if self.authored_caster(client, entry[3]):
+                return "caster"
+            if self.out_of_league(client, entry[3]):
+                return "out-of-league"
+        joined = count > storm.planned
+        if (storm.turned_at or self._last_cone_cast_at > storm.started) and \
+                not joined:
+            return ""
+        healths = [self.resident_health(client, entry[3]) for entry in chasers]
+        healths += [max(self.resident_hp.values())] * (count - len(chasers))
+        if self.storm_need(client, healths) > self.storm_budget(client, spell):
+            return "joined" if joined else "budget"
+        storm.planned = max(storm.planned, count)
+        return ""
+
+    async def _storm_escape(self, client: AtrinikClient, chasers,
+                            now: float) -> bool:
+        """After an abort she never engages the chasers. With one within 2
+        tiles the farm retreat steps away (low_health_retreat, with its
+        stands and breakouts); otherwise she flees in a straight line
+        (_storm_step), faster than they follow, so they fall
+        MAX_AGGRO_RANGE behind long enough to drop her. With them all out
+        of view she keeps on in the same direction while she can; else she
+        holds."""
+        fight_ids = {entry[3].target_id for entry in chasers}
+        if not chasers:
+            await self._storm_keep_going(client, now)
+        elif any(entry[0] <= 2 for entry in chasers):
+            await self.low_health_retreat(client)
+        elif not await self._storm_step(client, chasers, fight_ids, now,
+                                        flee=True):
+            await self.low_health_retreat(client)
+        self._last_action = now
+        return True
+
+    async def _storm_keep_going(self, client: AtrinikClient,
+                                now: float) -> bool:
+        """One more flee step in the last step's direction, when that
+        square is walkable, empty, on the farm map and wakes nobody
+        (retreat_hazards): storm-pull-flee."""
+        direction = self._storm_step_dir
+        if not direction:
+            return False
+        if self._kite_step_pending(client, self.STORM_STEP_ID, now):
+            return True
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        dx, dy = c.DIRECTION_DELTAS[direction]
+        world_x, world_y = m.world_x + dx, m.world_y + dy
+        node = self._current_map_node(client)
+        tile = m.tiles.get((cx + dx, cy + dy))
+        if (not self.within_farm_map(client, cx + dx, cy + dy) or
+                (m.path, world_x, world_y) in self._kite_blocked or
+                (node is not None and (
+                    not node.walkable(world_x, world_y) or
+                    (world_x, world_y) in node.occupied)) or
+                (tile is not None and tile.targets) or
+                any(max(abs(hx - cx - dx), abs(hy - cy - dy)) <= radius
+                    for hx, hy, radius in self.retreat_hazards(
+                        client, set()))):
+            return False
+        await client.clear_actions()
+        await client.move(direction, run=False)
+        self._kite_step_attempt = (
+            m.path, m.world_x, m.world_y, world_x, world_y, now,
+            self.STORM_STEP_ID)
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("storm-pull-flee", f"step={world_x},{world_y} chasers=0")
+        return True
+
+    def storm_pull_abort(self, client: AtrinikClient, reason: str) -> None:
+        """Stop the storm pull in progress (storm-pull-abort with the
+        reason). The farm's escape and recall rules then decide: below the
+        flee line ("health") as they do anyway; otherwise she escapes
+        (_storm_escape) and splits any pack (cone_pack_hopeless) for at
+        most STORM_ABORT_SECONDS. No new pull starts until nobody chases
+        her."""
+        storm = self._storm
+        if storm is None:
+            return
+        self._storm = None
+        self._storm_abort = (
+            reason, time.monotonic() + self.STORM_ABORT_SECONDS)
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            stats = client.state.stats
+            recorder("storm-pull-abort",
+                     f"reason={reason} chasers={len(self._storm_chasers)} "
+                     f"planned={storm.planned} "
+                     f"turned={int(bool(storm.turned_at))} "
+                     f"hp={stats.get('hp', 0)}/{stats.get('maxhp', 0)} "
+                     f"sp={stats.get('sp', 0)}")
+
+    def _storm_done(self, client: AtrinikClient, now: float) -> None:
+        """Nobody chases her any more: storm-pull-done."""
+        storm = self._storm
+        self._storm = None
+        if storm is None:
+            return
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("storm-pull-done",
+                     f"chasers={storm.most} "
+                     f"casts={self._cone_cast_count - storm.casts_at_start} "
+                     f"seconds={now - storm.started:.0f}")
+
+    async def _storm_gather(self, client: AtrinikClient, spell: Item,
+                            storm: StormPull, chasers, now: float) -> bool:
+        """Gather the chasers into one cone, then turn and cast.
+
+        She turns (_storm_turn) once one cone covers every chaser in view
+        and they are bunched at ring STORM_TURN_RING or nearer, or one is
+        beside her; or after STORM_GATHER_SECONDS with the best cone
+        there is. While they come at her from one side (one_wedge) and
+        none is beside her, she holds and lets them close. Otherwise she
+        steps away (_storm_step), being faster, so they follow her from one
+        side; with no step she turns at once. With one chaser left in view
+        the usual rules fight it.
+        """
+        if len(chasers) < 2:
+            return False
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        fight_ids = {entry[3].target_id for entry in chasers}
+        reach = [entry for entry in chasers if entry[0] <= self.CONE_MAX_RANGE]
+        shot = self.best_cone_shot(client, reach, fight_ids) if reach else None
+        adjacent = any(entry[0] <= 1 for entry in chasers)
+        everyone = bool(shot is not None and
+                        len(shot.covered) == len(chasers))
+        bunched = bool(everyone and shot.hits >= len(chasers) * CONE_RING_HITS[
+            self.STORM_TURN_RING - 1])
+        late = now - storm.started >= self.STORM_GATHER_SECONDS
+        if shot is not None and (late or (everyone and (bunched or adjacent))):
+            return await self._storm_turn(client, spell, storm, shot,
+                                          chasers, now)
+        if late:
+            # Nothing in reach after the whole gather: the usual rules.
+            storm.turned_at = now
+            return False
+        if not adjacent and one_wedge(
+                [(entry[1] - cx, entry[2] - cy) for entry in chasers]):
+            # They come at her from one side: let them close.
+            self._last_action = now
+            return True
+        if await self._storm_step(client, chasers, fight_ids, now):
+            storm.steps += 1
+            return True
+        if shot is not None:
+            return await self._storm_turn(client, spell, storm, shot,
+                                          chasers, now)
+        if adjacent:
+            return False
+        self._last_action = now
+        return True
+
+    async def _storm_cast(self, client: AtrinikClient, spell: Item,
+                          shot: ConeShot, now: float) -> bool | None:
+        """Cast ``shot``'s cone. Short of SP she draws on a charged crystal
+        first; while her timer runs she holds. True when she cast (then
+        engaged with its target), None when she drew or holds, False when
+        she can neither cast nor draw or the target cannot be selected."""
+        if not self.offensive_spell_affordable(client, spell):
+            if (ManaCrystal.has_charge(client) and
+                    await self.draw_mana_crystal(client)):
+                self._last_action = now
+                return None
+            return False
+        if not self.cast_timer_ready(client, now):
+            self._last_action = now
+            return None
+        if not await self.send_cone_cast(client, spell, shot):
+            return False
+        self.remember_engagement(client, shot.x, shot.y, shot.target_id)
+        return True
+
+    async def _storm_turn(self, client: AtrinikClient, spell: Item,
+                          storm: StormPull, shot: ConeShot, chasers,
+                          now: float) -> bool:
+        """Turn and cast the gathered group's cone (_storm_cast):
+        storm-pull-turn. False when she can neither cast nor draw."""
+        cast = await self._storm_cast(client, spell, shot, now)
+        if not cast:
+            return cast is None
+        storm.turned_at = now
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("storm-pull-turn",
+                     f"target={shot.target_id} "
+                     f"covered={len(shot.covered)}/{len(chasers)} "
+                     f"hits={shot.hits} ring={shot.ring} "
+                     f"aligned={int(shot.aligned)} "
+                     f"gathered={now - storm.started:.1f}s "
+                     f"steps={storm.steps}")
+        return True
+
+    async def _storm_fight(self, client: AtrinikClient, spell: Item,
+                           storm: StormPull, chasers, now: float) -> bool:
+        """After the turn, while two or more chasers are in view.
+
+        Whenever the server takes a cast she casts the cone worth the most
+        (best_cone_shot, as a pack cast: storm-pull-cast). Between casts
+        she steps away (_storm_step) from one beside her, or to bring them
+        back into one cone, and otherwise holds while they close. The pack
+        rules decide instead with one chaser left in view, when she can
+        neither cast nor draw, and when no cone is worth casting with one
+        beside her.
+        """
+        if len(chasers) < 2:
+            return False
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        fight_ids = {entry[3].target_id for entry in chasers}
+        reach = [entry for entry in chasers if entry[0] <= self.CONE_MAX_RANGE]
+        shot = self.best_cone_shot(client, reach, fight_ids) if reach else None
+        adjacent = any(entry[0] <= 1 for entry in chasers)
+        if shot is not None and self.cast_timer_ready(client, now):
+            cast = await self._storm_cast(client, spell, shot, now)
+            if cast is False:
+                return False
+            recorder = getattr(client, "record_action", None)
+            if cast and recorder is not None:
+                recorder("storm-pull-cast",
+                         f"target={shot.target_id} "
+                         f"covered={len(shot.covered)}/{len(chasers)} "
+                         f"hits={shot.hits} ring={shot.ring} "
+                         f"aligned={int(shot.aligned)}")
+            return True
+        if shot is None and adjacent:
+            return False
+        if adjacent or not one_wedge(
+                [(entry[1] - cx, entry[2] - cy) for entry in chasers]):
+            if await self._storm_step(client, chasers, fight_ids, now):
+                storm.steps += 1
+                return True
+        self._last_action = now
+        return True
+
+    async def _storm_step(self, client: AtrinikClient, chasers,
+                          fight_ids: set[int], now: float, *,
+                          flee: bool = False) -> bool:
+        """One gather step (storm-pull-step), or with ``flee`` one step of
+        an aborted pull's escape (storm-pull-flee).
+
+        A walkable, empty square of the farm map that wakes nobody else
+        (retreat_hazards) and is no nearer than 2 tiles to a chaser; a
+        gather step also keeps every chaser within STORM_LEASH_TILES
+        (Euclidean). Among those: for a gather step one that puts every
+        chaser in one cone (one_wedge); then one with room to go on (no dead
+        end), then one away from the chasers, then an orthogonal step
+        (chasers following her along a line arrive in a column or side by
+        side behind her, one cone; after diagonal steps they arrive at
+        right angles), then the last step's direction (no dithering), then
+        the farthest away.
+        """
+        if self._kite_step_pending(client, self.STORM_STEP_ID, now):
+            return True
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        node = self._current_map_node(client)
+        hazards = self.retreat_hazards(client, fight_ids)
+        mean_x = sum(entry[1] for entry in chasers) / len(chasers)
+        mean_y = sum(entry[2] for entry in chasers) / len(chasers)
+        here = (cx - mean_x) ** 2 + (cy - mean_y) ** 2
+        candidates = []
+        for direction, (dx, dy) in c.DIRECTION_DELTAS.items():
+            if not direction:
+                continue
+            nx, ny = cx + dx, cy + dy
+            world_x, world_y = m.world_x + dx, m.world_y + dy
+            if (not self.within_farm_map(client, nx, ny) or
+                    (m.path, world_x, world_y) in self._kite_blocked or
+                    (node is not None and (
+                        not node.walkable(world_x, world_y) or
+                        (world_x, world_y) in node.occupied))):
+                continue
+            tile = m.tiles.get((nx, ny))
+            if tile is not None and tile.targets:
+                continue
+            if any(max(abs(hx - nx), abs(hy - ny)) <= radius
+                   for hx, hy, radius in hazards):
+                continue
+            offsets = [(x - nx, y - ny) for _, x, y, _ in chasers]
+            separation = min(max(abs(ox), abs(oy)) for ox, oy in offsets)
+            leash = max(math.isqrt(ox * ox + oy * oy) for ox, oy in offsets)
+            if separation < 2 or (
+                    not flee and leash > self.STORM_LEASH_TILES):
+                continue
+            depth = retreat_mobility(node, (world_x, world_y),
+                                     blocked={(m.world_x, m.world_y)},
+                                     depth=3)[0]
+            away = (nx - mean_x) ** 2 + (ny - mean_y) ** 2 - here
+            candidates.append((
+                not flee and one_wedge(offsets), depth >= 3, away > 0,
+                not (dx and dy), direction == self._storm_step_dir, away,
+                -direction, direction, world_x, world_y))
+        if not candidates:
+            return False
+        wedge, *_, direction, world_x, world_y = max(candidates)
+        await client.clear_actions()
+        await client.move(direction, run=False)
+        self._kite_step_attempt = (
+            m.path, m.world_x, m.world_y, world_x, world_y, now,
+            self.STORM_STEP_ID)
+        self._storm_step_dir = direction
+        self._last_action = now
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("storm-pull-flee" if flee else "storm-pull-step",
+                     f"step={world_x},{world_y} chasers={len(chasers)}" +
+                     ("" if flee else f" wedge={int(wedge)}"))
+        return True
+
+    async def _storm_tag(self, client: AtrinikClient, chasers,
+                         now: float) -> bool:
+        """Before any cast at them, let a group show that it chases her,
+        and wake a storm group from its square: storm-pull-tag.
+
+        A monster notices her only on one of its own moves, so one seen
+        within its radius (_storm_seen) may not chase her yet, and the
+        pack rules would cast at the first two within reach before they
+        come at her. The square the patrol heads for (storm_patrol_skip) is
+        inside the sensing range of the whole group, while whoever notices
+        her first on the way would be cast at alone. So with at most one
+        chaser and two or more that may chase her, or a storm group's
+        square within STORM_TAG_TILES, she holds; short of the square she
+        steps onto it. A lone chaser beside her she steps off (it follows,
+        being slower), never out of the radius of one yet to notice her.
+        Her steps keep 2 tiles from the chaser and out of the radius of
+        any other resident. It lasts until two chase her (the gather) or
+        STORM_TAG_SECONDS have passed (the usual rules), and never with
+        another creature beside her.
+        """
+        if len(chasers) > 1:
+            return False
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        chaser = chasers[0] if chasers else None
+        chaser_id = chaser[3].target_id if chaser else 0
+        candidates = [(x, y, self.detection_radius(client, obj))
+                      for x, y, obj in m.targets(friendly=False)
+                      if obj.target_id in self._storm_seen]
+        if any(max(abs(x - cx), abs(y - cy)) <= 1
+               for x, y, obj in m.targets(friendly=False)
+               if obj.target_id != chaser_id):
+            return False
+        goal = self._storm_goal
+        group = self.storm_groups.get(goal) if goal is not None else None
+        remaining = (max(abs(goal[0] - m.world_x), abs(goal[1] - m.world_y))
+                     if group is not None else 0)
+        if remaining > self.STORM_TAG_TILES:
+            group, remaining = None, 0
+        if group is None and len(chasers) + len(candidates) < 2:
+            return False
+        if not self._storm_tag_since:
+            self._storm_tag_since = now
+        if now - self._storm_tag_since > self.STORM_TAG_SECONDS:
+            return False
+        beside = chaser is not None and chaser[0] <= 1
+        if not remaining and not beside:
+            # They notice her on their own moves.
+            self._last_action = now
+            return True
+        if self._kite_step_pending(client, self.STORM_STEP_ID, now):
+            return True
+        node = self._current_map_node(client)
+        # The spawns of those she is waking are theirs, not hazards.
+        waking = [(x, y) for x, y, _ in candidates] + (
+            [chaser[1:3]] if chaser else [])
+        members = {(x, y) for x, y, _, _ in group or ()}
+        steps = []
+        for direction, (dx, dy) in c.DIRECTION_DELTAS.items():
+            if not direction:
+                continue
+            nx, ny = cx + dx, cy + dy
+            world_x, world_y = m.world_x + dx, m.world_y + dy
+            left = (max(abs(goal[0] - world_x), abs(goal[1] - world_y))
+                    if remaining else 0)
+            if ((remaining and not beside and left >= remaining) or
+                    not self.within_farm_map(client, nx, ny) or
+                    (m.path, world_x, world_y) in self._kite_blocked or
+                    (node is not None and (
+                        not node.walkable(world_x, world_y) or
+                        (world_x, world_y) in node.occupied))):
+                continue
+            tile = m.tiles.get((nx, ny))
+            if tile is not None and tile.targets:
+                continue
+            if chaser and max(abs(chaser[1] - nx), abs(chaser[2] - ny)) < 2:
+                continue
+            if beside and any(max(abs(x - nx), abs(y - ny)) > radius
+                              for x, y, radius in candidates):
+                continue
+            if any(max(abs(spawn_x - world_x), abs(spawn_y - world_y)) <=
+                   radius
+                   for spawn_x, spawn_y, radius in self.resident_spawns
+                   if (spawn_x, spawn_y) not in members and not any(
+                       max(abs(cx + spawn_x - m.world_x - x),
+                           abs(cy + spawn_y - m.world_y - y)) <= 1
+                       for x, y in waking)):
+                continue
+            steps.append((left, bool(dx and dy), -direction, direction,
+                          world_x, world_y))
+        if not steps:
+            if beside:
+                return False
+            # The chaser stands between her and the square: hold.
+            self._last_action = now
+            return True
+        *_, direction, world_x, world_y = min(steps)
+        await client.clear_actions()
+        await client.move(direction, run=False)
+        self._kite_step_attempt = (
+            m.path, m.world_x, m.world_y, world_x, world_y, now,
+            self.STORM_STEP_ID)
+        self._last_action = now
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("storm-pull-tag",
+                     (f"goal={goal[0]},{goal[1]} " if group else "") +
+                     f"step={world_x},{world_y} chaser={chaser_id}")
+        return True
 
     def stationary_caster(self, client: AtrinikClient, x: int, y: int,
                           obj, now: float | None = None) -> bool:
@@ -9030,6 +9917,9 @@ class FarmTask(BotTask):
                 self._engaged_target[0] if self._engaged_target else 0)
             if obj.target_id == current_engaged:
                 return True
+            if self.storm_chaser(obj.target_id):
+                # It chases her in a storm pull, however far it trails.
+                return True
             matched = [
                 name for name in proven_attackers
                 if _same_semantic_identity(name, semantic)
@@ -9210,6 +10100,8 @@ class FarmTask(BotTask):
             if await self.low_health_retreat(client):
                 return
         if ratio <= dynamic_flee and not finish_before_healing:
+            # A storm pull gives way to the escape rules (storm-pull-abort).
+            self.storm_pull_abort(client, "health")
             heal_action = self.safety._heal_action
             await self.safety.enforce(client)
             if self.safety._heal_action != heal_action:
@@ -9315,6 +10207,10 @@ class FarmTask(BotTask):
         engaged_id = self._engaged_target[0] if self._engaged_target else 0
         engaged = next((entry for entry in threats
                         if entry[3].target_id == engaged_id), None)
+        # A fielded cone caster gathers a fresh group of chasers into one
+        # cone before the pack rules fight it (storm_pull_tick).
+        if await self.storm_pull_tick(client, threats):
+            return
         nearby_pack = [
             entry for entry in threats
             if entry[0] <= 4 and active_threat(entry)]
@@ -9671,6 +10567,17 @@ class FarmTask(BotTask):
             if (client.state.map.world_x, client.state.map.world_y) == (world_x, world_y):
                 self._patrol_index += 1
                 world_x, world_y = self.patrol[self._patrol_index % len(self.patrol)]
+            # A storm group square whose group she cannot pay is passed
+            # (storm_patrol_skip); with none she can pay she holds.
+            for _ in range(len(self.patrol)):
+                if not self.storm_patrol_skip(client, (world_x, world_y)):
+                    break
+                self._patrol_index += 1
+                world_x, world_y = self.patrol[
+                    self._patrol_index % len(self.patrol)]
+            else:
+                self._last_action = time.monotonic()
+                return
             if self.map_node is not None:
                 direction = self.patrol_step_direction(
                     (client.state.map.world_x, client.state.map.world_y),
@@ -9679,6 +10586,7 @@ class FarmTask(BotTask):
                       if path == client.state.map.path} |
                      self.pull_avoidance.get((world_x, world_y), set())))
                 if direction:
+                    self.note_storm_plan(client, (world_x, world_y))
                     await client.clear_actions()
                     mover = getattr(client, "move", None)
                     if mover is not None:
