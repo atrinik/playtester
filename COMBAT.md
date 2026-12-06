@@ -717,7 +717,7 @@ The rules:
   `out-of-league`, `futile`, `low-sp`, `no-shot` or `unselectable`.
 - **Casts that do nothing** (`_settle_cone_effect`). Each cone cast is
   judged once the hit of its deepest covered ring can have arrived (that
-  ring's tick plus two, at the measured server tick, plus her round trip
+  ring's tick plus two, at the server's 0.125 s tick, plus her round trip
   twice) and its own answer has come, and at the latest when her next cone
   goes: a hit line of its element for more than 0 damage counts. After two
   casts in a row with none (`CONE_FUTILE_LIMIT`) she records `cone-futile`,
@@ -742,8 +742,9 @@ The rules:
   last reported has run out, plus one server tick (the heals' margin). Only
   an answer of the cone's own timer (`CONE_TIMER_TICKS`, 9 ticks, within
   half a tick) is its acknowledgement; one tick alone means the cone
-  failed without its SP. The tick is measured from her acknowledged
-  cones (the first accepted when it implies a tick of 1/16 to 1/4 s).
+  failed without its SP. The tick is the live server's default 0.125 s
+  (`SERVER_TICK_SECONDS`); a server running at another speed is not
+  supported by this check (every cone would read as dropped).
   Any other timer answering (an automatic swing), or none within
   `CAST_ACK_SECONDS` (0.5 s), means it was dropped: she records
   `cast-dropped`, credits its SP back, does not count it as a cast that did
@@ -836,9 +837,7 @@ Accepted limits:
   for a drop: the cast is sent again and the server drops that one. Her
   SP budget nets out once her SP arrives, but the fire metric and the
   analyzer's spell attribution count the second send. A swing with the
-  cone's exact timer (9 ticks) would pass for its acknowledgement, and the
-  first answer of the cone's, if it implies a plausible tick, sets the
-  tick.
+  cone's exact timer (9 ticks) would pass for its acknowledgement.
 
 ## Stop: no tasks except survival
 

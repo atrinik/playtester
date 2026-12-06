@@ -46570,7 +46570,7 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.assertEqual(len(self.casts(client)), 1)
         task._ack_latency = 0.2
         sent = task._cone_effect[2]
-        due = sent + (4 + task.CONE_EFFECT_TICKS) * task._tick_seconds + 0.4
+        due = sent + (4 + task.CONE_EFFECT_TICKS) * 0.125 + 0.4
         task._settle_cone_effect(client, due - 0.01)
         self.assertIsNotNone(task._cone_effect)
         task._settle_cone_effect(client, due + 0.01)
@@ -46622,24 +46622,35 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.assertEqual(client.combat[-1], True)
         self.assertFalse(getattr(client, "caster_combat_hold_until", 0.0))
 
-    def test_cone_answers_use_the_measured_tick(self):
-        # A server running 10 ticks a second answers a cone with 0.9 s:
-        # still the cone's nine ticks, and later swings of 3 s are not.
-        client, task = self.farm((10, 8))
-        self.ACTION_TIME, saved = 0.9, self.ACTION_TIME
-        try:
+    def test_a_heal_restore_is_no_intended_melee(self):
+        # A heal's combat restore (no fielded cone hold) turns combat on
+        # without standing a later guard aside.
+        client, task = self.farm()
+        client.heal_combat_force = False
+        asyncio.run(task.safety._restore_heal_combat(client))
+        self.assertEqual(client.combat, [True])
+        from .tasks import melee_intended
+        self.assertFalse(melee_intended(client))
+
+    def test_a_bystanders_damage_does_not_excuse_a_futile_cone(self):
+        # The kobolds take 0; a troll the cone did not cover was hurt by
+        # something else at the same time. Both casts still count.
+        client, task = self.farm((9, 8), (10, 9))
+        for _ in range(2):
             self.tick(client, task)
-            self.wait(client, task, 0.3)
-            self.assertFalse(task.cast_timer_ready(client))
-            self.assertNotIn("cast-dropped", self.actions(client))
-            self.assertAlmostEqual(task._tick_seconds, 0.1)
-        finally:
-            self.ACTION_TIME = saved
-        # A potion's pending heal never holds the cone.
+            client.state.messages.extend((
+                (time.time(), 0, "", "You hit kobold for 0 (-12) with fire."),
+                (time.time(), 0, "", "You hit troll for 12 (0) with fire.")))
+            self.wait(client, task)
+        self.tick(client, task)
+        self.assertEqual(set(task._cone_futile_ids), {100, 101})
+
+    def test_a_potion_pending_never_holds_a_cone(self):
         client, task = self.farm((10, 8))
         task.safety._heal_pending = (time.monotonic(), 0, 45,
                                      c.TYPE_POTION, 1)
         self.assertTrue(task.cast_timer_ready(client))
+
 
 if __name__ == "__main__":
     unittest.main()

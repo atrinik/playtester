@@ -487,12 +487,10 @@ CONE_ELEMENTS = (("firestorm", "fire"), ("icestorm", "cold"))
 # without its SP and answers with the skill tick alone.
 CONE_TIMER_TICKS = 9
 CONE_FAILED_TIMER_TICKS = 1
-# The server tick (MAX_TIME, 125 ms) until her own casts measure it
-# (FarmTask.cast_timer_ready learns it from each acknowledged cone, and
-# accepts a tick between these bounds); any answer within half a tick of
-# the cone's is the cone's.
-SERVER_TICK_SECONDS = 1 / 8
-SERVER_TICK_RANGE = (1 / 16, 1 / 4)
+# The live server's tick at its default speed (MAX_TIME, 125 ms): any
+# answer within half a tick of the cone's is the cone's. A server running
+# at another speed is not supported by that check.
+SERVER_TICK_SECONDS = 0.125
 CONE_HIT_MESSAGE = re.compile(
     r"^You hit (.+?) for (\d{1,9}) \(-?\d{1,9}\) with (.+?)\.$", re.I)
 
@@ -1768,7 +1766,11 @@ class SafetyPolicy:
             return
         _set_client(client, "heal_combat_force", None)
         if combat_allowed(client) and not caster_combat_hold(client):
+            # Restoring is no intended melee (melee_intended): it must not
+            # keep a fielded cone caster's guard aside.
+            intended = getattr(client, "combat_on_requested_at", 0.0)
             await client.set_combat(True, force=force)
+            _set_client(client, "combat_on_requested_at", intended)
 
     async def _heal(self, client: AtrinikClient, heal: Item | None = None,
                     now: float | None = None) -> bool:
@@ -3252,7 +3254,7 @@ class FarmTask(BotTask):
     # and how long before her timer runs out the engine wakes her for one
     # guard pass (_cone_wake_at): one server tick.
     CASTER_HOLD_SECONDS = 0.6
-    GUARD_LEAD_SECONDS = 0.125
+    GUARD_LEAD_SECONDS = SERVER_TICK_SECONDS
     # Caster first (caster_first): an authored caster hitting her this
     # close is fought before melee attackers. Across a seam only an
     # adjacent one is, since the farm does not walk onto another map.
@@ -3373,10 +3375,7 @@ class FarmTask(BotTask):
         self._cone_effect: tuple[float, tuple[int, ...], float,
                                  tuple[tuple, ...], str, int,
                                  tuple[str, ...]] | None = None
-        # The server tick her acknowledged cones measured, and the round
-        # trip of her last acknowledgement.
-        self._tick_seconds = SERVER_TICK_SECONDS
-        self._ticks_measured = False
+        # The round trip of her last acknowledged cone.
         self._ack_latency = self.CAST_ACK_SECONDS
         # When each futile line was marked (it expires, _line_futile).
         self._futile_line_at: dict[tuple, float] = {}
@@ -5657,10 +5656,8 @@ class FarmTask(BotTask):
         runs (socket_command_fire), and answers one it takes with a new
         timer (the action_time stat). So a cast sent and not yet answered
         holds the next one for CAST_ACK_SECONDS. Only an answer of the
-        cone's own timer (CONE_TIMER_TICKS server ticks, within half a tick;
-        the tick is measured from her acknowledged cones, the first one
-        accepted when it implies a tick in SERVER_TICK_RANGE) is its
-        acknowledgement; one tick alone (CONE_FAILED_TIMER_TICKS) means the
+        cone's own timer (CONE_TIMER_TICKS ticks of SERVER_TICK_SECONDS,
+        within half a tick) is its acknowledgement; one tick alone (CONE_FAILED_TIMER_TICKS) means the
         cone failed without its SP. Any other timer answering after the send (an
         automatic swing) means the cone was dropped, and so does no answer
         in time: she casts again (cast-dropped). A healing cast in flight
@@ -5681,18 +5678,12 @@ class FarmTask(BotTask):
                 self._cone_cast_dropped(client, sent)
             else:
                 timer = float(client.state.stats.get("action_time", 0) or 0)
-                tick = self._tick_seconds
+                tick = SERVER_TICK_SECONDS
                 if abs(timer - CONE_FAILED_TIMER_TICKS * tick) <= tick / 2:
                     # Taken, but it found no clear first step: no SP spent.
                     self._refund_cone_cast(sent)
-                elif (abs(timer - CONE_TIMER_TICKS * tick) <= tick / 2 or
-                      (tick == SERVER_TICK_SECONDS and
-                       SERVER_TICK_RANGE[0] <= timer / CONE_TIMER_TICKS <=
-                       SERVER_TICK_RANGE[1] and
-                       not self._ticks_measured)):
-                    # The cone's own nine ticks: the server's tick, measured.
-                    self._tick_seconds = timer / CONE_TIMER_TICKS
-                    self._ticks_measured = True
+                elif abs(timer - CONE_TIMER_TICKS * tick) <= tick / 2:
+                    # The cone's own nine ticks: its round trip is measured.
                     self._ack_latency = min(self.CAST_ACK_SECONDS,
                                             max(0.0, observed - sent[0]))
                 else:
@@ -5758,9 +5749,8 @@ class FarmTask(BotTask):
         # One guard pass a server tick before the timer runs out, so combat
         # is off again before the server's automatic swing could come, then
         # the cast.
-        lead = max(self.GUARD_LEAD_SECONDS, self._tick_seconds)
-        if now < expiry - lead:
-            return expiry - lead
+        if now < expiry - self.GUARD_LEAD_SECONDS:
+            return expiry - self.GUARD_LEAD_SECONDS
         return expiry + HEAL_TIMER_MARGIN
 
     async def hold_caster_combat_off(self, client: AtrinikClient,
@@ -5841,8 +5831,8 @@ class FarmTask(BotTask):
     def _settle_cone_effect(self, client: AtrinikClient, now: float, *,
                             force: bool = False) -> None:
         """Judge the last cone cast once its hits can have arrived: the
-        tick of its deepest covered ring plus CONE_EFFECT_TICKS at the
-        measured server tick, and her round trip twice, and once its own
+        tick of its deepest covered ring plus CONE_EFFECT_TICKS
+        (SERVER_TICK_SECONDS), and her round trip twice, and once its own
         answer has come; at the latest when her next cone goes
         (send_cone_cast, ``force``).
 
@@ -5859,7 +5849,7 @@ class FarmTask(BotTask):
             return
         fired_at, covered, sent_at, lines, element, deepest, names = pending
         due = sent_at + ((deepest + self.CONE_EFFECT_TICKS) *
-                         self._tick_seconds + 2 * self._ack_latency)
+                         SERVER_TICK_SECONDS + 2 * self._ack_latency)
         observed = float(getattr(client.state, "stat_observed_at", {}).get(
             "action_time", 0.0) or 0.0)
         unanswered = (self._cone_cast_sent is not None and
@@ -5868,7 +5858,8 @@ class FarmTask(BotTask):
             return
         self._cone_effect = None
         hits = cone_damage_since(client, fired_at, element)
-        if any(hits.values()):
+        # Only hits on the fighters it covered count: a bystander's do not.
+        if any(hits.get(name) for name in names if name):
             self._cone_futile_casts = 0
             return
         self._cone_futile_casts += 1
