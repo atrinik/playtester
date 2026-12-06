@@ -618,10 +618,10 @@ class CombatProfile:
             return True
         if (self.skill, self.skill_level, self.attack, self.character_level,
                 self.max_aggro_pack, self.spell_attack, self.mana_cost,
-                self.meditation, self.offence_mana) != (
+                self.meditation) != (
                 other.skill, other.skill_level, other.attack, other.character_level,
                 other.max_aggro_pack, other.spell_attack, other.mana_cost,
-                other.meditation, other.offence_mana):
+                other.meditation):
             return True
         if spell_model and (self.spell, self.mana_reserve) != (other.spell, other.mana_reserve):
             return True
@@ -638,6 +638,7 @@ class CombatProfile:
                  relative(self.health_regen, other.health_regen, 0.10)) or
                 relative(self.mana_regen, other.mana_regen, 0.10) or
                 relative(self.max_mana, other.max_mana, 0.10) or
+                relative(self.offence_mana, other.offence_mana, 0.10) or
                 relative(self.damage, other.damage, 0.10) or
                 relative(self.weapon_speed, other.weapon_speed, 0.05) or
                 relative(self.speed, other.speed, 0.05) or
@@ -1371,20 +1372,28 @@ class FarmAnalyzer:
         # left the bounded deque).
         start = next((index for index in range(len(casts) - 1, -1, -1)
                       if casts[index] == self._last_cast_read), 0)
-        # Her other casts and applies (a heal, a crystal draw) take the
-        # action timer too: a gap around one is not her cadence.
-        others = sorted(
-            float(record.get("time", 0) or 0)
+        # Her FIREs and APPLYs: any between two casts (a heal, a crystal
+        # draw, a cast that was not committed, such as a defence's) took the
+        # action timer too, so that gap is not her cadence. Each cast's own
+        # FIRE is recorded just before it is committed (client.fire, then
+        # FarmTask.commit_offensive_spell), so it is the one FIRE of that
+        # spell inside the gap's last OWN_FIRE_SECONDS that does not count.
+        actions = sorted(
+            (float(record.get("time", 0) or 0), str(record.get("action")),
+             str(record.get("detail", "")).casefold())
             for record in list(getattr(client, "action_history", ()) or ())
-            if isinstance(record, dict) and (
-                record.get("action") == "apply" or
-                (record.get("action") == "fire" and not any(
-                    str(record.get("detail", "")).casefold().startswith(name + " ")
-                    for _, name in casts))))
+            if isinstance(record, dict) and record.get("action") in ("fire", "apply"))
         for (earlier_at, earlier), (cast_at, name) in zip(casts[start:], casts[start + 1:]):
             gap = cast_at - earlier_at
-            if (name == earlier and CADENCE_MIN_SECONDS <= gap <= CADENCE_MAX_SECONDS and
-                    not any(earlier_at < other < cast_at for other in others)):
+            if name != earlier or not CADENCE_MIN_SECONDS <= gap <= CADENCE_MAX_SECONDS:
+                continue
+            between = [entry for entry in actions if earlier_at < entry[0] < cast_at]
+            own = next((entry for entry in reversed(between)
+                        if entry[1] == "fire" and entry[2].startswith(name + " ") and
+                        cast_at - entry[0] <= self.OWN_FIRE_SECONDS), None)
+            if own is not None:
+                between.remove(own)
+            if not between:
                 self.gaps_by_spell[name] = (
                     self.gaps_by_spell.pop(name, []) + [round(gap, 3)])[-CADENCE_SAMPLES:]
                 self._sample_count += 1
@@ -1572,6 +1581,9 @@ class FarmAnalyzer:
         if self.encounter_running:
             self._encounter_task.cancel()
 
+    # How long before a cast's commit its own FIRE may be recorded
+    # (observe_spells).
+    OWN_FIRE_SECONDS = 1.0
     # Her per-spell samples are saved in her character memory at most this
     # often (client.set_spell_samples), and loaded from it once.
     SAMPLE_SAVE_SECONDS = 60.0

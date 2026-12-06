@@ -1087,7 +1087,9 @@ services or travel does not count) is recorded as `farm-underperforming`,
 with both rates, and its maps are quarantined for three hours, so autoplay
 farms the next-ranked spot. This also moves a one-leg circuit, which
 otherwise never leaves its only leg. When no other spot is usable she stays
-(farming at a low rate beats holding idle), and the record says so. Live, on
+(farming at a low rate beats holding idle), and the record says so; while her
+spot passes the encounter verdict and is not hazardous for her kit, a warned
+or kit-hazardous fallback does not count as another usable spot. Live, on
 2026-12-06, underground_city_0_0 yielded 0.30M XP/h against a 1.45M rating
 for hours.
 

@@ -22665,6 +22665,18 @@ class FarmAnalyzerTests(unittest.TestCase):
                                        (now - 498.7, "magic bullet")])
         analyzer.observe_spells(client)
         self.assertEqual(analyzer.gaps_by_spell["magic bullet"], [1.4, 1.6, 1.4, 1.3])
+        # A cast fired without a commit (a defence's) sits between two of
+        # hers: not her cadence. Each cast's own FIRE, just before its
+        # commit, never counts against its gap.
+        client.action_history += [
+            {"time": now - 8.05, "action": "fire", "detail": "firestorm direction=1"},
+            {"time": now - 6.65, "action": "fire", "detail": "firestorm direction=1"},
+            {"time": now - 5.9, "action": "fire", "detail": "firestorm direction=2"},
+            {"time": now - 5.25, "action": "fire", "detail": "firestorm direction=1"}]
+        client.offensive_casts.extend([(now - 8.0, "firestorm"), (now - 6.6, "firestorm"),
+                                       (now - 5.2, "firestorm")])
+        analyzer.observe_spells(client)
+        self.assertEqual(analyzer.gaps_by_spell["firestorm"], [1.3, 1.4, 1.38, 1.4])
         # Her memory keeps the gaps with the hits (bounded, validated).
         self.assertEqual(builds.load_spell_samples({
             "firestorm": {"hits": [12], "attack": "fire",
@@ -25841,6 +25853,26 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(len(recorded), 1)
         self.assertTrue(recorded[0].endswith("; staying: no other spot is usable"),
                         recorded[0])
+
+    def test_low_xp_never_trades_a_passing_spot_for_a_warned_fallback(self):
+        # Trees passes the encounter verdict; the only other spot, Pocket, is
+        # warned (a fallback only; owner decision, 2026-12-05): she stays.
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        rated = {"analyzer_schema_version": 2, "encounter_applied": True,
+                 "encounter_style": "aoe-kite", "worst_pack": 3.0}
+        trees, pocket = client.farm_analyzer.rankings["xp"]
+        trees.update(rated, encounter_safety=0.95)
+        pocket.update(rated, encounter_safety=0.60)
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(30, 0))
+        self.assertEqual(client.state.farm_zone_quarantine, {})
+        recorded = [entry["detail"] for entry in client.decision_history
+                    if entry["action"] == "farm-underperforming"]
+        self.assertTrue(recorded[-1].endswith("staying: no other spot is usable"))
+        # A passing alternative is taken.
+        pocket.update(encounter_safety=0.90)
+        self.assertTrue(farm_for(30, 0))
+        self.assertIn(self.TREES, client.state.farm_zone_quarantine)
 
     def test_the_fielded_builds_own_rating_is_the_prediction(self):
         # Every spot is set to the AoE build (the ranking rates it), but a
@@ -43981,6 +44013,8 @@ class BuildPerSpotTests(unittest.TestCase):
         for spell_model in (False, True):
             self.assertFalse(base.materially_differs(same, spell_model))
             self.assertFalse(base.encounters_differ(same, spell_model))
+        # A point of SP either way is not material either.
+        self.assertFalse(dataclasses.replace(base, max_mana=87).materially_differs(base))
         for change in (dict(cast_delay=1.125), dict(mana_crystal=0), dict(mana_crystal=200),
                        dict(mana_reserve=0)):
             self.assertTrue(dataclasses.replace(base, **change).materially_differs(base),

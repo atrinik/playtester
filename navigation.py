@@ -11454,7 +11454,11 @@ class FarmCircuitTask(BotTask):
     def _another_spot_usable(self, client: AtrinikClient) -> bool:
         """Whether the analyzer choice has another usable spot once this
         one's legs are quarantined: the choice is asked with them marked in
-        memory only, then they are put back as they were."""
+        memory only, then they are put back as they were. While her spot
+        passes the encounter verdict and is not hazardous for her kit, a
+        warned or kit-hazardous fallback does not count: low XP never
+        trades a spot the verdict passes for one it only falls back to
+        (owner decision, 2026-12-05)."""
         quarantine = client.state.farm_zone_quarantine
         held = {path: quarantine.get(path) for path, _ in self.legs}
         until = time.time() + self.UNDERPERFORMING_QUARANTINE_SECONDS
@@ -11469,7 +11473,15 @@ class FarmCircuitTask(BotTask):
                     quarantine.pop(path, None)
                 else:
                     quarantine[path] = value
-        return choice is not None and choice[1] != self.legs
+        if choice is None or choice[1] == self.legs:
+            return False
+        _objective, legs, other = choice
+        current = self._ranked_spot(client) or self.spot or {}
+        if (farm_analyzer_plan.encounter_passes(current) and
+                not farm_analyzer_plan.encounter_passes(other)):
+            return False
+        return (kit_hazardous_spot(client, self.spot, self.legs, self.graph) or
+                not kit_hazardous_spot(client, other, legs, self.graph))
 
     def _reset_yield(self) -> None:
         """Start a new live-XP window (_observe_underperforming_spot)."""
