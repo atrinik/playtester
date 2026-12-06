@@ -5858,8 +5858,22 @@ class FarmTask(BotTask):
             return
         self._cone_effect = None
         hits = cone_damage_since(client, fired_at, element)
-        # Only hits on the fighters it covered count: a bystander's do not.
-        if any(hits.get(name) for name in names if name):
+        # Only hits on the fighters it covered count, a bystander's do not.
+        # A hit line names a creature by its name alone (send_attack_msg's
+        # op->name), its map name may add a title ("Gorbag the orc
+        # captain"): a fighter matches a line naming it or its name's start.
+        def lines_of(name: str) -> list[bool]:
+            return [damaged for hit, damaged in hits.items()
+                    if name == hit or name.startswith(hit + " ")]
+
+        matched = {name: lines_of(name) for name in names if name}
+        unmatched = [name for name, found in matched.items() if not found]
+        known = {hit for hit in hits for name in matched
+                 if name == hit or name.startswith(hit + " ")}
+        damage = any(any(found) for found in matched.values()) or bool(
+            unmatched and any(damaged for hit, damaged in hits.items()
+                              if hit not in known))
+        if damage:
             self._cone_futile_casts = 0
             return
         self._cone_futile_casts += 1
@@ -5870,7 +5884,7 @@ class FarmTask(BotTask):
             self._mark_futile_line(line)
         # Immune anywhere: only a fighter whose own lines came, all for 0.
         immune = [target_id for target_id, name in zip(covered, names)
-                  if name and name in hits and not hits[name]]
+                  if matched.get(name) and not any(matched[name])]
         for target_id in immune:
             self._cone_futile_ids[target_id] = now + self.CONE_FUTILE_SECONDS
         hit_lines = bool(immune)

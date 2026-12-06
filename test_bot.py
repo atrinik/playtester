@@ -46645,6 +46645,41 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.tick(client, task)
         self.assertEqual(set(task._cone_futile_ids), {100, 101})
 
+    def test_a_titled_monster_is_matched_by_its_hit_lines(self):
+        # The map names "Gorbag the orc captain"; the hit line names only
+        # "Gorbag" (op->name). His damage keeps the cone useful.
+        client, task = self.farm((9, 8), (10, 9))
+        client.state.map.tile(9, 8).objects[3].name = "Gorbag the orc captain"
+        client.state.map.tile(10, 9).objects[3].name = "Gorbag the orc captain"
+        for _ in range(3):
+            self.tick(client, task)
+            client.state.messages.append(
+                (time.time(), 0, "", "You hit Gorbag for 30 (0) with fire."))
+            self.wait(client, task)
+        self.assertNotIn("cone-futile", self.actions(client))
+        self.assertEqual(len(self.casts(client)), 3)
+        # All his lines for 0: he is immune by name, title or not.
+        client, task = self.farm((9, 8), (10, 9))
+        client.state.map.tile(9, 8).objects[3].name = "Gorbag the orc captain"
+        for _ in range(2):
+            self.tick(client, task)
+            client.state.messages.extend((
+                (time.time(), 0, "", "You hit Gorbag for 0 (-30) with fire."),
+                (time.time(), 0, "", "You hit kobold for 0 (-12) with fire.")))
+            self.wait(client, task)
+        self.tick(client, task)
+        self.assertEqual(set(task._cone_futile_ids), {100, 101})
+        # A damaging line naming no covered fighter counts only while some
+        # fighter's own lines are missing (a name the lines spell otherwise).
+        client, task = self.farm((9, 8), (10, 9))
+        client.state.map.tile(9, 8).objects[3].name = "Gorbag the orc captain"
+        for _ in range(3):
+            self.tick(client, task)
+            client.state.messages.append(
+                (time.time(), 0, "", "You hit orc captain for 30 (0) with fire."))
+            self.wait(client, task)
+        self.assertNotIn("cone-futile", self.actions(client))
+
     def test_a_potion_pending_never_holds_a_cone(self):
         client, task = self.farm((10, 8))
         task.safety._heal_pending = (time.monotonic(), 0, 45,
