@@ -43439,12 +43439,15 @@ class InventoryStorageTests(unittest.TestCase):
         with patch.object(FarmCircuitTask, "_bag_fetch_due", return_value=True):
             trip = circuit._new_apartment_storage(client)
         self.assertEqual(trip.storage_spot, second)
-        # A full chest she took things out of has room again.
+        # The routine visit goes to the chest holding most of her active
+        # build's stored set, unless that chest is known to be full.
+        style = circuit._build(client)
+        storage.save(client, [
+            storage.entry(Item(56, item_type=c.TYPE_BOOTS, name="boots"),
+                          [f"{style}:boots"], spot=second)])
+        self.assertEqual(circuit._new_apartment_storage(client).storage_spot, second)
         circuit._full_spots[second] = circuit.clock() + 3600
-        trip.task.indexer.retrieval_sent(bag)
-        circuit._storage = refused(trip)
-        asyncio.run(circuit._tick_running_service(client))
-        self.assertNotIn(second, circuit._full_spots)
+        self.assertEqual(circuit._new_apartment_storage(client).storage_spot, first)
 
     def test_the_best_set_per_build_is_kept_and_never_sold(self):
         from . import storage

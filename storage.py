@@ -394,9 +394,6 @@ class ChestIndexer:
         # square she stands on (a dashboard or CLI visit opens the chest
         # underfoot, wherever she is).
         self.spot = (int(spot[0]), int(spot[1])) if spot is not None else None
-        # Whether this visit asked to take anything out (it has room
-        # again).
-        self.took = False
         self._signature: tuple | None = None
         self._deposits: dict[int, Item] = {}
         self._retrievals: dict[int, Item] = {}
@@ -413,7 +410,6 @@ class ChestIndexer:
 
     def retrieval_sent(self, item: Item) -> None:
         self._retrievals.setdefault(item.tag, item)
-        self.took = True
 
     def observe(self, client: Any, container: Item) -> None:
         state = client.state

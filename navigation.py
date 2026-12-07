@@ -15843,11 +15843,6 @@ class FarmCircuitTask(BotTask):
             await self._storage.tick(client)
             if (self._storage.status in (TaskStatus.FAILED, TaskStatus.COMPLETE) and
                     isinstance(self._storage.task, DepositItemsTask)):
-                indexer = self._storage.task.indexer
-                spot = getattr(self._storage, "storage_spot", None)
-                if indexer is not None and indexer.took and spot is not None:
-                    # Taking things out made room: it is no longer full.
-                    self._full_spots.pop(spot, None)
                 carried = {item.tag for item in client.state.inventory}
                 level = int(client.state.stats.get("level", 0) or 0)
                 for tag in self._storage.task.sent_tags - carried:
@@ -15865,9 +15860,7 @@ class FarmCircuitTask(BotTask):
                 self._storage_retry_at = self.clock() + self.failure_backoff(
                     self._storage.error, 1800.0)
                 spot = getattr(self._storage, "storage_spot", None)
-                took = bool(isinstance(deposit, DepositItemsTask) and
-                            deposit.indexer is not None and deposit.indexer.took)
-                if (spot is not None and not took and self._storage.error.startswith(
+                if (spot is not None and self._storage.error.startswith(
                         DepositItemsTask.STORAGE_FULL)):
                     # A full chest: the next one, if any, right away.
                     self._full_spots[spot] = self._storage_retry_at
