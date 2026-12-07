@@ -4079,6 +4079,56 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertFalse(policy.preserve(quality_89))
         self.assertTrue(policy.preserve(quality_90))
 
+    def test_inventory_policy_locks_only_what_she_uses_or_must_keep(self):
+        # Owner decision, 2026-12-07: spare gear and valuables stay
+        # unlocked, for her apartment or a sale.
+        policy = InventoryPolicy()
+        worn = Item(1, flags=c.ITEM_APPLIED | c.ITEM_MAGICAL, item_type=c.TYPE_ARMOUR,
+                    quality=95, condition=95, name="meteoric steel chain mail +4")
+        spare = Item(2, flags=c.ITEM_MAGICAL, item_type=c.TYPE_ARMOUR, quality=95,
+                     condition=95, name="forged meteoric steel scale mail +1")
+        plate = Item(3, item_type=c.TYPE_ARMOUR, quality=98, condition=98,
+                     name="plate mail")
+        ring = Item(4, flags=c.ITEM_MAGICAL, item_type=c.TYPE_RING, quality=90,
+                    condition=90, name="bronze ring (mana+5)")
+        worn_ring = Item(5, flags=c.ITEM_MAGICAL | c.ITEM_APPLIED, item_type=c.TYPE_RING,
+                         quality=90, condition=90, name="bronze ring (regen+2)")
+        unknown = Item(6, item_type=c.TYPE_ARMOUR, quality=255, name="ring mail")
+        crystal = Item(7, item_type=c.TYPE_POWER_CRYSTAL, quality=80,
+                       name="Gandyld's mana crystal")
+        quest = Item(8, item_type=c.TYPE_WEAPON, quality=80, condition=80,
+                     name="Galann's quest sword")
+        artifact = Item(9, item_type=c.TYPE_WEAPON, quality=95, condition=95,
+                        name="artifact longsword")
+        # What she wears needs no lock: no sale or deposit takes it.
+        self.assertFalse(policy.should_lock(worn))
+        self.assertFalse(policy.should_lock(worn_ring))
+        self.assertFalse(JunkPolicy(tags=frozenset({1})).junk(worn))
+        self.assertFalse(policy.should_lock(spare))
+        self.assertFalse(policy.should_lock(plate))
+        self.assertFalse(policy.should_lock(ring))
+        self.assertTrue(policy.should_lock(unknown))
+        self.assertTrue(policy.should_lock(crystal))
+        self.assertTrue(policy.should_lock(quest))
+        self.assertTrue(policy.should_lock(artifact))
+        # Her old locks on spare gear come off on the next upkeep pass.
+        spare.flags |= c.ITEM_LOCKED
+
+        class FakeClient:
+            def __init__(self):
+                self.state = type("State", (), {
+                    "stats": {"level": 40}, "inventory": [spare],
+                    "items": {spare.tag: spare}, "equipment": {},
+                })()
+                self.locked = []
+
+            async def lock_item(self, tag):
+                self.locked.append(tag)
+
+        client = FakeClient()
+        self.assertTrue(asyncio.run(FarmTask().maintain_inventory(client)))
+        self.assertEqual(client.locked, [spare.tag])
+
     def test_inventory_maintenance_unlocks_an_existing_coin_stack(self):
         class FakeClient:
             def __init__(self):
@@ -4669,9 +4719,9 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client = FakeClient()
         task = FarmTask(combat_spell="magic bullet")
 
-        self.assertTrue(asyncio.run(task.maintain_inventory(client)))
+        # A fine spare bow is not locked (InventoryPolicy.should_lock).
         self.assertFalse(asyncio.run(task.maintain_inventory(client)))
-        self.assertEqual(client.locked, [2])
+        self.assertEqual(client.locked, [])
         self.assertEqual(client.applied, [])
 
     def test_magic_inventory_reconciles_ranged_gear_before_lore(self):
@@ -10321,8 +10371,9 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                  flags=c.ITEM_APPLIED | c.ITEM_LOCKED, name=right_name),
             Item(62, item_type=c.TYPE_RING, quality=80, condition=80,
                  flags=c.ITEM_APPLIED | c.ITEM_LOCKED, name=left_name),
+            # A spare ring is not locked (InventoryPolicy.should_lock).
             Item(63, item_type=c.TYPE_RING, quality=80, condition=80,
-                 flags=c.ITEM_LOCKED, name=candidate_name),
+                 name=candidate_name),
         )
         client.state.inventory.extend(rings)
         client.state.items.update({ring.tag: ring for ring in rings})
@@ -17225,9 +17276,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                  name="ruby jewel of very small size"),
             Item(53, item_type=c.TYPE_NUGGET, quality=100,
                  name="tin nuggets of big size", quantity=2),
-            # Locked by her own protector (a single preserved nugget,
-            # InventoryPolicy.should_lock): sold, the sale unlocks it.
-            Item(54, item_type=c.TYPE_NUGGET, quality=100, flags=c.ITEM_LOCKED,
+            # A single preserved nugget, not locked (InventoryPolicy.should_lock).
+            Item(54, item_type=c.TYPE_NUGGET, quality=100,
                  name="tin nugget of big size"),
             # Kept: a lock the protector would not place (gems stack), a
             # named quest gem, a possessive one, an unidentified one, a
@@ -17249,7 +17299,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             client.state.place_item(item, 7)
         with patch("atrinik_bot.quests.quest_item_names",
                    return_value=frozenset({"zircon gem"})):
-            self.assertTrue(InventoryPolicy().should_lock(client.state.items[54]))
+            self.assertFalse(InventoryPolicy().should_lock(client.state.items[54]))
             self.assertEqual(sorted(item.tag for item in circuit._identified_junk(client)),
                              [50, 51, 52, 53, 54, 59])
             # The sale replaces the cure-funding farm and chest trip.
@@ -17985,7 +18035,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(sale.navigation.destination_xy, (15, 7))
         self.assertIsInstance(sale.task, SellJunkTask)
 
-    def test_farm_circuit_sells_proven_inferior_nonmagical_equipment(self):
+    def test_farm_circuit_sells_proven_inferior_equipment_even_fine_pieces(self):
         client = type("Client", (), {})()
         client.state = GameState(phase="playing", player_tag=7)
         client.state.stats.update(level=15, weight_limit=100)
@@ -18010,17 +18060,163 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             client.state.place_item(item, 7)
         client.state.equipment[c.EQUIP_WEAPON] = current.tag
         circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        # A quality 90 spare no build uses sells too (owner decision,
+        # 2026-12-07); gear above her level is kept for later.
         self.assertEqual(
             {item.tag for item in circuit._surplus_equipment(client)},
-            {inferior.tag})
+            {inferior.tag, trophy.tag})
         self.assertEqual(
             {item.tag for item in circuit._identified_junk(client)},
-            {inferior.tag})
+            {inferior.tag, trophy.tag})
         self.assertTrue(circuit._needs_junk_sale(client))
         sale = circuit._new_junk_sale(client)
         self.assertTrue(sale.task.policy.junk(inferior))
         self.assertFalse(sale.task.policy.junk(future))
-        self.assertFalse(sale.task.policy.junk(trophy))
+        self.assertTrue(sale.task.policy.junk(trophy))
+
+    @staticmethod
+    def _encumbered_client():
+        # Her pack on 2026-12-07: 122.8 of a 140 limit, past the server's
+        # encumbrance start (65%), with spare armour she had locked.
+        client = type("Client", (), {})()
+        client.state = GameState(phase="playing", player_tag=7)
+        client.state.stats.update(level=42, weight_limit=140)
+        worn = Item(1, flags=c.ITEM_APPLIED | c.ITEM_MAGICAL, item_type=c.TYPE_ARMOUR,
+                    quality=95, condition=95, weight=6.6,
+                    name="meteoric steel chain mail +4")
+        scale = Item(2, flags=c.ITEM_MAGICAL | c.ITEM_LOCKED, item_type=c.TYPE_ARMOUR,
+                     quality=95, condition=95, weight=17.55,
+                     name="forged meteoric steel scale mail +1")
+        ring_mail = Item(3, item_type=c.TYPE_ARMOUR, quality=95, condition=95,
+                         weight=12.0, name="diamant steel ring mail")
+        plate = Item(4, item_type=c.TYPE_ARMOUR, quality=98, condition=98,
+                     weight=29.5, name="plate mail")
+        for item in (worn, scale, ring_mail, plate):
+            client.state.place_item(item, 7)
+        client.state.equipment[c.EQUIP_ARMOUR] = worn.tag
+        return client
+
+    def test_spare_fine_armour_no_build_uses_is_sold_not_hauled(self):
+        # Owner decision, 2026-12-07: what she does not use goes home for
+        # later use or is sold; magical and quality pieces included.
+        client = self._encumbered_client()
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertEqual({item.tag for item in circuit._surplus_equipment(client)},
+                         {2, 3, 4})
+        self.assertEqual({item.tag for item in circuit._identified_junk(client)},
+                         {2, 3, 4})
+        # Sold, not stored: storage never takes what the sale sells.
+        self.assertFalse({2, 3, 4} & {
+            item.tag for item in circuit._storable_items(client)})
+        policy = circuit._sale_policy(client)
+        # Ring mail is armour, not a ring; the locked scale mail is unlocked
+        # by the sale (sell_tags).
+        self.assertTrue(policy.junk(client.state.items[3]))
+        self.assertTrue(policy.junk(client.state.items[2]))
+        self.assertIn(2, policy.sell_tags)
+        self.assertFalse(policy.junk(client.state.items[1]))
+        # Three pieces are no batch; her real load (122.8 of 140) sends her.
+        self.assertFalse(circuit._needs_junk_sale(client))
+        client.state.place_item(Item(5, item_type=c.TYPE_FOOD, quality=80,
+                                     weight=57.15, name="bread"), 7)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertTrue(circuit._needs_junk_sale(client))
+
+    def test_junk_sale_starts_at_the_encumbrance_line(self):
+        client = self._encumbered_client()
+        for tag in (2, 4):
+            client.state.remove_item(tag)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        # One spare piece: no batch, and under 65% of her limit no trip.
+        client.state.items[3].weight = 80.0
+        self.assertFalse(circuit._needs_junk_sale(client))
+        client.state.items[3].weight = 86.0
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertGreaterEqual(InventoryPolicy().weight_ratio(client), circuit.STORE_WEIGHT)
+        self.assertTrue(circuit._needs_junk_sale(client))
+        # Weight she cannot sell never sends her for each light drop: the
+        # sale must shed SALE_MIN_SHED of her limit or bring her under.
+        client.state.items[3].weight = 2.0
+        client.state.place_item(Item(5, item_type=c.TYPE_FOOD, quality=80,
+                                     weight=90.0, name="bread"), 7)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertGreaterEqual(InventoryPolicy().weight_ratio(client), circuit.STORE_WEIGHT)
+        self.assertFalse(circuit._needs_junk_sale(client))
+        client.state.items[3].weight = 8.0
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertTrue(circuit._needs_junk_sale(client))
+
+    def test_a_better_stored_piece_makes_the_carried_one_a_spare(self):
+        client = type("Client", (), {})()
+        client.state = GameState(phase="playing", player_tag=7)
+        client.state.stats.update(level=42, weight_limit=140)
+        plate = Item(4, item_type=c.TYPE_ARMOUR, quality=98, condition=98,
+                     weight=29.5, name="plate mail")
+        client.state.place_item(plate, 7)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertEqual(circuit._best_tags(client), {plate.tag})
+        from . import storage
+        # Gear above her level is stored for later, never a build's best.
+        storage.save(client, [storage.entry(Item(
+            98, item_type=c.TYPE_ARMOUR, quality=100, condition=100,
+            flags=c.ITEM_MAGICAL, weight=8.0, required_level=60,
+            name="mithril scale mail +5"))])
+        self.assertEqual(circuit._best_tags(client), {plate.tag})
+        # The same task sees the index change (its cache follows it).
+        storage.save(client, [storage.entry(Item(
+            99, item_type=c.TYPE_ARMOUR, quality=100, condition=100,
+            flags=c.ITEM_MAGICAL, weight=8.0,
+            name="forged meteoric steel scale mail +4"))])
+        self.assertNotIn(plate.tag, circuit._best_tags(client))
+        self.assertEqual(storage.load_index(client.state.apartment_storage)[0]
+                         ["required_level"], 0)
+
+    def test_storage_visits_take_spare_gear_out_of_the_chest_for_sale(self):
+        client = self._encumbered_client()
+        for tag in (2, 3, 4):
+            client.state.remove_item(tag)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        spare = [Item(200 + index, item_type=c.TYPE_ARMOUR, quality=95, condition=95,
+                      weight=6.0, name=f"darksteel ring mail {index}")
+                 for index in range(circuit.STORE_BATCH + 2)]
+        future = Item(230, item_type=c.TYPE_ARMOUR, quality=95, condition=95,
+                      weight=6.0, required_level=60, name="mithril future mail")
+        wants = circuit._chest_wants(client, [*spare, future])
+        # STORE_BATCH a visit; gear above her level stays for later.
+        self.assertEqual(len(wants), circuit.STORE_BATCH)
+        self.assertTrue(wants <= {item.tag for item in spare})
+        # Only while she stays under STORE_WEIGHT: 6.6 worn + 3 x 25 of 140.
+        for item in spare:
+            item.weight = 25.0
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertEqual(len(circuit._chest_wants(client, spare)), 3)
+        # Never on a build change's swap trip: its set comes first.
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        circuit._swap_build = "aoe"
+        self.assertEqual(circuit._chest_wants(client, spare), set())
+
+    def test_named_and_quest_gear_is_never_sold_as_a_spare(self):
+        client = self._encumbered_client()
+        client.state.place_item(Item(
+            6, flags=c.ITEM_MAGICAL, item_type=c.TYPE_ARMOUR, quality=95,
+            condition=95, weight=9.0, name="mail of Thraal"), 7)
+        client.state.place_item(Item(
+            7, item_type=c.TYPE_ARMOUR, quality=95, condition=95, weight=9.0,
+            name="dwarven mail"), 7)
+        with patch("atrinik_bot.navigation._quest_wanted_names",
+                   return_value=frozenset({"dwarven mail"})):
+            circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+            surplus = {item.tag for item in circuit._surplus_equipment(client)}
+        self.assertEqual(surplus, {2, 3, 4})
+        # Stat suffixes are no proper name: a suffixed magical spare sells.
+        self.assertFalse(FarmCircuitTask._named_piece(Item(
+            8, name="forged meteoric steel scale mail +1 (Protections: impact +5%)")))
+        self.assertFalse(FarmCircuitTask._named_piece(Item(8, name="bronze helm (Str+1)")))
+        self.assertTrue(FarmCircuitTask._named_piece(Item(8, name="Thraal's mail +2 (Str+1)")))
+        # Unreadable quest data keeps every magical or quality piece.
+        with patch("atrinik_bot.navigation._quest_wanted_names", return_value=None):
+            circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+            self.assertEqual(circuit._surplus_equipment(client), [])
 
     def test_only_proper_named_spawn_enables_early_reroll_switch(self):
         farm = FarmTask(priority_spawns=[
@@ -30393,7 +30589,6 @@ class GearScorerTests(unittest.TestCase):
             "forged meteoric steel belt (ac+1) (Protections: impact +5%, slash +5%, "
             "cleave +5%, pierce +5%)", weight=2.0, quality=95, condition=95,
             required_level=10)
-        belt.flags |= c.ITEM_LOCKED
         girdle.flags |= c.ITEM_LOCKED
         return self.client(girdle, belt, equipment={c.EQUIP_BELT: girdle.tag}), girdle, belt
 
@@ -30572,8 +30767,8 @@ class GearScorerTests(unittest.TestCase):
                              "ring (Protections: fire +20%)", worn=True)
         spare = self.examined(2, c.TYPE_RING, "ring (Protections: cold +5%)",
                               "ring (Protections: cold +5%)")
+        # An older protector's lock on the worn ring; a spare is unlocked.
         worn.flags |= c.ITEM_LOCKED
-        spare.flags |= c.ITEM_LOCKED
         client = self.client(worn, spare, equipment={c.EQUIP_RING_RIGHT: 1})
         scorer = gear_scorer(client, InventoryPolicy())
         self.assertTrue(scorer.beats(spare, [worn], 2)[0])
@@ -43344,8 +43539,9 @@ class InventoryStorageTests(unittest.TestCase):
             Item(51, item_type=c.TYPE_JEWEL, quality=100, name="ruby jewel of very small size"),
             Item(52, item_type=c.TYPE_PEARL, quality=80, quantity=6,
                  name="pearls of poor quality"),
-            # A single preserved nugget her protector locked: sold, unlocked.
-            Item(53, item_type=c.TYPE_NUGGET, quality=100, flags=c.ITEM_LOCKED,
+            # A single preserved nugget: her protector no longer locks one
+            # (InventoryPolicy.should_lock) and unlocks an old lock first.
+            Item(53, item_type=c.TYPE_NUGGET, quality=100,
                  name="copper nugget of medium size"),
             # A quality title with a reserve word is no reserve.
             Item(54, item_type=c.TYPE_JEWEL, quality=100,
@@ -43493,8 +43689,9 @@ class InventoryStorageTests(unittest.TestCase):
 
     def test_her_protector_never_locks_a_device_weaker_than_her_cast(self):
         # Dead weight is never sold locked (dead_weight_consumables), so
-        # her protector leaves a weak device unlocked for the sale; a
-        # stronger one is locked as before.
+        # her protector leaves a weak device unlocked for the sale. A
+        # stronger one is not locked either (owner decision, 2026-12-07:
+        # only what she must never lose is locked).
         weak = Item(31, item_type=c.TYPE_WAND, quality=80, flags=c.ITEM_MAGICAL,
                     name="pine wand of firestorm (lvl 2)")
         strong = Item(32, item_type=c.TYPE_WAND, quality=80, flags=c.ITEM_MAGICAL,
@@ -43516,10 +43713,9 @@ class InventoryStorageTests(unittest.TestCase):
 
         client = FakeClient()
         task = FarmTask()
-        self.assertTrue(asyncio.run(task.maintain_inventory(client)))
-        self.assertEqual(client.locked, [strong.tag])
         asyncio.run(task.maintain_inventory(client))
-        self.assertNotIn(weak.tag, client.locked)
+        asyncio.run(task.maintain_inventory(client))
+        self.assertEqual(client.locked, [])
 
     def test_identify_payouts_follow_the_server_model(self):
         # Every step of VALUABLE_PAYOUTS, derived again from the pinned
