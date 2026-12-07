@@ -3569,6 +3569,9 @@ class AtrinikClient:
             # over a heal's pending restore; the heal's own wait sets it
             # again after this (tasks.SafetyPolicy._heal).
             self.heal_combat_force = None
+        # When combat was last turned on on purpose (tasks.melee_intended):
+        # a fielded cone caster's combat guard leaves that fight alone.
+        self.combat_on_requested_at = time.monotonic() if enabled else 0.0
         self.record_action("combat",
                            f"{'on' if enabled else 'off'}{' forced' if force else ''}")
         await self.send(Packet(c.S_COMBAT).u8(int(enabled)).u8(int(force)))

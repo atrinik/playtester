@@ -406,7 +406,10 @@ direction byte sent, the nearest one; what she needs is a clear path.
 
 - `aimed_projectile_spell` names the aimed spells (magic bullet, magic
   missile, cause light wounds, the bolts, lightning, meteor, asteroid).
-  Cones (firestorm, icestorm, holy word) and swarms keep exact lines.
+  Swarms keep exact lines. Cones are aimed at the selected target too
+  (`cast_cone`); a fielded caster casts hers by
+  [the cone rules](#firestorm-pack-tactics-2026-12-06), and only a farm
+  that does not field the build still keeps exact lines for them.
 - `ray_cells` ports the server's planar projectile advance
   (`types/common/projectile3d.c`), cell for cell: the heading's larger axis
   moves one tile per step, and a crossing through a corner touches all three
@@ -428,7 +431,8 @@ direction byte sent, the nearest one; what she needs is a clear path.
 
 While Wizardry trains, `caster_kite` holds the target 4 to 8 tiles away
 (`CASTER_MIN_RANGE`, `CASTER_MAX_RANGE`): out of melee, in view, and inside
-the bullet's flight.
+the bullet's flight. A fielded cone caster holds it 2 to 4 tiles away
+instead ([Firestorm pack tactics](#firestorm-pack-tactics-2026-12-06)).
 
 - She casts whenever the spell is ready and the shot is clear, from wherever
   she stands, the pull square included.
@@ -455,8 +459,11 @@ clear shot at, with combat off (`pursued-cast`), then keeps retreating until
 the next cast is ready. She casts only above the flee threshold the farm uses
 for the threats within 4 tiles (55%, or 80% for two, 94% for three or more)
 and only when she can afford the cast. Otherwise the melee pursued stand
-(three steps, the breakout latch) applies as before. Pursuit and pack casts
-start the finisher's cooldown, so it does not cast again straight away.
+(three steps, the breakout latch) applies as before; a fielded cone caster's
+stand casts the cone instead
+([Firestorm pack tactics](#firestorm-pack-tactics-2026-12-06)). Pursuit and
+pack casts start the finisher's cooldown, so it does not cast again straight
+away.
 
 ### Packs
 
@@ -471,7 +478,8 @@ instead of retreating:
   none is within 2 tiles.
 
 Between casts, or when neither applies, the existing pack-split retreat
-steps away and keeps her distance.
+steps away and keeps her distance. A fielded cone caster casts at packs by
+[the cone rules](#firestorm-pack-tactics-2026-12-06) instead.
 
 ### Safety
 
@@ -665,6 +673,210 @@ steps away and keeps her distance.
   no-magic savebed square in Clearhaven, Sera sent about 11,641
   minor-healing casts while starving, and 135 of her last 150 messages were
   that answer.
+
+## Firestorm pack tactics (2026-12-06)
+
+Live on 5 and 6 December (the AoE build fielded on every spot, Wizardry 16,
+370 health, 86 SP) she almost never cast Firestorm at a pack. In two hours at
+`underground_city_0_0` she made 57 `farm-pack-split` retreats and no pack
+cast: `pack_cast` took only an aimed bullet's line. All ten deaths of 5
+December ended in retreats, minor-heal chains and `cornered-breakout` sword
+swings with 30 to 82 SP unused (82 of 82 at one). Below the 95% heal line the
+farm tick returned before any cast, and breakouts and pursued stands always
+used the sword. Her casts came every 1.36 s (median) against a 1.125 s timer.
+These rules apply only while the farm's caster build casts a cone
+(`FarmTask.fielded_cone`: Firestorm or Icestorm, `fielded_caster`, spells
+only and not dry). Other casters and farms keep the rules above.
+
+What the server does (atrinik/classic, read in the code):
+
+- **Aim.** `cast_cone` (`server/spell_util.c`) aims the cone at her selected
+  visible target, whatever direction she sends. The direction byte counts
+  only without one.
+- **Shape.** `propagation_cone` and `expand` (`server/propagation.c`) flood
+  from her square, one ring per step, each step within 45 degrees of the
+  axis (`in_cone`). On one of the eight lines three steps pass: a 90-degree
+  wedge of 3, 5, 7, 9 and 11 tiles, 35 in all. At any other angle two do: a
+  45-degree wedge of 20. Walls and closed doors stop a step, a diagonal step
+  needs both cells beside it clear, and creatures stop nothing. With no
+  clear first step the cast fails.
+- **Hits.** Each fire tile (`types/cone.c`) hits its square every tick and
+  loses 2 hp, starting at 5, 4, 3, 2 and 1 by ring: 3 hits at one or two
+  tiles, 2 at three or four, 1 at five (`CONE_RING_HITS`). At Wizardry 16
+  that is about 37, 25 and 12 damage per monster per cast. Her own fire
+  never hurts her.
+- **Timer.** A cast sets her action timer to 9 ticks (1.125 s). A fire that
+  arrives while it runs is dropped without a word (`socket_command_fire`).
+  There is no fumble and no interruption. A hit with no active target turns
+  combat mode on and selects the attacker (`attack_player_retarget`); an
+  automatic swing then switches her skill and holds the next cast for her
+  weapon's delay, 3 s with her fauchard.
+
+The rules:
+
+- **Cone geometry** (`cone_rings`, `FarmTask.cone_shot`). A port of the
+  server's flood, with the farm map's authored walls and doors. A shot
+  covers the fighters inside (the active threats and her engaged target)
+  and sums their hits; any other hostile inside is a bystander it would
+  wake, and a bystander that is an authored caster or an out-of-league
+  kind is a dangerous one. A fighter her cone cannot hurt counts for no
+  hits (`cone_useless`): a kind the content makes immune to its element
+  (`protect_fire` or `protect_cold` 100 on the monster archetype, such as
+  fire elementals, lava golems and fire dragons), or one her cones did
+  nothing to (below).
+- **Caster pack line** (`pack_flee_line`; owner decision, 2026-12-06).
+  With three or more active threats within 4 tiles a fielded cone caster's
+  flee line is `CONE_PACK_FLEE` (0.85, never below her own flee threshold)
+  instead of the 0.94 other builds keep while she fights the pack with
+  the cone: above it she casts into the pack, at or below it she heals or
+  splits it as before. A pack she would split anyway (`cone_pack_hopeless`:
+  five or more, a caster, an out-of-league kind, none she can hurt, low
+  SP) keeps 0.94. With two the line stays
+  at 0.80, and the pursuit cast uses the same lines.
+- **Pack cast** (`cone_pack_cast`). With two or more active threats within
+  4 tiles and her health above that line, she casts at the pack member
+  whose cone is worth the most: the most hits, then an aligned (wider)
+  cone, then the nearer ring, then the most wounded target. The shot must
+  be worth a finisher cast (2 hits) and wake no bystander.
+  `farm-pack-cast` records the target, `covered`, `hits`, `distance`,
+  `ring`, `aligned`, the pack size, her health and her SP. Short of SP for
+  the cast, she draws on a charged mana crystal.
+- **Between casts** (`cone_pack_hold`). One retreat step from a pack member
+  beside her (the farm retreat's step, with its hazards, trail and pursuit
+  rules), so the pack stays within two tiles without melee contact.
+  Otherwise she holds her square.
+- **The split stays when she cannot win** (`cone_pack_hopeless`). She splits
+  the pack as before when it has more than 4 active threats within 4 tiles
+  (`PACK_CAST_MAX_PACK`), an authored caster or an out-of-league kind, or
+  when her SP pays fewer than two casts beyond the healing reserve
+  (`PACK_CAST_MIN_CASTS`) and her crystal holds no charge. She also splits
+  it when her cone can hurt none of them, when no shot is worth casting,
+  or when the server never acknowledges the shot's target.
+  `farm-pack-split` then adds `reason=`: `pack-of-N`, `caster`,
+  `out-of-league`, `futile`, `low-sp`, `no-shot` or `unselectable`.
+- **Casts that do nothing** (`_settle_cone_effect`). Each cone cast is
+  judged once the hit of its deepest covered ring can have arrived (that
+  ring's tick plus two, at the server's 0.125 s tick, plus her round trip
+  twice) and its own answer has come, and at the latest when her next cone
+  goes: a hit line of its element for more than 0 damage counts. After two
+  casts in a row with none (`CONE_FUTILE_LIMIT`) she records `cone-futile`,
+  and the fighters the last one covered are futile for cones from her
+  square (the finisher's futile lines, which now expire after five
+  minutes); a fighter whose own named hit lines came but all said 0 (an
+  immune kind the content does not name) is futile anywhere for five
+  minutes. Live
+  that would have been a cast every 1.3 s for no damage, draining her SP
+  and crystal.
+- **Range and position.** The finisher casts at a single target whose ring
+  is 4 or less, from any angle (`finisher_cone_shot`); alignment is only a
+  preference among pack shots. `caster_kite` holds the target 2 to 4 tiles
+  away (`CONE_MIN_RANGE`, `CONE_MAX_RANGE`). She steps back from one beside
+  her: at two tiles the cone's three hits land and it cannot reach her. She
+  closes in one step at a time on one beyond four. On a neutral farm no
+  bystander may be inside the cone, as the old ray rule kept other
+  creatures off the line, and no single cast, pull or stand anywhere wakes
+  a dangerous bystander: the kite steps to a square whose cone stops short
+  of it. A cone pull reaches four tiles, at any angle.
+- **Cadence** (`cast_timer_ready`). She casts once the server's timer as
+  last reported has run out, plus one server tick (the heals' margin). Only
+  an answer of the cone's own timer (`CONE_TIMER_TICKS`, 9 ticks, within
+  half a tick) is its acknowledgement; one tick alone means the cone
+  failed without its SP. The tick is the live server's default 0.125 s
+  (`SERVER_TICK_SECONDS`); a server running at another speed is not
+  supported by this check (every cone would read as dropped).
+  Any other timer answering (an automatic swing), or none within
+  `CAST_ACK_SECONDS` (0.5 s), means it was dropped: she records
+  `cast-dropped`, credits its SP back, does not count it as a cast that did
+  nothing, and casts again. A cone and a healing cast are never in flight
+  together, so their answers (both 9 ticks) cannot be confused: a heal
+  waits for a cone's answer (`offensive_cast_pending`), and a cone for a
+  healing spell's, rod's or wand's (a potion or scroll answers with no
+  timer, so it holds nothing). The cone has burnt out (5
+  ticks) before her timer runs out (9), so the finisher judges the last
+  cast then instead of waiting for feedback. Mid-fight her next cast skips
+  the farm's 0.3 s tick throttle, and the engine wakes for it
+  (`engine_wake_at`, `TaskEngine.sleep_seconds`) instead of waiting out its
+  0.25 s tick. Every cone cast sends clear and combat off before it selects
+  its target: the server runs a clear as soon as it reads it and empties
+  the queue of player commands read with it
+  (`socket_server_command_queue_reset`), so a target sent just before a
+  clear is lost and the cone would follow the old selection.
+- **No auto-melee** (`install_caster_combat_guard`, `caster_combat_hold`).
+  With combat off no target is active, so every damaging hit selects the
+  attacker and turns combat on (`attack_player_retarget`), and her next
+  player tick runs her queued commands, then the automatic swing. Her
+  casts come a tick or two after her timer runs out, so a hit just before
+  that would draw a swing: her skill switches and the next cast waits 3 s.
+  So while the farm holds combat off (renewed each tick), a client event
+  handler answers that target packet with combat off as it arrives, which
+  her server tick then runs before its swing check. Each farm tick also
+  turns it off should one slip by, the engine wakes her for one such pass
+  a server tick before her timer runs out, and no heal turns combat back
+  on. Combat turned on on purpose stands the guard aside for 2 s
+  (`melee_intended`: the client notes each deliberate combat-on, whether a
+  sword breakout or stand that found no cone shot, which also ends the hold
+  before it sends it, navigation's travel defence or any survival fight),
+  and her next cone cast brings the guard back. A dry caster still fights
+  with her weapon ([combat builds](#combat-builds-per-spot-2026-11-26)).
+- **Offence while hurt** (`cone_fighting`, `SafetyPolicy.enforce` without
+  `top_up`). Above the flee line she does not stop to top up her health
+  while a cast will follow: she has SP for one (or a charged crystal), and
+  either a pack she does not split with a shot worth casting, or a single
+  active threat within 4 tiles that she fights (her engaged target when
+  she has one) and has a shot at. A healing spell, rod or wand and a cast
+  share her action timer, so each top-up cost a cast. Only the top-up is
+  skipped: safety still settles a heal in flight, still eats, and heals at
+  the flee threshold, and the cover step does not wait for a top-up that
+  will not come. A potion or scroll, which no timer gates, is still used
+  as before, and so is any heal when no cast follows (a pack she splits,
+  no shot). At the flee line (the pack flee line with two or more near)
+  she heals or retreats as before. The flee thresholds and the recall,
+  out-healed and healing-outpaced rules are unchanged.
+- **Breakouts** (`cone_stand`). The cornered breakout, the pursued stand and
+  its latch cast the cone at the attackers beside her (an authored caster
+  first, then the cone covering the most, any bystander but a dangerous
+  one) instead of swinging, and hold between casts with combat off. They record
+  `cornered-breakout-cast` and `pursued-stand-cast`. The pursuit cast
+  (`pursued-cast`) aims the cone that covers the most and records
+  `covered=`. Without SP for a cast, or with no cone that reaches any of
+  them, the sword rules apply as before, checked before she holds, so a
+  sword breakout is not turned off between swings.
+
+Expected effect: a pack of two or three at one or two tiles takes about 37
+damage each per 13 SP cast instead of a retreat, so 75 to 110 damage a cast.
+The 05:43 orc fight at `underground_city_0_0` would have taken about five
+casts instead of 40 s of retreating. A full bar and a charged crystal pay
+about 13 casts. In the fatal fights her last stands would have been cones
+with 30 to 82 SP, not sword swings. None of this has been checked in game
+yet.
+
+Accepted limits:
+
+- The hits assume the monsters stand still. One that walks onto a burning
+  tile takes an extra hit; one that walks out takes fewer.
+- Ordinary bystanders block only a pack cast, and every cone on a neutral
+  farm. A single-target cone on an aggressive farm may still wake one in
+  its wedge, as the exact-line cone could; only dangerous ones block it.
+- An immune kind is known from its archetype's name only: one renamed on
+  its map is found by her own casts, two of them, instead. Two fighters of
+  one name share their hit lines.
+- Pulls still need a lone target and gather no packs; that is the pull
+  planner's job. The analyzer still rates one hit per cast; that belongs to
+  the spot model.
+- The combat guard answers as fast as the connection: a hit in the server
+  tick just before her timer runs out can still draw a swing when the
+  round trip is longer than the rest of that tick, or while her event loop
+  is stalled.
+- Terrain is the authored map's: a door opened in game still counts as
+  closed, and a wall the terrain data misses makes casts that do nothing
+  (the futile-line rule then moves her). The cone is modelled on her own
+  storey; the server's cone can also step one storey up or down where the
+  floors allow, which on stacked maps can carry it past a wall.
+- An acknowledgement slower than `CAST_ACK_SECONDS` (server lag) is taken
+  for a drop: the cast is sent again and the server drops that one. Her
+  SP budget nets out once her SP arrives, but the fire metric and the
+  analyzer's spell attribution count the second send. A swing with the
+  cone's exact timer (9 ticks) would pass for its acknowledgement.
 
 ## Stop: no tasks except survival
 
@@ -2779,7 +2991,9 @@ Open questions:
 - The route to Lyondale.
 - Storm damage against golem HP: how many casts a pack needs, and whether
   she can afford them from one mana bar.
-- Whether one cone can hit the same monster more than once.
+- Whether one cone can hit the same monster more than once. Answered: yes,
+  three times at one or two tiles, twice at three or four, once at five
+  ([Firestorm pack tactics](#firestorm-pack-tactics-2026-12-06)).
 
 ## Non-goals
 
@@ -2789,8 +3003,10 @@ Open questions:
 - No path-level avoidance of archer ranges. The extended radius applies to
   pull-square clearance and the lone-pull check only; patrol avoidance and
   threat detection still use authored radii.
-- No AoE behaviour yet. Firestorm already lifts the single-target Wizardry
-  filter once she casts it, but pulls still require a lone target.
+- No AoE pulls yet. Firestorm lifts the single-target Wizardry filter once
+  she casts it, and a fielded cone caster casts at the packs that come at
+  her ([Firestorm pack tactics](#firestorm-pack-tactics-2026-12-06)), but
+  pulls still require a lone target.
 - No hiding of set-aside monsters from threat handling. A pull set-aside
   hides a monster from target choice only; it stays a threat and is released
   only when it expires or the monster arrives within 2 tiles of her.
