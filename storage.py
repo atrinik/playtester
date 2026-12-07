@@ -220,8 +220,21 @@ def set_tags(sets: dict[str, dict[int, list[Item]]], build: str | None = None) -
 
 # --- The stored index -------------------------------------------------------
 
-def entry(item: Item, labels: Iterable[str] = (), *, identified: bool = True) -> dict:
-    """One stored item as kept in her memory."""
+# Rows from before her apartment had more than one container in use
+# carry no spot: they are all in the first chest.
+LEGACY_SPOT = (1, 3)
+
+
+def row_spot(row: dict) -> tuple[int, int]:
+    """The apartment square of the container that holds a stored row."""
+    spot = row.get("spot")
+    return (spot[0], spot[1]) if spot else LEGACY_SPOT
+
+
+def entry(item: Item, labels: Iterable[str] = (), *, identified: bool = True,
+          spot: tuple[int, int] | None = None) -> dict:
+    """One stored item as kept in her memory, with the square of the
+    container it is in."""
     row = {
         "name": item.name, "type": int(item.item_type),
         "quantity": max(1, int(item.quantity or 1)),
@@ -242,6 +255,8 @@ def entry(item: Item, labels: Iterable[str] = (), *, identified: bool = True) ->
         row["bag_factor"] = factor
     if item.face:
         row["face"] = int(item.face)
+    if spot is not None:
+        row["spot"] = [int(spot[0]), int(spot[1])]
     return row
 
 
@@ -279,6 +294,11 @@ def valid_entry(value: Any) -> dict | None:
     face = value.get("face")
     if isinstance(face, int) and not isinstance(face, bool):
         row["face"] = face
+    spot = value.get("spot")
+    if (isinstance(spot, list) and len(spot) == 2 and
+            all(isinstance(n, int) and not isinstance(n, bool) and 0 <= n < 256
+                for n in spot)):
+        row["spot"] = [spot[0], spot[1]]
     return row
 
 
@@ -308,16 +328,22 @@ def note_deposited(client: Any, rows: Iterable[dict]) -> None:
         save(client, stored(client.state) + added)
 
 
-def note_retrieved(client: Any, items: Iterable[Item]) -> None:
+def note_retrieved(client: Any, items: Iterable[Item],
+                   spot: tuple[int, int] | None = None) -> None:
     rows = stored(client.state)
     changed = False
     for item in items:
-        index = next((i for i, row in enumerate(rows)
-                      if row["type"] == item.item_type and row["name"] == item.name), None)
+        # Rows of the container it came out of first.
+        order = sorted(range(len(rows)),
+                       key=lambda i: spot is not None and row_spot(rows[i]) != spot)
+        index = next((i for i in order
+                      if rows[i]["type"] == item.item_type and
+                      rows[i]["name"] == item.name), None)
         if index is None:
             # Identify-all renamed it: any unknown row of its type.
-            index = next((i for i, row in enumerate(rows)
-                          if row["type"] == item.item_type and not row["identified"]), None)
+            index = next((i for i in order
+                          if rows[i]["type"] == item.item_type and
+                          not rows[i]["identified"]), None)
         if index is not None:
             rows.pop(index)
             changed = True
@@ -359,12 +385,25 @@ class ChestIndexer:
     """
 
     def __init__(self, labeler: Callable[[Any, list[Item]], dict[int, list[str]]],
-                 identified: Callable[[Item], bool]):
+                 identified: Callable[[Item], bool],
+                 spot: tuple[int, int] | None = None):
         self.labeler = labeler
         self.identified = identified
+        # The square of the container this visit uses: its rows are the
+        # ones replaced, the other containers' rows are kept. None: the
+        # square she stands on (a dashboard or CLI visit opens the chest
+        # underfoot, wherever she is).
+        self.spot = (int(spot[0]), int(spot[1])) if spot is not None else None
         self._signature: tuple | None = None
         self._deposits: dict[int, Item] = {}
         self._retrievals: dict[int, Item] = {}
+
+    def _spot(self, state: Any) -> tuple[int, int]:
+        if self.spot is not None:
+            return self.spot
+        where = getattr(state, "map", None)
+        return (int(getattr(where, "world_x", 0) or 0),
+                int(getattr(where, "world_y", 0) or 0))
 
     def deposit_sent(self, item: Item) -> None:
         self._deposits.setdefault(item.tag, item)
@@ -379,6 +418,7 @@ class ChestIndexer:
             # may name any container).
             return
         carried = {item.tag for item in state.inventory}
+        spot = self._spot(state)
         contents = state.inventories.get(container.tag)
         if contents is not None:
             items = [item for tag in contents
@@ -387,10 +427,13 @@ class ChestIndexer:
             if signature != self._signature:
                 self._signature = signature
                 labels = self.labeler(client, items)
-                save(client, [entry(item, labels.get(item.tag, ()),
-                                    identified=self.identified(item))
-                              for item in items])
-                self._log(client, f"{len(items)} item(s) in the chest")
+                others = [row for row in stored(state) if row_spot(row) != spot]
+                save(client, others + [
+                    entry(item, labels.get(item.tag, ()),
+                          identified=self.identified(item), spot=spot)
+                    for item in items])
+                self._log(client, f"{len(items)} item(s) in the chest at "
+                          f"{spot[0]},{spot[1]}")
             # The contents are the truth: nothing to count by hand.
             self._deposits.clear()
             self._retrievals.clear()
@@ -399,14 +442,15 @@ class ChestIndexer:
         if moved_in:
             labels = self.labeler(client, moved_in)
             note_deposited(client, [entry(item, labels.get(item.tag, ()),
-                                          identified=self.identified(item))
+                                          identified=self.identified(item),
+                                          spot=spot)
                                     for item in moved_in])
             for item in moved_in:
                 self._deposits.pop(item.tag, None)
             self._log(client, "stored " + ", ".join(item.name for item in moved_in[:5]))
         taken = [item for tag, item in self._retrievals.items() if tag in carried]
         if taken:
-            note_retrieved(client, taken)
+            note_retrieved(client, taken, spot)
             for item in taken:
                 self._retrievals.pop(item.tag, None)
             self._log(client, "took " + ", ".join(item.name for item in taken[:5]))
