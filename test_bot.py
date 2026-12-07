@@ -53,7 +53,7 @@ from .tasks import (BankBalanceTask, BankTask, BindSavebedTask, BotTask,
                     MassIdentifyTask, RetrieveItemsTask, SafetyPolicy,
                     SellItemsTask, SellJunkTask, TaskEngine, TaskStatus,
                     TempleFoodTask, TempleServiceTask,
-                    corpse_looter, equipment_face_catalog)
+                    corpse_looter, equipment_face_catalog, senses)
 from .model import (STARTER_APARTMENT, STARTER_APARTMENT_BED, GameState, Item, MapObject,
                     MapState)
 from .model import QuestPartProgress, QuestProgress
@@ -48087,6 +48087,1128 @@ class FirestormPackTacticsTests(unittest.TestCase):
         task.safety._heal_pending = (time.monotonic(), 0, 45,
                                      c.TYPE_POTION, 1)
         self.assertTrue(task.cast_timer_ready(client))
+
+
+class StormWorld:
+    """Monsters around her by the server's rules (atrinik/classic
+    types/monster.c), for the storm pull planner's tests.
+
+    Eight server ticks a second, on open ground but for ``walls``, which
+    no one walks through and which block sight. A monster with no enemy
+    moves at twice its arch speed and notices her on one of those moves
+    when she is within its sensing range (item_power), measured as the
+    server does (isqrt(dx^2 + dy^2)), in sight (tasks.senses). With
+    ``damage``, a monster beside her hits her for that on every
+    SWING_MOVES-th move there. With an enemy it moves at four times its arch
+    speed (an orc's 0.048: 1.5 tiles a second), one step a move toward
+    her, never onto another creature or her square, and stops beside her;
+    each move there is counted in ``beside`` (no damage is dealt). Each
+    move with her MAX_AGGRO_RANGE or more away counts, and past
+    MAX_AGGRO_TIME of them it drops her (``gave_up``); a nearer move resets
+    the count. On each move with an enemy it may call for help
+    (``call(monster)`` stands in for the 1-in-N roll): the call reaches
+    floor(1.5 x item_power) minus its Manhattan distance to her, and every
+    idle monster within that many tiles of the caller takes her as its
+    enemy (``called``). A fire the server takes (not while her 1.125 s
+    timer runs) sets that timer; Firestorm costs 13 SP, burns cone_rings
+    aimed at her selected target and gives each monster inside
+    cone_hits(ring) x ``hit`` damage, waking it (the dead vanish, after
+    "You killed"); minor
+    healing costs 4 and heals 17. Her steps land at once. A mana crystal
+    apply refills her SP from ``crystal``, seen on the next step.
+    """
+
+    DT = 0.35
+    # A monster beside her swings once in this many of its chase moves
+    # (an orc's weapon speed: about every 3.4 s at 1.5 moves a second).
+    SWING_MOVES = 5
+    ACTION_TIME = 1.125
+    COST = 13
+    HEAL_COST = 4
+    FIRESTORM = 44
+    CRYSTAL = 60
+
+    def __init__(self, client, monsters, *, hit=12.5, crystal=0, call=None,
+                 walls=(), damage=0):
+        self.client = client
+        self.walls = set(walls)
+        self.damage = damage
+        self.node = types.SimpleNamespace(blocked=self.walls, doors=set())
+        self.monsters = {monster["id"]: monster for monster in monsters}
+        self.hit = hit
+        self.crystal = crystal
+        self.call = call or (lambda monster: False)
+        self.clock = [1000.0]
+        self.ready_at = 0.0
+        self.queued = []
+        self.moves_applied = 0
+        self.draws = 0
+        self.beside = 0
+        self.leash = 0
+        self.gave_up = []
+        self.called = []
+        self.killed = []
+        self.casts = []
+        self.fires = []
+        self.dropped = []
+        client.fire = self.fire
+        client.target = self.target
+        client.clear_actions = self.clear_actions
+        client.apply = self.apply
+        client.state.target_id = 0
+        self.view()
+
+    @staticmethod
+    def orc(target_id, x, y, *, hp=331, speed=0.048, sense=3, name="orc",
+            asleep=False):
+        """An orc fighter at L30 (331 health, speed 0.048, item_power 3).
+        Asleep, its sensing range is halved (find_nearest_enemy); its
+        calls still reach by its item_power."""
+        return {"id": target_id, "x": x, "y": y, "hp": hp, "maxhp": hp,
+                "speed": speed, "sense": sense // 2 if asleep else sense,
+                "base_sense": sense, "name": name, "enemy": False, "far": 0,
+                "progress": 0.0}
+
+    def her(self):
+        m = self.client.state.map
+        return m.world_x, m.world_y
+
+    def view(self):
+        m = self.client.state.map
+        m.tiles.clear()
+        hx, hy = self.her()
+        for monster in self.monsters.values():
+            dx, dy = monster["x"] - hx, monster["y"] - hy
+            if max(abs(dx), abs(dy)) <= 8:
+                m.tile(8 + dx, 8 + dy).objects[3] = MapObject(
+                    3, 1, 0, 0, name=monster["name"],
+                    target_id=monster["id"],
+                    target_hp=max(1, int(100 * monster["hp"] //
+                                         monster["maxhp"])))
+
+    def occupied(self, square, mover=None):
+        return square in self.walls or square == self.her() or any(
+            (other["x"], other["y"]) == square
+            for other in self.monsters.values() if other is not mover)
+
+    async def target(self, x, y, target_id=0):
+        self.client.targets.append((x, y, target_id))
+        self.queued.append(target_id)
+
+    async def clear_actions(self):
+        self.client.clears += 1
+        self.queued.clear()
+
+    def drain(self):
+        if self.queued:
+            self.client.state.target_id = self.queued[-1]
+        self.queued.clear()
+
+    async def apply(self, tag, apply_action=0):
+        if tag == self.CRYSTAL:
+            self.draws += 1
+
+    async def fire(self, direction, tag=0):
+        from .tasks import cone_hits, cone_rings
+
+        self.drain()
+        now = self.clock[0]
+        stats = self.client.state.stats
+        cost = self.COST if tag == self.FIRESTORM else self.HEAL_COST
+        if now < self.ready_at or stats["sp"] < cost:
+            self.dropped.append((direction, tag))
+            return
+        self.fires.append((now, tag))
+        self.ready_at = now + self.ACTION_TIME
+        stats["action_time"] = self.ACTION_TIME
+        stats["sp"] -= cost
+        self.client.state.stat_observed_at["action_time"] = now
+        self.client.state.stat_observed_at["sp"] = now
+        if tag != self.FIRESTORM:
+            # Minor healing: 8 to 27 at Wizardry 16, 17.5 on average.
+            stats["hp"] = min(stats["maxhp"], stats["hp"] + 17)
+            return
+        target = self.monsters.get(self.client.state.target_id)
+        hx, hy = self.her()
+        rings = cone_rings((target["x"] - hx, target["y"] - hy),
+                           lambda dx, dy: False) if target else {}
+        burnt = {}
+        for monster in list(self.monsters.values()):
+            ring = rings.get((monster["x"] - hx, monster["y"] - hy))
+            if ring is None:
+                continue
+            burnt[monster["id"]] = ring
+            damage = cone_hits(ring) * self.hit
+            monster["hp"] -= damage
+            monster["enemy"] = True
+            self.client.state.messages.append((
+                time.time(), 0, "",
+                f"You hit {monster['name']} for {round(damage)} (0) "
+                "with fire."))
+            if monster["hp"] <= 0:
+                del self.monsters[monster["id"]]
+                self.killed.append(monster["id"])
+                self.client.state.messages.append((
+                    time.time(), 0, "", f"You killed {monster['name']}."))
+        self.casts.append((now, target and target["id"], burnt))
+        self.view()
+
+    def act(self, monster):
+        from .tasks import MAX_AGGRO_RANGE, MAX_AGGRO_TIME
+
+        hx, hy = self.her()
+        dx, dy = hx - monster["x"], hy - monster["y"]
+        distance = math.isqrt(dx * dx + dy * dy)
+        if not monster["enemy"]:
+            monster["enemy"] = senses(self.node, (monster["x"], monster["y"]),
+                                      (hx, hy), monster["sense"])
+            if monster["enemy"]:
+                self.signal(monster, dx, dy)
+            return
+        if distance >= MAX_AGGRO_RANGE:
+            monster["far"] += 1
+            if monster["far"] > MAX_AGGRO_TIME:
+                monster["enemy"] = False
+                monster["far"] = 0
+                self.gave_up.append(monster["id"])
+                return
+        else:
+            monster["far"] = 0
+        self.leash = max(self.leash, distance)
+        self.signal(monster, dx, dy)
+        if max(abs(dx), abs(dy)) <= 1:
+            self.beside += 1
+            monster["swings"] = monster.get("swings", 0) + 1
+            if self.damage and monster["swings"] % self.SWING_MOVES == 0:
+                stats = self.client.state.stats
+                stats["hp"] = max(1, stats["hp"] - self.damage)
+                self.client.state.stat_observed_at["hp"] = self.clock[0]
+                self.client.state.messages.append((
+                    time.time(), 0, "",
+                    f"{monster['name']} hit you for {self.damage} (0) "
+                    "slash damage."))
+            return
+        here = (max(abs(dx), abs(dy)), dx * dx + dy * dy)
+        steps = []
+        for sx, sy in c.DIRECTION_DELTAS.values():
+            square = (monster["x"] + sx, monster["y"] + sy)
+            nx, ny = hx - square[0], hy - square[1]
+            key = (max(abs(nx), abs(ny)), nx * nx + ny * ny)
+            if key < here and not self.occupied(square, monster):
+                steps.append((key, square))
+        if steps:
+            monster["x"], monster["y"] = min(steps)[1]
+
+    def signal(self, monster, dx, dy):
+        """monster_enemy_signal: as it takes her as its enemy and on each
+        move after, the caller may call (``call``); the call reaches
+        floor(1.5 x item_power) less its Manhattan distance to her, and
+        wakes every idle monster that many tiles from the caller."""
+        if not self.call(monster):
+            return
+        reach = 3 * monster["base_sense"] // 2 - (abs(dx) + abs(dy))
+        for ally in self.monsters.values():
+            if (reach > 0 and ally is not monster and not ally["enemy"] and
+                    max(abs(ally["x"] - monster["x"]),
+                        abs(ally["y"] - monster["y"])) <= reach):
+                ally["enemy"] = True
+                self.called.append(ally["id"])
+
+    def step(self):
+        """Her commands land, then DT seconds of the monsters' moves."""
+        client = self.client
+        m = client.state.map
+        self.drain()
+        for direction, _ in client.direct_moves[self.moves_applied:]:
+            dx, dy = c.DIRECTION_DELTAS[direction]
+            square = (m.world_x + dx, m.world_y + dy)
+            if not self.occupied(square):
+                m.world_x, m.world_y = square
+        self.moves_applied = len(client.direct_moves)
+        end = self.clock[0] + self.DT
+        for _ in range(int(end * 8) - int(self.clock[0] * 8)):
+            for monster in list(self.monsters.values()):
+                monster["progress"] += (
+                    4 if monster["enemy"] else 2) * monster["speed"]
+                while monster["progress"] >= 1:
+                    monster["progress"] -= 1
+                    self.act(monster)
+        self.clock[0] = end
+        stats = client.state.stats
+        while self.draws:
+            self.draws -= 1
+            drawn = min(stats["maxsp"] - stats["sp"], self.crystal)
+            self.crystal -= drawn
+            stats["sp"] += drawn
+            client.state.stat_observed_at["sp"] = end
+        self.view()
+
+
+def world_object(client, target_id):
+    """The creature with this target id in her view."""
+    return next(obj for _, _, obj in client.state.map.targets(friendly=False)
+                if obj.target_id == target_id)
+
+
+def orc_object(client):
+    """The first creature in her view (a MapObject)."""
+    return next(obj for _, _, obj in client.state.map.targets(friendly=False))
+
+
+class StormPullPlannerTests(unittest.TestCase):
+    """The storm pull planner (COMBAT.md, "Storm pull planner"): a
+    fielded Firestorm caster pulls a group she can pay for, gathers it
+    into one cone and casts until it is dead, against StormWorld."""
+
+    FIRESTORM = 44
+    HEAL = 43
+
+    def farm(self, *monsters, sp=86, crystal=100, wizardry=16, hp=370,
+             groups=None, patrol=None, call=None, at=(20, 20), size=40,
+             sense=3, walls=(), damage=0):
+        """She stands at world ``at`` on ``size`` square open ground with
+        Firestorm (13 SP), minor healing (4 SP: a 12 SP reserve) and a
+        mana crystal holding ``crystal`` of 100. Orcs have 331 health
+        (orc fighter L30) and an authored radius of ``sense``."""
+        client = QuestTests._combat_client()
+        client.state.map.tiles.clear()
+        client.state.stats.update(hp=hp, maxhp=370, sp=sp, maxsp=86)
+        client.state.messages = []
+        client.state.inventory.extend((
+            Item(41, item_type=c.TYPE_SKILL, name="wizardry spells",
+                 extra={"level": wizardry}),
+            Item(self.FIRESTORM, item_type=c.TYPE_SPELL, name="firestorm",
+                 extra={"flags": c.SPELL_DESC_DIRECTION, "cost": 13}),
+            Item(self.HEAL, item_type=c.TYPE_SPELL, name="minor healing",
+                 extra={"cost": 4}),
+        ))
+        if crystal is not None:
+            item = Item(StormWorld.CRYSTAL, item_type=c.TYPE_POWER_CRYSTAL,
+                        name="Gandyld's Mana Crystal",
+                        extra={"crystal_capacity": 100,
+                               "crystal_stored": crystal})
+            client.state.inventory.append(item)
+            client.state.items[item.tag] = item
+        client.lock_item = AsyncMock()
+        QuestTests._record_actions(client)
+        task = FarmTask(
+            zone="/test", target="orc", combat_skill="wizardry spells",
+            combat_spell="firestorm",
+            aggressive_detection_ranges={"orc": sense},
+            resident_hp={"orc": 331},
+            resident_spawns=[(monster["x"], monster["y"], sense)
+                             for monster in monsters],
+            storm_groups=groups, patrol=list(patrol or groups or ()))
+        task.fielded_caster = True
+        node = QuestTests._open_farm(task, client, size=size)
+        for square in walls:
+            node.terrain[square] = 0
+            node.blocked.add(square)
+        client.state.map.world_x, client.state.map.world_y = at
+        world = StormWorld(client, monsters, crystal=crystal or 0, call=call,
+                           walls=walls, damage=damage)
+        return client, task, world
+
+    @staticmethod
+    def run_world(client, task, world, seconds, until=None):
+        """Tick her farm and the world for ``seconds``, or until
+        ``until()``; True when it came."""
+        with patch("atrinik_bot.tasks.time.monotonic",
+                   lambda: world.clock[0]):
+            for _ in range(round(seconds / world.DT)):
+                asyncio.run(task.tick(client))
+                world.step()
+                if until is not None and until():
+                    return True
+        return False
+
+    @staticmethod
+    def records(client, action):
+        return [detail for name, detail in client.recorded if name == action]
+
+    def test_the_budget_follows_the_server_numbers(self):
+        from .tasks import (cone_hit_damage, monster_max_hp,
+                            storm_casts_needed, storm_group_cap)
+
+        # living_update_monster: an orc fighter (maxhp 69) at L30 and a
+        # brown cave pudding (57) at L32, as at underground_city_0_0.
+        self.assertEqual(monster_max_hp(69, 30), 331)
+        self.assertEqual(monster_max_hp(57, 32), 290)
+        # SP_level_dam_adjust at Wizardry 16 and 20: 3 x (0.75 + level/4)
+        # rolled between 80% (rounded) and all of it.
+        self.assertEqual(cone_hit_damage(16), 12.5)
+        self.assertEqual(cone_hit_damage(20), 15.5)
+        # One orc takes 9 casts at 3 hits (live, a pudding took 9). Two in
+        # rings 1 and 2 take no more; a third and fourth trail at rings 3
+        # and 4 (2 hits) until the front dies.
+        hit = cone_hit_damage(16)
+        self.assertEqual([storm_casts_needed([331] * size, hit)
+                          for size in (1, 2, 3, 4)], [9, 9, 12, 12])
+        self.assertEqual(storm_casts_needed([331, 100], hit), 9)
+        self.assertEqual(storm_casts_needed([], hit), 0)
+        # With one spare cast: 13 casts gather four, 10 two, 5 none.
+        self.assertEqual([storm_group_cap(331, casts, hit, 1, 4)
+                          for casts in (13, 12, 10, 9, 5)], [4, 2, 2, 0, 0])
+        # Her budget: 86 SP less the three-heal reserve (12) and the
+        # crystal's 100, at 13 SP a cast.
+        client, task, _ = self.farm()
+        spell = task.combat_spell_item(client)
+        self.assertEqual(task.storm_budget(client, spell), (74 + 100) // 13)
+        client, task, _ = self.farm(crystal=None)
+        self.assertEqual(task.storm_budget(client, spell), 74 // 13)
+        # A protection against the cone's element takes its share of each
+        # hit (attack.c): a black dragon's fire 75 leaves a quarter, a
+        # fairy's -50 adds half.
+        self.assertEqual(cone_hit_damage(16, 75), 12.5 * 0.25)
+        self.assertEqual(cone_hit_damage(16, -50), 12.5 * 1.5)
+        self.assertEqual(task.storm_need(client, [(331, "orc")] * 2), 10)
+        self.assertEqual(task.storm_need(client, [(100, "black dragon")] * 2),
+                         storm_casts_needed([400, 400], 12.5) + 1)
+        self.assertLess(task.storm_need(client, [(331, "fairy")] * 2), 10)
+
+    def test_she_gathers_a_split_pair_into_one_cone_and_kills_it(self):
+        # Two orcs notice her from opposite sides: no cone covers both.
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 17, 22))
+        client, task, world = self.farm(*orcs)
+        self.run_world(client, task, world, 40,
+                       until=lambda: len(world.killed) == 2)
+        self.assertEqual(sorted(world.killed), [100, 101])
+        gather = self.records(client, "storm-pull-gather")
+        self.assertEqual(len(gather), 1)
+        self.assertTrue(gather[0].startswith(
+            "chasers=2 planned=2 need=10 budget=13 kinds=orc"), gather)
+        self.assertEqual(gather[0], "chasers=2 planned=2 need=10 budget=13 "
+                                    "kinds=orc")
+        # She stepped away first, since she is faster; the leash held.
+        steps = self.records(client, "storm-pull-step")
+        self.assertTrue(steps)
+        self.assertEqual(world.gave_up, [])
+        self.assertLess(world.leash, 9)
+        # Then she turned with both in one cone at rings 1 and 2.
+        turn = self.records(client, "storm-pull-turn")
+        self.assertEqual(len(turn), 1)
+        self.assertIn("covered=2/2 hits=6", turn[0])
+        # Its steps count steps sent, not ticks with one still in flight.
+        before = [name for name, _ in client.recorded[:client.recorded.index(
+            ("storm-pull-turn", turn[0]))]]
+        self.assertTrue(turn[0].endswith(
+            f" steps={before.count('storm-pull-step')}"), turn)
+        first = world.casts[0][2]
+        self.assertEqual(set(first), {100, 101})
+        self.assertLessEqual(max(first.values()), 2)
+        # Within the planned casts, with no split and no abort.
+        self.assertLessEqual(len(world.casts), 10)
+        self.assertEqual(self.records(client, "farm-pack-split"), [])
+        self.assertEqual(self.records(client, "storm-pull-abort"), [])
+        # Once nobody chases her, the pull is done.
+        self.run_world(client, task, world, 8, until=lambda: self.records(
+            client, "storm-pull-done"))
+        self.assertEqual(self.records(client, "storm-pull-done"),
+                         [f"chasers=2 casts={len(world.casts)} "
+                          f"seconds={self.done_seconds(client)}"])
+
+    @staticmethod
+    def done_seconds(client):
+        detail = [detail for name, detail in client.recorded
+                  if name == "storm-pull-done"][0]
+        return detail.rsplit("seconds=", 1)[1]
+
+    def test_a_chaser_out_of_view_is_costed_at_its_last_health(self):
+        # One of three chasers is out of view: its health when last seen,
+        # not a full bar, goes into the recost after the turn.
+        from .tasks import StormPull
+
+        orcs = (StormWorld.orc(100, 22, 20), StormWorld.orc(101, 22, 21))
+        client, task, world = self.farm(*orcs, crystal=None)
+        spell = task.combat_spell_item(client)
+        now = world.clock[0]
+        task._storm_chasers = {100: now, 101: now, 102: now}
+        task._storm_health[102] = 30
+        chasers = [(2, 10, 8, world_object(client, 100)),
+                   (2, 10, 9, world_object(client, 101))]
+        need = task.storm_need(client, [(331, "orc"), (331, "orc"),
+                                        (30, "orc")], spare=False)
+        self.assertLess(need, task.storm_need(
+            client, [(331, "orc")] * 3, spare=False))
+        client.state.stats.update(sp=12 + 13 * need, maxsp=300)
+        task._spell_budget_sp = None
+        storm = StormPull(started=now - 5, planned=3, budget=need,
+                          need=need, most=3, turned_at=now - 1)
+        with patch("atrinik_bot.tasks.time.monotonic",
+                   lambda: world.clock[0]):
+            self.assertEqual(task.storm_budget(client, spell), need)
+            self.assertEqual(
+                task._storm_abort_reason(client, spell, storm, chasers), "")
+            task._storm_health.pop(102)
+            self.assertEqual(
+                task._storm_abort_reason(client, spell, storm, chasers),
+                "budget")
+
+    def test_a_fight_she_can_no_longer_pay_for_is_fled(self):
+        # After the turn the chasers' health left is costed every tick:
+        # with her SP spent (heals) and her crystal empty, two orcs barely
+        # touched are fled ("budget"), not handed to the pack rules.
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 17, 22))
+        client, task, world = self.farm(*orcs)
+        self.run_world(client, task, world, 20, until=lambda: self.records(
+            client, "storm-pull-turn"))
+        client.state.stats["sp"] = 30
+        world.crystal = 0
+        for item in client.state.inventory:
+            if item.item_type == c.TYPE_POWER_CRYSTAL:
+                item.extra["crystal_stored"] = 0
+        casts = len(world.casts)
+        self.run_world(client, task, world, 2, until=lambda: self.records(
+            client, "storm-pull-abort"))
+        abort = self.records(client, "storm-pull-abort")
+        self.assertTrue(abort and abort[0].startswith(
+            "reason=budget chasers=2 planned=2 turned=1 "), abort)
+        self.run_world(client, task, world, 2)
+        self.assertEqual(len(world.casts), casts)
+        self.assertTrue(self.records(client, "storm-pull-flee"))
+
+    def test_an_escape_never_stands_under_a_chasers_hits(self):
+        # Escaping after an abort with an orc beside her, walls all round
+        # but one square west, which lies in another spawn's radius: no
+        # flee step, so the farm retreat takes the tick (its step or its
+        # breakout). Before, she held there and took the hits.
+        from .tasks import StormPull
+
+        walls = {(19, 19), (20, 19), (21, 19), (19, 21), (20, 21),
+                 (21, 21)}
+        orcs = (StormWorld.orc(100, 21, 20, speed=0),)
+        client, task, world = self.farm(*orcs, walls=walls, damage=30)
+        task.resident_spawns.append((16, 20, 3))
+        now = world.clock[0]
+        task._storm_chasers = {100: now}
+        task._storm_abort = ("joined", now + task.STORM_ABORT_SECONDS)
+        hp = client.state.stats["hp"]
+        self.run_world(client, task, world, 1.5)
+        self.assertEqual(self.records(client, "storm-pull-flee"), [])
+        acted = bool(world.casts or client.direct_moves or
+                     True in client.combat)
+        self.assertTrue(acted, client.recorded)
+        self.assertLessEqual(client.state.stats["hp"], hp)
+
+    def test_she_gathers_and_kills_a_pair_that_hits_back(self):
+        # The pair hits her for 30 on every fifth move beside her (an orc
+        # fighter's swing against her armour): the gather and her steps
+        # between casts keep them off her, and she still kills both.
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 17, 22))
+        client, task, world = self.farm(*orcs, damage=30)
+        task.safety.heal_below, task.safety.flee_below = 0.95, 0.80
+        self.run_world(client, task, world, 40,
+                       until=lambda: len(world.killed) == 2)
+        self.assertEqual(sorted(world.killed), [100, 101])
+        self.assertEqual(len(self.records(client, "storm-pull-turn")), 1)
+        self.assertEqual(self.records(client, "storm-pull-abort"), [])
+        self.assertGreater(client.state.stats["hp"], 0.80 * 370)
+
+    def test_a_flee_into_a_dead_end_fights_its_way_out(self):
+        # A corridor runs west from her (61, 20) to a dead end at (55, 20);
+        # the room is east. Two orcs she cannot pay for (no crystal) come
+        # from the room: she flees down the corridor, never engaging, and
+        # only cornered at its end does the farm retreat's breakout cast.
+        walls = {(x, y) for x in range(40, 62) for y in range(10, 31)
+                 if not (y == 20 and x >= 55)}
+        orcs = (StormWorld.orc(100, 64, 19), StormWorld.orc(101, 64, 21))
+        client, task, world = self.farm(*orcs, crystal=None, at=(61, 20),
+                                        size=90, walls=walls)
+        self.run_world(client, task, world, 20, until=lambda: any(
+            name.startswith("cornered-breakout")
+            for name, _ in client.recorded))
+        self.assertTrue(self.records(client, "storm-pull-abort")[0]
+                        .startswith("reason=budget "))
+        self.assertTrue(self.records(client, "storm-pull-flee"))
+        self.assertEqual(world.her(), (55, 20))
+        breakout = [name for name, _ in client.recorded
+                    if name.startswith("cornered-breakout")]
+        self.assertTrue(breakout)
+        before = client.recorded.index(next(
+            entry for entry in client.recorded
+            if entry[0].startswith("cornered-breakout")))
+        self.assertFalse([name for name, _ in client.recorded[:before]
+                          if name in ("pursued-cast", "pursued-stand-cast",
+                                      "storm-pull-cast", "farm-pack-cast")])
+
+    def test_she_wakes_a_storm_group_from_its_square(self):
+        # The patrol heads for the group's square (21, 20). One orc (23, 18)
+        # is within its radius a step before the square: rather than cast
+        # at it alone she steps onto the square, which wakes both.
+        group = {(21, 20): ((23, 18, "orc", 331), (24, 22, "orc", 331))}
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 24, 22))
+        client, task, world = self.farm(*orcs, groups=group, at=(17, 20))
+        self.run_world(client, task, world, 40,
+                       until=lambda: len(world.killed) == 2)
+        self.assertEqual(sorted(world.killed), [100, 101])
+        self.assertEqual(self.records(client, "storm-pull-plan"), [
+            "goal=21,20 group=2 need=10 budget=13 cap=4 kinds=orc"])
+        self.assertTrue(self.records(client, "storm-pull-tag"))
+        gather = self.records(client, "storm-pull-gather")
+        self.assertEqual(len(gather), 1)
+        self.assertTrue(gather[0].endswith(" goal=21,20"), gather)
+        self.assertEqual(len(self.records(client, "storm-pull-turn")), 1)
+        self.assertEqual(set(world.casts[0][2]), {100, 101})
+        self.assertEqual(world.gave_up, [])
+
+    def test_a_group_she_cannot_pay_is_passed(self):
+        group = {(21, 20): ((23, 18, "orc", 331), (24, 22, "orc", 331))}
+        # Without a crystal charge 86 SP pay 5 casts, two orcs need 10: the
+        # patrol passes the square for the next one.
+        client, task, world = self.farm(
+            groups=group, patrol=[(21, 20), (10, 10)], crystal=None,
+            at=(17, 20))
+        self.run_world(client, task, world, world.DT)
+        self.assertEqual(self.records(client, "storm-pull-skip"), [
+            "goal=21,20 group=2 need=10 budget=5 cap=0 kinds=orc "
+            "reason=budget"])
+        self.assertEqual(self.records(client, "storm-pull-plan"), [])
+        dx, dy = c.DIRECTION_DELTAS[client.direct_moves[-1][0]]
+        self.assertEqual(max(abs(17 + dx - 10), abs(20 + dy - 10)), 9)
+        # With no square she can pay, she holds where she is.
+        client, task, world = self.farm(groups=group, crystal=None,
+                                        at=(17, 20))
+        self.run_world(client, task, world, 1.0)
+        self.assertEqual(client.direct_moves, [])
+        self.assertEqual(len(self.records(client, "storm-pull-skip")), 1)
+        # Nor, casting no cone (dry), any group square: it would walk her
+        # into the whole group's radii.
+        client, task, world = self.farm(groups=group, at=(17, 20))
+        task.fielded_caster = False
+        self.run_world(client, task, world, 1.0)
+        self.assertEqual(client.direct_moves, [])
+        self.assertEqual(self.records(client, "storm-pull-skip"), [
+            "goal=21,20 group=2 kinds=orc reason=no-cone"])
+        # Nor does she pull a kind out of her league, however she can pay.
+        client, task, world = self.farm(groups=group, at=(17, 20))
+        client.out_of_league_kinds = {"orc": world.clock[0] + 600}
+        self.run_world(client, task, world, 1.0)
+        self.assertEqual(client.direct_moves, [])
+        self.assertEqual(self.records(client, "storm-pull-skip"), [
+            "goal=21,20 group=2 need=10 budget=13 cap=4 kinds=orc "
+            "reason=out-of-league"])
+
+    def test_help_calls_beyond_the_budget_abort_the_pull(self):
+        # She stands on the pair's square and pays for two orcs (10 casts on
+        # 74 SP and a 60 charge). Every orc calls for help on every move:
+        # a call reaches 4 tiles less the caller's Manhattan distance to
+        # her. The orc at (63, 19), 3 from her, wakes the sleeping one
+        # beside it (64, 18), which on its own would notice her only from
+        # 1 tile; the one at (70, 20) is beyond every call. The open
+        # ground is 90 tiles wide, room to outrun them.
+        group = {(61, 20): ((63, 19, "orc", 331), (64, 22, "orc", 331))}
+        orcs = (StormWorld.orc(100, 63, 19), StormWorld.orc(101, 64, 22),
+                StormWorld.orc(102, 64, 18, asleep=True),
+                StormWorld.orc(103, 70, 20))
+        client, task, world = self.farm(
+            *orcs, groups=group, crystal=60, at=(61, 20), size=90,
+            call=lambda monster: True)
+        task._storm_goal = (61, 20)
+        self.run_world(client, task, world, 12, until=lambda: self.records(
+            client, "storm-pull-abort"))
+        self.assertEqual(world.called, [102])
+        abort = self.records(client, "storm-pull-abort")
+        self.assertEqual(len(abort), 1)
+        self.assertTrue(abort[0].startswith(
+            "reason=joined chasers=3 planned=2 turned=0 "), abort)
+        self.assertEqual(world.casts, [])
+        # Meanwhile any pack is split, and she tops up rather than fight on.
+        spell = task.combat_spell_item(client)
+        with patch("atrinik_bot.tasks.time.monotonic",
+                   lambda: world.clock[0]):
+            self.assertEqual(task.cone_pack_hopeless(client, [], spell),
+                             "storm-joined")
+        # She escapes in a straight line, never within 2 tiles of one, and
+        # casts at none of them. Nine tiles away, they drop her on their
+        # thirteenth move (the leash), and she forgets them: the abort ends
+        # with the chase.
+        self.run_world(client, task, world, task.STORM_ABORT_SECONDS +
+                       task.STORM_CHASER_SECONDS,
+                       until=lambda: not task._storm_chasers)
+        self.assertEqual(world.casts, [])
+        self.assertTrue(self.records(client, "storm-pull-flee"))
+        self.assertFalse(self.records(client, "pursued-cast"))
+        self.assertEqual(sorted(world.gave_up), [100, 101, 102])
+        self.assertEqual(task._storm_chasers, {})
+        self.assertIsNone(task._storm_abort)
+        self.assertEqual(self.records(client, "farm-pack-split"), [])
+
+    def test_a_pull_she_cannot_pay_aborts_before_she_gathers(self):
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 17, 22))
+        client, task, world = self.farm(*orcs, crystal=None)
+        self.run_world(client, task, world, 6, until=lambda: self.records(
+            client, "storm-pull-abort"))
+        self.assertTrue(self.records(client, "storm-pull-abort")[0].startswith(
+            "reason=budget chasers=2 planned=2 turned=0"))
+        self.assertEqual(self.records(client, "storm-pull-step"), [])
+        self.assertEqual(world.casts, [])
+
+    def test_a_caster_among_the_chasers_aborts_the_pull(self):
+        # One known to be a caster from the start: she never waits for it
+        # or gathers it; the pack rules split it.
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 17, 22))
+        client, task, world = self.farm(*orcs)
+        task.map_node.caster_identities.add("orc")
+        self.run_world(client, task, world, 1.0)
+        self.assertFalse([action for action, _ in client.recorded
+                          if action.startswith("storm-pull")])
+        self.assertTrue(self.records(client, "farm-pack-split")[0].endswith(
+            " reason=caster"))
+        # One found among them mid-gather ends the pull.
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 17, 22))
+        client, task, world = self.farm(*orcs)
+        self.run_world(client, task, world, 6, until=lambda: self.records(
+            client, "storm-pull-gather"))
+        task.map_node.caster_identities.add("orc")
+        task._seam_cache = None
+        self.run_world(client, task, world, world.DT)
+        self.assertTrue(self.records(client, "storm-pull-abort")[0].startswith(
+            "reason=caster "))
+        self.assertEqual(self.records(client, "storm-pull-turn"), [])
+
+    def test_falling_health_hands_the_pull_to_the_escape_rules(self):
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 17, 22))
+        client, task, world = self.farm(*orcs)
+        task.safety.heal_below, task.safety.flee_below = 0.95, 0.80
+        self.run_world(client, task, world, 6, until=lambda: self.records(
+            client, "storm-pull-gather"))
+        self.assertIsNotNone(task._storm)
+        # Below the pack flee line she heals, and the pull ends.
+        client.state.stats["hp"] = 250
+        self.run_world(client, task, world, world.DT)
+        abort = self.records(client, "storm-pull-abort")
+        self.assertEqual(len(abort), 1)
+        self.assertTrue(abort[0].startswith("reason=health "), abort)
+        self.assertEqual(world.fires[-1][1], self.HEAL)
+        self.assertIsNone(task._storm)
+        # No new pull starts while they still chase her.
+        client.state.stats["hp"] = 370
+        self.run_world(client, task, world, 2)
+        self.assertEqual(len(self.records(client, "storm-pull-gather")), 1)
+
+    def test_a_pull_with_nothing_to_cast_at_ends(self):
+        # Two chasers that stopped five tiles off (a wall, a pen), out of
+        # her cone's reach: after a gather's length with no cone to cast,
+        # gathering or after the turn, the pull ends and the usual rules
+        # take over.
+        from .tasks import StormPull
+
+        for turned in (False, True):
+            with self.subTest(turned=turned):
+                orcs = (StormWorld.orc(100, 25, 18, speed=0),
+                        StormWorld.orc(101, 25, 22, speed=0))
+                client, task, world = self.farm(*orcs)
+                now = world.clock[0]
+                task._storm_chasers = {100: now, 101: now}
+                task._storm = StormPull(
+                    started=now, planned=2, budget=13, need=10, most=2,
+                    turned_at=now if turned else 0.0)
+                if turned:
+                    task._last_cone_cast_at = now
+                self.run_world(client, task, world, 8, until=lambda: (
+                    self.records(client, "storm-pull-abort")))
+                abort = self.records(client, "storm-pull-abort")
+                self.assertTrue(abort[0].startswith(
+                    f"reason=stalled chasers=2 planned=2 "
+                    f"turned={int(turned)} "), abort)
+                self.assertGreaterEqual(world.clock[0] - now,
+                                        task.STORM_GATHER_SECONDS)
+                self.assertIsNone(task._storm)
+                steps = len(self.records(client, "storm-pull-step"))
+                self.run_world(client, task, world, 2)
+                self.assertEqual(
+                    len(self.records(client, "storm-pull-step")), steps)
+                self.assertEqual(len(self.records(
+                    client, "storm-pull-abort")), 1)
+
+    def test_she_tops_up_while_she_gathers(self):
+        # While she gathers no cast follows yet, so above the flee line she
+        # heals at the heal line (a heal shares her timer with a cast only
+        # when one would follow).
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 17, 22))
+        client, task, world = self.farm(*orcs)
+        task.safety.heal_below, task.safety.flee_below = 0.95, 0.80
+        self.run_world(client, task, world, 6, until=lambda: self.records(
+            client, "storm-pull-gather"))
+        self.assertTrue(task.storm_holding())
+        client.state.stats["hp"] = 315
+        self.run_world(client, task, world, world.DT)
+        self.assertEqual([tag for _, tag in world.fires], [self.HEAL])
+
+    def test_a_wide_radius_group_is_woken_from_farther(self):
+        # The members notice her 5 tiles out: 4 tiles short of the square,
+        # one in view within its radius, she walks on to the square rather
+        # than close in on that one alone.
+        group = {(20, 20): ((21, 18, "orc", 331), (24, 22, "orc", 331))}
+        orcs = (StormWorld.orc(100, 21, 18, sense=5),
+                StormWorld.orc(101, 24, 22, sense=5))
+        client, task, world = self.farm(*orcs, groups=group, at=(16, 20),
+                                        sense=5)
+        task._storm_goal = (20, 20)
+        self.assertEqual(task._storm_group_reach(group[(20, 20)]), 5)
+        self.run_world(client, task, world, world.DT)
+        self.assertEqual(self.records(client, "storm-pull-tag"),
+                         ["goal=20,20 step=17,20 chaser=0"])
+
+    def test_she_wakes_a_group_only_while_she_can_pay_for_it(self):
+        # Close to a group's square with one member noticing her, but with
+        # SP for five casts and no crystal charge (it needs ten): she does
+        # not hold to wake it (a pull there just spent her bar).
+        group = {(21, 20): ((23, 18, "orc", 331), (24, 22, "orc", 331))}
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 24, 22))
+        client, task, world = self.farm(*orcs, groups=group, crystal=None,
+                                        at=(20, 20))
+        task._storm_goal = (21, 20)
+        self.run_world(client, task, world, world.DT)
+        self.assertEqual(self.records(client, "storm-pull-tag"), [])
+        # With the budget she does.
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 24, 22))
+        client, task, world = self.farm(*orcs, groups=group, at=(20, 20))
+        task._storm_goal = (21, 20)
+        self.run_world(client, task, world, world.DT)
+        self.assertEqual(self.records(client, "storm-pull-tag"),
+                         ["goal=21,20 step=21,20 chaser=0"])
+
+    def test_waking_a_group_wakes_no_one_else(self):
+        # On her way to the square (20, 20) the straight step (18, 20) is
+        # inside the radius of an orc wandering at (21, 23), away from any
+        # spawn and not of the group: she steps to (18, 19) instead.
+        group = {(20, 20): ((19, 18, "orc", 331), (22, 21, "orc", 331))}
+        orcs = (StormWorld.orc(100, 19, 18), StormWorld.orc(101, 22, 21),
+                StormWorld.orc(102, 21, 23))
+        client, task, world = self.farm(*orcs, groups=group, at=(17, 20))
+        task.resident_spawns = [(19, 18, 3), (22, 21, 3)]
+        task._storm_goal = (20, 20)
+        self.run_world(client, task, world, world.DT)
+        self.assertEqual(self.records(client, "storm-pull-tag"),
+                         ["goal=20,20 step=18,19 chaser=0"])
+
+    def test_three_chasers_hold_to_the_caster_pack_line(self):
+        # Owner decision, 2026-12-06: with three or more near, a fielded
+        # cone caster's flee line is CONE_PACK_FLEE (0.85), not 0.94. A
+        # storm pull of three goes on at 88% and gives way at 84%.
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 23, 22),
+                StormWorld.orc(102, 17, 21))
+        client, task, world = self.farm(*orcs)
+        task.safety.heal_below, task.safety.flee_below = 0.95, 0.80
+        self.assertEqual(task.CONE_PACK_FLEE, 0.85)
+        self.run_world(client, task, world, 6, until=lambda: self.records(
+            client, "storm-pull-gather"))
+        self.assertTrue(self.records(client, "storm-pull-gather")[0]
+                        .startswith("chasers=3 planned=3 need=13 budget=13 "))
+        pack = [(max(abs(x - 8), abs(y - 8)), x, y, obj)
+                for x, y, obj in client.state.map.targets(friendly=False)
+                if max(abs(x - 8), abs(y - 8)) <= 4]
+        self.assertEqual(len(pack), 3)
+        self.assertEqual(task.pack_flee_line(client, pack), 0.85)
+        client.state.stats["hp"] = 326
+        self.run_world(client, task, world, world.DT)
+        self.assertEqual(self.records(client, "storm-pull-abort"), [])
+        self.assertIsNotNone(task._storm)
+        client.state.stats["hp"] = 311
+        self.run_world(client, task, world, world.DT)
+        abort = self.records(client, "storm-pull-abort")
+        self.assertEqual(len(abort), 1)
+        self.assertTrue(abort[0].startswith("reason=health chasers=3 "),
+                        abort)
+
+    def test_she_never_gathers_what_her_cone_cannot_hurt(self):
+        # Lava golems are immune to fire (protect_fire 100): she does not
+        # wait for them to chase her (the wake phase), and the pack rules
+        # split them at once; no pull starts and no cone is cast.
+        golems = (StormWorld.orc(100, 23, 18, name="lava golem"),
+                  StormWorld.orc(101, 17, 22, name="lava golem"))
+        client, task, world = self.farm(*golems)
+        task.aggressive_detection_ranges["lava golem"] = 3
+        self.run_world(client, task, world, 4)
+        self.assertFalse([action for action, _ in client.recorded
+                          if action.startswith("storm-pull")])
+        self.assertTrue(self.records(client, "farm-pack-split")[0].endswith(
+            " reason=futile"))
+        self.assertEqual(world.casts, [])
+        # One her own casts found immune likewise ends a pull.
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 17, 22))
+        client, task, world = self.farm(*orcs)
+        self.run_world(client, task, world, 6, until=lambda: self.records(
+            client, "storm-pull-gather"))
+        task._cone_futile_ids[101] = world.clock[0] + 300
+        self.run_world(client, task, world, world.DT)
+        self.assertTrue(self.records(client, "storm-pull-abort")[0]
+                        .startswith("reason=futile "))
+
+    def test_no_storm_cast_wakes_a_dangerous_bystander(self):
+        # A wall at her back, two orcs coming from the east and an orc
+        # shaman (an authored caster) idle five tiles east: every cone at
+        # the orcs would reach the shaman, so none is cast. Storm casts wake
+        # no bystander at all (best_cone_shot without bystanders), stricter
+        # than the pack rules' refusal of dangerous ones only.
+        orcs = (StormWorld.orc(100, 23, 19), StormWorld.orc(101, 23, 21),
+                StormWorld.orc(102, 25, 20, name="orc shaman", sense=0))
+        client, task, world = self.farm(*orcs)
+        task.map_node.caster_identities.add("orc shaman")
+        for y in range(10, 31):
+            task.map_node.terrain[(19, y)] = 0
+        for y in (19, 21):
+            task.map_node.terrain[(20, y)] = 0
+        self.run_world(client, task, world, 10)
+        self.assertTrue(self.records(client, "storm-pull-gather"))
+        self.assertFalse([cast for cast in world.casts if 102 in cast[2]])
+        self.assertTrue(102 in world.monsters and
+                        not world.monsters[102]["enemy"])
+
+    def test_chasers_are_forgotten_as_the_server_drops_them(self):
+        from .tasks import MAX_AGGRO_RANGE
+
+        client, task, world = self.farm(StormWorld.orc(100, 23, 23))
+        orc = world.monsters[100]
+
+        def note(at, x=None, y=None):
+            if x is not None:
+                orc.update(x=x, y=y)
+            world.view()
+            threats = [(max(abs(vx - 8), abs(vy - 8)), vx, vy, obj)
+                       for vx, vy, obj in client.state.map.targets(
+                           friendly=False)]
+            task.note_storm_chasers(client, threats, at)
+
+        # On the corner of its radius (3, 3) it does not sense her: the
+        # server measures isqrt(18) = 4 > 3. It is watched, not counted on;
+        # a step that does not bring it nearer is no chase...
+        note(0.0)
+        self.assertEqual((task._storm_seen, task._storm_chasers),
+                         ({100: ((23, 23), 3, False)}, {}))
+        note(0.1, 23, 22)
+        self.assertEqual(task._storm_chasers, {})
+        # ...one that does is, whatever the map's sight says (the server's
+        # may differ).
+        note(0.2, 22, 22)
+        self.assertEqual(task._storm_chasers, {100: 0.2})
+        task._forget_storm_chaser(100)
+        task._storm_seen.clear()
+        # Seen within its Euclidean range it may chase; once it moves, it
+        # does.
+        note(0.0, 22, 20)
+        self.assertEqual((task._storm_seen, task._storm_chasers),
+                         ({100: ((22, 20), 2, True)}, {}))
+        note(0.5, 21, 20)
+        self.assertEqual((task._storm_seen, task._storm_chasers),
+                         ({}, {100: 0.5}))
+        # MAX_AGGRO_RANGE (Euclidean) or more away it drops her on its
+        # MAX_AGGRO_TIME + 1st chase move: 13 moves at four times its arch
+        # speed (an orc's 0.048: about 8.5 s), so she forgets it after
+        # storm_forget, never under STORM_CHASER_SECONDS. Nearer, that
+        # starts over.
+        limit = task.STORM_CHASER_SECONDS
+        self.assertEqual(task.storm_forget(client, orc_object(client)),
+                         limit)
+        self.assertEqual(math.isqrt(6 * 6 + 7 * 7), MAX_AGGRO_RANGE)
+        note(1.0, 26, 27)
+        note(1.0 + limit - 0.1)
+        self.assertIn(100, task._storm_chasers)
+        note(1.0 + limit, 26, 26)
+        note(2.0 + limit, 26, 27)
+        note(2.0 + 2 * limit - 0.1)
+        self.assertIn(100, task._storm_chasers)
+        note(2.0 + 2 * limit + 0.1)
+        self.assertEqual(task._storm_chasers, {})
+        # A slower kind chases longer: at 0.02, 13 moves take 20.3 s.
+        task.resident_speed = {"orc": 0.02}
+        self.assertAlmostEqual(task.storm_forget(client, orc_object(client)),
+                               13 * 0.125 / 0.08)
+        task.resident_speed = {}
+        # Out of view as long, likewise.
+        note(50.0, 22, 20)
+        note(50.5, 21, 20)
+        note(51.0, 27, 20)
+        self.assertIn(100, task._storm_chasers)
+        world.monsters.clear()
+        note(51.0 + limit - 0.1)
+        self.assertIn(100, task._storm_chasers)
+        note(51.0 + limit + 0.1)
+        self.assertEqual(task._storm_chasers, {})
+        # Gone from view close to her just after "You killed", it was
+        # killed: forgotten at once. Only hidden (no kill), it stays.
+        world.monsters[100] = orc
+        note(80.0, 22, 20)
+        note(80.5, 21, 20)
+        self.assertIn(100, task._storm_chasers)
+        world.monsters.clear()
+        note(81.0)
+        self.assertIn(100, task._storm_chasers)
+        client.state.messages.append((time.time(), 0, "",
+                                      "You killed orc."))
+        note(81.5)
+        self.assertEqual(task._storm_chasers, {})
+
+    def test_the_planner_needs_the_fielded_cone_and_its_data(self):
+        orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 17, 22))
+        for name, change in (
+                ("no residents' health", lambda task: setattr(
+                    task, "resident_hp", {})),
+                ("not fielded", lambda task: setattr(
+                    task, "fielded_caster", False)),
+                ("a neutral farm", lambda task: setattr(
+                    task, "neutral_targets", True))):
+            with self.subTest(name):
+                client, task, world = self.farm(*orcs)
+                change(task)
+                self.run_world(client, task, world, 4)
+                self.assertFalse([
+                    action for action, _ in client.recorded
+                    if action.startswith("storm-pull")])
+                self.assertEqual(task._storm_chasers, {})
+
+    def test_clustered_spawns_get_storm_group_squares(self):
+        def circuit(*residents, spell="firestorm", casters=()):
+            graph = WorldGraph()
+            node = MapNode("/camp", width=30, height=30)
+            node.terrain = {(x, y): 1 for x in range(30) for y in range(30)}
+            node.caster_identities.update(casters)
+            graph.nodes["/camp"] = node
+            graph.named_spawns["/camp"] = list(residents)
+            built = FarmCircuitTask(
+                graph, [("/camp", "goblin")],
+                spot=analyzer_spot("Camp", ["/camp"], ["goblin L5"],
+                                   aggressive=len(residents)))
+            built._build_spell = spell
+            return built._new_child().task
+
+        def goblin(x, y, name="goblin"):
+            return NamedSpawn("/camp", x, y, name, (name,), level=20,
+                              aggro_radius=3, max_hp=181)
+
+        # A goblin ringed by four others two tiles off: every square on its
+        # perimeter is inside another's radius, so it had no pull square.
+        cluster = (goblin(11, 11), goblin(9, 11), goblin(13, 11),
+                   goblin(11, 9), goblin(11, 13))
+        farm = circuit(*cluster, spell="")
+        lone = farm.pull_squares
+        self.assertEqual(set(lone), {(spawn.x, spawn.y)
+                                     for spawn in cluster[1:]})
+        self.assertEqual((farm.storm_groups, farm.resident_hp), ({}, {}))
+        # With the storm build it is pulled with the fewest neighbours
+        # possible, from one square; the others keep their own.
+        farm = circuit(*cluster)
+        self.assertEqual(farm.resident_hp, {"goblin": 181})
+        self.assertEqual(len(farm.storm_groups), 1)
+        (goal, members), = farm.storm_groups.items()
+        self.assertIn(goal, farm.patrol)
+        self.assertEqual(farm.pull_squares,
+                         {**lone, (11, 11): goal})
+        # Inside every member's radius, outside every other's, none beside.
+        squares = {(x, y) for x, y, _, _ in members}
+        self.assertEqual(len(squares), 3)
+        self.assertIn((11, 11), squares)
+        for spawn in cluster:
+            distance = max(abs(goal[0] - spawn.x), abs(goal[1] - spawn.y))
+            self.assertEqual(distance <= 3, (spawn.x, spawn.y) in squares)
+            self.assertGreaterEqual(distance, 2)
+        self.assertEqual({(kind, hp) for _, _, kind, hp in members},
+                         {("goblin", 181)})
+        # The patrol to it keeps out of the other goblins' radii only: the
+        # square is inside its members', whom it means to wake.
+        others = {(x, y) for spawn in cluster
+                  if (spawn.x, spawn.y) not in squares
+                  for x in range(spawn.x - 3, spawn.x + 4)
+                  for y in range(spawn.y - 3, spawn.y + 4)}
+        self.assertEqual(farm.pull_avoidance[goal], others - {goal})
+        # A group never takes in a ranged attacker (it shoots from beyond
+        # the cone) or an authored caster.
+        for name, casters in (("goblin archer", ()),
+                              ("goblin shaman", ("goblin shaman",))):
+            with self.subTest(name):
+                farm = circuit(*cluster, goblin(11, 8, name), casters=casters)
+                for members in farm.storm_groups.values():
+                    self.assertNotIn((11, 8), {(x, y) for x, y, _, _ in
+                                               members})
+                    self.assertNotIn(name, {kind for _, _, kind, _ in
+                                            members})
+        # Nor one immune to the build's cone: a lava golem for Firestorm,
+        # but not for Icestorm.
+        golem = NamedSpawn("/camp", 11, 8, "lava golem", ("lava golem",),
+                           aggro_radius=3, max_hp=400)
+        for spell, excluded in (("firestorm", True), ("icestorm", False)):
+            with self.subTest(spell=spell):
+                farm = circuit(*cluster, golem, spell=spell)
+                members = {kind for group in farm.storm_groups.values()
+                           for _, _, kind, _ in group}
+                self.assertEqual("lava golem" not in members, excluded)
+        # Nor one of unknown health, which the budget cannot count: the
+        # middle goblin is pulled with the west one only.
+        farm = circuit(*cluster[:2], dataclasses.replace(cluster[2],
+                                                          max_hp=0))
+        self.assertEqual(
+            {tuple((x, y) for x, y, _, _ in members)
+             for members in farm.storm_groups.values()},
+            {((9, 11), (11, 11))})
+
+    def test_underground_city_pulls_every_spawn_with_the_storm_build(self):
+        path = ("/shattered_islands/strakewood_island/underground_city/"
+                "underground_city_0_0")
+        graph = built_graph()
+        spawns = [spawn for spawn in graph.named_spawns[path]
+                  if not spawn.peaceful]
+        self.assertEqual(len(spawns), 15)
+        self.assertEqual({(spawn.named, spawn.max_hp) for spawn in spawns}, {
+            ("orc outlaw", 331), ("orc fighter", 331),
+            ("orc berserker", 302), ("brown cave pudding", 290),
+            ("ochre cave jelly", 311)})
+
+        def farm(spell):
+            circuit = FarmCircuitTask(
+                graph, [(path, "orc|pudding|jelly")],
+                spot=analyzer_spot("The Underground City", [path],
+                                   ["orc outlaw L30"], aggressive=15))
+            circuit._build_spell = spell
+            return circuit._new_child().task
+
+        # A spawn whose level the server rerolls from the map's difficulty
+        # (item_condition) has no health the planner could count: these
+        # kobolds are authored at level 1.
+        kobolds = graph.named_spawns["/shattered_islands/world_5_80_-1"]
+        self.assertEqual({(spawn.level, spawn.max_hp) for spawn in kobolds},
+                         {(1, 0)})
+        # Nor one whose spawn point is linked by title (a call reaches it
+        # anywhere): Frevia and her fairies, beside fireflies that count.
+        frevia = {(spawn.named, spawn.max_hp) for spawn in
+                  graph.named_spawns["/shattered_islands/world_8_59"]}
+        self.assertEqual(frevia, {("Frevia's Fairy", 0), ("Frevia", 0),
+                                  ("fireflies", 24)})
+
+        # Live she farmed one pudding for two hours: seven of the fifteen
+        # spawns (the orc and slime clusters) had no pull square.
+        melee = farm("")
+        self.assertEqual(len(melee.pull_squares), 8)
+        self.assertEqual(melee.storm_groups, {})
+        storm = farm("firestorm")
+        self.assertEqual(set(storm.pull_squares),
+                         {(spawn.x, spawn.y) for spawn in spawns})
+        self.assertEqual(
+            {goal: square for goal, square in storm.pull_squares.items()
+             if goal in melee.pull_squares}, melee.pull_squares)
+        for goal, members in storm.storm_groups.items():
+            self.assertIn(goal, storm.patrol)
+            self.assertTrue(2 <= len(members) <= 3, members)
+            # Every member senses her on the square as the server does:
+            # within its Euclidean range (3) and in sight. On Chebyshev
+            # squares three groups had a member 4 off: (5, 13) to (2, 10),
+            # (7, 5) to (4, 8) and (23, 4) to (20, 1).
+            for x, y, _, _ in members:
+                self.assertTrue(senses(graph.nodes[path], (x, y), goal, 3),
+                                (goal, x, y))
+        self.assertNotIn((5, 13), storm.storm_groups)
+        self.assertIn(((2, 10, "orc outlaw", 331),
+                       (5, 11, "orc berserker", 302)),
+                      storm.storm_groups.values())
+        # The patrol reaches that pair's square (5, 13) from the berserker's
+        # own square (8, 14) through the pair's radii, not the others'.
+        goal = next(goal for goal, members in storm.storm_groups.items()
+                    if (2, 10, "orc outlaw", 331) in members)
+        storm.map_node = graph.nodes[path]
+        self.assertTrue(storm.patrol_step_direction(
+            (8, 14), goal, storm.pull_avoidance[goal]))
+        self.assertFalse(storm.patrol_step_direction(
+            (8, 14), goal, storm.pull_avoidance[(8, 14)] - {goal}))
 
 
 if __name__ == "__main__":
