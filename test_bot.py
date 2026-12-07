@@ -43361,6 +43361,69 @@ class InventoryStorageTests(unittest.TestCase):
             restored.load_character_memory("Sera")
             self.assertEqual(restored.state.apartment_storage, [])
 
+    def test_her_second_chest_takes_what_the_full_first_one_refuses(self):
+        # Live, the cheap apartment's 225 kg chest refused every deposit as
+        # full while its 125 kg chest by the bed (4,3) stayed unused, so she
+        # stayed encumbered.
+        from . import storage
+        client = self._client()
+        client.state.map.path = FarmCircuitTask.APARTMENT
+        circuit = self._circuit()
+        first, second = FarmCircuitTask.APARTMENT_CHESTS
+        self.assertEqual((first, second), ((1, 3), (4, 3)))
+
+        def refused(trip):
+            async def settled(client):
+                return None
+            trip.tick = settled
+            trip.status = TaskStatus.FAILED
+            trip.error = f"{DepositItemsTask.STORAGE_FULL}: 3 item(s) not stored"
+            return trip
+
+        self.assertEqual(circuit._storage_spot(), first)
+        trip = circuit._new_apartment_storage(client)
+        self.assertEqual((trip.navigation.destination_xy, trip.storage_spot),
+                         (first, first))
+
+        # The first chest says it is full: the second, right away.
+        circuit._storage = refused(trip)
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(circuit._storage)
+        self.assertEqual(circuit._storage_spot(), second)
+        self.assertLessEqual(circuit._storage_retry_at, circuit.clock())
+        trip = circuit._new_apartment_storage(client)
+        self.assertEqual(trip.navigation.destination_xy, second)
+
+        # Both full: the full chest's long backoff, as before.
+        circuit._storage = refused(trip)
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertGreaterEqual(
+            circuit._storage_retry_at - circuit.clock(),
+            FarmCircuitTask.STORAGE_FULL_RETRY_SECONDS - 1)
+        self.assertEqual(circuit._storage_spot(), first)
+
+        # Each chest's visit replaces only its own rows of the index.
+        labels = lambda client, items: {}
+        chest = Item(90, name="chest")
+        client.state.place_item(chest, 0)
+        client.state.place_item(Item(41, item_type=c.TYPE_BOOTS, name="boots"), chest.tag)
+        storage.save(client, [{"name": "old plate mail", "type": c.TYPE_ARMOUR,
+                               "quantity": 1, "weight": 29.5, "identified": True,
+                               "magical": False, "cursed": False, "sets": [], "at": 0.0}])
+        storage.ChestIndexer(labels, InventoryPolicy().identified, second).observe(
+            client, chest)
+        rows = storage.stored(client.state)
+        self.assertEqual(sorted((row["name"], storage.row_spot(row)) for row in rows),
+                         [("boots", second), ("old plate mail", first)])
+        self.assertEqual(storage.load_index(rows), rows)
+        # A visit to the first replaces the legacy row, keeps the second's.
+        client.state.inventories[chest.tag] = []
+        storage.ChestIndexer(labels, InventoryPolicy().identified, first).observe(
+            client, chest)
+        self.assertEqual([row["name"] for row in storage.stored(client.state)], ["boots"])
+        # A trip for stored things goes to the chest holding them.
+        self.assertEqual(circuit._spot_holding(client, lambda row: True), second)
+
     def test_the_best_set_per_build_is_kept_and_never_sold(self):
         from . import storage
         client = self._client()

@@ -18,7 +18,7 @@ import functools
 import re
 import weakref
 import xml.etree.ElementTree as ET
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 import time
@@ -11339,6 +11339,9 @@ class FarmCircuitTask(BotTask):
         self._temple_food_retry_at = 0.0
         self._storage: NavigateThenTask | None = None
         self._storage_retry_at = 0.0
+        # Apartment containers that said they are full (by square), until
+        # when storage tries another one first (_storage_spot).
+        self._full_spots: dict[tuple[int, int], float] = {}
         # Filling her bag of holding (_fill_bag): the last move, and the
         # items offered (each once).
         self._bag_fill_at = float("-inf")
@@ -13106,7 +13109,33 @@ class FarmCircuitTask(BotTask):
         return True
 
     APARTMENT = "/shattered_islands/strakewood_island/apartments/apartment_cheap"
-    APARTMENT_CHEST_XY = (1, 3)
+    APARTMENT_CHEST_XY = storage.LEGACY_SPOT
+    # Her apartment's chests, by square, in the order storage fills them:
+    # the cheap apartment's 225 kg chest, then its 125 kg chest by the bed
+    # (the map's chest_4 and chest_sw_1, both named "chest"). Live, the
+    # second went unused while the first refused every deposit as full.
+    APARTMENT_CHESTS: tuple[tuple[int, int], ...] = ((1, 3), (4, 3))
+
+    def _open_spot(self) -> tuple[int, int] | None:
+        """The first chest not known to be full, or None."""
+        now = self.clock()
+        return next((spot for spot in self.APARTMENT_CHESTS
+                     if self._full_spots.get(spot, 0.0) <= now), None)
+
+    def _storage_spot(self) -> tuple[int, int]:
+        """The first chest not known to be full, else the first."""
+        return self._open_spot() or self.APARTMENT_CHESTS[0]
+
+    def _spot_holding(self, client: AtrinikClient,
+                      match: Callable[[dict], bool]) -> tuple[int, int]:
+        """The chest whose stored rows match most, else _storage_spot."""
+        counts = Counter(storage.row_spot(row) for row in storage.stored(client.state)
+                         if match(row))
+        counts = Counter({spot: n for spot, n in counts.items()
+                          if spot in self.APARTMENT_CHESTS})
+        if not counts:
+            return self._storage_spot()
+        return max(self.APARTMENT_CHESTS, key=lambda spot: counts.get(spot, 0))
 
     def _new_mass_identification(self, client: AtrinikClient | None = None, *,
                                  fetch: bool = True) -> NavigateThenTask:
@@ -13126,14 +13155,16 @@ class FarmCircuitTask(BotTask):
                 self.clock() >= self._identify_fetch_retry_at and
                 storage.stored_unidentified(client.state, types)):
             policy = InventoryPolicy()
+            unknown = {id(row) for row in storage.stored_unidentified(client.state, types)}
+            spot = self._spot_holding(client, lambda row: id(row) in unknown)
             task = NavigateThenTask(
                 self.graph, self.APARTMENT,
                 RetrieveItemsTask(
                     "chest", predicate=lambda item: (
                         item.item_type in types and not policy.identified(item)),
-                    indexer=self._chest_indexer(),
+                    indexer=self._chest_indexer(spot),
                     max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT),
-                destination_xy=self.APARTMENT_CHEST_XY, combat_approach=True)
+                destination_xy=spot, combat_approach=True)
             task.navigation.strict_safety = True
             task.identify_fetch = True
             return optional_trip(task)
@@ -13146,9 +13177,12 @@ class FarmCircuitTask(BotTask):
         task.identify_smith = name
         return optional_trip(task)
 
-    def _chest_indexer(self) -> storage.ChestIndexer:
-        """Keeps her apartment index current on a chest visit."""
-        return storage.ChestIndexer(self._set_labels, InventoryPolicy().identified)
+    def _chest_indexer(self, spot: tuple[int, int] = storage.LEGACY_SPOT
+                       ) -> storage.ChestIndexer:
+        """Keeps her apartment index current on a visit to the chest at
+        ``spot``."""
+        return storage.ChestIndexer(self._set_labels, InventoryPolicy().identified,
+                                    spot)
 
     def _new_apartment_storage(self, client: AtrinikClient, *,
                                keep_unknown: bool = False) -> NavigateThenTask:
@@ -13163,7 +13197,8 @@ class FarmCircuitTask(BotTask):
         if self._swap_build:
             return self._new_swap_trip(client)
         tags = {item.tag for item in self._storable_items(client, keep_unknown=keep_unknown)}
-        indexer = self._chest_indexer()
+        spot = self._storage_spot()
+        indexer = self._chest_indexer(spot)
         # Only what _storable_items chose: never her active set, even a
         # valuable (a best ring not yet worn), nor what is for sale.
         deposit = DepositItemsTask(
@@ -13175,7 +13210,8 @@ class FarmCircuitTask(BotTask):
         self._storage_deposit = deposit
         task = NavigateThenTask(
             self.graph, self.APARTMENT, deposit,
-            destination_xy=self.APARTMENT_CHEST_XY, combat_approach=True)
+            destination_xy=spot, combat_approach=True)
+        task.storage_spot = spot
         task.navigation.strict_safety = True
         return optional_trip(task)
 
@@ -13290,7 +13326,11 @@ class FarmCircuitTask(BotTask):
         """One chest visit: take out the new build's set and consumables
         (_chest_wants), wear it, then put away what is no longer her
         active set (_storable_items)."""
-        indexer = self._chest_indexer()
+        # The chest that holds most of her new build's set.
+        style = self._build(client)
+        spot = self._spot_holding(client, lambda row: any(
+            label.partition(":")[0] == style for label in row.get("sets", ())))
+        indexer = self._chest_indexer(spot)
         swap = SwapSetTask(
             "chest",
             retrieve=RetrieveItemsTask(
@@ -13303,7 +13343,8 @@ class FarmCircuitTask(BotTask):
         self._storage_deposit = swap
         task = NavigateThenTask(
             self.graph, self.APARTMENT, swap,
-            destination_xy=self.APARTMENT_CHEST_XY, combat_approach=True)
+            destination_xy=spot, combat_approach=True)
+        task.storage_spot = spot
         task.navigation.strict_safety = True
         return optional_trip(task)
 
@@ -15797,6 +15838,19 @@ class FarmCircuitTask(BotTask):
                     self._storage_refused.update(deposit.godgiven_tags)
                 self._storage_retry_at = self.clock() + self.failure_backoff(
                     self._storage.error, 1800.0)
+                spot = getattr(self._storage, "storage_spot", None)
+                if (spot is not None and self._storage.error.startswith(
+                        DepositItemsTask.STORAGE_FULL)):
+                    # A full chest: the next one, if any, right away.
+                    self._full_spots[spot] = self._storage_retry_at
+                    nxt = self._open_spot()
+                    if nxt is not None:
+                        self._storage_retry_at = self.clock()
+                        record = getattr(client, "record_action", None)
+                        if record is not None:
+                            record("storage-next-chest",
+                                   f"chest at {spot[0]},{spot[1]} is full; "
+                                   f"next the one at {nxt[0]},{nxt[1]}")
                 self._storage_backoff_until = self._storage_retry_at
                 self._strict_trip_refused(
                     client, "apartment storage", self._storage.error)

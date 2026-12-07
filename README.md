@@ -497,7 +497,7 @@ suggests the best owned set for the spot's build.
 She carries only her active set (`storage.py`, `FarmCircuitTask`): worn
 gear and her active build's best gear, heals, recall (one recall wand),
 identify devices, the mana crystal, quest items, keys, money and other
-consumables. The rest goes to her apartment chest, and some is sold:
+consumables. The rest goes to her apartment chests, and some is sold:
 
 - **Sets per build.** `GearScorer` ranks everything she owns once per build
   (melee, caster, bow): the best item per slot (two rings) is that build's
@@ -508,13 +508,22 @@ consumables. The rest goes to her apartment chest, and some is sold:
   are sent only while she has it open, so her character memory keeps
   what it holds (`GameState.apartment_storage`): each item she deposits or
   retrieves, replaced by the real contents whenever she opens the chest.
-  Each stored gear row names the sets it belongs to (`melee:weapon`,
-  `caster:ring`), for a later build change.
+  Each row names the square of the chest that holds it (`spot`; rows from
+  before have none and are in the first chest), and a chest's visit
+  replaces only its own rows. Each stored gear row names the sets it
+  belongs to (`melee:weapon`, `caster:ring`), for a later build change.
+- **Chests.** The cheap apartment has two (`APARTMENT_CHESTS`): the 225 kg
+  chest at 1,3, then the 125 kg one by the bed at 4,3. Storage fills the
+  first one not known to be full; when one answers full she goes to the
+  next at once, and only when every chest is full does storage back off
+  for 6 hours. A trip for something stored (an identify fetch, a build
+  swap) goes to the chest whose rows hold the most of it.
 - **Trips.** A storage trip leaves at once for a valuable, else once 8
   items wait or she carries 65% of her weight limit (where encumbrance
   slows her), at most once per 30 minutes. An item the chest refuses
   for god-given gear ("You can't store god-given items ...") is not
-  offered again; a full chest or any other refusal only backs off. What
+  offered again; a full chest sends her to the next chest, and any other
+  refusal only backs off. What
   she deposited is not taken back out that session until why it went
   home changes (identified under a new name, or a level requirement she
   now meets). God-given refusals include "First remove all god-given
