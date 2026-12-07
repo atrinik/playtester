@@ -556,8 +556,8 @@ consumables. The rest goes to her apartment chest, and some is sold:
   any build counting what her chest holds (by its index), and inferior
   to what she wears under every style she can field, magical and quality
   pieces included (owner decision, 2026-12-07). A routine storage visit
-  with nothing else to take out also takes up to 8 such pieces out of
-  the chest for the sale, while she stays under 65% of her limit, so
+  also takes such pieces out of the chest for the sale, 8 at a time, in
+  the room under 65% of her limit left after what else it takes out, so
   the chest keeps room for what has a later use. Gear above her level,
   cursed gear, named pieces (a capital letter or a possessive), rarities
   (artifact, unique, exceptional, quest, key, talisman) and anything a

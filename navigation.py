@@ -13533,22 +13533,27 @@ class FarmCircuitTask(BotTask):
             wants.update(item.tag for item in dead[:self.STORE_BATCH])
         # Spare gear no build of hers uses (_surplus_equipment, judged with
         # the open chest) comes out for the next junk sale, so the chest
-        # keeps only what has a later use and has room: on a routine visit
-        # with nothing else to take (a swap's set, an upgrade or her bag
-        # come first, and retrieval takes items in chest order), at most
-        # STORE_BATCH, and only while she stays under STORE_WEIGHT.
-        if not wants and not self._swap_build:
+        # keeps only what has a later use and has room: never on a swap
+        # trip (its set comes first), STORE_BATCH at a time, and only in
+        # the room under STORE_WEIGHT left after everything else wanted, so
+        # retrieval (in chest order, up to STOCK_RETRIEVAL_WEIGHT) never
+        # takes a spare in place of an upgrade or her bag.
+        if not self._swap_build:
             limit = float(state.stats.get("weight_limit", 0) or 0)
             room = limit * self.STORE_WEIGHT - sum(
-                item.weight * item.quantity for item in state.inventory)
+                item.weight * item.quantity
+                for item in (*state.inventory,
+                             *(item for item in contents if item.tag in wants)))
+            taken = 0
             for item in self._surplus_equipment(
                     client, [item for item in contents if item.tag in chest],
                     extra=contents):
                 weight = item.weight * item.quantity
-                if len(wants) >= self.STORE_BATCH:
+                if taken >= self.STORE_BATCH:
                     break
-                if weight <= room:
+                if item.tag not in wants and weight <= room:
                     wants.add(item.tag)
+                    taken += 1
                     room -= weight
         return wants
 
@@ -14016,6 +14021,14 @@ class FarmCircuitTask(BotTask):
     SURPLUS_KEEP_WORDS = ("quest", "key", "talisman", "artifact", "unique",
                           "exceptional", "spellbook", "formula", "recipe")
 
+    @staticmethod
+    def _named_piece(item: Item) -> bool:
+        """A named piece: a capital letter or a possessive in its base
+        name, before its stat suffixes ("(Str+1)", "(Protections: ...)")
+        and its "+N"."""
+        base = re.sub(r"\s+[+-]\d+$", "", item.name.split(" (", 1)[0])
+        return base != base.casefold() or "'" in base
+
     def _surplus_equipment(self, client: AtrinikClient, items: Iterable[Item] | None = None,
                            extra: Iterable[Item] = ()) -> list[Item]:
         """Return identified gear of ``items`` (default: what she carries)
@@ -14062,8 +14075,7 @@ class FarmCircuitTask(BotTask):
                                   c.ITEM_CURSED | c.ITEM_DAMNED) or
                     item.required_level > level or
                     item.tag in best or
-                    # A named piece: a capital letter or a possessive.
-                    item.name != item.name.casefold() or "'" in item.name or
+                    self._named_piece(item) or
                     any(word in item.name.casefold()
                         for word in self.SURPLUS_KEEP_WORDS) or
                     (policy.preserve(item) if wanted is None else

@@ -18208,6 +18208,11 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
             surplus = {item.tag for item in circuit._surplus_equipment(client)}
         self.assertEqual(surplus, {2, 3, 4})
+        # Stat suffixes are no proper name: a suffixed magical spare sells.
+        self.assertFalse(FarmCircuitTask._named_piece(Item(
+            8, name="forged meteoric steel scale mail +1 (Protections: impact +5%)")))
+        self.assertFalse(FarmCircuitTask._named_piece(Item(8, name="bronze helm (Str+1)")))
+        self.assertTrue(FarmCircuitTask._named_piece(Item(8, name="Thraal's mail +2 (Str+1)")))
         # Unreadable quest data keeps every magical or quality piece.
         with patch("atrinik_bot.navigation._quest_wanted_names", return_value=None):
             circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
