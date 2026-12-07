@@ -1213,7 +1213,8 @@ def install_caster_combat_guard(client: AtrinikClient) -> None:
     2026-12-07, 18 minor-healing casts in an hour of pack fights went
     unanswered, the swing at the end of her timer having restarted it. Its
     combat-off keeps the heal's pending restore (heal_combat_force), so
-    combat comes back on after the cast as before.
+    combat comes back on after the cast as before. It narrows the race to
+    her round trip; a cast still lost is retried (_settle_heal).
     """
     if getattr(client, "_caster_combat_guard", False):
         return

@@ -41973,6 +41973,31 @@ class HealsLandInMeleeTests(unittest.TestCase):
         # Between heals she still fought: swings went on.
         self.assertGreater(server.swings, 0)
 
+    def test_the_retarget_answer_keeps_the_heals_restore(self):
+        from .tasks import install_caster_combat_guard
+        client, server = self.melee(self.spell())
+        handlers = []
+        client.add_handler = handlers.append
+        policy = SafetyPolicy()
+        # The wait: combat off, its restore pending (forced, as it was).
+        client.state.combat_force = True
+        asyncio.run(policy.enforce(client))
+        self.assertTrue(getattr(client, "heal_combat_force", None))
+        self.assertTrue(handlers)
+        # A hit re-arms combat; the guard answers at once and keeps the restore.
+        server.combat = client.state.combat = True
+        asyncio.run(handlers[0](types.SimpleNamespace(kind="target")))
+        self.assertFalse(server.combat)
+        self.assertTrue(getattr(client, "heal_combat_force", None))
+        # The cast goes once the timer has run out, and combat comes back on.
+        self.clock.now += self.WEAPON_SPEED + 0.2
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(len(server.landed), 1)
+        self.assertTrue(server.combat)
+        self.assertEqual(client.combat[-1], True)
+        install_caster_combat_guard(client)
+        self.assertEqual(len(handlers), 1)
+
     def test_combat_comes_back_on_with_each_cast(self):
         from .tasks import heal_waiting
         client, server = self.melee(self.spell())

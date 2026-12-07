@@ -2091,12 +2091,13 @@ Now (`SafetyPolicy.enforce`, `_heal`):
   2026-12-07, 18 minor-healing casts in an hour of pack fights went
   unanswered. So while the cast waits (`heal_waiting`) the combat guard
   (`install_caster_combat_guard`) answers each retarget's target packet
-  with combat off as it arrives, keeping the heal's pending restore. The
-  cast
-  is sent only once her action
-  timer has run out (`effective_action_time`), plus one server tick
-  (`HEAL_TIMER_MARGIN`, 125 ms) since the client's countdown can end
-  just before the server's, as the emergency recall does. The wait is at
+  with combat off as it arrives, keeping the heal's pending restore. That
+  narrows the race to her round trip: a hit in the timer's last server
+  tick with a reply slower than that tick still lets the swing win, and
+  the dropped cast is retried (`heal-unconfirmed`). The cast is sent only
+  once her action timer has run out (`effective_action_time`), plus one
+  server tick (`HEAL_TIMER_MARGIN`, 125 ms) since the client's countdown
+  can end just before the server's, as the emergency recall does. The wait is at
   most one swing. It is not the heal's tick (`_heal_action` marks only a
   tick that sent a heal or readied its device): callers retreat and step
   away meanwhile, which no timer gates, but while `heal_waiting` holds,
