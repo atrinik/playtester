@@ -163,6 +163,10 @@ class NamedSpawn:
     # Its arch speed (moves a server tick idle, half its chase speed), 0
     # when not authored: how long a chase lasts before the leash drops it.
     speed: float = 0.0
+    # Its spawn point rerolls its level from the map's difficulty
+    # (``item_condition``, server spawn_point.c): ``level`` is only the
+    # archetype's, no guide to what spawns.
+    rerolled: bool = False
 
     def available_at(self, minute: float) -> bool:
         if self.start_minute is None or self.end_minute is None:
@@ -523,6 +527,14 @@ def _dialogue_seller_interfaces(
 
 # Makes each planner view once (WorldGraph.planner_view).
 _PLANNER_VIEW_LOCK = threading.Lock()
+
+
+def pack_fragile(state: Any) -> bool:
+    """Whether every pack spawn counts for her, whatever her level: while
+    she carries depletion (the force, or a counter above zero)."""
+    return bool(int(getattr(state, "depletion_points", 0) or 0) or any(
+        item.item_type == c.TYPE_FORCE and item.name.casefold() == "depletion"
+        for item in getattr(state, "inventory", ()) or ()))
 
 
 class WorldGraph:
@@ -993,10 +1005,11 @@ class WorldGraph:
                     # its spawn point is linked by title, which a help call
                     # reaches at any distance: the storm pull planner then
                     # leaves it out.
+                    rerolled = str(one(attrs, "item_condition",
+                                       base.get("item_condition")) or "0"
+                                   ).strip() not in ("", "0")
                     spawn_hp = 0 if (
-                        str(one(attrs, "item_condition",
-                                base.get("item_condition")) or "0").strip()
-                        not in ("", "0") or
+                        rerolled or
                         one(parent["attrs"], "title")) else monster_max_hp(
                             int(one(attrs, "maxhp", base.get("maxhp")) or 0),
                             spawn_level)
@@ -1010,7 +1023,7 @@ class WorldGraph:
                         tuple(dict.fromkeys(candidates)),
                         start_minute, end_minute, spawn_level,
                         authored_peaceful, max(aggro_radii, default=0),
-                        spawn_hp, spawn_speed)
+                        spawn_hp, spawn_speed, rerolled)
                     if spawn not in self.named_spawns[source]:
                         self.named_spawns[source].append(spawn)
                 destination = one(attrs, "slaying", base.get("slaying"))
@@ -1418,13 +1431,13 @@ class WorldGraph:
         """Conservatively bound a moving traveler's proximity exposure.
 
         Spawns whose authored level is at most ``trivial_at_most`` are left
-        out: they cannot threaten the traveler, however many join. A spawn
-        with no authored level (0, such as one rerolled from the map's
-        difficulty) always counts.
+        out: they cannot threaten the traveler. A spawn with no authored
+        level, or one whose level is rerolled from the map's difficulty,
+        always counts.
         """
         spawns = [spawn for spawn in self.named_spawns.get(map_path, [])
                   if not spawn.peaceful and
-                  not 0 < spawn.level <= trivial_at_most]
+                  (spawn.rerolled or not 0 < spawn.level <= trivial_at_most)]
         if not spawns:
             return 0
         remaining = set(range(len(spawns)))
@@ -3330,12 +3343,15 @@ class NavigateTask(BotTask):
     SURFACE_MAP = re.compile(r"/shattered_islands/world_-?\d+_-?\d+")
     TILED_LEVEL_MAP = re.compile(r"/shattered_islands/world_-?\d+_-?\d+_-?\d+")
 
-    # A spawn at most this fraction of her level cannot hurt her in a pack
-    # (_known_pack_hazard_maps). Live, level 13-15 crocodile and frog packs
-    # in the Strakewood swamps walled level-45 Sera off from Brynknot's bank
-    # and shop on every strict trip, so she could neither sell nor bank and
-    # stayed encumbered.
-    PACK_TRIVIAL_LEVEL_FRACTION = 0.5
+    # A spawn at most this fraction of her level cannot hurt her in a small
+    # pack (_known_pack_hazard_maps). Live, level 13-15 crocodile and frog
+    # packs (three and five) in the Strakewood swamps walled level-45 Sera
+    # off from Brynknot's bank and shop on every strict trip, so she could
+    # neither sell nor bank and stayed encumbered.
+    PACK_TRIVIAL_LEVEL_FRACTION = 1 / 3
+    # A pack this large counts whatever its level: the dense tunnels under
+    # Fort Sether (ten and eleven spawns) stay hazards.
+    PACK_TRIVIAL_MAX = 8
 
     def _known_pack_hazard_maps(self, source: str = "",
                                 client: AtrinikClient | None = None) -> set[str]:
@@ -3357,26 +3373,32 @@ class NavigateTask(BotTask):
         route avoids them. Negative grid coordinates (``world_-2_57``) are
         part of the grid as well.
 
-        With ``client``, spawns at most PACK_TRIVIAL_LEVEL_FRACTION of her
-        level do not count towards a pack: they cannot hurt her. While she
-        carries depletion she is fragile whatever her level, so every pack
-        counts.
+        With ``client``, a pack smaller than PACK_TRIVIAL_MAX does not
+        count spawns at most PACK_TRIVIAL_LEVEL_FRACTION of her level: they
+        cannot hurt her. While she is depleted (pack_fragile) she is
+        fragile whatever her level, so every spawn counts.
         """
         estimator = getattr(self.graph, "transit_max_aggro_pack", None)
         if estimator is None:
             return set()
         level = 0
-        if (client is not None and
-                not int(getattr(client.state, "depletion_points", 0) or 0)):
+        if client is not None and not pack_fragile(client.state):
             stats = getattr(client.state, "stats", {}) or {}
             level = int(stats.get("level", 0) or 0)
         trivial = int(level * self.PACK_TRIVIAL_LEVEL_FRACTION)
-        kwargs = {"trivial_at_most": trivial} if trivial > 0 else {}
+
+        def hazard(path: str) -> bool:
+            pack = estimator(path)
+            if pack < 3:
+                return False
+            if trivial <= 0 or pack >= self.PACK_TRIVIAL_MAX:
+                return True
+            return estimator(path, trivial_at_most=trivial) >= 3
+
         return {
             path for path in self.graph.named_spawns
             if (self.SURFACE_MAP.fullmatch(path) or
-                self.TILED_LEVEL_MAP.fullmatch(path)) and
-            estimator(path, **kwargs) >= 3
+                self.TILED_LEVEL_MAP.fullmatch(path)) and hazard(path)
         }
 
     def _learned_route_hazards(self, client: AtrinikClient) -> set[str]:
@@ -9149,8 +9171,10 @@ def town_safely_reachable(client: AtrinikClient, graph: "WorldGraph",
     # With learned_route_costs on, the proxy plans as her live strict trips
     # do: her flag, her learned model (learned danger of 900 s or more in
     # place of route_hazards) and her kit.
+    fragile = pack_fragile(client.state)
     proxy = types.SimpleNamespace(state=types.SimpleNamespace(
         stats={"level": level}, route_hazards=learned,
+        depletion_points=int(fragile), inventory=(),
         map=types.SimpleNamespace(path=path, world_x=0, world_y=0)),
         config=getattr(client, "config", None), route_cost_source=client,
         farm_analyzer=getattr(client, "farm_analyzer", None))
@@ -9161,7 +9185,8 @@ def town_safely_reachable(client: AtrinikClient, graph: "WorldGraph",
         strict_learned = frozenset(
             map_path for map_path, seconds in view.maps.items()
             if seconds >= route_costs.STRICT_LEARNED_AVOID_SECONDS)
-    key = (id(graph), path, level, frozenset(learned), access, strict_learned)
+    key = (id(graph), path, level, fragile, frozenset(learned), access,
+           strict_learned)
     if key not in _town_reach_cache and len(_town_reach_cache) > 512:
         _town_reach_cache.clear()
     results = _town_reach_cache.setdefault(key, {})

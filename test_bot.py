@@ -20247,33 +20247,68 @@ class NavigationTests(unittest.TestCase):
             graph._world_search_snapshot = None
             return [edge.destination for edge in task._plan(FakeClient(level))]
 
+        def hazards(client=None):
+            return NavigateTask(graph, bank)._known_pack_hazard_maps(farm, client)
+
+        def crocodiles(count, **fields):
+            graph.named_spawns[swamp] = [
+                NamedSpawn(swamp, x, 0, "crocodile", ("crocodile",), **fields)
+                for x in range(count)]
+
         self.assertEqual(graph.transit_max_aggro_pack(swamp), 3)
         self.assertEqual(graph.transit_max_aggro_pack(swamp, trivial_at_most=14), 0)
         # Without her level, and while the pack can still hurt her, the
         # swamp stays a hazard and a strict trip has no route.
-        self.assertIn(swamp, NavigateTask(graph, bank)._known_pack_hazard_maps(farm))
-        self.assertIn(swamp, NavigateTask(graph, bank)._known_pack_hazard_maps(
-            farm, FakeClient(27)))
+        self.assertIn(swamp, hazards())
+        self.assertIn(swamp, hazards(FakeClient(41)))
         with self.assertRaisesRegex(ValueError, "avoiding every known hazard"):
             strict_route(20)
-        # At twice their level they cannot hurt her: the trip goes through.
-        self.assertNotIn(swamp, NavigateTask(graph, bank)._known_pack_hazard_maps(
-            farm, FakeClient(28)))
+        # At three times their level they cannot hurt her: the trip goes
+        # through.
+        self.assertNotIn(swamp, hazards(FakeClient(42)))
         self.assertEqual(strict_route(45), [swamp, bank])
-        # A spawn with no authored level (rerolled) always counts.
-        graph.named_spawns[swamp] = [
-            NamedSpawn(swamp, x, 0, "crocodile", ("crocodile",))
-            for x in range(3)]
-        self.assertIn(swamp, NavigateTask(graph, bank)._known_pack_hazard_maps(
-            farm, FakeClient(45)))
-        # Depleted, she is fragile whatever her level: every pack counts.
-        graph.named_spawns[swamp] = [
-            NamedSpawn(swamp, x, 0, "crocodile", ("crocodile",), level=14)
-            for x in range(3)]
+        # A large pack counts whatever its level.
+        crocodiles(NavigateTask.PACK_TRIVIAL_MAX, level=14)
+        self.assertIn(swamp, hazards(FakeClient(45)))
+        # A spawn with no authored level, or a rerolled one (whose level is
+        # only its archetype's), always counts.
+        crocodiles(3)
+        self.assertIn(swamp, hazards(FakeClient(45)))
+        crocodiles(3, level=1, rerolled=True)
+        self.assertIn(swamp, hazards(FakeClient(45)))
+        # Depleted (the force, or a counter above zero), she is fragile
+        # whatever her level: every spawn counts.
+        crocodiles(3, level=14)
+        self.assertNotIn(swamp, hazards(FakeClient(45)))
         depleted = FakeClient(45)
         depleted.state.depletion_points = 1
-        self.assertIn(swamp, NavigateTask(graph, bank)._known_pack_hazard_maps(
-            farm, depleted))
+        self.assertIn(swamp, hazards(depleted))
+        forced = FakeClient(45)
+        forced.state.place_item(Item(
+            502, item_type=c.TYPE_FORCE, quality=0, name="depletion"),
+            forced.state.player_tag)
+        self.assertIn(swamp, hazards(forced))
+
+    def test_real_content_keeps_rerolled_and_dense_packs_as_hazards(self):
+        # Parsed from the real maps: rerolled tunnel ghouls (archetype level
+        # 1, level from the map's difficulty) and the dense tunnels under
+        # Fort Sether stay hazards at level 45; the swamp packs do not.
+        graph = built_graph()
+        tunnel = "/shattered_islands/world_2_67_-2"
+        self.assertTrue(any(spawn.rerolled for spawn in graph.named_spawns[tunnel]))
+
+        class FakeClient:
+            def __init__(self, level):
+                self.state = GameState(phase="playing", player_tag=7)
+                self.state.stats = {"level": level}
+
+        hazards = NavigateTask(graph, tunnel)._known_pack_hazard_maps(
+            "", FakeClient(45))
+        for path in (tunnel, "/shattered_islands/world_4_52_-2",
+                     "/shattered_islands/world_4_53_-2"):
+            self.assertIn(path, hazards)
+        for path in ("/shattered_islands/world_6_50", "/shattered_islands/world_5_51"):
+            self.assertNotIn(path, hazards)
 
     def test_tiled_levels_are_pack_hazards_with_a_fallback_through_them(self):
         def lane(path, width=3):
@@ -28122,7 +28157,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         from .tasks import BuyHealingStockTask
 
         # Level 20: the crocodile road's level 13-15 packs can still hurt
-        # her (at twice their level they are no pack hazard).
+        # her (at three times their level they are no pack hazard).
         client, _ = self.client(bank=5_000, level=20)
         client.state.place_item(Item(
             90, name="Morg'eean's Ship Key"), client.state.player_tag)
@@ -28164,8 +28199,8 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertNotIn("navigation-threat-fallback", self.actions(client))
         # ...but never while unprepared, when only a strict route will do.
         self.assertIsNone(circuit._new_heal_restock(client, strict=True))
-        # At level 30 those packs cannot hurt her: the strict route crosses.
-        client.state.stats["level"] = 30
+        # At level 45 those packs cannot hurt her: the strict route crosses.
+        client.state.stats["level"] = 45
         strict = circuit._new_heal_restock(client, strict=True)
         self.assertEqual(strict.navigation.destination,
                          "/shattered_islands/world_4_47")

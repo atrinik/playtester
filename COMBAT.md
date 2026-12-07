@@ -1476,15 +1476,19 @@ not block her either.
   Her strict town trips from the farm fail for the same reason; she goes
   home for them (below).
 
-  A pack-hazard map counts only spawns that can hurt her: one whose
-  authored level is at most half hers (`PACK_TRIVIAL_LEVEL_FRACTION`)
-  does not join a pack, while one with no authored level (rerolled from
-  the map's difficulty) always does. While she carries depletion every
-  spawn counts, since she is fragile whatever her level. Live, on
-  2026-12-07 (v1.134.0, level 45), the level 13 to 15 crocodile and frog
-  packs on `world_6_50` and `world_5_51` closed every strict route to
-  Brynknot's bank and shop, so she could neither sell nor bank and stayed
-  encumbered at 123.9 of her 140 weight limit.
+  A pack smaller than eight (`PACK_TRIVIAL_MAX`) counts only spawns
+  that can hurt her. One whose authored level is at most a third of hers
+  (`PACK_TRIVIAL_LEVEL_FRACTION`) does not join it, while a spawn with no
+  authored level, or one whose level is rerolled from the map's
+  difficulty (only its archetype's level is known), always does. While
+  she is depleted (the force, or a counter above zero: `pack_fragile`)
+  every spawn counts, as it does in the strict town-reach check the farm
+  ranking uses. Live, on 2026-12-07 (v1.134.0, level 45), the level 13 to
+  15 crocodile and frog packs (three and five) on `world_6_50` and
+  `world_5_51` closed every strict route to Brynknot's bank and shop, so
+  she could neither sell nor bank and stayed encumbered at 123.9 of her
+  140 weight limit. At level 45 the gate drops 27 of her 128 pack-hazard
+  maps; the dense tunnels under Fort Sether stay.
 
   Live, on 2026-11-23 (v1.96.0, level 36, 322 health), 126 of the 199
   ranked spots tied at 1, and the first 40 were all Burnt Forest
