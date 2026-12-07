@@ -339,9 +339,10 @@ Getting the crystal and upgrading it:
     point on a spawn is led by that spawn's clear pull square or, for a
     cone caster, its storm group square: for Torathog, who has no clear
     square, a Firestorm group square that wakes him with one stone giant
-    captain. The point itself follows, so a storm square she passes
-    (short of mana, a kind out of her league) never leaves her standing.
-    He stays the priority target. Under melee or the bow build, or with no
+    captain. The spawn point itself never follows: walking onto it would
+    wake what the square avoids. A storm square she passes (short of
+    mana, a kind out of her league) holds her until it clears, within the
+    errand's time cap. He stays the priority target. Under melee or the bow build, or with no
     castable spell, the step is as before, and the quest leg's safety
     margins are unchanged.
 - **Trip guards.** The trip runs outside the farm circuit, whose death and

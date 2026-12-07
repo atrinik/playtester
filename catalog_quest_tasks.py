@@ -1225,13 +1225,14 @@ class CatalogQuestTask(BotTask):
         farm circuit fights it (FarmCircuitTask._new_child): spells only,
         the build's gear, and the map's resident spawn data
         (navigation.farm_spawn_plan) for pulls, storm groups and retreats.
-        A patrol point on a spawn is led by that spawn's clear pull square or
+        A patrol point on a spawn becomes that spawn's clear pull square or
         storm group square when the plan has one (a storm square only for a
-        cone caster), and the point itself follows: a storm square she
-        passes (storm_patrol_skip: short of mana, a kind out of her league)
-        would otherwise leave the patrol nowhere to go for the whole
-        errand. Without a caster build the step stays as it was: the patrol
-        and target alone.
+        cone caster). The spawn point itself never follows: walking onto it
+        wakes what the square was chosen to avoid. A storm square she passes
+        (storm_patrol_skip: short of mana, a kind out of her league) holds
+        her where she is until it clears, within the errand's time cap.
+        Without a caster build the step stays as it was: the patrol and
+        target alone.
         """
         assert action.place is not None
         patrol = list(action.patrol)
@@ -1244,8 +1245,8 @@ class CatalogQuestTask(BotTask):
             return fighting
         plan = farm_spawn_plan(self.graph, action.place.map_path,
                                action.target, build_spell=spell)
-        squares = [square for point in patrol
-                   for square in (plan.pull_squares.get(point, point), point)] or plan.patrol
+        squares = [plan.pull_squares.get(point, point)
+                   for point in patrol] or plan.patrol
         fighting.update(
             plan.farm_kwargs(), patrol=list(dict.fromkeys(squares)),
             combat_skill="wizardry spells", combat_spell=spell,
