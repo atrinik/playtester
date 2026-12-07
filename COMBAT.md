@@ -1476,6 +1476,22 @@ not block her either.
   Her strict town trips from the farm fail for the same reason; she goes
   home for them (below).
 
+  A pack smaller than eight (`PACK_TRIVIAL_MAX`) counts only spawns
+  that can hurt her. One whose authored level is at most a third of hers
+  (`PACK_TRIVIAL_LEVEL_FRACTION`) does not join it, while a spawn with no
+  authored level, or one whose level is rerolled from the map's
+  difficulty (only its archetype's level is known), always does. While
+  she is depleted to the temple cure's line (`pack_fragile`, the same
+  test as `depleted_for_temple`) every spawn counts, as it does in the
+  strict town-reach check the farm ranking uses; a point or two from one
+  death does not wall her off from the towns again. Live, on 2026-12-07
+  (v1.134.0, level 45), the level 13 to 15 crocodile and frog packs
+  (three and five) on `world_6_50` and `world_5_51` closed every strict
+  route to Brynknot's bank and shop, so she could neither sell nor bank
+  and stayed encumbered at 123.9 of her 140 weight limit. At level 45 the
+  gate drops 27 of her 128 pack-hazard maps; the dense tunnels under Fort
+  Sether stay.
+
   Live, on 2026-11-23 (v1.96.0, level 36, 322 health), 126 of the 199
   ranked spots tied at 1, and the first 40 were all Burnt Forest
   permutations (danger 71 to 126). Each shared a map with the circuits

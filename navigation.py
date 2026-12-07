@@ -163,6 +163,10 @@ class NamedSpawn:
     # Its arch speed (moves a server tick idle, half its chase speed), 0
     # when not authored: how long a chase lasts before the leash drops it.
     speed: float = 0.0
+    # Its spawn point rerolls its level from the map's difficulty
+    # (``item_condition``, server spawn_point.c): ``level`` is only the
+    # archetype's, no guide to what spawns.
+    rerolled: bool = False
 
     def available_at(self, minute: float) -> bool:
         if self.start_minute is None or self.end_minute is None:
@@ -523,6 +527,15 @@ def _dialogue_seller_interfaces(
 
 # Makes each planner view once (WorldGraph.planner_view).
 _PLANNER_VIEW_LOCK = threading.Lock()
+
+
+def pack_fragile(state: Any) -> bool:
+    """Whether every pack spawn counts for her, whatever her level: while
+    she is depleted enough for the temple cure (depleted_for_temple). A
+    point or two from one death does not wall her off from the towns her
+    sales and bank need; at the cure's line her strict trips are fragile,
+    as the cure trip itself is."""
+    return depleted_for_temple(state)
 
 
 class WorldGraph:
@@ -993,10 +1006,11 @@ class WorldGraph:
                     # its spawn point is linked by title, which a help call
                     # reaches at any distance: the storm pull planner then
                     # leaves it out.
+                    rerolled = str(one(attrs, "item_condition",
+                                       base.get("item_condition")) or "0"
+                                   ).strip() not in ("", "0")
                     spawn_hp = 0 if (
-                        str(one(attrs, "item_condition",
-                                base.get("item_condition")) or "0").strip()
-                        not in ("", "0") or
+                        rerolled or
                         one(parent["attrs"], "title")) else monster_max_hp(
                             int(one(attrs, "maxhp", base.get("maxhp")) or 0),
                             spawn_level)
@@ -1010,7 +1024,7 @@ class WorldGraph:
                         tuple(dict.fromkeys(candidates)),
                         start_minute, end_minute, spawn_level,
                         authored_peaceful, max(aggro_radii, default=0),
-                        spawn_hp, spawn_speed)
+                        spawn_hp, spawn_speed, rerolled)
                     if spawn not in self.named_spawns[source]:
                         self.named_spawns[source].append(spawn)
                 destination = one(attrs, "slaying", base.get("slaying"))
@@ -1413,10 +1427,18 @@ class WorldGraph:
         return self._max_aggro_pack(
             map_path, radius=radius, include_peaceful_target=True)
 
-    def transit_max_aggro_pack(self, map_path: str, *, radius: int = 8) -> int:
-        """Conservatively bound a moving traveler's proximity exposure."""
+    def transit_max_aggro_pack(self, map_path: str, *, radius: int = 8,
+                               trivial_at_most: int = 0) -> int:
+        """Conservatively bound a moving traveler's proximity exposure.
+
+        Spawns whose authored level is at most ``trivial_at_most`` are left
+        out: they cannot threaten the traveler. A spawn with no authored
+        level, or one whose level is rerolled from the map's difficulty,
+        always counts.
+        """
         spawns = [spawn for spawn in self.named_spawns.get(map_path, [])
-                  if not spawn.peaceful]
+                  if not spawn.peaceful and
+                  (spawn.rerolled or not 0 < spawn.level <= trivial_at_most)]
         if not spawns:
             return 0
         remaining = set(range(len(spawns)))
@@ -3322,7 +3344,18 @@ class NavigateTask(BotTask):
     SURFACE_MAP = re.compile(r"/shattered_islands/world_-?\d+_-?\d+")
     TILED_LEVEL_MAP = re.compile(r"/shattered_islands/world_-?\d+_-?\d+_-?\d+")
 
-    def _known_pack_hazard_maps(self, source: str = "") -> set[str]:
+    # A spawn at most this fraction of her level cannot hurt her in a small
+    # pack (_known_pack_hazard_maps). Live, level 13-15 crocodile and frog
+    # packs (three and five) in the Strakewood swamps walled level-45 Sera
+    # off from Brynknot's bank and shop on every strict trip, so she could
+    # neither sell nor bank and stayed encumbered.
+    PACK_TRIVIAL_LEVEL_FRACTION = 1 / 3
+    # A pack this large counts whatever its level: the dense tunnels under
+    # Fort Sether (ten and eleven spawns) stay hazards.
+    PACK_TRIVIAL_MAX = 8
+
+    def _known_pack_hazard_maps(self, source: str = "",
+                                client: AtrinikClient | None = None) -> set[str]:
         """Return open-world maps with three-plus joining aggressors.
 
         Interior maps often contain several separated rooms and may require a
@@ -3340,15 +3373,33 @@ class NavigateTask(BotTask):
         only through each other, so ``_plan`` retries without them when no
         route avoids them. Negative grid coordinates (``world_-2_57``) are
         part of the grid as well.
+
+        With ``client``, a pack smaller than PACK_TRIVIAL_MAX does not
+        count spawns at most PACK_TRIVIAL_LEVEL_FRACTION of her level: they
+        cannot hurt her. While she is depleted (pack_fragile) she is
+        fragile whatever her level, so every spawn counts.
         """
         estimator = getattr(self.graph, "transit_max_aggro_pack", None)
         if estimator is None:
             return set()
+        level = 0
+        if client is not None and not pack_fragile(client.state):
+            stats = getattr(client.state, "stats", {}) or {}
+            level = int(stats.get("level", 0) or 0)
+        trivial = int(level * self.PACK_TRIVIAL_LEVEL_FRACTION)
+
+        def hazard(path: str) -> bool:
+            pack = estimator(path)
+            if pack < 3:
+                return False
+            if trivial <= 0 or pack >= self.PACK_TRIVIAL_MAX:
+                return True
+            return estimator(path, trivial_at_most=trivial) >= 3
+
         return {
             path for path in self.graph.named_spawns
             if (self.SURFACE_MAP.fullmatch(path) or
-                self.TILED_LEVEL_MAP.fullmatch(path)) and
-            estimator(path) >= 3
+                self.TILED_LEVEL_MAP.fullmatch(path)) and hazard(path)
         }
 
     def _learned_route_hazards(self, client: AtrinikClient) -> set[str]:
@@ -3561,7 +3612,7 @@ class NavigateTask(BotTask):
         hard = self._learned_route_hazards(client) | set(self._variety_avoid or ())
         danger = (self._known_ranged_hazard_maps(client, any_level=True) |
                   self._known_overlevel_hazard_maps(client) |
-                  self._known_pack_hazard_maps(source) |
+                  self._known_pack_hazard_maps(source, client) |
                   set(self.KNOWN_LETHAL_TRANSIT) | hard)
         now = time.time()
         uses = getattr(client.state, "route_edge_uses", {}) or {}
@@ -4153,7 +4204,7 @@ class NavigateTask(BotTask):
             strict_avoided = frozenset(
                 self._known_ranged_hazard_maps(client, any_level=True) |
                 self._known_overlevel_hazard_maps(client) |
-                self._known_pack_hazard_maps(source) |
+                self._known_pack_hazard_maps(source, client) |
                 set(self.KNOWN_LETHAL_TRANSIT) |
                 {path for path, seconds in view.maps.items()
                  if seconds >= route_costs.STRICT_LEARNED_AVOID_SECONDS})
@@ -4244,7 +4295,7 @@ class NavigateTask(BotTask):
         avoided = (
             self._known_ranged_hazard_maps(client, any_level=True) |
             self._known_overlevel_hazard_maps(client) |
-            self._known_pack_hazard_maps(source) |
+            self._known_pack_hazard_maps(source, client) |
             set(self.KNOWN_LETHAL_TRANSIT) | learned
         )
         if self.destination != source and self.destination in avoided:
@@ -4286,7 +4337,7 @@ class NavigateTask(BotTask):
         args = (source, source_xy, self.destination, self._goal_points())
         ranged_hazards = self._known_ranged_hazard_maps(client)
         overlevel_hazards = self._known_overlevel_hazard_maps(client)
-        pack_hazards = self._known_pack_hazard_maps(source)
+        pack_hazards = self._known_pack_hazard_maps(source, client)
         protected_hazards = (
             ranged_hazards | pack_hazards | set(self.KNOWN_LETHAL_TRANSIT))
         kwargs = {
@@ -9121,8 +9172,12 @@ def town_safely_reachable(client: AtrinikClient, graph: "WorldGraph",
     # With learned_route_costs on, the proxy plans as her live strict trips
     # do: her flag, her learned model (learned danger of 900 s or more in
     # place of route_hazards) and her kit.
+    fragile = pack_fragile(client.state)
     proxy = types.SimpleNamespace(state=types.SimpleNamespace(
         stats={"level": level}, route_hazards=learned,
+        depletion_points=client.state.depletion_points if fragile else 0,
+        depletion_points_known=fragile,
+        inventory=client.state.inventory if fragile else (),
         map=types.SimpleNamespace(path=path, world_x=0, world_y=0)),
         config=getattr(client, "config", None), route_cost_source=client,
         farm_analyzer=getattr(client, "farm_analyzer", None))
@@ -9133,7 +9188,8 @@ def town_safely_reachable(client: AtrinikClient, graph: "WorldGraph",
         strict_learned = frozenset(
             map_path for map_path, seconds in view.maps.items()
             if seconds >= route_costs.STRICT_LEARNED_AVOID_SECONDS)
-    key = (id(graph), path, level, frozenset(learned), access, strict_learned)
+    key = (id(graph), path, level, fragile, frozenset(learned), access,
+           strict_learned)
     if key not in _town_reach_cache and len(_town_reach_cache) > 512:
         _town_reach_cache.clear()
     results = _town_reach_cache.setdefault(key, {})
@@ -9148,7 +9204,7 @@ def town_safely_reachable(client: AtrinikClient, graph: "WorldGraph",
                     results[pair] = False
                 else:
                     proxy.state.map.world_x, proxy.state.map.world_y = start
-                    # Her own access set: the proxy carries no inventory.
+                    # Her own access set: access is passed explicitly.
                     navigation = NavigateTask(graph, destination, destination_xy=xy,
                                               allow_locked=access)
                     navigation.strict_safety = True
