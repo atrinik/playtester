@@ -8576,6 +8576,20 @@ def identify_fetch_types() -> tuple[int, ...]:
     return (*identify_gear_types(), *storage.GEM_TYPES)
 
 
+def pending_identify_fee(client: AtrinikClient) -> int:
+    """The identify-all fee at the cheapest smith she can reach while
+    unknown gear waits, carried or stored at her apartment, or unknown
+    valuables are worth more identified than the fee; else 0. Identifying
+    comes before her other spending (the owner's order: identify, then a
+    bigger apartment, then spells): it decides what she sells and keeps."""
+    _, _, _, cost = identify_smith(client)
+    if unidentified_gear(client) or storage.stored_unidentified(
+            client.state, identify_gear_types()):
+        return cost
+    _, carried, stored = valuables_worth_identifying(client, cost)
+    return cost if carried or stored else 0
+
+
 def identify_alerts(client: AtrinikClient) -> list[dict[str, str]]:
     """The dashboard's identify note: unknown gear, carried or stored at
     her apartment, or unknown valuables worth more identified than the
@@ -15190,10 +15204,13 @@ class FarmCircuitTask(BotTask):
     @classmethod
     def _spending_reserve(cls, client: AtrinikClient) -> int:
         """What a spell purchase never spends: her cure reserve (the
-        depletion service's cost) and the flat reserves her other errands
-        keep (heal restock, recall shopping, identify-all)."""
+        depletion service's cost), the flat reserves her other errands
+        keep (heal restock, recall shopping, identify-all), and while
+        unknown items wait the identify-all fee itself
+        (pending_identify_fee): identifying comes first."""
         return (cls._depletion_service_cost(client) + cls.HEAL_RESTOCK_RESERVE +
-                cls.RECALL_SHOP_RESERVE + IDENTIFY_RESERVE)
+                cls.RECALL_SHOP_RESERVE + IDENTIFY_RESERVE +
+                pending_identify_fee(client))
 
     def _needs_learn_spell(self, client: AtrinikClient) -> bool:
         """The "get this build" errand: learn the spell her wanted build
