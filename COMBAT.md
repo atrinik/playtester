@@ -342,9 +342,9 @@ Getting the crystal and upgrading it:
     captain. The spawn point itself never follows: walking onto it would
     wake what the square avoids. A storm square she passes (short of
     mana, a kind out of her league) holds her until it clears, within the
-    errand's time cap. He stays the priority target. Under melee or the bow build, or with no
-    castable spell, the step is as before, and the quest leg's safety
-    margins are unchanged.
+    errand's time cap. He stays the priority target. Under melee or the
+    bow build, or with no castable spell, the step is as before, and the
+    quest leg's safety margins are unchanged.
 - **Trip guards.** The trip runs outside the farm circuit, whose death and
   recall handling never sees it. It fails on a death or emergency recall
   recorded after it started, and after 30 minutes (Galann's: sized to its
