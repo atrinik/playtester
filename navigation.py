@@ -9204,7 +9204,7 @@ def town_safely_reachable(client: AtrinikClient, graph: "WorldGraph",
                     results[pair] = False
                 else:
                     proxy.state.map.world_x, proxy.state.map.world_y = start
-                    # Her own access set: the proxy carries no inventory.
+                    # Her own access set: access is passed explicitly.
                     navigation = NavigateTask(graph, destination, destination_xy=xy,
                                               allow_locked=access)
                     navigation.strict_safety = True
