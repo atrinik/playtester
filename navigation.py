@@ -10825,6 +10825,326 @@ def nearest_savebed(graph: WorldGraph, spot_maps: Iterable[str], *,
                          access=access).run().result
 
 
+@dataclass
+class FarmSpawnPlan:
+    """A farm map's resident spawn data for one target, as the farm fights
+    with it: the pull squares and storm groups the patrol visits, the radii
+    it keeps out of, and the residents the retreat avoids (COMBAT.md,
+    "Retreat tactics" and "Storm pull planner").
+
+    The farm circuit and quest kill steps (catalog_quest_tasks) build it
+    alike: live, on 2026-12-07, a bare quest kill sent Sera, fielding
+    Firestorm, onto Torathog's spawn among the Old Outpost's stone giants,
+    where she fought them with her sword.
+    """
+
+    priorities: list[NamedSpawn]
+    neutral_targets: bool
+    # Whether the targets are pulled one at a time from clear squares.
+    aggressive: bool
+    patrol: list[tuple[int, int]]
+    pull_avoidance: dict[tuple[int, int], set[tuple[int, int]]]
+    pull_squares: dict[tuple[int, int], tuple[int, int]]
+    resident_spawns: list[tuple[int, int, int]]
+    resident_hp: dict[str, int]
+    resident_speed: dict[str, float]
+    storm_groups: dict[tuple[int, int], tuple[tuple[int, int, str, int], ...]]
+    aggressive_detection_ranges: dict[str, int]
+
+    def farm_kwargs(self) -> dict:
+        """FarmTask's keyword arguments for this map data (no patrol)."""
+        return {
+            "neutral_targets": self.neutral_targets,
+            "aggressive_detection_ranges": self.aggressive_detection_ranges,
+            "pull_avoidance": self.pull_avoidance,
+            "pull_squares": self.pull_squares,
+            # Every aggressive resident's spawn and the radius it acquires
+            # her within: the farm retreat keeps out of them (COMBAT.md,
+            # "Retreat tactics").
+            "resident_spawns": self.resident_spawns,
+            # A fielded cone caster's storm pulls (COMBAT.md, "Storm pull
+            # planner"): the residents' health and the storm groups.
+            "resident_hp": self.resident_hp or None,
+            "resident_speed": self.resident_speed or None,
+            "storm_groups": self.storm_groups or None,
+        }
+
+
+def farm_spawn_plan(graph: "WorldGraph", zone: str, target: str, *,
+                    build_spell: str = "", radius_pulls: bool = True,
+                    spot_aggressive: bool = False) -> FarmSpawnPlan:
+    """The resident spawn data for farming ``target`` on ``zone``.
+
+    ``build_spell`` is the fielded caster build's spell ("" for none): a
+    cone (Firestorm, Icestorm) adds storm groups for spawns with no clear
+    square. ``radius_pulls`` allows one-at-a-time pulls from clear squares
+    (the circuit: only analyzer spots), and ``spot_aggressive`` counts the
+    spot as aggressive even when the targets are not (the analyzer's
+    ``aggressive_spawns``).
+    """
+    priorities = graph.farm_priorities(zone, target)
+    node = graph.nodes.get(zone)
+    peaceful = node.peaceful_identities if node is not None else set()
+
+    def neutral_spawn(spawn: NamedSpawn) -> bool:
+        identities = (spawn.named,) + tuple(spawn.candidates)
+        return any(
+            graph._semantic_name(identity) in peaceful
+            for identity in identities)
+
+    neutral_targets = bool(priorities) and all(
+        neutral_spawn(spawn) for spawn in priorities)
+    aggressive_spawns = [
+        spawn for spawn in priorities if not neutral_spawn(spawn)]
+    # Pull squares keep clear of every aggressive resident of the map, not
+    # only the spawns this leg targets: Sera died seven times in forty
+    # minutes to orc packs whose other members were never part of the
+    # clearance check.
+    residents = [
+        spawn for spawn in graph.named_spawns.get(zone, [])
+        if not spawn.peaceful and not neutral_spawn(spawn)]
+    # Aggressive residents are pulled one at a time from boundary squares
+    # outside every other resident's authored detection radius; passive
+    # spawns keep the adjacent patrol.
+    aggressive = radius_pulls and (bool(aggressive_spawns) or spot_aggressive)
+    isolated_radius_pulls = aggressive and bool(aggressive_spawns)
+    patrol = []
+    pull_avoidance: dict[
+        tuple[int, int], set[tuple[int, int]]] = {}
+    # Spawn square -> its clear pull square, the farm's kite anchor.
+    pull_squares: dict[tuple[int, int], tuple[int, int]] = {}
+
+    def walkable(point: tuple[int, int]) -> bool:
+        x, y = point
+        return bool(
+            node is None or
+            (((node.walkable(x, y) if node.terrain else
+               0 <= x < node.width and 0 <= y < node.height)) and
+             (x, y) not in node.occupied))
+
+    def perimeter(spawn: NamedSpawn) -> list[tuple[int, int]]:
+        radius = max(1, spawn.aggro_radius)
+        return [(spawn.x + dx, spawn.y + dy)
+                for dx in range(-radius, radius + 1)
+                for dy in range(-radius, radius + 1)
+                if max(abs(dx), abs(dy)) == radius]
+
+    def avoidance(goal: tuple[int, int],
+                  members=frozenset()) -> set[tuple[int, int]]:
+        """The squares the patrol to ``goal`` keeps out of: every
+        targeted aggressive spawn's radius, but for those of a storm
+        group's ``members`` (spawn squares), whose square is inside
+        theirs and whom it means to wake."""
+        blocked = set()
+        for resident in aggressive_spawns:
+            if (resident.x, resident.y) in members:
+                continue
+            resident_radius = max(1, resident.aggro_radius)
+            for x in range(resident.x - resident_radius,
+                           resident.x + resident_radius + 1):
+                for y in range(resident.y - resident_radius,
+                               resident.y + resident_radius + 1):
+                    if (max(abs(x - resident.x),
+                            abs(y - resident.y)) <= resident_radius):
+                        blocked.add((x, y))
+        blocked.discard(goal)
+        return blocked
+
+    # A fielded cone caster (Firestorm, Icestorm) also pulls clustered
+    # spawns, as storm groups (COMBAT.md, "Storm pull planner").
+    storm_pulls = bool(isolated_radius_pulls and build_spell and
+                       CONE_SPELL.search(build_spell))
+    storm_groups: dict[tuple[int, int],
+                       tuple[tuple[int, int, str, int], ...]] = {}
+    unpulled: list[NamedSpawn] = []
+
+    def caster_spawn(spawn: NamedSpawn) -> bool:
+        return bool(node is not None and any(
+            graph._semantic_name(name) in node.caster_identities
+            for name in (spawn.named, *spawn.candidates)))
+
+    element = cone_element(build_spell) if storm_pulls else ""
+    immunities = authored_cone_immunities() if element else {}
+
+    def immune_spawn(spawn: NamedSpawn) -> bool:
+        """Whether the content makes this spawn's kind immune to the
+        build's cone (a lava golem to Firestorm)."""
+        return any(element in immunities.get(
+            graph._semantic_name(name), ())
+            for name in (spawn.named, *spawn.candidates))
+
+    def storm_group(spawn: NamedSpawn):
+        """A clustered spawn's storm group: (square, members) or None.
+
+        A square on the spawn's perimeter inside the clearance radius
+        of 2 to PACK_CAST_MAX_PACK resident squares (the spawn's own
+        included), each of which senses her there (senses: its
+        Euclidean range, in sight), none of them a ranged attacker, an authored caster,
+        immune to the build's cone or of unknown health, and clear of
+        every other resident as a lone pull square is. The fewest members first (a cluster split
+        into small groups), then no member beside the square, then the
+        most room from the other residents, then mobility. Members are
+        (x, y, kind, maximum health), one per spawn square.
+        """
+        found = {}
+        for point in perimeter(spawn):
+            if not walkable(point):
+                continue
+            inside = [other for other in residents
+                      if max(abs(point[0] - other.x),
+                             abs(point[1] - other.y)) <=
+                      other.pull_clearance_radius]
+            squares = {(other.x, other.y) for other in inside}
+            if any(not senses(node, (other.x, other.y), point,
+                              max(1, other.aggro_radius))
+                   for other in inside):
+                # One within its radius that would not sense her there
+                # (out of its Euclidean range or sight) may or may not
+                # come: no plan can count it.
+                continue
+            if (not 2 <= len(squares) <= FarmTask.PACK_CAST_MAX_PACK or
+                    any(other.ranged or caster_spawn(other) or
+                        immune_spawn(other) or
+                        other.max_hp <= 0 for other in inside)):
+                continue
+            clearance = min((
+                max(abs(point[0] - other.x), abs(point[1] - other.y)) -
+                other.pull_clearance_radius
+                for other in residents
+                if (other.x, other.y) not in squares), default=99)
+            gap = min(max(abs(point[0] - x), abs(point[1] - y))
+                      for x, y in squares)
+            mobility = sum(
+                walkable((point[0] + sx, point[1] + sy))
+                for sx, sy in c.DIRECTION_DELTAS.values())
+            found[point] = ((-len(squares), min(gap, 2), clearance,
+                             mobility, point), inside)
+        if not found:
+            return None
+        goal = max(found, key=lambda point: found[point][0])
+        members: dict[tuple[int, int], tuple[int, int, str, int]] = {}
+        for other in found[goal][1]:
+            previous = members.get((other.x, other.y))
+            if previous is None or other.max_hp > previous[3]:
+                members[(other.x, other.y)] = (
+                    other.x, other.y,
+                    graph._semantic_name(other.named), other.max_hp)
+        return goal, tuple(sorted(members.values()))
+
+    for spawn in priorities:
+        if neutral_spawn(spawn):
+            points = (
+                (spawn.x + 1, spawn.y), (spawn.x, spawn.y + 1),
+                (spawn.x - 1, spawn.y), (spawn.x, spawn.y - 1),
+                (spawn.x + 4, spawn.y), (spawn.x, spawn.y + 4),
+                (spawn.x - 4, spawn.y), (spawn.x, spawn.y - 4),
+            )
+            patrol.extend(point for point in points if walkable(point))
+            continue
+
+        if not isolated_radius_pulls:
+            points = (
+                (spawn.x + 1, spawn.y), (spawn.x, spawn.y + 1),
+                (spawn.x - 1, spawn.y), (spawn.x, spawn.y - 1),
+                (spawn.x + 4, spawn.y), (spawn.x, spawn.y + 4),
+                (spawn.x - 4, spawn.y), (spawn.x, spawn.y - 4),
+            )
+            patrol.extend(point for point in points if walkable(point))
+            continue
+
+        # Search the entire Chebyshev perimeter. Edge spawns often have
+        # all four cardinal choices outside the map or behind authored
+        # fixtures even though a safe boundary square exists between
+        # them; limiting pulls to eight compass points can silently omit
+        # an otherwise farmable resident.
+        candidates = []
+        for point in perimeter(spawn):
+            if not walkable(point):
+                continue
+            clearance = min((
+                max(abs(point[0] - other.x),
+                    abs(point[1] - other.y)) -
+                other.pull_clearance_radius
+                for other in residents if other is not spawn
+            ), default=99)
+            if clearance <= 0:
+                continue
+            mobility = sum(
+                walkable((point[0] + sx, point[1] + sy))
+                for sx, sy in c.DIRECTION_DELTAS.values())
+            candidates.append((clearance, mobility, point))
+        if not candidates:
+            unpulled.append(spawn)
+            continue
+        _, _, goal = max(candidates)
+        patrol.append(goal)
+        pull_squares[(spawn.x, spawn.y)] = goal
+        pull_avoidance[goal] = avoidance(goal)
+    # A spawn with no clear square is pulled with its neighbours from a
+    # storm group's square, when the build casts a cone; otherwise it
+    # is skipped as before. The farm pays for the group or passes it.
+    grouped: set[tuple[int, int]] = set()
+    for spawn in unpulled if storm_pulls else ():
+        if ((spawn.x, spawn.y) in pull_squares or
+                (spawn.x, spawn.y) in grouped):
+            continue
+        found = storm_group(spawn)
+        if found is None:
+            continue
+        goal, members = found
+        if goal not in storm_groups:
+            patrol.append(goal)
+        storm_groups[goal] = members
+        pull_avoidance[goal] = avoidance(
+            goal, {(x, y) for x, y, _, _ in members})
+        for x, y, _, _ in members:
+            grouped.add((x, y))
+            pull_squares.setdefault((x, y), goal)
+    # Every resident kind's maximum health (the storm pull budget) and
+    # slowest arch speed (how long its chase lasts).
+    resident_hp: dict[str, int] = {}
+    resident_speed: dict[str, float] = {}
+    for spawn in residents if storm_pulls else ():
+        semantic = graph._semantic_name(spawn.named)
+        if semantic and spawn.max_hp > 0:
+            resident_hp[semantic] = max(
+                resident_hp.get(semantic, 0), spawn.max_hp)
+        if semantic and spawn.speed > 0:
+            resident_speed[semantic] = min(
+                resident_speed.get(semantic, spawn.speed), spawn.speed)
+    aggressive_detection_ranges: dict[str, int] = {}
+    if isolated_radius_pulls:
+        for spawn in priorities:
+            if neutral_spawn(spawn):
+                continue
+            for identity in (spawn.named, *spawn.candidates):
+                semantic = graph._semantic_name(identity)
+                if semantic:
+                    aggressive_detection_ranges[semantic] = max(
+                        aggressive_detection_ranges.get(semantic, 0),
+                        spawn.aggro_radius)
+        # The lone-pull check measures every other resident by its own
+        # authored radius where one is known; the rest default to 4.
+        for spawn in residents:
+            if spawn in priorities or spawn.aggro_radius <= 0:
+                continue
+            for identity in (spawn.named, *spawn.candidates):
+                semantic = graph._semantic_name(identity)
+                if semantic:
+                    aggressive_detection_ranges[semantic] = max(
+                        aggressive_detection_ranges.get(semantic, 0),
+                        spawn.aggro_radius)
+    return FarmSpawnPlan(
+        priorities=priorities, neutral_targets=neutral_targets,
+        aggressive=aggressive, patrol=patrol, pull_avoidance=pull_avoidance,
+        pull_squares=pull_squares,
+        resident_spawns=[(spawn.x, spawn.y, spawn.pull_clearance_radius)
+                         for spawn in residents],
+        resident_hp=resident_hp, resident_speed=resident_speed,
+        storm_groups=storm_groups,
+        aggressive_detection_ranges=aggressive_detection_ranges)
+
+
 class FarmCircuitTask(BotTask):
     """Rotate between nearby farm maps without abandoning fights or loot."""
 
@@ -12369,259 +12689,12 @@ class FarmCircuitTask(BotTask):
 
     def _new_child(self) -> NavigateThenTask:
         zone, target = self.legs[self.leg_index]
-        priorities = self.graph.farm_priorities(zone, target)
-        node = self.graph.nodes.get(zone)
-        peaceful = node.peaceful_identities if node is not None else set()
-
-        def neutral_spawn(spawn: NamedSpawn) -> bool:
-            identities = (spawn.named,) + tuple(spawn.candidates)
-            return any(
-                self.graph._semantic_name(identity) in peaceful
-                for identity in identities)
-
-        neutral_targets = bool(priorities) and all(
-            neutral_spawn(spawn) for spawn in priorities)
-        aggressive_spawns = [
-            spawn for spawn in priorities if not neutral_spawn(spawn)]
-        # Pull squares keep clear of every aggressive resident of the map, not
-        # only the spawns this leg targets: Sera died seven times in forty
-        # minutes to orc packs whose other members were never part of the
-        # clearance check.
-        residents = [
-            spawn for spawn in self.graph.named_spawns.get(zone, [])
-            if not spawn.peaceful and not neutral_spawn(spawn)]
-        # Aggressive residents are pulled one at a time from boundary squares
-        # outside every other resident's authored detection radius; passive
-        # spawns keep the adjacent patrol.
-        aggressive = self._analyzer_safety and (bool(aggressive_spawns) or float(
-            (self.spot or {}).get("aggressive_spawns", 0) or 0) > 0)
-        isolated_radius_pulls = aggressive and bool(aggressive_spawns)
-        patrol = []
-        pull_avoidance: dict[
-            tuple[int, int], set[tuple[int, int]]] = {}
-        # Spawn square -> its clear pull square, the farm's kite anchor.
-        pull_squares: dict[tuple[int, int], tuple[int, int]] = {}
-
-        def walkable(point: tuple[int, int]) -> bool:
-            x, y = point
-            return bool(
-                node is None or
-                (((node.walkable(x, y) if node.terrain else
-                   0 <= x < node.width and 0 <= y < node.height)) and
-                 (x, y) not in node.occupied))
-
-        def perimeter(spawn: NamedSpawn) -> list[tuple[int, int]]:
-            radius = max(1, spawn.aggro_radius)
-            return [(spawn.x + dx, spawn.y + dy)
-                    for dx in range(-radius, radius + 1)
-                    for dy in range(-radius, radius + 1)
-                    if max(abs(dx), abs(dy)) == radius]
-
-        def avoidance(goal: tuple[int, int],
-                      members=frozenset()) -> set[tuple[int, int]]:
-            """The squares the patrol to ``goal`` keeps out of: every
-            targeted aggressive spawn's radius, but for those of a storm
-            group's ``members`` (spawn squares), whose square is inside
-            theirs and whom it means to wake."""
-            blocked = set()
-            for resident in aggressive_spawns:
-                if (resident.x, resident.y) in members:
-                    continue
-                resident_radius = max(1, resident.aggro_radius)
-                for x in range(resident.x - resident_radius,
-                               resident.x + resident_radius + 1):
-                    for y in range(resident.y - resident_radius,
-                                   resident.y + resident_radius + 1):
-                        if (max(abs(x - resident.x),
-                                abs(y - resident.y)) <= resident_radius):
-                            blocked.add((x, y))
-            blocked.discard(goal)
-            return blocked
-
-        # A fielded cone caster (Firestorm, Icestorm) also pulls clustered
-        # spawns, as storm groups (COMBAT.md, "Storm pull planner").
-        storm_pulls = bool(isolated_radius_pulls and self._build_spell and
-                           CONE_SPELL.search(self._build_spell))
-        storm_groups: dict[tuple[int, int],
-                           tuple[tuple[int, int, str, int], ...]] = {}
-        unpulled: list[NamedSpawn] = []
-
-        def caster_spawn(spawn: NamedSpawn) -> bool:
-            return bool(node is not None and any(
-                self.graph._semantic_name(name) in node.caster_identities
-                for name in (spawn.named, *spawn.candidates)))
-
-        element = cone_element(self._build_spell) if storm_pulls else ""
-        immunities = authored_cone_immunities() if element else {}
-
-        def immune_spawn(spawn: NamedSpawn) -> bool:
-            """Whether the content makes this spawn's kind immune to the
-            build's cone (a lava golem to Firestorm)."""
-            return any(element in immunities.get(
-                self.graph._semantic_name(name), ())
-                for name in (spawn.named, *spawn.candidates))
-
-        def storm_group(spawn: NamedSpawn):
-            """A clustered spawn's storm group: (square, members) or None.
-
-            A square on the spawn's perimeter inside the clearance radius
-            of 2 to PACK_CAST_MAX_PACK resident squares (the spawn's own
-            included), each of which senses her there (senses: its
-            Euclidean range, in sight), none of them a ranged attacker, an authored caster,
-            immune to the build's cone or of unknown health, and clear of
-            every other resident as a lone pull square is. The fewest members first (a cluster split
-            into small groups), then no member beside the square, then the
-            most room from the other residents, then mobility. Members are
-            (x, y, kind, maximum health), one per spawn square.
-            """
-            found = {}
-            for point in perimeter(spawn):
-                if not walkable(point):
-                    continue
-                inside = [other for other in residents
-                          if max(abs(point[0] - other.x),
-                                 abs(point[1] - other.y)) <=
-                          other.pull_clearance_radius]
-                squares = {(other.x, other.y) for other in inside}
-                if any(not senses(node, (other.x, other.y), point,
-                                  max(1, other.aggro_radius))
-                       for other in inside):
-                    # One within its radius that would not sense her there
-                    # (out of its Euclidean range or sight) may or may not
-                    # come: no plan can count it.
-                    continue
-                if (not 2 <= len(squares) <= FarmTask.PACK_CAST_MAX_PACK or
-                        any(other.ranged or caster_spawn(other) or
-                            immune_spawn(other) or
-                            other.max_hp <= 0 for other in inside)):
-                    continue
-                clearance = min((
-                    max(abs(point[0] - other.x), abs(point[1] - other.y)) -
-                    other.pull_clearance_radius
-                    for other in residents
-                    if (other.x, other.y) not in squares), default=99)
-                gap = min(max(abs(point[0] - x), abs(point[1] - y))
-                          for x, y in squares)
-                mobility = sum(
-                    walkable((point[0] + sx, point[1] + sy))
-                    for sx, sy in c.DIRECTION_DELTAS.values())
-                found[point] = ((-len(squares), min(gap, 2), clearance,
-                                 mobility, point), inside)
-            if not found:
-                return None
-            goal = max(found, key=lambda point: found[point][0])
-            members: dict[tuple[int, int], tuple[int, int, str, int]] = {}
-            for other in found[goal][1]:
-                previous = members.get((other.x, other.y))
-                if previous is None or other.max_hp > previous[3]:
-                    members[(other.x, other.y)] = (
-                        other.x, other.y,
-                        self.graph._semantic_name(other.named), other.max_hp)
-            return goal, tuple(sorted(members.values()))
-
-        for spawn in priorities:
-            if neutral_spawn(spawn):
-                points = (
-                    (spawn.x + 1, spawn.y), (spawn.x, spawn.y + 1),
-                    (spawn.x - 1, spawn.y), (spawn.x, spawn.y - 1),
-                    (spawn.x + 4, spawn.y), (spawn.x, spawn.y + 4),
-                    (spawn.x - 4, spawn.y), (spawn.x, spawn.y - 4),
-                )
-                patrol.extend(point for point in points if walkable(point))
-                continue
-
-            if not isolated_radius_pulls:
-                points = (
-                    (spawn.x + 1, spawn.y), (spawn.x, spawn.y + 1),
-                    (spawn.x - 1, spawn.y), (spawn.x, spawn.y - 1),
-                    (spawn.x + 4, spawn.y), (spawn.x, spawn.y + 4),
-                    (spawn.x - 4, spawn.y), (spawn.x, spawn.y - 4),
-                )
-                patrol.extend(point for point in points if walkable(point))
-                continue
-
-            # Search the entire Chebyshev perimeter. Edge spawns often have
-            # all four cardinal choices outside the map or behind authored
-            # fixtures even though a safe boundary square exists between
-            # them; limiting pulls to eight compass points can silently omit
-            # an otherwise farmable resident.
-            candidates = []
-            for point in perimeter(spawn):
-                if not walkable(point):
-                    continue
-                clearance = min((
-                    max(abs(point[0] - other.x),
-                        abs(point[1] - other.y)) -
-                    other.pull_clearance_radius
-                    for other in residents if other is not spawn
-                ), default=99)
-                if clearance <= 0:
-                    continue
-                mobility = sum(
-                    walkable((point[0] + sx, point[1] + sy))
-                    for sx, sy in c.DIRECTION_DELTAS.values())
-                candidates.append((clearance, mobility, point))
-            if not candidates:
-                unpulled.append(spawn)
-                continue
-            _, _, goal = max(candidates)
-            patrol.append(goal)
-            pull_squares[(spawn.x, spawn.y)] = goal
-            pull_avoidance[goal] = avoidance(goal)
-        # A spawn with no clear square is pulled with its neighbours from a
-        # storm group's square, when the build casts a cone; otherwise it
-        # is skipped as before. The farm pays for the group or passes it.
-        grouped: set[tuple[int, int]] = set()
-        for spawn in unpulled if storm_pulls else ():
-            if ((spawn.x, spawn.y) in pull_squares or
-                    (spawn.x, spawn.y) in grouped):
-                continue
-            found = storm_group(spawn)
-            if found is None:
-                continue
-            goal, members = found
-            if goal not in storm_groups:
-                patrol.append(goal)
-            storm_groups[goal] = members
-            pull_avoidance[goal] = avoidance(
-                goal, {(x, y) for x, y, _, _ in members})
-            for x, y, _, _ in members:
-                grouped.add((x, y))
-                pull_squares.setdefault((x, y), goal)
-        # Every resident kind's maximum health (the storm pull budget) and
-        # slowest arch speed (how long its chase lasts).
-        resident_hp: dict[str, int] = {}
-        resident_speed: dict[str, float] = {}
-        for spawn in residents if storm_pulls else ():
-            semantic = self.graph._semantic_name(spawn.named)
-            if semantic and spawn.max_hp > 0:
-                resident_hp[semantic] = max(
-                    resident_hp.get(semantic, 0), spawn.max_hp)
-            if semantic and spawn.speed > 0:
-                resident_speed[semantic] = min(
-                    resident_speed.get(semantic, spawn.speed), spawn.speed)
-        aggressive_detection_ranges: dict[str, int] = {}
-        if isolated_radius_pulls:
-            for spawn in priorities:
-                if neutral_spawn(spawn):
-                    continue
-                for identity in (spawn.named, *spawn.candidates):
-                    semantic = self.graph._semantic_name(identity)
-                    if semantic:
-                        aggressive_detection_ranges[semantic] = max(
-                            aggressive_detection_ranges.get(semantic, 0),
-                            spawn.aggro_radius)
-            # The lone-pull check measures every other resident by its own
-            # authored radius where one is known; the rest default to 4.
-            for spawn in residents:
-                if spawn in priorities or spawn.aggro_radius <= 0:
-                    continue
-                for identity in (spawn.named, *spawn.candidates):
-                    semantic = self.graph._semantic_name(identity)
-                    if semantic:
-                        aggressive_detection_ranges[semantic] = max(
-                            aggressive_detection_ranges.get(semantic, 0),
-                            spawn.aggro_radius)
+        plan = farm_spawn_plan(
+            self.graph, zone, target, build_spell=self._build_spell,
+            radius_pulls=self._analyzer_safety,
+            spot_aggressive=float(
+                (self.spot or {}).get("aggressive_spawns", 0) or 0) > 0)
+        aggressive = plan.aggressive
         # A fielded caster build fights with its spell, spells only (the
         # farm's Wizardry kite); the circuit's own training plan, and its
         # until level, stay as they were.
@@ -12630,24 +12703,11 @@ class FarmCircuitTask(BotTask):
             (self.combat_skill, self.combat_spell, self.combat_skill_until_level))
         farm = FarmTask(
             zone=zone, target=target, combat_skill=skill,
-            combat_spell=spell, patrol=patrol,
+            combat_spell=spell, patrol=plan.patrol,
             combat_skill_until_level=until,
             priority_spawns=[(spawn.x, spawn.y, spawn.named)
-                             for spawn in priorities],
-            neutral_targets=neutral_targets,
-            aggressive_detection_ranges=aggressive_detection_ranges,
-            pull_avoidance=pull_avoidance,
-            pull_squares=pull_squares,
-            # Every aggressive resident's spawn and the radius it acquires
-            # her within: the farm retreat keeps out of them (COMBAT.md,
-            # "Retreat tactics").
-            resident_spawns=[(spawn.x, spawn.y, spawn.pull_clearance_radius)
-                             for spawn in residents],
-            # A fielded cone caster's storm pulls (COMBAT.md, "Storm pull
-            # planner"): the residents' health and the storm groups.
-            resident_hp=resident_hp or None,
-            resident_speed=resident_speed or None,
-            storm_groups=storm_groups or None,
+                             for spawn in plan.priorities],
+            **plan.farm_kwargs(),
             allow_launchers=(
                 (not self._auto_combat_build and not bool(self.combat_spell)) or
                 self._build_name == "bow"))

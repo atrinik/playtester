@@ -554,9 +554,12 @@ class AutoplayTask(BotTask):
         await client.clear_actions()
         await client.set_combat(False)
         await client.clear_target()
+        # The kill fights with the build she fields: the circuit it replaces
+        # left it on the client (FarmCircuitTask._field_build).
         await self._set_child(client, "galann-revenge", QuestErrandTask(
             self.graph, POLICIES[self.GALANN_QUEST],
-            max_seconds=self._errand_seconds(client, "galann")))
+            max_seconds=self._errand_seconds(client, "galann"),
+            combat_build=str(getattr(client, "active_build", "") or "")))
 
     async def _start_mana_crystal_upgrade(
             self, client: AtrinikClient) -> None:
