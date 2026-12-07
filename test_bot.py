@@ -45218,6 +45218,41 @@ class BuildPerSpotTests(unittest.TestCase):
         circuit._choose_build(client)
         self.assertTrue(circuit._needs_learn_spell(client))
 
+    def test_identifying_waiting_gear_comes_before_spells(self):
+        # The owner's spending order: identify first. While unknown gear
+        # waits, a spell purchase also keeps the identify-all fee.
+        from .navigation import identify_smith, pending_identify_fee
+        client = self._client()
+        circuit = self._errand_circuit(client)
+        base = circuit._spending_reserve(client)
+        self.assertEqual(pending_identify_fee(client), 0)
+        client.state.place_item(Item(
+            402, item_type=c.TYPE_ARMOUR, quality=255, name="plate mail"), 7)
+        self.assertFalse(InventoryPolicy().identified(client.state.items[402]))
+        fee = identify_smith(client)[3]
+        self.assertEqual(pending_identify_fee(client), fee)
+        self.assertEqual(circuit._spending_reserve(client), base + fee)
+        # Enough for Firestorm above the old reserves, not above the fee too.
+        wallet = 50_000 + base + fee - 1
+        client.state.place_item(Item(400, item_type=c.TYPE_MONEY, quantity=wallet,
+                                     name="copper coins"), 7)
+        circuit._choose_build(client)
+        self.assertFalse(circuit._needs_learn_spell(client))
+        # One copper more and she buys it: the fee is held back, not spent.
+        client.state.items[400].quantity = wallet + 1
+        circuit._choose_build(client)
+        self.assertTrue(circuit._needs_learn_spell(client))
+        # Unknown gear stored at home holds the fee back the same way.
+        from . import storage
+        client.state.remove_item(402)
+        self.assertFalse(any(item.tag == 402 for item in client.state.inventory))
+        self.assertEqual(pending_identify_fee(client), 0)
+        storage.save(client, [{"name": "plate mail", "type": c.TYPE_ARMOUR,
+                               "quantity": 1, "weight": 40.0, "identified": False,
+                               "magical": False, "cursed": False, "sets": [],
+                               "at": 0.0}])
+        self.assertEqual(pending_identify_fee(client), fee)
+
     def test_spells_are_bought_only_from_true_surplus(self):
         client = self._client()
         circuit = self._errand_circuit(client)

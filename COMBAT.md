@@ -2726,7 +2726,12 @@ gap says so.
   spells skill is level M." and "X will cost you P. Is that okay?"
   (`Merchant.py` `SpellSeller`), and confirms only when she can cast it and
   pay it from true surplus (`_spending_reserve`: her cure reserve plus the
-  heal restock, recall and identify-all reserves). Short, she does not go:
+  heal restock, recall and identify-all reserves, and while unknown gear
+  or valuables wait the identify-all fee itself, `pending_identify_fee`:
+  the owner's order of 2026-12-07 is identify first; the same fee raises
+  her cash buffer, so sales sell her valuables to fund identifying first,
+  and the dashboard's "above her N reserves" includes it). Short, she does
+  not go:
   the dashboard shows "Get this build: need 5g for Firestorm from Dunowen"
   (and a `build-errand-funds` decision) until the owner drops gold on her.
   "You don't have enough money..." is handled the same way. The trip uses
