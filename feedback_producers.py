@@ -14,6 +14,15 @@ for ``feedback.note``:
   ``atrinik/classic``.
 - **Typos** in authored lock and sign text, from a small list of common
   slips. One ``clarity`` draft per source for ``atrinik/content``.
+
+Friction producers (owner request, 2026-12-07) report her own trouble to
+``atrinik/playtester``, from her own counts only:
+
+- **Strict errand with no route**: a strict-safety errand (bank, sale,
+  storage, identify) found no route to the same authored map
+  ``STRICT_REPEATS`` times in a UTC day. One ``bug`` draft per destination.
+- **Unanswered heal casts**: ``HEAL_REPEATS`` heals in a UTC day got no
+  answer from the server and were sent again. One ``bug`` draft.
 """
 
 from __future__ import annotations
@@ -63,8 +72,9 @@ def versions() -> dict[str, str]:
 
 def public_map(path: Any) -> str | None:
     """A map path a draft may name: an authored map path ("/..."), never a
-    player's unique map (``/players/``, an apartment) or anything else the
-    client was told."""
+    player's own map file (``/players/``) or anything else the client was
+    told. An apartment is named by its authored template path, which
+    carries no player."""
     path = str(path or "")
     if not path.startswith("/") or "/players/" in path or path.startswith("/players"):
         return None
@@ -293,4 +303,86 @@ def typo(row: dict[str, Any], *, names: Collection[str] = (), stats: dict[str, A
         },
         labels=("bug", "maps"), issue_type="Bug",
         occurrence=time.strftime("%Y-%m-%d", time.gmtime(at)),
+    )
+
+
+# Friction producers: her own trouble, for atrinik/playtester.
+STRICT_SUBJECT = "routing:strict-unroutable:"
+STRICT_CLAIM = "a strict-safety errand finds no route to its destination"
+STRICT_REPEATS = 10
+_STRICT_DESTINATION = re.compile(r"no route to (/\S+) avoiding every known hazard")
+
+
+def strict_destination(error: str) -> str | None:
+    """The authored destination of a strict trip's no-route error."""
+    match = _STRICT_DESTINATION.search(str(error or ""))
+    return public_map(match.group(1)) if match else None
+
+
+def strict_unroutable(errand: str, destination: str, failures: int, *,
+                      stats: dict[str, Any], at: float) -> Finding | None:
+    """A strict-safety errand that found no route to ``destination``
+    ``failures`` times today, once that is ``STRICT_REPEATS`` or more."""
+    where = public_map(destination)
+    if where is None or failures < STRICT_REPEATS or not errand:
+        return None
+    day = utc_day(at)
+    return Finding(
+        kind="bug", repo="atrinik/playtester", subject=STRICT_SUBJECT + where,
+        claim=STRICT_CLAIM,
+        title=f"Strict-safety errands find no route to {where}",
+        evidence={
+            "what": prose(
+                "Her strict-safety errands (bank, junk sale, apartment storage, "
+                "identify) route around every known hazard and give up when no "
+                "route remains. One kept failing for the same destination, so the "
+                "errand never ran: money stays unbanked, junk unsold, loot "
+                "unstored."),
+            "where": prose("Map ", name(where), "; the playtester's hazard sets "
+                           "(navigation.py ", name("_plan_strict"), ")."),
+            "versions": versions(),
+            # No count in the line: a day keeps one line however often
+            # the draft is updated (feedback.merge_evidence).
+            "tried": [prose(f"{day}: ", name(errand), " found no route "
+                            f"{STRICT_REPEATS} or more times.")],
+            "expected": prose(
+                "A strictly safe route, or the hazard sets relaxed where they "
+                "cannot hurt her, so the errand runs."),
+            "state": state_parts(stats),
+        },
+        labels=("bug",), issue_type="Bug", occurrence=day,
+    )
+
+
+HEAL_SUBJECT = "safety:heal-unanswered"
+HEAL_CLAIM = "her heal casts get no answer from the server and are sent again"
+HEAL_REPEATS = 5
+
+
+def heal_unanswered(heal: str, count: int, *, stats: dict[str, Any],
+                    at: float) -> Finding | None:
+    """``count`` heals today that got no answer from the server, once that
+    is ``HEAL_REPEATS`` or more. ``heal`` is the last one's authored spell
+    name, or "a heal item", never a shown name."""
+    if count < HEAL_REPEATS or not heal:
+        return None
+    day = utc_day(at)
+    return Finding(
+        kind="bug", repo="atrinik/playtester", subject=HEAL_SUBJECT, claim=HEAL_CLAIM,
+        title="Heal casts get no answer from the server",
+        evidence={
+            "what": prose(
+                "A heal she cast got no answer from the server (no heal, no "
+                "refusal) and was sent again. The server drops a cast without a "
+                "word while her action timer runs, so each one is a heal lost in "
+                "a fight."),
+            "where": prose("Her safety policy (tasks.py ", name("SafetyPolicy._heal"),
+                           "); the server's ", name("socket/request.c"), " FIRE check."),
+            "versions": versions(),
+            "tried": [prose(f"{day}: {HEAL_REPEATS} or more heals went unanswered "
+                            "(the last: ", name(heal), ").")],
+            "expected": prose("Every heal she sends lands or is refused with a word."),
+            "state": state_parts(stats),
+        },
+        labels=("bug",), issue_type="Bug", occurrence=f"{day}",
     )

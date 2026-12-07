@@ -2043,6 +2043,11 @@ class SafetyPolicy:
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("heal-unconfirmed", f"via {name}")
+        noter = getattr(client, "note_heal_unanswered", None)
+        if callable(noter):
+            # A spell's name is authored; an item's shown name may not be.
+            spell = item is not None and pending[3] == c.TYPE_SPELL
+            noter(name if spell else "a heal item")
 
     async def _restore_heal_combat(self, client: AtrinikClient) -> None:
         """Turn combat back on if a heal turned it off for her action timer.
