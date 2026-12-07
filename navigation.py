@@ -14011,10 +14011,14 @@ class FarmCircuitTask(BotTask):
     def _strict_trip_refused(self, client: AtrinikClient, what: str,
                              error: str) -> None:
         """A strict town trip found no strictly safe route: on the
-        cure-funding farm, go home for it (send_cure_funding_farm_home)."""
+        cure-funding farm, go home for it (send_cure_funding_farm_home), and
+        count it for her feedback (note_strict_unroutable)."""
         if (self.failure_backoff(error, 0.0) ==
                 self.STRICT_ROUTE_RETRY_SECONDS):
             send_cure_funding_farm_home(client, f"{what}: {error}")
+            noter = getattr(client, "note_strict_unroutable", None)
+            if callable(noter):
+                noter(what, error)
 
     @classmethod
     def failure_backoff(cls, error: str, default: float) -> float:

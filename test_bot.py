@@ -38737,6 +38737,46 @@ class FeedbackClientTests(unittest.TestCase):
                          [("door:/test/hall:5,4", 1), ("formula:book_exp_mod", 1),
                           ("sign:/test/hall:7,7", 1)])
 
+    def test_her_own_friction_becomes_playtester_drafts(self):
+        from . import feedback_producers
+        client = self.client()
+        error = ("no route to /shattered_islands/world_0_67 avoiding every known "
+                 "hazard: no component route from /shattered_islands/world_11_4 "
+                 "(11, 9) to /shattered_islands/world_0_67 [(19, 15)]")
+        # Below the threshold nothing is drafted.
+        for _ in range(feedback_producers.STRICT_REPEATS - 1):
+            client.note_strict_unroutable("bank deposit", error)
+        for _ in range(feedback_producers.HEAL_REPEATS - 1):
+            client.note_heal_unanswered("minor healing")
+        self.assertEqual(self.drafts(client), [])
+        client.note_strict_unroutable("bank deposit", error)
+        client.note_heal_unanswered("minor healing")
+        # A player's own map never names a draft.
+        for _ in range(feedback_producers.STRICT_REPEATS):
+            client.note_strict_unroutable(
+                "apartment storage", "no route to /players/sera/home avoiding "
+                "every known hazard: none")
+        drafts = {item["subject"]: item for item in self.drafts(client)}
+        self.assertEqual(set(drafts), {
+            "routing:strict-unroutable:/shattered_islands/world_0_67",
+            "safety:heal-unanswered"})
+        strict = drafts["routing:strict-unroutable:/shattered_islands/world_0_67"]
+        self.assertEqual((strict["repo"], strict["kind"]), ("atrinik/playtester", "bug"))
+        self.assertIn("`bank deposit` found no route 10 times", strict["body_md"])
+        heal = drafts["safety:heal-unanswered"]
+        self.assertIn("`minor healing` went unanswered 5 times", heal["body_md"])
+        for item in drafts.values():
+            text = (item["title"] + item["body_md"]).casefold()
+            for private in ("seraacct", "hunter2", "127.0.0.1", "sera"):
+                self.assertNotRegex(text, rf"(?<!\w){private}(?!\w)")
+        # More of the same today updates the draft at every fifth threshold,
+        # adding no occurrence.
+        for _ in range(feedback_producers.HEAL_REPEATS * 5 - feedback_producers.HEAL_REPEATS):
+            client.note_heal_unanswered("minor healing")
+        heal = {item["subject"]: item for item in self.drafts(client)}["safety:heal-unanswered"]
+        self.assertIn("went unanswered 25 times", heal["body_md"])
+        self.assertEqual(heal["occurrences"], 1)
+
     def test_her_carried_cape_plus_two_becomes_one_draft(self):
         client = self.client()
         from .equipment import BaseStats, base_to_json

@@ -708,7 +708,14 @@ GitHub App; see "Approval and filing" below.
   magic-mouth text, one draft a source for `atrinik/content`. They read
   only her stored observations, her own stats and skills and her own gear,
   never chat; the typo producer also reads the stored lock and sign texts
-  once a login.
+  once a login. Two friction producers report her own trouble as `bug`
+  drafts for `atrinik/playtester`, from her own counts in a UTC day: a
+  strict-safety errand (bank, junk sale, apartment storage, identify)
+  that found no route to the same authored map 10 times
+  (`strict_unroutable`; a player's own map is never named), and 5 heals
+  the server never answered (`heal_unanswered`; a spell by its authored
+  name, an item only as "a heal item"). A draft is updated at the
+  threshold and every five times it after; a day counts once.
 - **Deduplication.** Each draft has a fingerprint, the sha256 of its kind,
   repository, subject and claim, shown as `pt-` and 12 hex digits. The same
   fingerprint never makes a second draft, across restarts too; a new

@@ -419,6 +419,9 @@ class AtrinikClient:
         # already noted in this process, so a repeat costs no write, and
         # other names drafts must never contain (the operator character).
         self._feedback_noted: set[tuple[str, str, str]] = set()
+        # Friction counts for the playtester's own drafts, per UTC day
+        # (note_strict_unroutable, note_heal_unanswered).
+        self._friction_counts: dict[tuple[str, ...], int] = {}
         self.feedback_private_names: set[str] = set()
         # Chat senders her memory keeps, read once a login and extended by
         # each new sender (_log_chat); None until first needed.
@@ -2568,6 +2571,56 @@ class AtrinikClient:
             self._feedback_noted.add(key)
             if len(self._feedback_noted) > 10_000:
                 self._feedback_noted.clear()
+
+    def _count_friction(self, key: tuple[str, ...], threshold: int) -> int | None:
+        """Count one occurrence of ``key`` today; the count when a draft is
+        due (at ``threshold``, then every five times it), else None."""
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        counts = self._friction_counts
+        if len(counts) > 1000:
+            counts.clear()
+        full = (day, *key)
+        counts[full] = counts.get(full, 0) + 1
+        count = counts[full]
+        if count == threshold or (count > threshold and count % (threshold * 5) == 0):
+            return count
+        return None
+
+    def note_strict_unroutable(self, errand: str, error: str) -> None:
+        """A strict-safety errand found no route (FarmCircuitTask
+        _strict_trip_refused): a playtester draft once it keeps failing for
+        the same destination. Never fails play."""
+        try:
+            destination = feedback_producers.strict_destination(error)
+            if destination is None:
+                return
+            count = self._count_friction(("strict", errand, destination),
+                                         feedback_producers.STRICT_REPEATS)
+            if count is None:
+                return
+            found = feedback_producers.strict_unroutable(
+                errand, destination, count, stats=self.state.stats, at=time.time())
+        except Exception:
+            log.exception("strict-route feedback producer failed")
+            return
+        if found is not None:
+            self._note_feedback([found], str(count))
+
+    def note_heal_unanswered(self, heal: str) -> None:
+        """A heal got no answer from the server (SafetyPolicy._settle_heal):
+        a playtester draft once it keeps happening. ``heal`` is an authored
+        spell name or a generic family. Never fails play."""
+        try:
+            count = self._count_friction(("heal",), feedback_producers.HEAL_REPEATS)
+            if count is None:
+                return
+            found = feedback_producers.heal_unanswered(
+                heal, count, stats=self.state.stats, at=time.time())
+        except Exception:
+            log.exception("heal feedback producer failed")
+            return
+        if found is not None:
+            self._note_feedback([found], str(count))
 
     def _players_present(self) -> int:
         try:
