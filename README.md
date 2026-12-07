@@ -518,8 +518,9 @@ consumables. The rest goes to her apartment chest, and some is sold:
   she deposited is not taken back out that session until why it went
   home changes (identified under a new name, or a level requirement she
   now meets). God-given refusals include "First remove all god-given
-  items from this container!". A junk sale waits for 8 items, a cure shortfall or 85% of her
-  limit. The dashboard, CLI and mana-crystal chest visits update the
+  items from this container!". A junk sale waits for 8 items, a cure
+  shortfall or 65% of her limit, the same encumbrance line, and stock
+  taken out of the chest for a sale stops there too. The dashboard, CLI and mana-crystal chest visits update the
   index too, without set labels (the circuit's next visit adds them).
 - **Containers.** The key ring stays. A bag of holding is known by its "of
   ... holding" title or its examine ("It decreases the weight of items
@@ -544,10 +545,23 @@ consumables. The rest goes to her apartment chest, and some is sold:
   needs it (above 50%), before the 65% storage trigger, since the bag is
   what keeps her below it. Other containers go home; a duplicate plain
   container (same name, empty weight) is sold.
-- **Sold.** The worst duplicates (gear the equip loop would never wear
-  that is no build's best), cursed or damned potions, spare recall wands
+- **Locks.** Her protector locks only what she must never lose (owner
+  decision, 2026-12-07): quest items, keys, talismans, artifacts, unread
+  spellbooks, her mana crystal, and an unknown item until it is
+  identified. Worn gear needs no lock (no sale or deposit takes it), and
+  spare gear and valuables stay unlocked, for the chest or a sale; her
+  older locks on them come off on the next upkeep pass.
+- **Sold.** Spare gear no build of hers uses: identified, not the best of
+  any build counting what her chest holds (by its index), and inferior
+  to what she wears under every style she can field, magical and quality
+  pieces included (owner decision, 2026-12-07); a storage visit also
+  takes up to 8 such pieces back out of the chest for the sale, so the
+  chest keeps room for what has a later use. Gear above her level,
+  cursed gear and named rarities (artifact, unique, exceptional, quest,
+  key, talisman) stay. Also cursed or damned potions, spare recall wands
   known to be empty, identified books and worthless-plus items. Never a
-  ring, an amulet, anything unidentified, or the best item of any build.
+  ring, an amulet (ring mail is armour), anything unidentified, or the
+  best item of any build.
   Consumables she never uses go too (`tasks.dead_weight_consumables`):
   temporary stat and resistance potions, firestorm, freezing and icestorm
   potions and dusts, and wands, rods and scrolls of a damage spell below
@@ -566,8 +580,8 @@ consumables. The rest goes to her apartment chest, and some is sold:
   and only until the buffer is met; the rest stay (none goes into her
   bag meanwhile). On the cure-funding farm they send her to the shop
   alone only once 8 stacks wait; else they go with other junk or at her
-  break home. A lock her protector placed (a single preserved jewel,
-  pearl or nugget) is undone for the sale. Never a
+  break home. Her protector no longer locks a single jewel, pearl or
+  nugget, and undoes an older lock of its own first. Never a
   magical gem, one in a bag, a named one (a capital letter or a
   possessive: the Clearhaven emerald, Silmedsen's potion bottle), an
   item locked where her protector would not lock it, or one a quest asks

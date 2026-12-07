@@ -47,7 +47,7 @@ from . import route_shadow
 from . import route_variety
 from . import storage
 from . import unlocks
-from .equipment import WEIGHT_UNWORN, abandon_gear_examine, gear_style
+from .equipment import ENCUMBRANCE_START, WEIGHT_UNWORN, abandon_gear_examine, gear_style
 from .observations import WHITE as WHITE_NAME, is_player, plain
 from .route_blocks import NO_WALLS, OwnerWalls
 from .route_costs import drain
@@ -13281,7 +13281,7 @@ class FarmCircuitTask(BotTask):
     STORE_BATCH = 8
     # ... or once she carries this share of her limit, where encumbrance
     # starts to slow her.
-    STORE_WEIGHT = 0.65
+    STORE_WEIGHT = ENCUMBRANCE_START
     # After a completed storage visit, the next waits this long.
     STORAGE_VISIT_SECONDS = 1800.0
 
@@ -13498,7 +13498,8 @@ class FarmCircuitTask(BotTask):
         carries none, and, while she is below her cash buffer (_cash_short),
         up to STORE_BATCH consumables she never uses
         (tasks.dead_weight_consumables), for the next junk sale: an earlier
-        swap trip stored her weak area wands. On a build change's swap
+        swap trip stored her weak area wands; and spare gear no build of
+        hers uses, for the same sale. On a build change's swap
         trip, items deposited earlier this session may come back too: the
         build that put them away no longer applies."""
         state = client.state
@@ -13530,6 +13531,12 @@ class FarmCircuitTask(BotTask):
             dead = dead_weight_consumables(
                 client, [item for item in contents if item.tag in chest])
             wants.update(item.tag for item in dead[:self.STORE_BATCH])
+        # Spare gear no build of hers uses (_surplus_equipment, judged with
+        # the open chest) comes out for the next junk sale, STORE_BATCH a
+        # visit: the chest keeps only what has a later use, so it has room.
+        spare = self._surplus_equipment(
+            client, [item for item in contents if item.tag in chest], extra=contents)
+        wants.update(item.tag for item in spare[:self.STORE_BATCH])
         return wants
 
     # Applies the unready sequence (open, then close) may take in all,
@@ -13860,8 +13867,10 @@ class FarmCircuitTask(BotTask):
     # failed; after a productive one the follow-up sale decides.
     CURE_FUNDING_RETRY_SECONDS = 6 * 3600.0
     # Stop taking stock out of the chest at this share of the weight limit:
-    # an overloaded character is slow and easy to kill.
-    STOCK_RETRIEVAL_WEIGHT = 0.80
+    # the server's encumbrance start (equipment.ENCUMBRANCE_START), past
+    # which she walks slower; an overloaded character is slow and easy to
+    # kill.
+    STOCK_RETRIEVAL_WEIGHT = ENCUMBRANCE_START
 
     def _cure_shortfall(self, client: AtrinikClient) -> bool:
         """Depleted enough to need the priest, but unable to pay him."""
@@ -13942,11 +13951,39 @@ class FarmCircuitTask(BotTask):
             sell_tags=frozenset(sell_tags), keep_tags=frozenset(keep_tags))
 
     def _sale_policy(self, client: AtrinikClient) -> JunkPolicy:
-        """The junk sale's policy: the worst duplicates (_surplus_equipment),
-        what _sell_tags names, and never the best item of any build."""
-        best = storage.set_tags(self._owned_sets(client))
-        return self._junk_policy((item.tag for item in self._surplus_equipment(client)),
-                                 sell_tags=self._sell_tags(client), keep_tags=best)
+        """The junk sale's policy: spare gear no build of hers would use
+        (_surplus_equipment), what _sell_tags names, and never the best item
+        of any build, counting what her chest holds (_best_tags). A spare
+        magical or quality piece is sold too (owner decision, 2026-12-07:
+        what she does not use goes home for later use or is sold), so it
+        joins sell_tags, which JunkPolicy sells although preserve() keeps."""
+        surplus = self._surplus_equipment(client)
+        policy = InventoryPolicy()
+        valuable = {item.tag for item in surplus if policy.preserve(item)}
+        return self._junk_policy((item.tag for item in surplus),
+                                 sell_tags=self._sell_tags(client) | valuable,
+                                 keep_tags=self._best_tags(client))
+
+    def _stored_gear(self, client: AtrinikClient) -> list[Item]:
+        """Stand-ins for the gear her chest holds, as her index knows it
+        (identified, uncursed): negative tags, scored by name and quality
+        like a build change's swap (_plan_swap)."""
+        policy = InventoryPolicy()
+        return [Item(-(index + 1), item_type=row["type"], name=row["name"],
+                     weight=row["weight"], quality=row.get("quality", 80),
+                     condition=row.get("condition", 80),
+                     flags=c.ITEM_MAGICAL if row.get("magical") else 0)
+                for index, row in enumerate(storage.stored(client.state))
+                if row["identified"] and not row["cursed"] and
+                row["type"] in policy.equipment_types]
+
+    def _best_tags(self, client: AtrinikClient, extra: Iterable[Item] = ()) -> set[int]:
+        """Each build's best set from what she carries and what her chest
+        holds: ``extra`` (the chest's contents while it is open), else her
+        index's stand-ins (_stored_gear). A carried piece a stored one
+        outranks is a spare, so storage never keeps two of a build's slot."""
+        extra = list(extra)
+        return storage.set_tags(self._owned_sets(client, extra or self._stored_gear(client)))
 
     @staticmethod
     def _fieldable_styles(client: AtrinikClient) -> list[str]:
@@ -13962,10 +13999,21 @@ class FarmCircuitTask(BotTask):
             styles.append("bow")
         return styles
 
-    def _surplus_equipment(self, client: AtrinikClient) -> list[Item]:
-        """Return identified gear proven inferior to every occupied slot
-        under every style she can field (_fieldable_styles), so a spare
-        caster or bow piece is kept while she fights melee."""
+    # Never sold as spare gear, whatever it scores: named rarities.
+    SURPLUS_KEEP_WORDS = ("quest", "key", "talisman", "artifact", "unique",
+                          "exceptional", "spellbook", "formula", "recipe")
+
+    def _surplus_equipment(self, client: AtrinikClient, items: Iterable[Item] | None = None,
+                           extra: Iterable[Item] = ()) -> list[Item]:
+        """Return identified gear of ``items`` (default: what she carries)
+        that no build of hers uses: not the best of any build, counting her
+        chest (_best_tags, with ``extra`` the open chest's contents), and
+        inferior to every occupied slot under every style she can field
+        (_fieldable_styles), so a spare caster or bow piece that is a build's
+        best is kept while she fights melee. Magical and quality pieces
+        count too (owner decision, 2026-12-07); rings and amulets (never
+        sold), gear above her level (kept for later), cursed gear and named
+        rarities (SURPLUS_KEEP_WORDS) never do."""
         policy = InventoryPolicy()
         scorers = []
         # Her current build's style always counts (a fresh archer's bow).
@@ -13986,19 +14034,19 @@ class FarmCircuitTask(BotTask):
         }
 
         # The best of some build is kept for that build's set, never sold.
-        best = storage.set_tags(self._owned_sets(client))
+        best = self._best_tags(client, extra)
 
         surplus = []
-        for item in client.state.inventory:
+        for item in (client.state.inventory if items is None else items):
             if (item.item_type not in policy.equipment_types or
+                    item.item_type in (c.TYPE_RING, c.TYPE_AMULET) or
                     not policy.identified(item) or
                     item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID |
-                                  c.ITEM_CURSED | c.ITEM_DAMNED |
-                                  c.ITEM_MAGICAL) or
-                    item.required_level > level or item.quality >= 90 or
+                                  c.ITEM_CURSED | c.ITEM_DAMNED) or
+                    item.required_level > level or
                     item.tag in best or
                     any(word in item.name.casefold()
-                        for word in policy.reserve_words)):
+                        for word in self.SURPLUS_KEEP_WORDS)):
                 continue
             slots = policy.equipment_slots.get(item.item_type, ())
             current = [equipped[tag]
@@ -14044,10 +14092,11 @@ class FarmCircuitTask(BotTask):
             if (all(item.tag in funding for item in junk) and
                     len(junk) < self.STORE_BATCH):
                 return False
+        # Past STORE_WEIGHT she walks slower (the server's encumbrance):
+        # what she would sell goes before it slows her further.
         return bool(junk) and (
             self._cure_shortfall(client) or len(junk) >= self.STORE_BATCH or
-            InventoryPolicy().weight_ratio(client) >=
-            self.ROUTINE_TOWN_TRIP_WEIGHT)
+            InventoryPolicy().weight_ratio(client) >= self.STORE_WEIGHT)
 
     def _new_junk_sale(self, client: AtrinikClient) -> NavigateThenTask:
         task = NavigateThenTask(
