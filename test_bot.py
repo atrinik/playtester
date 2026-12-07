@@ -45175,6 +45175,20 @@ class BuildPerSpotTests(unittest.TestCase):
                                      name="copper coins"), 7)
         circuit._choose_build(client)
         self.assertFalse(circuit._needs_learn_spell(client))
+        # One copper more and she buys it: the fee is held back, not spent.
+        client.state.items[400].quantity = wallet + 1
+        circuit._choose_build(client)
+        self.assertTrue(circuit._needs_learn_spell(client))
+        # Unknown gear stored at home holds the fee back the same way.
+        from . import storage
+        client.state.remove_item(402)
+        self.assertFalse(any(item.tag == 402 for item in client.state.inventory))
+        self.assertEqual(pending_identify_fee(client), 0)
+        storage.save(client, [{"name": "plate mail", "type": c.TYPE_ARMOUR,
+                               "quantity": 1, "weight": 40.0, "identified": False,
+                               "magical": False, "cursed": False, "sets": [],
+                               "at": 0.0}])
+        self.assertEqual(pending_identify_fee(client), fee)
 
     def test_spells_are_bought_only_from_true_surplus(self):
         client = self._client()

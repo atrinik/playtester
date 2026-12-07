@@ -8581,7 +8581,9 @@ def pending_identify_fee(client: AtrinikClient) -> int:
     unknown gear waits, carried or stored at her apartment, or unknown
     valuables are worth more identified than the fee; else 0. Identifying
     comes before her other spending (the owner's order: identify, then a
-    bigger apartment, then spells): it decides what she sells and keeps."""
+    bigger apartment, then spells): it decides what she sells and keeps.
+    Stored rows count without the identify fetch's retry gate: the fee is
+    only held back, never spent, while identifying waits."""
     _, _, _, cost = identify_smith(client)
     if unidentified_gear(client) or storage.stored_unidentified(
             client.state, identify_gear_types()):
@@ -13605,8 +13607,10 @@ class FarmCircuitTask(BotTask):
 
     def _cash_buffer(self, client: AtrinikClient) -> int:
         """The money her valuables are sold for (owner request,
-        2026-12-06): her spending reserve (the depletion cure and her
-        errands' reserves), the recall she was last quoted while none of
+        2026-12-06): her spending reserve (the depletion cure, her
+        errands' reserves and, while unknown items wait, the identify-all
+        fee: identifying is what she sells valuables for first), the
+        recall she was last quoted while none of
         hers works (spell_goal_reserve), and, while she saves for it, the
         price of her spell goal (_spell_goal)."""
         goal = self._spell_goal(client)
