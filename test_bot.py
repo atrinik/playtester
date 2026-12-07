@@ -38762,20 +38762,32 @@ class FeedbackClientTests(unittest.TestCase):
             "safety:heal-unanswered"})
         strict = drafts["routing:strict-unroutable:/shattered_islands/world_0_67"]
         self.assertEqual((strict["repo"], strict["kind"]), ("atrinik/playtester", "bug"))
-        self.assertIn("`bank deposit` found no route 10 times", strict["body_md"])
+        self.assertIn("`bank deposit` found no route 10 or more times", strict["body_md"])
         heal = drafts["safety:heal-unanswered"]
-        self.assertIn("`minor healing` went unanswered 5 times", heal["body_md"])
+        self.assertIn("5 or more heals went unanswered (the last: `minor healing`)",
+                      heal["body_md"])
         for item in drafts.values():
             text = (item["title"] + item["body_md"]).casefold()
             for private in ("seraacct", "hunter2", "127.0.0.1", "sera"):
                 self.assertNotRegex(text, rf"(?<!\w){private}(?!\w)")
         # More of the same today updates the draft at every fifth threshold,
-        # adding no occurrence.
+        # adding no occurrence and no second line for the day; another
+        # errand to the same map the same day is the same occurrence.
         for _ in range(feedback_producers.HEAL_REPEATS * 5 - feedback_producers.HEAL_REPEATS):
             client.note_heal_unanswered("minor healing")
-        heal = {item["subject"]: item for item in self.drafts(client)}["safety:heal-unanswered"]
-        self.assertIn("went unanswered 25 times", heal["body_md"])
+        for _ in range(feedback_producers.STRICT_REPEATS):
+            client.note_strict_unroutable("junk sale", error)
+        drafts = {item["subject"]: item for item in self.drafts(client)}
+        heal = drafts["safety:heal-unanswered"]
         self.assertEqual(heal["occurrences"], 1)
+        self.assertEqual(heal["body_md"].count("heals went unanswered"), 1)
+        strict = drafts["routing:strict-unroutable:/shattered_islands/world_0_67"]
+        self.assertEqual(strict["occurrences"], 1)
+        # A destination that is itself a hazard names no route: no count.
+        for _ in range(feedback_producers.STRICT_REPEATS):
+            client.note_strict_unroutable(
+                "bank deposit", "/shattered_islands/world_9_9 is itself a known hazard")
+        self.assertEqual(len(self.drafts(client)), 2)
 
     def test_her_carried_cape_plus_two_becomes_one_draft(self):
         client = self.client()

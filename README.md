@@ -712,10 +712,12 @@ GitHub App; see "Approval and filing" below.
   drafts for `atrinik/playtester`, from her own counts in a UTC day: a
   strict-safety errand (bank, junk sale, apartment storage, identify)
   that found no route to the same authored map 10 times
-  (`strict_unroutable`; a player's own map is never named), and 5 heals
-  the server never answered (`heal_unanswered`; a spell by its authored
-  name, an item only as "a heal item"). A draft is updated at the
-  threshold and every five times it after; a day counts once.
+  (`strict_unroutable`; only authored map paths, never a player's own
+  map file, an apartment by its template path), and 5 heals the server
+  never answered (`heal_unanswered`; the last one named by its authored
+  spell name, an item only as "a heal item"). A draft is updated at the
+  threshold and every five times it after; a day counts once and keeps
+  one line.
 - **Deduplication.** Each draft has a fingerprint, the sha256 of its kind,
   repository, subject and claim, shown as `pt-` and 12 hex digits. The same
   fingerprint never makes a second draft, across restarts too; a new

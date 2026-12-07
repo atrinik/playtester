@@ -72,8 +72,9 @@ def versions() -> dict[str, str]:
 
 def public_map(path: Any) -> str | None:
     """A map path a draft may name: an authored map path ("/..."), never a
-    player's unique map (``/players/``, an apartment) or anything else the
-    client was told."""
+    player's own map file (``/players/``) or anything else the client was
+    told. An apartment is named by its authored template path, which
+    carries no player."""
     path = str(path or "")
     if not path.startswith("/") or "/players/" in path or path.startswith("/players"):
         return None
@@ -340,14 +341,16 @@ def strict_unroutable(errand: str, destination: str, failures: int, *,
             "where": prose("Map ", name(where), "; the playtester's hazard sets "
                            "(navigation.py ", name("_plan_strict"), ")."),
             "versions": versions(),
-            "tried": [prose(f"{day}: ", name(errand), f" found no route "
-                            f"{failures} times.")],
+            # No count in the line: a day keeps one line however often
+            # the draft is updated (feedback.merge_evidence).
+            "tried": [prose(f"{day}: ", name(errand), " found no route "
+                            f"{STRICT_REPEATS} or more times.")],
             "expected": prose(
                 "A strictly safe route, or the hazard sets relaxed where they "
                 "cannot hurt her, so the errand runs."),
             "state": state_parts(stats),
         },
-        labels=("bug",), issue_type="Bug", occurrence=f"{day}|{errand}",
+        labels=("bug",), issue_type="Bug", occurrence=day,
     )
 
 
@@ -359,8 +362,8 @@ HEAL_REPEATS = 5
 def heal_unanswered(heal: str, count: int, *, stats: dict[str, Any],
                     at: float) -> Finding | None:
     """``count`` heals today that got no answer from the server, once that
-    is ``HEAL_REPEATS`` or more. ``heal`` is the authored spell or item
-    family (a minor healing spell, a rod), never a shown name."""
+    is ``HEAL_REPEATS`` or more. ``heal`` is the last one's authored spell
+    name, or "a heal item", never a shown name."""
     if count < HEAL_REPEATS or not heal:
         return None
     day = utc_day(at)
@@ -376,7 +379,8 @@ def heal_unanswered(heal: str, count: int, *, stats: dict[str, Any],
             "where": prose("Her safety policy (tasks.py ", name("SafetyPolicy._heal"),
                            "); the server's ", name("socket/request.c"), " FIRE check."),
             "versions": versions(),
-            "tried": [prose(f"{day}: ", name(heal), f" went unanswered {count} times.")],
+            "tried": [prose(f"{day}: {HEAL_REPEATS} or more heals went unanswered "
+                            "(the last: ", name(heal), ").")],
             "expected": prose("Every heal she sends lands or is refused with a word."),
             "state": state_parts(stats),
         },

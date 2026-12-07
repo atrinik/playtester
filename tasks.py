@@ -2033,7 +2033,7 @@ class SafetyPolicy:
         noter = getattr(client, "note_heal_unanswered", None)
         if callable(noter):
             # A spell's name is authored; an item's shown name may not be.
-            spell = item is not None and item.item_type == c.TYPE_SPELL
+            spell = item is not None and pending[3] == c.TYPE_SPELL
             noter(name if spell else "a heal item")
 
     async def _restore_heal_combat(self, client: AtrinikClient) -> None:
