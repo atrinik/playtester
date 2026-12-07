@@ -43424,6 +43424,28 @@ class InventoryStorageTests(unittest.TestCase):
         # A trip for stored things goes to the chest holding them.
         self.assertEqual(circuit._spot_holding(client, lambda row: True), second)
 
+        # A dashboard or CLI visit indexes the chest she stands on.
+        client.state.map.world_x, client.state.map.world_y = second
+        client.state.inventories[chest.tag] = []
+        storage.plain_indexer().observe(client, chest)
+        self.assertEqual(storage.stored(client.state), [])
+
+        # Her stored bag of holding, while she needs it, draws the routine
+        # visit to the chest holding it, even with the first one open.
+        circuit._full_spots.clear()
+        bag = Item(55, item_type=c.TYPE_CONTAINER, name="bag of holding")
+        with patch.object(storage, "bag_factor", return_value=0.5):
+            storage.save(client, [storage.entry(bag, spot=second)])
+        with patch.object(FarmCircuitTask, "_bag_fetch_due", return_value=True):
+            trip = circuit._new_apartment_storage(client)
+        self.assertEqual(trip.storage_spot, second)
+        # A full chest she took things out of has room again.
+        circuit._full_spots[second] = circuit.clock() + 3600
+        trip.task.indexer.retrieval_sent(bag)
+        circuit._storage = refused(trip)
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertNotIn(second, circuit._full_spots)
+
     def test_the_best_set_per_build_is_kept_and_never_sold(self):
         from . import storage
         client = self._client()

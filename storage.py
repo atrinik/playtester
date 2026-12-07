@@ -386,21 +386,34 @@ class ChestIndexer:
 
     def __init__(self, labeler: Callable[[Any, list[Item]], dict[int, list[str]]],
                  identified: Callable[[Item], bool],
-                 spot: tuple[int, int] = LEGACY_SPOT):
+                 spot: tuple[int, int] | None = None):
         self.labeler = labeler
         self.identified = identified
         # The square of the container this visit uses: its rows are the
-        # ones replaced, the other containers' rows are kept.
-        self.spot = (int(spot[0]), int(spot[1]))
+        # ones replaced, the other containers' rows are kept. None: the
+        # square she stands on (a dashboard or CLI visit opens the chest
+        # underfoot, wherever she is).
+        self.spot = (int(spot[0]), int(spot[1])) if spot is not None else None
+        # Whether this visit asked to take anything out (it has room
+        # again).
+        self.took = False
         self._signature: tuple | None = None
         self._deposits: dict[int, Item] = {}
         self._retrievals: dict[int, Item] = {}
+
+    def _spot(self, state: Any) -> tuple[int, int]:
+        if self.spot is not None:
+            return self.spot
+        where = getattr(state, "map", None)
+        return (int(getattr(where, "world_x", 0) or 0),
+                int(getattr(where, "world_y", 0) or 0))
 
     def deposit_sent(self, item: Item) -> None:
         self._deposits.setdefault(item.tag, item)
 
     def retrieval_sent(self, item: Item) -> None:
         self._retrievals.setdefault(item.tag, item)
+        self.took = True
 
     def observe(self, client: Any, container: Item) -> None:
         state = client.state
@@ -409,6 +422,7 @@ class ChestIndexer:
             # may name any container).
             return
         carried = {item.tag for item in state.inventory}
+        spot = self._spot(state)
         contents = state.inventories.get(container.tag)
         if contents is not None:
             items = [item for tag in contents
@@ -417,13 +431,13 @@ class ChestIndexer:
             if signature != self._signature:
                 self._signature = signature
                 labels = self.labeler(client, items)
-                others = [row for row in stored(state) if row_spot(row) != self.spot]
+                others = [row for row in stored(state) if row_spot(row) != spot]
                 save(client, others + [
                     entry(item, labels.get(item.tag, ()),
-                          identified=self.identified(item), spot=self.spot)
+                          identified=self.identified(item), spot=spot)
                     for item in items])
                 self._log(client, f"{len(items)} item(s) in the chest at "
-                          f"{self.spot[0]},{self.spot[1]}")
+                          f"{spot[0]},{spot[1]}")
             # The contents are the truth: nothing to count by hand.
             self._deposits.clear()
             self._retrievals.clear()
@@ -433,14 +447,14 @@ class ChestIndexer:
             labels = self.labeler(client, moved_in)
             note_deposited(client, [entry(item, labels.get(item.tag, ()),
                                           identified=self.identified(item),
-                                          spot=self.spot)
+                                          spot=spot)
                                     for item in moved_in])
             for item in moved_in:
                 self._deposits.pop(item.tag, None)
             self._log(client, "stored " + ", ".join(item.name for item in moved_in[:5]))
         taken = [item for tag, item in self._retrievals.items() if tag in carried]
         if taken:
-            note_retrieved(client, taken, self.spot)
+            note_retrieved(client, taken, spot)
             for item in taken:
                 self._retrievals.pop(item.tag, None)
             self._log(client, "took " + ", ".join(item.name for item in taken[:5]))

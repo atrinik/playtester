@@ -516,8 +516,13 @@ consumables. The rest goes to her apartment chests, and some is sold:
   chest at 1,3, then the 125 kg one by the bed at 4,3. Storage fills the
   first one not known to be full; when one answers full she goes to the
   next at once, and only when every chest is full does storage back off
-  for 6 hours. A trip for something stored (an identify fetch, a build
-  swap) goes to the chest whose rows hold the most of it.
+  for 6 hours; taking things out of a chest clears its full mark. A
+  visit opens one chest and takes out only what that chest holds: a
+  routine visit goes to the chest holding her stored bag of holding while
+  she needs it, else the one holding most of her active build's stored
+  set (when it is not full), and a trip for something stored (an identify
+  fetch, a build swap) goes to the chest whose rows hold the most of it.
+  A dashboard or CLI chest visit indexes the chest she stands on.
 - **Trips.** A storage trip leaves at once for a valuable, else once 8
   items wait or she carries 65% of her weight limit (where encumbrance
   slows her), at most once per 30 minutes. An item the chest refuses

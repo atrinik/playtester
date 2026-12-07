@@ -13126,6 +13126,27 @@ class FarmCircuitTask(BotTask):
         """The first chest not known to be full, else the first."""
         return self._open_spot() or self.APARTMENT_CHESTS[0]
 
+    def _visit_spot(self, client: AtrinikClient) -> tuple[int, int]:
+        """The chest a routine storage visit goes to: the one holding her
+        stored bag of holding while she needs it, else the one holding
+        most of her active build's stored set, else _storage_spot. A visit
+        takes out only what the chest it opens holds; a chest it finds
+        full sends the next visit on to an open one."""
+        if self._bag_fetch_due(client):
+            bags = {id(row) for row in storage.stored_bags(client.state)}
+            return self._spot_holding(client, lambda row: id(row) in bags)
+        style = self._build(client)
+        wanted = [row for row in storage.stored(client.state)
+                  if any(label.partition(":")[0] == style
+                         for label in row.get("sets", ()))]
+        open_spot = self._open_spot()
+        if wanted and open_spot is not None:
+            ids = {id(row) for row in wanted}
+            held = self._spot_holding(client, lambda row: id(row) in ids)
+            if held not in self._full_spots or self._full_spots[held] <= self.clock():
+                return held
+        return self._storage_spot()
+
     def _spot_holding(self, client: AtrinikClient,
                       match: Callable[[dict], bool]) -> tuple[int, int]:
         """The chest whose stored rows match most, else _storage_spot."""
@@ -13177,10 +13198,10 @@ class FarmCircuitTask(BotTask):
         task.identify_smith = name
         return optional_trip(task)
 
-    def _chest_indexer(self, spot: tuple[int, int] = storage.LEGACY_SPOT
+    def _chest_indexer(self, spot: tuple[int, int] | None = None
                        ) -> storage.ChestIndexer:
         """Keeps her apartment index current on a visit to the chest at
-        ``spot``."""
+        ``spot`` (None: the one underfoot)."""
         return storage.ChestIndexer(self._set_labels, InventoryPolicy().identified,
                                     spot)
 
@@ -13197,7 +13218,7 @@ class FarmCircuitTask(BotTask):
         if self._swap_build:
             return self._new_swap_trip(client)
         tags = {item.tag for item in self._storable_items(client, keep_unknown=keep_unknown)}
-        spot = self._storage_spot()
+        spot = self._visit_spot(client)
         indexer = self._chest_indexer(spot)
         # Only what _storable_items chose: never her active set, even a
         # valuable (a best ring not yet worn), nor what is for sale.
@@ -15822,6 +15843,11 @@ class FarmCircuitTask(BotTask):
             await self._storage.tick(client)
             if (self._storage.status in (TaskStatus.FAILED, TaskStatus.COMPLETE) and
                     isinstance(self._storage.task, DepositItemsTask)):
+                indexer = self._storage.task.indexer
+                spot = getattr(self._storage, "storage_spot", None)
+                if indexer is not None and indexer.took and spot is not None:
+                    # Taking things out made room: it is no longer full.
+                    self._full_spots.pop(spot, None)
                 carried = {item.tag for item in client.state.inventory}
                 level = int(client.state.stats.get("level", 0) or 0)
                 for tag in self._storage.task.sent_tags - carried:
@@ -15839,7 +15865,9 @@ class FarmCircuitTask(BotTask):
                 self._storage_retry_at = self.clock() + self.failure_backoff(
                     self._storage.error, 1800.0)
                 spot = getattr(self._storage, "storage_spot", None)
-                if (spot is not None and self._storage.error.startswith(
+                took = bool(isinstance(deposit, DepositItemsTask) and
+                            deposit.indexer is not None and deposit.indexer.took)
+                if (spot is not None and not took and self._storage.error.startswith(
                         DepositItemsTask.STORAGE_FULL)):
                     # A full chest: the next one, if any, right away.
                     self._full_spots[spot] = self._storage_retry_at
