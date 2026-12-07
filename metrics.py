@@ -52,6 +52,7 @@ FIGHTING_ACTIONS = frozenset({
     "engagement-pursue", "ranged-pull-align", "pull-wait",
     "pull-wait-approach", "pull-anchor-step", "lure-to-ground",
     "farm-pack-split", "cornered-breakout", "pursued-stand",
+    "farm-pack-cast", "cornered-breakout-cast", "pursued-stand-cast",
     "emergency-disengage", "invisible-finish-hold",
     "approach-stand", "approach-lead-away",
 })
