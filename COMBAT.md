@@ -2097,8 +2097,8 @@ Now (`SafetyPolicy.enforce`, `_heal`):
   the dropped cast is retried (`heal-unconfirmed`). The cast is sent only
   once her action timer has run out (`effective_action_time`), plus one
   server tick (`HEAL_TIMER_MARGIN`, 125 ms) since the client's countdown
-  can end just before the server's, as the emergency recall does. The wait is at
-  most one swing. It is not the heal's tick (`_heal_action` marks only a
+  can end just before the server's, as the emergency recall does. The
+  wait is at most one swing. It is not the heal's tick (`_heal_action` marks only a
   tick that sent a heal or readied its device): callers retreat and step
   away meanwhile, which no timer gates, but while `heal_waiting` holds,
   `low_health_retreat` makes no stand, cornered breakout or pursued cast,

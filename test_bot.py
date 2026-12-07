@@ -41876,6 +41876,10 @@ class HealsLandInMeleeTests(unittest.TestCase):
             self.heal(30)
 
         async def set_combat(self, enabled, force=False):
+            if not enabled:
+                # As AtrinikClient.set_combat: a combat-off drops a heal's
+                # pending restore.
+                self.client.heal_combat_force = None
             self.combat = bool(enabled or force)
             self.client.combat.append(enabled)
             # The server answers with its target packet.
