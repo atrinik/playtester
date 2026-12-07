@@ -1551,7 +1551,7 @@ def obsolete_food(client: AtrinikClient) -> list[Item]:
         if (item.item_type != c.TYPE_FOOD or
                 item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID | c.ITEM_LOCKED) or
                 item.name != name or "'" in name or
-                any(word in name for word in reserve) or
+                any(re.search(word, name) for word in reserve) or
                 any(quest_name in name for quest_name in wanted)):
             continue
         junk.append(item)
@@ -1584,8 +1584,8 @@ def _plain_sale_candidates(client: AtrinikClient, items: Sequence[Item] | None =
     consider (sellable_valuables, dead_weight_consumables): identified,
     unapplied, paid, neither cursed nor damned and, carried, directly (not
     in a bag). A locked item only with ``protector_locks``, and only where
-    her own protector would lock it (InventoryPolicy.should_lock: a single
-    jewel, pearl or nugget of quality 90 or more); the sale unlocks it
+    her own protector would lock it (InventoryPolicy.should_lock, which
+    since 2026-12-07 locks no jewel, pearl or nugget); the sale unlocks it
     (SellJunkTask). The protector already removes every lock should_lock
     would not place, so such a lock is not taken as the owner's; any
     other lock is. A named item (a capital letter or a possessive, such
@@ -1610,7 +1610,7 @@ def _plain_sale_candidates(client: AtrinikClient, items: Sequence[Item] | None =
                 (item.flags & c.ITEM_LOCKED and
                  not (protector_locks and policy.should_lock(item))) or
                 item.name != name or "'" in name or
-                any(word in checked for word in reserve) or
+                any(re.search(word, checked) for word in reserve) or
                 any(quest_name in name for quest_name in wanted)):
             continue
         found.append(item)
@@ -2954,13 +2954,26 @@ class InventoryPolicy:
                 for word in self.stackable_words)
         )
 
+    # Never lost to a sale or a chest, whatever she wears (owner decision,
+    # 2026-12-07: only important gear and valuables she uses stay locked).
+    LOCK_WORDS: tuple[str, ...] = ("quest", "key", "talisman", "artifact", "unique")
+    LOCK_TYPES: tuple[int, ...] = (c.TYPE_SPELLBOOK, c.TYPE_POWER_CRYSTAL, c.TYPE_KEY)
+
     def should_lock(self, item: Item) -> bool:
-        """Protect valuable discrete objects without locking stackables."""
-        return (
-            self.preserve(item) and
-            not self.stackable(item) and
-            item.item_type not in (c.TYPE_SPELL, c.TYPE_SKILL)
-        )
+        """Lock only what she must never lose (owner decision, 2026-12-07):
+        quest items, keys, talismans, artifacts, unread spellbooks and her
+        mana crystal, and an unknown item until it is identified, so it is
+        never sold for a few copper. What she wears needs no lock: no sale
+        or deposit takes a worn item. Spare gear and other valuables stay
+        unlocked: they go to her apartment for later use or are sold.
+        Never a stackable (a lock splits stacks)."""
+        if self.stackable(item) or item.item_type in (c.TYPE_SPELL, c.TYPE_SKILL):
+            return False
+        name = item.name.casefold()
+        return bool(
+            not self.identified(item) or
+            item.item_type in self.LOCK_TYPES or
+            any(word in name for word in self.LOCK_WORDS))
 
     def apartment_valuable(self, item: Item) -> bool:
         """Return a safely storable identified trophy or rare item."""
@@ -12132,17 +12145,19 @@ class BuyHealingStockTask(BotTask):
 class JunkPolicy:
     patterns: tuple[str, ...] = ()
     tags: frozenset[int] = frozenset()
+    # Regexes. A ring, not ring mail (armour sells like any spare gear).
     keep_patterns: tuple[str, ...] = (
-        "quest", "key", "unique", "talisman", "mana crystal", "ring", "amulet"
+        "quest", "key", "unique", "talisman", "mana crystal", r"\bring\b(?! mail)",
+        "amulet"
     )
     # Also sell identified books and worthless-plus items
     # (InventoryPolicy.sellable_junk). Off for an operator's targeted sale,
     # which sells only what its patterns or tags name.
     sell_identified_junk: bool = False
     # Sold although preserve() would keep them: cursed or damned potions,
-    # spare empty recall wands, duplicate plain containers
-    # (FarmCircuitTask._identified_junk). Still never a ring, an amulet or
-    # anything unidentified.
+    # spare empty recall wands, duplicate plain containers, spare magical or
+    # quality gear no build uses (FarmCircuitTask._sale_policy). Still
+    # never a ring, an amulet or anything unidentified.
     sell_tags: frozenset[int] = frozenset()
     # Never sold, whatever else matches: the best item of some build
     # (storage.best_sets).
