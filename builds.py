@@ -318,6 +318,8 @@ def choose(state: Any, spot: str, ratings: Mapping[str, Mapping[str, Any] | None
 # What her memory keeps of her spell samples (FarmAnalyzer.observe_spells).
 MAX_SAMPLED_SPELLS = 20
 MAX_SPELL_SAMPLES = 30
+# farm_analyzer.CADENCE_SAMPLES
+MAX_SPELL_GAPS = 60
 
 
 def load_spell_samples(value: Any) -> dict[str, dict]:
@@ -331,9 +333,16 @@ def load_spell_samples(value: Any) -> dict[str, dict]:
         hits = [int(hit) for hit in entry.get("hits", ()) or ()
                 if isinstance(hit, int) and not isinstance(hit, bool) and 0 < hit <= 100_000]
         attack = entry.get("attack", "")
+        # Her cadence: seconds between consecutive casts, within
+        # farm_analyzer.CADENCE_MIN_SECONDS and CADENCE_MAX_SECONDS.
+        gaps = [float(gap) for gap in entry.get("gaps", ()) or ()
+                if isinstance(gap, (int, float)) and not isinstance(gap, bool) and
+                0.5 <= gap <= 2.25]
         if hits and isinstance(attack, str):
             samples[spell.casefold()[:64]] = {"hits": hits[-MAX_SPELL_SAMPLES:],
                                               "attack": attack[:32]}
+            if gaps:
+                samples[spell.casefold()[:64]]["gaps"] = gaps[-MAX_SPELL_GAPS:]
     return samples
 
 

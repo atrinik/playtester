@@ -981,10 +981,35 @@ then stops it. It does not run until one heal has landed: with no healing
 every pull would rate as unhealed. A new ranking, another style or a 15%
 change in her healing re-runs only the encounter run; a failed one keeps the
 ranking, shows on the Farming tab and is retried after 15 minutes. Each run
-takes about 15 to 30 seconds. Her healing is the median of her landed
+takes about 15 to 30 seconds. Her healing is the mean of her landed
 heal-spell casts over a weapon swing plus a one-second cast (an upper bound:
 casts also wait out other actions), within what her SP regeneration pays at
-her cheapest heal spell's cost.
+her cheapest heal spell's cost. A caster profile run by an analyzer with
+the server spell model (below) passes her heal spell and health
+regeneration instead (`--heal-amount`, `--heal-cost`, `--heal-delay`,
+`--health-regen`), and the analyzer casts the heals her healing reserve pays
+at a pull's lowest point.
+
+A caster profile (Wizardry training, or a fielded caster build) feeds the
+analyzer her measured numbers: the mean raw damage of her spell's hit
+lines (one line per hit), her cast cadence (the median of up to 60 gaps
+between her consecutive casts of the spell, from 0.5 to 2.25 s, twice the
+server's action timer, with no heal, crystal draw or other cast or apply
+between them; 1.125 s, the server's action timer, until one is measured), her whole bar with the three-heal
+reserve, her mana crystal's capacity once examined (she banks it full
+before every pull; only its charge while she has no food to bank it with),
+her `regen_sp` and `regen_hp`, Meditation, and her
+heal spell. The analyzer after v3.11.0 counts the hits a cast lands from
+the spell's server data (a Firestorm cone hits three times at one or two
+tiles), so the bot passes the spell (`--spell`, `--damage-per-hit`),
+`--mana-reserve`, `--health-regen` with her between-pull rest line
+(`--rest-health`, `FarmTask.PULL_REST_HEALTH`) and the heal flags only when
+the locked analyzer's parser takes them (logged once at start and shown on the
+Farming tab; a spell the analyzer refuses is dropped and the run retried with
+its mean hit); the locked v3.11.0 gets the mean hit as
+`--damage-per-attack`, the bar beyond the reserve as `--max-mana` and the
+crystal as `--mana-crystal`. The Farming tab's profile shows these numbers,
+and the crystal's current charge.
 
 The farm circuit records a `farm-spot-encounter` decision with the style,
 encounter safety, expected and bad pull's packs and reasons whenever her
@@ -1096,6 +1121,29 @@ next-ranked spot, after:
 
 - ten minutes there without any character XP;
 - a route there that the world graph cannot plan.
+
+A spot farmed for XP (the `xp` or `balanced` objective) is judged by its
+live XP rate over 30-minute windows spent on its maps (time away on services
+or travel does not count; the window is kept per spot in her memory, across
+restarts, circuit rebuilds and build swaps). Under 40% of the analyzer's
+predicted `xp_hour` (the fielded build's own rating when it has one), she
+records `farm-underperforming` with both rates and leaves for the spot the
+analyzer choice would farm instead, but only when that spot's prediction,
+scaled by its own last live/predicted ratio or else this spot's, beats her
+live rate here: an analyzer that over-predicts everywhere never walks her
+down its ranking. Leaving puts the spot in an XP quarantine
+(`GameState.farm_xp_yield`) that only the XP objectives' spot choice reads,
+never the money, loot or safety objectives or the cure-funding farm, for
+three hours, doubled with each repeat up to 24 hours; a window at or above
+40% clears the repeats. This also moves a one-leg circuit, which otherwise
+never leaves its only leg. Otherwise she stays and the record says why: a
+pending route-death verdict, no other usable spot, no other spot that passes
+the encounter verdict or is safe for her kit (while hers does and is: the
+spot choice's own rule, `farm_verdict_passes`, so a warned spot, or an
+unrated one once ratings are known, is only a fallback), or a smaller likely
+yield. Live, on 2026-12-06, underground_city_0_0 yielded 0.30M XP/h against
+a 1.45M rating for hours. The 40%, 30 minutes, three hours and 24 hours are
+tunable defaults (`FarmCircuitTask.UNDERPERFORMING_*`).
 
 Explicitly configured circuits keep the old behaviour: a death or emergency
 recall there quarantines the spot.
