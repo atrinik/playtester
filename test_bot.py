@@ -41939,31 +41939,39 @@ class HealsLandInMeleeTests(unittest.TestCase):
         # The cooldown counts from a heal that landed.
         self.assertIn(policy._last_heal, server.landed)
 
-    def test_critical_heals_land_when_hits_turn_combat_back_on(self):
-        # Live, 2026-12-07: a hit turns combat back on on the server
-        # (attack_player_retarget) before her combat flag shows it, the
+    def test_heals_land_when_hits_turn_combat_back_on(self):
+        # Live, 2026-12-07: with combat off, a hit turns it back on on the
+        # server (attack_player_retarget, answered by a target packet), the
         # auto-swing takes the tick her timer runs out, and the cast that
         # follows is dropped without a word: 18 dropped minor-healing casts
-        # in an hour of pack fights, down to 37% health.
+        # in an hour of pack fights. Server ticks are 0.125 s and her engine
+        # ticks 0.25 s (TaskEngine's default), so only an answer to the
+        # target packet as it arrives keeps the swing out.
         client, server = self.melee(self.spell(), hp=150, hit=1)
-        retargets = []
-
-        def tick(original=server.tick):
-            original()
-            # Every third tick a hit re-arms combat on the server only.
-            if not server.combat and int(self.clock.now * 10) % 3 == 0:
-                server.combat = True
-                retargets.append(self.clock.now)
-
-        server.tick = tick
+        handlers = []
+        client.add_handler = handlers.append
         policy = SafetyPolicy()
-        self.run_for(client, server, policy, 30.0)
-        self.assertTrue(retargets)
-        # Combat off goes again while each heal waits: every cast lands.
-        self.assertGreaterEqual(len(server.landed), 9)
+        server_tick, engine_every = 0.125, 2
+        for step in range(int(30.0 / server_tick)):
+            server.tick()
+            if not server.combat:
+                # A hit retargets her after the tick's swing check: the
+                # target packet reaches her, and her answer the next tick.
+                server.combat = True
+                client.state.combat = True
+                for handler in list(handlers):
+                    asyncio.run(handler(types.SimpleNamespace(kind="target")))
+            if step % engine_every == 0:
+                asyncio.run(policy.enforce(client))
+            self.clock.now += server_tick
+        self.assertTrue(handlers)
+        # About one heal per 3.6 s (cooldown, a 0.25 s tick, the swing).
+        self.assertGreaterEqual(len(server.landed), 7)
         self.assertEqual(len(server.fires), len(server.landed))
         self.assertNotIn("heal-unconfirmed",
                          [action for action, _ in client.decisions])
+        # Between heals she still fought: swings went on.
+        self.assertGreater(server.swings, 0)
 
     def test_combat_comes_back_on_with_each_cast(self):
         from .tasks import heal_waiting
@@ -41985,10 +41993,8 @@ class HealsLandInMeleeTests(unittest.TestCase):
         self.assertFalse(heal_waiting(client))
         self.assertEqual(policy._heal_action, self.clock.now)
         self.assertEqual(len(server.landed), 1)
-        # The fire went first, then combat came back on; meanwhile combat
-        # off went again as the timer ran out (HEAL_COMBAT_OFF_FINAL).
-        self.assertEqual(client.combat[-1], True)
-        self.assertNotIn(True, client.combat[:-1])
+        # The fire went first, then combat came back on.
+        self.assertEqual(client.combat, [False, True])
         self.assertTrue(server.combat)
         self.assertIsNone(getattr(client, "heal_combat_force", None))
 

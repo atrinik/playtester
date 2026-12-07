@@ -2085,12 +2085,14 @@ Now (`SafetyPolicy.enforce`, `_heal`):
 
 - **Casts wait for the timer.** A healing spell, rod or wand (all sent as
   FIRE) first turns combat off, repeated on each tick of the wait since a
-  hit turns it back on server side. Her own combat flag lags that
-  retarget, so while the timer runs combat off goes again every 0.5 s
-  whatever the flag says, and on every tick of its last 0.4 s and the
-  margin below (`HEAL_COMBAT_OFF_RESEND`, `HEAL_COMBAT_OFF_FINAL`): live
-  on 2026-12-07 the auto-swing took the tick her timer ran out and the
-  server dropped 18 minor-healing casts in an hour of pack fights. It
+  hit turns it back on server side. Her engine ticks every 0.25 s, two
+  server ticks, so a hit just before her timer ran out drew the swing that
+  restarted it, and the server dropped the cast that followed: live on
+  2026-12-07, 18 minor-healing casts in an hour of pack fights went
+  unanswered. So while the cast waits (`heal_waiting`) the combat guard
+  (`install_caster_combat_guard`) answers each retarget's target packet
+  with combat off as it arrives, keeping the heal's pending restore. The
+  cast
   is sent only once her action
   timer has run out (`effective_action_time`), plus one server tick
   (`HEAL_TIMER_MARGIN`, 125 ms) since the client's countdown can end
