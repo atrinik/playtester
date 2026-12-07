@@ -41939,6 +41939,32 @@ class HealsLandInMeleeTests(unittest.TestCase):
         # The cooldown counts from a heal that landed.
         self.assertIn(policy._last_heal, server.landed)
 
+    def test_critical_heals_land_when_hits_turn_combat_back_on(self):
+        # Live, 2026-12-07: a hit turns combat back on on the server
+        # (attack_player_retarget) before her combat flag shows it, the
+        # auto-swing takes the tick her timer runs out, and the cast that
+        # follows is dropped without a word: 18 dropped minor-healing casts
+        # in an hour of pack fights, down to 37% health.
+        client, server = self.melee(self.spell(), hp=150, hit=1)
+        retargets = []
+
+        def tick(original=server.tick):
+            original()
+            # Every third tick a hit re-arms combat on the server only.
+            if not server.combat and int(self.clock.now * 10) % 3 == 0:
+                server.combat = True
+                retargets.append(self.clock.now)
+
+        server.tick = tick
+        policy = SafetyPolicy()
+        self.run_for(client, server, policy, 30.0)
+        self.assertTrue(retargets)
+        # Combat off goes again while each heal waits: every cast lands.
+        self.assertGreaterEqual(len(server.landed), 9)
+        self.assertEqual(len(server.fires), len(server.landed))
+        self.assertNotIn("heal-unconfirmed",
+                         [action for action, _ in client.decisions])
+
     def test_combat_comes_back_on_with_each_cast(self):
         from .tasks import heal_waiting
         client, server = self.melee(self.spell())
@@ -41959,8 +41985,10 @@ class HealsLandInMeleeTests(unittest.TestCase):
         self.assertFalse(heal_waiting(client))
         self.assertEqual(policy._heal_action, self.clock.now)
         self.assertEqual(len(server.landed), 1)
-        # The fire went first, then combat came back on.
-        self.assertEqual(client.combat, [False, True])
+        # The fire went first, then combat came back on; meanwhile combat
+        # off went again as the timer ran out (HEAL_COMBAT_OFF_FINAL).
+        self.assertEqual(client.combat[-1], True)
+        self.assertNotIn(True, client.combat[:-1])
         self.assertTrue(server.combat)
         self.assertIsNone(getattr(client, "heal_combat_force", None))
 

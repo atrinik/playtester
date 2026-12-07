@@ -1744,6 +1744,16 @@ HEAL_FAILED_MESSAGE = re.compile(r"^The healing spell fails!", re.I)
 # One server tick (max_time, 125 ms): a healing cast waits this long past
 # the end of her action timer as the client counts it down.
 HEAL_TIMER_MARGIN = 0.125
+# While a spell heal waits for her action timer, combat off is sent again
+# this often, whatever her local combat flag says: a hit turns combat back
+# on on the server (attack_player_retarget) before her flag shows it, and
+# the auto-swing in the tick her timer runs out restarts it, so the cast
+# arrived mid-swing and the server dropped it without a word (live,
+# 2026-12-07: 18 dropped minor-healing casts in an hour of pack fights).
+# In the timer's last HEAL_COMBAT_OFF_FINAL seconds it goes every tick, so
+# a hit just before the timer runs out cannot hand its tick to a swing.
+HEAL_COMBAT_OFF_RESEND = 0.5
+HEAL_COMBAT_OFF_FINAL = 0.4
 
 
 def heal_landed(client: AtrinikClient,
@@ -1847,6 +1857,9 @@ class SafetyPolicy:
     _fruitless_meals: int = field(default=0, init=False, repr=False)
     _fruitless_since: float = field(default=0.0, init=False, repr=False)
     _last_warning: float = field(default=0.0, init=False, repr=False)
+    # When a spell heal's wait last sent combat off (_heal): it is sent
+    # again every HEAL_COMBAT_OFF_RESEND while the wait lasts.
+    _combat_off_at: float = field(default=float("-inf"), init=False, repr=False)
 
     def meals_failing(self) -> bool:
         """``fruitless_meal_limit`` applications of carried food in a row left
@@ -2083,16 +2096,26 @@ class SafetyPolicy:
                 return True
             return False
         if device or heal.item_type == c.TYPE_SPELL:
-            if getattr(client.state, "combat", False):
+            on = bool(getattr(client.state, "combat", False))
+            # Running, or within the margin the cast still waits out.
+            timer = effective_action_time(client, now - HEAL_TIMER_MARGIN)
+            if on or (timer > 0 and (
+                    now - self._combat_off_at >= HEAL_COMBAT_OFF_RESEND or
+                    timer <= HEAL_COMBAT_OFF_FINAL)):
                 # A hit turns combat mode back on (attack_player_retarget),
                 # so this repeats on each tick of the wait. Any other
                 # combat-off drops the restore (AtrinikClient.set_combat):
-                # it is set after this one.
-                force = getattr(client, "heal_combat_force", None)
-                if force is None:
+                # it is set after this one. A resend while her flag shows
+                # combat off keeps the restore as it was: a handover's
+                # combat-off (which dropped it) stays dropped.
+                kept = getattr(client, "heal_combat_force", None)
+                force = kept
+                if on and force is None:
                     force = bool(getattr(client.state, "combat_force", False))
                 await client.set_combat(False)
-                _set_client(client, "heal_combat_force", force)
+                if force is not None:
+                    _set_client(client, "heal_combat_force", force)
+                self._combat_off_at = now
             # One server tick of margin on a running timer: the client's
             # countdown can run out just before the server's.
             if (float(client.state.stats.get("action_time", 0) or 0) > 0 and
