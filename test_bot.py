@@ -20276,18 +20276,20 @@ class NavigationTests(unittest.TestCase):
         self.assertIn(swamp, hazards(FakeClient(45)))
         crocodiles(3, level=1, rerolled=True)
         self.assertIn(swamp, hazards(FakeClient(45)))
-        # Depleted (the force, or a counter above zero), she is fragile
-        # whatever her level: every spawn counts.
+        # Depleted to the temple cure's line, she is fragile whatever her
+        # level: every spawn counts. A point from one death is not enough
+        # to wall her off from the towns again.
         crocodiles(3, level=14)
         self.assertNotIn(swamp, hazards(FakeClient(45)))
         depleted = FakeClient(45)
-        depleted.state.depletion_points = 1
-        self.assertIn(swamp, hazards(depleted))
-        forced = FakeClient(45)
-        forced.state.place_item(Item(
+        depleted.state.place_item(Item(
             502, item_type=c.TYPE_FORCE, quality=0, name="depletion"),
-            forced.state.player_tag)
-        self.assertIn(swamp, hazards(forced))
+            depleted.state.player_tag)
+        depleted.state.depletion_points_known = True
+        depleted.state.depletion_points = 1
+        self.assertNotIn(swamp, hazards(depleted))
+        depleted.state.depletion_points = FarmCircuitTask.DEPLETION_SERVICE_THRESHOLD
+        self.assertIn(swamp, hazards(depleted))
 
     def test_real_content_keeps_rerolled_and_dense_packs_as_hazards(self):
         # Parsed from the real maps: rerolled tunnel ghouls (archetype level

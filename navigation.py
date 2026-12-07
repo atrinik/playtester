@@ -531,10 +531,11 @@ _PLANNER_VIEW_LOCK = threading.Lock()
 
 def pack_fragile(state: Any) -> bool:
     """Whether every pack spawn counts for her, whatever her level: while
-    she carries depletion (the force, or a counter above zero)."""
-    return bool(int(getattr(state, "depletion_points", 0) or 0) or any(
-        item.item_type == c.TYPE_FORCE and item.name.casefold() == "depletion"
-        for item in getattr(state, "inventory", ()) or ()))
+    she is depleted enough for the temple cure (depleted_for_temple). A
+    point or two from one death does not wall her off from the towns her
+    sales and bank need; at the cure's line her strict trips are fragile,
+    as the cure trip itself is."""
+    return depleted_for_temple(state)
 
 
 class WorldGraph:
@@ -9174,7 +9175,9 @@ def town_safely_reachable(client: AtrinikClient, graph: "WorldGraph",
     fragile = pack_fragile(client.state)
     proxy = types.SimpleNamespace(state=types.SimpleNamespace(
         stats={"level": level}, route_hazards=learned,
-        depletion_points=int(fragile), inventory=(),
+        depletion_points=client.state.depletion_points if fragile else 0,
+        depletion_points_known=fragile,
+        inventory=client.state.inventory if fragile else (),
         map=types.SimpleNamespace(path=path, world_x=0, world_y=0)),
         config=getattr(client, "config", None), route_cost_source=client,
         farm_analyzer=getattr(client, "farm_analyzer", None))

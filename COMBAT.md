@@ -1481,9 +1481,10 @@ not block her either.
   (`PACK_TRIVIAL_LEVEL_FRACTION`) does not join it, while a spawn with no
   authored level, or one whose level is rerolled from the map's
   difficulty (only its archetype's level is known), always does. While
-  she is depleted (the force, or a counter above zero: `pack_fragile`)
-  every spawn counts, as it does in the strict town-reach check the farm
-  ranking uses. Live, on 2026-12-07 (v1.134.0, level 45), the level 13 to
+  she is depleted to the temple cure's line (`pack_fragile`, the same
+  test as `depleted_for_temple`) every spawn counts, as it does in the
+  strict town-reach check the farm ranking uses; a point or two from one
+  death does not wall her off from the towns again. Live, on 2026-12-07 (v1.134.0, level 45), the level 13 to
   15 crocodile and frog packs (three and five) on `world_6_50` and
   `world_5_51` closed every strict route to Brynknot's bank and shop, so
   she could neither sell nor bank and stayed encumbered at 123.9 of her
