@@ -336,10 +336,12 @@ Getting the crystal and upgrading it:
     style, and the map's resident spawn data from the same
     `navigation.farm_spawn_plan` (pull squares, storm groups, the radii
     the patrol keeps out of, the residents the retreat avoids). A patrol
-    point on a spawn becomes that spawn's clear pull square or storm
-    group square: for Torathog, who has no clear square, a Firestorm
-    group square that wakes him with one stone giant captain. He stays
-    the priority target. Under melee or the bow build, or with no
+    point on a spawn is led by that spawn's clear pull square or, for a
+    cone caster, its storm group square: for Torathog, who has no clear
+    square, a Firestorm group square that wakes him with one stone giant
+    captain. The point itself follows, so a storm square she passes
+    (short of mana, a kind out of her league) never leaves her standing.
+    He stays the priority target. Under melee or the bow build, or with no
     castable spell, the step is as before, and the quest leg's safety
     margins are unchanged.
 - **Trip guards.** The trip runs outside the farm circuit, whose death and

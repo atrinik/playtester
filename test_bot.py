@@ -16194,7 +16194,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # spawn, becomes the storm group square that wakes him with one
         # captain. Lava golems (immune to fire) are never in it.
         (goal, members), = farm.storm_groups.items()
-        self.assertEqual(farm.patrol, [goal])
+        # The spawn point follows, so a passed storm square never strands her.
+        self.assertEqual(farm.patrol, [goal, (12, 20)])
         self.assertNotEqual(goal, (12, 20))
         self.assertEqual(farm.pull_squares[(12, 20)], goal)
         self.assertIn((12, 20, "stone giant torathog", 229), members)
