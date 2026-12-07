@@ -18134,7 +18134,17 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
         self.assertGreaterEqual(InventoryPolicy().weight_ratio(client), circuit.STORE_WEIGHT)
         self.assertTrue(circuit._needs_junk_sale(client))
-        self.assertEqual(circuit.STOCK_RETRIEVAL_WEIGHT, circuit.STORE_WEIGHT)
+        # Weight she cannot sell never sends her for each light drop: the
+        # sale must shed SALE_MIN_SHED of her limit or bring her under.
+        client.state.items[3].weight = 2.0
+        client.state.place_item(Item(5, item_type=c.TYPE_FOOD, quality=80,
+                                     weight=90.0, name="bread"), 7)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertGreaterEqual(InventoryPolicy().weight_ratio(client), circuit.STORE_WEIGHT)
+        self.assertFalse(circuit._needs_junk_sale(client))
+        client.state.items[3].weight = 8.0
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertTrue(circuit._needs_junk_sale(client))
 
     def test_a_better_stored_piece_makes_the_carried_one_a_spare(self):
         client = type("Client", (), {})()
@@ -18146,12 +18156,20 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
         self.assertEqual(circuit._best_tags(client), {plate.tag})
         from . import storage
-        client.state.apartment_storage = [storage.entry(Item(
+        # Gear above her level is stored for later, never a build's best.
+        storage.save(client, [storage.entry(Item(
+            98, item_type=c.TYPE_ARMOUR, quality=100, condition=100,
+            flags=c.ITEM_MAGICAL, weight=8.0, required_level=60,
+            name="mithril scale mail +5"))])
+        self.assertEqual(circuit._best_tags(client), {plate.tag})
+        # The same task sees the index change (its cache follows it).
+        storage.save(client, [storage.entry(Item(
             99, item_type=c.TYPE_ARMOUR, quality=100, condition=100,
             flags=c.ITEM_MAGICAL, weight=8.0,
-            name="forged meteoric steel scale mail +4"))]
-        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+            name="forged meteoric steel scale mail +4"))])
         self.assertNotIn(plate.tag, circuit._best_tags(client))
+        self.assertEqual(storage.load_index(client.state.apartment_storage)[0]
+                         ["required_level"], 0)
 
     def test_storage_visits_take_spare_gear_out_of_the_chest_for_sale(self):
         client = self._encumbered_client()
@@ -18167,6 +18185,33 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # STORE_BATCH a visit; gear above her level stays for later.
         self.assertEqual(len(wants), circuit.STORE_BATCH)
         self.assertTrue(wants <= {item.tag for item in spare})
+        # Only while she stays under STORE_WEIGHT: 6.6 worn + 3 x 25 of 140.
+        for item in spare:
+            item.weight = 25.0
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertEqual(len(circuit._chest_wants(client, spare)), 3)
+        # Never on a build change's swap trip: its set comes first.
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        circuit._swap_build = "aoe"
+        self.assertEqual(circuit._chest_wants(client, spare), set())
+
+    def test_named_and_quest_gear_is_never_sold_as_a_spare(self):
+        client = self._encumbered_client()
+        client.state.place_item(Item(
+            6, flags=c.ITEM_MAGICAL, item_type=c.TYPE_ARMOUR, quality=95,
+            condition=95, weight=9.0, name="mail of Thraal"), 7)
+        client.state.place_item(Item(
+            7, item_type=c.TYPE_ARMOUR, quality=95, condition=95, weight=9.0,
+            name="dwarven mail"), 7)
+        with patch("atrinik_bot.navigation._quest_wanted_names",
+                   return_value=frozenset({"dwarven mail"})):
+            circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+            surplus = {item.tag for item in circuit._surplus_equipment(client)}
+        self.assertEqual(surplus, {2, 3, 4})
+        # Unreadable quest data keeps every magical or quality piece.
+        with patch("atrinik_bot.navigation._quest_wanted_names", return_value=None):
+            circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+            self.assertEqual(circuit._surplus_equipment(client), [])
 
     def test_only_proper_named_spawn_enables_early_reroll_switch(self):
         farm = FarmTask(priority_spawns=[

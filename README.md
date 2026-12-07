@@ -519,8 +519,9 @@ consumables. The rest goes to her apartment chest, and some is sold:
   home changes (identified under a new name, or a level requirement she
   now meets). God-given refusals include "First remove all god-given
   items from this container!". A junk sale waits for 8 items, a cure
-  shortfall or 65% of her limit, the same encumbrance line, and stock
-  taken out of the chest for a sale stops there too. The dashboard, CLI and mana-crystal chest visits update the
+  shortfall or 65% of her limit, the same encumbrance line, when selling
+  brings her back under it or sheds 5% of her limit (weight she cannot
+  sell never sends her for each drop). The dashboard, CLI and mana-crystal chest visits update the
   index too, without set labels (the circuit's next visit adds them).
 - **Containers.** The key ring stays. A bag of holding is known by its "of
   ... holding" title or its examine ("It decreases the weight of items
@@ -554,11 +555,13 @@ consumables. The rest goes to her apartment chest, and some is sold:
 - **Sold.** Spare gear no build of hers uses: identified, not the best of
   any build counting what her chest holds (by its index), and inferior
   to what she wears under every style she can field, magical and quality
-  pieces included (owner decision, 2026-12-07); a storage visit also
-  takes up to 8 such pieces back out of the chest for the sale, so the
-  chest keeps room for what has a later use. Gear above her level,
-  cursed gear and named rarities (artifact, unique, exceptional, quest,
-  key, talisman) stay. Also cursed or damned potions, spare recall wands
+  pieces included (owner decision, 2026-12-07). A routine storage visit
+  with nothing else to take out also takes up to 8 such pieces out of
+  the chest for the sale, while she stays under 65% of her limit, so
+  the chest keeps room for what has a later use. Gear above her level,
+  cursed gear, named pieces (a capital letter or a possessive), rarities
+  (artifact, unique, exceptional, quest, key, talisman) and anything a
+  quest asks for stay. Also cursed or damned potions, spare recall wands
   known to be empty, identified books and worthless-plus items. Never a
   ring, an amulet (ring mail is armour), anything unidentified, or the
   best item of any build.

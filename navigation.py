@@ -86,7 +86,7 @@ from .tasks import (BankBalanceTask, BankTask, BindSavebedTask, BotTask,
 from .terrain import features as terrain_features, tile_directions
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
                     reads_scrolls, sellable_valuables, dead_weight_consumables,
-                    identify_payoff, weaker_than_her_cast)
+                    identify_payoff, weaker_than_her_cast, _quest_wanted_names)
 log = logging.getLogger(__name__)
 
 
@@ -13532,11 +13532,24 @@ class FarmCircuitTask(BotTask):
                 client, [item for item in contents if item.tag in chest])
             wants.update(item.tag for item in dead[:self.STORE_BATCH])
         # Spare gear no build of hers uses (_surplus_equipment, judged with
-        # the open chest) comes out for the next junk sale, STORE_BATCH a
-        # visit: the chest keeps only what has a later use, so it has room.
-        spare = self._surplus_equipment(
-            client, [item for item in contents if item.tag in chest], extra=contents)
-        wants.update(item.tag for item in spare[:self.STORE_BATCH])
+        # the open chest) comes out for the next junk sale, so the chest
+        # keeps only what has a later use and has room: on a routine visit
+        # with nothing else to take (a swap's set, an upgrade or her bag
+        # come first, and retrieval takes items in chest order), at most
+        # STORE_BATCH, and only while she stays under STORE_WEIGHT.
+        if not wants and not self._swap_build:
+            limit = float(state.stats.get("weight_limit", 0) or 0)
+            room = limit * self.STORE_WEIGHT - sum(
+                item.weight * item.quantity for item in state.inventory)
+            for item in self._surplus_equipment(
+                    client, [item for item in contents if item.tag in chest],
+                    extra=contents):
+                weight = item.weight * item.quantity
+                if len(wants) >= self.STORE_BATCH:
+                    break
+                if weight <= room:
+                    wants.add(item.tag)
+                    room -= weight
         return wants
 
     # Applies the unready sequence (open, then close) may take in all,
@@ -13867,10 +13880,9 @@ class FarmCircuitTask(BotTask):
     # failed; after a productive one the follow-up sale decides.
     CURE_FUNDING_RETRY_SECONDS = 6 * 3600.0
     # Stop taking stock out of the chest at this share of the weight limit:
-    # the server's encumbrance start (equipment.ENCUMBRANCE_START), past
-    # which she walks slower; an overloaded character is slow and easy to
-    # kill.
-    STOCK_RETRIEVAL_WEIGHT = ENCUMBRANCE_START
+    # an overloaded character is slow and easy to kill. Spare gear taken
+    # out for a sale stops at STORE_WEIGHT instead (_chest_wants).
+    STOCK_RETRIEVAL_WEIGHT = 0.80
 
     def _cure_shortfall(self, client: AtrinikClient) -> bool:
         """Depleted enough to need the priest, but unable to pay him."""
@@ -13972,6 +13984,7 @@ class FarmCircuitTask(BotTask):
         return [Item(-(index + 1), item_type=row["type"], name=row["name"],
                      weight=row["weight"], quality=row.get("quality", 80),
                      condition=row.get("condition", 80),
+                     required_level=row.get("required_level", 0),
                      flags=c.ITEM_MAGICAL if row.get("magical") else 0)
                 for index, row in enumerate(storage.stored(client.state))
                 if row["identified"] and not row["cursed"] and
@@ -14012,8 +14025,9 @@ class FarmCircuitTask(BotTask):
         (_fieldable_styles), so a spare caster or bow piece that is a build's
         best is kept while she fights melee. Magical and quality pieces
         count too (owner decision, 2026-12-07); rings and amulets (never
-        sold), gear above her level (kept for later), cursed gear and named
-        rarities (SURPLUS_KEEP_WORDS) never do."""
+        sold), gear above her level (kept for later), cursed gear, named
+        pieces (a capital letter or a possessive), rarities
+        (SURPLUS_KEEP_WORDS) and anything a quest asks for never do."""
         policy = InventoryPolicy()
         scorers = []
         # Her current build's style always counts (a fresh archer's bow).
@@ -14035,6 +14049,9 @@ class FarmCircuitTask(BotTask):
 
         # The best of some build is kept for that build's set, never sold.
         best = self._best_tags(client, extra)
+        # Anything a formal quest asks for stays; unreadable quest data
+        # keeps every magical or quality piece (as _plain_sale_candidates).
+        wanted = _quest_wanted_names()
 
         surplus = []
         for item in (client.state.inventory if items is None else items):
@@ -14045,8 +14062,12 @@ class FarmCircuitTask(BotTask):
                                   c.ITEM_CURSED | c.ITEM_DAMNED) or
                     item.required_level > level or
                     item.tag in best or
+                    # A named piece: a capital letter or a possessive.
+                    item.name != item.name.casefold() or "'" in item.name or
                     any(word in item.name.casefold()
-                        for word in self.SURPLUS_KEEP_WORDS)):
+                        for word in self.SURPLUS_KEEP_WORDS) or
+                    (policy.preserve(item) if wanted is None else
+                     any(name in item.name.casefold() for name in wanted))):
                 continue
             slots = policy.equipment_slots.get(item.item_type, ())
             current = [equipped[tag]
@@ -14093,10 +14114,24 @@ class FarmCircuitTask(BotTask):
                     len(junk) < self.STORE_BATCH):
                 return False
         # Past STORE_WEIGHT she walks slower (the server's encumbrance):
-        # what she would sell goes before it slows her further.
+        # what she would sell goes, when it brings her back under the line
+        # or sheds SALE_MIN_SHED of her limit. Weight she cannot sell (worn
+        # gear, her set, a refused deposit) never sends her for each drop.
         return bool(junk) and (
             self._cure_shortfall(client) or len(junk) >= self.STORE_BATCH or
-            InventoryPolicy().weight_ratio(client) >= self.STORE_WEIGHT)
+            self._sale_sheds_load(client, junk))
+
+    # A weight-triggered sale sheds at least this share of her limit,
+    # unless it brings her back under STORE_WEIGHT.
+    SALE_MIN_SHED = 0.05
+
+    def _sale_sheds_load(self, client: AtrinikClient, junk: list[Item]) -> bool:
+        limit = float(client.state.stats.get("weight_limit", 0) or 0)
+        ratio = InventoryPolicy().weight_ratio(client)
+        if limit <= 0 or ratio < self.STORE_WEIGHT:
+            return False
+        shed = sum(item.weight * item.quantity for item in junk) / limit
+        return shed >= self.SALE_MIN_SHED or ratio - shed < self.STORE_WEIGHT
 
     def _new_junk_sale(self, client: AtrinikClient) -> NavigateThenTask:
         task = NavigateThenTask(
