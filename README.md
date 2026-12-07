@@ -475,7 +475,8 @@ kills a monster there. A build whose profile her real numbers cannot give
 is never rated. A build she cannot
 field falls back with a "Build gap" alert, and a "get this build" errand
 learns the spell it needs from a spell seller (first Firestorm from
-Dunowen) once she can pay it from true surplus; until then the dashboard
+Dunowen) once she can pay it from true surplus (after identifying what
+waits: the owner's spending order is identify first); until then the dashboard
 shows what she needs, and after three failed trips it gives up until the
 operator retries. Once she knows an area spell, the same errand also
 works towards her spell goal (`builds.SPELL_GOALS`, the owner's goal of
