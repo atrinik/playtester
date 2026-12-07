@@ -9634,6 +9634,14 @@ def residents_out_of_league(graph: "WorldGraph", paths: Iterable[str],
     return tuple(sorted(kinds))
 
 
+def farm_verdict_passes(spot: dict, ratings_known: bool) -> bool:
+    """Whether the encounter verdict lets autoplay farm a spot outright
+    rather than only as a fallback (_analyzer_farm_choice): the model does
+    not warn about it, and once any rating is known it rated it."""
+    return farm_analyzer_plan.encounter_passes(spot) and (
+        farm_analyzer_plan.encounter_rated(spot) or not ratings_known)
+
+
 def _analyzer_farm_choice(
         client: AtrinikClient, graph: "WorldGraph", *, search: bool = True,
         search_verdict: bool | None = None,
@@ -9702,6 +9710,13 @@ def _analyzer_farm_choice(
     chosen = getattr(client.state, "farm_objective", DEFAULT_OBJECTIVE)
     quarantine = getattr(client.state, "farm_zone_quarantine", {}) or {}
     now = time.time()
+    # Spots left for low XP (FarmCircuitTask._observe_underperforming_spot)
+    # are skipped only while she farms for XP, never by the cure-funding
+    # farm or the money, loot and safety objectives.
+    xp_yield = getattr(client.state, "farm_xp_yield", {}) or {}
+    xp_held = {path for entry in xp_yield.values()
+               if isinstance(entry, dict) and float(entry.get("until", 0.0) or 0.0) > now
+               for path in entry.get("maps", ())}
     usable = []
     hazardous = []
     # The safety view's usable spots, read only when the objectives' views
@@ -9724,10 +9739,16 @@ def _analyzer_farm_choice(
     marked = out_of_league_marks(client)
     views = (objectives if funding or "safety" in objectives
              else (*objectives, "safety"))
+    # By map: any spot sharing a held map (a circuit containing it) is held.
+    xp_farm = (not funding and effective_farm_objective(client.state) in
+               FarmCircuitTask.UNDERPERFORMING_OBJECTIVES)
     for position, objective in enumerate(views):
         extra = position >= len(objectives)
         for rank, spot in enumerate(seam_ranking(client, graph, objective)):
             legs = analyzer_spot_legs(spot, graph)
+            if (xp_farm and objective != "safety" and
+                    any(path in xp_held for path, _ in legs)):
+                continue
             if (legs and all(float(quarantine.get(path, 0.0) or 0.0) <= now
                              for path, _ in legs) and
                     not any(path in blocked for path, _ in legs) and
@@ -9790,8 +9811,7 @@ def _analyzer_farm_choice(
         plan.encounter_rated(entry[2]) for entry in (*usable, *spare, *hazardous))
 
     def passes(spot: dict) -> bool:
-        return plan.encounter_passes(spot) and (
-            plan.encounter_rated(spot) or not ratings_known)
+        return farm_verdict_passes(spot, ratings_known)
 
     def fallback_safety(spot: dict) -> float:
         return (plan.encounter_safety(spot) if plan.encounter_rated(spot)
@@ -10873,6 +10893,23 @@ class FarmCircuitTask(BotTask):
     FARM_NO_PROGRESS_SECONDS = 10 * 60
     # Time off the farm restarts the no-XP clock instead of counting against it.
     FARM_OBSERVATION_GAP_SECONDS = 60
+    # Live XP against the analyzer's prediction (_observe_underperforming_spot):
+    # on an analyzer spot farmed for XP, a window of this much time spent on
+    # its maps whose live XP rate stays under UNDERPERFORMING_SHARE of the
+    # spot's predicted xp_hour XP-quarantines it for
+    # UNDERPERFORMING_QUARANTINE_SECONDS, doubled with each repeat up to
+    # UNDERPERFORMING_QUARANTINE_MAX_SECONDS, when the next spot likely
+    # yields more. Tunable defaults (owner-facing, 2026-12-06).
+    # Live, on 2026-12-06, a one-leg circuit farmed underground_city_0_0 at
+    # 0.30M XP/h, a fifth of its 1.45M rating, for hours: one pudding's
+    # respawn while its orcs were never pulled.
+    UNDERPERFORMING_WINDOW_SECONDS = 30 * 60
+    UNDERPERFORMING_SHARE = 0.4
+    UNDERPERFORMING_QUARANTINE_SECONDS = 3 * 60 * 60
+    UNDERPERFORMING_QUARANTINE_MAX_SECONDS = 24 * 60 * 60
+    UNDERPERFORMING_SAVE_SECONDS = 60.0
+    # The objectives whose spots are judged by their XP rate.
+    UNDERPERFORMING_OBJECTIVES = ("xp", "balanced")
     OPTIONAL_RARE_DETOUR_INTERVAL = 30 * 60
     # Margins for analyzer picks with aggressive residents, and for the rest.
     AGGRESSIVE_SAFETY = (0.80, 0.95)
@@ -11069,6 +11106,14 @@ class FarmCircuitTask(BotTask):
                                       ROUTE_DEATH_VERDICT_WAIT_SECONDS)
         self._verdict_hold = False
         self._tier_progress_exp = 0
+        # The live-XP window on the current spot (_observe_underperforming_spot):
+        # seconds and character XP counted so far, and the last observation
+        # (time and XP; None before the first or after time away). The
+        # objective the analyzer choice last farmed for.
+        self._yield_at: float | None = None
+        self._yield_last_exp = 0
+        self._yield_saved_at = float("-inf")
+        self._objective = ""
         # Priests to pass over for temple food (autoplay's failed trips).
         self.avoid_priests = avoid_priests
         # A rebuilt circuit starts with fresh service tasks but keeps the
@@ -11539,6 +11584,198 @@ class FarmCircuitTask(BotTask):
         self._tier_progress_at = None
         return True
 
+    def _build_there(self, client: AtrinikClient, spot: dict) -> str:
+        """The build she would field on ``spot``: the operator's choice for
+        it or for every spot (builds.EVERY_SPOT), else the one she fields."""
+        choices = getattr(client.state, "build_choices", None) or {}
+        build = choices.get(str(spot.get("path"))) or choices.get(builds.EVERY_SPOT)
+        return build if build in builds.BUILD_NAMES else self._build_name
+
+    def _predicted_xp_hour(self, client: AtrinikClient, spot: dict,
+                           build: str | None = None) -> float | None:
+        """The XP rate predicted for a spot with a build (default: the one
+        she fields): its own encounter run's rating
+        (FarmAnalyzer.spot_ratings), else the ranking's, which rates the
+        operator's every-spot build or her ordinary kit. None without a
+        number."""
+        ratings = getattr(getattr(client, "farm_analyzer", None), "spot_ratings", None)
+        own = ((ratings(spot) or {}).get(build or self._build_name)
+               if callable(ratings) else None)
+        for source in (own or {}, spot):
+            value = source.get("xp_hour")
+            if (isinstance(value, (int, float)) and not isinstance(value, bool) and
+                    math.isfinite(value)):
+                return float(value)
+        return None
+
+    def _xp_yield(self, client: AtrinikClient, key: str) -> dict:
+        """Her spot's live-XP record (GameState.farm_xp_yield): the open
+        window's seconds and XP, the last live/predicted ratio, how often
+        it underperformed in a row (strikes) and its XP quarantine."""
+        store = client.state.farm_xp_yield
+        entry = store.pop(key, None)
+        if not isinstance(entry, dict):
+            entry = {"seconds": 0.0, "exp": 0, "strikes": 0, "until": 0.0}
+        # The newest record last: the bounded store (client.load_xp_yield)
+        # never evicts the spot she is on.
+        store[key] = entry
+        return entry
+
+    def _save_xp_yield(self, client: AtrinikClient, force: bool = False) -> None:
+        """Persist the live-XP records, at most every
+        UNDERPERFORMING_SAVE_SECONDS unless ``force``."""
+        now = self.clock()
+        if not force and now - self._yield_saved_at < self.UNDERPERFORMING_SAVE_SECONDS:
+            return
+        self._yield_saved_at = now
+        saver = getattr(client, "set_farm_xp_yield", None)
+        if saver is not None:
+            saver(client.state.farm_xp_yield)
+
+    def _alternative_spot(self, client: AtrinikClient
+                          ) -> tuple[dict | None, str]:
+        """The spot the analyzer choice would farm instead, with this one
+        XP-quarantined in memory only (restored afterwards), or None and
+        why not. While her spot passes the encounter verdict and is not
+        hazardous for her kit, a warned, unrated (once ratings are known)
+        or kit-hazardous fallback does not count: low XP never trades a
+        spot the verdict passes for one it only falls back to (owner
+        decision, 2026-12-05)."""
+        if route_death_blocked_maps(client, self.graph, search=False) is None:
+            return None, "a route-death verdict is pending"
+        entry = self._xp_yield(client, self._yield_key())
+        held = (entry.get("until", 0.0), entry.get("maps"))
+        entry["until"] = time.time() + self.UNDERPERFORMING_QUARANTINE_SECONDS
+        entry["maps"] = [path for path, _ in self.legs]
+        try:
+            choice = _analyzer_farm_choice(client, self.graph,
+                                           current_legs=tuple(self.legs))
+        finally:
+            entry["until"] = held[0]
+            if held[1] is None:
+                entry.pop("maps", None)
+            else:
+                entry["maps"] = held[1]
+        if choice is None or choice[1] == self.legs:
+            return None, "no other spot is usable"
+        _objective, legs, other = choice
+        current = self._ranked_spot(client) or self.spot or {}
+        ratings_known = (
+            bool(getattr(getattr(client, "farm_analyzer", None), "ratings_known", False)) or
+            farm_analyzer_plan.encounter_rated(current) or
+            farm_analyzer_plan.encounter_rated(other))
+        if (farm_verdict_passes(current, ratings_known) and
+                not farm_verdict_passes(other, ratings_known)):
+            return None, "no other spot passes the encounter verdict"
+        if (not kit_hazardous_spot(client, self.spot, self.legs, self.graph) and
+                kit_hazardous_spot(client, other, legs, self.graph)):
+            return None, "no other spot is safe for her kit"
+        return other, ""
+
+    def _yield_key(self) -> str:
+        return str((self.spot or {}).get("path") or self._spot_key())
+
+    def _observe_underperforming_spot(self, client: AtrinikClient,
+                                      farm: FarmTask) -> bool:
+        """Leave an analyzer spot whose live XP stays well below its prediction.
+
+        While she is on the current leg's map, the time and character XP of
+        each tick count towards her spot's window (GameState.farm_xp_yield,
+        kept across restarts, circuit rebuilds and build swaps); time away
+        (a service trip, a reconnect: a gap over
+        FARM_OBSERVATION_GAP_SECONDS) does not. Once the window holds
+        UNDERPERFORMING_WINDOW_SECONDS, its XP rate is compared with the
+        spot's predicted xp_hour (_predicted_xp_hour). At or above
+        UNDERPERFORMING_SHARE of it the spot's strikes reset. Under it, the
+        gap is recorded (farm-underperforming) and she leaves for the
+        analyzer choice's next spot (_alternative_spot) only when that
+        spot's prediction, scaled by its own last live/predicted ratio or
+        else this spot's, beats her live rate here: an analyzer that
+        over-predicts everywhere never walks her down its ranking. Leaving
+        puts the spot in the XP quarantine, which only the XP objectives'
+        spot choice reads, for UNDERPERFORMING_QUARANTINE_SECONDS doubled
+        with each strike up to UNDERPERFORMING_QUARANTINE_MAX_SECONDS; a
+        one-leg circuit is no longer held on its only leg. Otherwise she
+        stays and the record says why. Only spots farmed for an XP
+        objective (UNDERPERFORMING_OBJECTIVES) are judged, never one held to
+        fund a cure or for money. A window that ends mid-fight or mid-loot
+        waits until that is finished.
+        """
+        if (not self.analyzer_driven or self.child is None or
+                self._objective not in self.UNDERPERFORMING_OBJECTIVES or
+                client.state.map.path != self.child.navigation.destination):
+            self._yield_at = None
+            return False
+        now = self.clock()
+        exp = self._current_exp
+        if (self._yield_at is None or
+                now - self._yield_at > self.FARM_OBSERVATION_GAP_SECONDS):
+            self._yield_at, self._yield_last_exp = now, exp
+            return False
+        entry = self._xp_yield(client, self._yield_key())
+        entry["seconds"] = float(entry.get("seconds", 0.0)) + now - self._yield_at
+        entry["exp"] = int(entry.get("exp", 0)) + max(0, exp - self._yield_last_exp)
+        self._yield_at, self._yield_last_exp = now, exp
+        if (entry["seconds"] < self.UNDERPERFORMING_WINDOW_SECONDS or
+                self._busy_finishing_fight_or_loot(client, farm)):
+            self._save_xp_yield(client)
+            return False
+        spot = self._ranked_spot(client) or self.spot or {}
+        predicted = self._predicted_xp_hour(client, spot)
+        live = entry["exp"] * 3600.0 / entry["seconds"]
+        minutes = entry["seconds"] / 60.0
+        # The next window counts on from this observation.
+        entry["seconds"], entry["exp"] = 0.0, 0
+        if predicted is None or predicted <= 0:
+            self._save_xp_yield(client, force=True)
+            return False
+        ratio = live / predicted
+        entry["ratio"] = round(ratio, 4)
+        if ratio >= self.UNDERPERFORMING_SHARE:
+            entry["strikes"] = 0
+            self._save_xp_yield(client, force=True)
+            return False
+        name = spot.get("name") or self._spot_key()
+        detail = (f"{name}: live {live:,.0f} XP/h over {minutes:.0f} min is "
+                  f"{ratio:.0%} of the predicted {predicted:,.0f} XP/h")
+        other, reason = self._alternative_spot(client)
+        if other is not None:
+            other_predicted = self._predicted_xp_hour(
+                client, other, self._build_there(client, other))
+            other_ratio = (client.state.farm_xp_yield.get(str(other.get("path")), {})
+                           or {}).get("ratio")
+            if not isinstance(other_ratio, (int, float)) or isinstance(other_ratio, bool):
+                other_ratio = ratio
+            expected = (other_predicted or 0.0) * other_ratio
+            if not other_predicted:
+                reason = f"{other.get('name', '?')} has no XP rating"
+                other = None
+            elif expected <= live:
+                reason = (f"{other.get('name', '?')} would likely yield "
+                          f"{expected:,.0f} XP/h ({other_predicted or 0:,.0f} predicted "
+                          f"x {other_ratio:.0%}), no more than here")
+                other = None
+        recorder = getattr(client, "record_action", None)
+        if other is None:
+            detail += f"; staying: {reason}"
+            if recorder is not None:
+                recorder("farm-underperforming", detail)
+            log.warning("farm spot underperforms its rating: %s", detail)
+            self._save_xp_yield(client, force=True)
+            return False
+        entry["strikes"] = int(entry.get("strikes", 0)) + 1
+        seconds = min(self.UNDERPERFORMING_QUARANTINE_MAX_SECONDS,
+                      self.UNDERPERFORMING_QUARANTINE_SECONDS * 2 ** (entry["strikes"] - 1))
+        entry["until"] = max(float(entry.get("until", 0.0) or 0.0), time.time() + seconds)
+        entry["maps"] = [path for path, _ in self.legs]
+        detail += (f"; leaving for {other.get('name', '?')}, XP quarantine "
+                   f"{seconds / 3600:g} h (strike {entry['strikes']})")
+        if recorder is not None:
+            recorder("farm-underperforming", detail)
+        log.warning("farm spot underperforms its rating: %s", detail)
+        self._save_xp_yield(client, force=True)
+        return True
+
     @staticmethod
     def _combat_progression_level(client: AtrinikClient) -> int:
         """Use the equipped weapon school's level for authored farm bands."""
@@ -11755,6 +11992,7 @@ class FarmCircuitTask(BotTask):
                 return True
             return False
         objective, desired, spot = choice
+        self._objective = objective
         if desired == self.legs:
             self.spot = spot
             self._note_encounter(client, spot)
@@ -11769,6 +12007,8 @@ class FarmCircuitTask(BotTask):
         self._empty_spawn_since = 0.0
         self._tier_progress_at = None
         self._tier_progress_exp = self._current_exp
+        # Another spot: its own window (GameState.farm_xp_yield) goes on.
+        self._yield_at = None
         self.name = "farm-circuit:" + "+".join(
             path.rsplit("/", 1)[-1] for path, _ in self.legs)
         log.info("farming analyzer selected %s for %s: %s",
@@ -15712,7 +15952,8 @@ class FarmCircuitTask(BotTask):
             self._farm_started_at = 0.0
             return
         if (isinstance(farm, FarmTask) and
-                self._observe_stalled_farm(client, farm)):
+                (self._observe_stalled_farm(client, farm) or
+                 self._observe_underperforming_spot(client, farm))):
             if self._upgrade_progression(client, farm):
                 return
         now = self.clock()

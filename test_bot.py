@@ -13,6 +13,8 @@ import tempfile
 import types
 import shutil
 import sqlite3
+import subprocess
+import sys
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 from contextlib import suppress
@@ -22410,8 +22412,13 @@ if ("--approach-origin" in args and
         os.path.exists(os.path.join(os.path.dirname(sys.argv[0]), "REJECT_ORIGIN"))):
     raise SystemExit("unknown approach origin map: " +
                      args[args.index("--approach-origin") + 1])
+if ("--spell" in args and
+        os.path.exists(os.path.join(os.path.dirname(sys.argv[0]), "REFUSE_SPELL"))):
+    raise SystemExit(args[args.index("--spell") + 1] +
+                     " hurts only undead monsters, which the spell model does not handle")
 level = int(args[0])
 need = (("--damage-per-attack", "--mana-cost") if "--damage-per-attack" in args else
+        ("--spell", "--mana-cost") if "--damage-per-hit" in args else
         ("--melee-damage", "--weapon-class", "--weapon-speed")) + (
         "--content-root", "--server-root", "--ranking", "--json")
 missing = [flag for flag in need if flag not in args]
@@ -22449,7 +22456,7 @@ if "--combat-style" in args and os.path.exists(os.path.join(here, "FAIL_STYLED")
 if "--combat-style" in args and os.path.exists(os.path.join(here, "HANG")):
     import time
     time.sleep(60)
-if "--healing-per-second" in args:
+if "--healing-per-second" in args or "--heal-amount" in args:
     # Analyzer v3.11.0: schema 2, encounter fields applied only with a style,
     # which also lowers the safety she ranks by (min with encounter safety).
     styled = "--combat-style" in args
@@ -22465,13 +22472,24 @@ if "--healing-per-second" in args:
                           # Echoes the profile a styled run rated with.
                           encounter_need=" ".join(
                               " ".join(args[args.index(flag):args.index(flag) + 2])
-                              for flag in ("--damage-per-attack", "--max-aggro-pack")
+                              for flag in ("--damage-per-attack", "--damage-per-hit",
+                                           "--max-aggro-pack")
                               if flag in args))
             if styled:
                 result["safety_score"] = min(result["safety_score"], 0.4)
                 result["spot_safety_score"] = 0.4
 print(json.dumps(report))
 """
+
+
+def combat_profile_for_parser():
+    """Her ordinary melee profile, as the parser test sends it."""
+    from .farm_analyzer import CombatProfile
+    return CombatProfile(
+        skill="slash weapons", skill_level=40, attack="slash", damage=90,
+        weapon_class=48, weapon_speed=3.0, character_level=42, max_health=370,
+        speed=0.875, armour_class=67, protections=(("slash", 52),), max_aggro_pack=2,
+        combat_style="melee", healing_per_second=3.75)
 
 
 class FarmAnalyzerTests(unittest.TestCase):
@@ -22639,7 +22657,8 @@ class FarmAnalyzerTests(unittest.TestCase):
         args = profile.arguments()
         self.assertEqual(args[0], "10")
         self.assertNotIn("--melee-damage", args)
-        for flag, value in (("--damage-per-attack", "14.5"), ("--attack-delay", "1"),
+        # Until her cadence is measured, the server's 1.125 s per cast.
+        for flag, value in (("--damage-per-attack", "14.5"), ("--attack-delay", "1.125"),
                             ("--mana-cost", "8"), ("--mana-regen", "0.3"),
                             # 62 SP less three 4-SP heals held in reserve.
                             ("--max-mana", "50"), ("--attack-type", "magic"),
@@ -22670,6 +22689,209 @@ class FarmAnalyzerTests(unittest.TestCase):
         self.assertEqual(combat_profile(client, 14.5, "magic").combat_style, "melee")
         state.stats.update({"maxsp": 62, "regen_sp": 0})
         self.assertIn("--melee-damage", combat_profile(client, 14.5, "magic").arguments())
+
+    def test_observe_spells_measures_her_cast_cadence(self):
+        from . import builds
+
+        # Live, on 2026-12-06, her Firestorm casts came 1.36 s apart (the
+        # server's action timer is 1.125 s); the analyzer was told 1.0.
+        client = self.client()
+        analyzer = self.analyzer()
+        now = time.time()
+        client.offensive_casts = collections.deque([
+            (now - 30, "firestorm"), (now - 28.7, "firestorm"), (now - 27.3, "firestorm"),
+            # Seven seconds later: a retreat or a rest, not her cadence.
+            (now - 20, "firestorm"), (now - 18.62, "firestorm"),
+            (now - 18.0, "magic bullet")], maxlen=20)
+        analyzer.observe_spells(client)
+        self.assertEqual(analyzer.gaps_by_spell, {"firestorm": [1.3, 1.4, 1.38]})
+        # Each cast is read once.
+        analyzer.observe_spells(client)
+        self.assertEqual(analyzer.gaps_by_spell["firestorm"], [1.3, 1.4, 1.38])
+        client.offensive_casts.append((now - 16.6, "magic bullet"))
+        # A gap no server cast allows is not her cadence either.
+        client.offensive_casts.append((now - 16.4, "magic bullet"))
+        analyzer.observe_spells(client)
+        self.assertEqual(analyzer.gaps_by_spell["magic bullet"], [1.4])
+        # A heal or a crystal draw between two casts takes the action timer
+        # too: that gap is not her cadence; her own casts' FIREs are.
+        client.action_history = [
+            {"time": now - 14.8, "action": "fire", "detail": "magic bullet direction=3"},
+            {"time": now - 14.2, "action": "fire", "detail": "minor healing direction=0"},
+            {"time": now - 12.2, "action": "apply", "detail": "Gandyld's Mana Crystal"}]
+        client.offensive_casts.extend([(now - 14.8, "magic bullet"),
+                                       (now - 13.4, "magic bullet"),
+                                       (now - 12.0, "magic bullet"),
+                                       (now - 10.6, "magic bullet")])
+        analyzer.observe_spells(client)
+        # 16.4 -> 14.8 (1.6) and 12.0 -> 10.6 (1.4) count; around the heal
+        # (14.8 -> 13.4) and the crystal (13.4 -> 12.0) they do not.
+        self.assertEqual(analyzer.gaps_by_spell["magic bullet"], [1.4, 1.6, 1.4])
+        # A wall-clock step back never hides new casts: they are read by
+        # identity after the newest one already read.
+        client.offensive_casts.extend([(now - 500.0, "magic bullet"),
+                                       (now - 498.7, "magic bullet")])
+        analyzer.observe_spells(client)
+        self.assertEqual(analyzer.gaps_by_spell["magic bullet"], [1.4, 1.6, 1.4, 1.3])
+        # A cast fired without a commit (a defence's) sits between two of
+        # hers: not her cadence. Each cast's own FIRE, just before its
+        # commit, never counts against its gap.
+        client.action_history += [
+            {"time": now - 8.05, "action": "fire", "detail": "firestorm direction=1"},
+            {"time": now - 6.65, "action": "fire", "detail": "firestorm direction=1"},
+            {"time": now - 5.9, "action": "fire", "detail": "firestorm direction=2"},
+            {"time": now - 5.25, "action": "fire", "detail": "firestorm direction=1"}]
+        client.offensive_casts.extend([(now - 8.0, "firestorm"), (now - 6.6, "firestorm"),
+                                       (now - 5.2, "firestorm")])
+        analyzer.observe_spells(client)
+        self.assertEqual(analyzer.gaps_by_spell["firestorm"], [1.3, 1.4, 1.38, 1.4])
+        # Her memory keeps the gaps with the hits (bounded, validated).
+        self.assertEqual(builds.load_spell_samples({
+            "firestorm": {"hits": [12], "attack": "fire",
+                          "gaps": [1.3, "x", -1, True, 0.2, 3.5, float("nan"), 1.4]},
+            "magic bullet": {"hits": [30], "attack": "magic"}}), {
+            "firestorm": {"hits": [12], "attack": "fire", "gaps": [1.3, 1.4]},
+            "magic bullet": {"hits": [30], "attack": "magic"}})
+        saved = {}
+        client.state.player_name = "Sera"
+        client.set_spell_samples = saved.update
+        analyzer._load_samples(client, save=False)  # her (empty) memory
+        analyzer.gaps_by_spell = {"firestorm": [1.3, 1.4, 1.38]}
+        analyzer.samples_by_spell["firestorm"] = [12]
+        analyzer.attack_by_spell["firestorm"] = "fire"
+        analyzer._sample_count += 1
+        analyzer._load_samples(client)
+        self.assertEqual(saved["firestorm"]["gaps"], [1.3, 1.4, 1.38])
+        # A restart loads them back.
+        reloaded = self.analyzer()
+        client.state.spell_samples = builds.load_spell_samples(saved)
+        reloaded._load_samples(client, save=False)
+        self.assertEqual(reloaded.gaps_by_spell, {"firestorm": [1.3, 1.4, 1.38]})
+
+    def test_the_server_spell_model_is_passed_only_to_an_analyzer_that_takes_it(self):
+        from .farm_analyzer import (SPELL_MODEL_FLAGS, CombatProfile, FarmAnalyzer,
+                                    analyzer_has_spell_model)
+
+        analyzer = self.analyzer()
+        # The locked v3.11.0 parser has none of the flags.
+        self.assertFalse(analyzer.spell_model)
+        cli = analyzer.analyzer_root / "farming_analyzer" / "cli.py"
+        cli.write_text("\n".join(f'parser.add_argument("{flag}")'
+                                 for flag in SPELL_MODEL_FLAGS[:-1]))
+        self.assertFalse(analyzer_has_spell_model(analyzer.analyzer_root))
+        cli.write_text("\n".join(f'parser.add_argument("{flag}")'
+                                 for flag in SPELL_MODEL_FLAGS))
+        self.assertTrue(analyzer_has_spell_model(analyzer.analyzer_root))
+        upgraded = FarmAnalyzer(analyzer.analyzer_root, analyzer.content_root,
+                                analyzer.server_root)
+        profile = CombatProfile(
+            skill="wizardry spells", skill_level=16, attack="slash", damage=90,
+            weapon_class=48, weapon_speed=3.0, character_level=42, max_health=370,
+            speed=0.875, armour_class=67, protections=(), max_aggro_pack=6,
+            spell_damage=12.5, cast_delay=1.36, mana_cost=13, mana_regen=1.4,
+            max_mana=86, spell_attack="fire", meditation=True, combat_style="aoe-kite",
+            healing_per_second=3.75, aoe_radius=3, spell="firestorm", mana_reserve=12,
+            mana_crystal=100, health_regen=1.2, heal_amount=17.5, heal_cost=4,
+            heal_delay=1.36)
+        new = upgraded.command(profile, styled=True)
+        self.assertEqual(new[new.index("--spell") + 1], "firestorm")
+        self.assertEqual(new[new.index("--max-mana") + 1], "86")
+        old = analyzer.command(profile, styled=True)
+        self.assertNotIn("--spell", old)
+        self.assertEqual(old[old.index("--max-mana") + 1], "74")
+        self.assertEqual(old[old.index("--healing-per-second") + 1], "3.75")
+
+    def test_the_pinned_analyzer_parses_the_bots_arguments(self):
+        # The pinned bundle's own parser accepts every profile the bot sends,
+        # in the mode the bot detects for it.
+        from . import compatibility
+        from .farm_analyzer import CombatProfile, analyzer_has_spell_model
+        try:
+            installed = compatibility.inspect_bundle(
+                compatibility.default_cache_root(), compatibility.load_lock(), full=False)
+        except compatibility.CompatibilityError as error:
+            self.skipTest(f"no pinned bundle: {error}")
+        root = installed["analyzer"]
+        spell_model = analyzer_has_spell_model(root)
+        caster = CombatProfile(
+            skill="wizardry spells", skill_level=16, attack="slash", damage=90,
+            weapon_class=48, weapon_speed=3.0, character_level=42, max_health=370,
+            speed=0.875, armour_class=67, protections=(("slash", 52),), max_aggro_pack=6,
+            spell_damage=12.5, cast_delay=1.38, mana_cost=13, mana_regen=1.4,
+            max_mana=86, spell_attack="fire", meditation=True, combat_style="aoe-kite",
+            healing_per_second=3.75, aoe_radius=3, spell="firestorm", mana_reserve=12,
+            mana_crystal=100, health_regen=1.2, heal_amount=17.5, heal_cost=4,
+            heal_delay=1.38, rest_health=0.95)
+        profiles = (caster, dataclasses.replace(caster, heal_amount=0.0, heal_delay=0.0),
+                    dataclasses.replace(caster, mana_crystal=0, spell=""),
+                    combat_profile_for_parser())
+        script = ("import json, sys; sys.path.insert(0, sys.argv[1]); "
+                  "from farming_analyzer.cli import build_parser; "
+                  "[build_parser().parse_args(args) for args in json.loads(sys.argv[2])]")
+        arguments = [profile.arguments(styled, spell_model=spell_model)
+                     for profile in profiles for styled in (False, True)]
+        result = subprocess.run([sys.executable, "-I", "-c", script, str(root),
+                                 json.dumps(arguments)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr[-500:])
+
+    def test_the_analyzer_mode_is_shown_and_a_refused_spell_falls_back(self):
+        from .farm_analyzer import SPELL_MODEL_FLAGS, CombatProfile, FarmAnalyzer
+
+        analyzer = self.analyzer()
+        cli = analyzer.analyzer_root / "farming_analyzer" / "cli.py"
+        cli.write_text("\n".join(f'parser.add_argument("{flag}")'
+                                 for flag in SPELL_MODEL_FLAGS))
+        with self.assertLogs("atrinik_bot.farm_analyzer", "INFO") as logs:
+            upgraded = FarmAnalyzer(analyzer.analyzer_root, analyzer.content_root,
+                                    analyzer.server_root)
+        self.assertIn("server spell model", "\n".join(logs.output))
+        self.assertTrue(upgraded.snapshot("xp")["spell_model"])
+        self.assertFalse(analyzer.snapshot("xp")["spell_model"])
+        (analyzer.analyzer_root / "farming_analyzer" / "REFUSE_SPELL").write_text("")
+        profile = CombatProfile(
+            skill="wizardry spells", skill_level=16, attack="slash", damage=90,
+            weapon_class=48, weapon_speed=3.0, character_level=42, max_health=370,
+            speed=0.875, armour_class=67, protections=(), spell_damage=12.5,
+            cast_delay=1.38, mana_cost=13, mana_regen=1.4, max_mana=86,
+            spell_attack="fire", spell="firestorm", mana_reserve=12)
+
+        async def scenario():
+            # The refused spell is dropped and the run retried at once.
+            await upgraded._run(profile)
+            self.assertEqual(upgraded.status, "ready", upgraded.error)
+            self.assertEqual(set(upgraded.refused_spells), {"firestorm"})
+            self.assertIn("--damage-per-attack", upgraded.report["args"])
+            self.assertNotIn("--spell", upgraded.command(profile))
+            # Named again once the refusal has aged out.
+            upgraded.refused_spells["firestorm"] -= upgraded.SPELL_REFUSAL_SECONDS
+            self.assertIn("--spell", upgraded.command(profile))
+
+        asyncio.run(scenario())
+
+    def test_a_fielded_builds_new_inputs_re_rate_it(self):
+        from .farm_analyzer import CombatProfile
+
+        analyzer = self.analyzer()
+        rated = CombatProfile(
+            skill="wizardry spells", skill_level=16, attack="slash", damage=1,
+            weapon_class=1, weapon_speed=3.0, character_level=42, max_health=370,
+            speed=0.875, armour_class=67, protections=(), spell_damage=12.5,
+            cast_delay=1.38, mana_cost=13, mana_regen=1.4, max_mana=86,
+            spell_attack="fire", combat_style="aoe-kite", healing_per_second=3.0,
+            mana_crystal=100)
+        analyzer._style_profiles["aoe"] = rated
+        self.assertFalse(analyzer._build_inputs_changed("aoe", rated))
+        self.assertTrue(analyzer._build_inputs_changed(
+            "aoe", dataclasses.replace(rated, mana_crystal=0)))
+        self.assertTrue(analyzer._build_inputs_changed(
+            "aoe", dataclasses.replace(rated, cast_delay=1.125)))
+        self.assertFalse(analyzer._build_inputs_changed("single", rated))
+        # The merged run re-rates its build on the same inputs.
+        analyzer.report = {"rankings": {}}
+        analyzer.encounter_generation = analyzer.report_generation
+        analyzer.encounter_profile = rated
+        self.assertFalse(analyzer.encounter_due(rated))
+        self.assertTrue(analyzer.encounter_due(dataclasses.replace(rated, mana_crystal=0)))
 
     def test_the_circuit_follows_the_shared_training_plan(self):
         from .farm_analyzer import automatic_training_plan
@@ -25734,6 +25956,272 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn(self.TREES, client.state.farm_zone_quarantine)
         explicit = FarmCircuitTask(built_graph(), [(self.TREES, "evil treant")])
         self.assertFalse(explicit.analyzer_driven)
+
+    def underperforming_circuit(self, xp_hour=1_000_000.0, pocket_xp_hour=3_000_000.0):
+        now = [1000.0]
+        trees = analyzer_spot("Trees", [self.TREES], ["evil treant L13"])
+        trees["xp_hour"] = xp_hour
+        pocket = analyzer_spot("Pocket", [self.POCKET], ["evil treant L13"])
+        pocket["xp_hour"] = pocket_xp_hour
+        client = self.client({"xp": [trees, pocket]})
+        circuit = FarmCircuitTask(built_graph(), [(self.TREES, "evil treant")],
+                                  analyzer_driven=True, spot=trees, clock=lambda: now[0])
+        circuit.child = circuit._new_child()
+        circuit._objective = "xp"
+        client.state.map.path = self.TREES
+        farm = circuit.child.task
+
+        def farm_for(minutes, xp_per_minute):
+            left = False
+            for _ in range(minutes):
+                now[0] += 60
+                circuit._current_exp += xp_per_minute
+                left = circuit._observe_underperforming_spot(client, farm) or left
+            return left
+
+        return client, circuit, farm, farm_for, now
+
+    def xp_held(self, client, path):
+        """The spot's XP quarantine end (0 when none)."""
+        return float((client.state.farm_xp_yield.get(path) or {}).get("until", 0.0))
+
+    def test_the_xp_hold_covers_every_spot_sharing_a_held_map(self):
+        from .navigation import _analyzer_farm_choice
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        circuit_spot = analyzer_spot("Trees circuit", [self.TREES, self.UPPER],
+                                     ["evil treant L13"])
+        circuit_spot["xp_hour"] = 2_000_000.0
+        client.farm_analyzer.rankings["xp"].insert(1, circuit_spot)
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertTrue(farm_for(30, 5_000))
+        self.assertEqual(client.state.farm_xp_yield[self.TREES]["maps"], [self.TREES])
+        # The circuit containing Trees is held too: Pocket is next.
+        self.assertTrue(self.records(client)[-1].endswith(
+            "leaving for Pocket, XP quarantine 3 h (strike 1)"), self.records(client))
+        self.assertEqual(_analyzer_farm_choice(client, built_graph())[2]["name"], "Pocket")
+        # The safety view, read when nothing else passes, never applies it.
+        client.farm_analyzer.rankings = {"safety": [circuit_spot]}
+        self.assertEqual(_analyzer_farm_choice(client, built_graph())[2]["name"],
+                         "Trees circuit")
+
+    def test_an_unrated_alternative_is_named_as_such(self):
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit(
+            pocket_xp_hour=None)
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(30, 5_000))
+        self.assertTrue(self.records(client)[-1].endswith(
+            "staying: Pocket has no XP rating"), self.records(client))
+        # Rated with the build she would field there.
+        client.state.build_choices = {self.POCKET: "aoe"}
+        client.farm_analyzer.spot_ratings = lambda spot: {"aoe": {"xp_hour": 3_000_000.0}}
+        self.assertTrue(farm_for(30, 5_000))
+
+    def test_the_bounded_records_keep_the_spot_she_is_on(self):
+        from .client import MAX_XP_YIELD_SPOTS, load_xp_yield
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(5, 5_000))
+        for index in range(MAX_XP_YIELD_SPOTS + 5):
+            client.state.farm_xp_yield[f"/other_{index}"] = {"seconds": 1.0}
+        self.assertFalse(farm_for(1, 5_000))
+        kept = load_xp_yield(client.state.farm_xp_yield)
+        self.assertEqual(len(kept), MAX_XP_YIELD_SPOTS)
+        self.assertEqual(kept[self.TREES]["seconds"], 6 * 60)
+
+    def records(self, client):
+        return [entry["detail"] for entry in client.decision_history
+                if entry["action"] == "farm-underperforming"]
+
+    def test_a_spot_far_below_its_predicted_xp_rate_is_left(self):
+        # Live, on 2026-12-06: a one-leg circuit farmed underground_city_0_0
+        # at 0.30M XP/h against its 1.45M rating, for hours.
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        # 0.6M XP/h for half an hour is 60% of the rating: kept.
+        self.assertFalse(farm_for(30, 10_000))
+        self.assertEqual(self.xp_held(client, self.TREES), 0.0)
+        # 0.3M XP/h for the next half hour, and Pocket likely yields 0.9M
+        # (3M at the 30% seen here): left, in the XP quarantine only.
+        self.assertTrue(farm_for(30, 5_000))
+        self.assertAlmostEqual(self.xp_held(client, self.TREES) - time.time(),
+                               circuit.UNDERPERFORMING_QUARANTINE_SECONDS, delta=10)
+        self.assertNotIn(self.TREES, client.state.farm_zone_quarantine)
+        self.assertEqual(self.records(client), [
+            "Trees: live 300,000 XP/h over 30 min is 30% of the predicted 1,000,000 XP/h; "
+            "leaving for Pocket, XP quarantine 3 h (strike 1)"])
+        # The one-leg circuit moves on to the next ranked spot.
+        self.assertTrue(circuit._upgrade_progression(client, farm))
+        self.assertEqual(circuit.spot["name"], "Pocket")
+        # Only her XP objectives skip it: farming for money she may go back.
+        from .navigation import _analyzer_farm_choice
+        client.state.farm_objective = "money"
+        client.farm_analyzer.rankings["money"] = [client.farm_analyzer.rankings["xp"][0]]
+        self.assertEqual(_analyzer_farm_choice(client, built_graph())[2]["name"], "Trees")
+
+    def test_an_analyzer_that_over_predicts_everywhere_never_walks_her_down(self):
+        # Three times over: Trees 0.9M predicted, 0.3M live; Pocket 0.6M
+        # predicted would likely yield 0.2M. She stays.
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit(
+            xp_hour=900_000.0, pocket_xp_hour=600_000.0)
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(30, 5_000))
+        self.assertEqual(self.xp_held(client, self.TREES), 0.0)
+        self.assertTrue(self.records(client)[-1].endswith(
+            "staying: Pocket would likely yield 200,000 XP/h (600,000 predicted x 33%), "
+            "no more than here"), self.records(client))
+        # Pocket's own ratio, once seen, replaces this spot's.
+        client.state.farm_xp_yield[self.POCKET] = {"ratio": 0.9}
+        self.assertTrue(farm_for(30, 5_000))
+
+    def test_repeated_underperformance_doubles_the_quarantine_and_survives_restarts(self):
+        client, circuit, farm, farm_for, now = self.underperforming_circuit()
+        saved = {}
+        client.set_farm_xp_yield = lambda entries: saved.update(
+            {key: dict(value) for key, value in entries.items()})
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(20, 2_000))
+        # A rebuilt circuit (a restart, a build swap) goes on with the window.
+        self.assertEqual(saved[self.TREES]["seconds"], 20 * 60)
+        rebuilt = FarmCircuitTask(built_graph(), [(self.TREES, "evil treant")],
+                                  analyzer_driven=True, spot=circuit.spot,
+                                  clock=lambda: now[0])
+        rebuilt.child = rebuilt._new_child()
+        rebuilt._objective = "xp"
+        rebuilt._current_exp = circuit._current_exp
+        self.assertFalse(rebuilt._observe_underperforming_spot(client, farm))
+        for _ in range(10):
+            now[0] += 60
+            rebuilt._current_exp += 2_000
+            left = rebuilt._observe_underperforming_spot(client, farm)
+        self.assertTrue(left)
+        self.assertEqual(client.state.farm_xp_yield[self.TREES]["strikes"], 1)
+        # The next time it underperforms, six hours.
+        client.state.farm_xp_yield[self.TREES]["until"] = 0.0
+        left = False
+        for _ in range(31):
+            now[0] += 60
+            rebuilt._current_exp += 2_000
+            left = rebuilt._observe_underperforming_spot(client, farm) or left
+        self.assertTrue(left)
+        self.assertAlmostEqual(self.xp_held(client, self.TREES) - time.time(), 6 * 3600,
+                               delta=10)
+        self.assertTrue(self.records(client)[-1].endswith("XP quarantine 6 h (strike 2)"))
+        # Her memory keeps the records, bounded and validated.
+        from .client import load_xp_yield
+        self.assertEqual(load_xp_yield({"/a": {"seconds": float("nan"), "exp": 5,
+                                               "strikes": 99, "until": -1, "ratio": 0.3},
+                                        "/b": "x", 7: {}}),
+                         {"/a": {"seconds": 0.0, "exp": 5, "strikes": 16, "until": 0.0,
+                                 "ratio": 0.3}})
+        # A spot at its rating again starts over.
+        client.state.farm_xp_yield[self.TREES]["until"] = 0.0
+        for _ in range(31):
+            now[0] += 60
+            rebuilt._current_exp += 20_000
+            rebuilt._observe_underperforming_spot(client, farm)
+        self.assertEqual(client.state.farm_xp_yield[self.TREES]["strikes"], 0)
+
+    def test_she_stays_on_an_underperforming_spot_when_nothing_else_is_usable(self):
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        client.farm_analyzer = StubAnalyzer({"xp": [circuit.spot]})
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(30, 0))
+        self.assertEqual(self.xp_held(client, self.TREES), 0.0)
+        self.assertEqual(len(self.records(client)), 1)
+        self.assertTrue(self.records(client)[0].endswith("; staying: no other spot is usable"))
+        # With a route-death verdict pending, the record says so.
+        from . import navigation
+        with patch.object(navigation, "route_death_blocked_maps", return_value=None):
+            self.assertFalse(farm_for(30, 0))
+        self.assertTrue(self.records(client)[-1].endswith(
+            "; staying: a route-death verdict is pending"))
+
+    def test_low_xp_never_trades_a_passing_spot_for_a_warned_fallback(self):
+        # Trees passes the encounter verdict; the only other spot, Pocket, is
+        # warned (a fallback only; owner decision, 2026-12-05): she stays.
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        rated = {"analyzer_schema_version": 2, "encounter_applied": True,
+                 "encounter_style": "aoe-kite", "worst_pack": 3.0}
+        trees, pocket = client.farm_analyzer.rankings["xp"]
+        trees.update(rated, encounter_safety=0.95)
+        pocket.update(rated, encounter_safety=0.60)
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(30, 0))
+        self.assertEqual(self.xp_held(client, self.TREES), 0.0)
+        self.assertTrue(self.records(client)[-1].endswith(
+            "staying: no other spot passes the encounter verdict"))
+        # Nor for an unrated one once ratings are known: the choice only
+        # falls back to it.
+        for key in rated:
+            pocket.pop(key)
+        pocket.pop("encounter_safety")
+        client.farm_analyzer.ratings_known = True
+        self.assertFalse(farm_for(30, 0))
+        self.assertEqual(self.xp_held(client, self.TREES), 0.0)
+        # A passing alternative is taken.
+        pocket.update(rated, encounter_safety=0.90)
+        self.assertTrue(farm_for(30, 2_000))
+        self.assertGreater(self.xp_held(client, self.TREES), 0.0)
+
+    def test_the_fielded_builds_own_rating_is_the_prediction(self):
+        # Every spot is set to the AoE build (the ranking rates it), but a
+        # gap left her fielding melee here: its own rating is the measure.
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        circuit._build_name = "melee"
+        client.farm_analyzer.spot_ratings = lambda spot: {
+            "aoe": {"xp_hour": 1_000_000.0}, "melee": {"xp_hour": 400_000.0}}
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        # 0.3M XP/h is 75% of melee's 0.4M: kept.
+        self.assertFalse(farm_for(30, 5_000))
+        self.assertEqual(self.xp_held(client, self.TREES), 0.0)
+        # Unrated, the ranking's own number stands.
+        client.farm_analyzer.spot_ratings = lambda spot: {"melee": None}
+        self.assertTrue(farm_for(30, 5_000))
+
+    def test_the_analyzer_choice_sets_the_objective_and_a_switch_restarts_the_clock(self):
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        circuit._objective = ""
+        self.assertFalse(circuit._upgrade_progression(client, farm))
+        self.assertEqual(circuit._objective, "xp")
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(20, 0))
+        self.assertEqual(client.state.farm_xp_yield[self.TREES]["seconds"], 20 * 60)
+        # Another spot ranks well ahead: she switches; this spot's window is
+        # kept for her return, and the next observation starts afresh.
+        client.farm_analyzer.rankings["xp"][1]["xp_hour"] = 100_000_000.0
+        client.farm_analyzer.rankings["xp"].reverse()
+        self.assertTrue(circuit._upgrade_progression(client, farm))
+        self.assertEqual(circuit.spot["name"], "Pocket")
+        self.assertIsNone(circuit._yield_at)
+        self.assertEqual(client.state.farm_xp_yield[self.TREES]["seconds"], 20 * 60)
+
+    def test_only_time_on_the_spot_counts_against_its_rating(self):
+        client, circuit, farm, farm_for, now = self.underperforming_circuit()
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(20, 2_000))
+        # An hour away (a service trip): never counted, nor its XP.
+        client.state.map.path = self.POCKET
+        self.assertFalse(farm_for(60, 50_000))
+        client.state.map.path = self.TREES
+        self.assertFalse(farm_for(1, 2_000))
+        self.assertFalse(farm_for(9, 2_000))
+        self.assertEqual(self.xp_held(client, self.TREES), 0.0)
+        # Ten more minutes on the spot complete the window.
+        self.assertTrue(farm_for(1, 2_000))
+
+    def test_spots_held_for_money_or_without_a_rating_are_not_judged_by_xp(self):
+        for objective, xp_hour in (("safety", 1_000_000.0), ("money", 1_000_000.0),
+                                   ("xp", None), ("balanced", 0.0)):
+            client, circuit, farm, farm_for, _now = self.underperforming_circuit(xp_hour)
+            circuit._objective = objective
+            self.assertFalse(farm_for(61, 0), objective)
+            self.assertEqual(self.xp_held(client, self.TREES), 0.0, objective)
+        # A window that ends mid-fight waits for the fight to end.
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        with patch.object(FarmCircuitTask, "_busy_finishing_fight_or_loot",
+                          return_value=True):
+            self.assertFalse(farm_for(40, 2_000))
+        self.assertTrue(farm_for(1, 2_000))
 
     def test_failures_from_before_the_circuit_are_not_new(self):
         trees = analyzer_spot("Trees", [self.TREES], ["evil treant L13"])
@@ -44394,10 +44882,12 @@ class BuildPerSpotTests(unittest.TestCase):
         samples = {"magic bullet": [10, 12, 14], "firestorm": [11, 13]}
         attacks = {"magic bullet": "magic", "firestorm": "fire"}
         single = build_profile(client, "single", "magic bullet", base, samples, attacks)
+        # Her whole bar, 12 of it kept for three heals.
         self.assertEqual((single.skill, single.skill_level, single.spell_damage,
-                          single.mana_cost, single.max_mana, single.mana_regen,
-                          single.spell_attack, single.max_aggro_pack, single.combat_style),
-                         ("wizardry spells", 15, 12.0, 4, 108, 1.2, "magic", 1,
+                          single.mana_cost, single.max_mana, single.offence_mana,
+                          single.mana_regen, single.spell_attack, single.max_aggro_pack,
+                          single.combat_style),
+                         ("wizardry spells", 15, 12.0, 4, 120, 108, 1.2, "magic", 1,
                           "ranged-kite"))
         self.assertIn("--damage-per-attack", single.arguments(styled=True))
         table = {"firestorm": (3, 5), "magic bullet": (7, 5)}
@@ -44413,6 +44903,149 @@ class BuildPerSpotTests(unittest.TestCase):
         # A bar that cannot pay the spell beyond the reserve: no profile.
         client.state.stats.update(maxsp=20)
         self.assertIsNone(build_profile(client, "aoe", "firestorm", base, samples, attacks))
+
+    def test_a_caster_profile_feeds_her_measured_numbers(self):
+        """Sera live, on 2026-12-06: Wizardry 16, 86 SP, Gandyld's crystal of
+        100 (43 in it), 1.4 SP/s and 1.2 HP/s; Firestorm hit lines of 10 to
+        14 (12.5 on average, 13 their median), casts 1.36 s apart and minor
+        heals of 17.5 HP for 4 SP."""
+        from .farm_analyzer import (CAST_DELAY_FALLBACK, SPELL_MODEL_FLAGS, CombatProfile,
+                                    build_profile)
+        client = self._client()
+        state = client.state
+        state.stats.update(regen_sp=1.4, regen_hp=1.2, maxsp=86)
+        for item in state.inventory:
+            if item.name in ("minor healing",):
+                item.extra["cost"] = 4
+            if item.name == "magic bullet":
+                item.extra["cost"] = 11
+        state.place_item(Item(300, item_type=c.TYPE_SPELL, name="firestorm",
+                              extra={"cost": 13}), 7)
+        state.place_item(Item(301, item_type=c.TYPE_SKILL, name="meditation",
+                              extra={"level": 0}), 7)
+        crystal = Item(302, item_type=c.TYPE_POWER_CRYSTAL, name="Gandyld's Mana Crystal",
+                       extra={"crystal_capacity": 100, "crystal_stored": 43})
+        state.place_item(crystal, 7)
+        base = CombatProfile(skill="slash weapons", skill_level=40, attack="slash",
+                             damage=90, weapon_class=48, weapon_speed=3.0,
+                             character_level=42, max_health=370, speed=0.875,
+                             armour_class=67, protections=(), max_aggro_pack=2,
+                             combat_style="melee", healing_per_second=3.75)
+        table = {"firestorm": (3, 5), "magic bullet": (7, 5)}
+        samples = {"firestorm": [11, 12, 14, 14, 14, 10]}
+        attacks = {"firestorm": "fire"}
+        gaps = {"firestorm": [1.3, 1.4, 1.38]}
+        aoe = build_profile(client, "aoe", "firestorm", base, samples, attacks, table,
+                            cadence=gaps, heal=17.5)
+        # Her cadence is the median gap.
+        self.assertEqual(
+            (aoe.spell, aoe.spell_damage, aoe.cast_delay, aoe.max_mana, aoe.mana_reserve,
+             aoe.offence_mana, aoe.mana_crystal, aoe.crystal_charge, aoe.health_regen,
+             aoe.heal_amount, aoe.heal_cost, aoe.heal_delay, aoe.meditation,
+             aoe.rest_health),
+            ("firestorm", 12.5, 1.38, 86, 12, 74, 100, 43, 1.2, 17.5, 4, 1.38, True, 0.95))
+        # She draws the crystal mid-fight: it adds to the casts a kill may take.
+        self.assertAlmostEqual(aoe.bar_casts, (74 + 100) / 13)
+
+        def value(args, flag):
+            return args[args.index(flag) + 1]
+
+        modelled = aoe.arguments(styled=True, spell_model=True)
+        for flag, expected in (("--spell", "firestorm"), ("--damage-per-hit", "12.5"),
+                               ("--attack-delay", "1.38"), ("--max-mana", "86"),
+                               ("--mana-reserve", "12"), ("--mana-crystal", "100"),
+                               ("--health-regen", "1.2"), ("--rest-health", "0.95"),
+                               ("--heal-amount", "17.5"),
+                               ("--heal-cost", "4"), ("--heal-delay", "1.38"),
+                               ("--combat-style", "aoe-kite"), ("--aoe-radius", "3")):
+            self.assertEqual(value(modelled, flag), expected, flag)
+        self.assertIn("--meditation", modelled)
+        self.assertNotIn("--damage-per-attack", modelled)
+        self.assertNotIn("--healing-per-second", modelled)
+        # The ranking run takes her health and heal numbers too, no style.
+        ranking = aoe.arguments(spell_model=True)
+        self.assertIn("--heal-amount", ranking)
+        self.assertNotIn("--combat-style", ranking)
+        # The locked v3.11.0 analyzer: the mean hit per cast, the bar beyond
+        # the reserve, the crystal and the healing estimate.
+        legacy = aoe.arguments(styled=True)
+        for flag, expected in (("--damage-per-attack", "12.5"), ("--attack-delay", "1.38"),
+                               ("--max-mana", "74"), ("--mana-crystal", "100"),
+                               ("--healing-per-second", "3.75")):
+            self.assertEqual(value(legacy, flag), expected, flag)
+        for flag in SPELL_MODEL_FLAGS:
+            self.assertNotIn(flag, legacy)
+        # Before her cadence is measured: the server's action timer; before a
+        # heal has landed: no heal spell, the healing estimate stays.
+        fresh = build_profile(client, "aoe", "firestorm", base, samples, attacks, table)
+        self.assertEqual((fresh.cast_delay, fresh.heal_amount, fresh.heal_delay),
+                         (CAST_DELAY_FALLBACK, 0.0, 0.0))
+        fresh_args = fresh.arguments(styled=True, spell_model=True)
+        self.assertIn("--healing-per-second", fresh_args)
+        self.assertNotIn("--heal-amount", fresh_args)
+        # A spell the server's table lacks is not named: its mean hit is.
+        unknown = build_profile(client, "single", "magic bullet", base,
+                                {"magic bullet": [30]}, {"magic bullet": "magic"},
+                                {"firestorm": (3, 5)}, cadence=gaps)
+        unknown_args = unknown.arguments(spell_model=True)
+        self.assertEqual(unknown.spell, "")
+        self.assertNotIn("--spell", unknown_args)
+        self.assertEqual(value(unknown_args, "--damage-per-attack"), "30")
+        self.assertEqual(value(unknown_args, "--mana-reserve"), "12")
+        # Without food she cannot bank it: only its charge counts, unless
+        # food never drains on her server (hunger.food_obsolete).
+        state.stats["food"] = 0
+        hungry = build_profile(client, "aoe", "firestorm", base, samples, attacks, table)
+        self.assertEqual((hungry.mana_crystal, hungry.crystal_charge), (43, 43))
+        state.food_obsolete = "on"
+        self.assertEqual(build_profile(client, "aoe", "firestorm", base, samples, attacks,
+                                       table).mana_crystal, 100)
+        state.food_obsolete = "off"
+        state.stats["food"] = 300
+        # An unpaid crystal, or one never examined, adds nothing.
+        crystal.flags |= c.ITEM_UNPAID
+        self.assertEqual(build_profile(client, "aoe", "firestorm", base, samples, attacks,
+                                       table).mana_crystal, 0)
+        crystal.flags &= ~c.ITEM_UNPAID
+        crystal.extra = {}
+        unexamined = build_profile(client, "aoe", "firestorm", base, samples, attacks, table)
+        self.assertEqual((unexamined.mana_crystal, unexamined.crystal_charge), (0, 0))
+        self.assertNotIn("--mana-crystal", unexamined.arguments(spell_model=True))
+
+    def test_measured_caster_changes_call_for_a_new_ranking(self):
+        from .farm_analyzer import CombatProfile
+        base = CombatProfile(skill="wizardry spells", skill_level=16, attack="slash",
+                             damage=1, weapon_class=1, weapon_speed=3.0,
+                             character_level=42, max_health=370, speed=0.875,
+                             armour_class=67, protections=(), spell_damage=12.5,
+                             cast_delay=1.36, mana_cost=13, mana_regen=1.4, max_mana=86,
+                             spell_attack="fire", combat_style="aoe-kite",
+                             healing_per_second=3.0, spell="firestorm", mana_reserve=12,
+                             mana_crystal=100, health_regen=1.2, heal_amount=17.5,
+                             heal_cost=4, heal_delay=1.36)
+        # Noise (her cadence within 15%), and the crystal's charge (shown,
+        # never ranked by), do not.
+        same = dataclasses.replace(base, cast_delay=1.5, crystal_charge=10, heal_amount=18.0,
+                                   heal_delay=1.5)
+        for spell_model in (False, True):
+            self.assertFalse(base.materially_differs(same, spell_model))
+            self.assertFalse(base.encounters_differ(same, spell_model))
+        # A point of SP either way is not material either.
+        self.assertFalse(dataclasses.replace(base, max_mana=87).materially_differs(base))
+        for change in (dict(cast_delay=1.125), dict(mana_crystal=0), dict(mana_crystal=200),
+                       dict(mana_reserve=0)):
+            self.assertTrue(dataclasses.replace(base, **change).materially_differs(base),
+                            change)
+        # What only the server spell model is passed: only with it.
+        for change in (dict(health_regen=2.0), dict(spell="")):
+            changed = dataclasses.replace(base, **change)
+            self.assertFalse(changed.materially_differs(base), change)
+            self.assertTrue(changed.materially_differs(base, spell_model=True), change)
+        for change in (dict(heal_amount=12.0), dict(heal_cost=6), dict(heal_delay=2.0)):
+            changed = dataclasses.replace(base, **change)
+            self.assertFalse(changed.encounters_differ(base), change)
+            self.assertTrue(changed.encounters_differ(base, spell_model=True), change)
+        self.assertEqual(CombatProfile.from_description(base.describe()), base)
 
     def test_an_unsampled_spell_is_estimated_by_the_server_formula(self):
         from .farm_analyzer import (CombatProfile, build_profile, estimated_spell_damage,
@@ -44705,10 +45338,11 @@ class BuildPerSpotTests(unittest.TestCase):
         analyzer.samples_by_spell["firestorm"] = [11, 11, 13, 11]
         analyzer.attack_by_spell["firestorm"] = "fire"
         aoe = analyzer.ranking_profile(client, ordinary)
-        self.assertEqual((aoe.spell_damage, aoe.mana_cost, aoe.max_mana, aoe.mana_regen,
-                          aoe.spell_attack, aoe.combat_style, aoe.max_aggro_pack,
-                          aoe.aoe_radius),
-                         (11.0, 13, 70, 1.4, "fire", "aoe-kite", 6, 3))
+        # The mean of her hits; her whole 82 SP bar, 70 beyond the reserve.
+        self.assertEqual((aoe.spell_damage, aoe.mana_cost, aoe.max_mana, aoe.offence_mana,
+                          aoe.mana_regen, aoe.spell_attack, aoe.combat_style,
+                          aoe.max_aggro_pack, aoe.aoe_radius),
+                         (11.5, 13, 82, 70, 1.4, "fire", "aoe-kite", 6, 3))
         # One she cannot field (or whose numbers do not describe it): hers.
         client.fieldable_builds = {"melee": ""}
         self.assertEqual(analyzer.ranking_profile(client, ordinary), ordinary)
@@ -44736,7 +45370,9 @@ class BuildPerSpotTests(unittest.TestCase):
             await analyzer._task
             args = analyzer.report["args"]
             self.assertEqual(args[0], "15")
-            self.assertEqual(args[args.index("--damage-per-attack") + 1], "11")
+            # The locked analyzer (no server spell model): her mean hit per
+            # cast and the bar beyond the reserve.
+            self.assertEqual(args[args.index("--damage-per-attack") + 1], "11.5")
             self.assertEqual(args[args.index("--mana-cost") + 1], "13")
             self.assertEqual(args[args.index("--max-mana") + 1], "70")
             self.assertEqual(args[args.index("--attack-type") + 1], "fire")
@@ -44747,8 +45383,8 @@ class BuildPerSpotTests(unittest.TestCase):
             # ...and the dashboard shows it.
             shown = analyzer.snapshot("xp")["profile"]
             self.assertEqual((shown["combat_style"], shown["spell_damage"],
-                              shown["max_mana"], shown["mana_cost"],
-                              shown["spell_attack"]), ("aoe-kite", 11.0, 70, 13, "fire"))
+                              shown["max_mana"], shown["mana_reserve"], shown["mana_cost"],
+                              shown["spell_attack"]), ("aoe-kite", 11.5, 82, 12, 13, "fire"))
             # The merged (verdict) run rates the same build, even before
             # any circuit has listed her builds (right after a restart).
             client.active_build = "melee"
@@ -44759,7 +45395,7 @@ class BuildPerSpotTests(unittest.TestCase):
             self.assertEqual(analyzer.encounter_key, "aoe")
             self.assertEqual(analyzer.ranking("xp")[0]["encounter_style"], "aoe-kite")
             self.assertEqual(analyzer.encounter_profile.combat_style, "aoe-kite")
-            self.assertEqual(analyzer.encounter_profile.spell_damage, 11.0)
+            self.assertEqual(analyzer.encounter_profile.spell_damage, 11.5)
             # A merged run that rated spots: unrated ones no longer pass.
             self.assertTrue(analyzer.ratings_known)
             client.fieldable_builds = {"melee": "", "aoe": "firestorm"}

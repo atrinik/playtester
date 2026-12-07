@@ -348,6 +348,10 @@ class GameState:
     vendor_quotes: dict[str, dict[str, int | float | str]] = field(
         default_factory=dict)
     farm_zone_quarantine: dict[str, float] = field(default_factory=dict)
+    # Analyzer spot path -> its live-XP record (navigation.FarmCircuitTask.
+    # _observe_underperforming_spot): open window seconds and XP, last
+    # live/predicted ratio, strikes, XP-quarantine end (wall clock).
+    farm_xp_yield: dict[str, dict] = field(default_factory=dict)
     # Farm leg map -> when a train of followers held her approach to it
     # (approach-train-held), the last day's: each repeat backs it off
     # longer (FarmCircuitTask._leave_train_held_spot).

@@ -162,14 +162,21 @@ nearly unchanged. Live, Wizardry XP did not move for hours.
 - **A bar that cannot cast trains the weapon.** Spell-only training needs
   max mana to cover one cast beyond the healing reserve.
 - **The analyzer ranks spell kills.** The profile sent for Wizardry training
-  is the caster model: the median raw damage of her recent spell hits, taken
+  is the caster model: the mean raw damage of her recent spell hits, taken
   from her own hit text within 3 s of one of her recent casts of the
   planned spell ("You hit X for N (P)
-  with ..." gives raw damage N - P); a fixed 1 s cast delay (mana, not the
-  cast rate, bounds the kill rate, and the client's `action_time` reflects
-  whatever she did last); the spell's mana cost; `regen_sp` (the client
-  shows it per second); max mana less the three-heal reserve; and
-  `--meditation` when she has that skill. Magic bullet deals weapon magic, which the locked
+  with ..." gives raw damage N - P; one line per hit, so a Firestorm cast
+  that burns a monster three times gives three lines); her measured cast
+  cadence (the median gap between consecutive casts of the spell, 0.5 to
+  2.25 s, with no other cast or apply between them, in
+  `FarmAnalyzer.gaps_by_spell`; the server's 1.125 s until measured);
+  the spell's mana cost; `regen_sp` (the client shows it per second); her
+  max mana and the three-heal reserve; her mana crystal's capacity;
+  `regen_hp`; her heal spell; and `--meditation` when she has that skill.
+  An analyzer with the server spell model (after v3.11.0) gets the spell
+  itself and counts the hits a cast lands by ring; the locked v3.11.0 gets
+  the mean hit per cast and the bar beyond the reserve (README, "Farming
+  analyzer"). Magic bullet deals weapon magic, which the locked
   analyzer cannot model, so it is passed as magic: understated only against
   the few monsters that resist magic. No monster archetype resists weapon
   magic. Until a cast has been observed, the weapon stands in.
@@ -2263,7 +2270,7 @@ unchanged.
     `FarmTask.spell_only_training`, once the spell fits beyond her healing
     reserve). The runs for the builds she can field use each build's own
     profile ([combat builds](#combat-builds-per-spot-2026-11-26)).
-  - `--healing-per-second` (`healing_rate`): the median HP of her landed
+  - `--healing-per-second` (`healing_rate`): the mean HP of her landed
     heal-spell casts (`FarmAnalyzer.heal_samples`, from "The spell heals
     you for N hp!" within 2 s of her FIRE of a healing spell she knows; an
     applied potion or scroll does not count, as it runs out), over one
@@ -2384,10 +2391,12 @@ gap says so.
   Without a weapon she keeps the spell-only routine. The spot was rated
   for the caster build (owner decision, 2026-11-26): her melee fallback
   there is judged by the melee rules alone, not by that rating.
-- **Spell damage.** A caster build's damage per hit is the median of her
-  sampled hits with its spell, kept per spell (a fielded spell never
-  resets her training spell's) and saved in her character memory (at
-  most 20 spells of 30 hits, once a minute). Before a hit is sampled it is
+- **Spell damage.** A caster build's damage per hit is the mean of her
+  sampled hits with its spell (one hit line per hit: an analyzer with the
+  server spell model counts the hits a cast lands), kept per spell (a
+  fielded spell never resets her training spell's) and saved in her
+  character memory (at most 20 spells of 30 hits, with up to 60 cadence
+  gaps each, once a minute). Before a hit is sampled it is
   the server's formula (`server/spell_util.c` `SP_level_dam_adjust`): the
   spell's base damage from the pinned server's `include/spellist.h` x
   (0.75 + Wizardry / 4) x (1 + the Pow bonus), rolled between the whole
@@ -2401,8 +2410,10 @@ gap says so.
 - **One bar must kill.** A caster build is rated on a spot only when one
   kill there (the rating's average kill time over her cast delay, rounded
   up; an area cast hits the whole pack, so the same for a pack) takes no
-  more casts than her bar beyond the healing reserve pays, plus what her
-  SP regenerates between them (`spot_affordable`). Only the caster builds
+  more casts than her bar beyond the healing reserve and her mana
+  crystal's capacity pay (she draws the crystal mid-fight and banks it
+  before each pull), plus what her SP regenerates between them
+  (`spot_affordable`). Only the caster builds
   are gated: melee never is, even with her Wizardry training's spell
   model. The analyzer reports the
   average monster's kill, not the toughest's.

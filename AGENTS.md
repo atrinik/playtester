@@ -52,7 +52,9 @@
 - Farm-spot ranking belongs to the locked `atrinik/tools` farming analyzer
   (`farm_analyzer.py`). Run it only out of process, so it never blocks the task
   engine, and feed it measured character statistics. Fix ranking gaps in the
-  analyzer rather than by adding bot-side spot tables or level bands.
+  analyzer rather than by adding bot-side spot tables or level bands. Pass a
+  flag newer than the locked analyzer release only when the locked parser
+  has it (`analyzer_has_spell_model`), so a lock bump turns it on.
 - Keep credentials, certificates, databases, logs, collected content, caches,
   downloaded dependencies, and all mutable state outside the source tree.
 - Validate changes with the strict-warning native build, CTest, the complete
