@@ -1413,10 +1413,18 @@ class WorldGraph:
         return self._max_aggro_pack(
             map_path, radius=radius, include_peaceful_target=True)
 
-    def transit_max_aggro_pack(self, map_path: str, *, radius: int = 8) -> int:
-        """Conservatively bound a moving traveler's proximity exposure."""
+    def transit_max_aggro_pack(self, map_path: str, *, radius: int = 8,
+                               trivial_at_most: int = 0) -> int:
+        """Conservatively bound a moving traveler's proximity exposure.
+
+        Spawns whose authored level is at most ``trivial_at_most`` are left
+        out: they cannot threaten the traveler, however many join. A spawn
+        with no authored level (0, such as one rerolled from the map's
+        difficulty) always counts.
+        """
         spawns = [spawn for spawn in self.named_spawns.get(map_path, [])
-                  if not spawn.peaceful]
+                  if not spawn.peaceful and
+                  not 0 < spawn.level <= trivial_at_most]
         if not spawns:
             return 0
         remaining = set(range(len(spawns)))
@@ -3322,7 +3330,15 @@ class NavigateTask(BotTask):
     SURFACE_MAP = re.compile(r"/shattered_islands/world_-?\d+_-?\d+")
     TILED_LEVEL_MAP = re.compile(r"/shattered_islands/world_-?\d+_-?\d+_-?\d+")
 
-    def _known_pack_hazard_maps(self, source: str = "") -> set[str]:
+    # A spawn at most this fraction of her level cannot hurt her in a pack
+    # (_known_pack_hazard_maps). Live, level 13-15 crocodile and frog packs
+    # in the Strakewood swamps walled level-45 Sera off from Brynknot's bank
+    # and shop on every strict trip, so she could neither sell nor bank and
+    # stayed encumbered.
+    PACK_TRIVIAL_LEVEL_FRACTION = 0.5
+
+    def _known_pack_hazard_maps(self, source: str = "",
+                                client: AtrinikClient | None = None) -> set[str]:
         """Return open-world maps with three-plus joining aggressors.
 
         Interior maps often contain several separated rooms and may require a
@@ -3340,15 +3356,27 @@ class NavigateTask(BotTask):
         only through each other, so ``_plan`` retries without them when no
         route avoids them. Negative grid coordinates (``world_-2_57``) are
         part of the grid as well.
+
+        With ``client``, spawns at most PACK_TRIVIAL_LEVEL_FRACTION of her
+        level do not count towards a pack: they cannot hurt her. While she
+        carries depletion she is fragile whatever her level, so every pack
+        counts.
         """
         estimator = getattr(self.graph, "transit_max_aggro_pack", None)
         if estimator is None:
             return set()
+        level = 0
+        if (client is not None and
+                not int(getattr(client.state, "depletion_points", 0) or 0)):
+            stats = getattr(client.state, "stats", {}) or {}
+            level = int(stats.get("level", 0) or 0)
+        trivial = int(level * self.PACK_TRIVIAL_LEVEL_FRACTION)
+        kwargs = {"trivial_at_most": trivial} if trivial > 0 else {}
         return {
             path for path in self.graph.named_spawns
             if (self.SURFACE_MAP.fullmatch(path) or
                 self.TILED_LEVEL_MAP.fullmatch(path)) and
-            estimator(path) >= 3
+            estimator(path, **kwargs) >= 3
         }
 
     def _learned_route_hazards(self, client: AtrinikClient) -> set[str]:
@@ -3561,7 +3589,7 @@ class NavigateTask(BotTask):
         hard = self._learned_route_hazards(client) | set(self._variety_avoid or ())
         danger = (self._known_ranged_hazard_maps(client, any_level=True) |
                   self._known_overlevel_hazard_maps(client) |
-                  self._known_pack_hazard_maps(source) |
+                  self._known_pack_hazard_maps(source, client) |
                   set(self.KNOWN_LETHAL_TRANSIT) | hard)
         now = time.time()
         uses = getattr(client.state, "route_edge_uses", {}) or {}
@@ -4153,7 +4181,7 @@ class NavigateTask(BotTask):
             strict_avoided = frozenset(
                 self._known_ranged_hazard_maps(client, any_level=True) |
                 self._known_overlevel_hazard_maps(client) |
-                self._known_pack_hazard_maps(source) |
+                self._known_pack_hazard_maps(source, client) |
                 set(self.KNOWN_LETHAL_TRANSIT) |
                 {path for path, seconds in view.maps.items()
                  if seconds >= route_costs.STRICT_LEARNED_AVOID_SECONDS})
@@ -4244,7 +4272,7 @@ class NavigateTask(BotTask):
         avoided = (
             self._known_ranged_hazard_maps(client, any_level=True) |
             self._known_overlevel_hazard_maps(client) |
-            self._known_pack_hazard_maps(source) |
+            self._known_pack_hazard_maps(source, client) |
             set(self.KNOWN_LETHAL_TRANSIT) | learned
         )
         if self.destination != source and self.destination in avoided:
@@ -4286,7 +4314,7 @@ class NavigateTask(BotTask):
         args = (source, source_xy, self.destination, self._goal_points())
         ranged_hazards = self._known_ranged_hazard_maps(client)
         overlevel_hazards = self._known_overlevel_hazard_maps(client)
-        pack_hazards = self._known_pack_hazard_maps(source)
+        pack_hazards = self._known_pack_hazard_maps(source, client)
         protected_hazards = (
             ranged_hazards | pack_hazards | set(self.KNOWN_LETHAL_TRANSIT))
         kwargs = {

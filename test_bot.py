@@ -20077,7 +20077,7 @@ class NavigationTests(unittest.TestCase):
         tunnel = "/shattered_islands/world_4_53_-2"
         graph.nodes[tunnel] = lane(tunnel)
         graph.named_spawns[tunnel] = []
-        graph.transit_max_aggro_pack = lambda path: 5 if path == tunnel else 0
+        graph.transit_max_aggro_pack = lambda path, **_: 5 if path == tunnel else 0
         graph.map_monster_levels.pop(ogre, None)
         nodes[town].edges = [MapEdge(town, swamp, 2, 0, 0, 0), MapEdge(town, tunnel, 0, 0, 2, 0)]
         nodes[swamp].edges = [MapEdge(swamp, farm, 2, 0, 0, 0)]
@@ -20090,7 +20090,7 @@ class NavigationTests(unittest.TestCase):
         client.state.route_hazards = {swamp: time.time() + 3600}
         self.assertEqual([edge.destination for edge in NavigateTask(graph, farm)._plan(client)],
                          expected)
-        graph.transit_max_aggro_pack = lambda path: 0
+        graph.transit_max_aggro_pack = lambda path, **_: 0
         # A discarded speculative plan leaves no threat-fallback record.
         nodes[town].edges.append(MapEdge(town, "/x", 0, 0, 2, 0))
         graph.nodes["/x"].edges = [MapEdge("/x", farm, 2, 0, 0, 0)]
@@ -20211,6 +20211,70 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual([edge.destination for edge in task._plan(client)][-1], farm)
         self.assertTrue(task._threat_fallback)
 
+    def test_packs_far_below_her_level_are_no_hazard_on_strict_trips(self):
+        # Live: level 13-15 crocodile and frog packs on the swamp maps walled
+        # level-45 Sera off from Brynknot's bank and shop on every strict
+        # trip, so she could neither sell nor bank and stayed encumbered.
+        def lane(path, width=3):
+            node = MapNode(path, width=width, height=1)
+            node.terrain = {(x, 0): 1 for x in range(width)}
+            return node
+
+        graph = WorldGraph()
+        farm = "/shattered_islands/world_11_4"
+        swamp = "/shattered_islands/world_6_50"
+        bank = "/shattered_islands/world_0_67"
+        nodes = {path: lane(path) for path in (farm, swamp, bank)}
+        graph.nodes.update(nodes)
+        nodes[farm].edges.append(MapEdge(farm, swamp, 2, 0, 0, 0))
+        nodes[swamp].edges.append(MapEdge(swamp, bank, 2, 0, 0, 0))
+        graph.named_spawns[farm] = []
+        graph.named_spawns[bank] = []
+        graph.named_spawns[swamp] = [
+            NamedSpawn(swamp, x, 0, "crocodile", ("crocodile",), level=14)
+            for x in range(3)]
+
+        class FakeClient:
+            def __init__(self, level):
+                self.state = GameState(phase="playing", player_tag=7)
+                self.state.map = MapState(path=farm, width=17, height=17,
+                                          world_x=0, world_y=0)
+                self.state.stats = {"level": level}
+
+        def strict_route(level):
+            task = NavigateTask(graph, bank)
+            task.strict_safety = True
+            graph._world_search_snapshot = None
+            return [edge.destination for edge in task._plan(FakeClient(level))]
+
+        self.assertEqual(graph.transit_max_aggro_pack(swamp), 3)
+        self.assertEqual(graph.transit_max_aggro_pack(swamp, trivial_at_most=14), 0)
+        # Without her level, and while the pack can still hurt her, the
+        # swamp stays a hazard and a strict trip has no route.
+        self.assertIn(swamp, NavigateTask(graph, bank)._known_pack_hazard_maps(farm))
+        self.assertIn(swamp, NavigateTask(graph, bank)._known_pack_hazard_maps(
+            farm, FakeClient(27)))
+        with self.assertRaisesRegex(ValueError, "avoiding every known hazard"):
+            strict_route(20)
+        # At twice their level they cannot hurt her: the trip goes through.
+        self.assertNotIn(swamp, NavigateTask(graph, bank)._known_pack_hazard_maps(
+            farm, FakeClient(28)))
+        self.assertEqual(strict_route(45), [swamp, bank])
+        # A spawn with no authored level (rerolled) always counts.
+        graph.named_spawns[swamp] = [
+            NamedSpawn(swamp, x, 0, "crocodile", ("crocodile",))
+            for x in range(3)]
+        self.assertIn(swamp, NavigateTask(graph, bank)._known_pack_hazard_maps(
+            farm, FakeClient(45)))
+        # Depleted, she is fragile whatever her level: every pack counts.
+        graph.named_spawns[swamp] = [
+            NamedSpawn(swamp, x, 0, "crocodile", ("crocodile",), level=14)
+            for x in range(3)]
+        depleted = FakeClient(45)
+        depleted.state.depletion_points = 1
+        self.assertIn(swamp, NavigateTask(graph, bank)._known_pack_hazard_maps(
+            farm, depleted))
+
     def test_tiled_levels_are_pack_hazards_with_a_fallback_through_them(self):
         def lane(path, width=3):
             node = MapNode(path, width=width, height=1)
@@ -20226,7 +20290,7 @@ class NavigationTests(unittest.TestCase):
         graph.nodes.update(nodes)
         for path in nodes:
             graph.named_spawns[path] = []
-        graph.transit_max_aggro_pack = lambda path: 5 if path in (tunnel, west) else 0
+        graph.transit_max_aggro_pack = lambda path, **_: 5 if path in (tunnel, west) else 0
         surface = NavigateTask(graph, farm)
         hazards = surface._known_pack_hazard_maps()
         self.assertIn(tunnel, hazards)
@@ -20240,7 +20304,7 @@ class NavigationTests(unittest.TestCase):
         nodes[town].edges.append(MapEdge(town, west, 0, 0, 2, 0))
         nodes[west].edges.append(MapEdge(west, "/interior/inn", 0, 0, 2, 0))
         nodes["/interior/inn"].edges.append(MapEdge("/interior/inn", farm, 0, 0, 0, 0))
-        graph.transit_max_aggro_pack = lambda path: 5 if path == tunnel else 0
+        graph.transit_max_aggro_pack = lambda path, **_: 5 if path == tunnel else 0
 
         class FakeClient:
             def __init__(self, path):
@@ -21335,7 +21399,7 @@ class NavigationTests(unittest.TestCase):
                 self.access_item_names = {}
                 self._component_cache = {}
 
-            def transit_max_aggro_pack(self, path):
+            def transit_max_aggro_pack(self, path, **kwargs):
                 return 3 if path == self.pack else 0
 
             def route_points(self, *args, **kwargs):
@@ -21374,7 +21438,7 @@ class NavigationTests(unittest.TestCase):
                 self.access_item_names = {}
                 self._component_cache = {}
 
-            def transit_max_aggro_pack(self, path):
+            def transit_max_aggro_pack(self, path, **kwargs):
                 return 3 if path == self.pack else 0
 
             def route_points(self, *args, **kwargs):
@@ -28057,7 +28121,9 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         from .navigation import heal_restock_vendors
         from .tasks import BuyHealingStockTask
 
-        client, _ = self.client(bank=5_000)
+        # Level 20: the crocodile road's level 13-15 packs can still hurt
+        # her (at twice their level they are no pack hazard).
+        client, _ = self.client(bank=5_000, level=20)
         client.state.place_item(Item(
             90, name="Morg'eean's Ship Key"), client.state.player_tag)
         client.state.place_item(Item(
@@ -28098,6 +28164,13 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertNotIn("navigation-threat-fallback", self.actions(client))
         # ...but never while unprepared, when only a strict route will do.
         self.assertIsNone(circuit._new_heal_restock(client, strict=True))
+        # At level 30 those packs cannot hurt her: the strict route crosses.
+        client.state.stats["level"] = 30
+        strict = circuit._new_heal_restock(client, strict=True)
+        self.assertEqual(strict.navigation.destination,
+                         "/shattered_islands/world_4_47")
+        self.assertFalse(strict.hostile_transit)
+        client.state.stats["level"] = 20
         # Where a strict route exists (in Asteria), that is the trip.
         self.place(client, ("/shattered_islands/world_4_46", (10, 10)))
         strict = circuit._new_heal_restock(client, strict=True)
@@ -35497,7 +35570,7 @@ class OwnerBlockTests(unittest.IsolatedAsyncioTestCase):
         self.graph.nodes["/start"].edges.append(MapEdge("/start", tunnel, 0, 0, 0, 0))
         node.edges.append(MapEdge(tunnel, "/goal", 9, 0, 0, 0))
         self.graph.named_spawns[tunnel] = [NamedSpawn(tunnel, 5, 0, "bat", ("bat",))]
-        self.graph.transit_max_aggro_pack = lambda path, radius=8: 3
+        self.graph.transit_max_aggro_pack = lambda path, radius=8, **_: 3
         self.assertEqual(self.maps(self.trip()._plan(self.client)), ["/blocked", "/goal"])
         self.block("/blocked")
         # The tunnels avoid the block without relaxing a hazard: taken
