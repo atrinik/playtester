@@ -318,12 +318,30 @@ Getting the crystal and upgrading it:
   Owner request, 2026-12-06.
   - **Watch item.** `old_outpost_0202` holds lava golems (level 16,
     immune to fire, 80% fire attack) and the route runs past them, while
-    she has no fire protection. The quest kill fights with her default
-    farm routine (her weapon: Firestorm would not hurt them). Beyond the
-    route-danger skip (deaths and pack failures on its maps within a
-    week), nothing steers around fire-immune kinds: avoiding them needs
-    the farm's per-kind tactics, which belong to the combat work. Watch
-    the first live trip.
+    she has no fire protection. Firestorm does not hurt them: storm
+    groups leave them out, and cones that do no damage mark them immune
+    for a while (`CONE_FUTILE_LIMIT`). Beyond the route-danger skip
+    (deaths and pack failures on its maps within a week), nothing steers
+    around fire-immune kinds: avoiding them needs the farm's per-kind
+    tactics, which belong to the combat work. Watch the first live trip.
+  - **The kill fights with her fielded build.** Live, on 2026-12-07, Sera
+    (level 43, fielding the Wizardry cone build) met Torathog's stone
+    giant guards with her sword at full mana: the kill step
+    (`QuestKillTask`) was built bare, with no build and none of the
+    map's resident data, and walked onto his spawn. Autoplay now passes
+    the build she fields (`client.active_build`, left by the circuit it
+    replaces) to the errand. A quest kill step, and a quest farm step
+    with no item, under a caster build whose spell she can cast fights
+    as the farm circuit's farm does: spells only, the build's gear
+    style, and the map's resident spawn data from the same
+    `navigation.farm_spawn_plan` (pull squares, storm groups, the radii
+    the patrol keeps out of, the residents the retreat avoids). A patrol
+    point on a spawn becomes that spawn's clear pull square or storm
+    group square: for Torathog, who has no clear square, a Firestorm
+    group square that wakes him with one stone giant captain. He stays
+    the priority target. Under melee or the bow build, or with no
+    castable spell, the step is as before, and the quest leg's safety
+    margins are unchanged.
 - **Trip guards.** The trip runs outside the farm circuit, whose death and
   recall handling never sees it. It fails on a death or emergency recall
   recorded after it started, and after 30 minutes (Galann's: sized to its
@@ -891,7 +909,8 @@ three were split and run from. The planner lets a fielded cone caster pull
 a small group she can pay for, gather it into one cone and cast until it is
 dead. It applies when the farm's caster build casts a cone (Firestorm or
 Icestorm), on aggressive farms, with the residents' health from her circuit
-(`FarmTask.storm_spell`). Other builds keep the rules above.
+or a quest kill step (`navigation.farm_spawn_plan`, `FarmTask.storm_spell`).
+Other builds keep the rules above.
 
 What the server does (atrinik/classic, read in the code):
 

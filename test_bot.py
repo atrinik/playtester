@@ -16147,6 +16147,84 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         kill = policy.parts["Enemy of the Past"].action
         self.assertEqual((kill.kind, kill.target), ("kill", "Torathog"))
 
+    def test_a_quest_kill_fights_with_her_fielded_caster_build(self):
+        # Live, on 2026-12-07: Sera, level 43 and fielding Firestorm, met
+        # Torathog's stone giants with her sword at full mana. The kill step
+        # was built bare, without her build or the map's resident data.
+        from .catalog_quest_tasks import QuestErrandTask, QuestKillTask
+        graph = built_graph()
+        policy = POLICIES[AutoplayTask.GALANN_QUEST]
+        part = "Enemy of the Past"
+        kill = policy.parts[part].action
+        outpost = kill.place.map_path
+        client = self._gandyld_client(level=43)
+        client.state.inventory.extend((
+            Item(901, item_type=c.TYPE_SKILL, name="wizardry spells",
+                 extra={"level": 30}),
+            Item(902, item_type=c.TYPE_SPELL, name="firestorm")))
+
+        def quest_kill(build, *, with_client=True):
+            task = QuestErrandTask(graph, policy, combat_build=build)
+            trip = task._action_task(
+                kill, part, client=client if with_client else None)
+            self.assertIsInstance(trip.task, QuestKillTask)
+            return trip.task
+
+        # The farm circuit's own farm for the same target and build: the
+        # map data must be the same.
+        circuit = FarmCircuitTask(
+            graph, [(outpost, "Torathog")],
+            spot=analyzer_spot("Old Outpost", [outpost], ["Torathog L19"],
+                               aggressive=1))
+        circuit._build_spell = "firestorm"
+        reference = circuit._new_child().task
+
+        farm = quest_kill("aoe")
+        self.assertEqual(
+            (farm.combat_skill, farm.combat_spell, farm.fielded_caster,
+             farm.gear_style_override, farm.allow_launchers),
+            ("wizardry spells", "firestorm", True, "caster", False))
+        for name in ("neutral_targets", "aggressive_detection_ranges",
+                     "pull_avoidance", "pull_squares", "resident_spawns",
+                     "resident_hp", "resident_speed", "storm_groups"):
+            self.assertEqual(getattr(farm, name), getattr(reference, name),
+                             name)
+        self.assertTrue(farm.resident_spawns)
+        # Torathog has no clear square of his own; his patrol point, his
+        # spawn, becomes the storm group square that wakes him with one
+        # captain. Lava golems (immune to fire) are never in it.
+        (goal, members), = farm.storm_groups.items()
+        self.assertEqual(farm.patrol, [goal])
+        self.assertNotEqual(goal, (12, 20))
+        self.assertEqual(farm.pull_squares[(12, 20)], goal)
+        self.assertIn((12, 20, "stone giant torathog", 229), members)
+        self.assertNotIn("lava golem", {kind for _, _, kind, _ in members})
+        # Her priority target stays Torathog at his spawn.
+        self.assertEqual(farm.priority_spawns, [(12, 20, "Torathog")])
+        self.assertEqual(farm.target_pattern.pattern, "Torathog")
+
+        # No caster build (none, melee, bow), a caster build whose spell she
+        # cannot cast, or no client to read her spells from: as before.
+        bare = {"combat_spell": "", "fielded_caster": False,
+                "gear_style_override": "", "allow_launchers": True,
+                "patrol": [(12, 20)], "storm_groups": {},
+                "pull_squares": {}, "resident_spawns": [],
+                "resident_hp": {}, "aggressive_detection_ranges": {}}
+        cases = [("no build", ""), ("melee", "melee"), ("bow", "bow"),
+                 ("unknown", "wizard")]
+        for name, build in cases:
+            with self.subTest(name):
+                farm = quest_kill(build)
+                self.assertEqual({key: getattr(farm, key) for key in bare},
+                                 bare)
+        with self.subTest("no client"):
+            farm = quest_kill("aoe", with_client=False)
+            self.assertEqual({key: getattr(farm, key) for key in bare}, bare)
+        with self.subTest("spell above her Wizardry"):
+            client.state.inventory[-2].extra["level"] = 1
+            farm = quest_kill("aoe")
+            self.assertEqual({key: getattr(farm, key) for key in bare}, bare)
+
     def test_gandyld_report_routes_back_out_of_the_old_outpost(self):
         graph = built_graph()
         client = type("Client", (), {})()
@@ -27392,6 +27470,8 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(autoplay.phase, "galann-revenge")
         self.assertIsInstance(autoplay.child, QuestErrandTask)
         self.assertEqual(autoplay.child.policy.name, AutoplayTask.GALANN_QUEST)
+        # Its kill fights with the build she fields (none here).
+        self.assertEqual(autoplay.child.combat_build, "")
         # Its time cap follows its route: the legs' transitions (counted by
         # the route check) and the way from her farm, at the crystal
         # trip's pace.
@@ -27411,7 +27491,10 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         # Completed, the ring (an interface reward) is picked up by a
         # reconnect, and the errand never runs again.
         client.state.mana_crystal_retry_until = {}
+        # The circuit left the build she fields on the client.
+        client.active_build = "aoe"
         self.assertTrue(asyncio.run(autoplay._start_mana_crystal_detours(client)))
+        self.assertEqual(autoplay.child.combat_build, "aoe")
         client.state.quests[AutoplayTask.GALANN_QUEST] = QuestProgress(
             AutoplayTask.GALANN_QUEST, status="completed")
         reconnects = []

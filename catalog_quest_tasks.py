@@ -6,10 +6,11 @@ import re
 import time
 from dataclasses import dataclass
 
+from . import builds
 from . import constants as c
 from .client import AtrinikClient
 from .navigation import (FarmCircuitTask, NavigateTask, NavigateThenTask,
-                         WorldGraph)
+                         WorldGraph, farm_spawn_plan)
 from .quest_tasks import DialogTask, EscapingDesertedIslandTask
 from .quests import (QuestDefinition, QuestObjective, dialogue_choices,
                      flatten_parts, load_catalog)
@@ -1148,9 +1149,14 @@ class CatalogQuestTask(BotTask):
     def __init__(self, graph: WorldGraph, policy: QuestPolicy,
                  catalog: dict[str, QuestDefinition] | None = None, *,
                  stop_after_start: bool = False,
-                 start_reward_pattern: str = ""):
+                 start_reward_pattern: str = "",
+                 combat_build: str = ""):
         super().__init__(f"quest:{policy.name}")
         self.graph, self.policy = graph, policy
+        # The combat build she fields (builds.BUILDS; "" for none): a caster
+        # build's kill steps fight as the farm circuit does
+        # (_quest_kill_fighting).
+        self.combat_build = combat_build
         self.catalog = catalog or load_catalog()
         self.definition = self.catalog[policy.name]
         self.parts = {part.name: part for part in flatten_parts(self.definition.parts)}
@@ -1198,7 +1204,7 @@ class CatalogQuestTask(BotTask):
                      client: AtrinikClient | None = None) -> BotTask:
         """The trip for ``action``; with ``client``, a quest farm or kill
         trip may cross hazard maps from her level (allow_quest_transit)."""
-        task = self._new_action_task(action, part_name)
+        task = self._new_action_task(action, part_name, client=client)
         if (client is not None and isinstance(task, NavigateThenTask) and
                 action.kind in ("farm", "kill")):
             allow_quest_transit(task.navigation, client)
@@ -1207,7 +1213,50 @@ class CatalogQuestTask(BotTask):
                 task.safety = SafetyPolicy(heal_below=heal, flee_below=flee)
         return task
 
-    def _new_action_task(self, action: Action, part_name: str) -> BotTask:
+    def _quest_kill_fighting(self, action: Action,
+                             client: AtrinikClient | None) -> dict:
+        """QuestKillTask's keyword arguments for the build she fields.
+
+        Live, on 2026-12-07, Sera (level 43, fielding the Wizardry cone
+        build) fought Torathog's stone giant guards with her sword at full
+        mana: the kill step was built bare, with no build and none of the
+        map's resident data, so she walked onto his spawn and meleed. A
+        fielded caster build with a spell she can cast now fights as the
+        farm circuit fights it (FarmCircuitTask._new_child): spells only,
+        the build's gear, and the map's resident spawn data
+        (navigation.farm_spawn_plan) for pulls, storm groups and retreats.
+        A patrol point on a spawn becomes that spawn's clear pull square or
+        storm group square when the plan has one. Without a caster build
+        the step stays as it was: the patrol and target alone.
+        """
+        assert action.place is not None
+        patrol = list(action.patrol)
+        fighting: dict = {"patrol": patrol}
+        build = self.combat_build
+        if client is None or build not in builds.BUILDS:
+            return fighting
+        spell = builds.build_spell(build, client.state, self.graph.spell_levels())
+        if not spell:
+            return fighting
+        plan = farm_spawn_plan(self.graph, action.place.map_path,
+                               action.target, build_spell=spell)
+        squares = [plan.pull_squares.get(point, point)
+                   for point in patrol] or plan.patrol
+        fighting.update(
+            plan.farm_kwargs(), patrol=list(dict.fromkeys(squares)),
+            combat_skill="wizardry spells", combat_spell=spell,
+            allow_launchers=False)
+        return fighting
+
+    def _field_quest_build(self, task: FarmTask) -> None:
+        """Mark a quest kill made by _quest_kill_fighting as fielding her
+        caster build, as FarmCircuitTask._new_child marks its farm."""
+        if task.combat_spell and self.combat_build in builds.BUILDS:
+            task.fielded_caster = True
+            task.gear_style_override = builds.BUILDS[self.combat_build].gear_style
+
+    def _new_action_task(self, action: Action, part_name: str, *,
+                         client: AtrinikClient | None = None) -> BotTask:
         if action.kind == "dialog":
             part = self.parts.get(part_name)
             uid = part.uid if part else ""
@@ -1249,22 +1298,27 @@ class CatalogQuestTask(BotTask):
                     action.place.x, action.place.y, action.target)],
             ) if action.item else QuestKillTask(
                 self.policy.name, part_name, zone=action.place.map_path,
-                target=action.target, patrol=list(action.patrol),
+                target=action.target,
                 loot=LootPolicy(take_all=True),
                 priority_spawns=[(
                     action.place.x, action.place.y, action.target)],
+                **self._quest_kill_fighting(action, client),
             )
+            if not action.item:
+                self._field_quest_build(task)
             return NavigateThenTask(
                 self.graph, action.place.map_path, task,
                 combat_approach=True)
         if action.kind == "kill":
             task = QuestKillTask(
                 self.policy.name, part_name, zone=action.place.map_path,
-                target=action.target, patrol=list(action.patrol),
+                target=action.target,
                 loot=LootPolicy(take_all=True),
                 priority_spawns=[(
                     action.place.x, action.place.y, action.target)],
+                **self._quest_kill_fighting(action, client),
             )
+            self._field_quest_build(task)
             return NavigateThenTask(
                 self.graph, action.place.map_path, task,
                 combat_approach=True)
@@ -1387,8 +1441,8 @@ class QuestErrandTask(CatalogQuestTask):
 
     def __init__(self, graph: WorldGraph, policy: QuestPolicy,
                  catalog: dict[str, QuestDefinition] | None = None, *,
-                 max_seconds: float | None = None):
-        super().__init__(graph, policy, catalog)
+                 max_seconds: float | None = None, combat_build: str = ""):
+        super().__init__(graph, policy, catalog, combat_build=combat_build)
         self.max_seconds = float(max_seconds or self.MAX_SECONDS)
         self._started_at = 0.0
         self._started_epoch = 0.0
