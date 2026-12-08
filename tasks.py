@@ -1199,7 +1199,8 @@ def offensive_cast_pending(client: AtrinikClient) -> bool:
 
 def install_caster_combat_guard(client: AtrinikClient) -> None:
     """Answer the server's retarget at once while a fielded cone caster
-    keeps combat off (caster_combat_hold).
+    keeps combat off (caster_combat_hold), or a healing cast waits for her
+    action timer (heal_waiting).
 
     A damaging hit while her combat mode is off selects the attacker and
     turns it on (attack_player_retarget: no target is active with combat
@@ -1207,7 +1208,13 @@ def install_caster_combat_guard(client: AtrinikClient) -> None:
     automatic swing (socket_server_handle_client, then the auto-melee
     check). Her farm tick may come too late for the swing at the end of her
     action timer; this handler sends combat off as the target packet
-    arrives. Installed once per client; it acts only during the hold.
+    arrives. Installed once per client; it acts only during the hold or a
+    heal's wait. A heal's wait lost its cast the same way: live, on
+    2026-12-07, 18 minor-healing casts in an hour of pack fights went
+    unanswered, the swing at the end of her timer having restarted it. Its
+    combat-off keeps the heal's pending restore (heal_combat_force), so
+    combat comes back on after the cast as before. It narrows the race to
+    her round trip; a cast still lost is retried (_settle_heal).
     """
     if getattr(client, "_caster_combat_guard", False):
         return
@@ -1216,10 +1223,16 @@ def install_caster_combat_guard(client: AtrinikClient) -> None:
         return
 
     async def guard(event) -> None:
-        if (getattr(event, "kind", "") == "target" and
-                getattr(client.state, "combat", False) and
-                caster_combat_hold(client) and combat_allowed(client) and
-                not melee_intended(client)):
+        if (getattr(event, "kind", "") != "target" or
+                not getattr(client.state, "combat", False) or
+                not combat_allowed(client)):
+            return
+        if heal_waiting(client):
+            restore = getattr(client, "heal_combat_force", None)
+            await client.set_combat(False)
+            if restore is not None:
+                _set_client(client, "heal_combat_force", restore)
+        elif caster_combat_hold(client) and not melee_intended(client):
             await client.set_combat(False)
 
     add_handler(guard)
@@ -2088,6 +2101,9 @@ class SafetyPolicy:
                 return True
             return False
         if device or heal.item_type == c.TYPE_SPELL:
+            # Each retarget during the wait is answered as it arrives
+            # (install_caster_combat_guard), not a tick later.
+            install_caster_combat_guard(client)
             if getattr(client.state, "combat", False):
                 # A hit turns combat mode back on (attack_player_retarget),
                 # so this repeats on each tick of the wait. Any other
