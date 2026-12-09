@@ -14132,8 +14132,8 @@ class FarmCircuitTask(BotTask):
 
     def _uncurse_unfetched(self, client: AtrinikClient) -> set[str]:
         """Names of stored gear a chest fetch took out that the carried
-        rule then did not free (not worth its real fee, or not
-        affordable): never fetched again, so it is not fetched and stored
+        rule then found no service worth its real fee for: never
+        fetched again, so it is not fetched and stored
         each day."""
         return self._uncurse_names(client, "uncurse_unfetched")
 
