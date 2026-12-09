@@ -47,7 +47,8 @@ from . import route_shadow
 from . import route_variety
 from . import storage
 from . import unlocks
-from .equipment import ENCUMBRANCE_START, WEIGHT_UNWORN, abandon_gear_examine, gear_style
+from .equipment import (ENCUMBRANCE_START, WEIGHT_UNWORN, abandon_gear_examine,
+                        freed_sale_value, gear_style)
 from .observations import WHITE as WHITE_NAME, is_player, plain
 from .route_blocks import NO_WALLS, OwnerWalls
 from .route_costs import drain
@@ -10359,14 +10360,17 @@ def apartment_exit_origin(
 
 def rank_temple_priests(graph: "WorldGraph", client: Any, *,
                         exclude: Iterable[str] = (),
-                        origin: tuple[str, tuple[int, int]] | None = None
+                        origin: tuple[str, tuple[int, int]] | None = None,
+                        essential: str = "food", strict: bool = False
                         ) -> DialogueVendor | None:
     """The nearest priest reachable without a threat fallback, or None.
 
     Priests named in ``exclude`` (whose trip just failed) are passed over.
     One route plan per priest: a whole-world search each, so live this
     runs on the planner worker (TempleFoodPlanner). Its probes share one
-    component refresh (ComponentRefresh).
+    component refresh (ComponentRefresh). The probes plan as the trip
+    will: ``essential`` its kind ("" for an optional one), ``strict`` with
+    strict safety (the temple curse removal, _new_uncurse).
     """
     ranked = []
     excluded = {name.casefold() for name in exclude}
@@ -10376,7 +10380,8 @@ def rank_temple_priests(graph: "WorldGraph", client: Any, *,
             continue
         navigation = NavigateTask(
             graph, priest.map_path, (priest.x, priest.y), tolerance=2)
-        navigation.essential = "food"
+        navigation.essential = essential
+        navigation.strict_safety = strict
         navigation.refresh = refresh
         try:
             route = navigation._plan(client, origin=origin)
@@ -11570,6 +11575,12 @@ class FarmCircuitTask(BotTask):
         self._disease_suspected = False
         self._restoration: NavigateThenTask | None = None
         self._restoration_retry_at = 0.0
+        # Freeing cursed or damned gear at a temple (_uncurse_due): the
+        # trip (the chest fetch first when the gear is stored), its retry
+        # time and the fetch's own.
+        self._uncurse: NavigateThenTask | None = None
+        self._uncurse_retry_at = 0.0
+        self._uncurse_fetch_retry_at = 0.0
         self._expedition_origin: tuple[str, int, int] | None = None
         self._expedition_return: NavigateTask | None = None
         self._expedition_abort_reason = ""
@@ -11619,6 +11630,7 @@ class FarmCircuitTask(BotTask):
         "_utility_shopping_retry_at", "_ship_key_retry_at", "_spell_retry_at",
         "_cure_retry_at", "_restoration_retry_at", "_heal_restock_retry_at",
         "_recharge_read_until", "_storage_backoff_until",
+        "_uncurse_retry_at", "_uncurse_fetch_retry_at",
     )
 
     def backoffs(self) -> dict[str, float]:
@@ -11737,7 +11749,7 @@ class FarmCircuitTask(BotTask):
         "_bank_sync", "_capability", "_storage", "_identification",
         "_bed_binding", "_resupply", "_selling", "_cure_funding", "_banking",
         "_shopping", "_recall_shopping", "_utility_shopping", "_heal_restock",
-        "_ship_key", "_spell_purchase", "_cure", "_restoration")
+        "_ship_key", "_spell_purchase", "_cure", "_restoration", "_uncurse")
 
     def _seam_failure_leg(self, client: AtrinikClient, failure: dict) -> str:
         """The leg map a failure just off the spot's maps counts for, or "".
@@ -14317,6 +14329,297 @@ class FarmCircuitTask(BotTask):
         self._restoration = self._new_depletion_service(client)
         return True
 
+    # Freeing cursed and damned gear at a temple (owner request,
+    # 2026-12-08). Every priest runs the generic Temple.py, which sells
+    # "remove damnation" (5,000 copper: damned and cursed items) and
+    # "remove curse" (3,000: cursed ones). The priest's spell frees all
+    # such items in her own inventory, not in a bag, up to its caster's
+    # level (server spell_effect.c remove_curse); a permanently cursed one
+    # is cursed again when she next wears it. Damnation first: it costs
+    # more but frees both.
+    UNCURSE_SERVICES: tuple[tuple[str, int, int], ...] = (
+        ("remove damnation", 5_000, c.ITEM_DAMNED),
+        ("remove curse", 3_000, c.ITEM_CURSED))
+    # After a failed trip; after a paid service that freed nothing (the
+    # curse too strong for the priest, or nothing left to free) much
+    # longer, and those items are never paid for again (_uncurse_refused).
+    UNCURSE_RETRY_SECONDS = 1800.0
+    PAID_UNCURSE_RETRY_SECONDS = 6 * 3600.0
+    # After a chest fetch of stored cursed gear: once out, the carried
+    # rule decides, and what it did not free goes back on a storage visit,
+    # so the next fetch waits a day.
+    UNCURSE_FETCH_RETRY_SECONDS = 24 * 3600.0
+
+    @staticmethod
+    def _uncurse_names(client: AtrinikClient, name: str) -> set[str]:
+        """A set of item names on the client (``name``), so a rebuilt
+        circuit keeps it; by name, since tags change when she logs in
+        again. In memory only: a restart may pay once more."""
+        names = getattr(client, name, None)
+        if names is None:
+            names = set()
+            _set_attr(client, name, names)
+        return names
+
+    def _uncurse_refused(self, client: AtrinikClient) -> set[str]:
+        """Names of gear a paid service left cursed or damned: never paid
+        for again, carried or stored."""
+        return self._uncurse_names(client, "uncurse_refused")
+
+    def _uncurse_unfetched(self, client: AtrinikClient) -> set[str]:
+        """Names of stored gear a chest fetch took out that the carried
+        rule then found no service worth its real fee for: never
+        fetched again, so it is not fetched and stored
+        each day."""
+        return self._uncurse_names(client, "uncurse_unfetched")
+
+    def _cursed_gear(self, client: AtrinikClient) -> list[Item]:
+        """Identified cursed or damned gear she carries (paid for, not in
+        a bag), but none a paid service already failed to free."""
+        policy = InventoryPolicy()
+        refused = self._uncurse_refused(client)
+        return [item for item in client.state.inventory
+                if item.item_type in policy.equipment_types and
+                item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED) and
+                not item.flags & c.ITEM_UNPAID and policy.identified(item) and
+                item.name not in refused]
+
+    def _stored_cursed(self, client: AtrinikClient) -> list[Item]:
+        """Stand-ins for the identified cursed or damned gear her chest
+        holds, as her index knows it (negative tags, as _stored_gear, which
+        never uses a cursed row's). The index keeps one "cursed" flag for
+        both, so they stand in as cursed: judged against the cheaper fee,
+        and once fetched the carried rule decides with the right one.
+        None a paid service failed to free or a fetch already took out
+        for nothing."""
+        policy = InventoryPolicy()
+        skipped = self._uncurse_refused(client) | self._uncurse_unfetched(client)
+        return [Item(-(index + 1), item_type=row["type"], name=row["name"],
+                     weight=row["weight"], face=int(row.get("face", 0) or 0),
+                     quantity=row["quantity"], quality=row.get("quality", 80),
+                     condition=row.get("condition", 80),
+                     required_level=row.get("required_level", 0),
+                     flags=c.ITEM_CURSED | (c.ITEM_MAGICAL if row.get("magical") else 0))
+                for index, row in enumerate(storage.stored(client.state))
+                if row["identified"] and row["cursed"] and
+                row["type"] in policy.equipment_types and row["name"] not in skipped]
+
+    def _uncurse_payoff(self, client: AtrinikClient, items: list[Item]
+                        ) -> tuple[int, list[Item], list[Item]]:
+        """What freeing cursed ``items`` gains, judged on freed copies:
+        the sale of those no build of hers would use (_surplus_equipment,
+        as the junk sale chooses), priced by equipment.freed_sale_value,
+        and the pieces of her active build's best set, counting what her
+        chest holds (_stored_gear, as the sale does), that would beat what
+        she wears in their slot (_set_upgrades). Returns that sale value,
+        the pieces worth freeing (sold for something, or an upgrade) and
+        the upgrades; a ring or amulet is never sold, so it counts only as
+        an upgrade. Only an examined piece counts as an upgrade: without
+        its examine the scorer takes any piece for an empty slot (a
+        helmet of blindness, a ring of woe), and a stored stand-in has
+        none, so those count by their sale alone."""
+        freed = [replace(item, flags=item.flags & ~(c.ITEM_CURSED | c.ITEM_DAMNED))
+                 for item in items]
+        prices = {item.tag: freed_sale_value(client, item)
+                  for item in self._surplus_equipment(client, freed)}
+        build = self._build(client)
+        scorer = self._scorer_for(client)(build)
+        pool = {item.tag for item in freed
+                if not item.flags & c.ITEM_APPLIED and self._examined(item) and
+                scorer.value(item) is not None}
+        upgrades = self._set_upgrades(
+            client, build,
+            self._owned_sets(client, [*freed, *self._stored_gear(client)],
+                             builds=(build,)), pool) if pool else set()
+        worthy = [item for item in freed
+                  if item.tag in upgrades or prices.get(item.tag, 0) > 0]
+        return (sum(prices.values()), worthy,
+                [item for item in freed if item.tag in upgrades])
+
+    @staticmethod
+    def _examined(item: Item) -> bool:
+        """Whether her examine of this very item is kept (gear_examine)."""
+        examined = item.extra.get("gear_examine")
+        return isinstance(examined, dict) and examined.get("name") == item.name
+
+    def _uncurse_plan(self, client: AtrinikClient
+                      ) -> tuple[str, int, frozenset[int], str] | None:
+        """The temple service worth buying for what she carries, as
+        (service, fee, the tags it must free, why), or None. A service is
+        worth its fee when the items it frees would sell for more than the
+        fee, or one would beat what she wears (_uncurse_payoff); each
+        service is judged by its own items and fee, damnation by the
+        damned ones alone."""
+        def find():
+            gear = self._cursed_gear(client)
+            if not gear:
+                return None
+            for service, fee, flag in self.UNCURSE_SERVICES:
+                mine = [item for item in gear if item.flags & flag and
+                        (flag == c.ITEM_DAMNED or not item.flags & c.ITEM_DAMNED)]
+                if not mine:
+                    continue
+                value, _, upgrades = self._uncurse_payoff(client, mine)
+                if upgrades or value > fee:
+                    why = (f"{len(mine)} item(s) would sell for about "
+                           f"{format_money(value)}" +
+                           (f"; upgrades: {', '.join(item.name for item in upgrades)}"
+                            if upgrades else ""))
+                    return service, fee, frozenset(item.tag for item in mine), why
+            return None
+        return self._cached(client, ("uncurse", self._build(client),
+                                     tuple(sorted(self._uncurse_refused(client)))), find)
+
+    def _uncurse_due(self, client: AtrinikClient) -> str:
+        """Which curse-removal trip to start: "temple" when a service is
+        worth its fee for what she carries (_uncurse_plan), "fetch" when
+        stored cursed gear would be (taken out first, as identify_fetch),
+        else "". Only from money above her spending reserve
+        (_spending_reserve: the depletion cure, her errands' reserves and
+        a pending identify-all), and never while a backoff runs."""
+        now = self.clock()
+        if now < self._uncurse_retry_at:
+            return ""
+        plan = self._uncurse_plan(client)
+        if plan is not None:
+            return "temple" if plan[1] <= self._uncurse_spare(client) else ""
+        if now < self._uncurse_fetch_retry_at:
+            return ""
+        stored = self._stored_cursed(client)
+        fee = self.UNCURSE_SERVICES[-1][1]
+        if not stored or self._uncurse_spare(client) < fee:
+            return ""
+        value, _, upgrades = self._cached(
+            client, ("uncurse-stored", self._build(client),
+                     tuple(sorted(self._uncurse_unfetched(client))),
+                     tuple(sorted(self._uncurse_refused(client)))),
+            lambda: self._uncurse_payoff(client, stored))
+        return "fetch" if upgrades or value > fee else ""
+
+    def _uncurse_spare(self, client: AtrinikClient) -> int:
+        """What she may spend on freeing gear: her wallet and known bank
+        balance above her spending reserve (_spending_reserve)."""
+        return (BuyShopUpgradeTask.wallet_value(client) -
+                self._spending_reserve(client))
+
+    def _new_uncurse_fetch(self, client: AtrinikClient) -> NavigateThenTask:
+        """Take the stored cursed gear worth freeing (_uncurse_payoff) out
+        of the chest holding most of it; the temple follows on a later
+        tick (_uncurse_due), before a storage visit puts it back."""
+        policy = InventoryPolicy()
+        _, worthy, _ = self._uncurse_payoff(client, self._stored_cursed(client))
+        names = {item.name for item in worthy}
+        rows = {id(row) for row in storage.stored(client.state)
+                if row["cursed"] and row["name"] in names}
+        spot = self._spot_holding(client, lambda row: id(row) in rows)
+        task = NavigateThenTask(
+            self.graph, self.APARTMENT,
+            RetrieveItemsTask(
+                "chest", predicate=lambda item: (
+                    item.name in names and policy.identified(item) and
+                    bool(item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED))),
+                indexer=self._chest_indexer(spot),
+                max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT),
+            destination_xy=spot, combat_approach=True)
+        task.navigation.strict_safety = True
+        task.uncurse_fetch = True
+        return optional_trip(task)
+
+    def _new_uncurse(self, priest: DialogueVendor, service: str, fee: int,
+                     tags: frozenset[int]) -> NavigateThenTask:
+        """The trip buying ``service`` from ``priest``: done once none of
+        ``tags`` is still cursed (or damned, for remove damnation)."""
+        flags = (c.ITEM_CURSED | c.ITEM_DAMNED if service == "remove damnation"
+                 else c.ITEM_CURSED)
+
+        def present(client: AtrinikClient) -> bool:
+            return any(item.tag in tags and item.flags & flags
+                       for item in client.state.inventory)
+
+        task = NavigateThenTask(
+            self.graph, priest.map_path,
+            TempleServiceTask(priest.name, service, service.removeprefix("remove "),
+                              fee, present=present),
+            destination_xy=(priest.x, priest.y), combat_approach=True)
+        task.navigation.tolerance = 2
+        task.navigation.strict_safety = True
+        task.uncurse_tags = tags
+        return optional_trip(task)
+
+    def _uncurse_trip(self, client: AtrinikClient, due: str
+                      ) -> NavigateThenTask | None | _Planning:
+        """The trip ``due`` (_uncurse_due) asks for: the chest fetch, or
+        the temple trip to the nearest priest a strict route reaches,
+        ranked off the loop as temple food ranks them
+        (rank_temple_priests); PLANNING while that runs, None when no
+        priest is reachable."""
+        if due == "fetch":
+            return self._new_uncurse_fetch(client)
+        plan = self._uncurse_plan(client)
+        if plan is None:
+            return None
+        service, fee, tags, why = plan
+        origin = apartment_exit_origin(client)
+        priest = self._plans.get(
+            "uncurse", self.graph, client,
+            lambda proxy: rank_temple_priests(self.graph, proxy, origin=origin,
+                                              essential="", strict=True),
+            key=service)
+        if priest is PLANNING or priest is None:
+            return priest
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("uncurse", f"{service} from {priest.name} for "
+                                f"{format_money(fee)}: {why}")
+        return self._new_uncurse(priest, service, fee, tags)
+
+    def _settle_uncurse(self, client: AtrinikClient, trip: NavigateThenTask) -> None:
+        """Settle a finished curse-removal trip and set its backoff."""
+        self._uncurse = None
+        now = self.clock()
+        if getattr(trip, "uncurse_fetch", False):
+            if trip.status == TaskStatus.FAILED:
+                log.warning("cursed gear fetch failed: %s", trip.error)
+                self._uncurse_fetch_retry_at = now + self.failure_backoff(
+                    trip.error, self.UNCURSE_RETRY_SECONDS)
+                self._strict_trip_refused(client, "cursed gear fetch", trip.error)
+            else:
+                self._uncurse_fetch_retry_at = now + self.UNCURSE_FETCH_RETRY_SECONDS
+                # What came out that the carried rule does not judge worth
+                # its real fee (damned gear judged at the curse fee's bar,
+                # say) is never fetched again. A plan she cannot pay yet
+                # still frees it: the fetch only waits its day. Remove
+                # damnation frees the cursed gear with the damned.
+                plan = self._uncurse_plan(client)
+                if plan is None:
+                    freed: frozenset[int] = frozenset()
+                elif plan[0] == "remove damnation":
+                    freed = frozenset(item.tag for item in self._cursed_gear(client))
+                else:
+                    freed = plan[2]
+                retrieved = getattr(trip.task, "retrieved", set())
+                self._uncurse_unfetched(client).update(
+                    item.name for item in client.state.inventory
+                    if item.tag in retrieved and item.tag not in freed)
+            return
+        if trip.status == TaskStatus.COMPLETE:
+            log.info("cursed gear freed at the temple; returning to farm")
+            self._uncurse_retry_at = now + 30.0
+            return
+        log.warning("temple curse removal failed: %s", trip.error)
+        paid = trip.error.startswith("temple service took payment")
+        if paid:
+            # The priest took the fee and freed nothing: those items are
+            # too strong for him, or nothing was left. Never again.
+            tags = getattr(trip, "uncurse_tags", frozenset())
+            self._uncurse_refused(client).update(
+                item.name for item in client.state.inventory
+                if item.tag in tags and item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED))
+        self._uncurse_retry_at = now + self.failure_backoff(
+            trip.error, self.PAID_UNCURSE_RETRY_SECONDS if paid
+            else self.UNCURSE_RETRY_SECONDS)
+        self._strict_trip_refused(client, "temple curse removal", trip.error)
+
     # Seconds before another funding trip once one found nothing to take, or
     # failed; after a productive one the follow-up sale decides.
     CURE_FUNDING_RETRY_SECONDS = 6 * 3600.0
@@ -14691,7 +14994,7 @@ class FarmCircuitTask(BotTask):
             self._utility_shopping, self._heal_restock,
             self._ship_key,
             self._spell_purchase, self._cure, self._restoration,
-            self._expedition_return, self._capability,
+            self._uncurse, self._expedition_return, self._capability,
         )
 
     def can_feed_her(self) -> bool:
@@ -14717,11 +15020,12 @@ class FarmCircuitTask(BotTask):
 
     # Trips autoplay drops at once when farming turns unsafe: discretionary
     # purchases, recall shopping and the heal restock (never bought with
-    # the cure's money) and savebed rebinding. Every other trip is an
-    # essential (food, bank, identify, storage, the cure and its funding,
-    # the ship key) and finishes first.
+    # the cure's money), freeing cursed gear and savebed rebinding. Every
+    # other trip is an essential (food, bank, identify, storage, the cure
+    # and its funding, the ship key) and finishes first.
     DROPPED_AT_HANDOVER = ("_shopping", "_spell_purchase", "_utility_shopping",
-                           "_recall_shopping", "_heal_restock", "_bed_binding")
+                           "_recall_shopping", "_heal_restock", "_bed_binding",
+                           "_uncurse")
 
     def drop_discretionary_trips(self, client: AtrinikClient) -> list[str]:
         """End the trips in DROPPED_AT_HANDOVER; the names of those ended.
@@ -15853,6 +16157,12 @@ class FarmCircuitTask(BotTask):
                     self._restoration_retry_at = self.clock() + 30.0
                 self._restoration = None
             return True
+        if self._uncurse is not None:
+            trip = self._uncurse
+            await trip.tick(client)
+            if trip.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
+                self._settle_uncurse(client, trip)
+            return True
         if self._ship_key is not None:
             await self._ship_key.tick(client)
             if self._ship_key.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
@@ -16432,7 +16742,33 @@ class FarmCircuitTask(BotTask):
             self._identification = self._new_mass_identification(client)
             await self._identification.tick(client)
             return
+        # Cursed or damned gear worth freeing goes to a temple before a
+        # storage visit would put it away (owner request, 2026-12-08), so
+        # none starts while its priest ranking runs. It spends money, so
+        # never on the cure-funding farm.
+        uncurse_pending = False
         if (isinstance(farm, FarmTask) and not survival_pending and
+                not cure_funding_farm(client) and
+                not self._busy_finishing_fight_or_loot(client, farm) and
+                (due := self._uncurse_due(client))):
+            trip = self._uncurse_trip(client, due)
+            if trip is None:
+                self._uncurse_retry_at = self.clock() + self.UNCURSE_RETRY_SECONDS
+                recorder = getattr(client, "record_action", None)
+                if recorder is not None:
+                    recorder("uncurse-deferred",
+                             "no temple priest found by a strict route, or "
+                             "the ranking gave no answer (planner-timeout)")
+            elif trip is PLANNING:
+                uncurse_pending = True
+            else:
+                await client.clear_actions()
+                await client.set_combat(False)
+                self._uncurse = trip
+                await trip.tick(client)
+                return
+        if (isinstance(farm, FarmTask) and not survival_pending and
+                not uncurse_pending and
                 self._needs_apartment_storage(client) and
                 not self._busy_finishing_fight_or_loot(client, farm)):
             await client.clear_actions()

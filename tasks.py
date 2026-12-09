@@ -12432,16 +12432,23 @@ class BankBalanceTask(BotTask):
 class TempleServiceTask(BotTask):
     """Purchase one priest service and verify its status effect disappeared."""
 
-    def __init__(self, priest: str, service: str, condition: str, cost: int):
+    def __init__(self, priest: str, service: str, condition: str, cost: int, *,
+                 present: Callable[[AtrinikClient], bool] | None = None):
         super().__init__(f"temple:{service}:{priest}")
         self.priest = priest
         self.service = service
         self.condition = condition.casefold()
         self.cost = max(0, int(cost))
+        # Whether what the service removes is still there; by default a
+        # status force named ``condition`` (depletion). Remove curse and
+        # remove damnation pass a check of the items they are bought for.
+        self.present = present
         self._sent_at = 0.0
         self._feedback_start = 0
 
     def _condition_present(self, client: AtrinikClient) -> bool:
+        if self.present is not None:
+            return bool(self.present(client))
         return any(item.item_type == c.TYPE_FORCE and
                    item.name.casefold() == self.condition
                    for item in client.state.inventory)

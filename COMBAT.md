@@ -1515,7 +1515,8 @@ not block her either.
   off the deadliest tied spots.
 
   It makes no optional trip (savebed rebinding, upgrade, spell, utility
-  and recall shopping, the ship key) and no mana-crystal detour. The one
+  and recall shopping, the ship key, freeing cursed gear at a temple) and
+  no mana-crystal detour. The one
   exception is the [healing-potion restock](#healing-potion-restock),
   which otherwise waits while depletion is due: a depleted farm without
   heals is the 2026-11-17 death spiral. On the funding farm it buys only
