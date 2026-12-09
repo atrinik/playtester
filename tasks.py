@@ -12984,6 +12984,68 @@ class PickUpFloorTask(BotTask):
             await client.move_item(client.state.player_tag, item.tag, item.quantity)
 
 
+class PlaceSackTask(BotTask):
+    """Name one of the sacks she carries (/rename on the marked item; the
+    server renames the whole stack) and set one down on the square she
+    stands on, where it serves as one more apartment container
+    (python/../commands/player/rename.c, socket/item.c)."""
+
+    STEP_SECONDS = 6.0
+
+    def __init__(self, name: str):
+        super().__init__(f"place-sack:{name}")
+        self.name = name
+        self.phase = "mark"
+        self.tag = 0
+        self._at = 0.0
+        self._feedback_start = 0
+        self._remarked = False
+
+    async def tick(self, client: AtrinikClient) -> None:
+        now = time.monotonic()
+        if self.status == TaskStatus.READY:
+            await self.start(client)
+        feedback = "\n".join(
+            entry[3].casefold() for entry in
+            client.state.messages_since(self._feedback_start) if len(entry) > 3)
+        if self.phase == "mark":
+            stock = storage.sack_stock(client.state.inventory)
+            if not stock:
+                self.fail("no sack to place")
+                return
+            self.tag = stock[0].tag
+            self._feedback_start = client.state.message_count
+            await client.mark_item(self.tag)
+            self.phase, self._at = "rename", now
+            return
+        item = client.state.items.get(self.tag)
+        if self.phase == "rename":
+            if "unmarked item" in feedback and not self._remarked:
+                # It was marked already: marking toggles.
+                self._remarked = True
+                self._feedback_start = client.state.message_count
+                await client.mark_item(self.tag)
+                self._at = now
+            elif "marked item" in feedback or (item is not None and item.name == self.name):
+                self._feedback_start = client.state.message_count
+                await client.command(f"/rename {self.name}")
+                self.phase, self._at = "drop", now
+            elif now - self._at > self.STEP_SECONDS:
+                self.fail("the sack was not marked")
+            return
+        if self.phase == "drop":
+            if item is not None and item.name == self.name:
+                await client.move_item(0, self.tag, 1)
+                self.phase, self._at = "landed", now
+            elif now - self._at > self.STEP_SECONDS:
+                self.fail(f"the sack was not renamed {self.name!r}")
+            return
+        if any(ground.name == self.name for ground in client.state.ground):
+            self.complete()
+        elif now - self._at > self.STEP_SECONDS:
+            self.fail(f"{self.name!r} did not land underfoot")
+
+
 class ApartmentUpgradeTask(BotTask):
     """Buy the next apartment tier from the apartment seller (Darlin in
     Brynknot, python/generic/apartment_seller.py): ``buy2 <tier>`` pays the
