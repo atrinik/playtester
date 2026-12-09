@@ -377,10 +377,12 @@ def sack_name(kind: str, number: int) -> str:
 
 
 def sack_stock(inventory: Iterable[Item]) -> list[Item]:
-    """The sacks she carries to place: bought, paid, not open. Sacks do not
-    stack (sack.arc), so each is one item."""
+    """The sacks she carries to place: bought, or named but never set down
+    (a drop that did not happen), paid and not open. Sacks do not stack
+    (sack.arc), so each is one item."""
     return [item for item in inventory
-            if item.item_type == c.TYPE_CONTAINER and SHOP_SACK.match(item.name.strip()) and
+            if item.item_type == c.TYPE_CONTAINER and
+            (SHOP_SACK.match(item.name.strip()) or PLACED_SACK.match(item.name.strip())) and
             not item.flags & (c.ITEM_UNPAID | c.ITEM_APPLIED)]
 
 

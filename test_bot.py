@@ -44531,6 +44531,15 @@ class InventoryStorageTests(unittest.TestCase):
                              ((4, 2), "armour sack 1"))
             self.assertTrue(trip.task.predicate(plate))
             self.assertFalse(trip.task.predicate(ring))
+            # Nothing too heavy for a sack is offered to it.
+            anvil_plate = Item(61, item_type=c.TYPE_ARMOUR, quality=80, weight=80.0,
+                               name="anvil plate")
+            client.state.place_item(anvil_plate, 7)
+            with patch.object(FarmCircuitTask, "_storable_items",
+                              return_value=[plate, ring, anvil_plate]):
+                heavy_trip = circuit._new_apartment_storage(client)
+            self.assertFalse(heavy_trip.task.predicate(anvil_plate))
+            client.state.place_item(anvil_plate, 0)
             # Found by its exact name; the server's "won't fit" names its base.
             self.assertTrue(trip.task.exact)
             self.assertEqual(trip.task.refusal_name, "sack")
@@ -44615,6 +44624,11 @@ class InventoryStorageTests(unittest.TestCase):
         # The other bought sack is stock for the next one.
         from . import storage
         self.assertEqual([item.tag for item in storage.sack_stock(client.state.inventory)], [52])
+        # A sack named but never set down stays stock, not storage.
+        client.state.place_item(Item(54, item_type=c.TYPE_CONTAINER, weight=0.25,
+                                     name="wands sack 2"), 7)
+        self.assertEqual(sorted(item.tag for item in storage.sack_stock(client.state.inventory)),
+                         [52, 54])
         # A full sack: the server's "won't fit" names it "linen sack".
         from .tasks import DepositItemsTask
         deposit = DepositItemsTask("armour sack 1", predicate=lambda item: True)

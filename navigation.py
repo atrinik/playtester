@@ -13677,7 +13677,9 @@ class FarmCircuitTask(BotTask):
             policy = InventoryPolicy()
             tags = {tag for tag in tags
                     if (item := client.state.items.get(tag)) is not None and
-                    storage.sack_kind(item, policy.identified(item)) == sack["kind"]}
+                    storage.sack_kind(item, policy.identified(item)) == sack["kind"] and
+                    float(item.weight or 0) * max(1, int(item.quantity or 1)) <=
+                    storage.SACK_CAPACITY}
         # Only what _storable_items chose: never her active set, even a
         # valuable (a best ring not yet worn), nor what is for sale.
         deposit = DepositItemsTask(
