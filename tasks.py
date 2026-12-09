@@ -12904,6 +12904,117 @@ class RetrieveItemsTask(BotTask):
                 client.state.player_tag, item.tag, item.quantity)
 
 
+class PickUpFloorTask(BotTask):
+    """Pick up the loose items on the square she stands on, up to a share
+    of her weight limit: after an apartment upgrade the server leaves
+    everything the old apartment held in one pile at the new one's entry
+    (server main.c swap_apartments). ``empty`` says the square held nothing
+    left to take; ``picked`` what she took."""
+
+    MOVE_CONFIRM_SECONDS = 5.0
+    SETTLE_SECONDS = 1.5
+
+    def __init__(self, max_weight_ratio: float):
+        super().__init__("pick-up-floor")
+        self.max_weight_ratio = max_weight_ratio
+        self.picked: set[int] = set()
+        self.empty = False
+        self._sent_at: dict[int, float] = {}
+        self._arrived_at = 0.0
+
+    async def tick(self, client: AtrinikClient) -> None:
+        now = time.monotonic()
+        if self.status == TaskStatus.READY:
+            await self.start(client)
+            self._arrived_at = now
+        if now - self._arrived_at < self.SETTLE_SECONDS:
+            # The square's items arrive after she steps on it.
+            return
+        # Ground items carry no type; a weighed, paid, unlocked item is loot.
+        pile = [item for item in client.state.ground
+                if float(item.weight or 0) > 0 and
+                not item.flags & (c.ITEM_UNPAID | c.ITEM_LOCKED)]
+        if not pile:
+            self.empty = True
+            self.complete()
+            return
+        stuck = [item for item in pile if item.tag in self._sent_at and
+                 now - self._sent_at[item.tag] > self.MOVE_CONFIRM_SECONDS]
+        if stuck:
+            # The server would not let her take it (too heavy, say).
+            self.fail(f"floor items did not move: {len(stuck)} item(s) left")
+            return
+        if any(tag in self._sent_at for tag in (item.tag for item in pile)):
+            return
+        limit = float(client.state.stats.get("weight_limit", 0) or 0)
+        room = limit * self.max_weight_ratio - sum(
+            item.weight * item.quantity for item in client.state.inventory)
+        fresh = []
+        for item in sorted(pile, key=lambda item: item.weight * item.quantity):
+            weight = item.weight * item.quantity
+            if weight <= room:
+                fresh.append(item)
+                room -= weight
+        if not fresh:
+            self.complete()
+            return
+        for item in fresh[:5]:
+            self.picked.add(item.tag)
+            self._sent_at[item.tag] = now
+            await client.move_item(client.state.player_tag, item.tag, item.quantity)
+
+
+class ApartmentUpgradeTask(BotTask):
+    """Buy the next apartment tier from the apartment seller (Darlin in
+    Brynknot, python/generic/apartment_seller.py): ``buy2 <tier>`` pays the
+    price and swaps her apartment, moving everything it held."""
+
+    BOUGHT = "you're now the proud owner of the"
+    OWNED = "it seems you already own the"
+    NO_MONEY = "you don't have enough money"
+
+    def __init__(self, seller: str, tier: str, price: int):
+        super().__init__(f"apartment-upgrade:{tier}")
+        self.seller = seller
+        self.tier = tier
+        self.price = max(0, int(price))
+        self._sent_at = 0.0
+        self._feedback_start = 0
+
+    async def tick(self, client: AtrinikClient) -> None:
+        if self.status == TaskStatus.READY:
+            await self.start(client)
+            self._feedback_start = client.state.message_count
+        feedback = "\n".join(
+            entry[3].casefold() for entry in
+            client.state.messages_since(self._feedback_start) if len(entry) > 3)
+        if client.state.interface is not None:
+            feedback += "\n" + client.state.interface.text.casefold()
+        if self._sent_at:
+            if self.BOUGHT in feedback or self.OWNED in feedback:
+                self.complete()
+            elif self.NO_MONEY in feedback:
+                self.fail(f"cannot afford the {self.tier} apartment costing "
+                          f"{format_money(self.price)}")
+            elif time.monotonic() - self._sent_at > 8.0:
+                self.fail(f"{self.seller} did not answer the {self.tier} "
+                          "apartment purchase")
+            return
+        wallet = BuyShopUpgradeTask.wallet_value(client)
+        if wallet < self.price:
+            self.fail(f"the {self.tier} apartment costs {format_money(self.price)}, "
+                      f"wallet {format_money(wallet)}")
+            return
+        client.state.interface = None
+        await BuyShopUpgradeTask.send_purchase(
+            client, self.price, lambda: client.talk(f"buy2 {self.tier}", self.seller))
+        self._sent_at = time.monotonic()
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("apartment-upgrade",
+                     f"{self.tier} from {self.seller} cost={format_money(self.price)}")
+
+
 class BindSavebedTask(BotTask):
     """Apply an underfoot savebed and verify server confirmation."""
 
@@ -12938,7 +13049,8 @@ class BindSavebedTask(BotTask):
                 else:
                     client.state.savebed_map = m.path
                     client.state.savebed_xy = (m.world_x, m.world_y)
-                    client.state.apartment_bed_bound = m.path == STARTER_APARTMENT
+                    client.state.apartment_bed_bound = m.path == getattr(
+                        client.state, "owned_apartment", STARTER_APARTMENT)
                 self.complete()
                 return
         self.message_index = client.state.message_count

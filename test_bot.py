@@ -43605,7 +43605,7 @@ class InventoryStorageTests(unittest.TestCase):
             trip.error = f"{DepositItemsTask.STORAGE_FULL}: 3 item(s) not stored"
             return trip
 
-        self.assertEqual(circuit._storage_spot(), first)
+        self.assertEqual(circuit._storage_spot(client), first)
         trip = circuit._new_apartment_storage(client)
         self.assertEqual((trip.navigation.destination_xy, trip.storage_spot),
                          (first, first))
@@ -43614,7 +43614,7 @@ class InventoryStorageTests(unittest.TestCase):
         circuit._storage = refused(trip)
         asyncio.run(circuit._tick_running_service(client))
         self.assertIsNone(circuit._storage)
-        self.assertEqual(circuit._storage_spot(), second)
+        self.assertEqual(circuit._storage_spot(client), second)
         self.assertLessEqual(circuit._storage_retry_at, circuit.clock())
         trip = circuit._new_apartment_storage(client)
         self.assertEqual(trip.navigation.destination_xy, second)
@@ -43625,7 +43625,7 @@ class InventoryStorageTests(unittest.TestCase):
         self.assertGreaterEqual(
             circuit._storage_retry_at - circuit.clock(),
             FarmCircuitTask.STORAGE_FULL_RETRY_SECONDS - 1)
-        self.assertEqual(circuit._storage_spot(), first)
+        self.assertEqual(circuit._storage_spot(client), first)
 
         # Each chest's visit replaces only its own rows of the index.
         labels = lambda client, items: {}
@@ -43673,6 +43673,201 @@ class InventoryStorageTests(unittest.TestCase):
         self.assertEqual(circuit._new_apartment_storage(client).storage_spot, second)
         circuit._full_spots[second] = circuit.clock() + 3600
         self.assertEqual(circuit._new_apartment_storage(client).storage_spot, first)
+
+    def test_a_full_apartment_buys_the_next_and_puts_everything_away(self):
+        # Owner request (2026-12-07): rather than juggle a full cheap
+        # apartment, buy the normal one (25000, five containers, about
+        # 1010 kg); the server moves everything, loose, to its entry.
+        from . import navigation, storage
+        from .model import NORMAL_APARTMENT, STARTER_APARTMENT
+        from .tasks import ApartmentUpgradeTask, PickUpFloorTask
+        client = self._client(bank=60_000)
+        client.state.savebed_map, client.state.savebed_xy = STARTER_APARTMENT, (4, 1)
+        circuit = self._circuit()
+        rows = [{"name": f"plate {n}", "type": c.TYPE_ARMOUR, "quantity": 1,
+                 "weight": 30.0, "identified": True, "magical": False,
+                 "cursed": False, "sets": [], "at": 0.0, "spot": [1, 3]}
+                for n in range(10)]
+        storage.save(client, rows)
+        free = patch.multiple(navigation, pending_identify_fee=lambda client: 0,
+                              spell_goal_reserve=lambda client: 0)
+        with free:
+            # 300 of her 350 kg: past UPGRADE_FILL.
+            self.assertEqual(circuit._upgrade_due(client), NORMAL_APARTMENT)
+            self.assertTrue(circuit._needs_apartment_storage(client))
+            trip = circuit._new_apartment_storage(client)
+        self.assertEqual(trip.apartment_upgrade, NORMAL_APARTMENT)
+        self.assertEqual((trip.navigation.destination, trip.navigation.destination_xy),
+                         ("/shattered_islands/world_0_68", (4, 5)))
+        self.assertTrue(trip.navigation.strict_safety)
+        self.assertIsInstance(trip.task, ApartmentUpgradeTask)
+        self.assertEqual((trip.task.tier, trip.task.price), ("normal", 25000))
+
+        # Not while identifying waits (identify comes first), nor short of
+        # the price over what her spell goal never spends, nor below the fill.
+        with patch.object(navigation, "pending_identify_fee", lambda client: 1250), \
+                patch.object(navigation, "spell_goal_reserve", lambda client: 0):
+            self.assertIsNone(circuit._upgrade_due(client))
+        with patch.multiple(navigation, pending_identify_fee=lambda client: 0,
+                            spell_goal_reserve=lambda client: 40_000):
+            self.assertIsNone(circuit._upgrade_due(client))
+        storage.save(client, rows[:5])
+        with free:
+            self.assertIsNone(circuit._upgrade_due(client))
+            # ... unless every chest of hers said full.
+            circuit._full_spots = {spot: circuit.clock() + 60
+                                   for spot in FarmCircuitTask.APARTMENT_CHESTS}
+            self.assertEqual(circuit._upgrade_due(client), NORMAL_APARTMENT)
+
+        # Bought: she owns the normal apartment, its pile waits, her index
+        # starts over, and the old bed no longer respawns her.
+        async def settled(client):
+            return None
+        trip.tick, trip.status = settled, TaskStatus.COMPLETE
+        circuit._storage = trip
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(circuit._storage)
+        self.assertEqual(client.state.owned_apartment, NORMAL_APARTMENT)
+        self.assertTrue(client.state.apartment_restow)
+        self.assertEqual(storage.stored(client.state), [])
+        self.assertEqual(circuit._full_spots, {})
+        self.assertEqual(client.state.savebed_map, "")
+        self.assertIsNone(circuit._upgrade_due(client))
+
+        # Carrying nothing to put away, she picks up part of the pile at the
+        # entry, at once.
+        self.assertTrue(circuit._needs_apartment_storage(client))
+        trip = circuit._new_apartment_storage(client)
+        self.assertEqual((trip.navigation.destination, trip.navigation.destination_xy),
+                         (NORMAL_APARTMENT, (1, 2)))
+        self.assertIsInstance(trip.task, PickUpFloorTask)
+        trip.tick, trip.status = settled, TaskStatus.COMPLETE
+        trip.task.status, trip.task.picked = TaskStatus.COMPLETE, {41}
+        circuit._storage = trip
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertTrue(client.state.apartment_restow)
+        self.assertLessEqual(circuit._storage_retry_at, circuit.clock())
+
+        # What she took goes into the normal apartment's containers, the
+        # biggest first; a full one sends the next load to the weapon rack.
+        plate = Item(41, item_type=c.TYPE_ARMOUR, quality=80, condition=80,
+                     weight=30.0, name="old plate mail")
+        client.state.place_item(plate, 7)
+        with patch.object(FarmCircuitTask, "_storable_items", return_value=[plate]):
+            self.assertTrue(circuit._needs_apartment_storage(client))
+            trip = circuit._new_apartment_storage(client)
+        self.assertEqual((trip.navigation.destination, trip.storage_spot), (NORMAL_APARTMENT, (1, 5)))
+        self.assertEqual(trip.task.container_name, "chest")
+        circuit._full_spots[(1, 5)] = circuit.clock() + 60
+        with patch.object(FarmCircuitTask, "_storable_items", return_value=[plate]):
+            trip = circuit._new_apartment_storage(client)
+        self.assertEqual(trip.storage_spot, (3, 3))
+        self.assertEqual(trip.task.container_name, "weapon rack")
+        # A completed load brings the next at once while the pile waits.
+        trip.tick, trip.status = settled, TaskStatus.COMPLETE
+        circuit._storage = trip
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertLessEqual(circuit._storage_retry_at, circuit.clock())
+
+        # The pile is gone: the restow ends.
+        with patch.object(FarmCircuitTask, "_storable_items", return_value=[]):
+            trip = circuit._new_apartment_storage(client)
+        self.assertIsInstance(trip.task, PickUpFloorTask)
+        trip.tick, trip.status = settled, TaskStatus.COMPLETE
+        trip.task.status, trip.task.empty = TaskStatus.COMPLETE, True
+        circuit._storage = trip
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertFalse(client.state.apartment_restow)
+        # The normal apartment is the last modelled tier.
+        with free:
+            circuit._full_spots = {spot: circuit.clock() + 60
+                                   for spot in circuit._spots(client)}
+            self.assertIsNone(circuit._upgrade_due(client))
+
+    def test_the_apartment_seller_and_the_pile_are_handled_on_the_spot(self):
+        from .model import NORMAL_APARTMENT
+        from .tasks import ApartmentUpgradeTask, PickUpFloorTask
+        sent, moved = [], []
+
+        class FakeClient:
+            def __init__(self):
+                self.state = GameState(phase="playing", player_tag=7)
+                self.state.stats.update(weight_limit=100)
+                self.state.bank_balance, self.state.bank_balance_known = 30_000, True
+
+            async def talk(self, message, npc=None):
+                sent.append((message, npc))
+
+            async def move_item(self, destination, tag, quantity=0):
+                moved.append((destination, tag))
+
+            def record_action(self, action, detail):
+                pass
+
+        client = FakeClient()
+        buy = ApartmentUpgradeTask("Darlin", "normal", 25000)
+        asyncio.run(buy.tick(client))
+        self.assertEqual(sent, [("buy2 normal", "Darlin")])
+        client.state.add_message(0, "", "Congratulations! You're now the proud "
+                                 "owner of the normal apartment in this region.")
+        asyncio.run(buy.tick(client))
+        self.assertEqual(buy.status, TaskStatus.COMPLETE)
+        poor = ApartmentUpgradeTask("Darlin", "normal", 25000)
+        client.state.bank_balance = 100
+        asyncio.run(poor.tick(client))
+        self.assertEqual(poor.status, TaskStatus.FAILED)
+
+        # The pile: lightest first, up to the weight share, then done.
+        pickup = PickUpFloorTask(0.5)
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=100.0):
+            asyncio.run(pickup.tick(client))
+        heavy = Item(51, weight=45.0, name="plate mail")
+        light = Item(52, weight=2.0, name="boots")
+        crate = Item(53, weight=20.0, name="spare shield")
+        for item in (heavy, light, crate):
+            client.state.place_item(item, 0)
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=102.0):
+            asyncio.run(pickup.tick(client))
+        self.assertEqual(sorted(pickup.picked), [52, 53])
+        self.assertEqual(sorted(moved), [(7, 52), (7, 53)])
+        for item in (light, crate):
+            client.state.place_item(item, 7)
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=103.0):
+            asyncio.run(pickup.tick(client))
+        # 45 kg no longer fits under 50 kg: done, the pile not yet empty.
+        self.assertEqual(pickup.status, TaskStatus.COMPLETE)
+        self.assertFalse(pickup.empty)
+        done = PickUpFloorTask(0.5)
+        client.state.place_item(heavy, 7)
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=200.0):
+            asyncio.run(done.tick(client))
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=202.0):
+            asyncio.run(done.tick(client))
+        self.assertTrue(done.empty)
+
+    def test_her_owned_apartment_is_learned_and_kept(self):
+        from .model import NORMAL_APARTMENT, STARTER_APARTMENT
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "state.json")
+            client = AtrinikClient(ClientConfig(character="Sera", runtime_state_path=path))
+            client.state.player_name = "Sera"
+            client.load_character_memory("Sera")
+            self.assertEqual(client.state.owned_apartment, STARTER_APARTMENT)
+            # The teleporter only takes her to her own apartment.
+            client.state.map.path = NORMAL_APARTMENT
+            client._observe_map_change("/shattered_islands/world_0_68", client.state.map)
+            self.assertEqual(client.state.owned_apartment, NORMAL_APARTMENT)
+            client.set_owned_apartment(NORMAL_APARTMENT, restow=True)
+            client.set_savebed(NORMAL_APARTMENT, 3, 1)
+            self.assertTrue(client.state.apartment_bed_bound)
+            restored = AtrinikClient(ClientConfig(character="Sera", runtime_state_path=path))
+            restored.state.player_name = "Sera"
+            restored.load_character_memory("Sera")
+            self.assertEqual((restored.state.owned_apartment, restored.state.apartment_restow),
+                             (NORMAL_APARTMENT, True))
+            restored.forget_savebed()
+            self.assertEqual((restored.state.savebed_map, restored.state.apartment_bed_bound),
+                             ("", False))
 
     def test_the_best_set_per_build_is_kept_and_never_sold(self):
         from . import storage

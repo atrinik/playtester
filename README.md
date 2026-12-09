@@ -513,9 +513,14 @@ consumables. The rest goes to her apartment chests, and some is sold:
   before have none and are in the first chest), and a chest's visit
   replaces only its own rows. Each stored gear row names the sets it
   belongs to (`melee:weapon`, `caster:ring`), for a later build change.
-- **Chests.** The cheap apartment has two (`APARTMENT_CHESTS`): the 225 kg
-  chest at 1,3, then the 125 kg one by the bed at 4,3. Storage fills the
-  first one not known to be full; when one answers full she goes to the
+- **Containers.** Storage uses the apartment she owns
+  (`GameState.owned_apartment`, learned whenever she enters it; layouts
+  in `model.APARTMENT_LAYOUTS`). The cheap apartment has two chests: the
+  225 kg one at 1,3, then the 125 kg one by the bed at 4,3. The normal
+  apartment has five, about 1010 kg: the 350 kg chest at 1,5, the 250 kg
+  weapon rack at 3,3, the 225 kg chest at 5,1, the 140 kg bookcase at 3,2
+  and the 45 kg desk at 5,4. Storage fills the first one not known to be
+  full; when one answers full she goes to the
   next at once, and only when every chest is full does storage back off
   for 6 hours. A chest's full mark lasts as long as that backoff. A
   visit opens one chest and takes out only what that chest holds: a
@@ -524,6 +529,18 @@ consumables. The rest goes to her apartment chests, and some is sold:
   set (when it is not full), and a trip for something stored (an identify
   fetch, a build swap) goes to the chest whose rows hold the most of it.
   A dashboard or CLI chest visit indexes the chest she stands on.
+- **A bigger apartment.** Once every container of hers said full, or her
+  index fills 80% of them, she buys the next tier from Darlin in
+  Brynknot (the normal apartment, 25000), as a strict-safety trip. She
+  waits while anything waits to be identified (the owner's order:
+  identify, then a bigger apartment, then spells), and until her wallet,
+  by a known bank balance, pays the price on top of what her spell goal
+  never spends. The server moves everything the old apartment held to
+  the new one's entry square, loose, and a bed in the old apartment no
+  longer respawns her. So her index starts over and she puts the pile
+  away: she picks up what fits under 80% of her weight limit at the entry,
+  stores it at once, and repeats until the square is empty
+  (`apartment_restow`). A failed upgrade waits an hour.
 - **Trips.** A storage trip leaves at once for a valuable, else once 8
   items wait or she carries 65% of her weight limit (where encumbrance
   slows her), at most once per 30 minutes. An item the chest refuses
@@ -1192,8 +1209,8 @@ recall there quarantines the spot.
 Before farming a circuit, autoplay moves the character's savebed (the "bed to
 reality" a death respawns at) to the usable bed with the shortest walk to the
 circuit's maps, when that saves at least 20 tiles over the current one. Inn
-and tavern beds work for anyone; apartment and house beds only in the starter
-apartment. The walk is estimated along the world graph's route from the bed,
+and tavern beds work for anyone; apartment and house beds only in the
+apartment she owns. The walk is estimated along the world graph's route from the bed,
 and the search spreads its routes over ticks so it never stalls combat. A bed
 that cannot be reached or applied is skipped for the next-nearest one. The
 dashboard's Farming tab shows where she respawns.
