@@ -542,11 +542,14 @@ consumables. The rest goes to her apartment chests, and some is sold:
   her. So her index starts over and she puts the pile away: she picks up
   what fits under 80% of her weight limit at the entry, stores that load
   at once while she is still in the apartment, and repeats until the
-  square is empty (`apartment_restow`). A pickup that can take nothing
-  (every piece left is heavier than her room) or fails ends it: those
-  pieces stay on her apartment floor, safe. An upgrade whose answer was
-  lost is settled the same way the first time she enters the new
-  apartment, and a storage trip planned for the old one is planned again.
+  square is empty (`apartment_restow`). A piece the server will not
+  move is passed over. After three pickups in a row, 10 minutes apart,
+  that took nothing (every piece left heavier than her room, or refused),
+  the rest stays on her apartment floor, safe but unindexed, and a
+  `restow-ended` action says so. An upgrade whose answer was lost is
+  settled the same way the first time she enters the new apartment, and
+  a storage, identify-fetch or cure-funding trip planned for the old one
+  is planned again.
   The all-full mark (`apartment_full`) is kept in her memory until she
   owns a bigger apartment. A failed upgrade waits an hour.
 - **Trips.** A storage trip leaves at once for a valuable, else once 8

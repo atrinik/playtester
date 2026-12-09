@@ -11474,6 +11474,8 @@ class FarmCircuitTask(BotTask):
         self._full_spots: dict[tuple[int, int], float] = {}
         # A failed apartment upgrade (_upgrade_due) waits until then.
         self._upgrade_retry_at = 0.0
+        # Pickups in a row that took nothing from the upgrade pile.
+        self._restow_misses = 0
         # Filling her bag of holding (_fill_bag): the last move, and the
         # items offered (each once).
         self._bag_fill_at = float("-inf")
@@ -13416,32 +13418,42 @@ class FarmCircuitTask(BotTask):
         return bool(getattr(client.state, "apartment_restow", False) and
                     client.state.map.path == self._apartment(client))
 
+    # A pickup that took nothing from a pile still there (each piece left
+    # heavier than her room, or refused) is retried this many times, this
+    # far apart, before the rest is left on her floor.
+    RESTOW_ATTEMPTS = 3
+    RESTOW_RETRY_SECONDS = 600.0
+
     def _settle_restow_pickup(self, client: AtrinikClient, pickup: PickUpFloorTask) -> None:
-        """What she took goes into the containers at once. Any pickup that
-        took nothing ends the restow: the square is empty, or what is left
-        is heavier than her room (or would not move). Those pieces stay on
-        her apartment's floor, safe, rather than send her home for them
-        again and again."""
-        if pickup.status == TaskStatus.COMPLETE and pickup.picked:
+        """What she took goes into the containers at once, while she is
+        still in the apartment. The restow ends when the square is empty,
+        or after RESTOW_ATTEMPTS pickups in a row took nothing: what is left
+        stays on her apartment floor, safe, with an alert, rather than send
+        her home for it again and again."""
+        if pickup.moved:
+            self._restow_misses = 0
             self._storage_retry_at = self.clock()
             return
+        if not pickup.empty:
+            self._restow_misses += 1
+            if self._restow_misses < self.RESTOW_ATTEMPTS:
+                self._storage_retry_at = self.clock() + self.RESTOW_RETRY_SECONDS
+                return
+        self._restow_misses = 0
         setter = getattr(client, "set_owned_apartment", None)
         if setter is not None:
             setter(self._apartment(client), restow=False)
         else:
             client.state.apartment_restow = False
-        if pickup.status == TaskStatus.COMPLETE and pickup.empty:
+        if pickup.empty:
             log.info("upgrade pile put away")
         else:
-            reason = (pickup.error if pickup.status == TaskStatus.FAILED
-                      else "what is left is heavier than her room")
-            log.warning("upgrade pile left on the floor: %s", reason)
+            log.warning("upgrade pile left on the floor: nothing left fits or moves")
             record = getattr(client, "record_action", None)
             if record is not None:
-                record("restow-ended", reason)
-        # A partial load from a failed pickup still goes in at once.
-        self._storage_retry_at = self.clock() + (
-            0.0 if pickup.picked else self.STORAGE_VISIT_SECONDS)
+                record("restow-ended", "pieces too heavy for her room, or refused, "
+                       "stay on her apartment floor, unindexed")
+        self._storage_retry_at = self.clock() + self.STORAGE_VISIT_SECONDS
 
     def _new_mass_identification(self, client: AtrinikClient | None = None, *,
                                  fetch: bool = True) -> NavigateThenTask:
@@ -13473,6 +13485,7 @@ class FarmCircuitTask(BotTask):
                 destination_xy=spot, combat_approach=True)
             task.navigation.strict_safety = True
             task.identify_fetch = True
+            task.apartment_path = self._apartment(client)
             return optional_trip(task)
         name, path, xy, cost = smith
         task = NavigateThenTask(
@@ -14364,6 +14377,7 @@ class FarmCircuitTask(BotTask):
                 indexer=self._chest_indexer(),
                 max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT),
             destination_xy=spot, combat_approach=True)
+        task.apartment_path = self._apartment(client)
         task.navigation.strict_safety = True
         task.navigation.essential = "funding"
         return task
@@ -15743,6 +15757,24 @@ class FarmCircuitTask(BotTask):
         True when one ran this tick. Autoplay's recovery phase
         (RecoveryTask) runs the same trips through this.
         """
+        for slot in ("_identification", "_cure_funding"):
+            trip = getattr(self, slot)
+            if (trip is not None and getattr(trip, "apartment_path", None) not in
+                    (None, self._apartment(client))):
+                # A chest trip planned for the apartment she owned before
+                # an upgrade settled on entry: plan again for the new one.
+                setattr(self, slot, None)
+                return True
+        if (self._storage is not None and
+                getattr(self._storage, "apartment_path", None) not in
+                (None, self._apartment(client))):
+            # Planned for the apartment she owned before an upgrade settled
+            # on entry (move_into_apartment): plan again for the new one.
+            log.info("storage trip planned for her old apartment; planning again")
+            self._storage, self._storage_deposit = None, None
+            self._full_spots.clear()
+            self._storage_retry_at = self.clock()
+            return True
         if self._bank_sync is not None:
             await self._bank_sync.tick(client)
             if self._bank_sync.status in (TaskStatus.COMPLETE,
@@ -16144,16 +16176,6 @@ class FarmCircuitTask(BotTask):
             if self._cure_funding.status in (TaskStatus.FAILED,
                                              TaskStatus.COMPLETE):
                 self._settle_cure_funding(client)
-            return True
-        if (self._storage is not None and
-                getattr(self._storage, "apartment_path", None) not in
-                (None, self._apartment(client))):
-            # Planned for the apartment she owned before an upgrade settled
-            # on entry (move_into_apartment): plan again for the new one.
-            log.info("storage trip planned for her old apartment; planning again")
-            self._storage, self._storage_deposit = None, None
-            self._full_spots.clear()
-            self._storage_retry_at = self.clock()
             return True
         if self._storage is not None:
             await self._storage.tick(client)

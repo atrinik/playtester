@@ -43742,7 +43742,7 @@ class InventoryStorageTests(unittest.TestCase):
                          (NORMAL_APARTMENT, (1, 2)))
         self.assertIsInstance(trip.task, PickUpFloorTask)
         trip.tick, trip.status = settled, TaskStatus.COMPLETE
-        trip.task.status, trip.task.picked = TaskStatus.COMPLETE, {41}
+        trip.task.status, trip.task._sent_at = TaskStatus.COMPLETE, {41: 0.0}
         circuit._storage = trip
         asyncio.run(circuit._tick_running_service(client))
         self.assertTrue(client.state.apartment_restow)
@@ -43830,7 +43830,7 @@ class InventoryStorageTests(unittest.TestCase):
             client.state.place_item(item, 0)
         with patch("atrinik_bot.tasks.time.monotonic", return_value=104.0):
             asyncio.run(pickup.tick(client))
-        self.assertEqual(sorted(pickup.picked), [52, 53])
+        self.assertEqual(sorted(pickup.moved), [52, 53])
         self.assertEqual(sorted(moved), [(7, 52), (7, 53)])
         for item in (light, crate):
             client.state.place_item(item, 7)
@@ -43839,6 +43839,21 @@ class InventoryStorageTests(unittest.TestCase):
         # 45 kg no longer fits under 50 kg: done, the pile not yet empty.
         self.assertEqual(pickup.status, TaskStatus.COMPLETE)
         self.assertFalse(pickup.empty)
+        # A piece the server will not move is passed over, not retried.
+        stubborn = PickUpFloorTask(0.5)
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=150.0):
+            asyncio.run(stubborn.tick(client))
+        client.state.place_item(light, 0)
+        moved.clear()
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=154.0):
+            asyncio.run(stubborn.tick(client))
+        self.assertEqual(moved, [(7, 52)])
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=160.0):
+            asyncio.run(stubborn.tick(client))
+        self.assertEqual((stubborn.stuck, stubborn.status), ({52}, TaskStatus.COMPLETE))
+        self.assertFalse(stubborn.empty)
+        self.assertEqual(stubborn.moved, set())
+        client.state.place_item(light, 7)
         done = PickUpFloorTask(0.5)
         client.state.place_item(heavy, 7)
         with patch("atrinik_bot.tasks.time.monotonic", return_value=200.0):
@@ -43885,14 +43900,20 @@ class InventoryStorageTests(unittest.TestCase):
         client.state.stats["weight_limit"] = 0
         self.assertFalse(circuit._restow_pickup_due(client))
         client.state.stats["weight_limit"] = 100
-        # Nothing on the pile fits her room: the rest stays on her floor
-        # and the restow ends, rather than send her back for it.
-        trip = circuit._new_apartment_storage(client)
-        self.assertIsInstance(trip.task, PickUpFloorTask)
-        trip.tick, trip.status = settled, TaskStatus.COMPLETE
-        trip.task.status = TaskStatus.COMPLETE
-        circuit._storage = trip
-        asyncio.run(circuit._tick_running_service(client))
+        # Nothing on the pile fits her room: tried again a few times, then
+        # the rest stays on her floor and the restow ends.
+        for attempt in range(FarmCircuitTask.RESTOW_ATTEMPTS):
+            circuit._storage_retry_at = 0.0
+            trip = circuit._new_apartment_storage(client)
+            self.assertIsInstance(trip.task, PickUpFloorTask)
+            trip.tick, trip.status = settled, TaskStatus.COMPLETE
+            trip.task.status = TaskStatus.COMPLETE
+            circuit._storage = trip
+            asyncio.run(circuit._tick_running_service(client))
+            if attempt + 1 < FarmCircuitTask.RESTOW_ATTEMPTS:
+                self.assertTrue(client.state.apartment_restow)
+                self.assertGreaterEqual(circuit._storage_retry_at - circuit.clock(),
+                                        FarmCircuitTask.RESTOW_RETRY_SECONDS - 1)
         self.assertFalse(client.state.apartment_restow)
         self.assertGreaterEqual(circuit._storage_retry_at - circuit.clock(),
                                 FarmCircuitTask.STORAGE_VISIT_SECONDS - 1)

@@ -12908,8 +12908,9 @@ class PickUpFloorTask(BotTask):
     """Pick up the loose items on the square she stands on, up to a share
     of her weight limit: after an apartment upgrade the server leaves
     everything the old apartment held in one pile at the new one's entry
-    (server main.c swap_apartments). ``empty`` says the square held nothing
-    left to take; ``picked`` what she took."""
+    (server main.c swap_apartments). ``moved`` is what she took, ``empty``
+    that the square holds nothing left; a piece whose move the server does
+    not carry out is passed over (``stuck``), not retried."""
 
     MOVE_CONFIRM_SECONDS = 5.0
     # The square's items arrive after she steps on it; an empty square is
@@ -12920,10 +12921,15 @@ class PickUpFloorTask(BotTask):
     def __init__(self, max_weight_ratio: float):
         super().__init__("pick-up-floor")
         self.max_weight_ratio = max_weight_ratio
-        self.picked: set[int] = set()
         self.empty = False
+        self.stuck: set[int] = set()
         self._sent_at: dict[int, float] = {}
         self._arrived_at = 0.0
+
+    @property
+    def moved(self) -> set[int]:
+        """The pieces she sent for that left the square."""
+        return set(self._sent_at) - self.stuck
 
     async def tick(self, client: AtrinikClient) -> None:
         now = time.monotonic()
@@ -12936,23 +12942,29 @@ class PickUpFloorTask(BotTask):
         pile = [item for item in client.state.ground
                 if float(item.weight or 0) > 0 and
                 not item.flags & (c.ITEM_UNPAID | c.ITEM_LOCKED)]
-        if not pile:
-            self.empty = True
+        waiting = False
+        for item in pile:
+            sent = self._sent_at.get(item.tag)
+            if sent is not None and item.tag not in self.stuck:
+                if now - sent > self.MOVE_CONFIRM_SECONDS:
+                    # The server would not let her take it (too heavy, say).
+                    self.stuck.add(item.tag)
+                else:
+                    waiting = True
+        if waiting:
+            return
+        left = [item for item in pile if item.tag not in self.stuck]
+        if not left:
+            self.empty = not pile
             self.complete()
-            return
-        stuck = [item for item in pile if item.tag in self._sent_at and
-                 now - self._sent_at[item.tag] > self.MOVE_CONFIRM_SECONDS]
-        if stuck:
-            # The server would not let her take it (too heavy, say).
-            self.fail(f"floor items did not move: {len(stuck)} item(s) left")
-            return
-        if any(tag in self._sent_at for tag in (item.tag for item in pile)):
             return
         limit = float(client.state.stats.get("weight_limit", 0) or 0)
         room = limit * self.max_weight_ratio - sum(
             item.weight * item.quantity for item in client.state.inventory)
         fresh = []
-        for item in sorted(pile, key=lambda item: item.weight * item.quantity):
+        for item in sorted(left, key=lambda item: item.weight * item.quantity):
+            if item.tag in self._sent_at:
+                continue
             weight = item.weight * item.quantity
             if weight <= room:
                 fresh.append(item)
@@ -12961,7 +12973,6 @@ class PickUpFloorTask(BotTask):
             self.complete()
             return
         for item in fresh[:5]:
-            self.picked.add(item.tag)
             self._sent_at[item.tag] = now
             await client.move_item(client.state.player_tag, item.tag, item.quantity)
 
