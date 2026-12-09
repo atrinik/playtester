@@ -277,6 +277,52 @@ def archetype_for(face: str, item_type: int) -> tuple[str, BaseStats] | None:
     return (names.pop() if len(names) == 1 else "", entries[0][1])
 
 
+# What a shop pays for an identified item: a fifth of its value (server
+# shop.c shop_get_cost, COST_SELL). A cursed or damned one is worth nothing
+# there, and its examine says so, so its value once freed is estimated.
+SHOP_SELL_SHARE = 0.20
+# What a "+N" adds to an item's value (server treasure.c
+# treasure_set_magical_bonus): +1 to +4 by this table, any other magic,
+# negative (the cursed kind) included, 88,300.
+MAGIC_VALUE: dict[int, int] = {1: 5_300, 2: 12_300, 3: 24_300, 4: 52_300}
+OTHER_MAGIC_VALUE = 88_300
+
+
+@lru_cache(maxsize=1)
+def archetype_values_by_face() -> dict[tuple[str, int], int]:
+    """The least authored value of the gear archetypes sharing a (face,
+    type): a shared face never overstates an item's worth."""
+    index: dict[tuple[str, int], int] = {}
+    for record in load_archetypes().values():
+        attrs = record.get("attrs", {})
+        item_type = _number(attrs, "type")
+        face = str(attrs.get("face", "") or "").casefold()
+        if item_type not in FAMILY_NAMES or not face:
+            continue
+        value = max(0, _number(attrs, "value"))
+        key = (face, item_type)
+        index[key] = min(index.get(key, value), value)
+    return index
+
+
+def freed_sale_value(client: Any, item: Item) -> int:
+    """What a shop would pay for a cursed or damned piece of gear once a
+    temple has freed it: the authored value of its archetype (by face and
+    type, 0 when unknown) plus what its "+N" adds (MAGIC_VALUE), times
+    SHOP_SELL_SHARE. The client never sees an item's real value, and the
+    junk sale has no price estimate of its own, so this is the item-value
+    estimate the server's own formulas give for ordinary generated gear.
+    An artifact's or a ring's own value multipliers are not counted, so it
+    errs low."""
+    faces = getattr(client, "faces", {}) or {}
+    face = str(faces.get(item.face, "") or "").casefold()
+    value = archetype_values_by_face().get((face, item.item_type), 0)
+    magic = magic_from_name(item.name, item.item_type)
+    if magic:
+        value += MAGIC_VALUE.get(magic, OTHER_MAGIC_VALUE)
+    return int(value * max(1, int(item.quantity or 1)) * SHOP_SELL_SHARE)
+
+
 @dataclass(frozen=True, slots=True)
 class EffectiveStats:
     """What an item adds when worn (or, for a launcher, to each arrow)."""
