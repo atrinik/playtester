@@ -12650,6 +12650,11 @@ class DepositItemsTask(BotTask):
                  then_retrieve: "RetrieveItemsTask | None" = None):
         super().__init__(f"deposit:{container_name}")
         self.container_name = container_name.casefold()
+        # A sack she named (storage.PLACED_SACK) is found by its exact name;
+        # the server's "won't fit" names it by its base name ("linen sack",
+        # types/player.c sack_can_hold), not hers.
+        self.exact = bool(storage.PLACED_SACK.match(container_name.strip()))
+        self.refusal_name = "sack" if self.exact else self.container_name
         self.patterns = tuple(re.compile(pattern, re.I) for pattern in patterns)
         self.unidentified_only = unidentified_only
         self.valuable_only = valuable_only
@@ -12685,7 +12690,8 @@ class DepositItemsTask(BotTask):
             self._feedback_start = client.state.message_count
         container = next((item for item in (*client.state.ground,
                                             *client.state.inventory)
-                          if self.container_name in item.name.casefold()), None)
+                          if (item.name.casefold() == self.container_name if self.exact
+                              else self.container_name in item.name.casefold())), None)
         if container is None:
             self.fail("storage container is not visible")
             return
@@ -12697,7 +12703,7 @@ class DepositItemsTask(BotTask):
             self.indexer.observe(client, container)
         for entry in client.state.messages_since(self._feedback_start):
             match = self.WONT_FIT.search(entry[3]) if len(entry) > 3 else None
-            if match and self.container_name in match.group(1).casefold():
+            if match and self.refusal_name in match.group(1).casefold():
                 self.full = True
             if len(entry) > 3 and any(text in entry[3] for text in self.GODGIVEN):
                 self._godgiven_seen = True
@@ -12779,6 +12785,8 @@ class RetrieveItemsTask(BotTask):
                  max_weight_ratio: float | None = None):
         super().__init__(f"retrieve:{container_name}")
         self.container_name = container_name.casefold()
+        # A sack she named is found by its exact name (DepositItemsTask).
+        self.exact = bool(storage.PLACED_SACK.match(container_name.strip()))
         self.patterns = tuple(re.compile(pattern, re.I) for pattern in patterns)
         self.require_match = bool(require_match)
         # Items matching either a name pattern or this predicate are taken.
@@ -12805,7 +12813,8 @@ class RetrieveItemsTask(BotTask):
             await self.start(client)
         container = next((item for item in (*client.state.ground,
                                             *client.state.inventory)
-                          if self.container_name in item.name.casefold()), None)
+                          if (item.name.casefold() == self.container_name if self.exact
+                              else self.container_name in item.name.casefold())), None)
         if container is None:
             self.fail("storage container is not visible")
             return
@@ -12985,10 +12994,10 @@ class PickUpFloorTask(BotTask):
 
 
 class PlaceSackTask(BotTask):
-    """Name one of the sacks she carries (/rename on the marked item; the
-    server renames the whole stack) and set one down on the square she
-    stands on, where it serves as one more apartment container
-    (python/../commands/player/rename.c, socket/item.c)."""
+    """Name one of the sacks she carries (/rename on the marked item,
+    commands/player/rename.c) and set it down on the square she stands on,
+    where it serves as one more apartment container. ``dropped`` says the
+    drop was sent, so a lost confirmation still counts the sack as placed."""
 
     STEP_SECONDS = 6.0
 
@@ -13000,11 +13009,16 @@ class PlaceSackTask(BotTask):
         self._at = 0.0
         self._feedback_start = 0
         self._remarked = False
+        self.dropped = False
+        # Sacks of that name already underfoot: never taken for this one.
+        self._before: set[int] = set()
 
     async def tick(self, client: AtrinikClient) -> None:
         now = time.monotonic()
         if self.status == TaskStatus.READY:
             await self.start(client)
+            self._before = {item.tag for item in client.state.ground
+                            if item.name == self.name}
         feedback = "\n".join(
             entry[3].casefold() for entry in
             client.state.messages_since(self._feedback_start) if len(entry) > 3)
@@ -13035,12 +13049,14 @@ class PlaceSackTask(BotTask):
             return
         if self.phase == "drop":
             if item is not None and item.name == self.name:
-                await client.move_item(0, self.tag, 1)
+                await client.move_item(0, self.tag, item.quantity)
+                self.dropped = True
                 self.phase, self._at = "landed", now
             elif now - self._at > self.STEP_SECONDS:
                 self.fail(f"the sack was not renamed {self.name!r}")
             return
-        if any(ground.name == self.name for ground in client.state.ground):
+        if any(ground.name == self.name and ground.tag not in self._before
+               for ground in client.state.ground):
             self.complete()
         elif now - self._at > self.STEP_SECONDS:
             self.fail(f"{self.name!r} did not land underfoot")

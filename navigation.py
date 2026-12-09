@@ -8659,6 +8659,7 @@ def move_into_apartment(client: AtrinikClient, path: str) -> None:
     old = getattr(state, "owned_apartment", "") or STARTER_APARTMENT
     state.owned_apartment, state.apartment_restow = path, True
     state.apartment_full = False
+    state.apartment_sacks = []
     storage.save(client, [])
     if getattr(state, "savebed_map", "") == old:
         forget = getattr(client, "forget_savebed", None)
@@ -13313,8 +13314,11 @@ class FarmCircuitTask(BotTask):
         policy = InventoryPolicy()
         kinds: Counter = Counter()
         for item in self._storable_items(client, keep_unknown=self._keep_unknown(client)):
-            kinds[storage.sack_kind(item, policy.identified(item))] += (
-                float(item.weight or 0) * max(1, int(item.quantity or 1)))
+            weight = float(item.weight or 0) * max(1, int(item.quantity or 1))
+            if weight > storage.SACK_CAPACITY:
+                # No sack takes it: it waits for a chest.
+                continue
+            kinds[storage.sack_kind(item, policy.identified(item))] += weight
         return kinds
 
     def _open_spot(self, client: AtrinikClient) -> tuple[int, int] | None:
@@ -13354,7 +13358,11 @@ class FarmCircuitTask(BotTask):
         if wanted and open_spot is not None:
             ids = {id(row) for row in wanted}
             held = self._spot_holding(client, lambda row: id(row) in ids)
-            if held not in self._full_spots or self._full_spots[held] <= self.clock():
+            sack = self._sack_at(client, held)
+            # A sack takes its own kind only: one she carries none of would
+            # take the visit and store nothing.
+            if ((held not in self._full_spots or self._full_spots[held] <= self.clock()) and
+                    (sack is None or self._storable_kinds(client).get(sack["kind"]))):
                 return held
         return self._storage_spot(client)
 
@@ -13501,7 +13509,7 @@ class FarmCircuitTask(BotTask):
             path, xy = self.SACK_SHOP
             task = NavigateThenTask(
                 self.graph, path, BuyGroundItemsTask(
-                    r"^sacks?$", plan[1],
+                    storage.SHOP_SACK.pattern, plan[1],
                     cash_reserve=self._spending_reserve(client)),
                 destination_xy=xy, combat_approach=True)
         else:
@@ -13522,12 +13530,20 @@ class FarmCircuitTask(BotTask):
         """A placed sack joins her containers, and storage goes on to it at
         once; bought sacks are placed at once; a failure waits."""
         record = getattr(client, "record_action", None)
-        if task.status != TaskStatus.COMPLETE:
+        placed = task.sack_trip == "place" and (
+            task.status == TaskStatus.COMPLETE or getattr(task.task, "dropped", False))
+        if task.status != TaskStatus.COMPLETE and not placed:
             self._sack_retry_at = self.clock() + self.SACK_RETRY_SECONDS
             log.warning("sack %s failed: %s", task.sack_trip, task.error)
             self._strict_trip_refused(client, f"sack {task.sack_trip}", task.error)
             return
-        if task.sack_trip == "place":
+        if task.sack_trip == "buy" and not storage.sack_stock(client.state.inventory):
+            # Bought, by the shop task, yet no sack she knows as one: never
+            # buy again at once.
+            self._sack_retry_at = self.clock() + self.SACK_RETRY_SECONDS
+            log.warning("sack purchase left no sack to place")
+            return
+        if placed:
             sacks = [*(getattr(client.state, "apartment_sacks", None) or []), task.sack_place]
             setter = getattr(client, "set_apartment_sacks", None)
             if setter is not None:

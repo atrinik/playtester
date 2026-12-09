@@ -362,10 +362,13 @@ SACK_KIND_TYPES: dict[str, tuple[int, ...]] = {
 }
 # A sack's capacity (arch sack: container 75000 g).
 SACK_CAPACITY = 75.0
-# Sacks she carries to place: bought ("sack", a stack "sacks"), or a stack
-# already named for the last one she set down ("armour sack 2"; the
-# server renames a whole stack, sack_name).
-SACK_STOCK = re.compile(r"^(?:sacks?|[a-z]+ sack \d+)$", re.I)
+# A sack as the server names it: the arch's material comes first for an
+# identified one (server item.c object_get_material: "linen sack").
+SHOP_SACK = re.compile(r"^(?:linen )?sacks?$", re.I)
+# A sack she named and placed (sack_name): its container is looked up by
+# that exact name, never as part of a longer one ("armour sack 1" is in
+# "armour sack 11").
+PLACED_SACK = re.compile(r"^[a-z]+ sack \d+$", re.I)
 
 
 def sack_name(kind: str, number: int) -> str:
@@ -374,9 +377,10 @@ def sack_name(kind: str, number: int) -> str:
 
 
 def sack_stock(inventory: Iterable[Item]) -> list[Item]:
-    """The sacks she carries to place: empty, paid, not open."""
+    """The sacks she carries to place: bought, paid, not open. Sacks do not
+    stack (sack.arc), so each is one item."""
     return [item for item in inventory
-            if item.item_type == c.TYPE_CONTAINER and SACK_STOCK.match(item.name.strip()) and
+            if item.item_type == c.TYPE_CONTAINER and SHOP_SACK.match(item.name.strip()) and
             not item.flags & (c.ITEM_UNPAID | c.ITEM_APPLIED)]
 
 
