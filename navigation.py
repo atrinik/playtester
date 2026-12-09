@@ -14513,15 +14513,16 @@ class FarmCircuitTask(BotTask):
                 if row["cursed"] and row["name"] in names}
         spot = self._spot_holding(client, lambda row: id(row) in rows)
         task = NavigateThenTask(
-            self.graph, self.APARTMENT,
+            self.graph, self._apartment(client),
             RetrieveItemsTask(
-                "chest", predicate=lambda item: (
+                self._container_at(client, spot), predicate=lambda item: (
                     item.name in names and policy.identified(item) and
                     bool(item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED))),
                 indexer=self._chest_indexer(spot),
                 max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT),
             destination_xy=spot, combat_approach=True)
         task.navigation.strict_safety = True
+        task.apartment_path = self._apartment(client)
         task.uncurse_fetch = True
         return optional_trip(task)
 
@@ -16060,7 +16061,7 @@ class FarmCircuitTask(BotTask):
         True when one ran this tick. Autoplay's recovery phase
         (RecoveryTask) runs the same trips through this.
         """
-        for slot in ("_identification", "_cure_funding"):
+        for slot in ("_identification", "_cure_funding", "_uncurse"):
             trip = getattr(self, slot)
             if (trip is not None and getattr(trip, "apartment_path", None) not in
                     (None, self._apartment(client))):

@@ -18254,6 +18254,22 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertFalse(fetch.task.predicate(worthless))
         self.assertFalse(fetch.task.predicate(Item(52, item_type=c.TYPE_WEAPON,
                                                    quality=80, name="long sword -2")))
+        # After an upgrade it goes to the apartment she owns now, and to the
+        # container standing on that square there.
+        from .model import NORMAL_APARTMENT
+        client.state.owned_apartment = NORMAL_APARTMENT
+        client.state.apartment_storage[0]["spot"] = [3, 3]
+        moved = circuit._uncurse_trip(client, "fetch")
+        self.assertEqual(moved.navigation.destination, NORMAL_APARTMENT)
+        self.assertEqual(moved.apartment_path, NORMAL_APARTMENT)
+        self.assertEqual(moved.navigation.destination_xy, (3, 3))
+        self.assertEqual(moved.task.container_name, "weapon rack")
+        # A fetch planned for the old apartment is dropped on the next tick.
+        client.state.owned_apartment = ""
+        circuit._uncurse = moved
+        self.assertTrue(asyncio.run(circuit._tick_running_service(client)))
+        self.assertIsNone(circuit._uncurse)
+        client.state.apartment_storage[0]["spot"] = [4, 3]
         # Fetched: the carried rule takes over, and the fetch waits a day.
         fetch.status = TaskStatus.COMPLETE
         circuit._settle_uncurse(client, fetch)
