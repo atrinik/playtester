@@ -25,6 +25,7 @@ from .navigation import (RECALL_REQUIRED_LEVEL, FarmCircuitTask,
                          PLANNING, TempleFoodPlanner)
 from .alerts import HUNGRY_FOOD
 from .hunger import food_obsolete
+from .model import apartment_layout
 from .quest_tasks import EscapingDesertedIslandTask
 from .route_blocks import map_subject
 from .tasks import (BotTask, FarmTask, RetrieveItemsTask, SafetyPolicy,
@@ -352,7 +353,7 @@ class AutoplayTask(BotTask):
         else:
             home, xy, fixed = client.state.map.path, None, False
         return [home, gandyld if detour == "start"
-                else self.MANA_CRYSTAL_APARTMENT], xy, fixed
+                else FarmCircuitTask._apartment(client)], xy, fixed
 
     def _mana_crystal_errand_maps(self, client: AtrinikClient,
                                   detour: str) -> set[str]:
@@ -584,6 +585,15 @@ class AutoplayTask(BotTask):
     async def _start_mana_crystal_recovery(
             self, client: AtrinikClient) -> None:
         self._mana_recovery_attempted = True
+        # Her own apartment, at the container her index puts the crystal
+        # in (else the first).
+        apartment = FarmCircuitTask._apartment(client)
+        layout = apartment_layout(apartment)
+        row = next((row for row in storage.stored(client.state)
+                    if "mana crystal" in str(row.get("name", "")).casefold()), None)
+        spot = storage.row_spot(row) if row is not None else layout.spots[0]
+        if spot not in layout.spots:
+            spot = layout.spots[0]
         try:
             await client.clear_actions()
             await client.set_combat(False)
@@ -591,11 +601,11 @@ class AutoplayTask(BotTask):
             await self._set_child(
                 client, "mana-crystal-recovery",
                 NavigateThenTask(
-                    self.graph, self.MANA_CRYSTAL_APARTMENT,
+                    self.graph, apartment,
                     RetrieveItemsTask(
-                        "chest", (r"Gandyld's Mana Crystal",),
+                        layout.container_name(spot), (r"Gandyld's Mana Crystal",),
                         require_match=True, indexer=storage.plain_indexer()),
-                    destination_xy=(1, 3), combat_approach=True))
+                    destination_xy=spot, combat_approach=True))
         except ConnectionError:
             # Setup was interrupted before the recovery ran to an outcome.
             self._mana_recovery_attempted = False

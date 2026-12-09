@@ -255,6 +255,64 @@ class QuestProgress:
 # houses are private, so their beds cannot be used without owning them.
 STARTER_APARTMENT = "/shattered_islands/strakewood_island/apartments/apartment_cheap"
 STARTER_APARTMENT_BED = (4, 1)
+NORMAL_APARTMENT = "/shattered_islands/strakewood_island/apartments/apartment_normal"
+
+
+@dataclass(frozen=True, slots=True)
+class ApartmentLayout:
+    """One Strakewood apartment tier, as its map and the seller script
+    (python/Apartments.py, python/generic/apartment_seller.py) author it.
+
+    ``entry`` is where the teleporter puts her, and where an upgrade drops
+    everything the old apartment held, loose (server main.c
+    swap_apartments). ``containers`` are (square, name, capacity kg) in the
+    order storage fills them: biggest first."""
+
+    tier: str
+    price: int
+    entry: tuple[int, int]
+    containers: tuple[tuple[tuple[int, int], str, float], ...]
+
+    @property
+    def spots(self) -> tuple[tuple[int, int], ...]:
+        return tuple(spot for spot, _, _ in self.containers)
+
+    def container_name(self, spot: tuple[int, int]) -> str:
+        return next((name for where, name, _ in self.containers if where == spot),
+                    "chest")
+
+    @property
+    def capacity(self) -> float:
+        return sum(kg for _, _, kg in self.containers)
+
+
+# The apartments she can own, cheapest first; Darlin sells the next one up.
+APARTMENT_LAYOUTS: dict[str, ApartmentLayout] = {
+    # The 225 kg chest_4 and the 125 kg chest_sw_1 by the bed.
+    STARTER_APARTMENT: ApartmentLayout(
+        "cheap", 3000, (1, 2),
+        (((1, 3), "chest", 225.0), ((4, 3), "chest", 125.0))),
+    # chest_w1, the weapon rack, chest_4, the bookcase and the desk: none
+    # restricts what it holds.
+    NORMAL_APARTMENT: ApartmentLayout(
+        "normal", 25000, (1, 2),
+        (((1, 5), "chest", 350.0), ((3, 3), "weapon rack", 250.0),
+         ((5, 1), "chest", 225.0), ((3, 2), "bookcase", 140.0),
+         ((5, 4), "desk", 45.0))),
+}
+
+
+def apartment_layout(path: str) -> ApartmentLayout:
+    """The layout of ``path``, else the starter apartment's."""
+    return APARTMENT_LAYOUTS.get(path) or APARTMENT_LAYOUTS[STARTER_APARTMENT]
+
+
+def next_apartment(path: str) -> str | None:
+    """The modelled tier Darlin sells above ``path``, if any."""
+    paths = list(APARTMENT_LAYOUTS)
+    if path not in paths or paths.index(path) + 1 >= len(paths):
+        return None
+    return paths[paths.index(path) + 1]
 
 
 @dataclass(slots=True)
@@ -378,6 +436,16 @@ class GameState:
     # Where leaving each apartment actually put the character: the server
     # returns to the per-player entrance recorded at runtime.
     apartment_returns: dict[str, tuple[str, tuple[int, int]]] = field(default_factory=dict)
+    # The apartment she owns (a key of APARTMENT_LAYOUTS), and whether an
+    # upgrade left her old apartment's items loose at its entry to put away.
+    owned_apartment: str = STARTER_APARTMENT
+    apartment_restow: bool = False
+    # Every container of her apartment said full: kept until she owns a
+    # bigger one.
+    apartment_full: bool = False
+    # Pickups in a row that took nothing from the upgrade pile: on the
+    # state, so a rebuilt farm circuit keeps counting.
+    apartment_restow_misses: int = 0
     equipment: dict[int, int] = field(default_factory=dict)
     protections: dict[int, int] = field(default_factory=dict)
     items: dict[int, Item] = field(default_factory=dict)

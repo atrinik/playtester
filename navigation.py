@@ -62,9 +62,11 @@ from .client import AtrinikClient, format_money, map_object_visual_name, parse_m
 from .farm_analyzer import DEFAULT_OBJECTIVE
 from . import farm_analyzer as farm_analyzer_plan
 from . import self_improvement
-from .model import STARTER_APARTMENT, Item
+from .model import (APARTMENT_LAYOUTS, STARTER_APARTMENT, Item, apartment_layout,
+                    next_apartment)
 from .pathfinding import graph_search, grid_reachable, grid_search
-from .tasks import (BankBalanceTask, BankTask, BindSavebedTask, BotTask,
+from .tasks import (ApartmentUpgradeTask, BankBalanceTask, BankTask, BindSavebedTask,
+                    BotTask, PickUpFloorTask,
                     BuyDialogueStockTask, BuyGroundItemsTask,
                     BuyHealingStockTask, BuyShopUpgradeTask,
                     DepositItemsTask, FarmTask, InventoryPolicy, JunkPolicy,
@@ -8643,15 +8645,71 @@ def spell_goal(graph: "WorldGraph", client: AtrinikClient) -> "SpellOffer | None
 RECALL_PRICE_ESTIMATE = 10_000
 
 
-def spell_goal_reserve(client: AtrinikClient) -> int:
+def move_into_apartment(client: AtrinikClient, path: str) -> None:
+    """She now owns ``path``, a bigger apartment than the one on record:
+    the server moved everything the old one held, loose, to the new one's
+    entry, and a bed in the old one no longer respawns her (server main.c
+    swap_apartments). Her index starts over and the pile waits to be put
+    away (FarmCircuitTask._new_restow_pickup)."""
+    state = client.state
+    mover = getattr(client, "move_into_apartment", None)
+    if callable(mover):
+        mover(path)
+        return
+    old = getattr(state, "owned_apartment", "") or STARTER_APARTMENT
+    state.owned_apartment, state.apartment_restow = path, True
+    state.apartment_full = False
+    storage.save(client, [])
+    if getattr(state, "savebed_map", "") == old:
+        forget = getattr(client, "forget_savebed", None)
+        if forget is not None:
+            forget()
+        else:
+            state.savebed_map, state.savebed_xy = "", None
+
+
+def mark_apartment_full(client: AtrinikClient) -> None:
+    """Every container of her apartment said full (kept until she owns a
+    bigger one: move_into_apartment)."""
+    setter = getattr(client, "set_apartment_full", None)
+    if setter is not None:
+        setter(True)
+    else:
+        client.state.apartment_full = True
+
+
+def apartment_upgrade_reserve(client: AtrinikClient) -> int:
+    """The next apartment's price while every container of hers said full
+    or her index fills FarmCircuitTask.UPGRADE_FILL of the one she owns,
+    and no upgrade pile
+    waits; else 0. The owner's order is identify, then a bigger apartment,
+    then spells, so her spell goal and the valuables she sells for it
+    save for this first (spell_goal_reserve)."""
+    state = client.state
+    owned = FarmCircuitTask._apartment(client)
+    target = next_apartment(owned)
+    if target is None or getattr(state, "apartment_restow", False):
+        return 0
+    if (not getattr(state, "apartment_full", False) and
+            storage.stored_weight(state) < (FarmCircuitTask.UPGRADE_FILL *
+                                            apartment_layout(owned).capacity)):
+        return 0
+    return APARTMENT_LAYOUTS[target].price
+
+
+def spell_goal_reserve(client: AtrinikClient, *, apartment: bool = True) -> int:
     """What buying her spell goal never spends: her spending reserve
-    (FarmCircuitTask._spending_reserve) and, while no recall of hers works
+    (FarmCircuitTask._spending_reserve), a bigger apartment's price while
+    one is wanted (apartment_upgrade_reserve; ``apartment`` False leaves it
+    out, for the upgrade itself) and, while no recall of hers works
     from RECALL_REQUIRED_LEVEL, the price of the recall she was last
     quoted (RECALL_QUOTE_KEY), however old, or RECALL_PRICE_ESTIMATE
     before any quote: a way out comes before an upgrade, and the learn
     errand runs before recall shopping, whose next quote may not have
     come yet."""
     reserve = FarmCircuitTask._spending_reserve(client)
+    if apartment:
+        reserve += apartment_upgrade_reserve(client)
     level = int((getattr(client.state, "stats", {}) or {}).get("level", 0) or 0)
     if level < RECALL_REQUIRED_LEVEL or has_working_recall(client):
         return reserve
@@ -11419,6 +11477,8 @@ class FarmCircuitTask(BotTask):
         # Apartment containers that said they are full (by square), until
         # when storage tries another one first (_storage_spot).
         self._full_spots: dict[tuple[int, int], float] = {}
+        # A failed apartment upgrade (_upgrade_due) waits until then.
+        self._upgrade_retry_at = 0.0
         # Filling her bag of holding (_fill_bag): the last move, and the
         # items offered (each once).
         self._bag_fill_at = float("-inf")
@@ -11563,7 +11623,7 @@ class FarmCircuitTask(BotTask):
     # Food deadlines are left out: a fresh circuit feeds her as soon as she
     # is hungry, rather than farming hungry while an old backoff runs out.
     BACKOFF_ATTRIBUTES = (
-        "_storage_retry_at",
+        "_storage_retry_at", "_upgrade_retry_at",
         "_identification_retry_at", "_bed_retry_at", "_selling_retry_at",
         "_cure_funding_retry_at", "_banking_retry_at", "_bank_sync_retry_at",
         "_shopping_retry_at", "_recall_shopping_retry_at",
@@ -13058,12 +13118,20 @@ class FarmCircuitTask(BotTask):
         STORE_WEIGHT of her limit; or to fetch her bag of holding, which
         she needs from storage.BAG_NEEDED (50%) of her limit, earlier than
         STORE_WEIGHT on purpose: the bag is what keeps her below it."""
+        # The upgrade keeps its own retry (_upgrade_retry_at): a full
+        # container's long storage backoff does not hold it.
+        if self._upgrade_due(client):
+            return True
         if self.clock() < self._storage_retry_at:
             return False
-        if self._swap_build or self._bag_fetch_due(client):
+        if (self._swap_build or self._bag_fetch_due(client) or
+                self._restow_pickup_due(client)):
             return True
         policy = InventoryPolicy()
         items = self._storable_items(client, keep_unknown=self._keep_unknown(client))
+        if items and self._restowing_here(client):
+            # A load from the upgrade pile goes in at once.
+            return True
         return bool(items) and (
             any(policy.apartment_valuable(item) for item in items) or
             len(items) >= self.STORE_BATCH or
@@ -13192,29 +13260,51 @@ class FarmCircuitTask(BotTask):
         self._capability = InventoryCapabilityTask(purpose)
         return True
 
-    APARTMENT = "/shattered_islands/strakewood_island/apartments/apartment_cheap"
+    APARTMENT = STARTER_APARTMENT
     APARTMENT_CHEST_XY = storage.LEGACY_SPOT
-    # Her apartment's chests, by square, in the order storage fills them:
-    # the cheap apartment's 225 kg chest, then its 125 kg chest by the bed
-    # (the map's chest_4 and chest_sw_1, both named "chest"). Live, the
+    # The starter apartment's chests, by square, in the order storage fills
+    # them: the cheap apartment's 225 kg chest, then its 125 kg chest by the
+    # bed (the map's chest_4 and chest_sw_1, both named "chest"). Live, the
     # second went unused while the first refused every deposit as full.
-    APARTMENT_CHESTS: tuple[tuple[int, int], ...] = ((1, 3), (4, 3))
+    # Her own apartment's are _spots (model.APARTMENT_LAYOUTS).
+    APARTMENT_CHESTS: tuple[tuple[int, int], ...] = apartment_layout(STARTER_APARTMENT).spots
+    # Who sells apartments in Brynknot, where (python/generic/apartment_seller.py).
+    APARTMENT_SELLER = ("Darlin", "/shattered_islands/world_0_68", (4, 5))
+    # An upgrade is bought once her index fills this share of her
+    # apartment, or every container in it said full.
+    UPGRADE_FILL = 0.80
+    # A failed or unaffordable upgrade trip waits this long.
+    UPGRADE_RETRY_SECONDS = 3600.0
 
-    def _open_spot(self) -> tuple[int, int] | None:
-        """The first chest not known to be full, or None."""
+    @staticmethod
+    def _apartment(client: AtrinikClient) -> str:
+        """The apartment she owns (model.APARTMENT_LAYOUTS)."""
+        path = getattr(client.state, "owned_apartment", "")
+        return path if path in APARTMENT_LAYOUTS else STARTER_APARTMENT
+
+    def _spots(self, client: AtrinikClient) -> tuple[tuple[int, int], ...]:
+        """Her apartment's containers, by square, in fill order."""
+        return apartment_layout(self._apartment(client)).spots
+
+    def _container_at(self, client: AtrinikClient, spot: tuple[int, int]) -> str:
+        """The name of her apartment's container at ``spot``."""
+        return apartment_layout(self._apartment(client)).container_name(spot)
+
+    def _open_spot(self, client: AtrinikClient) -> tuple[int, int] | None:
+        """The first container not known to be full, or None."""
         now = self.clock()
-        return next((spot for spot in self.APARTMENT_CHESTS
+        return next((spot for spot in self._spots(client)
                      if self._full_spots.get(spot, 0.0) <= now), None)
 
-    def _storage_spot(self) -> tuple[int, int]:
-        """The first chest not known to be full, else the first."""
-        return self._open_spot() or self.APARTMENT_CHESTS[0]
+    def _storage_spot(self, client: AtrinikClient) -> tuple[int, int]:
+        """The first container not known to be full, else the first."""
+        return self._open_spot(client) or self._spots(client)[0]
 
     def _visit_spot(self, client: AtrinikClient) -> tuple[int, int]:
-        """The chest a routine storage visit goes to: the one holding her
-        stored bag of holding while she needs it, else the one holding
+        """The container a routine storage visit goes to: the one holding
+        her stored bag of holding while she needs it, else the one holding
         most of her active build's stored set, else _storage_spot. A visit
-        takes out only what the chest it opens holds; a chest it finds
+        takes out only what the container it opens holds; one it finds
         full sends the next visit on to an open one."""
         if self._bag_fetch_due(client):
             bags = {id(row) for row in storage.stored_bags(client.state)}
@@ -13223,24 +13313,158 @@ class FarmCircuitTask(BotTask):
         wanted = [row for row in storage.stored(client.state)
                   if any(label.partition(":")[0] == style
                          for label in row.get("sets", ()))]
-        open_spot = self._open_spot()
+        open_spot = self._open_spot(client)
         if wanted and open_spot is not None:
             ids = {id(row) for row in wanted}
             held = self._spot_holding(client, lambda row: id(row) in ids)
             if held not in self._full_spots or self._full_spots[held] <= self.clock():
                 return held
-        return self._storage_spot()
+        return self._storage_spot(client)
 
     def _spot_holding(self, client: AtrinikClient,
                       match: Callable[[dict], bool]) -> tuple[int, int]:
-        """The chest whose stored rows match most, else _storage_spot."""
+        """The container whose stored rows match most, else _storage_spot."""
+        spots = self._spots(client)
         counts = Counter(storage.row_spot(row) for row in storage.stored(client.state)
                          if match(row))
-        counts = Counter({spot: n for spot, n in counts.items()
-                          if spot in self.APARTMENT_CHESTS})
+        counts = Counter({spot: n for spot, n in counts.items() if spot in spots})
         if not counts:
-            return self._storage_spot()
-        return max(self.APARTMENT_CHESTS, key=lambda spot: counts.get(spot, 0))
+            return self._storage_spot(client)
+        return max(spots, key=lambda spot: counts.get(spot, 0))
+
+    # --- A bigger apartment (owner request, 2026-12-07) ---------------------
+
+    def _upgrade_due(self, client: AtrinikClient) -> str | None:
+        """The apartment to buy now, if any: the next tier above hers, once
+        every container of hers said full or her index fills UPGRADE_FILL
+        of them, with no upgrade pile still to put away, nothing waiting to
+        be identified (the owner's order: identify, then a bigger
+        apartment, then spells) and, by a known bank balance, its price on
+        top of what her spell goal never spends (spell_goal_reserve): the
+        apartment comes before the spell goal."""
+        if self.clock() < self._upgrade_retry_at:
+            return None
+        state = client.state
+        owned = self._apartment(client)
+        target = next_apartment(owned)
+        if target is None or getattr(state, "apartment_restow", False):
+            return None
+        layout = apartment_layout(owned)
+        now = self.clock()
+        if all(self._full_spots.get(spot, 0.0) > now for spot in layout.spots):
+            mark_apartment_full(client)
+        if (not getattr(state, "apartment_full", False) and
+                storage.stored_weight(state) < self.UPGRADE_FILL * layout.capacity):
+            return None
+        if not getattr(state, "bank_balance_known", False) or pending_identify_fee(client):
+            return None
+        price = APARTMENT_LAYOUTS[target].price
+        if (BuyShopUpgradeTask.wallet_value(client) <
+                price + spell_goal_reserve(client, apartment=False)):
+            return None
+        return target
+
+    def _new_apartment_upgrade(self, client: AtrinikClient, target: str) -> NavigateThenTask:
+        """Buy ``target`` from the apartment seller (_upgrade_due)."""
+        name, path, xy = self.APARTMENT_SELLER
+        layout = APARTMENT_LAYOUTS[target]
+        task = NavigateThenTask(
+            self.graph, path, ApartmentUpgradeTask(name, layout.tier, layout.price),
+            destination_xy=xy, combat_approach=True)
+        task.navigation.tolerance = 1
+        task.navigation.strict_safety = True
+        task.apartment_upgrade = target
+        return optional_trip(task)
+
+    def _settle_apartment_upgrade(self, client: AtrinikClient, task: NavigateThenTask) -> None:
+        """After an upgrade trip: on success she owns ``target``; the old
+        apartment's items wait loose at its entry (_new_restow_pickup), her
+        index starts over (its rows name the old containers), every
+        container is open again, and a bed in the old apartment no longer
+        respawns her (server main.c swap_apartments)."""
+        target = task.apartment_upgrade
+        record = getattr(client, "record_action", None)
+        if task.status != TaskStatus.COMPLETE:
+            self._upgrade_retry_at = self.clock() + self.UPGRADE_RETRY_SECONDS
+            log.warning("apartment upgrade failed: %s", task.error)
+            self._strict_trip_refused(client, "apartment upgrade", task.error)
+            return
+        old = self._apartment(client)
+        move_into_apartment(client, target)
+        self._full_spots.clear()
+        self._storage_retry_at = self.clock()
+        log.info("bought the %s apartment; putting her things away",
+                 APARTMENT_LAYOUTS[target].tier)
+        if record is not None:
+            record("apartment-upgraded",
+                   f"{APARTMENT_LAYOUTS[old].tier} -> {APARTMENT_LAYOUTS[target].tier}")
+
+    def _restow_pickup_due(self, client: AtrinikClient) -> bool:
+        """An upgrade's pile still waits, she carries nothing to put away,
+        and she has room under STOCK_RETRIEVAL_WEIGHT to take more."""
+        if not getattr(client.state, "apartment_restow", False):
+            return False
+        if float(client.state.stats.get("weight_limit", 0) or 0) <= 0:
+            return False
+        policy = InventoryPolicy()
+        return (policy.weight_ratio(client) < self.STOCK_RETRIEVAL_WEIGHT - 0.05 and
+                not self._storable_items(client, keep_unknown=self._keep_unknown(client)))
+
+    def _new_restow_pickup(self, client: AtrinikClient) -> NavigateThenTask:
+        """Pick up part of the upgrade's pile at her apartment's entry; the
+        next storage visit puts it away (_needs_apartment_storage)."""
+        layout = apartment_layout(self._apartment(client))
+        task = NavigateThenTask(
+            self.graph, self._apartment(client),
+            PickUpFloorTask(self.STOCK_RETRIEVAL_WEIGHT),
+            destination_xy=layout.entry, combat_approach=True)
+        task.apartment_path = self._apartment(client)
+        task.navigation.strict_safety = True
+        return optional_trip(task)
+
+    def _restowing_here(self, client: AtrinikClient) -> bool:
+        """An upgrade's pile is being put away and she stands in her
+        apartment: what she just picked up goes in at once."""
+        return bool(getattr(client.state, "apartment_restow", False) and
+                    client.state.map.path == self._apartment(client))
+
+    # A pickup that took nothing from a pile still there (each piece left
+    # heavier than her room, or refused) is retried this many times, this
+    # far apart, before the rest is left on her floor.
+    RESTOW_ATTEMPTS = 3
+    RESTOW_RETRY_SECONDS = 600.0
+
+    def _settle_restow_pickup(self, client: AtrinikClient, pickup: PickUpFloorTask) -> None:
+        """What she took goes into the containers at once, while she is
+        still in the apartment. The restow ends when the square is empty,
+        or after RESTOW_ATTEMPTS pickups in a row took nothing: what is left
+        stays on her apartment floor, safe, with an alert, rather than send
+        her home for it again and again."""
+        state = client.state
+        if pickup.moved:
+            state.apartment_restow_misses = 0
+            self._storage_retry_at = self.clock()
+            return
+        if not pickup.empty:
+            state.apartment_restow_misses += 1
+            if state.apartment_restow_misses < self.RESTOW_ATTEMPTS:
+                self._storage_retry_at = self.clock() + self.RESTOW_RETRY_SECONDS
+                return
+        state.apartment_restow_misses = 0
+        setter = getattr(client, "set_owned_apartment", None)
+        if setter is not None:
+            setter(self._apartment(client), restow=False)
+        else:
+            client.state.apartment_restow = False
+        if pickup.empty:
+            log.info("upgrade pile put away")
+        else:
+            log.warning("upgrade pile left on the floor: nothing left fits or moves")
+            record = getattr(client, "record_action", None)
+            if record is not None:
+                record("restow-ended", "pieces too heavy for her room, or refused, "
+                       "stay on her apartment floor, unindexed")
+        self._storage_retry_at = self.clock() + self.STORAGE_VISIT_SECONDS
 
     def _new_mass_identification(self, client: AtrinikClient | None = None, *,
                                  fetch: bool = True) -> NavigateThenTask:
@@ -13263,15 +13487,16 @@ class FarmCircuitTask(BotTask):
             unknown = {id(row) for row in storage.stored_unidentified(client.state, types)}
             spot = self._spot_holding(client, lambda row: id(row) in unknown)
             task = NavigateThenTask(
-                self.graph, self.APARTMENT,
+                self.graph, self._apartment(client),
                 RetrieveItemsTask(
-                    "chest", predicate=lambda item: (
+                    self._container_at(client, spot), predicate=lambda item: (
                         item.item_type in types and not policy.identified(item)),
                     indexer=self._chest_indexer(spot),
                     max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT),
                 destination_xy=spot, combat_approach=True)
             task.navigation.strict_safety = True
             task.identify_fetch = True
+            task.apartment_path = self._apartment(client)
             return optional_trip(task)
         name, path, xy, cost = smith
         task = NavigateThenTask(
@@ -13301,22 +13526,29 @@ class FarmCircuitTask(BotTask):
         self._storage_swap = self._swap_build
         if self._swap_build:
             return self._new_swap_trip(client)
+        target = self._upgrade_due(client)
+        if target is not None:
+            return self._new_apartment_upgrade(client, target)
+        if self._restow_pickup_due(client):
+            return self._new_restow_pickup(client)
         tags = {item.tag for item in self._storable_items(client, keep_unknown=keep_unknown)}
         spot = self._visit_spot(client)
         indexer = self._chest_indexer(spot)
+        name = self._container_at(client, spot)
         # Only what _storable_items chose: never her active set, even a
         # valuable (a best ring not yet worn), nor what is for sale.
         deposit = DepositItemsTask(
-            "chest", predicate=lambda item: item.tag in tags, indexer=indexer,
+            name, predicate=lambda item: item.tag in tags, indexer=indexer,
             then_retrieve=RetrieveItemsTask(
-                "chest", predicate=InventoryPolicy().sellable_junk,
+                name, predicate=InventoryPolicy().sellable_junk,
                 select=self._chest_wants, indexer=indexer,
                 max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT))
         self._storage_deposit = deposit
         task = NavigateThenTask(
-            self.graph, self.APARTMENT, deposit,
+            self.graph, self._apartment(client), deposit,
             destination_xy=spot, combat_approach=True)
         task.storage_spot = spot
+        task.apartment_path = self._apartment(client)
         task.navigation.strict_safety = True
         return optional_trip(task)
 
@@ -13436,10 +13668,11 @@ class FarmCircuitTask(BotTask):
         spot = self._spot_holding(client, lambda row: any(
             label.partition(":")[0] == style for label in row.get("sets", ())))
         indexer = self._chest_indexer(spot)
+        name = self._container_at(client, spot)
         swap = SwapSetTask(
-            "chest",
+            name,
             retrieve=RetrieveItemsTask(
-                "chest", select=self._chest_wants, indexer=indexer,
+                name, select=self._chest_wants, indexer=indexer,
                 max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT),
             wear=self._swap_wear,
             storable=lambda client: self._storable_items(
@@ -13447,9 +13680,10 @@ class FarmCircuitTask(BotTask):
             indexer=indexer)
         self._storage_deposit = swap
         task = NavigateThenTask(
-            self.graph, self.APARTMENT, swap,
+            self.graph, self._apartment(client), swap,
             destination_xy=spot, combat_approach=True)
         task.storage_spot = spot
+        task.apartment_path = self._apartment(client)
         task.navigation.strict_safety = True
         return optional_trip(task)
 
@@ -13899,12 +14133,14 @@ class FarmCircuitTask(BotTask):
         returns = dict(getattr(client.state, "apartment_returns", {}) or {})
         # Her keys open shortcuts such as Morg'eean's ship for the walks too.
         access = unlocks.unlock_state(client, self.graph).access
+        # Only her own apartment's bed is hers.
+        owned = self._apartment(client)
         key = (self._spot_maps(), frozenset(self._bed_failed), current,
-               frozenset(returns.items()), access)
+               frozenset(returns.items()), access, owned)
         if self._bed_search is None or self._bed_search[0] != key:
             self._bed_search = (key, SavebedSearch(
-                self.graph, key[0], excluded_tiles=self._bed_failed, current=current,
-                returns=returns, access=access))
+                self.graph, key[0], owned=(owned,), excluded_tiles=self._bed_failed,
+                current=current, returns=returns, access=access))
         return self._bed_search[1]
 
     def _needs_savebed(self, client: AtrinikClient) -> bool:
@@ -14262,9 +14498,12 @@ class FarmCircuitTask(BotTask):
 
     def _uncurse_spare(self, client: AtrinikClient) -> int:
         """What she may spend on freeing gear: her wallet and known bank
-        balance above her spending reserve (_spending_reserve)."""
+        balance above her spending reserve (_spending_reserve) and the next
+        apartment's price while she saves for it (apartment_upgrade_reserve:
+        the owner's order puts the apartment first)."""
         return (BuyShopUpgradeTask.wallet_value(client) -
-                self._spending_reserve(client))
+                self._spending_reserve(client) -
+                apartment_upgrade_reserve(client))
 
     def _new_uncurse_fetch(self, client: AtrinikClient) -> NavigateThenTask:
         """Take the stored cursed gear worth freeing (_uncurse_payoff) out
@@ -14277,15 +14516,16 @@ class FarmCircuitTask(BotTask):
                 if row["cursed"] and row["name"] in names}
         spot = self._spot_holding(client, lambda row: id(row) in rows)
         task = NavigateThenTask(
-            self.graph, self.APARTMENT,
+            self.graph, self._apartment(client),
             RetrieveItemsTask(
-                "chest", predicate=lambda item: (
+                self._container_at(client, spot), predicate=lambda item: (
                     item.name in names and policy.identified(item) and
                     bool(item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED))),
                 indexer=self._chest_indexer(spot),
                 max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT),
             destination_xy=spot, combat_approach=True)
         task.navigation.strict_safety = True
+        task.apartment_path = self._apartment(client)
         task.uncurse_fetch = True
         return optional_trip(task)
 
@@ -14434,14 +14674,16 @@ class FarmCircuitTask(BotTask):
             (identify and policy.apartment_unidentified(item)))
 
     def _new_cure_funding(self, client: AtrinikClient) -> NavigateThenTask:
+        spot = self._spots(client)[0]
         task = NavigateThenTask(
-            self.graph,
-            "/shattered_islands/strakewood_island/apartments/apartment_cheap",
+            self.graph, self._apartment(client),
             RetrieveItemsTask(
-                "chest", predicate=self._cure_funding_wants(client),
+                self._container_at(client, spot),
+                predicate=self._cure_funding_wants(client),
                 indexer=self._chest_indexer(),
                 max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT),
-            destination_xy=(1, 3), combat_approach=True)
+            destination_xy=spot, combat_approach=True)
+        task.apartment_path = self._apartment(client)
         task.navigation.strict_safety = True
         task.navigation.essential = "funding"
         return task
@@ -15822,6 +16064,24 @@ class FarmCircuitTask(BotTask):
         True when one ran this tick. Autoplay's recovery phase
         (RecoveryTask) runs the same trips through this.
         """
+        for slot in ("_identification", "_cure_funding", "_uncurse"):
+            trip = getattr(self, slot)
+            if (trip is not None and getattr(trip, "apartment_path", None) not in
+                    (None, self._apartment(client))):
+                # A chest trip planned for the apartment she owned before
+                # an upgrade settled on entry: plan again for the new one.
+                setattr(self, slot, None)
+                return True
+        if (self._storage is not None and
+                getattr(self._storage, "apartment_path", None) not in
+                (None, self._apartment(client))):
+            # Planned for the apartment she owned before an upgrade settled
+            # on entry (move_into_apartment): plan again for the new one.
+            log.info("storage trip planned for her old apartment; planning again")
+            self._storage, self._storage_deposit = None, None
+            self._full_spots.clear()
+            self._storage_retry_at = self.clock()
+            return True
         if self._bank_sync is not None:
             await self._bank_sync.tick(client)
             if self._bank_sync.status in (TaskStatus.COMPLETE,
@@ -16232,6 +16492,15 @@ class FarmCircuitTask(BotTask):
             return True
         if self._storage is not None:
             await self._storage.tick(client)
+            done = self._storage.status in (TaskStatus.FAILED, TaskStatus.COMPLETE)
+            if done and getattr(self._storage, "apartment_upgrade", None):
+                self._settle_apartment_upgrade(client, self._storage)
+                self._storage = None
+                return True
+            if done and isinstance(self._storage.task, PickUpFloorTask):
+                self._settle_restow_pickup(client, self._storage.task)
+                self._storage = None
+                return True
             if (self._storage.status in (TaskStatus.FAILED, TaskStatus.COMPLETE) and
                     isinstance(self._storage.task, DepositItemsTask)):
                 carried = {item.tag for item in client.state.inventory}
@@ -16255,7 +16524,11 @@ class FarmCircuitTask(BotTask):
                         DepositItemsTask.STORAGE_FULL)):
                     # A full chest: the next one, if any, right away.
                     self._full_spots[spot] = self._storage_retry_at
-                    nxt = self._open_spot()
+                    nxt = self._open_spot(client)
+                    if nxt is None:
+                        # Every container is full: remembered until a bigger
+                        # apartment (_upgrade_due), whatever the backoff.
+                        mark_apartment_full(client)
                     if nxt is not None:
                         self._storage_retry_at = self.clock()
                         record = getattr(client, "record_action", None)
@@ -16274,8 +16547,10 @@ class FarmCircuitTask(BotTask):
                 self._end_swap(client)
                 note_cure_funding_errand(client)
                 # One visit per STORAGE_VISIT_SECONDS at most: what it could
-                # not settle (a bag over the weight cap) waits.
-                self._storage_retry_at = self.clock() + self.STORAGE_VISIT_SECONDS
+                # not settle (a bag over the weight cap) waits; while an
+                # upgrade's pile is put away, the next load comes at once.
+                self._storage_retry_at = self.clock() + (
+                    0.0 if self._restowing_here(client) else self.STORAGE_VISIT_SECONDS)
                 self._storage = None
             return True
         if self._bed_binding is not None:
@@ -16474,10 +16749,12 @@ class FarmCircuitTask(BotTask):
         # Cursed or damned gear worth freeing goes to a temple before a
         # storage visit would put it away (owner request, 2026-12-08), so
         # none starts while its priest ranking runs. It spends money, so
-        # never on the cure-funding farm.
+        # never on the cure-funding farm; and an upgrade's pile picked up
+        # in her apartment goes in first (_restowing_here).
         uncurse_pending = False
         if (isinstance(farm, FarmTask) and not survival_pending and
                 not cure_funding_farm(client) and
+                not self._restowing_here(client) and
                 not self._busy_finishing_fight_or_loot(client, farm) and
                 (due := self._uncurse_due(client))):
             trip = self._uncurse_trip(client, due)
