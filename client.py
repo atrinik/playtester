@@ -730,6 +730,11 @@ class AtrinikClient:
                 owned if owned in APARTMENT_LAYOUTS else STARTER_APARTMENT)
             self.state.apartment_restow = bool(record.get("apartment_restow", False))
             self.state.apartment_full = bool(record.get("apartment_full", False))
+            sacks = record.get("apartment_sacks", [])
+            self.state.apartment_sacks = [
+                sack for sack in (storage.valid_sack(value) for value in
+                                  (sacks if isinstance(sacks, list) else []))
+                if sack is not None]
             adaptations = record.get("farm_adaptations", {})
             self.state.farm_adaptations = {
                 str(key): dict(value) for key, value in adaptations.items()
@@ -811,6 +816,7 @@ class AtrinikClient:
             self.state.owned_apartment = STARTER_APARTMENT
             self.state.apartment_restow = False
             self.state.apartment_full = False
+            self.state.apartment_sacks = []
             self.state.farm_objective = DEFAULT_OBJECTIVE
             self.state.build_choices = {}
             self.state.spell_samples = {}
@@ -1391,6 +1397,18 @@ class AtrinikClient:
             "apartment_full"] = self.state.apartment_full
         self._persist_character_memory()
 
+    def set_apartment_sacks(self, sacks: list[dict]) -> None:
+        """Persist the sacks she placed in her apartment."""
+        self.state.apartment_sacks = [
+            sack for sack in (storage.valid_sack(value) for value in sacks)
+            if sack is not None]
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})[
+            "apartment_sacks"] = list(self.state.apartment_sacks)
+        self._persist_character_memory()
+
     def move_into_apartment(self, path: str) -> None:
         """She now owns ``path``, bigger than the apartment on record: the
         server moved everything the old one held, loose, to the new one's
@@ -1400,6 +1418,9 @@ class AtrinikClient:
         old = self.state.owned_apartment
         self.set_owned_apartment(path, restow=True)
         self.set_apartment_full(False)
+        # The server moves her sacks too, loose to the entry, contents and
+        # all: they are part of the pile.
+        self.set_apartment_sacks([])
         self.set_apartment_storage([])
         if self.state.savebed_map == old:
             self.forget_savebed()

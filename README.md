@@ -552,6 +552,24 @@ consumables. The rest goes to her apartment chests, and some is sold:
   is planned again.
   The all-full mark (`apartment_full`) is kept in her memory until she
   owns a bigger apartment. A failed upgrade waits an hour.
+- **Sacks.** In her top apartment (no bigger one is modelled to buy), once
+  nothing open takes what she carries home, she buys sacks (75 kg each, up
+  to 3 at a time) on the Brynknot shop floor, keeping her spending reserve.
+  The server names them "linen sack". She names each with `/rename` for
+  the kind of item she carries most of, as `<kind> sack <n>` (kinds:
+  weapons, armour, jewellery, wands, valuables, unknown, other), and sets
+  it on a free floor square of the apartment
+  (`ApartmentLayout.sack_squares`: 11 in the normal apartment, about
+  825 kg). A placed sack is one more container (`GameState.apartment_sacks`)
+  for its own kind only, found by its exact name: indexed, filled and
+  emptied like a chest, and a full one (the server's "won't fit in the
+  linen sack") gets the next sack of its kind. A piece heavier than a
+  sack holds waits for a chest. A sack whose drop was sent counts as
+  placed even if its landing went unseen, so a square is never given two. Sacks she carries to place are
+  neither stored nor sold. A failed purchase or placement waits 30 minutes.
+  An upgrade moves sacks with their contents to the new apartment's entry,
+  so sacks are only placed in her top apartment: a full cheap apartment
+  buys the normal one instead.
 - **Trips.** A storage trip leaves at once for a valuable, else once 8
   items wait or she carries 65% of her weight limit (where encumbrance
   slows her), at most once per 30 minutes. An item the chest refuses

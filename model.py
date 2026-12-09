@@ -272,6 +272,9 @@ class ApartmentLayout:
     price: int
     entry: tuple[int, int]
     containers: tuple[tuple[tuple[int, int], str, float], ...]
+    # Free floor squares a sack she buys may stand on, one each (not the
+    # entry, the exit or the door): her top apartment's overflow.
+    sack_squares: tuple[tuple[int, int], ...] = ()
 
     @property
     def spots(self) -> tuple[tuple[int, int], ...]:
@@ -298,7 +301,9 @@ APARTMENT_LAYOUTS: dict[str, ApartmentLayout] = {
         "normal", 25000, (1, 2),
         (((1, 5), "chest", 350.0), ((3, 3), "weapon rack", 250.0),
          ((5, 1), "chest", 225.0), ((3, 2), "bookcase", 140.0),
-         ((5, 4), "desk", 45.0))),
+         ((5, 4), "desk", 45.0)),
+        ((4, 2), (5, 2), (4, 3), (5, 3), (1, 4), (2, 4), (3, 4), (4, 4),
+         (2, 5), (3, 5), (4, 5))),
 }
 
 
@@ -446,6 +451,9 @@ class GameState:
     # Pickups in a row that took nothing from the upgrade pile: on the
     # state, so a rebuilt farm circuit keeps counting.
     apartment_restow_misses: int = 0
+    # The sacks she placed in her apartment ({"spot": [x, y], "name": the
+    # name she gave it, "kind": what it holds}): more containers.
+    apartment_sacks: list = field(default_factory=list)
     equipment: dict[int, int] = field(default_factory=dict)
     protections: dict[int, int] = field(default_factory=dict)
     items: dict[int, Item] = field(default_factory=dict)

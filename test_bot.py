@@ -18274,6 +18274,16 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(moved.apartment_path, NORMAL_APARTMENT)
         self.assertEqual(moved.navigation.destination_xy, (3, 3))
         self.assertEqual(moved.task.container_name, "weapon rack")
+        # Or out of the sack holding it, by its exact name.
+        client.state.apartment_sacks = [{"name": "weapons sack 1", "kind": "weapons",
+                                         "spot": [4, 2]}]
+        client.state.apartment_storage[0]["spot"] = [4, 2]
+        from_sack = circuit._uncurse_trip(client, "fetch")
+        self.assertEqual(from_sack.navigation.destination_xy, (4, 2))
+        self.assertEqual(from_sack.task.container_name, "weapons sack 1")
+        self.assertTrue(from_sack.task.exact)
+        client.state.apartment_sacks = []
+        client.state.apartment_storage[0]["spot"] = [3, 3]
         # A fetch planned for the old apartment is dropped on the next tick.
         client.state.owned_apartment = ""
         circuit._uncurse = moved
@@ -44462,6 +44472,182 @@ class InventoryStorageTests(unittest.TestCase):
         seller.state.add_message(0, "", "But it seems you already own the normal apartment here!")
         asyncio.run(owned.tick(seller))
         self.assertEqual((owned.status, forgot), (TaskStatus.COMPLETE, [True]))
+
+    def test_her_top_apartment_overflows_into_sacks_named_by_kind(self):
+        # Owner request (2026-12-07): with her containers full and no bigger
+        # apartment to buy, sacks are cheap; she names each by what it
+        # holds (/rename) and sets it on her floor.
+        from . import storage
+        from .model import NORMAL_APARTMENT, STARTER_APARTMENT
+        from .tasks import BuyGroundItemsTask, PlaceSackTask
+        client = self._client(bank=60_000)
+        client.state.owned_apartment = NORMAL_APARTMENT
+        circuit = self._circuit()
+        plate = Item(41, item_type=c.TYPE_ARMOUR, quality=80, condition=80,
+                     weight=30.0, name="old plate mail")
+        ring = Item(42, item_type=c.TYPE_RING, quality=80, condition=80,
+                    weight=0.1, name="ring")
+        for item in (plate, ring):
+            client.state.place_item(item, 7)
+        full = {spot: circuit.clock() + 3600 for spot in circuit._spots(client)}
+
+        async def settled(client):
+            return None
+        with patch.object(FarmCircuitTask, "_storable_items", return_value=[plate, ring]):
+            # Containers still open: no sack.
+            self.assertIsNone(circuit._sack_due(client))
+            circuit._full_spots = dict(full)
+            self.assertEqual(circuit._sack_due(client), ("buy", 3))
+            self.assertTrue(circuit._needs_apartment_storage(client))
+            trip = circuit._new_apartment_storage(client)
+            self.assertEqual((trip.navigation.destination, trip.navigation.destination_xy),
+                             ("/shattered_islands/world_0_69", (15, 6)))
+            self.assertIsInstance(trip.task, BuyGroundItemsTask)
+            self.assertTrue(trip.task.pattern.search("linen sack"))
+            # A purchase that left no sack she knows: no buying again at once.
+            trip.tick, trip.status = settled, TaskStatus.COMPLETE
+            circuit._storage = trip
+            asyncio.run(circuit._tick_running_service(client))
+            self.assertIsNone(circuit._sack_due(client))
+            circuit._sack_retry_at = 0.0
+
+            # With sacks in hand: one for the kind she carries most of, on
+            # the first free sack square.
+            # The server names a bought sack by its material; sacks do not
+            # stack.
+            sacks = Item(50, item_type=c.TYPE_CONTAINER, weight=0.25, name="linen sack")
+            client.state.place_item(sacks, 7)
+            client.state.place_item(Item(53, item_type=c.TYPE_CONTAINER, weight=0.25,
+                                         name="linen sack"), 7)
+            self.assertEqual(circuit._sack_due(client), ("place", "armour", (4, 2)))
+            trip = circuit._new_apartment_storage(client)
+            self.assertEqual((trip.navigation.destination, trip.navigation.destination_xy),
+                             (NORMAL_APARTMENT, (4, 2)))
+            self.assertIsInstance(trip.task, PlaceSackTask)
+            self.assertEqual(trip.task.name, "armour sack 1")
+            trip.tick, trip.status = settled, TaskStatus.COMPLETE
+            circuit._storage = trip
+            asyncio.run(circuit._tick_running_service(client))
+            self.assertEqual(client.state.apartment_sacks,
+                             [{"spot": [4, 2], "name": "armour sack 1", "kind": "armour"}])
+
+            # The sack is one more container, for its kind only.
+            self.assertIn((4, 2), circuit._spots(client))
+            self.assertEqual(circuit._container_at(client, (4, 2)), "armour sack 1")
+            self.assertEqual(circuit._open_spot(client), (4, 2))
+            self.assertIsNone(circuit._sack_due(client))
+            trip = circuit._new_apartment_storage(client)
+            self.assertEqual((trip.storage_spot, trip.task.container_name),
+                             ((4, 2), "armour sack 1"))
+            self.assertTrue(trip.task.predicate(plate))
+            self.assertFalse(trip.task.predicate(ring))
+            # Nothing too heavy for a sack is offered to it.
+            anvil_plate = Item(61, item_type=c.TYPE_ARMOUR, quality=80, weight=80.0,
+                               name="anvil plate")
+            client.state.place_item(anvil_plate, 7)
+            with patch.object(FarmCircuitTask, "_storable_items",
+                              return_value=[plate, ring, anvil_plate]):
+                heavy_trip = circuit._new_apartment_storage(client)
+            self.assertFalse(heavy_trip.task.predicate(anvil_plate))
+            client.state.place_item(anvil_plate, 0)
+            # Found by its exact name; the server's "won't fit" names its base.
+            self.assertTrue(trip.task.exact)
+            self.assertEqual(trip.task.refusal_name, "sack")
+            # A sack holding her set but of a kind she does not carry never
+            # takes the visit from the one she can fill.
+            client.state.apartment_sacks.append(
+                {"spot": [5, 2], "name": "jewellery sack 1", "kind": "jewellery"})
+            storage.save(client, [{"name": "ring of strength", "type": c.TYPE_RING,
+                                   "quantity": 1, "weight": 0.1, "identified": True,
+                                   "magical": True, "cursed": False,
+                                   "sets": [f"{circuit._build(client)}:ring"],
+                                   "at": 0.0, "spot": [5, 2]}])
+            with patch.object(FarmCircuitTask, "_storable_items", return_value=[plate]):
+                self.assertEqual(circuit._visit_spot(client), (4, 2))
+            client.state.apartment_sacks.pop()
+            storage.save(client, [])
+            # Full: a second armour sack on the next square.
+            circuit._full_spots[(4, 2)] = circuit.clock() + 3600
+            self.assertEqual(circuit._sack_due(client), ("place", "armour", (5, 2)))
+            # A piece heavier than a sack holds never asks for one.
+            anvil = Item(60, item_type=c.TYPE_ARMOUR, quality=80, weight=80.0,
+                         name="anvil plate")
+            client.state.place_item(anvil, 7)
+            with patch.object(FarmCircuitTask, "_storable_items", return_value=[anvil]):
+                self.assertIsNone(circuit._sack_due(client))
+            plan = circuit._new_apartment_storage(client)
+            self.assertEqual(plan.task.name, "armour sack 2")
+
+        # Sacks she carries to place are neither stored nor sold.
+        self.assertNotIn(sacks, circuit._find_storable(client, False))
+        self.assertNotIn(sacks.tag, circuit._sell_tags(client))
+        # Never in an apartment with a bigger one to buy: that comes first.
+        client.state.owned_apartment = STARTER_APARTMENT
+        circuit._full_spots = {spot: circuit.clock() + 3600 for spot in circuit._spots(client)}
+        with patch.object(FarmCircuitTask, "_storable_items", return_value=[plate]):
+            self.assertIsNone(circuit._sack_due(client))
+
+    def test_a_sack_is_named_and_set_down_where_she_stands(self):
+        from .tasks import PlaceSackTask
+        sent = []
+
+        class FakeClient:
+            def __init__(self):
+                self.state = GameState(phase="playing", player_tag=7)
+
+            async def mark_item(self, tag):
+                sent.append(("mark", tag))
+
+            async def command(self, text):
+                sent.append(("command", text))
+
+            async def move_item(self, destination, tag, quantity=0):
+                sent.append(("move", destination, tag, quantity))
+
+        client = FakeClient()
+        sacks = Item(50, item_type=c.TYPE_CONTAINER, weight=0.25, name="linen sack")
+        client.state.place_item(sacks, 7)
+        client.state.place_item(Item(52, item_type=c.TYPE_CONTAINER, weight=0.25,
+                                     name="linen sack"), 7)
+        # A sack of that name already underfoot is not taken for this one.
+        client.state.place_item(Item(49, item_type=c.TYPE_CONTAINER, weight=0.25,
+                                     name="armour sack 1"), 0)
+        task = PlaceSackTask("armour sack 1")
+        asyncio.run(task.tick(client))
+        self.assertEqual(sent, [("mark", 50)])
+        # It was marked already: marking toggled it off, so mark it again.
+        client.state.add_message(0, "", "Unmarked item linen sack.")
+        asyncio.run(task.tick(client))
+        self.assertEqual(sent[-1], ("mark", 50))
+        client.state.add_message(0, "", "Marked item linen sack.")
+        asyncio.run(task.tick(client))
+        self.assertEqual(sent[-1], ("command", "/rename armour sack 1"))
+        sacks.name = "armour sack 1"
+        asyncio.run(task.tick(client))
+        self.assertEqual(sent[-1], ("move", 0, 50, 1))
+        self.assertTrue(task.dropped)
+        asyncio.run(task.tick(client))
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        client.state.place_item(sacks, 0)
+        asyncio.run(task.tick(client))
+        self.assertEqual(task.status, TaskStatus.COMPLETE)
+        # The other bought sack is stock for the next one.
+        from . import storage
+        self.assertEqual([item.tag for item in storage.sack_stock(client.state.inventory)], [52])
+        # A sack named but never set down stays stock, not storage.
+        client.state.place_item(Item(54, item_type=c.TYPE_CONTAINER, weight=0.25,
+                                     name="wands sack 2"), 7)
+        self.assertEqual(sorted(item.tag for item in storage.sack_stock(client.state.inventory)),
+                         [52, 54])
+        # A full sack: the server's "won't fit" names it "linen sack".
+        from .tasks import DepositItemsTask
+        deposit = DepositItemsTask("armour sack 1", predicate=lambda item: True)
+        self.assertTrue(deposit.exact)
+        match = DepositItemsTask.WONT_FIT.search("That won't fit in the linen sack (open)!")
+        self.assertIn(deposit.refusal_name, match.group(1).casefold())
+        self.assertEqual(storage.valid_sack({"spot": [4, 2], "name": "x", "kind": "y"}),
+                         {"spot": [4, 2], "name": "x", "kind": "y"})
+        self.assertIsNone(storage.valid_sack({"spot": [4], "name": "x", "kind": "y"}))
 
     def test_the_best_set_per_build_is_kept_and_never_sold(self):
         from . import storage

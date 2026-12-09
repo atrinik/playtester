@@ -351,6 +351,62 @@ def note_retrieved(client: Any, items: Iterable[Item],
         save(client, rows)
 
 
+# What a sack holds, by item type (sack_kind): the name she gives it.
+SACK_KIND_TYPES: dict[str, tuple[int, ...]] = {
+    "weapons": (c.TYPE_WEAPON, c.TYPE_BOW, c.TYPE_ARROW),
+    "armour": (c.TYPE_ARMOUR, c.TYPE_SHIELD, c.TYPE_HELMET, c.TYPE_BOOTS,
+               c.TYPE_GLOVES, c.TYPE_BRACERS, c.TYPE_GIRDLE, c.TYPE_CLOAK),
+    "jewellery": (c.TYPE_RING, c.TYPE_AMULET),
+    "wands": (c.TYPE_WAND, c.TYPE_ROD),
+    "valuables": GEM_TYPES,
+}
+# A sack's capacity (arch sack: container 75000 g).
+SACK_CAPACITY = 75.0
+# A sack as the server names it: the arch's material comes first for an
+# identified one (server item.c object_get_material: "linen sack").
+SHOP_SACK = re.compile(r"^(?:linen )?sacks?$", re.I)
+# A sack she named and placed (sack_name): its container is looked up by
+# that exact name, never as part of a longer one ("armour sack 1" is in
+# "armour sack 11").
+PLACED_SACK = re.compile(r"^[a-z]+ sack \d+$", re.I)
+
+
+def sack_name(kind: str, number: int) -> str:
+    """What she calls the ``number``th sack of ``kind`` (/rename)."""
+    return f"{kind} sack {number}"
+
+
+def sack_stock(inventory: Iterable[Item]) -> list[Item]:
+    """The sacks she carries to place: bought, or named but never set down
+    (a drop that did not happen), paid and not open. Sacks do not stack
+    (sack.arc), so each is one item."""
+    return [item for item in inventory
+            if item.item_type == c.TYPE_CONTAINER and
+            (SHOP_SACK.match(item.name.strip()) or PLACED_SACK.match(item.name.strip())) and
+            not item.flags & (c.ITEM_UNPAID | c.ITEM_APPLIED)]
+
+
+def sack_kind(item: Item, identified: bool = True) -> str:
+    """The kind of sack ``item`` goes in: unknown items together, else by
+    type, else "other"."""
+    if not identified:
+        return "unknown"
+    return next((kind for kind, types in SACK_KIND_TYPES.items()
+                 if item.item_type in types), "other")
+
+
+def valid_sack(value: Any) -> dict | None:
+    """A placed sack from memory, or None."""
+    if not isinstance(value, dict):
+        return None
+    spot, name, kind = value.get("spot"), value.get("name"), value.get("kind")
+    if (isinstance(spot, list) and len(spot) == 2 and
+            all(isinstance(v, int) and not isinstance(v, bool) for v in spot) and
+            isinstance(name, str) and name and isinstance(kind, str) and kind):
+        return {"spot": [spot[0], spot[1]], "name": name, "kind": kind}
+    return None
+
+
 def stored_weight(state: Any) -> float:
     """What her index says her apartment holds, in kg."""
     return sum(_number(row.get("weight"), 0.0) * max(1, int(_number(row.get("quantity"), 1)))
