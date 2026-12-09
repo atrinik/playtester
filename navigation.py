@@ -11474,8 +11474,6 @@ class FarmCircuitTask(BotTask):
         self._full_spots: dict[tuple[int, int], float] = {}
         # A failed apartment upgrade (_upgrade_due) waits until then.
         self._upgrade_retry_at = 0.0
-        # Pickups in a row that took nothing from the upgrade pile.
-        self._restow_misses = 0
         # Filling her bag of holding (_fill_bag): the last move, and the
         # items offered (each once).
         self._bag_fill_at = float("-inf")
@@ -13430,16 +13428,17 @@ class FarmCircuitTask(BotTask):
         or after RESTOW_ATTEMPTS pickups in a row took nothing: what is left
         stays on her apartment floor, safe, with an alert, rather than send
         her home for it again and again."""
+        state = client.state
         if pickup.moved:
-            self._restow_misses = 0
+            state.apartment_restow_misses = 0
             self._storage_retry_at = self.clock()
             return
         if not pickup.empty:
-            self._restow_misses += 1
-            if self._restow_misses < self.RESTOW_ATTEMPTS:
+            state.apartment_restow_misses += 1
+            if state.apartment_restow_misses < self.RESTOW_ATTEMPTS:
                 self._storage_retry_at = self.clock() + self.RESTOW_RETRY_SECONDS
                 return
-        self._restow_misses = 0
+        state.apartment_restow_misses = 0
         setter = getattr(client, "set_owned_apartment", None)
         if setter is not None:
             setter(self._apartment(client), restow=False)

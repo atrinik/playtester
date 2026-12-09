@@ -443,6 +443,9 @@ class GameState:
     # Every container of her apartment said full: kept until she owns a
     # bigger one.
     apartment_full: bool = False
+    # Pickups in a row that took nothing from the upgrade pile: on the
+    # state, so a rebuilt farm circuit keeps counting.
+    apartment_restow_misses: int = 0
     equipment: dict[int, int] = field(default_factory=dict)
     protections: dict[int, int] = field(default_factory=dict)
     items: dict[int, Item] = field(default_factory=dict)

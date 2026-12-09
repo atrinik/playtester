@@ -43903,7 +43903,8 @@ class InventoryStorageTests(unittest.TestCase):
         # Nothing on the pile fits her room: tried again a few times, then
         # the rest stays on her floor and the restow ends.
         for attempt in range(FarmCircuitTask.RESTOW_ATTEMPTS):
-            circuit._storage_retry_at = 0.0
+            # A rebuilt circuit keeps counting.
+            circuit = self._circuit()
             trip = circuit._new_apartment_storage(client)
             self.assertIsInstance(trip.task, PickUpFloorTask)
             trip.tick, trip.status = settled, TaskStatus.COMPLETE
