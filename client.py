@@ -1377,6 +1377,18 @@ class AtrinikClient:
         record["apartment_restow"] = self.state.apartment_restow
         self._persist_character_memory()
 
+    def move_into_apartment(self, path: str) -> None:
+        """She now owns ``path``, bigger than the apartment on record: the
+        server moved everything the old one held, loose, to the new one's
+        entry, and a bed in the old one no longer respawns her (server
+        main.c swap_apartments). Her index starts over and the pile waits
+        to be put away."""
+        old = self.state.owned_apartment
+        self.set_owned_apartment(path, restow=True)
+        self.set_apartment_storage([])
+        if self.state.savebed_map == old:
+            self.forget_savebed()
+
     def _observe_map_change(self, old_path: str, m: MapState) -> None:
         """Learn where leaving an apartment put the character, and which
         apartment she owns: the teleporter only ever takes her to her own.
@@ -1389,7 +1401,15 @@ class AtrinikClient:
             del self.map_arrivals[:-100]
         if (m.path and m.path != old_path and m.path in APARTMENT_LAYOUTS and
                 m.path != self.state.owned_apartment):
-            self.set_owned_apartment(m.path)
+            tiers = list(APARTMENT_LAYOUTS)
+            owned = self.state.owned_apartment
+            if owned in tiers and tiers.index(m.path) > tiers.index(owned):
+                # An upgrade whose purchase was never confirmed (a lost
+                # answer, a dropped connection): settle it as the purchase
+                # would have.
+                self.move_into_apartment(m.path)
+            else:
+                self.set_owned_apartment(m.path)
         if (old_path and old_path != m.path and "/apartments/" in old_path and
                 "/apartments/" not in m.path and not self._recently_moved_by_force()):
             self.set_apartment_return(old_path, m.path, m.world_x, m.world_y)

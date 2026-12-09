@@ -351,6 +351,12 @@ def note_retrieved(client: Any, items: Iterable[Item],
         save(client, rows)
 
 
+def stored_weight(state: Any) -> float:
+    """What her index says her apartment holds, in kg."""
+    return sum(_number(row.get("weight"), 0.0) * max(1, int(_number(row.get("quantity"), 1)))
+               for row in stored(state))
+
+
 def stored_bags(state: Any) -> list[dict]:
     return sorted((row for row in stored(state)
                    if row.get("bag_factor") and not row.get("cursed")),

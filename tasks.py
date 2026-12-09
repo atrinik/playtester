@@ -12912,7 +12912,10 @@ class PickUpFloorTask(BotTask):
     left to take; ``picked`` what she took."""
 
     MOVE_CONFIRM_SECONDS = 5.0
-    SETTLE_SECONDS = 1.5
+    # The square's items arrive after she steps on it; an empty square is
+    # believed only after this long (a lagging packet must not end a
+    # restow with the pile still there).
+    SETTLE_SECONDS = 3.0
 
     def __init__(self, max_weight_ratio: float):
         super().__init__("pick-up-floor")
@@ -12928,7 +12931,6 @@ class PickUpFloorTask(BotTask):
             await self.start(client)
             self._arrived_at = now
         if now - self._arrived_at < self.SETTLE_SECONDS:
-            # The square's items arrive after she steps on it.
             return
         # Ground items carry no type; a weighed, paid, unlocked item is loot.
         pile = [item for item in client.state.ground
@@ -12981,6 +12983,15 @@ class ApartmentUpgradeTask(BotTask):
         self._sent_at = 0.0
         self._feedback_start = 0
 
+    @staticmethod
+    def _forget_bank(client: AtrinikClient) -> None:
+        """send_purchase reserved the bank-funded share as spent; when the
+        purchase did not (or may not have) take it, the next budgeted
+        purchase reads the bank's real balance first."""
+        forget = getattr(client, "forget_bank_balance", None)
+        if forget is not None:
+            forget()
+
     async def tick(self, client: AtrinikClient) -> None:
         if self.status == TaskStatus.READY:
             await self.start(client)
@@ -12991,12 +13002,19 @@ class ApartmentUpgradeTask(BotTask):
         if client.state.interface is not None:
             feedback += "\n" + client.state.interface.text.casefold()
         if self._sent_at:
-            if self.BOUGHT in feedback or self.OWNED in feedback:
+            if self.BOUGHT in feedback:
+                self.complete()
+            elif self.OWNED in feedback:
+                # Nothing was paid: the reserved bank funds are not spent.
+                self._forget_bank(client)
                 self.complete()
             elif self.NO_MONEY in feedback:
+                self._forget_bank(client)
                 self.fail(f"cannot afford the {self.tier} apartment costing "
                           f"{format_money(self.price)}")
             elif time.monotonic() - self._sent_at > 8.0:
+                # Paid or not, unknown: the bank's real balance is read again.
+                self._forget_bank(client)
                 self.fail(f"{self.seller} did not answer the {self.tier} "
                           "apartment purchase")
             return

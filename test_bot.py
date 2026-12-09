@@ -43690,7 +43690,7 @@ class InventoryStorageTests(unittest.TestCase):
                 for n in range(10)]
         storage.save(client, rows)
         free = patch.multiple(navigation, pending_identify_fee=lambda client: 0,
-                              spell_goal_reserve=lambda client: 0)
+                              spell_goal_reserve=lambda client, apartment=True: 0)
         with free:
             # 300 of her 350 kg: past UPGRADE_FILL.
             self.assertEqual(circuit._upgrade_due(client), NORMAL_APARTMENT)
@@ -43706,10 +43706,10 @@ class InventoryStorageTests(unittest.TestCase):
         # Not while identifying waits (identify comes first), nor short of
         # the price over what her spell goal never spends, nor below the fill.
         with patch.object(navigation, "pending_identify_fee", lambda client: 1250), \
-                patch.object(navigation, "spell_goal_reserve", lambda client: 0):
+                patch.object(navigation, "spell_goal_reserve", lambda client, apartment=True: 0):
             self.assertIsNone(circuit._upgrade_due(client))
         with patch.multiple(navigation, pending_identify_fee=lambda client: 0,
-                            spell_goal_reserve=lambda client: 40_000):
+                            spell_goal_reserve=lambda client, apartment=True: 40_000):
             self.assertIsNone(circuit._upgrade_due(client))
         storage.save(client, rows[:5])
         with free:
@@ -43826,13 +43826,13 @@ class InventoryStorageTests(unittest.TestCase):
         crate = Item(53, weight=20.0, name="spare shield")
         for item in (heavy, light, crate):
             client.state.place_item(item, 0)
-        with patch("atrinik_bot.tasks.time.monotonic", return_value=102.0):
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=104.0):
             asyncio.run(pickup.tick(client))
         self.assertEqual(sorted(pickup.picked), [52, 53])
         self.assertEqual(sorted(moved), [(7, 52), (7, 53)])
         for item in (light, crate):
             client.state.place_item(item, 7)
-        with patch("atrinik_bot.tasks.time.monotonic", return_value=103.0):
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=105.0):
             asyncio.run(pickup.tick(client))
         # 45 kg no longer fits under 50 kg: done, the pile not yet empty.
         self.assertEqual(pickup.status, TaskStatus.COMPLETE)
@@ -43841,7 +43841,7 @@ class InventoryStorageTests(unittest.TestCase):
         client.state.place_item(heavy, 7)
         with patch("atrinik_bot.tasks.time.monotonic", return_value=200.0):
             asyncio.run(done.tick(client))
-        with patch("atrinik_bot.tasks.time.monotonic", return_value=202.0):
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=204.0):
             asyncio.run(done.tick(client))
         self.assertTrue(done.empty)
 
@@ -43868,6 +43868,101 @@ class InventoryStorageTests(unittest.TestCase):
             restored.forget_savebed()
             self.assertEqual((restored.state.savebed_map, restored.state.apartment_bed_bound),
                              ("", False))
+
+    def test_a_stalled_restow_waits_and_a_lost_answer_is_settled_on_entry(self):
+        from . import navigation, storage
+        from .model import NORMAL_APARTMENT, STARTER_APARTMENT
+        from .tasks import ApartmentUpgradeTask, PickUpFloorTask
+        client = self._client(bank=60_000)
+        client.state.owned_apartment, client.state.apartment_restow = NORMAL_APARTMENT, True
+        circuit = self._circuit()
+
+        async def settled(client):
+            return None
+        # Nothing on the pile fits her room: no instant retry, a long wait.
+        trip = circuit._new_apartment_storage(client)
+        self.assertIsInstance(trip.task, PickUpFloorTask)
+        trip.tick, trip.status = settled, TaskStatus.COMPLETE
+        trip.task.status = TaskStatus.COMPLETE
+        circuit._storage = trip
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertTrue(client.state.apartment_restow)
+        self.assertGreaterEqual(circuit._storage_retry_at - circuit.clock(),
+                                FarmCircuitTask.RESTOW_STUCK_SECONDS - 1)
+        self.assertFalse(circuit._needs_apartment_storage(client))
+        # An unknown weight limit never sends her for the pile.
+        circuit._storage_retry_at = 0.0
+        client.state.stats["weight_limit"] = 0
+        self.assertFalse(circuit._restow_pickup_due(client))
+
+        # The spell goal saves for the apartment first while hers is full;
+        # the upgrade itself does not count its own price.
+        client = self._client(bank=60_000)
+        storage.save(client, [{"name": "plate", "type": c.TYPE_ARMOUR, "quantity": 10,
+                               "weight": 30.0, "identified": True, "magical": False,
+                               "cursed": False, "sets": [], "at": 0.0}])
+        self.assertEqual(navigation.apartment_upgrade_reserve(client), 25000)
+        self.assertEqual(navigation.spell_goal_reserve(client) -
+                         navigation.spell_goal_reserve(client, apartment=False), 25000)
+        client.state.owned_apartment = NORMAL_APARTMENT
+        self.assertEqual(navigation.apartment_upgrade_reserve(client), 0)
+
+        # Every container said full, past the storage backoff: the upgrade
+        # is still due, on its own retry.
+        client = self._client(bank=60_000)
+        circuit = self._circuit()
+        circuit._full_spots = {spot: circuit.clock() + 10
+                               for spot in FarmCircuitTask.APARTMENT_CHESTS}
+        with patch.multiple(navigation, pending_identify_fee=lambda client: 1250,
+                            spell_goal_reserve=lambda client, apartment=True: 0):
+            self.assertIsNone(circuit._upgrade_due(client))
+        circuit._full_spots.clear()
+        circuit._storage_retry_at = circuit.clock() + 3600
+        with patch.multiple(navigation, pending_identify_fee=lambda client: 0,
+                            spell_goal_reserve=lambda client, apartment=True: 0):
+            self.assertEqual(circuit._upgrade_due(client), NORMAL_APARTMENT)
+            self.assertTrue(circuit._needs_apartment_storage(client))
+
+        # A purchase whose answer was lost: the first entry into the new
+        # apartment settles it as the purchase would have.
+        with tempfile.TemporaryDirectory() as directory:
+            real = AtrinikClient(ClientConfig(
+                character="Sera", runtime_state_path=str(Path(directory) / "s.json")))
+            real.state.player_name = "Sera"
+            real.load_character_memory("Sera")
+            real.set_savebed(STARTER_APARTMENT, 4, 1)
+            real.set_apartment_storage([{"name": "boots", "type": c.TYPE_BOOTS,
+                                         "quantity": 1, "weight": 2.0, "identified": True,
+                                         "magical": False, "cursed": False, "sets": [],
+                                         "at": 0.0}])
+            real.state.map.path = NORMAL_APARTMENT
+            real._observe_map_change("/shattered_islands/world_0_68", real.state.map)
+            self.assertEqual((real.state.owned_apartment, real.state.apartment_restow),
+                             (NORMAL_APARTMENT, True))
+            self.assertEqual((storage.stored(real.state), real.state.savebed_map), ([], ""))
+
+        # Nothing paid, or unknown: the bank's real balance is read again.
+        forgot = []
+
+        class Seller:
+            def __init__(self):
+                self.state = GameState(phase="playing", player_tag=7)
+                self.state.bank_balance, self.state.bank_balance_known = 30_000, True
+
+            async def talk(self, message, npc=None):
+                pass
+
+            def forget_bank_balance(self):
+                forgot.append(True)
+
+            def record_action(self, action, detail):
+                pass
+        seller = Seller()
+        owned = ApartmentUpgradeTask("Darlin", "normal", 25000)
+        asyncio.run(owned.tick(seller))
+        seller.state.add_message(0, "", "But it seems you already own the normal apartment here!")
+        asyncio.run(owned.tick(seller))
+        self.assertEqual((owned.status, forgot), (TaskStatus.COMPLETE, [True]))
 
     def test_the_best_set_per_build_is_kept_and_never_sold(self):
         from . import storage

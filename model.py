@@ -271,7 +271,6 @@ class ApartmentLayout:
     tier: str
     price: int
     entry: tuple[int, int]
-    bed: tuple[int, int]
     containers: tuple[tuple[tuple[int, int], str, float], ...]
 
     @property
@@ -291,12 +290,12 @@ class ApartmentLayout:
 APARTMENT_LAYOUTS: dict[str, ApartmentLayout] = {
     # The 225 kg chest_4 and the 125 kg chest_sw_1 by the bed.
     STARTER_APARTMENT: ApartmentLayout(
-        "cheap", 3000, (1, 2), STARTER_APARTMENT_BED,
+        "cheap", 3000, (1, 2),
         (((1, 3), "chest", 225.0), ((4, 3), "chest", 125.0))),
     # chest_w1, the weapon rack, chest_4, the bookcase and the desk: none
     # restricts what it holds.
     NORMAL_APARTMENT: ApartmentLayout(
-        "normal", 25000, (1, 2), (3, 1),
+        "normal", 25000, (1, 2),
         (((1, 5), "chest", 350.0), ((3, 3), "weapon rack", 250.0),
          ((5, 1), "chest", 225.0), ((3, 2), "bookcase", 140.0),
          ((5, 4), "desk", 45.0))),

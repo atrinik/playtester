@@ -535,12 +535,17 @@ consumables. The rest goes to her apartment chests, and some is sold:
   waits while anything waits to be identified (the owner's order:
   identify, then a bigger apartment, then spells), and until her wallet,
   by a known bank balance, pays the price on top of what her spell goal
-  never spends. The server moves everything the old apartment held to
-  the new one's entry square, loose, and a bed in the old apartment no
-  longer respawns her. So her index starts over and she puts the pile
-  away: she picks up what fits under 80% of her weight limit at the entry,
-  stores it at once, and repeats until the square is empty
-  (`apartment_restow`). A failed upgrade waits an hour.
+  never spends; meanwhile her spell goal, and the valuables she sells
+  for it, save for the apartment first. The server moves the old
+  apartment's loose items and its containers' contents to the new one's
+  entry square, loose, and a bed in the old apartment no longer respawns
+  her. So her index starts over and she puts the pile away: she picks up
+  what fits under 80% of her weight limit at the entry, stores that load
+  at once, and repeats until the square is empty (`apartment_restow`). A
+  pickup that can take nothing (every piece left is heavier than her
+  room) or fails waits 30 minutes while she farms. An upgrade whose
+  answer was lost is settled the same way the first time she enters the
+  new apartment. A failed upgrade waits an hour.
 - **Trips.** A storage trip leaves at once for a valuable, else once 8
   items wait or she carries 65% of her weight limit (where encumbrance
   slows her), at most once per 30 minutes. An item the chest refuses
