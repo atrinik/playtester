@@ -729,6 +729,7 @@ class AtrinikClient:
             self.state.owned_apartment = (
                 owned if owned in APARTMENT_LAYOUTS else STARTER_APARTMENT)
             self.state.apartment_restow = bool(record.get("apartment_restow", False))
+            self.state.apartment_full = bool(record.get("apartment_full", False))
             adaptations = record.get("farm_adaptations", {})
             self.state.farm_adaptations = {
                 str(key): dict(value) for key, value in adaptations.items()
@@ -809,6 +810,7 @@ class AtrinikClient:
             self.state.apartment_returns = {}
             self.state.owned_apartment = STARTER_APARTMENT
             self.state.apartment_restow = False
+            self.state.apartment_full = False
             self.state.farm_objective = DEFAULT_OBJECTIVE
             self.state.build_choices = {}
             self.state.spell_samples = {}
@@ -1377,6 +1379,18 @@ class AtrinikClient:
         record["apartment_restow"] = self.state.apartment_restow
         self._persist_character_memory()
 
+    def set_apartment_full(self, full: bool = True) -> None:
+        """Persist that every container of her apartment said full."""
+        if self.state.apartment_full == bool(full):
+            return
+        self.state.apartment_full = bool(full)
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})[
+            "apartment_full"] = self.state.apartment_full
+        self._persist_character_memory()
+
     def move_into_apartment(self, path: str) -> None:
         """She now owns ``path``, bigger than the apartment on record: the
         server moved everything the old one held, loose, to the new one's
@@ -1385,6 +1399,7 @@ class AtrinikClient:
         to be put away."""
         old = self.state.owned_apartment
         self.set_owned_apartment(path, restow=True)
+        self.set_apartment_full(False)
         self.set_apartment_storage([])
         if self.state.savebed_map == old:
             self.forget_savebed()

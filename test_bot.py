@@ -43753,6 +43753,8 @@ class InventoryStorageTests(unittest.TestCase):
         plate = Item(41, item_type=c.TYPE_ARMOUR, quality=80, condition=80,
                      weight=30.0, name="old plate mail")
         client.state.place_item(plate, 7)
+        # She stands in her apartment with the load: it goes in at once.
+        client.state.map.path = NORMAL_APARTMENT
         with patch.object(FarmCircuitTask, "_storable_items", return_value=[plate]):
             self.assertTrue(circuit._needs_apartment_storage(client))
             trip = circuit._new_apartment_storage(client)
@@ -43879,21 +43881,35 @@ class InventoryStorageTests(unittest.TestCase):
 
         async def settled(client):
             return None
-        # Nothing on the pile fits her room: no instant retry, a long wait.
+        # An unknown weight limit never sends her for the pile.
+        client.state.stats["weight_limit"] = 0
+        self.assertFalse(circuit._restow_pickup_due(client))
+        client.state.stats["weight_limit"] = 100
+        # Nothing on the pile fits her room: the rest stays on her floor
+        # and the restow ends, rather than send her back for it.
         trip = circuit._new_apartment_storage(client)
         self.assertIsInstance(trip.task, PickUpFloorTask)
         trip.tick, trip.status = settled, TaskStatus.COMPLETE
         trip.task.status = TaskStatus.COMPLETE
         circuit._storage = trip
         asyncio.run(circuit._tick_running_service(client))
-        self.assertTrue(client.state.apartment_restow)
+        self.assertFalse(client.state.apartment_restow)
         self.assertGreaterEqual(circuit._storage_retry_at - circuit.clock(),
-                                FarmCircuitTask.RESTOW_STUCK_SECONDS - 1)
-        self.assertFalse(circuit._needs_apartment_storage(client))
-        # An unknown weight limit never sends her for the pile.
+                                FarmCircuitTask.STORAGE_VISIT_SECONDS - 1)
+
+        # A storage trip planned for her old apartment is dropped once an
+        # upgrade settles on entry, and planned again for the new one.
+        client.state.owned_apartment = STARTER_APARTMENT
         circuit._storage_retry_at = 0.0
-        client.state.stats["weight_limit"] = 0
-        self.assertFalse(circuit._restow_pickup_due(client))
+        plate = Item(41, item_type=c.TYPE_ARMOUR, weight=30.0, name="old plate mail")
+        with patch.object(FarmCircuitTask, "_storable_items", return_value=[plate]), \
+                patch.object(FarmCircuitTask, "_upgrade_due", return_value=None):
+            stale = circuit._new_apartment_storage(client)
+        self.assertEqual(stale.apartment_path, STARTER_APARTMENT)
+        client.state.owned_apartment = NORMAL_APARTMENT
+        circuit._storage = stale
+        self.assertTrue(asyncio.run(circuit._tick_running_service(client)))
+        self.assertIsNone(circuit._storage)
 
         # The spell goal saves for the apartment first while hers is full;
         # the upgrade itself does not count its own price.
@@ -43907,8 +43923,9 @@ class InventoryStorageTests(unittest.TestCase):
         client.state.owned_apartment = NORMAL_APARTMENT
         self.assertEqual(navigation.apartment_upgrade_reserve(client), 0)
 
-        # Every container said full, past the storage backoff: the upgrade
-        # is still due, on its own retry.
+        # Every container said full, past the storage backoff and in a
+        # rebuilt circuit: the upgrade is still due, on its own retry, and
+        # the spell goal saves for it.
         client = self._client(bank=60_000)
         circuit = self._circuit()
         circuit._full_spots = {spot: circuit.clock() + 10
@@ -43916,7 +43933,9 @@ class InventoryStorageTests(unittest.TestCase):
         with patch.multiple(navigation, pending_identify_fee=lambda client: 1250,
                             spell_goal_reserve=lambda client, apartment=True: 0):
             self.assertIsNone(circuit._upgrade_due(client))
-        circuit._full_spots.clear()
+        self.assertTrue(client.state.apartment_full)
+        self.assertEqual(navigation.apartment_upgrade_reserve(client), 25000)
+        circuit = self._circuit()
         circuit._storage_retry_at = circuit.clock() + 3600
         with patch.multiple(navigation, pending_identify_fee=lambda client: 0,
                             spell_goal_reserve=lambda client, apartment=True: 0):
@@ -43940,6 +43959,7 @@ class InventoryStorageTests(unittest.TestCase):
             self.assertEqual((real.state.owned_apartment, real.state.apartment_restow),
                              (NORMAL_APARTMENT, True))
             self.assertEqual((storage.stored(real.state), real.state.savebed_map), ([], ""))
+            self.assertFalse(real.state.apartment_full)
 
         # Nothing paid, or unknown: the bank's real balance is read again.
         forgot = []

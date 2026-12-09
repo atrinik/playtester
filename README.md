@@ -541,11 +541,14 @@ consumables. The rest goes to her apartment chests, and some is sold:
   entry square, loose, and a bed in the old apartment no longer respawns
   her. So her index starts over and she puts the pile away: she picks up
   what fits under 80% of her weight limit at the entry, stores that load
-  at once, and repeats until the square is empty (`apartment_restow`). A
-  pickup that can take nothing (every piece left is heavier than her
-  room) or fails waits 30 minutes while she farms. An upgrade whose
-  answer was lost is settled the same way the first time she enters the
-  new apartment. A failed upgrade waits an hour.
+  at once while she is still in the apartment, and repeats until the
+  square is empty (`apartment_restow`). A pickup that can take nothing
+  (every piece left is heavier than her room) or fails ends it: those
+  pieces stay on her apartment floor, safe. An upgrade whose answer was
+  lost is settled the same way the first time she enters the new
+  apartment, and a storage trip planned for the old one is planned again.
+  The all-full mark (`apartment_full`) is kept in her memory until she
+  owns a bigger apartment. A failed upgrade waits an hour.
 - **Trips.** A storage trip leaves at once for a valuable, else once 8
   items wait or she carries 65% of her weight limit (where encumbrance
   slows her), at most once per 30 minutes. An item the chest refuses

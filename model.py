@@ -440,6 +440,9 @@ class GameState:
     # upgrade left her old apartment's items loose at its entry to put away.
     owned_apartment: str = STARTER_APARTMENT
     apartment_restow: bool = False
+    # Every container of her apartment said full: kept until she owns a
+    # bigger one.
+    apartment_full: bool = False
     equipment: dict[int, int] = field(default_factory=dict)
     protections: dict[int, int] = field(default_factory=dict)
     items: dict[int, Item] = field(default_factory=dict)

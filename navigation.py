@@ -8657,6 +8657,7 @@ def move_into_apartment(client: AtrinikClient, path: str) -> None:
         return
     old = getattr(state, "owned_apartment", "") or STARTER_APARTMENT
     state.owned_apartment, state.apartment_restow = path, True
+    state.apartment_full = False
     storage.save(client, [])
     if getattr(state, "savebed_map", "") == old:
         forget = getattr(client, "forget_savebed", None)
@@ -8666,9 +8667,20 @@ def move_into_apartment(client: AtrinikClient, path: str) -> None:
             state.savebed_map, state.savebed_xy = "", None
 
 
+def mark_apartment_full(client: AtrinikClient) -> None:
+    """Every container of her apartment said full (kept until she owns a
+    bigger one: move_into_apartment)."""
+    setter = getattr(client, "set_apartment_full", None)
+    if setter is not None:
+        setter(True)
+    else:
+        client.state.apartment_full = True
+
+
 def apartment_upgrade_reserve(client: AtrinikClient) -> int:
-    """The next apartment's price while her index fills
-    FarmCircuitTask.UPGRADE_FILL of the one she owns and no upgrade pile
+    """The next apartment's price while every container of hers said full
+    or her index fills FarmCircuitTask.UPGRADE_FILL of the one she owns,
+    and no upgrade pile
     waits; else 0. The owner's order is identify, then a bigger apartment,
     then spells, so her spell goal and the valuables she sells for it
     save for this first (spell_goal_reserve)."""
@@ -8677,8 +8689,9 @@ def apartment_upgrade_reserve(client: AtrinikClient) -> int:
     target = next_apartment(owned)
     if target is None or getattr(state, "apartment_restow", False):
         return 0
-    if storage.stored_weight(state) < (FarmCircuitTask.UPGRADE_FILL *
-                                       apartment_layout(owned).capacity):
+    if (not getattr(state, "apartment_full", False) and
+            storage.stored_weight(state) < (FarmCircuitTask.UPGRADE_FILL *
+                                            apartment_layout(owned).capacity)):
         return 0
     return APARTMENT_LAYOUTS[target].price
 
@@ -11461,11 +11474,6 @@ class FarmCircuitTask(BotTask):
         self._full_spots: dict[tuple[int, int], float] = {}
         # A failed apartment upgrade (_upgrade_due) waits until then.
         self._upgrade_retry_at = 0.0
-        # When every container of her apartment last said full (0: not
-        # since it changed): it lasts until the upgrade, not the backoff.
-        self._apartment_full_at = 0.0
-        # The last storage trip carries a load from the upgrade pile.
-        self._restow_load = False
         # Filling her bag of holding (_fill_bag): the last move, and the
         # items offered (each once).
         self._bag_fill_at = float("-inf")
@@ -11604,7 +11612,7 @@ class FarmCircuitTask(BotTask):
     # Food deadlines are left out: a fresh circuit feeds her as soon as she
     # is hungry, rather than farming hungry while an old backoff runs out.
     BACKOFF_ATTRIBUTES = (
-        "_storage_retry_at", "_upgrade_retry_at", "_apartment_full_at",
+        "_storage_retry_at", "_upgrade_retry_at",
         "_identification_retry_at", "_bed_retry_at", "_selling_retry_at",
         "_cure_funding_retry_at", "_banking_retry_at", "_bank_sync_retry_at",
         "_shopping_retry_at", "_recall_shopping_retry_at",
@@ -13109,7 +13117,7 @@ class FarmCircuitTask(BotTask):
             return True
         policy = InventoryPolicy()
         items = self._storable_items(client, keep_unknown=self._keep_unknown(client))
-        if items and self._restow_load:
+        if items and self._restowing_here(client):
             # A load from the upgrade pile goes in at once.
             return True
         return bool(items) and (
@@ -13332,8 +13340,8 @@ class FarmCircuitTask(BotTask):
         layout = apartment_layout(owned)
         now = self.clock()
         if all(self._full_spots.get(spot, 0.0) > now for spot in layout.spots):
-            self._apartment_full_at = self._apartment_full_at or now
-        if (not self._apartment_full_at and
+            mark_apartment_full(client)
+        if (not getattr(state, "apartment_full", False) and
                 storage.stored_weight(state) < self.UPGRADE_FILL * layout.capacity):
             return None
         if not getattr(state, "bank_balance_known", False) or pending_identify_fee(client):
@@ -13372,7 +13380,6 @@ class FarmCircuitTask(BotTask):
         old = self._apartment(client)
         move_into_apartment(client, target)
         self._full_spots.clear()
-        self._apartment_full_at = 0.0
         self._storage_retry_at = self.clock()
         log.info("bought the %s apartment; putting her things away",
                  APARTMENT_LAYOUTS[target].tier)
@@ -13399,37 +13406,42 @@ class FarmCircuitTask(BotTask):
             self.graph, self._apartment(client),
             PickUpFloorTask(self.STOCK_RETRIEVAL_WEIGHT),
             destination_xy=layout.entry, combat_approach=True)
+        task.apartment_path = self._apartment(client)
         task.navigation.strict_safety = True
         return optional_trip(task)
 
-    # A pickup that could take nothing from a pile still there (every piece
-    # heavier than her room), or one that failed, waits this long: she
-    # farms meanwhile, and selling or storing frees room.
-    RESTOW_STUCK_SECONDS = 1800.0
+    def _restowing_here(self, client: AtrinikClient) -> bool:
+        """An upgrade's pile is being put away and she stands in her
+        apartment: what she just picked up goes in at once."""
+        return bool(getattr(client.state, "apartment_restow", False) and
+                    client.state.map.path == self._apartment(client))
 
     def _settle_restow_pickup(self, client: AtrinikClient, pickup: PickUpFloorTask) -> None:
-        """What she took goes into the containers at once. The restow ends
-        when a pickup finds the entry empty with nothing left to take."""
-        record = getattr(client, "record_action", None)
+        """What she took goes into the containers at once. Any pickup that
+        took nothing ends the restow: the square is empty, or what is left
+        is heavier than her room (or would not move). Those pieces stay on
+        her apartment's floor, safe, rather than send her home for them
+        again and again."""
         if pickup.status == TaskStatus.COMPLETE and pickup.picked:
-            self._restow_load = True
             self._storage_retry_at = self.clock()
             return
+        setter = getattr(client, "set_owned_apartment", None)
+        if setter is not None:
+            setter(self._apartment(client), restow=False)
+        else:
+            client.state.apartment_restow = False
         if pickup.status == TaskStatus.COMPLETE and pickup.empty:
-            setter = getattr(client, "set_owned_apartment", None)
-            if setter is not None:
-                setter(self._apartment(client), restow=False)
-            else:
-                client.state.apartment_restow = False
             log.info("upgrade pile put away")
-            self._storage_retry_at = self.clock() + self.STORAGE_VISIT_SECONDS
-            return
-        reason = (pickup.error if pickup.status == TaskStatus.FAILED
-                  else "nothing left on the pile fits under her weight share")
-        log.warning("upgrade pile pickup stalled: %s", reason)
-        if record is not None:
-            record("restow-stalled", reason)
-        self._storage_retry_at = self.clock() + self.RESTOW_STUCK_SECONDS
+        else:
+            reason = (pickup.error if pickup.status == TaskStatus.FAILED
+                      else "what is left is heavier than her room")
+            log.warning("upgrade pile left on the floor: %s", reason)
+            record = getattr(client, "record_action", None)
+            if record is not None:
+                record("restow-ended", reason)
+        # A partial load from a failed pickup still goes in at once.
+        self._storage_retry_at = self.clock() + (
+            0.0 if pickup.picked else self.STORAGE_VISIT_SECONDS)
 
     def _new_mass_identification(self, client: AtrinikClient | None = None, *,
                                  fetch: bool = True) -> NavigateThenTask:
@@ -13512,6 +13524,7 @@ class FarmCircuitTask(BotTask):
             self.graph, self._apartment(client), deposit,
             destination_xy=spot, combat_approach=True)
         task.storage_spot = spot
+        task.apartment_path = self._apartment(client)
         task.navigation.strict_safety = True
         return optional_trip(task)
 
@@ -13646,6 +13659,7 @@ class FarmCircuitTask(BotTask):
             self.graph, self._apartment(client), swap,
             destination_xy=spot, combat_approach=True)
         task.storage_spot = spot
+        task.apartment_path = self._apartment(client)
         task.navigation.strict_safety = True
         return optional_trip(task)
 
@@ -16131,6 +16145,16 @@ class FarmCircuitTask(BotTask):
                                              TaskStatus.COMPLETE):
                 self._settle_cure_funding(client)
             return True
+        if (self._storage is not None and
+                getattr(self._storage, "apartment_path", None) not in
+                (None, self._apartment(client))):
+            # Planned for the apartment she owned before an upgrade settled
+            # on entry (move_into_apartment): plan again for the new one.
+            log.info("storage trip planned for her old apartment; planning again")
+            self._storage, self._storage_deposit = None, None
+            self._full_spots.clear()
+            self._storage_retry_at = self.clock()
+            return True
         if self._storage is not None:
             await self._storage.tick(client)
             done = self._storage.status in (TaskStatus.FAILED, TaskStatus.COMPLETE)
@@ -16169,7 +16193,7 @@ class FarmCircuitTask(BotTask):
                     if nxt is None:
                         # Every container is full: remembered until a bigger
                         # apartment (_upgrade_due), whatever the backoff.
-                        self._apartment_full_at = self.clock()
+                        mark_apartment_full(client)
                     if nxt is not None:
                         self._storage_retry_at = self.clock()
                         record = getattr(client, "record_action", None)
@@ -16180,7 +16204,6 @@ class FarmCircuitTask(BotTask):
                 self._storage_backoff_until = self._storage_retry_at
                 self._strict_trip_refused(
                     client, "apartment storage", self._storage.error)
-                self._restow_load = False
                 self._end_swap(client)
                 self._storage = None
             elif self._storage.status == TaskStatus.COMPLETE:
@@ -16192,10 +16215,7 @@ class FarmCircuitTask(BotTask):
                 # not settle (a bag over the weight cap) waits; while an
                 # upgrade's pile is put away, the next load comes at once.
                 self._storage_retry_at = self.clock() + (
-                    0.0 if self._restow_load and
-                    getattr(client.state, "apartment_restow", False)
-                    else self.STORAGE_VISIT_SECONDS)
-                self._restow_load = False
+                    0.0 if self._restowing_here(client) else self.STORAGE_VISIT_SECONDS)
                 self._storage = None
             return True
         if self._bed_binding is not None:
