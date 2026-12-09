@@ -648,22 +648,30 @@ consumables. The rest goes to her apartment chests, and some is sold:
   own choice of spare gear, priced at a fifth of its value: the
   archetype's authored value by face plus what its "+N" adds, 88,300 for
   any negative "+N", from the server's treasure code; rings and amulets
-  are never sold), or a piece would beat what she wears in its slot for
-  her active build. Damnation is judged by the damned items alone, with
-  its own fee; otherwise the cursed ones are judged for remove curse.
-  She pays only from money above her spending reserve (the depletion
-  cure, her errands' reserves, a pending identify-all), never on the
-  cure-funding farm, and goes before a storage visit would put the gear
-  away. The trip takes a strict route to the nearest priest it reaches
+  are never sold), or an examined piece would beat what she wears in its
+  slot for her active build, counting the better gear her chest holds
+  (an unexamined piece counts by its sale alone: the scorer would take
+  any piece for an empty slot). Damnation is judged by the damned items
+  alone, with its own fee; otherwise the cursed ones are judged for
+  remove curse. She pays only from money above her spending reserve
+  (the depletion cure, her errands' reserves, a pending identify-all),
+  never on the cure-funding farm, and goes before a storage visit would
+  put the gear away (no storage visit starts while the priest ranking
+  runs). The trip takes a strict route to the nearest priest it reaches
   (ranked off the loop like temple food) and ends once the items are
-  free. A failed trip waits 30 minutes (2 without a strict route); a
-  paid one that freed nothing (the curse stronger than the priest's
-  spell, or nothing left) waits 6 hours, and those items are never paid
-  for again in this process. Stored cursed gear worth it by the same
-  rule (her index keeps one "cursed" flag for both, so the remove curse
-  fee is the bar) is taken out of the chest first; then the carried rule
-  decides, and the fetch waits a day. A permanently cursed item is
-  cursed again when she wears it.
+  free. A trip that fails waits 30 minutes, or 2 when it found no strict
+  route on the way; a ranking that found no priest by a strict route, or
+  gave no answer (`planner-timeout`), also waits 30 minutes
+  (`uncurse-deferred`). A paid one that freed nothing (the curse stronger
+  than the priest's spell, or nothing left) waits 6 hours, and those
+  items, by name, are never paid for again, carried or stored. Stored
+  cursed gear worth it by the same rule (her index keeps one "cursed"
+  flag for both, so the remove curse fee is the bar) is taken out of the
+  chest first; then the carried rule decides, the fetch waits a day, and
+  what came out that she does not free (damned gear short of the
+  damnation fee, say) is never fetched again. Both name lists are kept
+  in memory only, so a restart may pay or fetch once more. A permanently
+  cursed item is cursed again when she wears it.
 
 ## Fights by terrain
 

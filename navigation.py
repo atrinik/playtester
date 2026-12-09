@@ -14106,7 +14106,7 @@ class FarmCircuitTask(BotTask):
         ("remove curse", 3_000, c.ITEM_CURSED))
     # After a failed trip; after a paid service that freed nothing (the
     # curse too strong for the priest, or nothing left to free) much
-    # longer, and those items are never paid for again (uncurse_refused).
+    # longer, and those items are never paid for again (_uncurse_refused).
     UNCURSE_RETRY_SECONDS = 1800.0
     PAID_UNCURSE_RETRY_SECONDS = 6 * 3600.0
     # After a chest fetch of stored cursed gear: once out, the carried
@@ -14115,14 +14115,27 @@ class FarmCircuitTask(BotTask):
     UNCURSE_FETCH_RETRY_SECONDS = 24 * 3600.0
 
     @staticmethod
-    def _uncurse_refused(client: AtrinikClient) -> set[int]:
-        """Tags of gear a paid service left cursed or damned; on the
-        client, so a rebuilt circuit keeps them."""
-        refused = getattr(client, "uncurse_refused", None)
-        if refused is None:
-            refused = set()
-            _set_attr(client, "uncurse_refused", refused)
-        return refused
+    def _uncurse_names(client: AtrinikClient, name: str) -> set[str]:
+        """A set of item names on the client (``name``), so a rebuilt
+        circuit keeps it; by name, since tags change when she logs in
+        again. In memory only: a restart may pay once more."""
+        names = getattr(client, name, None)
+        if names is None:
+            names = set()
+            _set_attr(client, name, names)
+        return names
+
+    def _uncurse_refused(self, client: AtrinikClient) -> set[str]:
+        """Names of gear a paid service left cursed or damned: never paid
+        for again, carried or stored."""
+        return self._uncurse_names(client, "uncurse_refused")
+
+    def _uncurse_unfetched(self, client: AtrinikClient) -> set[str]:
+        """Names of stored gear a chest fetch took out that the carried
+        rule then did not free (not worth its real fee, or not
+        affordable): never fetched again, so it is not fetched and stored
+        each day."""
+        return self._uncurse_names(client, "uncurse_unfetched")
 
     def _cursed_gear(self, client: AtrinikClient) -> list[Item]:
         """Identified cursed or damned gear she carries (paid for, not in
@@ -14133,15 +14146,18 @@ class FarmCircuitTask(BotTask):
                 if item.item_type in policy.equipment_types and
                 item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED) and
                 not item.flags & c.ITEM_UNPAID and policy.identified(item) and
-                item.tag not in refused]
+                item.name not in refused]
 
     def _stored_cursed(self, client: AtrinikClient) -> list[Item]:
         """Stand-ins for the identified cursed or damned gear her chest
         holds, as her index knows it (negative tags, as _stored_gear, which
         never uses a cursed row's). The index keeps one "cursed" flag for
         both, so they stand in as cursed: judged against the cheaper fee,
-        and once fetched the carried rule decides with the right one."""
+        and once fetched the carried rule decides with the right one.
+        None a paid service failed to free or a fetch already took out
+        for nothing."""
         policy = InventoryPolicy()
+        skipped = self._uncurse_refused(client) | self._uncurse_unfetched(client)
         return [Item(-(index + 1), item_type=row["type"], name=row["name"],
                      weight=row["weight"], face=int(row.get("face", 0) or 0),
                      quantity=row["quantity"], quality=row.get("quality", 80),
@@ -14150,30 +14166,45 @@ class FarmCircuitTask(BotTask):
                      flags=c.ITEM_CURSED | (c.ITEM_MAGICAL if row.get("magical") else 0))
                 for index, row in enumerate(storage.stored(client.state))
                 if row["identified"] and row["cursed"] and
-                row["type"] in policy.equipment_types]
+                row["type"] in policy.equipment_types and row["name"] not in skipped]
 
     def _uncurse_payoff(self, client: AtrinikClient, items: list[Item]
                         ) -> tuple[int, list[Item], list[Item]]:
         """What freeing cursed ``items`` gains, judged on freed copies:
         the sale of those no build of hers would use (_surplus_equipment,
         as the junk sale chooses), priced by equipment.freed_sale_value,
-        and the pieces of her active build's best set that would beat what
+        and the pieces of her active build's best set, counting what her
+        chest holds (_stored_gear, as the sale does), that would beat what
         she wears in their slot (_set_upgrades). Returns that sale value,
         the pieces worth freeing (sold for something, or an upgrade) and
         the upgrades; a ring or amulet is never sold, so it counts only as
-        an upgrade."""
+        an upgrade. Only an examined piece counts as an upgrade: without
+        its examine the scorer takes any piece for an empty slot (a
+        helmet of blindness, a ring of woe), and a stored stand-in has
+        none, so those count by their sale alone."""
         freed = [replace(item, flags=item.flags & ~(c.ITEM_CURSED | c.ITEM_DAMNED))
                  for item in items]
         prices = {item.tag: freed_sale_value(client, item)
                   for item in self._surplus_equipment(client, freed)}
         build = self._build(client)
-        pool = {item.tag for item in freed if not item.flags & c.ITEM_APPLIED}
+        scorer = self._scorer_for(client)(build)
+        pool = {item.tag for item in freed
+                if not item.flags & c.ITEM_APPLIED and self._examined(item) and
+                scorer.value(item) is not None}
         upgrades = self._set_upgrades(
-            client, build, self._owned_sets(client, freed, builds=(build,)), pool)
+            client, build,
+            self._owned_sets(client, [*freed, *self._stored_gear(client)],
+                             builds=(build,)), pool) if pool else set()
         worthy = [item for item in freed
                   if item.tag in upgrades or prices.get(item.tag, 0) > 0]
         return (sum(prices.values()), worthy,
                 [item for item in freed if item.tag in upgrades])
+
+    @staticmethod
+    def _examined(item: Item) -> bool:
+        """Whether her examine of this very item is kept (gear_examine)."""
+        examined = item.extra.get("gear_examine")
+        return isinstance(examined, dict) and examined.get("name") == item.name
 
     def _uncurse_plan(self, client: AtrinikClient
                       ) -> tuple[str, int, frozenset[int], str] | None:
@@ -14223,7 +14254,9 @@ class FarmCircuitTask(BotTask):
         if not stored or self._uncurse_spare(client) < fee:
             return ""
         value, _, upgrades = self._cached(
-            client, ("uncurse-stored", self._build(client)),
+            client, ("uncurse-stored", self._build(client),
+                     tuple(sorted(self._uncurse_unfetched(client))),
+                     tuple(sorted(self._uncurse_refused(client)))),
             lambda: self._uncurse_payoff(client, stored))
         return "fetch" if upgrades or value > fee else ""
 
@@ -14316,6 +14349,16 @@ class FarmCircuitTask(BotTask):
                 self._strict_trip_refused(client, "cursed gear fetch", trip.error)
             else:
                 self._uncurse_fetch_retry_at = now + self.UNCURSE_FETCH_RETRY_SECONDS
+                # What came out that the carried rule will not free now
+                # (damned gear judged at the curse fee's bar, say) is never
+                # fetched again.
+                plan = self._uncurse_plan(client)
+                freed = (plan[2] if plan is not None and
+                         plan[1] <= self._uncurse_spare(client) else frozenset())
+                retrieved = getattr(trip.task, "retrieved", set())
+                self._uncurse_unfetched(client).update(
+                    item.name for item in client.state.inventory
+                    if item.tag in retrieved and item.tag not in freed)
             return
         if trip.status == TaskStatus.COMPLETE:
             log.info("cursed gear freed at the temple; returning to farm")
@@ -14328,7 +14371,7 @@ class FarmCircuitTask(BotTask):
             # too strong for him, or nothing was left. Never again.
             tags = getattr(trip, "uncurse_tags", frozenset())
             self._uncurse_refused(client).update(
-                item.tag for item in client.state.inventory
+                item.name for item in client.state.inventory
                 if item.tag in tags and item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED))
         self._uncurse_retry_at = now + self.failure_backoff(
             trip.error, self.PAID_UNCURSE_RETRY_SECONDS if paid
@@ -16437,7 +16480,8 @@ class FarmCircuitTask(BotTask):
                 recorder = getattr(client, "record_action", None)
                 if recorder is not None:
                     recorder("uncurse-deferred",
-                             "no temple priest is reachable by a strict route")
+                             "no temple priest found by a strict route, or "
+                             "the ranking gave no answer (planner-timeout)")
             elif trip is PLANNING:
                 uncurse_pending = True
             else:

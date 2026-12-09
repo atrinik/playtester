@@ -18038,6 +18038,11 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.map.world_x, client.state.map.world_y = 1, 3
         client.state.apartment_returns = {
             STARTER_APARTMENT: ("/shattered_islands/world_4_45", (19, 4))}
+        worn = Item(1, flags=c.ITEM_APPLIED | c.ITEM_MAGICAL, item_type=c.TYPE_WEAPON,
+                    quality=90, condition=90, required_level=5,
+                    name="steel long sword +3")
+        client.state.place_item(worn, 7)
+        client.state.equipment[c.EQUIP_WEAPON] = worn.tag
         client.state.place_item(self._cursed(2, "long sword -2"), 7)
         circuit = FarmCircuitTask(graph, [("/farm", "rat")])
         self.assertEqual(circuit._uncurse_due(client), "temple")
@@ -18070,10 +18075,15 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(circuit._uncurse_due(client), "")
 
     def test_cursed_gear_that_would_beat_her_worn_gear_is_worth_the_fee(self):
+        from .equipment import BaseStats, base_to_json
+
         # A cursed ring sells for nothing (rings are never sold), but she
-        # has none on: freed, it fills her empty ring slot.
+        # has none on: freed, her examined ring fills her empty ring slot.
         ring = self._cursed(2, "ring of strength (Str+2)", item_type=c.TYPE_RING,
                             weight=0.1)
+        ring.extra["gear_examine"] = {
+            "name": ring.name, "base": base_to_json(BaseStats(stats=(("Str", 2),))),
+            "at": 0}
         client = self._cursed_gear_client(ring)
         circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
         value, _, upgrades = circuit._uncurse_payoff(client, [ring])
@@ -18082,6 +18092,39 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         service, fee, tags, why = circuit._uncurse_plan(client)
         self.assertEqual((service, tags), ("remove curse", frozenset({2})))
         self.assertIn("upgrades: ring of strength", why)
+
+    def test_an_unexamined_cursed_piece_is_no_upgrade_for_an_empty_slot(self):
+        # Unexamined, the scorer takes any piece for an empty slot: a
+        # helmet of blindness or a ring of woe would pass for upgrades.
+        helmet = self._cursed(2, "helmet of blindness", item_type=c.TYPE_HELMET,
+                              weight=2.0)
+        ring = self._cursed(3, "ring of woe", item_type=c.TYPE_RING, weight=0.1)
+        client = self._cursed_gear_client(helmet, ring)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertEqual(circuit._uncurse_payoff(client, [helmet, ring]), (0, [], []))
+        self.assertIsNone(circuit._uncurse_plan(client))
+        self.assertEqual(circuit._uncurse_due(client), "")
+
+    def test_a_better_stored_piece_makes_a_freed_one_no_upgrade(self):
+        from . import storage
+        from .equipment import BaseStats, base_to_json
+
+        ring = self._cursed(2, "ring of strength (Str+1)", item_type=c.TYPE_RING,
+                            weight=0.1)
+        ring.extra["gear_examine"] = {
+            "name": ring.name, "base": base_to_json(BaseStats(stats=(("Str", 1),))),
+            "at": 0}
+        client = self._cursed_gear_client(ring)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertEqual(len(circuit._uncurse_payoff(client, [ring])[2]), 1)
+        # Two better rings wait in her chest: the freed one is no upgrade.
+        client.state.apartment_storage = [
+            storage.entry(Item(60 + n, item_type=c.TYPE_RING, quality=90, weight=0.1,
+                               flags=c.ITEM_MAGICAL,
+                               name="ring of strength (Str+3)"))
+            for n in range(2)]
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertEqual(circuit._uncurse_payoff(client, [ring])[2], [])
 
     def test_curse_removal_is_paid_only_above_her_spending_reserve(self):
         sword = self._cursed(2, "long sword -2")
@@ -18168,9 +18211,18 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # server spell_effect.c): a long backoff, and never paid for again.
         self.assertEqual(failed("temple service took payment but did not remove curse"),
                          FarmCircuitTask.PAID_UNCURSE_RETRY_SECONDS)
-        self.assertEqual(client.uncurse_refused, {2})
+        self.assertEqual(client.uncurse_refused, {"long sword -2"})
         now[0] += FarmCircuitTask.PAID_UNCURSE_RETRY_SECONDS
         self.assertIsNone(circuit._uncurse_plan(client))
+        self.assertEqual(circuit._uncurse_due(client), "")
+        # By name: a new tag after a relog, or the same sword stored, too.
+        client.state.remove_item(2)
+        client.state.place_item(self._cursed(12, "long sword -2"), 7)
+        self.assertIsNone(circuit._uncurse_plan(client))
+        client.state.remove_item(12)
+        from . import storage
+        client.state.apartment_storage = [storage.entry(self._cursed(13, "long sword -2"))]
+        self.assertEqual(circuit._stored_cursed(client), [])
         self.assertEqual(circuit._uncurse_due(client), "")
         # A rebuilt circuit inherits the backoffs and the refusal.
         self.assertIn("_uncurse_retry_at", FarmCircuitTask.BACKOFF_ATTRIBUTES)
@@ -18216,6 +18268,54 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.apartment_storage = [storage.entry(worthless)]
         self.assertEqual(FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
                          ._uncurse_due(client), "")
+
+    def test_fetched_gear_the_carried_rule_does_not_free_is_not_fetched_again(self):
+        from . import storage
+        from .equipment import freed_sale_value
+
+        # Her index cannot tell damned from cursed: a "+3" stored sword
+        # passes the curse fee's bar, but out of the chest it is damned,
+        # and worth less than the damnation fee.
+        sword = self._cursed(50, "long sword +3", c.ITEM_DAMNED)
+        client = self._cursed_gear_client()
+        self.assertTrue(3_000 < freed_sale_value(client, sword) < 5_000)
+        client.state.apartment_storage = [storage.entry(sword)]
+        now = [100.0]
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")], clock=lambda: now[0])
+        self.assertEqual(circuit._uncurse_due(client), "fetch")
+        fetch = circuit._new_uncurse_fetch(client)
+        client.state.apartment_storage = []
+        client.state.place_item(sword, 7)
+        fetch.task.retrieved = {50}
+        fetch.status = TaskStatus.COMPLETE
+        circuit._uncurse = fetch
+        circuit._settle_uncurse(client, fetch)
+        self.assertIsNone(circuit._uncurse_plan(client))
+        self.assertEqual(client.uncurse_unfetched, {"long sword +3"})
+        # Stored again, it is not fetched again, even once the day is up.
+        client.state.remove_item(50)
+        client.state.apartment_storage = [storage.entry(sword)]
+        now[0] += FarmCircuitTask.UNCURSE_FETCH_RETRY_SECONDS
+        self.assertEqual(circuit._uncurse_due(client), "")
+
+    def test_the_running_service_tick_settles_a_curse_removal(self):
+        class Done:
+            status = TaskStatus.FAILED
+            error = "temple service did not answer the purchase of curse"
+            uncurse_tags = frozenset({2})
+            navigation = types.SimpleNamespace(essential="")
+
+            async def tick(self, client):
+                return None
+
+        now = [100.0]
+        client = self._cursed_gear_client(self._cursed(2, "long sword -2"))
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")], clock=lambda: now[0])
+        circuit._uncurse = Done()
+        self.assertTrue(asyncio.run(circuit._tick_running_service(client)))
+        self.assertIsNone(circuit._uncurse)
+        self.assertEqual(circuit._uncurse_retry_at,
+                         now[0] + FarmCircuitTask.UNCURSE_RETRY_SECONDS)
 
     def test_mass_identify_pays_flat_service_and_verifies_item_updates(self):
         class FakeClient:
@@ -28332,6 +28432,30 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                 setattr(circuit, pending_need, lambda *args: False)
                 asyncio.run(circuit.tick(client))
                 self.assertIsNotNone(getattr(circuit, trip))
+
+    def test_a_pending_curse_removal_ranking_holds_the_storage_visit(self):
+        from .navigation import PLANNING
+
+        class Visit:
+            status = TaskStatus.RUNNING
+
+            async def tick(self, client):
+                return None
+
+        client, _ = self.client(bank=20_000)
+        circuit = self.unprepared_circuit(client, "")
+        circuit._needs_mass_identification = lambda *args: False
+        circuit._needs_apartment_storage = lambda *args: True
+        circuit._new_apartment_storage = lambda *args, **kwargs: Visit()
+        circuit._uncurse_due = lambda *args: "temple"
+        circuit._uncurse_trip = lambda *args: PLANNING
+        asyncio.run(circuit.tick(client))
+        # Its priest is still being ranked: the gear is not put away first.
+        self.assertIsNone(circuit._storage)
+        self.assertIsNone(circuit._uncurse)
+        circuit._uncurse_due = lambda *args: ""
+        asyncio.run(circuit.tick(client))
+        self.assertIsInstance(circuit._storage, Visit)
 
     # The heal restock (COMBAT.md, "Healing-potion restock").
     def heal_circuit(self, client, graph=None):
