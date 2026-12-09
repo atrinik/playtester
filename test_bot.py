@@ -28524,6 +28524,14 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit._uncurse_due = lambda *args: ""
         asyncio.run(circuit.tick(client))
         self.assertIsInstance(circuit._storage, Visit)
+        # Putting an upgrade's pile away in her apartment: what she picked
+        # up goes in first, and no temple trip is even considered.
+        circuit._storage = None
+        circuit._uncurse_due = lambda *args: self.fail("uncurse checked mid-restow")
+        circuit._restowing_here = lambda *args: True
+        asyncio.run(circuit.tick(client))
+        self.assertIsNone(circuit._uncurse)
+        self.assertIsInstance(circuit._storage, Visit)
 
     # The heal restock (COMBAT.md, "Healing-potion restock").
     def heal_circuit(self, client, graph=None):
