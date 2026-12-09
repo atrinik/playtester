@@ -14498,9 +14498,12 @@ class FarmCircuitTask(BotTask):
 
     def _uncurse_spare(self, client: AtrinikClient) -> int:
         """What she may spend on freeing gear: her wallet and known bank
-        balance above her spending reserve (_spending_reserve)."""
+        balance above her spending reserve (_spending_reserve) and the next
+        apartment's price while she saves for it (apartment_upgrade_reserve:
+        the owner's order puts the apartment first)."""
         return (BuyShopUpgradeTask.wallet_value(client) -
-                self._spending_reserve(client))
+                self._spending_reserve(client) -
+                apartment_upgrade_reserve(client))
 
     def _new_uncurse_fetch(self, client: AtrinikClient) -> NavigateThenTask:
         """Take the stored cursed gear worth freeing (_uncurse_payoff) out
@@ -16746,10 +16749,12 @@ class FarmCircuitTask(BotTask):
         # Cursed or damned gear worth freeing goes to a temple before a
         # storage visit would put it away (owner request, 2026-12-08), so
         # none starts while its priest ranking runs. It spends money, so
-        # never on the cure-funding farm.
+        # never on the cure-funding farm; and an upgrade's pile picked up
+        # in her apartment goes in first (_restowing_here).
         uncurse_pending = False
         if (isinstance(farm, FarmTask) and not survival_pending and
                 not cure_funding_farm(client) and
+                not self._restowing_here(client) and
                 not self._busy_finishing_fight_or_loot(client, farm) and
                 (due := self._uncurse_due(client))):
             trip = self._uncurse_trip(client, due)

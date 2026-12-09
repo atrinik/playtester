@@ -677,12 +677,14 @@ consumables. The rest goes to her apartment chests, and some is sold:
   archetype's authored value by face plus what its "+N" adds, 88,300 for
   any negative "+N", from the server's treasure code; rings and amulets
   are never sold), or an examined piece would beat what she wears in its
-  slot for her active build, counting the better gear her chest holds
+  slot for her active build, counting the better gear her apartment holds
   (an unexamined piece counts by its sale alone: the scorer would take
   any piece for an empty slot). Damnation is judged by the damned items
   alone, with its own fee; otherwise the cursed ones are judged for
   remove curse. She pays only from money above her spending reserve
-  (the depletion cure, her errands' reserves, a pending identify-all),
+  (the depletion cure, her errands' reserves, a pending identify-all)
+  and the next apartment's price while she saves for it, never while she
+  is putting an upgrade's pile away,
   never on the cure-funding farm, and goes before a storage visit would
   put the gear away (no storage visit starts while the priest ranking
   runs). The trip takes a strict route to the nearest priest it reaches
@@ -695,7 +697,7 @@ consumables. The rest goes to her apartment chests, and some is sold:
   items, by name, are never paid for again, carried or stored. Stored
   cursed gear worth it by the same rule (her index keeps one "cursed"
   flag for both, so the remove curse fee is the bar) is taken out of the
-  chest first; then the carried rule decides, the fetch waits a day, and
+  container holding it first; then the carried rule decides, the fetch waits a day, and
   what came out that she does not free (damned gear short of the
   damnation fee, say) is never fetched again. Both name lists are kept
   in memory only, so a restart may pay or fetch once more. A permanently

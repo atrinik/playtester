@@ -18230,6 +18230,16 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         rebuilt = FarmCircuitTask(WorldGraph(), [("/farm", "rat")], clock=lambda: now[0])
         self.assertIsNone(rebuilt._uncurse_plan(client))
 
+    def test_the_apartment_she_saves_for_comes_before_uncursing(self):
+        sword = self._cursed(2, "long sword -2")
+        client = self._cursed_gear_client(sword, bank=20_000)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertEqual(circuit._uncurse_due(client), "temple")
+        # Her starter apartment is full: the normal one's 25,000 is saved
+        # first (owner's order: identify, then apartment, then spells).
+        client.state.apartment_full = True
+        self.assertEqual(circuit._uncurse_due(client), "")
+
     def test_stored_cursed_gear_is_fetched_from_the_chest_first(self):
         from . import storage
 
@@ -18267,8 +18277,11 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # A fetch planned for the old apartment is dropped on the next tick.
         client.state.owned_apartment = ""
         circuit._uncurse = moved
+        retry_at = circuit._uncurse_fetch_retry_at
         self.assertTrue(asyncio.run(circuit._tick_running_service(client)))
         self.assertIsNone(circuit._uncurse)
+        # Dropped, not settled: no backoff, so it is planned again at once.
+        self.assertEqual(circuit._uncurse_fetch_retry_at, retry_at)
         client.state.apartment_storage[0]["spot"] = [4, 3]
         # Fetched: the carried rule takes over, and the fetch waits a day.
         fetch.status = TaskStatus.COMPLETE
