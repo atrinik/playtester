@@ -66,7 +66,7 @@ from .model import (APARTMENT_LAYOUTS, STARTER_APARTMENT, Item, apartment_layout
                     next_apartment)
 from .pathfinding import graph_search, grid_reachable, grid_search
 from .tasks import (ApartmentUpgradeTask, BankBalanceTask, BankTask, BindSavebedTask,
-                    BotTask, PickUpFloorTask,
+                    BotTask, PickUpFloorTask, PlaceSackTask,
                     BuyDialogueStockTask, BuyGroundItemsTask,
                     BuyHealingStockTask, BuyShopUpgradeTask,
                     DepositItemsTask, FarmTask, InventoryPolicy, JunkPolicy,
@@ -8659,6 +8659,7 @@ def move_into_apartment(client: AtrinikClient, path: str) -> None:
     old = getattr(state, "owned_apartment", "") or STARTER_APARTMENT
     state.owned_apartment, state.apartment_restow = path, True
     state.apartment_full = False
+    state.apartment_sacks = []
     storage.save(client, [])
     if getattr(state, "savebed_map", "") == old:
         forget = getattr(client, "forget_savebed", None)
@@ -11479,6 +11480,8 @@ class FarmCircuitTask(BotTask):
         self._full_spots: dict[tuple[int, int], float] = {}
         # A failed apartment upgrade (_upgrade_due) waits until then.
         self._upgrade_retry_at = 0.0
+        # A failed sack purchase or placement (_sack_due) waits until then.
+        self._sack_retry_at = 0.0
         # Filling her bag of holding (_fill_bag): the last move, and the
         # items offered (each once).
         self._bag_fill_at = float("-inf")
@@ -11623,7 +11626,7 @@ class FarmCircuitTask(BotTask):
     # Food deadlines are left out: a fresh circuit feeds her as soon as she
     # is hungry, rather than farming hungry while an old backoff runs out.
     BACKOFF_ATTRIBUTES = (
-        "_storage_retry_at", "_upgrade_retry_at",
+        "_storage_retry_at", "_upgrade_retry_at", "_sack_retry_at",
         "_identification_retry_at", "_bed_retry_at", "_selling_retry_at",
         "_cure_funding_retry_at", "_banking_retry_at", "_bank_sync_retry_at",
         "_shopping_retry_at", "_recall_shopping_retry_at",
@@ -13118,9 +13121,10 @@ class FarmCircuitTask(BotTask):
         STORE_WEIGHT of her limit; or to fetch her bag of holding, which
         she needs from storage.BAG_NEEDED (50%) of her limit, earlier than
         STORE_WEIGHT on purpose: the bag is what keeps her below it."""
-        # The upgrade keeps its own retry (_upgrade_retry_at): a full
-        # container's long storage backoff does not hold it.
-        if self._upgrade_due(client):
+        # The upgrade and sacks keep their own retries (_upgrade_retry_at,
+        # _sack_retry_at): a full container's long storage backoff does not
+        # hold them.
+        if self._upgrade_due(client) or self._sack_due(client):
             return True
         if self.clock() < self._storage_retry_at:
             return False
@@ -13282,19 +13286,56 @@ class FarmCircuitTask(BotTask):
         path = getattr(client.state, "owned_apartment", "")
         return path if path in APARTMENT_LAYOUTS else STARTER_APARTMENT
 
+    def _sacks(self, client: AtrinikClient) -> list[dict]:
+        """The sacks she placed in her apartment, on its sack squares."""
+        squares = apartment_layout(self._apartment(client)).sack_squares
+        return [sack for sack in (getattr(client.state, "apartment_sacks", None) or [])
+                if tuple(sack["spot"]) in squares]
+
+    def _sack_at(self, client: AtrinikClient, spot: tuple[int, int]) -> dict | None:
+        return next((sack for sack in self._sacks(client)
+                     if tuple(sack["spot"]) == tuple(spot)), None)
+
     def _spots(self, client: AtrinikClient) -> tuple[tuple[int, int], ...]:
-        """Her apartment's containers, by square, in fill order."""
-        return apartment_layout(self._apartment(client)).spots
+        """Her apartment's containers, by square, in fill order: its own,
+        then the sacks she placed."""
+        return (*apartment_layout(self._apartment(client)).spots,
+                *(tuple(sack["spot"]) for sack in self._sacks(client)))
 
     def _container_at(self, client: AtrinikClient, spot: tuple[int, int]) -> str:
         """The name of her apartment's container at ``spot``."""
+        sack = self._sack_at(client, spot)
+        if sack is not None:
+            return sack["name"]
         return apartment_layout(self._apartment(client)).container_name(spot)
 
+    def _storable_kinds(self, client: AtrinikClient) -> Counter:
+        """The weight she carries to store, by sack kind (storage.sack_kind)."""
+        policy = InventoryPolicy()
+        kinds: Counter = Counter()
+        for item in self._storable_items(client, keep_unknown=self._keep_unknown(client)):
+            weight = float(item.weight or 0) * max(1, int(item.quantity or 1))
+            if weight > storage.SACK_CAPACITY:
+                # No sack takes it: it waits for a chest.
+                continue
+            kinds[storage.sack_kind(item, policy.identified(item))] += weight
+        return kinds
+
     def _open_spot(self, client: AtrinikClient) -> tuple[int, int] | None:
-        """The first container not known to be full, or None."""
+        """The first container not known to be full, or None. A sack
+        counts only while she carries something of its kind."""
         now = self.clock()
-        return next((spot for spot in self._spots(client)
-                     if self._full_spots.get(spot, 0.0) <= now), None)
+        kinds = None
+        for spot in self._spots(client):
+            if self._full_spots.get(spot, 0.0) > now:
+                continue
+            sack = self._sack_at(client, spot)
+            if sack is not None:
+                kinds = self._storable_kinds(client) if kinds is None else kinds
+                if not kinds.get(sack["kind"]):
+                    continue
+            return spot
+        return None
 
     def _storage_spot(self, client: AtrinikClient) -> tuple[int, int]:
         """The first container not known to be full, else the first."""
@@ -13317,7 +13358,11 @@ class FarmCircuitTask(BotTask):
         if wanted and open_spot is not None:
             ids = {id(row) for row in wanted}
             held = self._spot_holding(client, lambda row: id(row) in ids)
-            if held not in self._full_spots or self._full_spots[held] <= self.clock():
+            sack = self._sack_at(client, held)
+            # A sack takes its own kind only: one she carries none of would
+            # take the visit and store nothing.
+            if ((held not in self._full_spots or self._full_spots[held] <= self.clock()) and
+                    (sack is None or self._storable_kinds(client).get(sack["kind"]))):
                 return held
         return self._storage_spot(client)
 
@@ -13421,6 +13466,94 @@ class FarmCircuitTask(BotTask):
         task.apartment_path = self._apartment(client)
         task.navigation.strict_safety = True
         return optional_trip(task)
+
+    # --- Sacks (owner request, 2026-12-07) ----------------------------------
+
+    # Sacks bought at once, at most; the Brynknot shop floor stocks them.
+    SACKS_PER_PURCHASE = 3
+    SACK_SHOP = ("/shattered_islands/world_0_69", (15, 6))
+    # What she keeps above her spending reserve to buy sacks with.
+    SACK_BUDGET = 500
+    SACK_RETRY_SECONDS = 1800.0
+
+    def _sack_due(self, client: AtrinikClient) -> tuple | None:
+        """In her top apartment (no bigger one to buy: next_apartment), once
+        nothing open takes what she carries home: ("place", kind, square)
+        to name a sack she carries for the kind she carries most of and set
+        it on a free sack square, else ("buy", count) at the Brynknot
+        shop. None with no free square, no budget or her retry pending."""
+        if self.clock() < self._sack_retry_at:
+            return None
+        state = client.state
+        owned = self._apartment(client)
+        if next_apartment(owned) is not None or getattr(state, "apartment_restow", False):
+            return None
+        kinds = self._storable_kinds(client)
+        if not kinds or self._open_spot(client) is not None:
+            return None
+        used = {tuple(sack["spot"]) for sack in self._sacks(client)}
+        free = [spot for spot in apartment_layout(owned).sack_squares if spot not in used]
+        if not free:
+            return None
+        if storage.sack_stock(state.inventory):
+            kind = kinds.most_common(1)[0][0]
+            return ("place", kind, free[0])
+        if (BuyShopUpgradeTask.wallet_value(client) <
+                self.SACK_BUDGET + self._spending_reserve(client)):
+            return None
+        return ("buy", min(self.SACKS_PER_PURCHASE, len(free)))
+
+    def _new_sack_trip(self, client: AtrinikClient, plan: tuple) -> NavigateThenTask:
+        """Buy sacks, or place one and name it for its kind (_sack_due)."""
+        if plan[0] == "buy":
+            path, xy = self.SACK_SHOP
+            task = NavigateThenTask(
+                self.graph, path, BuyGroundItemsTask(
+                    storage.SHOP_SACK.pattern, plan[1],
+                    cash_reserve=self._spending_reserve(client)),
+                destination_xy=xy, combat_approach=True)
+        else:
+            _, kind, square = plan
+            number = 1 + sum(1 for sack in self._sacks(client) if sack["kind"] == kind)
+            task = NavigateThenTask(
+                self.graph, self._apartment(client),
+                PlaceSackTask(storage.sack_name(kind, number)),
+                destination_xy=square, combat_approach=True)
+            task.sack_place = {"spot": [square[0], square[1]],
+                               "name": storage.sack_name(kind, number), "kind": kind}
+            task.apartment_path = self._apartment(client)
+        task.sack_trip = plan[0]
+        task.navigation.strict_safety = True
+        return optional_trip(task)
+
+    def _settle_sack_trip(self, client: AtrinikClient, task: NavigateThenTask) -> None:
+        """A placed sack joins her containers, and storage goes on to it at
+        once; bought sacks are placed at once; a failure waits."""
+        record = getattr(client, "record_action", None)
+        placed = task.sack_trip == "place" and (
+            task.status == TaskStatus.COMPLETE or getattr(task.task, "dropped", False))
+        if task.status != TaskStatus.COMPLETE and not placed:
+            self._sack_retry_at = self.clock() + self.SACK_RETRY_SECONDS
+            log.warning("sack %s failed: %s", task.sack_trip, task.error)
+            self._strict_trip_refused(client, f"sack {task.sack_trip}", task.error)
+            return
+        if task.sack_trip == "buy" and not storage.sack_stock(client.state.inventory):
+            # Bought, by the shop task, yet no sack she knows as one: never
+            # buy again at once.
+            self._sack_retry_at = self.clock() + self.SACK_RETRY_SECONDS
+            log.warning("sack purchase left no sack to place")
+            return
+        if placed:
+            sacks = [*(getattr(client.state, "apartment_sacks", None) or []), task.sack_place]
+            setter = getattr(client, "set_apartment_sacks", None)
+            if setter is not None:
+                setter(sacks)
+            else:
+                client.state.apartment_sacks = sacks
+            if record is not None:
+                spot = task.sack_place["spot"]
+                record("sack-placed", f"{task.sack_place['name']} at {spot[0]},{spot[1]}")
+        self._storage_retry_at = self.clock()
 
     def _restowing_here(self, client: AtrinikClient) -> bool:
         """An upgrade's pile is being put away and she stands in her
@@ -13529,12 +13662,24 @@ class FarmCircuitTask(BotTask):
         target = self._upgrade_due(client)
         if target is not None:
             return self._new_apartment_upgrade(client, target)
+        sack = self._sack_due(client)
+        if sack is not None:
+            return self._new_sack_trip(client, sack)
         if self._restow_pickup_due(client):
             return self._new_restow_pickup(client)
         tags = {item.tag for item in self._storable_items(client, keep_unknown=keep_unknown)}
         spot = self._visit_spot(client)
         indexer = self._chest_indexer(spot)
         name = self._container_at(client, spot)
+        sack = self._sack_at(client, spot)
+        if sack is not None:
+            # A sack holds its own kind only.
+            policy = InventoryPolicy()
+            tags = {tag for tag in tags
+                    if (item := client.state.items.get(tag)) is not None and
+                    storage.sack_kind(item, policy.identified(item)) == sack["kind"] and
+                    float(item.weight or 0) * max(1, int(item.quantity or 1)) <=
+                    storage.SACK_CAPACITY}
         # Only what _storable_items chose: never her active set, even a
         # valuable (a best ring not yet worn), nor what is for sale.
         deposit = DepositItemsTask(
@@ -13824,7 +13969,11 @@ class FarmCircuitTask(BotTask):
         tags.update(item.tag for item in self._recall_wands(client)[1:]
                     if wand_known_empty(client, item))
         groups: dict[str, list[Item]] = {}
+        # Sacks she carries to place (_sack_due) are not sold as duplicates.
+        sacks = {item.tag for item in storage.sack_stock(client.state.inventory)}
         for item in client.state.inventory:
+            if item.tag in sacks:
+                continue
             if (item.item_type == c.TYPE_CONTAINER and policy.identified(item) and
                     storage.bag_factor(item) is None and
                     not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID | c.ITEM_MAGICAL |
@@ -13894,11 +14043,14 @@ class FarmCircuitTask(BotTask):
         kept_wand = recall[0].tag if recall else 0
         bag = storage.best_bag(state.inventory)
         kept_bag = bag.tag if bag is not None and storage.bag_wanted(state, carried=True) else 0
+        # Sacks she carries to place (_sack_due) are not stored themselves.
+        sacks = {item.tag for item in storage.sack_stock(state.inventory)}
         stored = []
         for item in state.inventory:
             name = item.name.casefold()
             unknown = not policy.identified(item)
             if (item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID) or
+                    item.tag in sacks or
                     item.tag in junk or item.tag in active or
                     item.tag in self._storage_refused or
                     item.tag in (kept_wand, kept_bag) or
@@ -16495,6 +16647,10 @@ class FarmCircuitTask(BotTask):
             done = self._storage.status in (TaskStatus.FAILED, TaskStatus.COMPLETE)
             if done and getattr(self._storage, "apartment_upgrade", None):
                 self._settle_apartment_upgrade(client, self._storage)
+                self._storage = None
+                return True
+            if done and getattr(self._storage, "sack_trip", None):
+                self._settle_sack_trip(client, self._storage)
                 self._storage = None
                 return True
             if done and isinstance(self._storage.task, PickUpFloorTask):
