@@ -640,6 +640,30 @@ consumables. The rest goes to her apartment chests, and some is sold:
   gold to help"): the owner may drop gold at her feet (operator assist).
   While depleted for the temple the note is not shown: the cure comes
   first, and only the cure's batch rule buys an identify-all.
+- **Cursed and damned gear** (owner request, 2026-12-08). Every temple
+  priest sells "remove curse" (3,000 copper: every cursed item in her
+  own inventory, not in a bag) and "remove damnation" (5,000: damned and
+  cursed ones). She buys one when the identified gear it frees is worth
+  its fee: freed, it would sell for more than the fee (the junk sale's
+  own choice of spare gear, priced at a fifth of its value: the
+  archetype's authored value by face plus what its "+N" adds, 88,300 for
+  any negative "+N", from the server's treasure code; rings and amulets
+  are never sold), or a piece would beat what she wears in its slot for
+  her active build. Damnation is judged by the damned items alone, with
+  its own fee; otherwise the cursed ones are judged for remove curse.
+  She pays only from money above her spending reserve (the depletion
+  cure, her errands' reserves, a pending identify-all), never on the
+  cure-funding farm, and goes before a storage visit would put the gear
+  away. The trip takes a strict route to the nearest priest it reaches
+  (ranked off the loop like temple food) and ends once the items are
+  free. A failed trip waits 30 minutes (2 without a strict route); a
+  paid one that freed nothing (the curse stronger than the priest's
+  spell, or nothing left) waits 6 hours, and those items are never paid
+  for again in this process. Stored cursed gear worth it by the same
+  rule (her index keeps one "cursed" flag for both, so the remove curse
+  fee is the bar) is taken out of the chest first; then the carried rule
+  decides, and the fetch waits a day. A permanently cursed item is
+  cursed again when she wears it.
 
 ## Fights by terrain
 
