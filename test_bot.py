@@ -18274,6 +18274,16 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(moved.apartment_path, NORMAL_APARTMENT)
         self.assertEqual(moved.navigation.destination_xy, (3, 3))
         self.assertEqual(moved.task.container_name, "weapon rack")
+        # Or out of the sack holding it, by its exact name.
+        client.state.apartment_sacks = [{"name": "weapons sack 1", "kind": "weapons",
+                                         "spot": [4, 2]}]
+        client.state.apartment_storage[0]["spot"] = [4, 2]
+        from_sack = circuit._uncurse_trip(client, "fetch")
+        self.assertEqual(from_sack.navigation.destination_xy, (4, 2))
+        self.assertEqual(from_sack.task.container_name, "weapons sack 1")
+        self.assertTrue(from_sack.task.exact)
+        client.state.apartment_sacks = []
+        client.state.apartment_storage[0]["spot"] = [3, 3]
         # A fetch planned for the old apartment is dropped on the next tick.
         client.state.owned_apartment = ""
         circuit._uncurse = moved
