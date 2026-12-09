@@ -457,7 +457,7 @@ class DashboardState:
                 service = next((
                     getattr(current, attr, None)
                     for attr in ("_bank_sync", "_cure", "_restoration",
-                                 "_resupply", "_storage", "_bed_binding",
+                                 "_uncurse", "_resupply", "_storage", "_bed_binding",
                                  "_selling", "_banking", "_ship_key",
                                  "_spell_purchase", "_recall_shopping",
                                  "_utility_shopping", "_shopping",
@@ -603,7 +603,7 @@ class DashboardState:
             active_service = next((
                 getattr(current, attr, None)
                 for attr in ("_bank_sync", "_cure", "_restoration",
-                             "_resupply", "_identification", "_storage",
+                             "_uncurse", "_resupply", "_identification", "_storage",
                              "_bed_binding", "_selling", "_banking",
                              "_ship_key", "_spell_purchase",
                              "_recall_shopping", "_utility_shopping",
