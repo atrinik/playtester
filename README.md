@@ -513,9 +513,14 @@ consumables. The rest goes to her apartment chests, and some is sold:
   before have none and are in the first chest), and a chest's visit
   replaces only its own rows. Each stored gear row names the sets it
   belongs to (`melee:weapon`, `caster:ring`), for a later build change.
-- **Chests.** The cheap apartment has two (`APARTMENT_CHESTS`): the 225 kg
-  chest at 1,3, then the 125 kg one by the bed at 4,3. Storage fills the
-  first one not known to be full; when one answers full she goes to the
+- **Containers.** Storage uses the apartment she owns
+  (`GameState.owned_apartment`, learned whenever she enters it; layouts
+  in `model.APARTMENT_LAYOUTS`). The cheap apartment has two chests: the
+  225 kg one at 1,3, then the 125 kg one by the bed at 4,3. The normal
+  apartment has five, about 1010 kg: the 350 kg chest at 1,5, the 250 kg
+  weapon rack at 3,3, the 225 kg chest at 5,1, the 140 kg bookcase at 3,2
+  and the 45 kg desk at 5,4. Storage fills the first one not known to be
+  full; when one answers full she goes to the
   next at once, and only when every chest is full does storage back off
   for 6 hours. A chest's full mark lasts as long as that backoff. A
   visit opens one chest and takes out only what that chest holds: a
@@ -524,6 +529,29 @@ consumables. The rest goes to her apartment chests, and some is sold:
   set (when it is not full), and a trip for something stored (an identify
   fetch, a build swap) goes to the chest whose rows hold the most of it.
   A dashboard or CLI chest visit indexes the chest she stands on.
+- **A bigger apartment.** Once every container of hers said full, or her
+  index fills 80% of them, she buys the next tier from Darlin in
+  Brynknot (the normal apartment, 25000), as a strict-safety trip. She
+  waits while anything waits to be identified (the owner's order:
+  identify, then a bigger apartment, then spells), and until her wallet,
+  by a known bank balance, pays the price on top of what her spell goal
+  never spends; meanwhile her spell goal, and the valuables she sells
+  for it, save for the apartment first. The server moves the old
+  apartment's loose items and its containers' contents to the new one's
+  entry square, loose, and a bed in the old apartment no longer respawns
+  her. So her index starts over and she puts the pile away: she picks up
+  what fits under 80% of her weight limit at the entry, stores that load
+  at once while she is still in the apartment, and repeats until the
+  square is empty (`apartment_restow`). A piece the server will not
+  move is passed over. After three pickups in a row, 10 minutes apart,
+  that took nothing (every piece left heavier than her room, or refused),
+  the rest stays on her apartment floor, safe but unindexed, and a
+  `restow-ended` action says so. An upgrade whose answer was lost is
+  settled the same way the first time she enters the new apartment, and
+  a storage, identify-fetch or cure-funding trip planned for the old one
+  is planned again.
+  The all-full mark (`apartment_full`) is kept in her memory until she
+  owns a bigger apartment. A failed upgrade waits an hour.
 - **Trips.** A storage trip leaves at once for a valuable, else once 8
   items wait or she carries 65% of her weight limit (where encumbrance
   slows her), at most once per 30 minutes. An item the chest refuses
@@ -649,12 +677,14 @@ consumables. The rest goes to her apartment chests, and some is sold:
   archetype's authored value by face plus what its "+N" adds, 88,300 for
   any negative "+N", from the server's treasure code; rings and amulets
   are never sold), or an examined piece would beat what she wears in its
-  slot for her active build, counting the better gear her chest holds
+  slot for her active build, counting the better gear her apartment holds
   (an unexamined piece counts by its sale alone: the scorer would take
   any piece for an empty slot). Damnation is judged by the damned items
   alone, with its own fee; otherwise the cursed ones are judged for
   remove curse. She pays only from money above her spending reserve
-  (the depletion cure, her errands' reserves, a pending identify-all),
+  (the depletion cure, her errands' reserves, a pending identify-all)
+  and the next apartment's price while she saves for it, never while she
+  is putting an upgrade's pile away,
   never on the cure-funding farm, and goes before a storage visit would
   put the gear away (no storage visit starts while the priest ranking
   runs). The trip takes a strict route to the nearest priest it reaches
@@ -667,7 +697,7 @@ consumables. The rest goes to her apartment chests, and some is sold:
   items, by name, are never paid for again, carried or stored. Stored
   cursed gear worth it by the same rule (her index keeps one "cursed"
   flag for both, so the remove curse fee is the bar) is taken out of the
-  chest first; then the carried rule decides, the fetch waits a day, and
+  container holding it first; then the carried rule decides, the fetch waits a day, and
   what came out that she does not free (damned gear short of the
   damnation fee, say) is never fetched again. Both name lists are kept
   in memory only, so a restart may pay or fetch once more. A permanently
@@ -1224,8 +1254,8 @@ recall there quarantines the spot.
 Before farming a circuit, autoplay moves the character's savebed (the "bed to
 reality" a death respawns at) to the usable bed with the shortest walk to the
 circuit's maps, when that saves at least 20 tiles over the current one. Inn
-and tavern beds work for anyone; apartment and house beds only in the starter
-apartment. The walk is estimated along the world graph's route from the bed,
+and tavern beds work for anyone; apartment and house beds only in the
+apartment she owns. The walk is estimated along the world graph's route from the bed,
 and the search spreads its routes over ticks so it never stalls combat. A bed
 that cannot be reached or applied is skipped for the next-nearest one. The
 dashboard's Farming tab shows where she respawns.

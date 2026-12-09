@@ -22,7 +22,8 @@ from . import builds
 from . import constants as c
 from .access_codes import normalize_access_code
 from .farm_analyzer import DEFAULT_OBJECTIVE, OBJECTIVES
-from .model import (STARTER_APARTMENT, STARTER_APARTMENT_BED, Character, GameState,
+from .model import (APARTMENT_LAYOUTS, STARTER_APARTMENT, STARTER_APARTMENT_BED,
+                    Character, GameState,
                     InterfaceState, Item, MapObject, MapState, PartyVitals,
                     TileAnimation)
 from .alerts import ProgressWatch
@@ -724,6 +725,11 @@ class AtrinikClient:
                 if isinstance(apartment, str) and isinstance(back, list) and len(back) == 3
                 and isinstance(back[0], str) and all(isinstance(v, int) for v in back[1:])
             }
+            owned = record.get("owned_apartment")
+            self.state.owned_apartment = (
+                owned if owned in APARTMENT_LAYOUTS else STARTER_APARTMENT)
+            self.state.apartment_restow = bool(record.get("apartment_restow", False))
+            self.state.apartment_full = bool(record.get("apartment_full", False))
             adaptations = record.get("farm_adaptations", {})
             self.state.farm_adaptations = {
                 str(key): dict(value) for key, value in adaptations.items()
@@ -802,6 +808,9 @@ class AtrinikClient:
             self.state.savebed_map = ""
             self.state.savebed_xy = None
             self.state.apartment_returns = {}
+            self.state.owned_apartment = STARTER_APARTMENT
+            self.state.apartment_restow = False
+            self.state.apartment_full = False
             self.state.farm_objective = DEFAULT_OBJECTIVE
             self.state.build_choices = {}
             self.state.spell_samples = {}
@@ -1330,7 +1339,7 @@ class AtrinikClient:
         """Persist where the server now respawns the character."""
         self.state.savebed_map = path
         self.state.savebed_xy = (int(x), int(y))
-        self.state.apartment_bed_bound = path == STARTER_APARTMENT
+        self.state.apartment_bed_bound = path == self.state.owned_apartment
         character = self.state.player_name or self.config.character
         if not character:
             return
@@ -1339,8 +1348,65 @@ class AtrinikClient:
         record["apartment_bed_bound"] = self.state.apartment_bed_bound
         self._persist_character_memory()
 
+    def forget_savebed(self) -> None:
+        """The server moved her respawn somewhere unknown: an apartment
+        upgrade sends a bed in the old apartment to the emergency map
+        (server main.c swap_apartments)."""
+        self.state.savebed_map = ""
+        self.state.savebed_xy = None
+        self.state.apartment_bed_bound = False
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        record = self._runtime_memory.setdefault(character, {})
+        record.pop("savebed", None)
+        record["apartment_bed_bound"] = False
+        self._persist_character_memory()
+
+    def set_owned_apartment(self, path: str, *, restow: bool | None = None) -> None:
+        """Persist which apartment she owns and whether an upgrade's
+        loose items still wait at its entry."""
+        if path not in APARTMENT_LAYOUTS:
+            return
+        self.state.owned_apartment = path
+        if restow is not None:
+            self.state.apartment_restow = bool(restow)
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        record = self._runtime_memory.setdefault(character, {})
+        record["owned_apartment"] = path
+        record["apartment_restow"] = self.state.apartment_restow
+        self._persist_character_memory()
+
+    def set_apartment_full(self, full: bool = True) -> None:
+        """Persist that every container of her apartment said full."""
+        if self.state.apartment_full == bool(full):
+            return
+        self.state.apartment_full = bool(full)
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})[
+            "apartment_full"] = self.state.apartment_full
+        self._persist_character_memory()
+
+    def move_into_apartment(self, path: str) -> None:
+        """She now owns ``path``, bigger than the apartment on record: the
+        server moved everything the old one held, loose, to the new one's
+        entry, and a bed in the old one no longer respawns her (server
+        main.c swap_apartments). Her index starts over and the pile waits
+        to be put away."""
+        old = self.state.owned_apartment
+        self.set_owned_apartment(path, restow=True)
+        self.set_apartment_full(False)
+        self.set_apartment_storage([])
+        if self.state.savebed_map == old:
+            self.forget_savebed()
+
     def _observe_map_change(self, old_path: str, m: MapState) -> None:
-        """Learn where leaving an apartment put the character.
+        """Learn where leaving an apartment put the character, and which
+        apartment she owns: the teleporter only ever takes her to her own.
 
         The server returns to the per-player entrance recorded at runtime, so
         the authored graph's static apartment exits are only placeholders.
@@ -1348,6 +1414,17 @@ class AtrinikClient:
         if m.path and old_path != m.path:
             self.map_arrivals.append((time.time(), m.path))
             del self.map_arrivals[:-100]
+        if (m.path and m.path != old_path and m.path in APARTMENT_LAYOUTS and
+                m.path != self.state.owned_apartment):
+            tiers = list(APARTMENT_LAYOUTS)
+            owned = self.state.owned_apartment
+            if owned in tiers and tiers.index(m.path) > tiers.index(owned):
+                # An upgrade whose purchase was never confirmed (a lost
+                # answer, a dropped connection): settle it as the purchase
+                # would have.
+                self.move_into_apartment(m.path)
+            else:
+                self.set_owned_apartment(m.path)
         if (old_path and old_path != m.path and "/apartments/" in old_path and
                 "/apartments/" not in m.path and not self._recently_moved_by_force()):
             self.set_apartment_return(old_path, m.path, m.world_x, m.world_y)

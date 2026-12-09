@@ -12911,6 +12911,146 @@ class RetrieveItemsTask(BotTask):
                 client.state.player_tag, item.tag, item.quantity)
 
 
+class PickUpFloorTask(BotTask):
+    """Pick up the loose items on the square she stands on, up to a share
+    of her weight limit: after an apartment upgrade the server leaves
+    everything the old apartment held in one pile at the new one's entry
+    (server main.c swap_apartments). ``moved`` is what she took, ``empty``
+    that the square holds nothing left; a piece whose move the server does
+    not carry out is passed over (``stuck``), not retried."""
+
+    MOVE_CONFIRM_SECONDS = 5.0
+    # The square's items arrive after she steps on it; an empty square is
+    # believed only after this long (a lagging packet must not end a
+    # restow with the pile still there).
+    SETTLE_SECONDS = 3.0
+
+    def __init__(self, max_weight_ratio: float):
+        super().__init__("pick-up-floor")
+        self.max_weight_ratio = max_weight_ratio
+        self.empty = False
+        self.stuck: set[int] = set()
+        self._sent_at: dict[int, float] = {}
+        self._arrived_at = 0.0
+
+    @property
+    def moved(self) -> set[int]:
+        """The pieces she sent for that left the square."""
+        return set(self._sent_at) - self.stuck
+
+    async def tick(self, client: AtrinikClient) -> None:
+        now = time.monotonic()
+        if self.status == TaskStatus.READY:
+            await self.start(client)
+            self._arrived_at = now
+        if now - self._arrived_at < self.SETTLE_SECONDS:
+            return
+        # Ground items carry no type; a weighed, paid, unlocked item is loot.
+        pile = [item for item in client.state.ground
+                if float(item.weight or 0) > 0 and
+                not item.flags & (c.ITEM_UNPAID | c.ITEM_LOCKED)]
+        waiting = False
+        for item in pile:
+            sent = self._sent_at.get(item.tag)
+            if sent is not None and item.tag not in self.stuck:
+                if now - sent > self.MOVE_CONFIRM_SECONDS:
+                    # The server would not let her take it (too heavy, say).
+                    self.stuck.add(item.tag)
+                else:
+                    waiting = True
+        if waiting:
+            return
+        left = [item for item in pile if item.tag not in self.stuck]
+        if not left:
+            self.empty = not pile
+            self.complete()
+            return
+        limit = float(client.state.stats.get("weight_limit", 0) or 0)
+        room = limit * self.max_weight_ratio - sum(
+            item.weight * item.quantity for item in client.state.inventory)
+        fresh = []
+        for item in sorted(left, key=lambda item: item.weight * item.quantity):
+            if item.tag in self._sent_at:
+                continue
+            weight = item.weight * item.quantity
+            if weight <= room:
+                fresh.append(item)
+                room -= weight
+        if not fresh:
+            self.complete()
+            return
+        for item in fresh[:5]:
+            self._sent_at[item.tag] = now
+            await client.move_item(client.state.player_tag, item.tag, item.quantity)
+
+
+class ApartmentUpgradeTask(BotTask):
+    """Buy the next apartment tier from the apartment seller (Darlin in
+    Brynknot, python/generic/apartment_seller.py): ``buy2 <tier>`` pays the
+    price and swaps her apartment, moving everything it held."""
+
+    BOUGHT = "you're now the proud owner of the"
+    OWNED = "it seems you already own the"
+    NO_MONEY = "you don't have enough money"
+
+    def __init__(self, seller: str, tier: str, price: int):
+        super().__init__(f"apartment-upgrade:{tier}")
+        self.seller = seller
+        self.tier = tier
+        self.price = max(0, int(price))
+        self._sent_at = 0.0
+        self._feedback_start = 0
+
+    @staticmethod
+    def _forget_bank(client: AtrinikClient) -> None:
+        """send_purchase reserved the bank-funded share as spent; when the
+        purchase did not (or may not have) take it, the next budgeted
+        purchase reads the bank's real balance first."""
+        forget = getattr(client, "forget_bank_balance", None)
+        if forget is not None:
+            forget()
+
+    async def tick(self, client: AtrinikClient) -> None:
+        if self.status == TaskStatus.READY:
+            await self.start(client)
+            self._feedback_start = client.state.message_count
+        feedback = "\n".join(
+            entry[3].casefold() for entry in
+            client.state.messages_since(self._feedback_start) if len(entry) > 3)
+        if client.state.interface is not None:
+            feedback += "\n" + client.state.interface.text.casefold()
+        if self._sent_at:
+            if self.BOUGHT in feedback:
+                self.complete()
+            elif self.OWNED in feedback:
+                # Nothing was paid: the reserved bank funds are not spent.
+                self._forget_bank(client)
+                self.complete()
+            elif self.NO_MONEY in feedback:
+                self._forget_bank(client)
+                self.fail(f"cannot afford the {self.tier} apartment costing "
+                          f"{format_money(self.price)}")
+            elif time.monotonic() - self._sent_at > 8.0:
+                # Paid or not, unknown: the bank's real balance is read again.
+                self._forget_bank(client)
+                self.fail(f"{self.seller} did not answer the {self.tier} "
+                          "apartment purchase")
+            return
+        wallet = BuyShopUpgradeTask.wallet_value(client)
+        if wallet < self.price:
+            self.fail(f"the {self.tier} apartment costs {format_money(self.price)}, "
+                      f"wallet {format_money(wallet)}")
+            return
+        client.state.interface = None
+        await BuyShopUpgradeTask.send_purchase(
+            client, self.price, lambda: client.talk(f"buy2 {self.tier}", self.seller))
+        self._sent_at = time.monotonic()
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("apartment-upgrade",
+                     f"{self.tier} from {self.seller} cost={format_money(self.price)}")
+
+
 class BindSavebedTask(BotTask):
     """Apply an underfoot savebed and verify server confirmation."""
 
@@ -12945,7 +13085,8 @@ class BindSavebedTask(BotTask):
                 else:
                     client.state.savebed_map = m.path
                     client.state.savebed_xy = (m.world_x, m.world_y)
-                    client.state.apartment_bed_bound = m.path == STARTER_APARTMENT
+                    client.state.apartment_bed_bound = m.path == getattr(
+                        client.state, "owned_apartment", STARTER_APARTMENT)
                 self.complete()
                 return
         self.message_index = client.state.message_count
