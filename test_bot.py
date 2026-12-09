@@ -18298,6 +18298,45 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         now[0] += FarmCircuitTask.UNCURSE_FETCH_RETRY_SECONDS
         self.assertEqual(circuit._uncurse_due(client), "")
 
+    def test_a_fetch_the_carried_rule_frees_later_or_with_damnation_stays_fetchable(self):
+        from . import storage
+
+        def fetched(client, circuit, *items):
+            fetch = circuit._new_uncurse_fetch(client)
+            client.state.apartment_storage = []
+            for item in items:
+                client.state.place_item(item, 7)
+            fetch.task.retrieved = {item.tag for item in items}
+            fetch.status = TaskStatus.COMPLETE
+            circuit._uncurse = fetch
+            circuit._settle_uncurse(client, fetch)
+
+        # Damned and worth the damnation fee, but her spare money (above
+        # her reserve) is between the two fees: not affordable yet, so it
+        # stays fetchable once the fetch's day is up.
+        sword = self._cursed(50, "long sword -2", c.ITEM_DAMNED)
+        client = self._cursed_gear_client()
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        client.state.bank_balance = circuit._spending_reserve(client) + 4_000
+        client.state.apartment_storage = [storage.entry(sword)]
+        self.assertEqual(circuit._uncurse_due(client), "fetch")
+        fetched(client, circuit, sword)
+        self.assertEqual(circuit._uncurse_plan(client)[0], "remove damnation")
+        self.assertEqual(circuit._uncurse_due(client), "")
+        self.assertEqual(client.uncurse_unfetched, set())
+        # A cursed piece fetched along with a damned one remove damnation
+        # pays for is freed with it, so it is not recorded either.
+        damned = self._cursed(51, "long sword -2", c.ITEM_DAMNED)
+        cursed = self._cursed(52, "long sword -1")
+        client = self._cursed_gear_client()
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        client.state.apartment_storage = [storage.entry(damned), storage.entry(cursed)]
+        self.assertEqual(circuit._uncurse_due(client), "fetch")
+        fetched(client, circuit, damned, cursed)
+        service, _, tags, _ = circuit._uncurse_plan(client)
+        self.assertEqual((service, tags), ("remove damnation", frozenset({51})))
+        self.assertEqual(client.uncurse_unfetched, set())
+
     def test_the_running_service_tick_settles_a_curse_removal(self):
         class Done:
             status = TaskStatus.FAILED

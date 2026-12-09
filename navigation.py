@@ -14349,12 +14349,18 @@ class FarmCircuitTask(BotTask):
                 self._strict_trip_refused(client, "cursed gear fetch", trip.error)
             else:
                 self._uncurse_fetch_retry_at = now + self.UNCURSE_FETCH_RETRY_SECONDS
-                # What came out that the carried rule will not free now
-                # (damned gear judged at the curse fee's bar, say) is never
-                # fetched again.
+                # What came out that the carried rule does not judge worth
+                # its real fee (damned gear judged at the curse fee's bar,
+                # say) is never fetched again. A plan she cannot pay yet
+                # still frees it: the fetch only waits its day. Remove
+                # damnation frees the cursed gear with the damned.
                 plan = self._uncurse_plan(client)
-                freed = (plan[2] if plan is not None and
-                         plan[1] <= self._uncurse_spare(client) else frozenset())
+                if plan is None:
+                    freed: frozenset[int] = frozenset()
+                elif plan[0] == "remove damnation":
+                    freed = frozenset(item.tag for item in self._cursed_gear(client))
+                else:
+                    freed = plan[2]
                 retrieved = getattr(trip.task, "retrieved", set())
                 self._uncurse_unfetched(client).update(
                     item.name for item in client.state.inventory
