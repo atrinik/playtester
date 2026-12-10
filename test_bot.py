@@ -25772,7 +25772,9 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         farm = circuit.child.task
         # Her defence killed something: a suspected corpse is loot, not a
         # fight, so the verdict's search still runs and she moves on.
-        farm._suspected_corpse_tiles = {(client.state.map.path, 20, 7): 1.0}
+        m = client.state.map
+        farm._suspected_corpse_tiles = {
+            (m.path, m.world_x + 1, m.world_y): (1.0, 0)}
         self.assertTrue(circuit._busy_finishing_fight_or_loot(client, farm))
         navigation._reach_search_after[0] = 0.0
         self.assertTrue(circuit._upgrade_progression(client, farm))
