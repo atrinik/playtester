@@ -49272,26 +49272,20 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.tick(client, task)
         self.assertEqual(client.swings, [100])
         self.assertEqual(self.casts(client), [])
-        self.assertNotIn("caster-no-shot-unreachable", self.actions(client))
 
-        # The engagement over, the same kobold met again is cast at again.
+        # The engagement over, the same kobold met again is cast at again:
+        # released,
         task.release_engagement(100)
         task.remember_engagement(client, 9, 8, 100)
         self.assertFalse(task.no_shot_melee(client))
         self.assertTrue(task.spell_only_training(client))
-
-        # Walled in: no shot and no way to it. After CASTER_STALL_SECONDS
-        # without it beside her she gives it up as unreachable.
-        client, task = engaged(walled=True)
+        # or engaged with another creature in between.
+        task._no_shot_melee_id = 100
         self.assertTrue(task.no_shot_melee(client))
-        task._no_shot_melee_reach_at -= task.CASTER_STALL_SECONDS
-        self.wait(client, task)
-        self.tick(client, task)
-        self.assertIn("caster-no-shot-unreachable", self.actions(client))
-        self.assertTrue(task.target_temporarily_unreachable(100))
-        self.assertIsNone(task._engaged_target)
+        task.remember_engagement(client, 9, 8, 101)
         self.assertFalse(task.no_shot_melee(client))
-        self.assertFalse(client.server_combat)
+        task.remember_engagement(client, 9, 8, 100)
+        self.assertFalse(task.no_shot_melee(client))
 
         # Without a weapon she holds, combat off, as before.
         client, task = engaged(walled=True, weapon=False)

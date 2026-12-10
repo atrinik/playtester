@@ -3938,10 +3938,8 @@ class FarmTask(BotTask):
         self._futile_lines: set[tuple] = set()
         self._caster_stall: tuple[int, float] | None = None
         # The target she fights with her weapon because her spell found no
-        # shot at it within two tiles (caster_stalled, no_shot_melee), and
-        # when it was last beside her (or the latch began).
+        # shot at it within two tiles (caster_stalled, no_shot_melee).
         self._no_shot_melee_id = 0
-        self._no_shot_melee_reach_at = 0.0
         self._safe_position_history: list[tuple[str, int, int, float]] = []
         self._invisible_escape_direction = 0
         self._invisible_finish_target = 0
@@ -5169,16 +5167,12 @@ class FarmTask(BotTask):
         if self.fielded_caster:
             # Refresh the latch (off the farm map nothing else may have).
             self.spell_only_training(client)
-        if self._caster_dry:
+        if self._caster_dry or self.no_shot_melee(client):
             # A fielded caster latched dry fights this fight with her weapon:
-            # no finisher cast, kite or neutral buffer turns combat off.
+            # no finisher cast, kite or neutral buffer turns combat off. So
+            # does one whose spell had no shot at a target within two tiles
+            # (caster_stalled).
             return False
-        if self.no_shot_melee(client):
-            # So does one whose spell had no shot at a target within two
-            # tiles (caster_stalled), unless she cannot reach it either.
-            m = client.state.map
-            distance = max(abs(x - m.width // 2), abs(y - m.height // 2))
-            return await self.no_shot_melee_unreachable(client, obj, distance)
         hp = int(client.state.stats.get("hp", 0) or 0)
         maxhp = max(1, int(client.state.stats.get("maxhp", 1) or 1))
         pending_for_target = bool(
@@ -5706,10 +5700,10 @@ class FarmTask(BotTask):
         step to a square with a shot and no damage dealt, until the quest
         trip's time limit. Now a fielded caster wielding a weapon fights it
         with the weapon by the ordinary melee rules (no_shot_melee) for the
-        rest of that engagement, as she does out of mana; if she cannot
-        reach it either she gives it up (no_shot_melee_unreachable).
-        Spell-only training that is not a fielded build, or one without a
-        weapon, holds as before.
+        rest of that engagement, as she does out of mana. Spell-only
+        training that is not a fielded build, or one without a weapon,
+        holds as before; so does a target she can neither shoot nor reach
+        (the farm's and trip's own time limits end that).
         """
         now = time.monotonic()
         if self._caster_stall is None or self._caster_stall[0] != obj.target_id:
@@ -5722,7 +5716,6 @@ class FarmTask(BotTask):
                 return False
             self._caster_stall = None
             self._no_shot_melee_id = obj.target_id
-            self._no_shot_melee_reach_at = now
             self._last_action = now
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
@@ -5758,33 +5751,6 @@ class FarmTask(BotTask):
         if self._no_shot_melee_id and engaged != self._no_shot_melee_id:
             self._no_shot_melee_id = 0
         return bool(self._no_shot_melee_id) and self._wields_weapon(client)
-
-    async def no_shot_melee_unreachable(self, client: AtrinikClient, obj,
-                                        distance: int) -> bool:
-        """Give up a no_shot_melee target she has not had beside her for
-        CASTER_STALL_SECONDS: no shot and no way to it either. It is
-        treated as unreachable for UNREACHABLE_TARGET_COOLDOWN_SECONDS
-        (hidden from targets and threats, as an unreachable lure is), the
-        engagement is released and combat goes off; True when it did."""
-        now = time.monotonic()
-        if distance <= 1:
-            self._no_shot_melee_reach_at = now
-            return False
-        if now - self._no_shot_melee_reach_at < self.CASTER_STALL_SECONDS:
-            return False
-        target_id = obj.target_id
-        self._no_shot_melee_id = 0
-        self._unreachable_targets[target_id] = (
-            now + self.UNREACHABLE_TARGET_COOLDOWN_SECONDS)
-        self.release_engagement(target_id)
-        await client.clear_actions()
-        await client.set_combat(False)
-        self._last_action = now
-        recorder = getattr(client, "record_action", None)
-        if recorder is not None:
-            recorder("caster-no-shot-unreachable",
-                     f"target={target_id} distance={distance}")
-        return True
 
     async def spell_kite(self, client: AtrinikClient, x: int, y: int,
                          obj, spell: Item, spells_only: bool) -> bool:

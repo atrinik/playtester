@@ -145,7 +145,9 @@ nearly unchanged. Live, Wizardry XP did not move for hours.
   threat within reach after safety, or keeps its distance. A retreat step no
   longer swings at the engaged target. Melee remains only as survival: the
   cornered-retreat breakout, the pursued stand when she cannot cast (see
-  "Caster kiting" below), travel defence against an
+  "Caster kiting" below), a fielded caster's fight out of mana or with no
+  shot at a target within 2 tiles (her weapon, by the ordinary rules),
+  travel defence against an
   adjacent attacker she cannot cast at or step away from, and transit maps'
   last-resort fight when cornered. Accepted limit: that travel-defence
   check reads any recent hit, so an unseen or distant attacker can make her
@@ -472,14 +474,14 @@ instead ([Firestorm pack tactics](#firestorm-pack-tactics-2026-12-06)).
   at once. After the same 10 s without a shot, a fielded caster wielding a
   weapon fights it with the weapon by the ordinary melee rules for the rest
   of that engagement (`no_shot_melee`, recorded as `caster-no-shot-melee`),
-  as she does out of mana. If it has not been beside her within another
-  10 s (no shot and no way to it), she gives it up as unreachable for five
-  minutes (`caster-no-shot-unreachable`), as an unreachable lure is. The
-  engagement over, the same creature is cast at again. Without a weapon, or
-  in spell-only training outside a fielded build, she holds as before. Any
-  cast restarts the 10 s no-shot clock. Live on 2026-12-10 she stood two
-  tiles from a quest's stone giant for 65 minutes, her cone blocked and
-  combat off, until the quest trip's time limit.
+  as she does out of mana. The engagement over (released, abandoned, killed,
+  or another creature engaged), the same creature is cast at again. Without
+  a weapon, or in spell-only training outside a fielded build, she holds as
+  before, and so she does against a target she can neither shoot nor reach:
+  the farm's and trip's own time limits end that. Any cast restarts the
+  10 s no-shot clock. Live on 2026-12-10 she stood two tiles from a quest's
+  stone giant in an open room for 65 minutes, her cone blocked and combat
+  off, until the quest trip's time limit.
 - Steps respect the authored walkability, steps already found blocked, and
   occupied tiles. Separation from other hostiles wins, then a clear shot,
   then range, then the pull anchor.
