@@ -49239,6 +49239,12 @@ class FirestormPackTacticsTests(unittest.TestCase):
             self.assertIsNone(task.finisher_cone_shot(client, 10, 8, 100))
             self.tick(client, task)
             self.assertIn("spell-line-blocked", self.actions(client))
+            # Short of CASTER_STALL_SECONDS without a shot she holds.
+            task._caster_stall = (
+                100, time.monotonic() - task.CASTER_STALL_SECONDS + 1)
+            self.wait(client, task)
+            self.tick(client, task)
+            self.assertNotIn("caster-no-shot-melee", self.actions(client))
             task._caster_stall = (
                 100, time.monotonic() - task.CASTER_STALL_SECONDS)
             self.wait(client, task)
@@ -49272,6 +49278,11 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.tick(client, task)
         self.assertEqual(client.swings, [100])
         self.assertEqual(self.casts(client), [])
+        # Within the finisher's window too, the fight stays her weapon's.
+        kobold.target_hp = 5
+        self.assertFalse(asyncio.run(
+            task.training_finisher(client, 9, 8, kobold)))
+        self.assertEqual(client.fired, [])
 
         # The engagement over, the same kobold met again is cast at again:
         # released,
