@@ -140,7 +140,10 @@ nearly unchanged. Live, Wizardry XP did not move for hours.
   regenerates, rather than let a melee finish hand Slash its share.
 - **Never melee a training target.** Whenever the spell cannot be cast
   (hurt below the heal threshold, line blocked), the farm loop keeps her
-  distance with combat off; safety and retreat handle her health. Pulls use
+  distance with combat off; safety and retreat handle her health. A fielded
+  caster is the exception below: out of mana, or with no shot at a target
+  within 2 tiles for 10 s, she fights it with her weapon by the ordinary
+  rules. Pulls use
   the spell, never a launcher. On the farm's map, travel defence casts at a
   threat within reach after safety, or keeps its distance. A retreat step no
   longer swings at the engaged target. Melee remains only as survival: the
@@ -468,6 +471,19 @@ instead ([Firestorm pack tactics](#firestorm-pack-tactics-2026-12-06)).
 - After `CASTER_STALL_SECONDS` (10 s) without a shot she sets the target
   aside with the pull set-aside: hidden from target choice, still a threat,
   and released as soon as it comes within 2 tiles.
+- A target within 2 tiles cannot be set aside that way: it would be released
+  at once. After the same 10 s without a shot, a fielded caster wielding a
+  weapon fights it with the weapon by the ordinary melee rules for the rest
+  of that engagement (`no_shot_melee`, recorded as `caster-no-shot-melee`),
+  as she does out of mana. The engagement over (released, abandoned, killed,
+  or another creature engaged), the same creature is cast at again. Without
+  a weapon, or in spell-only training outside a fielded build, she holds as
+  before. Against a target she can neither shoot nor reach, with a weapon,
+  she stays latched and stands there with combat on; the farm's and trip's
+  own time limits end that, as they did before. Any cast restarts the
+  10 s no-shot clock. Live on 2026-12-10 she stood two tiles from a quest's
+  stone giant in an open room for 65 minutes, her cone blocked and combat
+  off, until the quest trip's time limit.
 - Steps respect the authored walkability, steps already found blocked, and
   occupied tiles. Separation from other hostiles wins, then a clear shot,
   then range, then the pull anchor.

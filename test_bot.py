@@ -49210,6 +49210,117 @@ class FirestormPackTacticsTests(unittest.TestCase):
         dx, dy = c.DIRECTION_DELTAS[client.direct_moves[-1][0]]
         self.assertEqual(max(abs(6 - dx), abs(dy)), 5)
 
+    def test_with_no_shot_two_tiles_off_she_fights_with_her_weapon(self):
+        # Live, 2026-12-10: two tiles from a quest's stone giant in an open
+        # room, with no cone shot at it and so no step to one, she stood
+        # with combat off for 65 minutes and dealt no damage. A set-aside
+        # within two tiles is released at once, so after
+        # CASTER_STALL_SECONDS a fielded caster with a weapon fights that
+        # target with the weapon instead.
+        def engaged(*, walled=False, weapon=True, fielded=True):
+            client, task = self.farm((10, 8), fielded=fielded)
+            if walled:
+                # A wall between her and the kobold, and on every other
+                # side: no shot, no step, no way to it.
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        if dx or dy:
+                            task.map_node.blocked.add((20 + dx, 20 + dy))
+            else:
+                # Open ground, but nothing her cone can hurt it with (as an
+                # immunity, or a futile line, makes every square useless).
+                task._cone_futile_ids[100] = time.monotonic() + 3600
+            if weapon:
+                sword = Item(60, item_type=c.TYPE_WEAPON, name="long sword",
+                             flags=c.ITEM_APPLIED)
+                client.state.items[60] = sword
+                client.state.equipment[c.EQUIP_WEAPON] = 60
+            task.remember_engagement(client, 10, 8, 100)
+            self.assertIsNone(task.finisher_cone_shot(client, 10, 8, 100))
+            self.tick(client, task)
+            self.assertIn("spell-line-blocked", self.actions(client))
+            # Short of CASTER_STALL_SECONDS without a shot she holds.
+            task._caster_stall = (
+                100, time.monotonic() - task.CASTER_STALL_SECONDS + 1)
+            self.wait(client, task)
+            self.tick(client, task)
+            self.assertNotIn("caster-no-shot-melee", self.actions(client))
+            task._caster_stall = (
+                100, time.monotonic() - task.CASTER_STALL_SECONDS)
+            self.wait(client, task)
+            self.tick(client, task)
+            return client, task
+
+        # Open ground: she latches once, stops casting and goes at it with
+        # combat on, which the cone guard no longer turns off.
+        client, task = engaged()
+        self.assertEqual(self.casts(client), [])
+        self.assertEqual(
+            self.actions(client).count("caster-no-shot-melee"), 1)
+        self.assertTrue(task.no_shot_melee(client))
+        self.assertFalse(task.spell_only_training(client))
+        self.assertIsNone(task.cone_caster_spell(client))
+        # The melee cycle first lets it close the gap (MELEE_GAP_TIMEOUT);
+        # it does not, so she steps toward it.
+        for _ in range(2):
+            self.wait(client, task)
+            task._kite_gap_since -= task.MELEE_GAP_TIMEOUT
+            self.tick(client, task)
+        self.assertTrue(client.server_combat)
+        self.assertEqual(client.state.target_id, 100)
+        dx, _ = c.DIRECTION_DELTAS[client.direct_moves[-1][0]]
+        self.assertEqual(dx, 1)
+        # Beside her, her server tick swings at it.
+        kobold = client.state.map.tile(10, 8).objects.pop(3)
+        client.state.map.tile(9, 8).objects[3] = kobold
+        task.remember_engagement(client, 9, 8, 100)
+        self.wait(client, task, seconds=4)
+        self.tick(client, task)
+        self.assertEqual(client.swings, [100])
+        self.assertEqual(self.casts(client), [])
+        # Within the finisher's window too, the fight stays her weapon's.
+        kobold.target_hp = 5
+        self.assertFalse(asyncio.run(
+            task.training_finisher(client, 9, 8, kobold)))
+        self.assertEqual(client.fired, [])
+
+        # The engagement over, the same kobold met again is cast at again:
+        # released,
+        task.release_engagement(100)
+        task.remember_engagement(client, 9, 8, 100)
+        self.assertFalse(task.no_shot_melee(client))
+        self.assertTrue(task.spell_only_training(client))
+        # or engaged with another creature in between.
+        task._no_shot_melee_id = 100
+        self.assertTrue(task.no_shot_melee(client))
+        task.remember_engagement(client, 9, 8, 101)
+        self.assertFalse(task.no_shot_melee(client))
+        task.remember_engagement(client, 9, 8, 100)
+        self.assertFalse(task.no_shot_melee(client))
+
+        # Without a weapon she holds, combat off, as before.
+        client, task = engaged(walled=True, weapon=False)
+        self.assertNotIn("caster-no-shot-melee", self.actions(client))
+        self.assertFalse(task.no_shot_melee(client))
+        self.assertNotIn(True, client.combat)
+        # So does spell-only training outside a fielded build, which never
+        # melees a training target.
+        client, task = self.farm((10, 8), fielded=False)
+        client.state.items[60] = Item(
+            60, item_type=c.TYPE_WEAPON, name="long sword",
+            flags=c.ITEM_APPLIED)
+        client.state.equipment[c.EQUIP_WEAPON] = 60
+        target = client.state.map.tile(10, 8).objects[3]
+        task.remember_engagement(client, 10, 8, 100)
+        task._caster_stall = (
+            100, time.monotonic() - task.CASTER_STALL_SECONDS)
+        self.assertFalse(asyncio.run(task.caster_stalled(client, target, 2)))
+        self.assertFalse(task.no_shot_melee(client))
+        # Any cast at all is a shot: the no-shot clock starts over.
+        task._caster_stall = (100, 0.0)
+        task.commit_offensive_spell(client, task.combat_spell_item(client))
+        self.assertIsNone(task._caster_stall)
+
     def test_above_the_flee_line_she_casts_rather_than_top_up(self):
         def fired(hp, *kobolds):
             client, task = self.farm(*kobolds, hp=hp)

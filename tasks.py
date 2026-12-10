@@ -3937,6 +3937,9 @@ class FarmTask(BotTask):
         self._futile_counts: dict[tuple, int] = {}
         self._futile_lines: set[tuple] = set()
         self._caster_stall: tuple[int, float] | None = None
+        # The target she fights with her weapon because her spell found no
+        # shot at it within two tiles (caster_stalled, no_shot_melee).
+        self._no_shot_melee_id = 0
         self._safe_position_history: list[tuple[str, int, int, float]] = []
         self._invisible_escape_direction = 0
         self._invisible_finish_target = 0
@@ -4855,6 +4858,8 @@ class FarmTask(BotTask):
         self._spell_budget_observed_sp = int(
             client.state.stats.get("sp", 0) or 0)
         self._last_offensive_commit_at = time.monotonic()
+        # A cast is a shot: the no-shot clock (caster_stalled) starts over.
+        self._caster_stall = None
         # Wall-clock like message stamps: the analyzer attributes hit text
         # shortly after one of these to the spell (FarmAnalyzer.observe_spells).
         casts = getattr(client, "offensive_casts", None)
@@ -4907,6 +4912,10 @@ class FarmTask(BotTask):
         if not ("wizardry" in self.combat_skill and
                 self.training_active(client)):
             self._caster_dry = False
+            return False
+        if self.no_shot_melee(client):
+            # No shot at the target beside her (caster_stalled): this fight
+            # is her weapon's, by the ordinary melee rules.
             return False
         # A bar too small for one cast beyond the healing reserve can never
         # cast: then the weapon trains (the profile ranks it that way too).
@@ -5114,8 +5123,9 @@ class FarmTask(BotTask):
         if self.fielded_caster:
             # Refresh the latch (off the farm map nothing else may have).
             self.spell_only_training(client)
-        if self._caster_dry:
-            # Latched dry: this fight is her weapon's.
+        if self._caster_dry or self.no_shot_melee(client):
+            # Latched dry, or no shot at the target beside her: this fight
+            # is her weapon's.
             return None
         if self.neutral_targets:
             # Dense passive farms are safe only while exactly one creature has
@@ -5157,9 +5167,11 @@ class FarmTask(BotTask):
         if self.fielded_caster:
             # Refresh the latch (off the farm map nothing else may have).
             self.spell_only_training(client)
-        if self._caster_dry:
+        if self._caster_dry or self.no_shot_melee(client):
             # A fielded caster latched dry fights this fight with her weapon:
-            # no finisher cast, kite or neutral buffer turns combat off.
+            # no finisher cast, kite or neutral buffer turns combat off. So
+            # does one whose spell had no shot at a target within two tiles
+            # (caster_stalled).
             return False
         hp = int(client.state.stats.get("hp", 0) or 0)
         maxhp = max(1, int(client.state.stats.get("maxhp", 1) or 1))
@@ -5675,19 +5687,41 @@ class FarmTask(BotTask):
 
     async def caster_stalled(self, client: AtrinikClient, obj,
                              distance: int) -> bool:
-        """Set a target aside after CASTER_STALL_SECONDS without a shot.
+        """After CASTER_STALL_SECONDS without a shot, give the target up to
+        something else; True when it did.
 
-        This uses the pull set-aside: the target is hidden from target
-        choice but stays a threat, and it is released as soon as it comes
-        within two tiles, where it can reach her (pulled_aside).
+        Beyond two tiles it is set aside with the pull set-aside: hidden
+        from target choice but still a threat, and released as soon as it
+        comes within two tiles, where it can reach her (pulled_aside).
+
+        Within two tiles a set-aside would be released at once, so before
+        she stood there for good: live on 2026-12-10, 65 minutes two tiles
+        from a quest's stone giant with her cone blocked, combat off, no
+        step to a square with a shot and no damage dealt, until the quest
+        trip's time limit. Now a fielded caster wielding a weapon fights it
+        with the weapon by the ordinary melee rules (no_shot_melee) for the
+        rest of that engagement, as she does out of mana. Spell-only
+        training that is not a fielded build, or one without a weapon,
+        holds as before; so does a target she can neither shoot nor reach
+        (the farm's and trip's own time limits end that).
         """
         now = time.monotonic()
         if self._caster_stall is None or self._caster_stall[0] != obj.target_id:
             self._caster_stall = (obj.target_id, now)
             return False
-        if (now - self._caster_stall[1] < self.CASTER_STALL_SECONDS or
-                distance <= 2):
+        if now - self._caster_stall[1] < self.CASTER_STALL_SECONDS:
             return False
+        if distance <= 2:
+            if not (self.fielded_caster and self._wields_weapon(client)):
+                return False
+            self._caster_stall = None
+            self._no_shot_melee_id = obj.target_id
+            self._last_action = now
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder("caster-no-shot-melee",
+                         f"target={obj.target_id} distance={distance}")
+            return True
         self._caster_stall = None
         await client.clear_actions()
         await client.set_combat(False)
@@ -5702,6 +5736,21 @@ class FarmTask(BotTask):
             recorder("caster-stall-set-aside",
                      f"target={obj.target_id} distance={distance}")
         return True
+
+    def no_shot_melee(self, client: AtrinikClient) -> bool:
+        """Whether she fights her engaged target with her weapon because
+        her spell had no shot at it within two tiles (caster_stalled).
+
+        It holds for that engagement only, and only while she wields a
+        weapon. Once she is engaged with anything else, or with nothing
+        (released, abandoned or killed), it is over: the same creature
+        met again is cast at again. A creature only briefly out of view
+        stays engaged (observe_engaged_target), so that does not end it.
+        """
+        engaged = self._engaged_target[0] if self._engaged_target else 0
+        if self._no_shot_melee_id and engaged != self._no_shot_melee_id:
+            self._no_shot_melee_id = 0
+        return bool(self._no_shot_melee_id) and self._wields_weapon(client)
 
     async def spell_kite(self, client: AtrinikClient, x: int, y: int,
                          obj, spell: Item, spells_only: bool) -> bool:
@@ -10149,6 +10198,9 @@ class FarmTask(BotTask):
 
     def release_engagement(self, target_id: int) -> None:
         """Forget the engagement with an actor that cannot be selected."""
+        if self._no_shot_melee_id == target_id:
+            # Its weapon fight (no_shot_melee) ends with the engagement.
+            self._no_shot_melee_id = 0
         if (self._engaged_target is not None and
                 self._engaged_target[0] == target_id):
             self._engaged_target = None
