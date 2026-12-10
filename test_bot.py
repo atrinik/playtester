@@ -25022,6 +25022,24 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
             0.0, -1.0, 1.0, None, True, float("nan"), "0")],
             [True, True, False, False, False, False, False])
         self.assertFalse(pays_no_xp({}))
+        # The objective's own passing spot worth nothing waits behind the
+        # safety view's passing spot that pays.
+        self.assertEqual(choice({"xp": [bees], "safety": [pond]}), ("safety", "Pond"))
+        # Once ratings are known, an unrated spot that pays (its danger
+        # unknown) never replaces a passing spot worth nothing.
+        new = analyzer_spot("New", [self.TREES], ["charred treant L33"], aggressive=10)
+        new["xp_hour"] = 2e6
+        self.assertEqual(choice({"xp": [new], "safety": [bees]}), ("safety", "Bees"))
+        # A spot the ranking's profile gets nothing from still pays when a
+        # build she could field there is rated to earn XP on it.
+        client = self.client({"xp": [city], "safety": [bees]})
+        for ratings, expected in (({"aoe-kite": {"xp_hour": 5e5}}, "Bees"),
+                                  ({"aoe-kite": {"xp_hour": 0.0}, "melee": None}, "City"),
+                                  ({"aoe-kite": {"encounter_safety": 1.0}}, "City")):
+            client.farm_analyzer.spot_ratings = (
+                lambda spot, ratings=ratings: ratings if spot["name"] == "Bees" else {})
+            self.assertEqual(analyzer_farm_choice(client, graph, search=False)[2]["name"],
+                             expected, ratings)
 
     def farm_encounter_alerts(self, client, child):
         """The dashboard's farm-encounter alerts while autoplay runs ``child``."""

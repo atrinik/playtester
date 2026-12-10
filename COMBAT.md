@@ -2888,15 +2888,21 @@ minutes before, those circuits had paid her about 143,000 XP.
 
 While she farms for XP (the xp and balanced objectives, outside depletion
 and the cure-funding farm), a spot the analyzer expects to pay her no XP
-(`farm_analyzer.pays_no_xp`: its `xp_hour` is a number at or under 0) is
-a last resort (`navigation._analyzer_farm_choice`). The verdict and its
-fallback choose among the spots that pay first: a passing spot that
-pays, the objectives' own and then the safety view's; else a warned spot
-that pays and is not deadly. Only with none of those does the choice
-run over every spot as before, so a passing spot worth nothing still
-beats waiting. A spot without an `xp_hour` is not known to pay nothing.
-Deadly spots stay barred; the money, loot and safety objectives,
-depletion and the funding farm are unchanged.
+with any build (`navigation.spot_pays_no_xp`: the ranking's `xp_hour` is a
+number at or under 0, and no build's own rating of the spot,
+`FarmAnalyzer.spot_ratings`, gives more) comes after every other choice
+of the verdict (`navigation._analyzer_farm_choice`). The ranking rates one
+profile, her weapon unless the operator fields a caster build on every
+spot, while the auto build choice can field another build whose skill the
+spot still pays. The verdict and its fallback choose among the spots that
+pay first: a passing spot that pays, the objectives' own and then the
+safety view's; else a rated, warned spot that pays and is not deadly (an
+unrated spot, its danger unknown, only while it passes). Only with none
+of those does the choice run over every spot as before, so a passing spot
+worth nothing still beats waiting. A spot without an `xp_hour` is not
+known to pay nothing. Deadly spots stay barred; the kit-hazard fallback,
+the money, loot and safety objectives, depletion and the funding farm are
+unchanged.
 
 Accepted limits: a spot that pays very little still counts as paying.
 The dashboard's objective override reads "depletion" whenever the farmed
