@@ -9864,6 +9864,13 @@ def _analyzer_farm_choice(
     the highest encounter safety first, and only then the kit hazard
     fallback above, never with a deadly spot. A deadly spot is never
     farmed: with nothing else left, it waits.
+
+    While she farms for XP (the xp and balanced objectives, outside
+    depletion and the funding farm), a spot the analyzer expects to pay her
+    no XP (farm_analyzer.pays_no_xp) is a last resort (owner decision,
+    2026-12-10): the verdict and its not-deadly fallback above first choose
+    among the spots that pay, and only with none of those left among the
+    rest, as before.
     """
     analyzer = getattr(client, "farm_analyzer", None)
     if analyzer is None:
@@ -9978,15 +9985,35 @@ def _analyzer_farm_choice(
         return (plan.encounter_safety(spot) if plan.encounter_rated(spot)
                 else plan.ENCOUNTER_DEADLY_SAFETY)
 
-    gate_fallback = False
-    passing = ([entry for entry in usable if passes(entry[2])] or
-               [entry for entry in spare if passes(entry[2])])
-    if passing:
-        usable = passing
-    else:
-        usable = [entry for entry in (*usable, *spare)
-                  if not plan.encounter_deadly(entry[2])]
-        gate_fallback = bool(usable)
+    def gate(objective_spots: list, safety_spots: list) -> tuple[list, bool]:
+        # The passing spots, the objectives' own first; else the
+        # not-deadly fallback, and whether it was that.
+        passing = ([entry for entry in objective_spots if passes(entry[2])] or
+                   [entry for entry in safety_spots if passes(entry[2])])
+        if passing:
+            return passing, False
+        rest = [entry for entry in (*objective_spots, *safety_spots)
+                if not plan.encounter_deadly(entry[2])]
+        return rest, bool(rest)
+
+    # Spots worth no XP to her (owner decision, 2026-12-10): while she
+    # farms for XP, a spot the analyzer expects to pay her none
+    # (pays_no_xp) is a last resort, after the encounter fallback. Live,
+    # from 17:49 on 10 December, the verdict warned about the top Balanced
+    # spots, the Underground City circuits (bad pull 11, encounter safety
+    # 0.91), so the choice took the safety view's passing spots, such as
+    # killer bees of level 12 and 13, worth nothing to her skills at level
+    # 41. The 10-minute no-XP check moved her from one to the next (nine
+    # maps by 19:43); in the six minutes before, those circuits paid her
+    # about 143,000 XP.
+    chosen_spots: list = []
+    if xp_farm:
+        chosen_spots, gate_fallback = gate(
+            [entry for entry in usable if not plan.pays_no_xp(entry[2])],
+            [entry for entry in spare if not plan.pays_no_xp(entry[2])])
+    if not chosen_spots:
+        chosen_spots, gate_fallback = gate(usable, spare)
+    usable = chosen_spots
     if not usable and hazardous and not funding:
         # Every usable spot is hazardous for her kit (or deadly): farm the
         # least dangerous hazardous one that is not deadly (one that passes

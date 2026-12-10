@@ -1148,7 +1148,11 @@ none passes anywhere, the warned spots whose encounter safety is 0.40 or
 more, then unrated ones, are the fallback, the fewest recent failures and
 then the safest first;
 a spot rated under 0.40 (the analyzer's "deadly") is never farmed, and with
-nothing else she waits.
+nothing else she waits. While she farms for XP (the xp and balanced
+objectives), a spot the analyzer expects to pay her no XP is a last
+resort: this choice runs over the spots that pay first, and only with none
+left over the rest (owner decision, 2026-12-10; COMBAT.md, "Spots worth no
+XP").
 
 The analyzer scores a spot's pack from its own maps alone, so the bot folds
 tiled neighbours in itself (`seam_ranking`, COMBAT.md "Safer

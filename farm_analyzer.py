@@ -373,6 +373,15 @@ def encounter_deadly(spot: dict) -> bool:
     return safety is not None and safety < ENCOUNTER_DEADLY_SAFETY
 
 
+def pays_no_xp(spot: dict) -> bool:
+    """Whether the analyzer expects a ranked spot to pay her no XP: its
+    xp_hour is a number at or under 0 (every kill there is below her
+    experience range; MIN_XP_FRACTION ranks such spots too). A spot
+    without a number is not known to pay nothing."""
+    rate = _number(spot.get("xp_hour"))
+    return rate is not None and rate <= 0
+
+
 def encounter_safety(spot: dict) -> float:
     """A ranked spot's encounter safety; 1 when it was not rated."""
     safety = _number(spot.get("encounter_safety")) if encounter_rated(spot) else None
