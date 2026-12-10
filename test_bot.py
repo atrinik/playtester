@@ -49210,6 +49210,57 @@ class FirestormPackTacticsTests(unittest.TestCase):
         dx, dy = c.DIRECTION_DELTAS[client.direct_moves[-1][0]]
         self.assertEqual(max(abs(6 - dx), abs(dy)), 5)
 
+    def test_with_no_shot_two_tiles_off_she_fights_with_her_weapon(self):
+        # Live, 2026-12-10: two tiles from a quest's stone giant, her cone
+        # blocked and no step to a square with a shot, she stood with
+        # combat off for 65 minutes and dealt no damage. A set-aside within
+        # two tiles is released at once, so after CASTER_STALL_SECONDS she
+        # fights that target with her weapon instead.
+        def boxed(weapon=True):
+            client, task = self.farm((10, 8))
+            # A wall between her and the kobold, and on every other side.
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    if dx or dy:
+                        task.map_node.blocked.add((20 + dx, 20 + dy))
+            if weapon:
+                sword = Item(60, item_type=c.TYPE_WEAPON, name="long sword",
+                             flags=c.ITEM_APPLIED)
+                client.state.items[60] = sword
+                client.state.equipment[c.EQUIP_WEAPON] = 60
+            task.remember_engagement(client, 10, 8, 100)
+            self.assertIsNone(task.finisher_cone_shot(client, 10, 8, 100))
+            self.tick(client, task)
+            self.assertIn("spell-line-blocked", self.actions(client))
+            task._caster_stall = (
+                100, time.monotonic() - task.CASTER_STALL_SECONDS)
+            for _ in range(3):
+                self.wait(client, task)
+                self.tick(client, task)
+            return client, task
+
+        client, task = boxed()
+        self.assertEqual(self.casts(client), [])
+        self.assertEqual(self.actions(client).count("caster-no-shot-melee"), 1)
+        self.assertTrue(task.no_shot_melee(client))
+        self.assertFalse(task.spell_only_training(client))
+        self.assertIsNone(task.cone_caster_spell(client))
+        # Combat goes on, forced for the target, and the caster guard no
+        # longer turns it off.
+        self.assertIn(True, client.combat)
+        self.assertTrue(client.server_combat)
+        self.assertEqual(client.state.target_id, 100)
+        # Another target is cast at again.
+        task.remember_engagement(client, 10, 8, 101)
+        self.assertFalse(task.no_shot_melee(client))
+        self.assertTrue(task.spell_only_training(client))
+
+        # Without a weapon she holds, combat off, as before.
+        client, task = boxed(weapon=False)
+        self.assertNotIn("caster-no-shot-melee", self.actions(client))
+        self.assertFalse(task.no_shot_melee(client))
+        self.assertNotIn(True, client.combat)
+
     def test_above_the_flee_line_she_casts_rather_than_top_up(self):
         def fired(hp, *kobolds):
             client, task = self.farm(*kobolds, hp=hp)
