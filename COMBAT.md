@@ -3170,7 +3170,11 @@ without looting one.
   FarmTask's corpse attributes (`_opened_corpses`, `_ignored_corpse_tiles`,
   `_corpse_take_all` and the rest) are views of it. The hidden corpses a
   farm infers from its own engagement (`_suspected_corpse_tiles`) stay the
-  farm's, and only the farm walks to them. A farm binds to the shared
+  farm's, and only the farm walks to them: on her map, within 7 tiles,
+  for at most five tries. Only those count as loot still being finished
+  (`FarmTask.corpse_probe_pending`). One on another map or farther away
+  holds nothing, so it never keeps the circuit from leaving or from its
+  no-XP check. A farm binds to the shared
   looter at its first tick. Ignored tiles now outlive a task; they stay
   bounded (`TILE_LIMIT`, then only the current map's are kept) and expire
   once the tile is seen without a corpse.

@@ -3505,6 +3505,11 @@ class FarmTask(BotTask):
 
     MELEE_SWING_HOLD_SECONDS = 0.30
     MELEE_GAP_TIMEOUT = 2.5
+    # loot_nearby probes a probable hidden corpse (a vanished engaged
+    # target's last tile) only on her map within this many tiles, and gives
+    # it up after this many failed tries (corpse_probe_pending).
+    CORPSE_PROBE_RANGE = 7
+    CORPSE_PROBE_ATTEMPTS = 5
     # After a pull she holds at its anchor this long for the target to come,
     # rather than walking to it and into whatever stands beside it.
     PULL_WAIT_SECONDS = 8.0
@@ -4029,6 +4034,27 @@ class FarmTask(BotTask):
             shared.absorb(self._looter)
             self._looter = shared
         return shared
+
+    def corpse_probe_pending(self, client: AtrinikClient) -> bool:
+        """Whether loot_nearby still has a probable corpse to probe.
+
+        A probe under way counts, and so does a suspected tile on her map
+        within CORPSE_PROBE_RANGE with tries left. One on another map or
+        farther away is never probed from where she is, so it holds nothing:
+        live on 2026-12-09, three left behind by a storm-pull flight across
+        a map seam kept the circuit counting her as still looting
+        (_busy_finishing_fight_or_loot), which held off its no-XP check
+        while she stood idle for 20 minutes.
+        """
+        if self._suspected_corpse_probe is not None:
+            return True
+        m = client.state.map
+        return any(
+            path == m.path and attempts < self.CORPSE_PROBE_ATTEMPTS and
+            max(abs(x - m.world_x), abs(y - m.world_y)) <=
+            self.CORPSE_PROBE_RANGE
+            for (path, x, y), (_, attempts) in
+            self._suspected_corpse_tiles.items())
 
     def on_corpse_square(self, client: AtrinikClient) -> None:
         """CorpseLooter hook: a corpse under her ends a hidden-corpse
@@ -8059,10 +8085,10 @@ class FarmTask(BotTask):
                 return True
             else:
                 created, attempts = self._suspected_corpse_tiles.get(
-                    key, (now, 5))
+                    key, (now, self.CORPSE_PROBE_ATTEMPTS))
                 self._suspected_corpse_probe = None
                 attempts += 1
-                if attempts >= 5:
+                if attempts >= self.CORPSE_PROBE_ATTEMPTS:
                     self._suspected_corpse_tiles.pop(key, None)
                     self._ignored_corpse_tiles.add(key)
                     log.info("abandoned unreachable probable corpse at %s", key)
@@ -8074,10 +8100,10 @@ class FarmTask(BotTask):
             self._ignored_corpse_tiles.add(key)
         candidates = []
         for key, (created, attempts) in self._suspected_corpse_tiles.items():
-            if key[0] != m.path or attempts >= 5:
+            if key[0] != m.path or attempts >= self.CORPSE_PROBE_ATTEMPTS:
                 continue
             distance = max(abs(key[1] - m.world_x), abs(key[2] - m.world_y))
-            if distance <= 7:
+            if distance <= self.CORPSE_PROBE_RANGE:
                 candidates.append((distance, created, attempts, key))
         if candidates:
             distance, created, attempts, key = min(candidates)
@@ -8118,7 +8144,7 @@ class FarmTask(BotTask):
                                 "blocked-by-living-occupant")
                         return False
                     attempts += 1
-                    if attempts >= 5:
+                    if attempts >= self.CORPSE_PROBE_ATTEMPTS:
                         self._suspected_corpse_tiles.pop(key, None)
                         self._ignored_corpse_tiles.add(key)
                         log.info(
@@ -10587,8 +10613,7 @@ class FarmTask(BotTask):
                 not self.training_active(client) and engaged is None and
                 not recent_hostile_contact(client) and
                 not self._looter.busy(client) and
-                not self._suspected_corpse_tiles and
-                not self._suspected_corpse_probe):
+                not self.corpse_probe_pending(client)):
             # The circuit parent can only review a newly reached skill cap
             # after this farm child becomes idle. Do that between completed
             # loot and the next passive pull, otherwise a dense respawn loop
