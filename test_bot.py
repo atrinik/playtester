@@ -25772,7 +25772,9 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         farm = circuit.child.task
         # Her defence killed something: a suspected corpse is loot, not a
         # fight, so the verdict's search still runs and she moves on.
-        farm._suspected_corpse_tiles = {(client.state.map.path, 20, 7): 1.0}
+        m = client.state.map
+        farm._suspected_corpse_tiles = {
+            (m.path, m.world_x + 1, m.world_y): (1.0, 0)}
         self.assertTrue(circuit._busy_finishing_fight_or_loot(client, farm))
         navigation._reach_search_after[0] = 0.0
         self.assertTrue(circuit._upgrade_progression(client, farm))
@@ -26767,6 +26769,49 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn(self.TREES, client.state.farm_zone_quarantine)
         explicit = FarmCircuitTask(built_graph(), [(self.TREES, "evil treant")])
         self.assertFalse(explicit.analyzer_driven)
+
+    def test_corpse_probes_she_will_never_make_do_not_hold_the_no_xp_check(self):
+        # Live, 2026-12-09: a storm-pull flight across a seam left probable
+        # corpses she never probes (another map, or beyond probe range).
+        # They counted as loot still being finished and held off the no-XP
+        # check while she stood idle for 20 minutes.
+        now = [1000.0]
+        trees = analyzer_spot("Trees", [self.TREES], ["evil treant L13"])
+        client = self.client({"xp": [trees]})
+        circuit = FarmCircuitTask(built_graph(), [(self.TREES, "evil treant")],
+                                  analyzer_driven=True, spot=trees, clock=lambda: now[0])
+        circuit.child = circuit._new_child()
+        client.state.map.path = self.TREES
+        client.state.map.world_x, client.state.map.world_y = 13, 6
+        farm = circuit.child.task
+        far = FarmTask.CORPSE_PROBE_RANGE + 1
+        farm._suspected_corpse_tiles = {
+            (self.POCKET, 13, 6): (0.0, 0),
+            (self.TREES, 13 + far, 6): (0.0, 0),
+            (self.TREES, 14, 6): (0.0, FarmTask.CORPSE_PROBE_ATTEMPTS),
+        }
+        self.assertFalse(farm.corpse_probe_pending(client))
+        self.assertFalse(
+            FarmCircuitTask._busy_finishing_fight_or_loot(client, farm))
+        self.assertFalse(circuit._observe_stalled_farm(client, farm))
+        stalled = False
+        for _ in range(int((circuit.FARM_NO_PROGRESS_SECONDS + 60) // 30)):
+            now[0] += 30
+            stalled = circuit._observe_stalled_farm(client, farm) or stalled
+        self.assertTrue(stalled)
+        self.assertIn(self.TREES, client.state.farm_zone_quarantine)
+
+        # One she will still probe (her map, in range, tries left) holds it,
+        # and so does a probe step under way.
+        near = (self.TREES, 13 + FarmTask.CORPSE_PROBE_RANGE, 6)
+        farm._suspected_corpse_tiles[near] = (0.0, 0)
+        self.assertTrue(farm.corpse_probe_pending(client))
+        self.assertTrue(
+            FarmCircuitTask._busy_finishing_fight_or_loot(client, farm))
+        del farm._suspected_corpse_tiles[near]
+        farm._suspected_corpse_probe = (near, (self.TREES, 13, 6), 0.0)
+        self.assertTrue(
+            FarmCircuitTask._busy_finishing_fight_or_loot(client, farm))
 
     def underperforming_circuit(self, xp_hour=1_000_000.0, pocket_xp_hour=3_000_000.0):
         now = [1000.0]

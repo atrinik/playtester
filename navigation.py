@@ -16098,8 +16098,7 @@ class FarmCircuitTask(BotTask):
             return fighting
         return fighting or selected_is_visible or selected_is_alive or bool(
             corpse_with_contents or
-            corpse_operation or farm._suspected_corpse_tiles or
-            farm._suspected_corpse_probe)
+            corpse_operation or farm.corpse_probe_pending(client))
 
     async def start(self, client: AtrinikClient) -> None:
         await super().start(client)
