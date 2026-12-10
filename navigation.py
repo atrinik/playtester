@@ -9795,22 +9795,6 @@ def residents_out_of_league(graph: "WorldGraph", paths: Iterable[str],
     return tuple(sorted(kinds))
 
 
-def spot_pays_no_xp(client: AtrinikClient, spot: dict) -> bool:
-    """Whether a ranked spot pays her no XP with any build she could field
-    there: the ranking's xp_hour is at or under 0
-    (farm_analyzer.pays_no_xp) and no build's own rating of it
-    (FarmAnalyzer.spot_ratings) gives more. The ranking rates one profile
-    (her weapon, unless the operator fields a caster build on every spot:
-    FarmAnalyzer.ranking_profile); the auto build choice can field another
-    build per spot (builds.choose), whose skill a lower spot may still pay."""
-    if not farm_analyzer_plan.pays_no_xp(spot):
-        return False
-    ratings = getattr(getattr(client, "farm_analyzer", None), "spot_ratings", None)
-    rated = ratings(spot) if callable(ratings) else None
-    return not any(isinstance(rating, dict) and farm_analyzer_plan.pays_xp(rating)
-                   for rating in (rated or {}).values())
-
-
 def farm_verdict_passes(spot: dict, ratings_known: bool) -> bool:
     """Whether the encounter verdict lets autoplay farm a spot outright
     rather than only as a fallback (_analyzer_farm_choice): the model does
@@ -9882,9 +9866,10 @@ def _analyzer_farm_choice(
     farmed: with nothing else left, it waits.
 
     While she farms for XP (the xp and balanced objectives, outside
-    depletion and the funding farm), a spot the analyzer expects to pay her
-    no XP with any build (spot_pays_no_xp) comes after every other choice
-    of the verdict (owner decision, 2026-12-10): the verdict and its
+    depletion and the funding farm), a spot the ranking expects to pay her
+    no XP (farm_analyzer.pays_no_xp, read for the ranking's own profile:
+    FarmAnalyzer.ranking_profile) comes after every other choice of the
+    verdict (owner decision, 2026-12-10): the verdict and its
     not-deadly fallback above first choose among the spots that pay (the
     fallback among rated ones only), and only with none of those left
     among every spot, as before. The kit-hazard fallback is unchanged.
@@ -10014,8 +9999,8 @@ def _analyzer_farm_choice(
         return rest, bool(rest)
 
     # Spots worth no XP to her (owner decision, 2026-12-10): while she
-    # farms for XP, a spot the analyzer expects to pay her none with any
-    # build (spot_pays_no_xp) comes after the encounter fallback. Live,
+    # farms for XP, a spot the ranking expects to pay her none
+    # (pays_no_xp) comes after the encounter fallback. Live,
     # from 17:49 on 10 December, the verdict warned about the top Balanced
     # spots, the Underground City circuits (bad pull 11, encounter safety
     # 0.91), so the choice took the safety view's passing spots, such as
@@ -10030,7 +10015,7 @@ def _analyzer_farm_choice(
     if xp_farm:
         def paying(entries: list) -> list:
             return [entry for entry in entries
-                    if not spot_pays_no_xp(client, entry[2]) and
+                    if not plan.pays_no_xp(entry[2]) and
                     (passes(entry[2]) or plan.encounter_rated(entry[2]))]
 
         chosen_spots, gate_fallback = gate(paying(usable), paying(spare))

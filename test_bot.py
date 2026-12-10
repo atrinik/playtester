@@ -25030,16 +25030,6 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         new = analyzer_spot("New", [self.TREES], ["charred treant L33"], aggressive=10)
         new["xp_hour"] = 2e6
         self.assertEqual(choice({"xp": [new], "safety": [bees]}), ("safety", "Bees"))
-        # A spot the ranking's profile gets nothing from still pays when a
-        # build she could field there is rated to earn XP on it.
-        client = self.client({"xp": [city], "safety": [bees]})
-        for ratings, expected in (({"aoe-kite": {"xp_hour": 5e5}}, "Bees"),
-                                  ({"aoe-kite": {"xp_hour": 0.0}, "melee": None}, "City"),
-                                  ({"aoe-kite": {"encounter_safety": 1.0}}, "City")):
-            client.farm_analyzer.spot_ratings = (
-                lambda spot, ratings=ratings: ratings if spot["name"] == "Bees" else {})
-            self.assertEqual(analyzer_farm_choice(client, graph, search=False)[2]["name"],
-                             expected, ratings)
 
     def farm_encounter_alerts(self, client, child):
         """The dashboard's farm-encounter alerts while autoplay runs ``child``."""

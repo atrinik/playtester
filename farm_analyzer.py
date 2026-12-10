@@ -374,19 +374,13 @@ def encounter_deadly(spot: dict) -> bool:
 
 
 def pays_no_xp(spot: dict) -> bool:
-    """Whether the analyzer expects a ranked spot (or one build's rating of
-    it) to pay her no XP: its xp_hour is a number at or under 0 (every
-    kill there is below her experience range; MIN_XP_FRACTION ranks such
-    spots too). A spot without a number is not known to pay nothing."""
+    """Whether the ranking expects a spot to pay her no XP: its xp_hour,
+    rated for the ranking's profile (FarmAnalyzer.ranking_profile), is a
+    number at or under 0 (every kill there is below that skill's
+    experience range; MIN_XP_FRACTION ranks such spots too). A spot
+    without a number is not known to pay nothing."""
     rate = _number(spot.get("xp_hour"))
     return rate is not None and rate <= 0
-
-
-def pays_xp(spot: dict) -> bool:
-    """Whether a ranked spot (or one build's rating of it) gives a positive
-    xp_hour; one without a number is not known to pay."""
-    rate = _number(spot.get("xp_hour"))
-    return rate is not None and rate > 0
 
 
 def encounter_safety(spot: dict) -> float:
