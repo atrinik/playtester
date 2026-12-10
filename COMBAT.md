@@ -2902,15 +2902,17 @@ depletion and the funding farm are unchanged.
 
 Accepted limits: the ranking's `xp_hour` is rated for one profile
 (`FarmAnalyzer.ranking_profile`): the operator's caster build when it is
-fielded on every spot (as live on 10 December), else her weapon. With
-the auto build choice, a spot that pays only another build she might
-field there (`builds.choose`) counts as paying nothing, so she prefers
-spots that pay the ranked profile. That can cost XP, but never sends her
-to a spot the ranked profile earns nothing on while one that pays is
-left. Matching the
-build she would actually field means repeating `builds.choose` (operator
-choices, affordability, its own verdict, the one-hour hold), which this
-rule does not. A spot that pays very little still counts as paying. The
+chosen for every spot and she can field it (as live on 10 December: the
+Farming tab's profile was Wizardry with Firestorm), else her weapon.
+With the auto build choice, a spot that pays only another build she
+might field there (`builds.choose`) counts as paying nothing, so she
+prefers spots that pay the ranked profile. That can cost XP, but never
+sends her to a spot the ranked profile earns nothing on while a usable
+spot that pays it is one the verdict lets her farm (a passing one, or a
+rated, warned one that is not deadly). Matching the build she would
+actually field means repeating `builds.choose` (operator choices,
+affordability, its own verdict, the one-hour hold), which this rule does
+not. A spot that pays very little still counts as paying. The
 dashboard's objective override reads "depletion" whenever the farmed
 objective differs from the chosen one, this fallback included.
 
