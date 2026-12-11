@@ -1485,7 +1485,8 @@ substantially". The decision was: "Rod only, wands for emergencies".
     a creature hitting her, or one within its detection radius;
   - not on a square or map known to block magic (`spell_blocked_here`).
 
-  `recall_home_blocker` checks these. While one of them stops it, she
+  `recall_home_blocker` checks these, and the walk never asks in the
+  middle of a ship captain's dialogue. While one of them stops it, she
   walks and the walk asks again every `RECALL_HOME_RETRY_SECONDS` (3 s),
   so a walk that began just after a fight still recalls once the contact
   has aged out. Autoplay hands over 5 s after a fight, and contact counts
@@ -1526,12 +1527,19 @@ substantially". The decision was: "Rod only, wands for emergencies".
   when the force lands, and tells the force, not her.
 
   Recovery's ordinary walk, which follows a strict walk that found no
-  route, carries on the same trip and its rod.
+  route, carries on the same trip and its rod. The rod goes before that
+  walk's plan probe and its rest before a hazard crossing, since there is
+  no crossing to rest for if it lands. A walk that lands drops whatever
+  route plan it had begun on the worker.
 - **Counted against the walks.** A trip home walked counts when it
   arrives (`home-walk`), with why no recall took her: the last thing that
-  stopped it, or "the recall failed". A walk that fails, a respawn at
-  the bed, or a few squares back to the bed on its own map counts for
-  nothing. `home_trips_total{how}` counts `recall` against `walk`, so the
+  stopped it, or "the recall failed". Any of these counts for nothing:
+  - a walk that fails;
+  - home by a death (a respawn at the bed) or by an emergency recall on
+    the way;
+  - a few squares back to the bed on its own map.
+
+  `home_trips_total{how}` counts `recall` against `walk`, so the
   owner can see the saving.
 - **Not covered.** The care-crossing staging walk to her savebed, a short
   redirect inside an essential trip that waits there for full HP and SP

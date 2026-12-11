@@ -7748,6 +7748,10 @@ class NavigateThenTask(BotTask):
             now = time.monotonic()
             if now < self._recall_home_next_try:
                 return False
+            if getattr(self.navigation, "_voyage", None) is not None:
+                # Mid-conversation with a ship's captain: the voyage goes
+                # on, and the rod is asked again once she is off it.
+                return False
             self._recall_home_next_try = now + self.RECALL_HOME_RETRY_SECONDS
             why = await farm.start_recall_home(
                 client, getattr(self.navigation.graph, "nodes", {}).get(here))
@@ -7766,7 +7770,9 @@ class NavigateThenTask(BotTask):
         self._recall_home_busy = False
         if outcome == "home":
             self._home_trip = None
-            self.navigation.status = TaskStatus.COMPLETE
+            # Its plan, if the walk had begun one, is dropped from the
+            # worker (NavigateTask.complete).
+            self.navigation.complete()
             await self.task.tick(client)
             if self.task.status == TaskStatus.FAILED:
                 self.fail(self.task.error)
@@ -7806,15 +7812,17 @@ class NavigateThenTask(BotTask):
         await self._tick_walk(client)
         if self._home_trip is not None and self.status == TaskStatus.COMPLETE:
             # A trip home walked, counted against those a recall made. Home
-            # by a death (a respawn at her savebed) is no trip.
+            # by a death (a respawn at her savebed) or by an emergency
+            # recall (recovery's guard fires one on the way) is no walk.
             origin, why, began = self._home_trip
             self._home_trip = None
-            died = any(
-                isinstance(record, dict) and record.get("action") == "death" and
+            carried = any(
+                isinstance(record, dict) and
+                record.get("action") in ("death", "emergency-recall") and
                 float(record.get("time", 0.0) or 0.0) >= began
                 for record in getattr(client, "decision_history", ()))
             recorder = getattr(client, "record_action", None)
-            if recorder is not None and not died:
+            if recorder is not None and not carried:
                 recorder(HOME_WALK, f"from {origin} to "
                                     f"{self.navigation.destination}: "
                                     f"{why or 'walked'}")
@@ -18281,6 +18289,26 @@ class RecoveryTask(BotTask):
                          f"{', '.join(sorted(navigation._route_threat_maps))}")
         return True
 
+    async def _held_for_carried_rod(self, client: AtrinikClient,
+                                    walk: NavigateThenTask) -> bool:
+        """The rod carried from the strict walk to the ordinary one
+        (recall_home_walk) goes before that walk's plan probe and hazard
+        rest (_judge_home_walk, _hazard_rest): she rests for no crossing
+        the rod would skip. True while this tick holds for it, or once it
+        has landed her (the walk is then done). False while something
+        stops it: the probe and rest go on, and it is asked again."""
+        if walk.recall_home is None or not (
+                self._home_probe or self._hazard_rest_until is not None):
+            return False
+        if not await walk._tick_recall_home(client):
+            return False
+        if walk.status == TaskStatus.COMPLETE:
+            self._home_probe = False
+            self._hazard_rest_until = None
+            self._home_walk = None
+            self._home_failures, self._home_error = 0, ""
+        return True
+
     async def _hold_still(self, client: AtrinikClient) -> None:
         """Stay where she is: defend under contact, else keep safe."""
         if _contact_this_life(client):
@@ -18320,6 +18348,8 @@ class RecoveryTask(BotTask):
         """
         walk = self._home_walk
         assert walk is not None
+        if await self._held_for_carried_rod(client, walk):
+            return
         if not self._judge_home_walk(client, walk):
             await self._hold_still(client)
             return
@@ -18345,6 +18375,8 @@ class RecoveryTask(BotTask):
             if strict.recall_home is not None:
                 recall_home_walk(walk, strict.recall_home)
             walk._home_trip = strict._home_trip
+            if await self._held_for_carried_rod(client, walk):
+                return
             if not self._judge_home_walk(client, walk):
                 await self._hold_still(client)
                 return

@@ -28381,11 +28381,13 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         # Fresh bookkeeping is a recall under way: none is started.
         client, _ = self.client()
         rod, applied, fired = self.rod_trip(client)
-        guard = FarmTask()
-        guard._emergency_recall_cast_at = time.monotonic()
         self.place(client, self.SHOP)
-        self.assertEqual(asyncio.run(guard.start_recall_home(client)),
-                         "a recall under way")
+        for name in ("_emergency_recall_cast_at", "_emergency_recall_sent_at",
+                     "_emergency_recall_apply_at", "_home_recall_at"):
+            guard = FarmTask()
+            setattr(guard, name, time.monotonic())
+            self.assertEqual(asyncio.run(guard.start_recall_home(client)),
+                             "a recall under way", name)
         self.assertEqual(applied, [])
 
     def test_an_emergency_recall_is_never_counted_as_a_trip_home(self):
@@ -28485,6 +28487,164 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(self.actions(client).count(RECALL_HOME), 1)
         self.assertNotIn(HOME_WALK, self.actions(client))
         self.assertEqual(self.moves, [])
+
+    def in_flight_walk(self, client):
+        """A walk home from the shop floor whose rod recall is building."""
+        from .navigation import farm_home_walk
+
+        rod, applied, fired = self.rod_trip(client)
+        rod.flags |= c.ITEM_APPLIED
+        self.place(client, self.SHOP)
+        walk = farm_home_walk(built_graph(), client, self.HOME)
+        asyncio.run(walk.tick(client))
+        self.assertEqual(fired, [(0, 0)])
+        client.state.add_message(0, "ffffff", self.BUILDING)
+        asyncio.run(walk.tick(client))
+        self.assertTrue(walk._recall_home_busy)
+        return walk, fired
+
+    def test_the_hold_for_a_recall_home_heals_retreats_or_defends(self):
+        # As recovery's own hold (RecoveryTask._defend): the force lands
+        # however she moves or is hit.
+        client, _ = self.client()
+        walk, fired = self.in_flight_walk(client)
+        farm = walk.recall_home
+        defend = AsyncMock(return_value=True)
+        retreat = AsyncMock(return_value=True)
+        walk._defend_while_navigating = defend
+        farm.low_health_retreat = retreat
+        # Not hit: her safety policy only.
+        asyncio.run(walk.tick(client))
+        self.assertEqual((defend.await_count, retreat.await_count), (0, 0))
+        # Hit, healthy: she defends.
+        client.state.add_message(
+            2, "ff0000", "brown cave pudding hit you for 4 (-4) acid damage.")
+        asyncio.run(walk.tick(client))
+        self.assertEqual((defend.await_count, retreat.await_count), (1, 0))
+        # Hit, at the flee threshold: the low-health retreat.
+        client.state.stats["hp"] = int(client.state.stats["maxhp"] *
+                                       walk.safety.flee_below)
+        asyncio.run(walk.tick(client))
+        self.assertEqual((defend.await_count, retreat.await_count), (1, 1))
+        self.assertEqual(fired, [(0, 0)])
+        self.assertTrue(walk._recall_home_busy)
+
+    def test_a_walk_resumes_after_a_recall_home_fails_on_the_way(self):
+        from .navigation import farm_home_walk
+
+        client, _ = self.client()
+        rod, applied, fired = self.rod_trip(client)
+        rod.flags |= c.ITEM_APPLIED
+        self.place(client, self.SHOP)
+        walk = farm_home_walk(built_graph(), client, self.HOME)
+        # The rod just whined (recharging): the walk sets off.
+        client.recall_device_retry_at = {76: time.monotonic() + 20.0}
+        for _ in range(3):
+            asyncio.run(walk.tick(client))
+        self.assertNotEqual(self.moves, [])
+        self.assertEqual(walk.navigation.status, TaskStatus.RUNNING)
+        self.assertEqual(walk._home_trip[1], "no ready rod of word of recall")
+        # Recharged: the rod fires on the way, and is refused.
+        client.recall_device_retry_at.clear()
+        walk._recall_home_next_try = 0.0
+        asyncio.run(walk.tick(client))
+        self.assertEqual(fired, [(0, 0)])
+        self.moves.clear()
+        client.state.add_message(0, "ffffff", "Something blocks your spell.")
+        for _ in range(3):
+            walk._recall_home_next_try = 0.0
+            # Her steps are paced in real time.
+            walk.navigation._last_action -= 5.0
+            asyncio.run(walk.tick(client))
+        # She walks on, and fires no second recall on this walk.
+        self.assertIsNone(walk.recall_home)
+        self.assertNotEqual(self.moves, [])
+        self.assertEqual(fired, [(0, 0)])
+
+    def test_a_recall_home_on_the_way_drops_the_walks_plan(self):
+        from .navigation import farm_home_walk
+        from .tasks import HOME_WALK, RECALL_HOME
+
+        client, _ = self.client()
+        rod, applied, fired = self.rod_trip(client)
+        rod.flags |= c.ITEM_APPLIED
+        self.place(client, self.SHOP)
+        walk = farm_home_walk(built_graph(), client, self.HOME)
+        client.recall_device_retry_at = {76: time.monotonic() + 20.0}
+        asyncio.run(walk.tick(client))
+        self.assertEqual(walk.navigation.status, TaskStatus.RUNNING)
+        client.recall_device_retry_at.clear()
+        walk._recall_home_next_try = 0.0
+        asyncio.run(walk.tick(client))
+        client.state.add_message(0, "ffffff", self.BUILDING)
+        asyncio.run(walk.tick(client))
+        walk.navigation._planning = "start"     # a plan on the worker
+        dropped = []
+        walk.navigation._route_plans = Mock(forget=dropped.append)
+        self.place(client, self.HOME)
+        asyncio.run(walk.tick(client))
+        self.assertEqual(walk.status, TaskStatus.COMPLETE)
+        self.assertEqual((walk.navigation._planning, dropped), ("", ["route"]))
+        self.assertEqual(self.actions(client).count(RECALL_HOME), 1)
+        self.assertNotIn(HOME_WALK, self.actions(client))
+
+    def test_a_walk_home_ended_by_an_emergency_recall_is_no_walk(self):
+        from .navigation import farm_home_walk
+        from .tasks import HOME_WALK
+
+        client, _ = self.client(recall=False)
+        self.place(client, self.SHOP)
+        walk = farm_home_walk(built_graph(), client, self.HOME)
+        asyncio.run(walk.tick(client))
+        # Recovery's guard recalled her in an emergency on the way.
+        client.record_action("emergency-recall", "via wand of word of recall")
+        self.place(client, self.HOME)
+        for _ in range(3):
+            asyncio.run(walk.tick(client))
+        self.assertEqual(walk.status, TaskStatus.COMPLETE)
+        self.assertNotIn(HOME_WALK, self.actions(client))
+
+    def test_recovery_carries_the_rod_to_its_ordinary_walk_before_any_rest(self):
+        from .tasks import HOME_WALK, RECALL_HOME
+
+        client, _ = self.client(depletion=92)
+        rod, applied, fired = self.rod_trip(client)
+        graph = built_graph()
+        node = graph.nodes[self.TREES]
+        start = next((x, y) for x in range(node.width // 2, node.width)
+                     for y in range(node.height // 2, node.height)
+                     if node.walkable(x, y))
+        self.place(client, (self.TREES, start))
+        client.state.route_hazards = {
+            edge.destination: time.time() + 3600 for edge in node.edges
+            if edge.destination != self.TREES}
+        recovery, now = self.recovery(client)
+        # Magic is blocked where she stands: the strict walk finds no
+        # route, and the ordinary walk takes over the same trip and rod.
+        with patch("atrinik_bot.tasks.spell_blocked_here", return_value=True):
+            for _ in range(3):
+                asyncio.run(recovery.tick(client))
+        self.assertIn("recovery-home-unsafe-route", self.actions(client))
+        walk = recovery._home_walk
+        self.assertFalse(walk.navigation.strict_safety)
+        self.assertIs(walk.recall_home, recovery.guard)
+        self.assertEqual(walk._home_trip[1], "magic is blocked here")
+        self.assertEqual(applied, [])
+        # A rest before a hazard crossing would hold her: the rod goes first.
+        recovery._hazard_rest_until = now[0] + recovery.HAZARD_REST_SECONDS
+        walk._recall_home_next_try = 0.0
+        asyncio.run(recovery.tick(client))
+        self.assertEqual(applied, [76])
+        asyncio.run(recovery.tick(client))
+        self.assertEqual(fired, [(0, 0)])
+        client.state.add_message(0, "ffffff", self.BUILDING)
+        asyncio.run(recovery.tick(client))
+        self.place(client, self.HOME)
+        asyncio.run(recovery.tick(client))
+        self.assertIsNone(recovery._home_walk)
+        self.assertIsNone(recovery._hazard_rest_until)
+        self.assertEqual(self.actions(client).count(RECALL_HOME), 1)
+        self.assertNotIn(HOME_WALK, self.actions(client))
 
     def test_the_errand_trip_home_lands_by_rod(self):
         from .navigation import ERRAND_HOME_ARRIVED
