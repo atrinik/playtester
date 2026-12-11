@@ -30385,6 +30385,46 @@ class FarmStallTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertGreaterEqual(autoplay._stall_since, before)
         self.assertNotIn("autoplay-farm-stall", self.actions(client))
 
+    def test_the_record_shows_the_state_before_the_traced_tick(self):
+        client, _ = self.client()
+        self.place(client, (self.TREES, (10, 10)))
+        autoplay = self.watched(client)
+        circuit = autoplay.child
+
+        async def traced(client):
+            # The extra tick starts a trip: it did not hold her.
+            circuit._shopping = _DoneErrand(status=TaskStatus.RUNNING)
+            return "circuit tick ended at navigation.py:1 `return`"
+
+        circuit.traced_tick = traced
+        self.backdate(autoplay)
+        asyncio.run(autoplay.tick(client))
+        detail = self.detail(client, "autoplay-farm-stall")
+        self.assertIn("; circuit tick ended at navigation.py:1 `return`; "
+                      "services: ", detail)
+        self.assertNotIn("shopping", detail)
+
+    def test_a_lost_connection_in_the_traced_tick_rebuilds_the_circuit(self):
+        client, _ = self.client()
+        self.place(client, (self.TREES, (10, 10)))
+        autoplay = self.watched(client)
+        circuit = autoplay.child
+
+        async def lost(client):
+            raise ConnectionError("closed")
+
+        with patch.object(circuit, "_tick_running_service", lost):
+            async def synced(client):
+                return False
+
+            circuit.server_clock.sync = synced
+            self.backdate(autoplay)
+            with self.assertRaises(ConnectionError):
+                asyncio.run(autoplay.tick(client))
+        self.assertIsNone(autoplay.child)
+        self.assertNotIn("autoplay-farm-stall", self.actions(client))
+        self.assertFalse(client.state.farm_zone_quarantine)
+
     def test_the_count_is_per_circuit(self):
         client, _ = self.client()
         self.place(client, (self.TREES, (10, 10)))

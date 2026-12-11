@@ -90,11 +90,10 @@ class AutoplayTask(BotTask):
     # A farm circuit with no XP, step, map, HP or SP change for this long
     # is stuck (_end_stalled_farm): twice the circuit's own no-XP check
     # (FarmCircuitTask.FARM_NO_PROGRESS_SECONDS). Looks further apart than
-    # FARM_STALL_GAP_SECONDS (a disconnect, a hold) start the count again;
-    # it is above the engine's 60 s error back-off, so a circuit that
-    # raises on every tick is still counted.
+    # FARM_STALL_GAP_SECONDS (a disconnect, an operator hold) start the
+    # count again.
     FARM_STALL_SECONDS = 20 * 60.0
-    FARM_STALL_GAP_SECONDS = 180.0
+    FARM_STALL_GAP_SECONDS = 60.0
 
     def __init__(self, graph: WorldGraph, *, target_level: int = 115):
         super().__init__(f"autoplay:level-{max(1, int(target_level))}")
@@ -127,8 +126,10 @@ class AutoplayTask(BotTask):
         # Since when a due switch to the recovery phase waits for the
         # circuit (AutoplayTask.HANDOVER_SECONDS).
         self._handover_since: float | None = None
-        # The farm stall watch (_end_stalled_farm): what she last looked
-        # like, since when, and when it was last looked at.
+        # The farm stall watch (_end_stalled_farm): the circuit watched,
+        # what she last looked like, since when, and when it was last
+        # looked at.
+        self._stall_child: BotTask | None = None
         self._stall_mark: tuple | None = None
         self._stall_since = 0.0
         self._stall_seen_at = 0.0
@@ -727,29 +728,39 @@ class AutoplayTask(BotTask):
         quarantined as that check would
         (FarmCircuitTask.quarantine_stalled_leg), and the circuit fails
         into the usual retry, which chooses afresh. The count is per
-        circuit: a new one starts its own.
+        circuit (the watched circuit itself, not its id, which a new one
+        can reuse): a new one starts its own.
         """
         if (self.phase != "adaptive-farming" or
                 not isinstance(self.child, FarmCircuitTask)):
-            self._stall_mark = None
+            self._stall_child = self._stall_mark = None
             return False
         now = time.monotonic()
         stats, m = client.state.stats, client.state.map
-        mark = (id(self.child), int(stats.get("exp", 0) or 0), m.path,
-                m.world_x, m.world_y, int(stats.get("hp", 0) or 0),
-                int(stats.get("sp", 0) or 0))
+        mark = (int(stats.get("exp", 0) or 0), m.path, m.world_x, m.world_y,
+                int(stats.get("hp", 0) or 0), int(stats.get("sp", 0) or 0))
         gap = now - self._stall_seen_at > self.FARM_STALL_GAP_SECONDS
         self._stall_seen_at = now
-        if mark != self._stall_mark or gap:
+        if (self._stall_child is not self.child or mark != self._stall_mark or
+                gap):
+            self._stall_child = self.child
             self._stall_mark, self._stall_since = mark, now
             return False
         if now - self._stall_since < self.FARM_STALL_SECONDS:
             return False
         minutes = int((now - self._stall_since) // 60)
         where = f"{m.path} ({m.world_x}, {m.world_y})"
-        traced = await self.child.traced_tick(client)
+        # The state that held her, before the traced tick acts.
+        report = self.child.stall_report(client)
+        try:
+            traced = await self.child.traced_tick(client)
+        except ConnectionError:
+            # As for the child's own tick: rebuilt after the reconnect.
+            self.child = None
+            self._stall_child = self._stall_mark = None
+            raise
         detail = (f"no XP, step, HP or SP change for {minutes} min on "
-                  f"{where}; {traced}; {self.child.stall_report(client)}")
+                  f"{where}; {traced}; {report}")
         log.warning("autoplay farm stalled: %s", detail)
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
@@ -757,7 +768,7 @@ class AutoplayTask(BotTask):
         self.child.quarantine_stalled_leg(
             client, f"no XP, step, HP or SP change for {minutes} min")
         self.child.fail(f"stalled for {minutes} min")
-        self._stall_mark = None
+        self._stall_child = self._stall_mark = None
         await self._recover_child_failure(client)
         return True
 

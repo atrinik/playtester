@@ -12153,8 +12153,9 @@ class FarmCircuitTask(BotTask):
         (sys.settrace, for the circuit's own tick frame and its farm's
         only; any earlier trace function is put back) and the last lines
         each ran are named with their source, so the record shows which
-        branch holds her. An exception is named, not raised: the circuit
-        is ended either way.
+        branch holds her. An exception is named, not raised (the circuit
+        is ended either way), except a lost connection, which autoplay
+        handles as for any child tick.
         """
         farm = self.child.task if self.child is not None else None
         watched = {type(self).tick.__code__: "circuit tick"}
@@ -12178,6 +12179,8 @@ class FarmCircuitTask(BotTask):
         sys.settrace(tracer)
         try:
             await self.tick(client)
+        except ConnectionError:
+            raise
         except Exception as exc:
             failure = f"tick raised {type(exc).__name__}: {exc}"[:120]
         finally:
