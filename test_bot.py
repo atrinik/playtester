@@ -14733,21 +14733,78 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn(True, client.combat)
 
     def test_a_passer_by_farther_along_a_one_wide_way_is_walked_up_to(self):
-        """Her own plan goes round live occupants, so with a golem 3 or 6
-        squares along the one dry row she would stand for ever: it is in
-        her way, and she walks up to it and fights it."""
+        """Her own plan goes round live occupants, so a golem 3 or 6
+        squares along the one dry row would hold her for ever. Farther off
+        than PASSER_WAY_SQUARES it is no occupant to her plan
+        (passable_ids): she walks on, and two squares from it, with no way
+        round, it is in her way and fought."""
         for destination in ("/farm", "/test"):
             for golem_x in (19, 16):
                 with self.subTest(destination=destination, golem_x=golem_x):
                     client, task = self._passer_corridor(destination)
                     self._golem_at(client, golem_x)
+                    self.assertFalse(asyncio.run(
+                        task._defend_while_navigating(client)))
+                    self.assertEqual(client.targets, [])
+                    self.assertEqual(task.navigation.passable_ids, {901})
+                    # No occupant to her plan (a transit map's held-fire
+                    # halo yields as ever once it alone closes her way).
+                    task.navigation._movement_blockers(client)
+                    self.assertNotIn((golem_x, 13),
+                                     task.navigation._temporary_blocked)
+                    # She has walked up to it.
+                    client.state.map.tiles.clear()
+                    client.state.map.world_x = golem_x + 2
+                    self._golem_at(client, golem_x)
                     self.assertTrue(asyncio.run(
                         task._defend_while_navigating(client)))
                     self.assertEqual(client.targets[-1][2], 901)
-                    self.assertEqual(client.combat, [True])
-                    self.assertEqual(len(client.direct_moves), 1)
-                    dx, _ = c.DIRECTION_DELTAS[client.direct_moves[0][0]]
-                    self.assertEqual(dx, -1)
+                    self.assertEqual(task.navigation.passable_ids, set())
+
+    def test_a_real_attacker_beside_her_comes_before_a_passer_by(self):
+        """An orc of unknown level (no passer-by) beside her and hitting
+        her comes first: the golem in her way is not fought meanwhile."""
+        for destination in ("/farm", "/test"):
+            with self.subTest(destination=destination):
+                client, task = self._passer_corridor(destination)
+                self._golem_at(client, 21)
+                m = client.state.map
+                m.tile(9, 8).objects[3] = MapObject(
+                    3, 1, 0, 0, name="orc", target_id=801, target_hp=100)
+                for _ in range(2):
+                    self._hit(client, "orc")
+                    self._corner(task, client)
+                    task._last_defense_action = 0.0
+                    self.assertTrue(asyncio.run(
+                        task._defend_while_navigating(client)))
+                self.assertEqual({t for _, _, t in client.targets}, {801})
+                self.assertNotIn(
+                    "navigation-passer-in-way",
+                    [action for action, _ in client.decisions])
+
+    def test_the_pest_count_starts_again_on_a_step_or_a_gap(self):
+        """PasserPest counts only while passers-by alone hit her where she
+        stands: a step of hers, or 10 s with no hit, starts it again."""
+        from .tasks import PASSER_PEST_SECONDS, PasserPest
+        client, _ = self._passer_corridor("/farm")
+        self._golem_at(client, 23)
+        threats = [(1, 9, 8, client.state.map.tile(9, 8).objects[3])]
+        pest = PasserPest()
+        self._hit(client, "lava golem")
+        self.assertIsNone(pest.due(client, threats, {901}))
+        old = time.monotonic() - PASSER_PEST_SECONDS - 1
+        pest.since = (pest.since[0], old)
+        self.assertEqual(pest.due(client, threats, {901}), threats[0])
+        # A step.
+        pest.since = (pest.since[0], old)
+        client.state.map.world_x += 1
+        self.assertIsNone(pest.due(client, threats, {901}))
+        self.assertGreater(pest.since[1], old)
+        # A gap with no hit.
+        pest.since = (pest.since[0], old)
+        client.state.messages = []
+        self.assertIsNone(pest.due(client, threats, {901}))
+        self.assertIsNone(pest.since)
 
     def test_a_chokepoint_passer_by_is_the_one_in_her_way(self):
         """passer_in_way: of a golem she could walk round on open ground and
@@ -14801,6 +14858,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         the next tick."""
         client, task = self._passer_corridor("/farm")
         self._golem_at(client, 23)
+        # The escape clears her route; a route planned again ends it.
+        task.navigation.route = []
         task._passers_off_until = time.monotonic() + 10.0
         self._hit(client, "lava golem")
         self._corner(task, client)
@@ -52624,6 +52683,22 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.assertNotIn(False, client.combat[client.combat.index(True):])
         self.assertNotIn("passer-left", self.actions(client))
         self.assertEqual(self.actions(client).count("passer-in-way"), 1)
+
+    def test_a_golem_in_her_way_is_fought_though_out_of_league(self):
+        """A passer-by she fights in her way is not let go as an
+        out-of-league kind that is not hitting her: let go, it would only
+        be found in her way again."""
+        client, task = self.passer_farm((9, 8, "lava golem"), row=True)
+        client.out_of_league_kinds = {"lava golem": time.monotonic() + 600}
+        with patch("atrinik_bot.tasks.authored_cone_immunities",
+                   return_value=self.GOLEM_IMMUNE):
+            self.tick(client, task)
+            for _ in range(2):
+                self.wait(client, task)
+                self.tick(client, task)
+        self.assertEqual(task._engaged_target[0], 900)
+        self.assertEqual(client.targets[-1][2], 900)
+        self.assertNotIn("passer-left", self.actions(client))
 
     def test_her_target_far_below_her_is_still_fought(self):
         """Her target is fought however far below her: Torathog (level 19)

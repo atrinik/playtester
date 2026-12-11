@@ -346,8 +346,8 @@ def recent_hostile_attackers(client: AtrinikClient,
 # 2026-12-11): on the way to an objective, an outclassed creature she is
 # not there for is left alone unless it is in her way (passer_in_way) or
 # has kept hitting her where she stands for PASSER_PEST_SECONDS
-# (PasserPest). The farm judges only the passers-by within
-# PASSER_WAY_SQUARES of her: its patrol walks up to the others.
+# (PasserPest). Only the passers-by within PASSER_WAY_SQUARES of her are
+# judged: the farm's patrol and the walk's plan walk up to the others.
 PASSER_WAY_SQUARES = 2
 PASSER_PEST_SECONDS = 60.0
 
@@ -4311,7 +4311,7 @@ class FarmTask(BotTask):
         # Also filled by NavigateThenTask: (client, threats) -> the ids of
         # the threats far below her level (NavigateThenTask.outclassed_in).
         # Without it no creature is a passer-by (passers_by).
-        self.outclassed_ids: Callable[[Any, list], set[int]] | None = None
+        self.outclassed_ids: Callable[..., set[int]] | None = None
         # The last passer-by found in her way, or pestering her (passers_by):
         # it stays her fight while she is engaged with it.
         self._passer_blocker_id = 0
@@ -10523,7 +10523,8 @@ class FarmTask(BotTask):
         by her patrol step), or, engaged with nothing, passers-by alone
         have hit her where she stands for PASSER_PEST_SECONDS (PasserPest):
         then she fights the one hitting her. Either stays her fight while
-        she is engaged with it (engage_blocker).
+        she is engaged with it (engage_blocker) and it keeps within 4
+        tiles.
         """
         if self.outclassed_ids is None or not threats:
             self._passer_pest.since = None
@@ -10535,9 +10536,12 @@ class FarmTask(BotTask):
                       if entry[3].target_id in outclassed and
                       not self.hunts(client, entry[1], entry[2], entry[3])]
         engaged_id = self._engaged_target[0] if self._engaged_target else 0
+        # Fought while she is engaged with it and it keeps within 4 tiles:
+        # one that walks off is let be again.
         blocker = next((entry for entry in candidates
                         if engaged_id == self._passer_blocker_id and
-                        entry[3].target_id == engaged_id), None)
+                        entry[3].target_id == engaged_id and
+                        entry[0] <= 4), None)
         if engaged_id:
             # A fight of hers is no stand under passers-by's hits.
             self._passer_pest.since = None

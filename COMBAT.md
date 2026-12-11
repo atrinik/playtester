@@ -3106,8 +3106,11 @@ objective's own map.
   every hit of the last 10 s theirs (`PasserPest`), she fights the
   nearest of the kind the hit text names (`passer-pest`,
   `navigation-passer-pest`), as one in her way: the contact ends, and
-  with it the hold on her rests and the farm circuit's errands. On the
-  farm only while she is engaged with nothing.
+  with it the hold on her rests and the farm circuit's errands. The count
+  starts again on a step of hers, a 10 s gap with no hit, and any fight of
+  hers. It stays her fight while she is committed to it and it keeps
+  close (on the walk within `PASSER_WAY_SQUARES`, on the farm within 4
+  tiles): one that walks off is let be.
 - **Safety is unchanged.** Heals, the flee line and its attacker count
   (on a neutral farm too), out-healed retreats, emergency recall, retreat
   steps and the walk's held-fire halos still count passers-by. So does the
@@ -3120,20 +3123,22 @@ objective's own map.
   square, or her destination square on the destination map), round
   learned fixtures and live occupants as her own plan goes; on the farm,
   her patrol step's path to the square it is taking her to (after its
-  storm and hold rules). Passers-by are in her way when that path, laid
-  through them, runs through one and no path goes round them
-  (`passer_in_way`). The one she fights is the first along her path whose
-  square alone, left open, lets a path through (a golem in a one-wide gap
-  ahead, not one she could walk round before it), else the first along
-  her path. On a walk any passer-by in view counts, at any distance: her
-  plan would never walk her up to one, so she walks up to it and fights
-  it; the walk judges it again every tick, so one that steps aside is let
-  be. On the farm only those within `PASSER_WAY_SQUARES` (2) of her count:
-  its patrol walks up to the others; there she engages the one in her way
-  and fights it from the next tick. A learned blocked square that a
-  passer-by stands on counts as the passer-by, not the map. She fights
-  that one on any map, held fire or not, hit or not
-  (`navigation-passer-in-way`, `passer-in-way`).
+  storm and hold rules). Passers-by within `PASSER_WAY_SQUARES` (2) of
+  her are in her way when that path, laid through them, runs through one
+  and no path goes round them (`passer_in_way`). The one she fights is
+  the first along her path whose square alone, left open, lets a path
+  through (a golem in a one-wide gap, not one she could walk round on the
+  way to it), else the first along her path. Farther passers-by she walks
+  up to: the farm's patrol takes no account of creatures, and the walk's
+  plan, which goes round live occupants, goes through them
+  (`NavigateTask.passable_ids`); before, one far along a one-wide way held
+  a walk where it stood. The walk judges it every tick, so one that steps
+  aside is let be; on the farm she engages it in her patrol step and
+  fights it from the next tick. A learned blocked square that a passer-by
+  stands on counts as the passer-by, not the map. She fights that one on
+  any map, held fire or not, hit or not (`navigation-passer-in-way`,
+  `passer-in-way`), but never before anything else beside her, hitting
+  her or committed to in view: that comes first.
 - **With her weapon when her spell cannot hurt it.** When her spell
   cannot hurt the passer-by she fights (`cone_useless`) and she wields a
   weapon, that fight is her weapon's by the ordinary melee rules
@@ -3149,7 +3154,8 @@ objective's own map.
 - **Nothing under way, no passers-by.** A walk whose navigation failed (no
   route at all), the farm circuit's escape from a failed route
   (`_recover_failed_navigation`, and the walk's own defence for
-  `ROUTE_FAILURE_ESCAPE_GAP_SECONDS` after it: `_passers_off_until`) and
+  `ROUTE_FAILURE_ESCAPE_GAP_SECONDS` after it, until a route is planned
+  again: `_passers_off_until`) and
   the recovery phase's defence (hit with nothing under way) have none:
   every attacker is fought as before
   (`_defend_while_navigating(passers=False)`).
@@ -3160,12 +3166,15 @@ Regression tests: `test_a_golem_on_her_way_to_torathog_is_left_alone`,
 `test_a_passer_by_still_counts_for_her_safety`,
 `test_a_pack_her_cone_cannot_hurt_is_walked_past`,
 `test_a_pack_her_cone_can_hurt_is_a_pack_as_before`,
-`test_a_golem_pestering_her_for_a_minute_is_fought` (the farm), and
+`test_a_golem_pestering_her_for_a_minute_is_fought`,
+`test_a_golem_in_her_way_is_fought_though_out_of_league` (the farm), and
 `test_a_passer_by_off_her_way_is_walked_past`,
 `test_a_passer_by_in_her_way_is_fought_unhit`,
 `test_a_passer_by_farther_along_a_one_wide_way_is_walked_up_to`,
+`test_a_real_attacker_beside_her_comes_before_a_passer_by`,
 `test_a_chokepoint_passer_by_is_the_one_in_her_way`,
 `test_a_passer_by_pestering_her_on_her_way_is_fought`,
+`test_the_pest_count_starts_again_on_a_step_or_a_gap`,
 `test_a_passer_by_selected_by_its_hit_turns_combat_off`,
 `test_a_passer_by_beside_a_pack_never_holds_her_split`,
 `test_a_critical_escape_with_no_step_fights_a_passer_by`,
@@ -3181,7 +3190,10 @@ casts, so a single-target caster casts at one in her way, and a pack of
 creatures such a spell cannot hurt keeps the pack rules; a cone she casts
 at a target still burns a passer-by inside it (a pack cast never wakes
 one, as for any bystander); a passer-by's hits still hold her rests and
-the circuit's errands for up to `PASSER_PEST_SECONDS`; and her own
+the circuit's errands for up to `PASSER_PEST_SECONDS`; safety still
+counts a passed pack: three golems near her set the farm's flee line to
+94% (`pack_flee`), so a hit on her among them still sends her into the
+low-health retreat, as before; and her own
 target counts toward `OUTCLASSED_PACK` as before, so Torathog and the two
 stone giant captains beside his spawn ((12, 17), (13, 22)), all within 4
 tiles of her, are a pack her cone can hurt: the pack rules apply there.
