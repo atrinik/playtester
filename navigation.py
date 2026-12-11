@@ -6521,7 +6521,8 @@ class NavigateThenTask(BotTask):
         within PASSER_REACH that blocks her way (_blocking_passer; not
         while anything else is within PASSER_CLEAR), or whose hits alone
         have held her where she stands for PASSER_PEST_SECONDS
-        (PasserPest); either stays her fight while it is in reach. A walk
+        (PasserPest); either stays her fight while it is in reach and
+        nothing else comes first, which lets it go. A walk
         with no route (its navigation failed), or just after the farm
         circuit's escape from a failed route (_passers_off_until), has
         none.
@@ -6530,6 +6531,7 @@ class NavigateThenTask(BotTask):
                 self.navigation.status == TaskStatus.FAILED or
                 time.monotonic() < self._passers_off_until):
             self._passer_pest.since = None
+            self._passer_blocker_id = 0
             return set(), None
         m = client.state.map
         farm = (isinstance(self.task, FarmTask) and
@@ -6571,6 +6573,9 @@ class NavigateThenTask(BotTask):
                     if recorder is not None:
                         recorder("navigation-passer-pest",
                                  f"target={blocker[3].target_id}")
+        if busy:
+            # Let go: something else comes first.
+            self._passer_blocker_id = 0
         if blocker is not None or busy:
             # A fight of hers is no stand under passers-by's hits.
             self._passer_pest.since = None
@@ -6583,11 +6588,11 @@ class NavigateThenTask(BotTask):
         """The passer-by among ``near`` that blocks her way, or None.
 
         Only once her own plan has found no way on (NavigateTask's
-        _no_route_since, from _click_path), and judged as that plan judges
-        it: round its learned blocks and the live occupants in view now
-        (her goal square left open, an NPC's say, unless a passer-by stands
-        on it). If no way goes round them but one opens with these
-        passers-by's squares open, the first of them along it blocks her."""
+        _no_route_since, from _click_path), and judged round its learned
+        blocks and the live occupants in view now (her goal square left
+        open, an NPC's say, unless one of these passers-by stands on it).
+        If no way goes round them but one opens with these passers-by's
+        squares open, the first of them along it blocks her."""
         navigation = self.navigation
         goal = self._way_out(client) if navigation._no_route_since else None
         if goal is None or not near:
@@ -7244,6 +7249,8 @@ class NavigateThenTask(BotTask):
         # below but the one she fights of them, and their hits alone start
         # none. Retreats, the critical escape and safety still count them
         # (nearby).
+        if not passers:
+            self._passer_blocker_id = 0
         passers, blocker = (
             self._passers_by(client, threats, outclassed, committed_id)
             if passers else (set(), None))
