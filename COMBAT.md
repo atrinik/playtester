@@ -1484,10 +1484,13 @@ substantially". The decision was: "Rod only, wands for emergencies".
     way. An emergency recall any task confirmed in the last 30 s does
     count as under way: the server would build a second force beside it;
   - no hostile contact in the last 10 s;
-  - no threat as `transit_threat_count` counts them: the engaged target,
-    a creature hitting her, or one within its detection radius. An
-    outclassed passer-by, which the walk leaves alone, counts too: the
-    rod waits until it is behind her;
+  - no threat within 4 tiles as `transit_threat_count` counts them: the
+    engaged target, a creature hitting her, or one within its detection
+    radius. An outclassed passer-by, which the walk leaves alone, counts
+    too, while it is in that range and for 10 s after its hits: the rod
+    waits until she has left it out of that range. A passer-by that
+    follows her and keeps hitting her holds the rod off for that walk
+    (an accepted limit: she is not out of combat);
   - not on a square or map known to block magic (`spell_blocked_here`).
 
   `recall_home_blocker` checks these, and the walk never asks in the
@@ -1504,9 +1507,9 @@ substantially". The decision was: "Rod only, wands for emergencies".
   starting to build up inside you." While the rod is readied, fired and
   in flight she holds where she stands, as recovery's own hold does:
   recall mode first (`recall_pending_step`). Under contact she then heals,
-  takes the low-health retreat or defends, fighting every attacker (no
-  passer-by is left alone while she stands): the force lands however she
-  moves or is hit. Otherwise her safety policy runs.
+  takes the low-health retreat or defends as on any walk, except that no
+  passer-by is left alone while she holds (`passers=False`): the force
+  lands however she moves or is hit. Otherwise her safety policy runs.
 
   A recall in flight holds off an emergency one for
   `RECALL_IN_FLIGHT_SECONDS` (30 s), since that would bring her to the
@@ -3158,8 +3161,9 @@ three as a pack (`farm-pack-split reason=futile`). The owner's rule: on
 the way to an objective, a monster far below her that does not block her
 way is left alone. It holds on every walk with a defence (quest and farm
 trips, errands, the recovery phase's walk home), on the maps she crosses
-and on the objective's own map. A walk home that stands for its rod's
-recall is the exception: she holds rather than walks (below).
+and on the objective's own map. A walk home that holds while its rod's
+recall is under way is an exception: she holds rather than walks
+(below).
 
 - **Passer-by.** Outclassed (as above) and not one she is there for: on a
   farm's own map its species (`target_pattern`; a farm naming none is
@@ -3224,7 +3228,7 @@ recall is the exception: she holds rather than walks (below).
   the farm circuit's escape from a failed route (and the walk's own
   defence for `ROUTE_FAILURE_ESCAPE_GAP_SECONDS` after it,
   `_passers_off_until`), the recovery phase's defence, and a walk home's
-  hold while its rod's recall builds
+  hold while its rod's recall is under way
   ([home by rod](#home-by-rod-of-recall-owner-decision-2026-12-11)) fight
   every attacker as before (`_defend_while_navigating(passers=False)`).
 

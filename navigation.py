@@ -7157,13 +7157,14 @@ class NavigateThenTask(BotTask):
 
         ``own_walk``: called from this task's own tick, the only caller for
         which the critical escape (_critical_escape_due) runs. The farm
-        circuit's legs and holds and the recovery phase's defence call it
+        circuit's legs and holds, the recovery phase's defence and a walk
+        home's hold for its rod's recall (_hold_for_recall_home) call it
         without.
         ``passers``: whether she is on her way, so passers-by are left alone
         (_passers_by). A defence with nothing under way (the recovery
         phase's, the farm circuit's escape from a failed route, a walk
-        home's hold while its rod's recall builds) passes False: every
-        attacker is fought as before.
+        home's hold while its rod's recall is under way) passes False:
+        every attacker is fought as before.
         """
         if not self.combat_approach or not combat_allowed(client):
             # In recall mode (combat_allowed) the farm task only retreats.
