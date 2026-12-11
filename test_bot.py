@@ -14816,6 +14816,53 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                         task._defend_while_navigating(client)))
                     self.assertEqual(client.targets[-1][2], 901)
 
+    def test_a_far_passer_by_on_the_only_way_round_is_still_in_the_way(self):
+        """The dry row with a one-wide loop round (19, 13) that crosses
+        column 19 only at (19, 8): a golem on the row 3 squares off is in
+        her way though the loop goes round it, as another golem 5 squares
+        off stands on the loop, an occupant to her plan as to this check."""
+        for destination in ("/farm", "/test"):
+            with self.subTest(destination=destination):
+                client, task = self._passer_corridor(destination)
+                node = task.navigation.graph.nodes["/test"]
+                node.terrain.update({square: 1 for square in (
+                    (21, 12), (21, 11), (21, 10), (20, 9), (19, 8), (18, 9),
+                    (17, 10), (17, 11), (17, 12))})
+                self._golem_at(client, 19)
+                self._golem_at(client, 19, 8, target_id=902)
+                task.navigation._movement_blockers(client)
+                self.assertTrue(asyncio.run(
+                    task._defend_while_navigating(client)))
+                self.assertEqual(client.targets[-1][2], 901)
+
+    def test_danger_or_other_hits_hold_off_the_passer_by_rule(self):
+        """Busy comes first: a creature 4 or more levels above her within
+        5 tiles (the walk's danger avoidance), or hits from something not a
+        passer-by while it is in view (a spell is named by itself, not by
+        its caster). The golem in her way is not fought meanwhile."""
+        for destination in ("/farm", "/test"):
+            for case in ("danger", "spell"):
+                with self.subTest(destination=destination, case=case):
+                    client, task = self._passer_corridor(destination)
+                    self._golem_at(client, 21)
+                    m = client.state.map
+                    if case == "danger":
+                        task.navigation.graph.monster_levels[
+                            "hill giant"] = 70
+                        m.tile(4, 6).objects[3] = MapObject(
+                            3, 1, 0, 0, name="hill giant", target_id=950,
+                            target_hp=100)
+                    else:
+                        m.tile(2, 6).objects[3] = MapObject(
+                            3, 1, 0, 0, name="kobold shaman",
+                            target_id=950, target_hp=100)
+                        self._hit(client, "magic bullet")
+                    asyncio.run(task._defend_while_navigating(client))
+                    self.assertNotIn(901, [t for _, _, t in client.targets])
+                    self.assertNotIn(
+                        "navigation-passer-in-way",
+                        [action for action, _ in client.decisions])
+
     def test_the_pest_count_starts_again_on_a_step_or_a_gap(self):
         """PasserPest counts only while passers-by alone hit her where she
         stands: a step of hers, or 10 s with no hit, starts it again."""

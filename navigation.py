@@ -6550,19 +6550,26 @@ class NavigateThenTask(BotTask):
             self._passer_pest.since = None
             return set(), None
         ids = {entry[3].target_id for entry in candidates}
-        # Busy: committed to something else in view, or something else
-        # beside her whose kind hit text of the last 3 s names. That comes
-        # first. Hits from nothing in view, or a creature across water
-        # beside her that never hits her, keep nothing waiting.
-        named = {FarmTask._kind_key(name)
-                 for name in recent_hostile_attackers(client, 3.0)}
-        busy = (committed_id not in ids and any(
-            entry[3].target_id == committed_id for entry in threats)) or any(
-                entry[0] <= 1 and entry[3].target_id not in ids and
-                named & {FarmTask._kind_key(entry[3].name),
-                         FarmTask._kind_key(
-                             map_object_visual_name(client, entry[3]))}
-                for entry in threats)
+        # Busy, which comes first: committed to something else in view; hit
+        # (or missed) in the last 3 s by anything but passers-by
+        # (passer_contact; a spell or arrow is named by itself, not its
+        # caster) with something else in view; or a creature 4 or more
+        # levels above her within 5 tiles (the walk's danger avoidance).
+        # Hits from nothing in view, or a creature across water that never
+        # hits her, keep nothing waiting.
+        others = [entry for entry in threats if entry[3].target_id not in ids]
+        player_level = int(client.state.stats.get("level", 0) or 0)
+        resolver = getattr(navigation.graph, "monster_level", None)
+        busy = (any(entry[3].target_id == committed_id
+                    for entry in others) or
+                bool(others and recent_hostile_contact(client, 3.0) and
+                     not passer_contact(client, threats, ids, 3.0)) or
+                bool(resolver is not None and any(
+                    entry[0] <= 5 and resolver(
+                        entry[3].name, map_object_visual_name(
+                            client, entry[3]),
+                        map_path=m.path) >= player_level + 4
+                    for entry in others)))
         if busy:
             self._passer_pest.since = None
             return ids, None
@@ -6580,10 +6587,13 @@ class NavigateThenTask(BotTask):
                        for entry in candidates}
             # Learned fixtures and live occupants close her way as for the
             # walk's own plan (_movement_blockers, held-fire halos aside);
-            # one a passer-by stands on is that passer-by, not the map.
+            # one a passer-by in reach stands on is that passer-by, not the
+            # map. Farther passers-by stay occupants, as to her plan.
             learned = (set(navigation._runtime_blocked) |
-                       set(navigation._temporary_blocked)) - set(
-                           squares.values())
+                       set(navigation._temporary_blocked)) - {
+                square for square in squares.values()
+                if max(abs(square[0] - here[0]), abs(square[1] - here[1]))
+                <= self.PASSER_REACH}
             allow_locked = navigation._allow_locked(client)
 
             def path_to(held):
@@ -7289,14 +7299,16 @@ class NavigateThenTask(BotTask):
         contact = (recent_hostile_contact(client, 3.0) and
                    (self._escaping or
                     not passer_contact(client, threats, passers, 3.0)))
-        hold_fire = (
+        held = (
             ((m.path != self.navigation.destination and not seam_contact) or
              self.navigation.care_holds_fire(m.path)) and
             not (contact and
                  (self.navigation.status == TaskStatus.FAILED or
                   time.monotonic() - self._last_moved_at >=
-                  self.TRANSIT_CORNERED_SECONDS)) and
-            blocker is None)
+                  self.TRANSIT_CORNERED_SECONDS)))
+        # The fire held but for the passer-by in her way: pack avoidance
+        # and the pack pull go by it (the passer-by changes neither).
+        hold_fire = held and blocker is None
         # The seam fight replaces the pack split and avoidance only with an
         # attacker beside her; with the pack still at range they run as
         # before, so she never closes in on it.
@@ -7317,7 +7329,7 @@ class NavigateThenTask(BotTask):
         approach_stand = (approach == "stand" and
                           not self.navigation.care_holds_fire(m.path))
         if approach_stand:
-            hold_fire = False
+            hold_fire = held = False
         combat_released = False
         if hold_fire:
             engaged = (self.task._engaged_target
@@ -7426,6 +7438,7 @@ class NavigateThenTask(BotTask):
             approach = "stand"
             approach_stand = not self.navigation.care_holds_fire(m.path)
             hold_fire = hold_fire and not approach_stand
+            held = held and not approach_stand
         player_level = int(client.state.stats.get("level", 0) or 0)
         resolver = getattr(self.navigation.graph, "monster_level", None)
         dangerous = []
@@ -7513,7 +7526,7 @@ class NavigateThenTask(BotTask):
                           if isinstance(self.task, FarmTask) else None)
         if (safe and nearest is not None and nearest[0] > 2 and
                 len(pull_pack) >= 2 and
-                (pack_offensive is None or hold_fire) and
+                (pack_offensive is None or held) and
                 not self._cornered_target and not seam_beside and
                 not approach_stand):
             # A cornered fight at range is not turned into a pack avoidance
@@ -7578,7 +7591,9 @@ class NavigateThenTask(BotTask):
                 self._defending = False
                 return False
         if (safe and nearest is not None and nearest[0] > 2 and
-                len(pull_pack) >= 2 and not hold_fire and
+                len(pull_pack) >= 2 and not held and
+                (blocker is None or
+                 nearest[3].target_id != blocker[3].target_id) and
                 time.monotonic() - self._last_pull_at >= 2.5):
             offensive = pack_offensive
             if (offensive is not None and

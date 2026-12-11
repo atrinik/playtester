@@ -3133,18 +3133,24 @@ objective's own map.
   gap the walk's defence closes to fight: her plan goes round live
   occupants, so one farther along a one-wide way would hold her, and she
   closes on it and fights it, as she would any creature that near on the
-  objective's map (beyond 4 she closes on nothing, as before). The walk
-  judges it every tick, so one that steps aside is let be. On the farm,
+  objective's map (beyond 4 she closes on nothing, as before); a farther
+  passer-by stays an occupant in this judgement as in her plan, so one on
+  the only way round leaves the nearer one in her way. The walk judges it
+  every tick, so one that steps aside is let be. On the farm,
   near is within `PASSER_WAY_SQUARES` (2): its patrol steps go round
   passers-by where they can and otherwise walk up to them; there she
   engages the one in her way and fights it from the next tick. A learned
   blocked square that a passer-by stands on counts as the passer-by, not
   the map. She fights that one on any map, held fire or not, hit or not
-  (`navigation-passer-in-way`, `passer-in-way`), but not while she is
-  busy: committed to something else in view, or with something else
-  beside her whose kind hit text names. Hits from nothing in view, or a
-  creature across water beside her that never hits her, keep nothing
-  waiting.
+  (`navigation-passer-in-way`, `passer-in-way`), but not while the walk
+  is busy: committed to something else in view; hit or missed in the last
+  3 s by anything but passers-by while something else is in view (a spell
+  or arrow is named by itself, not by its caster); or with a creature 4 or
+  more levels above her within 5 tiles, whose avoidance comes first. Hits
+  from nothing in view, or a creature across water that never hits her,
+  keep nothing waiting. A passer-by in reach that she fights changes
+  neither the walk's pack avoidance nor its pack pull, which go by the
+  fire she would otherwise hold, and the pull is never cast at it.
 - **With her weapon when her spell cannot hurt it.** When her spell
   cannot hurt the passer-by she fights (`cone_useless`) and she wields a
   weapon, that fight is her weapon's by the ordinary melee rules
@@ -3178,6 +3184,8 @@ Regression tests: `test_a_golem_on_her_way_to_torathog_is_left_alone`,
 `test_a_passer_by_farther_along_a_one_wide_way_is_fought`,
 `test_a_real_attacker_beside_her_comes_before_a_passer_by`,
 `test_a_passer_by_in_her_way_is_fought_whatever_else_is_about`,
+`test_a_far_passer_by_on_the_only_way_round_is_still_in_the_way`,
+`test_danger_or_other_hits_hold_off_the_passer_by_rule`,
 `test_a_chokepoint_passer_by_is_the_one_in_her_way`,
 `test_a_passer_by_pestering_her_on_her_way_is_fought`,
 `test_the_pest_count_starts_again_on_a_step_or_a_gap`,
