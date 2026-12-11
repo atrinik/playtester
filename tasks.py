@@ -3520,6 +3520,8 @@ class FarmTask(BotTask):
     # provided the square is this close to her.
     PULL_SQUARE_SPAWN_RANGE = 6
     PULL_SQUARE_REACH = 7
+    # The farthest next patrol square she may hold beside (patrol_holds).
+    PATROL_HOLD_TILES = 1
     FINISHER_FEEDBACK_GRACE_SECONDS = 2.0
     WIZARD_FINISHER_CAST_LIMIT = 6
     # Spell-only training holds its target this far away between casts:
@@ -10092,6 +10094,43 @@ class FarmTask(BotTask):
         return ((node is not self.map_node and not node.terrain) or
                 node.walkable(world_x, world_y))
 
+    def patrol_holds(self, client: AtrinikClient, here: tuple[int, int],
+                     square: tuple[int, int]) -> bool:
+        """Whether she holds on ``here`` rather than step to the patrol's
+        next ``square``, counting it as visited.
+
+        She must stand on a patrol square of the farm map (map_node), and
+        ``square`` must be within PATROL_HOLD_TILES of it and be the pull
+        square of one or more lone spawns (pull_squares; a storm group's
+        square is never passed this way: standing on it wakes the group).
+        Each of those spawns must sense her on ``here`` whenever it would
+        on ``square`` (senses, with the range of ``square``: in sight, and
+        no farther), so the step would wake none she does not wake
+        already. Any other
+        patrol (a quest's squares, squares to stand on and pick up) she
+        walks as before. On a storm group's square she holds only while
+        she can pay for its group (storm_patrol_skip); one she cannot pay
+        for she steps off, as before.
+        """
+        node = self.map_node
+        square = (int(square[0]), int(square[1]))
+        if (node is None or node.path != client.state.map.path or
+                square == here or square in self.storm_groups or
+                max(abs(square[0] - here[0]), abs(square[1] - here[1])) >
+                self.PATROL_HOLD_TILES or
+                not any(tuple(point) == here for point in self.patrol)):
+            return False
+        spawns = [spawn for spawn, goal in self.pull_squares.items()
+                  if goal == square]
+        if not spawns or not all(
+                senses(node, spawn, here, math.isqrt(
+                    (spawn[0] - square[0]) ** 2 +
+                    (spawn[1] - square[1]) ** 2))
+                for spawn in spawns):
+            return False
+        return (here not in self.storm_groups or
+                not self.storm_patrol_skip(client, here))
+
     def patrol_step_direction(
             self, start: tuple[int, int], goal: tuple[int, int],
             excluded: set[tuple[int, int]] | None = None) -> int:
@@ -10980,6 +11019,15 @@ class FarmTask(BotTask):
                 world_x, world_y = self.patrol[
                     self._patrol_index % len(self.patrol)]
             else:
+                self._last_action = time.monotonic()
+                return
+            # Live on 2026-12-11 she paced between two neighbouring squares
+            # every 2 s while she waited for respawns (patrol_holds).
+            if self.patrol_holds(
+                    client, (client.state.map.world_x,
+                             client.state.map.world_y),
+                    (world_x, world_y)):
+                self._patrol_index += 1
                 self._last_action = time.monotonic()
                 return
             if self.map_node is not None:
