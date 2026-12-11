@@ -346,8 +346,9 @@ def recent_hostile_attackers(client: AtrinikClient,
 # 2026-12-11): on the way to an objective, an outclassed creature she is
 # not there for is left alone unless it is in her way (passer_in_way) or
 # has kept hitting her where she stands for PASSER_PEST_SECONDS
-# (PasserPest). Only the passers-by within PASSER_WAY_SQUARES of her are
-# judged: the farm's patrol and the walk's plan walk up to the others.
+# (PasserPest). The farm judges only the passers-by within
+# PASSER_WAY_SQUARES of her (its patrol walks up to the others), the walk
+# those within NavigateThenTask.PASSER_REACH.
 PASSER_WAY_SQUARES = 2
 PASSER_PEST_SECONDS = 60.0
 
@@ -10523,8 +10524,8 @@ class FarmTask(BotTask):
         by her patrol step), or, engaged with nothing, passers-by alone
         have hit her where she stands for PASSER_PEST_SECONDS (PasserPest):
         then she fights the one hitting her. Either stays her fight while
-        she is engaged with it (engage_blocker) and it keeps within 4
-        tiles.
+        she is engaged with it (engage_blocker) and it keeps within
+        CASTER_MAX_RANGE.
         """
         if self.outclassed_ids is None or not threats:
             self._passer_pest.since = None
@@ -10536,12 +10537,13 @@ class FarmTask(BotTask):
                       if entry[3].target_id in outclassed and
                       not self.hunts(client, entry[1], entry[2], entry[3])]
         engaged_id = self._engaged_target[0] if self._engaged_target else 0
-        # Fought while she is engaged with it and it keeps within 4 tiles:
-        # one that walks off is let be again.
+        # Fought while she is engaged with it and it keeps within the
+        # farthest she kites a spell target (CASTER_MAX_RANGE): one that
+        # walks off is let be again.
         blocker = next((entry for entry in candidates
                         if engaged_id == self._passer_blocker_id and
                         entry[3].target_id == engaged_id and
-                        entry[0] <= 4), None)
+                        entry[0] <= self.CASTER_MAX_RANGE), None)
         if engaged_id:
             # A fight of hers is no stand under passers-by's hits.
             self._passer_pest.since = None

@@ -14732,38 +14732,33 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn(901, [target for _, _, target in client.targets])
         self.assertIn(True, client.combat)
 
-    def test_a_passer_by_farther_along_a_one_wide_way_is_walked_up_to(self):
-        """Her own plan goes round live occupants, so a golem 3 or 6
-        squares along the one dry row would hold her for ever. Farther off
-        than PASSER_WAY_SQUARES it is no occupant to her plan
-        (passable_ids): she walks on, and two squares from it, with no way
-        round, it is in her way and fought."""
+    def test_a_passer_by_farther_along_a_one_wide_way_is_fought(self):
+        """Her own plan goes round live occupants, so a golem 3 squares
+        along the one dry row would hold her: within PASSER_REACH (the gap
+        the walk's defence closes to fight) it is in her way, and she
+        closes on it and fights it, on either map. Farther off it is left
+        alone as any creature that far is (the walk closes no wider gap)."""
         for destination in ("/farm", "/test"):
-            for golem_x in (19, 16):
-                with self.subTest(destination=destination, golem_x=golem_x):
-                    client, task = self._passer_corridor(destination)
-                    self._golem_at(client, golem_x)
-                    self.assertFalse(asyncio.run(
-                        task._defend_while_navigating(client)))
-                    self.assertEqual(client.targets, [])
-                    self.assertEqual(task.navigation.passable_ids, {901})
-                    # No occupant to her plan (a transit map's held-fire
-                    # halo yields as ever once it alone closes her way).
-                    task.navigation._movement_blockers(client)
-                    self.assertNotIn((golem_x, 13),
-                                     task.navigation._temporary_blocked)
-                    # She has walked up to it.
-                    client.state.map.tiles.clear()
-                    client.state.map.world_x = golem_x + 2
-                    self._golem_at(client, golem_x)
-                    self.assertTrue(asyncio.run(
-                        task._defend_while_navigating(client)))
-                    self.assertEqual(client.targets[-1][2], 901)
-                    self.assertEqual(task.navigation.passable_ids, set())
+            with self.subTest(destination=destination):
+                client, task = self._passer_corridor(destination)
+                self._golem_at(client, 19)
+                self.assertTrue(asyncio.run(
+                    task._defend_while_navigating(client)))
+                self.assertEqual(client.targets[-1][2], 901)
+                self.assertEqual(client.combat, [True])
+                self.assertEqual(len(client.direct_moves), 1)
+                dx, _ = c.DIRECTION_DELTAS[client.direct_moves[0][0]]
+                self.assertEqual(dx, -1)
+                client, task = self._passer_corridor(destination)
+                self._golem_at(client, 16)
+                self.assertFalse(asyncio.run(
+                    task._defend_while_navigating(client)))
+                self.assertEqual(client.targets, [])
 
     def test_a_real_attacker_beside_her_comes_before_a_passer_by(self):
         """An orc of unknown level (no passer-by) beside her and hitting
-        her comes first: the golem in her way is not fought meanwhile."""
+        her comes first: the golem in her way is not fought meanwhile,
+        nor a golem pestering her once the orc arrives."""
         for destination in ("/farm", "/test"):
             with self.subTest(destination=destination):
                 client, task = self._passer_corridor(destination)
@@ -14781,6 +14776,45 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 self.assertNotIn(
                     "navigation-passer-in-way",
                     [action for action, _ in client.decisions])
+        # A golem behind her she fights as a pest: an orc arriving beside
+        # her and hitting her takes over.
+        from .tasks import PASSER_PEST_SECONDS
+        client, task = self._passer_corridor("/test")
+        self._golem_at(client, 23)
+        self._hit(client, "lava golem")
+        asyncio.run(task._defend_while_navigating(client))
+        here, _ = task._passer_pest.since
+        task._passer_pest.since = (
+            here, time.monotonic() - PASSER_PEST_SECONDS - 1)
+        self._hit(client, "lava golem")
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets[-1][2], 901)
+        client.state.map.tile(9, 9).objects[3] = MapObject(
+            3, 1, 0, 0, name="orc", target_id=801, target_hp=100)
+        for _ in range(2):
+            self._hit(client, "orc")
+            task._last_defense_action = 0.0
+            asyncio.run(task._defend_while_navigating(client))
+        self.assertEqual(client.targets[-1][2], 801)
+
+    def test_a_passer_by_in_her_way_is_fought_whatever_else_is_about(self):
+        """Neither a bat of unknown level over the water beside her that
+        never hits her, nor hit text naming nothing in view, keeps her from
+        the golem in her way: only something she fights comes first."""
+        for destination in ("/farm", "/test"):
+            for case in ("bat", "unseen"):
+                with self.subTest(destination=destination, case=case):
+                    client, task = self._passer_corridor(destination)
+                    self._golem_at(client, 21)
+                    if case == "bat":
+                        client.state.map.tile(8, 7).objects[3] = MapObject(
+                            3, 1, 0, 0, name="brown bat", target_id=900,
+                            target_hp=100)
+                    else:
+                        self._hit(client, "orc")
+                    self.assertTrue(asyncio.run(
+                        task._defend_while_navigating(client)))
+                    self.assertEqual(client.targets[-1][2], 901)
 
     def test_the_pest_count_starts_again_on_a_step_or_a_gap(self):
         """PasserPest counts only while passers-by alone hit her where she

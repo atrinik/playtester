@@ -3109,8 +3109,9 @@ objective's own map.
   with it the hold on her rests and the farm circuit's errands. The count
   starts again on a step of hers, a 10 s gap with no hit, and any fight of
   hers. It stays her fight while she is committed to it and it keeps
-  close (on the walk within `PASSER_WAY_SQUARES`, on the farm within 4
-  tiles): one that walks off is let be.
+  close (on the walk within `PASSER_REACH`, 4, and nothing else keeps her
+  busy; on the farm within `CASTER_MAX_RANGE`, 8, the farthest she kites):
+  one that walks off is let be.
 - **Safety is unchanged.** Heals, the flee line and its attacker count
   (on a neutral farm too), out-healed retreats, emergency recall, retreat
   steps and the walk's held-fire halos still count passers-by. So does the
@@ -3123,22 +3124,27 @@ objective's own map.
   square, or her destination square on the destination map), round
   learned fixtures and live occupants as her own plan goes; on the farm,
   her patrol step's path to the square it is taking her to (after its
-  storm and hold rules). Passers-by within `PASSER_WAY_SQUARES` (2) of
-  her are in her way when that path, laid through them, runs through one
-  and no path goes round them (`passer_in_way`). The one she fights is
-  the first along her path whose square alone, left open, lets a path
-  through (a golem in a one-wide gap, not one she could walk round on the
-  way to it), else the first along her path. Farther passers-by she walks
-  up to: the farm's patrol takes no account of creatures, and the walk's
-  plan, which goes round live occupants, goes through them
-  (`NavigateTask.passable_ids`); before, one far along a one-wide way held
-  a walk where it stood. The walk judges it every tick, so one that steps
-  aside is let be; on the farm she engages it in her patrol step and
-  fights it from the next tick. A learned blocked square that a passer-by
-  stands on counts as the passer-by, not the map. She fights that one on
-  any map, held fire or not, hit or not (`navigation-passer-in-way`,
-  `passer-in-way`), but never before anything else beside her, hitting
-  her or committed to in view: that comes first.
+  storm and hold rules). Passers-by near her are in her way when that
+  path, laid through them, runs through one and no path goes round them
+  (`passer_in_way`). The one she fights is the first along her path
+  whose square alone, left open, lets a path through (a golem in a
+  one-wide gap, not one she could walk round on the way to it), else the
+  first along her path. Near is, on a walk, within `PASSER_REACH` (4), the
+  gap the walk's defence closes to fight: her plan goes round live
+  occupants, so one farther along a one-wide way would hold her, and she
+  closes on it and fights it, as she would any creature that near on the
+  objective's map (beyond 4 she closes on nothing, as before). The walk
+  judges it every tick, so one that steps aside is let be. On the farm,
+  near is within `PASSER_WAY_SQUARES` (2): its patrol steps go round
+  passers-by where they can and otherwise walk up to them; there she
+  engages the one in her way and fights it from the next tick. A learned
+  blocked square that a passer-by stands on counts as the passer-by, not
+  the map. She fights that one on any map, held fire or not, hit or not
+  (`navigation-passer-in-way`, `passer-in-way`), but not while she is
+  busy: committed to something else in view, or with something else
+  beside her whose kind hit text names. Hits from nothing in view, or a
+  creature across water beside her that never hits her, keep nothing
+  waiting.
 - **With her weapon when her spell cannot hurt it.** When her spell
   cannot hurt the passer-by she fights (`cone_useless`) and she wields a
   weapon, that fight is her weapon's by the ordinary melee rules
@@ -3154,8 +3160,7 @@ objective's own map.
 - **Nothing under way, no passers-by.** A walk whose navigation failed (no
   route at all), the farm circuit's escape from a failed route
   (`_recover_failed_navigation`, and the walk's own defence for
-  `ROUTE_FAILURE_ESCAPE_GAP_SECONDS` after it, until a route is planned
-  again: `_passers_off_until`) and
+  `ROUTE_FAILURE_ESCAPE_GAP_SECONDS` after it: `_passers_off_until`) and
   the recovery phase's defence (hit with nothing under way) have none:
   every attacker is fought as before
   (`_defend_while_navigating(passers=False)`).
@@ -3170,8 +3175,9 @@ Regression tests: `test_a_golem_on_her_way_to_torathog_is_left_alone`,
 `test_a_golem_in_her_way_is_fought_though_out_of_league` (the farm), and
 `test_a_passer_by_off_her_way_is_walked_past`,
 `test_a_passer_by_in_her_way_is_fought_unhit`,
-`test_a_passer_by_farther_along_a_one_wide_way_is_walked_up_to`,
+`test_a_passer_by_farther_along_a_one_wide_way_is_fought`,
 `test_a_real_attacker_beside_her_comes_before_a_passer_by`,
+`test_a_passer_by_in_her_way_is_fought_whatever_else_is_about`,
 `test_a_chokepoint_passer_by_is_the_one_in_her_way`,
 `test_a_passer_by_pestering_her_on_her_way_is_fought`,
 `test_the_pest_count_starts_again_on_a_step_or_a_gap`,
