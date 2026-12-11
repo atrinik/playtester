@@ -7161,8 +7161,9 @@ class NavigateThenTask(BotTask):
         without.
         ``passers``: whether she is on her way, so passers-by are left alone
         (_passers_by). A defence with nothing under way (the recovery
-        phase's, the farm circuit's escape from a failed route) passes
-        False: every attacker is fought as before.
+        phase's, the farm circuit's escape from a failed route, a walk
+        home's hold while its rod's recall builds) passes False: every
+        attacker is fought as before.
         """
         if not self.combat_approach or not combat_allowed(client):
             # In recall mode (combat_allowed) the farm task only retreats.
