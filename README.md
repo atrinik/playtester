@@ -1247,17 +1247,35 @@ next-ranked spot, after:
 - ten minutes there without any character XP;
 - a route there that the world graph cannot plan.
 
+A route that fails while hostiles are in view, or while something is
+attacking her, is escaped instead, a step away at a time, and planned again
+(`navigation-route-failure-escape`). An attack is a creature's hit or miss,
+or her block, dodge or parry, in the last 15 seconds. Her own poison, a
+disease's symptoms, a force she carries and chat lines are not attacks.
+With no attack, the escape ends at the first failure 30 seconds after the
+last escape made under attack, or after the escapes began
+(`navigation-route-failure-escape-ended`). The failure then stands, as it
+would with no hostile about: the spot is quarantined as unreachable and
+another chosen. If every ranked spot is unusable, the circuit ends and
+autoplay holds until one is usable (`farm-spots-exhausted`); if none can be
+chosen just then (mid-fight, say), the circuit fails into autoplay's
+retry. Live, on 2026-12-11, three orcs stood in view in the Underground
+City and never came. Every plan to the Muddy Pit failed, and she stepped
+between the same two squares for an hour.
+
 Autoplay also watches each farm circuit as a whole. After twenty minutes in
-which nothing changes (no XP, no step or map change, no HP or SP change) it
-runs one more circuit tick under a trace and records `autoplay-farm-stall`
-with the last lines that tick and its farm's tick ran (a stalled circuit
-takes the same path every tick, so this names the branch holding her), its
-running services, its leg, walk and farm, what still counts as a fight or
-loot to finish, and her selected target. It quarantines the leg map she
-stands on for six hours, as the no-XP check would, and ends the circuit
-into the usual retry, which chooses a spot afresh. Live, on 2026-12-10, she
-held on a Burnt Forest map for over four hours, full HP and SP, logging
-nothing; that check never fired and the cause is not known.
+which nothing changes (no XP, HP, SP or map change, and no step more than
+three squares from where that began, so stepping back and forth does not
+count) it runs one more circuit tick under a trace and records
+`autoplay-farm-stall` with the last lines that tick and its farm's tick
+ran (a stalled circuit takes the same path every tick, so this names the
+branch holding her), its running services, its leg, walk and farm, what
+still counts as a fight or loot to finish, and her selected target. It
+quarantines the leg map she stands on for six hours, as the no-XP check
+would, and ends the circuit into the usual retry, which chooses a spot
+afresh. Live, on 2026-12-10, she held on a Burnt Forest map for over four
+hours, full HP and SP, logging nothing; that check never fired and the
+cause is not known.
 
 A spot farmed for XP (the `xp` or `balanced` objective) is judged by its
 live XP rate over 30-minute windows spent on its maps (time away on services
