@@ -6,6 +6,7 @@ import ast
 import asyncio
 import copy
 import json
+import linecache
 import logging
 import math
 import multiprocessing
@@ -16,6 +17,7 @@ import threading
 import dataclasses
 import functools
 import re
+import sys
 import weakref
 import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict, deque
@@ -12141,6 +12143,59 @@ class FarmCircuitTask(BotTask):
         parts.append(f"target: {client.state.target_id or 'none'}, combat "
                      f"{'on' if client.state.combat else 'off'}")
         return "; ".join(parts)
+
+    async def traced_tick(self, client: AtrinikClient) -> str:
+        """Run one ordinary tick and say where it ended, for the
+        farm-stall record (AutoplayTask._end_stalled_farm).
+
+        A stalled circuit takes the same path on every tick, often through
+        a branch that returns without logging. This tick is traced
+        (sys.settrace, for the circuit's own tick frame and its farm's
+        only; any earlier trace function is put back) and the last lines
+        each ran are named with their source, so the record shows which
+        branch holds her. An exception is named, not raised: the circuit
+        is ended either way.
+        """
+        farm = self.child.task if self.child is not None else None
+        watched = {type(self).tick.__code__: "circuit tick"}
+        if isinstance(farm, FarmTask):
+            watched[type(farm).tick.__code__] = "farm tick"
+        ran: dict[str, list[int]] = {}
+
+        def local(frame, event, arg):
+            if event == "line":
+                lines = ran.setdefault(watched[frame.f_code], [])
+                lines.append(frame.f_lineno)
+                del lines[:-3]
+            return local
+
+        def tracer(frame, event, arg):
+            # A coroutine frame is "called" again on every resume.
+            return local if frame.f_code in watched else None
+
+        previous = sys.gettrace()
+        failure = ""
+        sys.settrace(tracer)
+        try:
+            await self.tick(client)
+        except Exception as exc:
+            failure = f"tick raised {type(exc).__name__}: {exc}"[:120]
+        finally:
+            sys.settrace(previous)
+        parts = []
+        for code, name in watched.items():
+            lines = ran.get(name)
+            if lines:
+                source = code.co_filename
+                where = ", ".join(
+                    f"{number} `"
+                    f"{linecache.getline(source, number).strip()[:60]}`"
+                    for number in lines)
+                parts.append(f"{name} ended at "
+                             f"{os.path.basename(source)}:{where}")
+        if failure:
+            parts.append(failure)
+        return "; ".join(parts) or "tick ran no traced line"
 
     def quarantine_stalled_leg(self, client: AtrinikClient,
                                reason: str) -> None:

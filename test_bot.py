@@ -30345,8 +30345,9 @@ class FarmStallTests(RouteDeathReachIsolation, unittest.TestCase):
                         actions.index("autoplay-retry"))
         detail = self.detail(client, "autoplay-farm-stall")
         self.assertIn(f"for 20 min on {self.TREES} (10, 10)", detail)
-        # The test world's circuit has a resupply trip under way.
-        self.assertIn("; services: resupply; ", detail)
+        # One more, traced tick names where the circuit's tick ended.
+        self.assertIn("; circuit tick ended at navigation.py:", detail)
+        self.assertIn("; services: ", detail)
         self.assertIn(f"leg {self.TREES} (walk ", detail)
         self.assertIn("busy: no", detail)
         self.assertIn("target: none, combat off", detail)
@@ -30383,6 +30384,53 @@ class FarmStallTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIs(autoplay.child, circuit)
         self.assertGreaterEqual(autoplay._stall_since, before)
         self.assertNotIn("autoplay-farm-stall", self.actions(client))
+
+    def test_the_count_is_per_circuit(self):
+        client, _ = self.client()
+        self.place(client, (self.TREES, (10, 10)))
+        autoplay = self.watched(client)
+        self.backdate(autoplay)
+        # The circuit failed on its own and the retry built another within
+        # the gap: the new one starts its own count.
+        replacement = FarmCircuitTask(
+            built_graph(), [(self.TREES, "")], analyzer_driven=True)
+        autoplay.child = replacement
+        before = time.monotonic()
+        self.assertFalse(asyncio.run(autoplay._end_stalled_farm(client)))
+        self.assertGreaterEqual(autoplay._stall_since, before)
+        self.assertNotIn("autoplay-farm-stall", self.actions(client))
+
+    def test_a_traced_tick_names_the_branch_or_the_exception(self):
+        client, _ = self.client()
+        self.place(client, (self.TREES, (10, 10)))
+        autoplay = self.watched(client)
+        circuit = autoplay.child
+        previous = sys.gettrace()
+
+        async def held(client):
+            return True
+
+        async def synced(client):
+            return False
+
+        # A running service holds every tick without logging (the clock's
+        # /time, due every few seconds without an answer here, aside).
+        circuit.server_clock.sync = synced
+        with patch.object(circuit, "_tick_running_service", held):
+            traced = asyncio.run(circuit.traced_tick(client))
+        self.assertIn("circuit tick ended at navigation.py:", traced)
+        self.assertIn("`if await self._tick_running_service(client):`",
+                      traced)
+        self.assertTrue(traced.endswith("`return`"), traced)
+        self.assertIs(sys.gettrace(), previous)
+
+        async def broken(client):
+            raise RuntimeError("no answer")
+
+        with patch.object(circuit, "_tick_running_service", broken):
+            traced = asyncio.run(circuit.traced_tick(client))
+        self.assertIn("tick raised RuntimeError: no answer", traced)
+        self.assertIs(sys.gettrace(), previous)
 
     def test_only_the_farm_circuit_is_watched(self):
         client, _ = self.client()

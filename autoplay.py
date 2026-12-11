@@ -89,10 +89,12 @@ class AutoplayTask(BotTask):
     FARM_HOME_FIRST_RETRY = 15 * 60
     # A farm circuit with no XP, step, map, HP or SP change for this long
     # is stuck (_end_stalled_farm): twice the circuit's own no-XP check
-    # (FarmCircuitTask.FARM_NO_PROGRESS_SECONDS). Ticks further apart than
-    # FARM_STALL_GAP_SECONDS (a disconnect, a hold) start the count again.
+    # (FarmCircuitTask.FARM_NO_PROGRESS_SECONDS). Looks further apart than
+    # FARM_STALL_GAP_SECONDS (a disconnect, a hold) start the count again;
+    # it is above the engine's 60 s error back-off, so a circuit that
+    # raises on every tick is still counted.
     FARM_STALL_SECONDS = 20 * 60.0
-    FARM_STALL_GAP_SECONDS = 60.0
+    FARM_STALL_GAP_SECONDS = 180.0
 
     def __init__(self, graph: WorldGraph, *, target_level: int = 115):
         super().__init__(f"autoplay:level-{max(1, int(target_level))}")
@@ -711,18 +713,21 @@ class AutoplayTask(BotTask):
     async def _end_stalled_farm(self, client: AtrinikClient) -> bool:
         """End a farm circuit that has changed nothing for
         FARM_STALL_SECONDS: no XP, no step or map change, and no HP or SP
-        change. No farm, rest, trip or wait does that for 20 minutes.
+        change. No farm, rest, trip or wait is known to do that for 20
+        minutes.
 
         Live, on 2026-12-10, she banked mana on world_19_73 of the Burnt
         Forest circuit at 23:38 and then held, full HP and SP, logging
         nothing but the clock's /time every 10 minutes, until the operator
         stopped her at 03:58: the circuit's own no-XP check never fired
         and the cause is not known. Here the hold is recorded
-        (autoplay-farm-stall, with FarmCircuitTask.stall_report, so the
-        next one names its cause), the leg map she stands on is
+        (autoplay-farm-stall, with where one more, traced tick ended,
+        FarmCircuitTask.traced_tick, and FarmCircuitTask.stall_report, so
+        the next one names its cause), the leg map she stands on is
         quarantined as that check would
         (FarmCircuitTask.quarantine_stalled_leg), and the circuit fails
-        into the usual retry, which chooses afresh.
+        into the usual retry, which chooses afresh. The count is per
+        circuit: a new one starts its own.
         """
         if (self.phase != "adaptive-farming" or
                 not isinstance(self.child, FarmCircuitTask)):
@@ -730,8 +735,9 @@ class AutoplayTask(BotTask):
             return False
         now = time.monotonic()
         stats, m = client.state.stats, client.state.map
-        mark = (int(stats.get("exp", 0) or 0), m.path, m.world_x, m.world_y,
-                int(stats.get("hp", 0) or 0), int(stats.get("sp", 0) or 0))
+        mark = (id(self.child), int(stats.get("exp", 0) or 0), m.path,
+                m.world_x, m.world_y, int(stats.get("hp", 0) or 0),
+                int(stats.get("sp", 0) or 0))
         gap = now - self._stall_seen_at > self.FARM_STALL_GAP_SECONDS
         self._stall_seen_at = now
         if mark != self._stall_mark or gap:
@@ -740,9 +746,10 @@ class AutoplayTask(BotTask):
         if now - self._stall_since < self.FARM_STALL_SECONDS:
             return False
         minutes = int((now - self._stall_since) // 60)
+        where = f"{m.path} ({m.world_x}, {m.world_y})"
+        traced = await self.child.traced_tick(client)
         detail = (f"no XP, step, HP or SP change for {minutes} min on "
-                  f"{m.path} ({m.world_x}, {m.world_y}); "
-                  f"{self.child.stall_report(client)}")
+                  f"{where}; {traced}; {self.child.stall_report(client)}")
         log.warning("autoplay farm stalled: %s", detail)
         recorder = getattr(client, "record_action", None)
         if recorder is not None:

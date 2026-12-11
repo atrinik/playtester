@@ -1247,11 +1247,13 @@ next-ranked spot, after:
 - ten minutes there without any character XP;
 - a route there that the world graph cannot plan.
 
-Autoplay also watches the farm circuit as a whole. After twenty minutes in
+Autoplay also watches each farm circuit as a whole. After twenty minutes in
 which nothing changes (no XP, no step or map change, no HP or SP change) it
-records `autoplay-farm-stall` with what the circuit was holding on (its
+runs one more circuit tick under a trace and records `autoplay-farm-stall`
+with the last lines that tick and its farm's tick ran (a stalled circuit
+takes the same path every tick, so this names the branch holding her), its
 running services, its leg, walk and farm, what still counts as a fight or
-loot to finish, and her selected target). It quarantines the leg map she
+loot to finish, and her selected target. It quarantines the leg map she
 stands on for six hours, as the no-XP check would, and ends the circuit
 into the usual retry, which chooses a spot afresh. Live, on 2026-12-10, she
 held on a Burnt Forest map for over four hours, full HP and SP, logging
