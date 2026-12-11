@@ -10103,9 +10103,10 @@ class FarmTask(BotTask):
         ``square`` must be within PATROL_HOLD_TILES of it and be the pull
         square of one or more lone spawns (pull_squares; a storm group's
         square is never passed this way: standing on it wakes the group).
-        Each of those spawns must sense her on ``here`` (senses: in sight,
-        and within the range at which it would sense her on ``square``),
-        so the step would wake none she does not wake already. Any other
+        Each of those spawns must sense her on ``here`` whenever it would
+        on ``square`` (senses, with the range of ``square``: in sight, and
+        no farther), so the step would wake none she does not wake
+        already. Any other
         patrol (a quest's squares, squares to stand on and pick up) she
         walks as before. On a storm group's square she holds only while
         she can pay for its group (storm_patrol_skip); one she cannot pay

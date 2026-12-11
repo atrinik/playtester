@@ -1014,10 +1014,11 @@ The rules:
     banks her crystal before a pull anyway.
   - Standing on a patrol square of the farm map, she holds rather than
     step onto the next one beside her (`PATROL_HOLD_TILES`) when it is a
-    lone spawn's pull square and every spawn it pulls already senses her
-    where she stands: in sight, and within the range at which it would
-    sense her on its square (`patrol_holds`, `senses`). The step would wake
-    none she does not wake already. The patrol counts it as visited.
+    lone spawn's pull square and every spawn it pulls would sense her
+    where she stands whenever it would sense her on that pull square: it
+    has her in sight, and she is no farther from it as the server
+    measures range (`patrol_holds`, `senses`). The step would wake none
+    she does not wake already. The patrol counts it as visited.
     - A group's square she can pull she still steps onto: the square
       wakes the group. On it she holds while she can pay for the group;
       one she can no longer pay for she steps off, as before.

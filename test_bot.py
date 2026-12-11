@@ -7308,6 +7308,11 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task.map_node = None
         ticks(client, task, 1)
         self.assertEqual(len(client.direct_moves) + len(client.moves), 1)
+        # Nor on another map, whose coordinates the pull squares are not.
+        client, task = quiet_farm((10, 10), [(10, 10), (11, 9)])
+        self.assertTrue(task.patrol_holds(client, (10, 10), (11, 9)))
+        client.state.map.path = "/test_east"
+        self.assertFalse(task.patrol_holds(client, (10, 10), (11, 9)))
 
     def test_farm_examines_gear_only_on_a_quiet_tick_behind_the_wand(self):
         calls = []
