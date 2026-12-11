@@ -93,7 +93,7 @@ from .terrain import (DAMAGE_OVER_TIME, features as terrain_features,
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
                     reads_scrolls, sellable_valuables, dead_weight_consumables,
                     identify_payoff, weaker_than_her_cast, _quest_wanted_names,
-                    own_force_names)
+                    own_force_names, HOME_WALK)
 log = logging.getLogger(__name__)
 
 
@@ -5757,6 +5757,12 @@ class NavigateThenTask(BotTask):
         # Whether the last tick was under contact after a farm retreat's
         # seam step (_seam_retreat_contact): it holds while contact lasts.
         self._seam_contact = False
+        # A walk to her savebed recalls first by a ready rod of word of
+        # recall (recall_home_walk), with this farm task's recall
+        # bookkeeping; None once the recall has landed her or given way to
+        # the walk. The recall is tried when the walk first ticks.
+        self.recall_home: FarmTask | None = None
+        self._recall_home_started = False
 
     async def start(self, client: AtrinikClient) -> None:
         await super().start(client)
@@ -7694,10 +7700,65 @@ class NavigateThenTask(BotTask):
         host.map_node = navigation.graph.nodes.get(client.state.map.path)
         return host
 
+    async def _tick_recall_home(self, client: AtrinikClient) -> bool:
+        """The walk home's recall (recall_home_walk): True while it holds
+        the walk.
+
+        On the first tick, off her savebed's map, the farm task starts a
+        recall by a ready rod of word of recall (FarmTask.start_recall_home:
+        out of combat, off blocked squares). While it is readied, fired and
+        in flight she holds where she stands: recall mode first
+        (FarmTask.recall_pending_step: combat off, potions and stepping
+        away while it waits for her action timer), then her defence under
+        contact (the force lands however she moves or is hit), else her
+        safety policy. Landed home, the walk is done without a step. With
+        no rod ready, or a recall refused, unanswered or not landed, she
+        walks as before, recorded as home-walk. On her savebed's own map
+        she always walks, and that short walk is not counted.
+        """
+        farm = self.recall_home
+        assert farm is not None
+        if not self._recall_home_started:
+            self._recall_home_started = True
+            here = client.state.map.path
+            if here == self.navigation.destination:
+                # A few squares back to the bed: no trip the rod would
+                # save, so none counted either.
+                self.recall_home = None
+                return False
+            why = await farm.start_recall_home(
+                client, getattr(self.navigation.graph, "nodes", {}).get(here))
+            outcome = "walk" if why else "busy"
+        else:
+            outcome, why = await farm.recall_home_step(client), "the recall failed"
+        if outcome == "busy":
+            if await farm.recall_pending_step(client):
+                return True
+            if not (_contact_this_life(client) and
+                    await self._defend_while_navigating(client)):
+                await self.safety.enforce(client)
+            return True
+        self.recall_home = None
+        if outcome == "home":
+            self.navigation.status = TaskStatus.COMPLETE
+            await self.task.tick(client)
+            if self.task.status == TaskStatus.FAILED:
+                self.fail(self.task.error)
+            elif self.task.status == TaskStatus.COMPLETE:
+                self.complete()
+            return True
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder(HOME_WALK, f"from {client.state.map.path} to "
+                                f"{self.navigation.destination}: {why}")
+        return False
+
     async def tick(self, client: AtrinikClient) -> None:
         if self.status == TaskStatus.READY:
             await self.start(client)
         if client.state.phase != "playing":
+            return
+        if self.recall_home is not None and await self._tick_recall_home(client):
             return
         if self._no_step_stall(client):
             await client.clear_actions()
@@ -9629,18 +9690,34 @@ def farm_home_first(client: AtrinikClient, graph: "WorldGraph",
     return home, (int(xy[0]), int(xy[1]))
 
 
+def recall_home_walk(walk: "NavigateThenTask",
+                     farm: FarmTask | None = None) -> "NavigateThenTask":
+    """``walk``, a walk to her savebed, recalling there first by a ready
+    rod of word of recall (NavigateThenTask._tick_recall_home), with
+    ``farm``'s recall bookkeeping (a fresh farm task's without one).
+
+    The owner's decision of 2026-12-11: "Rod only, wands for
+    emergencies". A rod regains its charges within seconds, so every trip
+    home it can make saves the walk; wands and the spell stay for
+    emergencies. The way back out to a farm stays walked."""
+    walk.recall_home = farm if farm is not None else FarmTask()
+    walk._recall_home_started = False
+    return walk
+
+
 def farm_home_walk(graph: "WorldGraph", client: AtrinikClient,
                    home: tuple[str, tuple[int, int]]) -> "NavigateThenTask":
-    """The walk to her savebed before farming (farm_home_first): the
-    recovery phase's ordinary walk home (RecoveryTask._new_home_walk), not
-    an essential trip."""
+    """The walk to her savebed before farming (farm_home_first) or for
+    errands (the errand trip home): the recovery phase's ordinary walk home
+    (RecoveryTask._new_home_walk), not an essential trip. A ready rod of
+    word of recall takes her home instead (recall_home_walk)."""
     walk = NavigateThenTask(graph, home[0], _ArriveTask("savebed"),
                             destination_xy=home[1], combat_approach=True)
     walk.navigation.tolerance = 1
     walk.navigation.allow_ranged_hazard_fallback = (
         FarmCircuitTask._combat_progression_level(client) >=
         FarmCircuitTask.SWAMP_TRANSIT_LEVEL)
-    return walk
+    return recall_home_walk(walk)
 
 
 # The cure-funding farm never takes a spot whose analyzer danger is this
@@ -18270,7 +18347,11 @@ class RecoveryTask(BotTask):
                 self.clock() >= self._home_retry_at):
             await client.clear_actions()
             await client.set_combat(False)
-            self._home_walk = self._new_home_walk(client, home, strict=True)
+            # A ready rod of word of recall takes her home first, with the
+            # guard's recall bookkeeping (recall_home_walk); the strict
+            # walk, and the ordinary one after it, only when it cannot.
+            self._home_walk = recall_home_walk(
+                self._new_home_walk(client, home, strict=True), self.guard)
             self._hazard_rest_until = None
             self._home_probe = False
             await self._tick_home_walk(client)

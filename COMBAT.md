@@ -1455,6 +1455,65 @@ rules ([ROUTING 4.5](docs/ROUTING.md)):
   arrives, the cheapest price she could not pay is still recorded. A
   recall spell costing more SP than her whole bar is not a recall source.
 
+## Home by rod of recall (owner decision, 2026-12-11)
+
+Every errand starts from her savebed, and each trip there was a walk:
+the recovery walk home, which also serves the cure-funding farm's break
+home for its errands, the errand trip home from a farm
+([ROUTING 1.13](docs/ROUTING.md)), and the walk home before farming
+(`farm_home_first`). Recall was used only in emergencies. Sera now
+carries a rod of word of recall, and the owner asked: "she has a rod of
+recall now but does she use it? That would be a great replacement to the
+wand of recall. It would cut her trips to her apartment/town
+substantially". The decision was: "Rod only, wands for emergencies".
+
+- **A ready rod replaces the walk.** Each of those walks
+  (`recall_home_walk`) first asks her farm task's recall bookkeeping for
+  a trip home (`FarmTask.start_recall_home`). It uses a rod of word of
+  recall among the emergency candidates: paid, identified, uncursed, and
+  not within `RECALL_DEVICE_RETRY_SECONDS` of saying it cannot fire
+  (`home_recall_rod`). It never uses a wand or the spell. A rod regains a
+  charge every few seconds (`types/rod.c`), while a wand's charges are
+  finite and the spell spends the mana her heals need, so both stay for
+  emergencies. The way back out to a farm is still walked.
+- **Only out of combat.** She recalls only with no recall under way, no
+  hostile contact in the last 10 s, and no threat as
+  `transit_threat_count` counts them (the engaged target, a creature
+  hitting her, or one within its detection radius). She never recalls on
+  a square or map known to block magic (`spell_blocked_here`)
+  (`recall_home_blocker`), nor on her savebed's own map, where the walk
+  is short.
+- **The emergency recall's own machinery.** The rod is readied and fired
+  as in an emergency (`_fire_when_recovered`): the fire waits for her
+  action timer in recall mode (`recall_waiting`, so nothing swings or
+  casts), and counts only once the server answers "You feel a force
+  starting to build up inside you." While it is readied, fired and in
+  flight she holds where she stands. Recall mode comes first
+  (`recall_pending_step`), then her defence under contact (the force lands
+  however she moves or is hit), else her safety policy. A recall in
+  flight holds off an emergency one for `RECALL_IN_FLIGHT_SECONDS` (30 s),
+  since that would bring her to the same bed. Its confirmation is not an
+  `emergency-recall` decision, so the failure review never sees it.
+- **Landed, the walk is done.** Back at her savebed (within 2 squares) the
+  walk completes without a step, recorded as `recall-home` with the map
+  she left and the rod. Nothing of the trip holds the emergency recall
+  back afterwards: its in-flight guard is cleared on landing.
+- **Otherwise she walks, as before.** With no ready rod, or a recall that
+  is refused ("Something blocks your spell.", a rod that "whines"),
+  unanswered within `RECALL_CONFIRM_SECONDS`, or not landed within 30 s of
+  building, she walks at once and records `recall-home-dropped` with the
+  reason. A rod that whined gives way for `RECALL_DEVICE_RETRY_SECONDS`
+  (20 s) only, as in an emergency. A force that fizzles (the server checks
+  her square when it lands, and tells the force, not her) shows only as no
+  landing. Each trip tries the rod once. Recovery's strict walk home
+  carries it; the ordinary walk it falls back to does not. All of it
+  gives up after `RECALL_HOME_TIMEOUT_SECONDS` (45 s).
+- **Counted against the walks.** Each walk home begun from another map
+  records `home-walk` with why it was not a recall (a few squares back
+  to the bed on its own map is no such trip). `home_trips_total{how}`
+  counts `recall` (landed) against `walk`, so the owner can see the
+  saving.
+
 ## An unaffordable cure is never a blocker (owner decision, 2026-11-23)
 
 Live, on 2026-11-23 (v1.92.0), depletion 7 held farming. The cure cost

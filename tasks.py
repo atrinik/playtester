@@ -1420,6 +1420,16 @@ RECALL_DEVICE_REFUSED_MESSAGE = re.compile(
     r"^The .+ (?:whines for a while, but nothing happens|"
     r"is impossible to handle for you)\.", re.I)
 RECALL_DEVICE_RETRY_SECONDS = 20.0
+# A trip home by recall (FarmTask.start_recall_home) is given up for the
+# walk when it has not landed her at her savebed this long after it began:
+# readying the rod, her action timer, the answer and the force's flight
+# (about 9 s for a level-17 device) fit well within it.
+RECALL_HOME_TIMEOUT_SECONDS = 45.0
+# What a trip home records: landed by recall, a recall given up for the
+# walk, and a walk begun (metrics count recall trips against walk trips).
+RECALL_HOME = "recall-home"
+RECALL_HOME_DROPPED = "recall-home-dropped"
+HOME_WALK = "home-walk"
 # From this level recall shopping buys a recall source when she can afford
 # one (navigation.FarmCircuitTask._needs_recall_shopping), and a farm with
 # neither a usable heal nor a ready recall rests before pulling
@@ -4094,6 +4104,10 @@ class FarmTask(BotTask):
         # message position from which its answer is read.
         self._emergency_recall_sent_at = 0.0
         self._emergency_recall_feedback = 0
+        # The recall under way is a trip home (start_recall_home), not an
+        # emergency, since this monotonic time (0: none). It shares the
+        # emergency recall's apply, fire, answer and in-flight bookkeeping.
+        self._home_recall_at = 0.0
         # A recall wand fired (tag, wall-clock time), to catch "says poof";
         # a recall wand examined for its charges, and those examined once.
         self._recall_wand_fired: tuple[int, float] | None = None
@@ -10056,10 +10070,17 @@ class FarmTask(BotTask):
         return None
 
     def _confirm_recall(self, client: AtrinikClient) -> None:
-        """The recall force is building: hold off another, and record it."""
+        """The recall force is building: hold off another, and record it.
+
+        A trip home's recall (start_recall_home) is no emergency: it is
+        recorded only once it lands her home (recall_home_step)."""
         self._emergency_recall_cast_at = self._emergency_recall_sent_at
         self._emergency_recall_sent_at = 0.0
         source = client.state.items.get(self._emergency_recall_source)
+        if self._home_recall_at:
+            log.info("recall home via %s is building",
+                     source.name if source is not None else "recall")
+            return
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("emergency-recall",
@@ -10082,12 +10103,177 @@ class FarmTask(BotTask):
         self._emergency_recall_sent_at = 0.0
         self._emergency_recall_cast_at = 0.0
         self._emergency_recall_source = 0
+        kind = "recall home" if self._home_recall_at else "emergency recall"
+        action = (RECALL_HOME_DROPPED if self._home_recall_at
+                  else "emergency-recall-dropped")
+        # A trip home's recall that did not start ends here: she walks
+        # (recall_home_step answers "walk").
+        self._home_recall_at = 0.0
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
-            recorder("emergency-recall-dropped",
+            recorder(action,
                      f"via {source.name if source is not None else tag}: {reason}")
-        log.warning("emergency recall via %s did not start: %s",
+        log.warning("%s via %s did not start: %s", kind,
                     source.name if source is not None else tag, reason)
+
+    # Within this many squares of her savebed, a recall has landed her home.
+    RECALL_HOME_TOLERANCE = 2
+
+    @staticmethod
+    def home_recall_rod(client: AtrinikClient) -> Item | None:
+        """The rod a trip home recalls by: a rod of word of recall among
+        emergency_recall_candidates (paid, identified, uncursed, and not
+        within RECALL_DEVICE_RETRY_SECONDS of saying it cannot fire).
+
+        Never a wand or the spell (owner decision, 2026-12-11: "Rod only,
+        wands for emergencies"): a rod regains a charge every few seconds
+        (types/rod.c), while a wand's charges are finite and the spell
+        spends the mana her heals need."""
+        return next((item for item in FarmTask.emergency_recall_candidates(client)
+                     if item.item_type == c.TYPE_ROD), None)
+
+    def recall_home_blocker(self, client: AtrinikClient, node=None) -> str:
+        """Why a trip home may not recall now; empty when it may.
+
+        Only out of combat: no recall already under way, no hostile contact
+        in the last 10 s, and no threat as transit_threat_count counts them
+        (the engaged target, a creature hitting her, or one within its
+        detection radius, on ``node``). Never where magic is known to be
+        blocked (spell_blocked_here): the server refuses the fire there.
+        And only with a ready rod (home_recall_rod)."""
+        if (self._home_recall_at or self._emergency_recall_source or
+                self._emergency_recall_apply_at or
+                self._emergency_recall_sent_at or
+                self._emergency_recall_cast_at):
+            return "a recall under way"
+        if spell_blocked_here(client):
+            return "magic is blocked here"
+        if (unresolved_hostile_contact(client, seconds=10.0) or
+                self.transit_threat_count(client, node)):
+            return "a threat near her"
+        if self.home_recall_rod(client) is None:
+            return "no ready rod of word of recall"
+        return ""
+
+    async def start_recall_home(self, client: AtrinikClient, node=None) -> str:
+        """Start a trip home by a ready rod of word of recall.
+
+        Answers why not (recall_home_blocker), or an empty string once the
+        rod is being readied or fired: recall_home_step then follows it on
+        every tick. It is the emergency recall's own apply, fire, answer
+        and in-flight bookkeeping (emergency_recall, _fire_when_recovered,
+        _recall_answer), so the fire waits for her action timer in recall
+        mode (recall_waiting), and a recall in flight holds off an
+        emergency one, which would bring her to the same savebed.
+        """
+        blocker = self.recall_home_blocker(client, node)
+        if blocker:
+            return blocker
+        rod = self.home_recall_rod(client)
+        assert rod is not None
+        now = time.monotonic()
+        self._home_recall_at = now
+        self._emergency_recall_source = rod.tag
+        self._emergency_recall_origin = client.state.map.path
+        self._emergency_recall_apply_at = now
+        await client.clear_actions()
+        await client.set_combat(False)
+        if not rod.flags & c.ITEM_APPLIED:
+            await client.apply(rod.tag)
+        else:
+            await self._fire_when_recovered(client, rod)
+        return ""
+
+    def _recall_landed_home(self, client: AtrinikClient) -> bool:
+        state = client.state
+        xy = getattr(state, "savebed_xy", None)
+        m = state.map
+        return (bool(m.path) and m.path == getattr(state, "savebed_map", "") and
+                xy is not None and
+                max(abs(m.world_x - int(xy[0])), abs(m.world_y - int(xy[1]))) <=
+                self.RECALL_HOME_TOLERANCE)
+
+    def _end_recall_home(self, client: AtrinikClient, dropped: str = "") -> None:
+        """The trip home's recall is over: landed, or given up for the
+        walk with the reason ``dropped``. Nothing of it holds off an
+        emergency recall afterwards: the rod regains its charge within
+        seconds."""
+        source = client.state.items.get(self._emergency_recall_source)
+        via = source.name if source is not None else "recall"
+        origin = self._emergency_recall_origin
+        self._home_recall_at = 0.0
+        self._emergency_recall_source = 0
+        self._emergency_recall_apply_at = 0.0
+        self._emergency_recall_sent_at = 0.0
+        self._emergency_recall_cast_at = 0.0
+        try:
+            client.recall_waiting_until = 0.0
+        except AttributeError:
+            pass
+        recorder = getattr(client, "record_action", None)
+        if dropped:
+            log.warning("recall home via %s given up: %s", via, dropped)
+            if recorder is not None:
+                recorder(RECALL_HOME_DROPPED, f"via {via}: {dropped}")
+        else:
+            log.info("recalled home from %s via %s", origin, via)
+            if recorder is not None:
+                recorder(RECALL_HOME, f"from {origin or '?'} via {via}")
+
+    async def recall_home_step(self, client: AtrinikClient) -> str:
+        """One tick of the trip home's recall (start_recall_home).
+
+        "busy" while it is readied, fired, answered or in flight: the
+        caller holds her where she is (recall_pending_step first).
+        "home" once it has landed her at her savebed (recorded as
+        recall-home). "walk" once none is under way any more: refused or
+        unanswered (_drop_recall, recall-home-dropped), not landed within
+        RECALL_IN_FLIGHT_SECONDS of building (fizzled: the server tells
+        the force, not her) or within RECALL_HOME_TIMEOUT_SECONDS in all.
+        """
+        if not self._home_recall_at:
+            return "walk"
+        now = time.monotonic()
+        if self._recall_landed_home(client):
+            if self._emergency_recall_cast_at:
+                self._end_recall_home(client)
+            else:
+                # Home before any recall built (a respawn): nothing to
+                # walk to, and no recall to count.
+                self._end_recall_home(client, "home before the recall")
+            return "home"
+        if now - self._home_recall_at > RECALL_HOME_TIMEOUT_SECONDS:
+            self._end_recall_home(
+                client, f"not home within {int(RECALL_HOME_TIMEOUT_SECONDS)} s")
+            return "walk"
+        if self._emergency_recall_sent_at:
+            answer = self._recall_answer(client)
+            if answer is None and (now - self._emergency_recall_sent_at <=
+                                   self.RECALL_CONFIRM_SECONDS):
+                return "busy"
+            if answer is True:
+                self._confirm_recall(client)
+            else:
+                self._drop_recall(client, answer or "no answer from the server")
+                return "walk"
+        if self._emergency_recall_cast_at:
+            if now - self._emergency_recall_cast_at <= self.RECALL_IN_FLIGHT_SECONDS:
+                return "busy"
+            self._end_recall_home(
+                client, f"not home within {int(self.RECALL_IN_FLIGHT_SECONDS)} s "
+                        "of the force building")
+            return "walk"
+        if self._emergency_recall_apply_at:
+            source = client.state.items.get(self._emergency_recall_source)
+            if source is not None and source.flags & c.ITEM_APPLIED:
+                await self._fire_when_recovered(client, source)
+                return "busy"
+            if now - self._emergency_recall_apply_at <= self.RECALL_APPLY_WINDOW_SECONDS:
+                return "busy"
+            self._end_recall_home(client, "the rod was not readied")
+            return "walk"
+        self._end_recall_home(client, "the recall stopped")
+        return "walk"
 
     async def check_recall_wand(self, client: AtrinikClient) -> None:
         """Examine a recall wand of unknown charge while nothing threatens.
