@@ -15585,6 +15585,94 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(client.direct_moves)
         self.assertEqual(client.combat[-1], False)
 
+    def _failed_route_in_view_of(self, *, contact: bool):
+        """A circuit whose route just failed with two hostiles in view,
+        hitting her or not."""
+        client = self._combat_client()
+        client.state.map.path = "/danger"
+        client.state.map.world_x = 10
+        client.state.map.world_y = 10
+        client.state.map.tiles.clear()
+        client.state.map.tile(9, 4).objects[3] = MapObject(
+            3, 1, 0, 0, name="orc outlaw", target_id=100)
+        client.state.map.tile(4, 9).objects[3] = MapObject(
+            3, 1, 0, 0, name="orc fighter", target_id=200)
+        client.state.messages = [(
+            time.time(), 2, "cc66ff",
+            "orc outlaw hit you for 18 damage.")] if contact else []
+        client.decisions = []
+        client.record_action = lambda action, detail="": (
+            client.decisions.append((action, detail)))
+        graph = WorldGraph()
+        for path in ("/danger", "/safe"):
+            node = MapNode(path=path, width=25, height=25)
+            node.terrain = {(x, y): 1 for x in range(25) for y in range(25)}
+            graph.nodes[path] = node
+        circuit = FarmCircuitTask(graph, [("/safe", "tree")])
+        farm = FarmTask(zone="/safe", target="tree")
+        circuit.child = NavigateThenTask(
+            graph, "/safe", farm, combat_approach=True)
+        self._fail_route(circuit)
+        return client, circuit, farm
+
+    @staticmethod
+    def _fail_route(circuit):
+        circuit.child.navigation.status = TaskStatus.FAILED
+        circuit.child.navigation.error = "no component route"
+
+    def test_failed_route_stops_escaping_hostiles_that_never_come(self):
+        # Live, on 2026-12-11, orcs stood in view in the Underground City
+        # and never came: every plan to the Muddy Pit failed and was
+        # escaped with one more step between two squares, for an hour.
+        client, circuit, farm = self._failed_route_in_view_of(contact=False)
+        navigation = circuit.child.navigation
+        self.assertTrue(asyncio.run(
+            circuit._recover_failed_navigation(client, farm)))
+        self.assertEqual(navigation.status, TaskStatus.RUNNING)
+        # As live: the escape, then the step it took.
+        actions = [action for action, _ in client.decisions]
+        self.assertEqual(actions[0], "navigation-route-failure-escape")
+        self.assertEqual(actions[-1], "navigation-retreat-choice")
+        # Escaped again and again, ROUTE_FAILURE_ESCAPE_SECONDS in all.
+        self._fail_route(circuit)
+        circuit._failure_escape_since -= (
+            FarmCircuitTask.ROUTE_FAILURE_ESCAPE_SECONDS)
+        self.assertFalse(asyncio.run(
+            circuit._recover_failed_navigation(client, farm)))
+        # The failure stands, for the circuit's own handling of it
+        # (_exclude_unreachable_leg, or failing).
+        self.assertEqual(navigation.status, TaskStatus.FAILED)
+        self.assertEqual(navigation.error, "no component route")
+        action, detail = client.decisions[-1]
+        self.assertEqual(action, "navigation-route-failure-escape-ended")
+        self.assertEqual(detail, "no component route: escaped 30 s with "
+                         "2 hostile(s) in view and none in contact")
+        # The next failure starts a count of its own.
+        self.assertTrue(asyncio.run(
+            circuit._recover_failed_navigation(client, farm)))
+        self.assertEqual(navigation.status, TaskStatus.RUNNING)
+
+    def test_failed_route_keeps_escaping_hostiles_in_contact(self):
+        client, circuit, farm = self._failed_route_in_view_of(contact=True)
+        now = time.monotonic()
+        circuit._failure_escape_since = now - 10 * 60
+        circuit._failure_escape_at = now - 2
+        self.assertTrue(asyncio.run(
+            circuit._recover_failed_navigation(client, farm)))
+        self.assertEqual(circuit.child.navigation.status, TaskStatus.RUNNING)
+        self.assertNotIn("navigation-route-failure-escape-ended",
+                         [action for action, _ in client.decisions])
+
+    def test_escapes_further_apart_than_the_gap_start_the_count_again(self):
+        client, circuit, farm = self._failed_route_in_view_of(contact=False)
+        now = time.monotonic()
+        circuit._failure_escape_since = now - 10 * 60
+        circuit._failure_escape_at = (
+            now - FarmCircuitTask.ROUTE_FAILURE_ESCAPE_GAP_SECONDS - 1)
+        self.assertTrue(asyncio.run(
+            circuit._recover_failed_navigation(client, farm)))
+        self.assertGreaterEqual(circuit._failure_escape_since, now)
+
     def test_level_eighteen_return_retries_only_after_safe_route_fails(self):
         client = self._combat_client()
         client.state.stats["level"] = 20
@@ -30291,13 +30379,15 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
 
 
 class FarmStallTests(RouteDeathReachIsolation, unittest.TestCase):
-    """AutoplayTask._end_stalled_farm: a farm circuit with no XP, step, HP
-    or SP change for FARM_STALL_SECONDS is recorded, its leg quarantined,
-    and ended into the retry.
+    """AutoplayTask._end_stalled_farm: a farm circuit with no XP, HP, SP or
+    map change, and no step further than FARM_STALL_RADIUS squares from
+    where that began, for FARM_STALL_SECONDS is recorded, its leg
+    quarantined, and ended into the retry.
 
     Live, on 2026-12-10, she held on world_19_73 of the Burnt Forest
     circuit from 23:38 until the operator stopped her at 03:58, full HP
-    and SP, logging nothing but the clock's /time.
+    and SP, logging nothing but the clock's /time. On 2026-12-11 she
+    stepped between two squares of the Underground City for an hour.
     """
 
     TREES = UnsafeFarmingTests.TREES
@@ -30366,8 +30456,10 @@ class FarmStallTests(RouteDeathReachIsolation, unittest.TestCase):
                 lambda: client.state.stats.update(sp=19),
                 lambda: client.state.stats.update(hp=133),
                 lambda: client.state.stats.update(exp=1001),
-                lambda: self.place(client, (self.TREES, (11, 10))),
-                lambda: self.place(client, (self.HOME[0], (10, 10)))):
+                # A step further than FARM_STALL_RADIUS from where the
+                # count began.
+                lambda: self.place(client, (self.TREES, (14, 10))),
+                lambda: self.place(client, (self.HOME[0], (14, 10)))):
             self.backdate(autoplay)
             change()
             before = time.monotonic()
@@ -30384,6 +30476,28 @@ class FarmStallTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIs(autoplay.child, circuit)
         self.assertGreaterEqual(autoplay._stall_since, before)
         self.assertNotIn("autoplay-farm-stall", self.actions(client))
+
+    def test_steps_within_the_radius_do_not_start_the_count_again(self):
+        client, _ = self.client()
+        self.place(client, (self.TREES, (10, 10)))
+        autoplay = self.watched(client)
+        circuit = autoplay.child
+        since = autoplay._stall_since
+        # Back and forth, up to FARM_STALL_RADIUS squares from where the
+        # count began, as she stepped between two squares escaping
+        # hostiles that never came.
+        for square in ((10, 11), (13, 10), (10, 7), (10, 10), (10, 11)):
+            self.place(client, (self.TREES, square))
+            asyncio.run(autoplay.tick(client))
+            self.assertIs(autoplay.child, circuit)
+            self.assertEqual(autoplay._stall_since, since)
+        self.backdate(autoplay)
+        asyncio.run(autoplay.tick(client))
+        self.assertIsNone(autoplay.child)
+        self.assertEqual(circuit.status, TaskStatus.FAILED)
+        detail = self.detail(client, "autoplay-farm-stall")
+        self.assertIn("no step beyond 3 squares of (10, 10) for 20 min on "
+                      f"{self.TREES} (10, 11)", detail)
 
     def test_the_record_shows_the_state_before_the_traced_tick(self):
         client, _ = self.client()

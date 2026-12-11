@@ -11640,6 +11640,10 @@ class FarmCircuitTask(BotTask):
         self._combat_cleared_after = (self._failure_epoch -
                                       ROUTE_DEATH_VERDICT_WAIT_SECONDS)
         self._verdict_hold = False
+        # When the current run of escaped route failures began and the last
+        # was escaped (_recover_failed_navigation).
+        self._failure_escape_since = 0.0
+        self._failure_escape_at = float("-inf")
         self._tier_progress_exp = 0
         # The live-XP window on the current spot (_observe_underperforming_spot):
         # seconds and character XP counted so far, and the last observation
@@ -12694,9 +12698,27 @@ class FarmCircuitTask(BotTask):
         elif previous is not None and previous[2]:
             recorder("farm-spot-encounter-clear", f"{spot.get('name', '?')}")
 
+    # A failed route is escaped (_recover_failed_navigation) while a hostile
+    # acts on her; for hostiles only in view this long at most. Escapes
+    # further apart than ROUTE_FAILURE_ESCAPE_GAP_SECONDS (the route went
+    # on in between) start the count again.
+    ROUTE_FAILURE_ESCAPE_SECONDS = 30.0
+    ROUTE_FAILURE_ESCAPE_GAP_SECONDS = 10.0
+
     async def _recover_failed_navigation(
             self, client: AtrinikClient, farm: FarmTask) -> bool:
-        """Keep escaping a live threat instead of dropping to idle safety."""
+        """Keep escaping a live threat instead of dropping to idle safety.
+
+        Hostiles only in view, with none in contact for the last 15
+        seconds, are escaped for ROUTE_FAILURE_ESCAPE_SECONDS at most; the
+        failure is then handled as it is with no threat about
+        (navigation-route-failure-escape-ended): an analyzer pick is
+        quarantined as unreachable and another chosen
+        (_exclude_unreachable_leg). Live, on 2026-12-11, three orcs stood
+        in view in the Underground City and never came; every plan to the
+        Muddy Pit failed, each failure was escaped here with one more step
+        between the same two squares, and she earned nothing for an hour
+        until the operator restarted her."""
         assert self.child is not None
         navigation = self.child.navigation
         if navigation.status != TaskStatus.FAILED:
@@ -12707,7 +12729,24 @@ class FarmCircuitTask(BotTask):
              x, y, obj)
             for x, y, obj in m.targets(friendly=False)
         ]
-        if not threats and not recent_hostile_contact(client, seconds=15.0):
+        contact = recent_hostile_contact(client, seconds=15.0)
+        if not threats and not contact:
+            return False
+        now = time.monotonic()
+        if (now - self._failure_escape_at >
+                self.ROUTE_FAILURE_ESCAPE_GAP_SECONDS):
+            self._failure_escape_since = now
+        self._failure_escape_at = now
+        escaped = now - self._failure_escape_since
+        recorder = getattr(client, "record_action", None)
+        if not contact and escaped >= self.ROUTE_FAILURE_ESCAPE_SECONDS:
+            # The next failure starts a count of its own.
+            self._failure_escape_at = float("-inf")
+            detail = (f"{navigation.error}: escaped {int(escaped)} s with "
+                      f"{len(threats)} hostile(s) in view and none in contact")
+            log.warning("route failure escape ended: %s", detail)
+            if recorder is not None:
+                recorder("navigation-route-failure-escape-ended", detail)
             return False
         error = navigation.error
         navigation.status = TaskStatus.RUNNING
@@ -12715,8 +12754,7 @@ class FarmCircuitTask(BotTask):
         navigation.route = []
         navigation._issued_goal = None
         navigation._issued_click = None
-        navigation._last_progress = time.monotonic()
-        recorder = getattr(client, "record_action", None)
+        navigation._last_progress = now
         if recorder is not None:
             recorder("navigation-route-failure-escape", error)
         if await self.child._defend_while_navigating(client):
