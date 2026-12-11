@@ -2874,6 +2874,48 @@ is deadly outside the funding farm she waits with the
 `awaiting-farm-ranking` decision and no dedicated alert. The farm score's
 shadow (`farm_shadow_snapshot`) does not apply the verdict.
 
+### Spots worth no XP (owner decision, 2026-12-10)
+
+On 10 December (character level 52, slash and Wizardry 41) the verdict
+warned about the top Balanced spots, the Underground City circuits (bad
+pull 11 > 6, encounter safety 0.91). The choice then took the safety
+view's passing spots. That view is ordered by safety and, with
+`MIN_XP_FRACTION` at 0, holds spots below her experience range: from
+17:51 every kill was "not worth any experience" (killer bees of level 12
+and 13, among others). The 10-minute no-XP check quarantined each map and
+the next pick was another such spot, nine maps by 19:43. In the six
+minutes before, those circuits had paid her about 143,000 XP.
+
+While she farms for XP (the xp and balanced objectives, outside depletion
+and the cure-funding farm), a spot the ranking expects to pay her no XP
+(`farm_analyzer.pays_no_xp`: its `xp_hour` is a number at or under 0)
+comes after every other choice of the verdict
+(`navigation._analyzer_farm_choice`). The verdict and its fallback choose
+among the spots that pay first: a passing spot that pays, the objectives'
+own and then the safety view's; else a rated, warned spot that pays and
+is not deadly (an unrated spot, its danger unknown, only while it
+passes). Only with none of those does the choice run over every spot as
+before, so a passing spot worth nothing still beats waiting. A spot
+without an `xp_hour` is not known to pay nothing. Deadly spots stay
+barred; the kit-hazard fallback, the money, loot and safety objectives,
+depletion and the funding farm are unchanged.
+
+Accepted limits: the ranking's `xp_hour` is rated for one profile
+(`FarmAnalyzer.ranking_profile`): the operator's caster build when it is
+chosen for every spot and she can field it (as live on 10 December: the
+Farming tab's profile was Wizardry with Firestorm), else her weapon.
+With the auto build choice, a spot that pays only another build she
+might field there (`builds.choose`) counts as paying nothing, so she
+prefers spots that pay the ranked profile. That can cost XP, but never
+sends her to a spot the ranked profile earns nothing on while a usable
+spot that pays it is one the verdict lets her farm (a passing one, or a
+rated, warned one that is not deadly). Matching the build she would
+actually field means repeating `builds.choose` (operator choices,
+affordability, its own verdict, the one-hour hold), which this rule does
+not. A spot that pays very little still counts as paying. The
+dashboard's objective override reads "depletion" whenever the farmed
+objective differs from the chosen one, this fallback included.
+
 ## Packs on a walk: cornered and outclassed (2026-11-24)
 
 Live (v1.101.0, the Old Outpost on the mana-crystal errand) Sera at level

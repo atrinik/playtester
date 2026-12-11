@@ -24979,6 +24979,58 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(encounter_warning(dense))
         self.assertEqual(encounter_warning(sparse), "")
 
+    def test_farming_for_xp_a_spot_worth_no_xp_is_a_last_resort(self):
+        from .farm_analyzer import pays_no_xp
+        from .navigation import analyzer_farm_choice
+
+        # Owner decision, 2026-12-10. Live, from 17:49 on 10 December, the
+        # verdict warned about the Underground City circuits (bad pull 11,
+        # encounter safety 0.91), and the choice farmed the safety view's
+        # passing spots, killer bees worth no XP to her, one after another.
+        graph = built_graph()
+        city = self.encounter_spot("City", self.TREES, worst=11.0, safety=0.91,
+                                   xp=3.9e6, expected=5.0)
+        bees = self.encounter_spot("Bees", self.UPPER, worst=2.0, safety=1.0, xp=0.0)
+        pond = self.encounter_spot("Pond", self.POCKET, worst=3.0, safety=0.95, xp=0.2e6)
+
+        def choice(rankings, objective="xp"):
+            client = self.client(rankings)
+            client.state.farm_objective = objective
+            picked = analyzer_farm_choice(client, graph, search=False)
+            return picked[0], picked[2]["name"]
+
+        # A spot that passes and pays comes first, though the safety view
+        # ranks the one worth nothing above it.
+        self.assertEqual(choice({"xp": [city], "safety": [bees, pond]}), ("safety", "Pond"))
+        # With none that passes and pays, the warned spot that pays and is
+        # not deadly (the encounter fallback), for XP and balanced alike.
+        self.assertEqual(choice({"xp": [city], "safety": [bees]}), ("xp", "City"))
+        self.assertEqual(choice({"balanced": [city], "safety": [bees]}, "balanced"),
+                         ("balanced", "City"))
+        # A spot that pays but is deadly is still never farmed: the one worth
+        # nothing is the last resort, rather than waiting.
+        deadly = dict(city, encounter_safety=0.2)
+        self.assertEqual(choice({"xp": [deadly], "safety": [bees]}), ("safety", "Bees"))
+        # The money, loot and safety objectives are unchanged.
+        for objective in ("money", "loot", "safety"):
+            self.assertEqual(choice({objective: [city], "safety": [bees]}, objective),
+                             ("safety", "Bees"), objective)
+        # A spot without an XP number is not known to pay nothing.
+        unknown = {key: value for key, value in bees.items() if key != "xp_hour"}
+        self.assertEqual(choice({"xp": [city], "safety": [unknown]}), ("safety", "Bees"))
+        self.assertEqual([pays_no_xp({"xp_hour": rate}) for rate in (
+            0.0, -1.0, 1.0, None, True, float("nan"), "0")],
+            [True, True, False, False, False, False, False])
+        self.assertFalse(pays_no_xp({}))
+        # The objective's own passing spot worth nothing waits behind the
+        # safety view's passing spot that pays.
+        self.assertEqual(choice({"xp": [bees], "safety": [pond]}), ("safety", "Pond"))
+        # Once ratings are known, an unrated spot that pays (its danger
+        # unknown) never replaces a passing spot worth nothing.
+        new = analyzer_spot("New", [self.TREES], ["charred treant L33"], aggressive=10)
+        new["xp_hour"] = 2e6
+        self.assertEqual(choice({"xp": [new], "safety": [bees]}), ("safety", "Bees"))
+
     def farm_encounter_alerts(self, client, child):
         """The dashboard's farm-encounter alerts while autoplay runs ``child``."""
         from types import SimpleNamespace
