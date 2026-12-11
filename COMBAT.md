@@ -1476,43 +1476,68 @@ substantially". The decision was: "Rod only, wands for emergencies".
   charge every few seconds (`types/rod.c`), while a wand's charges are
   finite and the spell spends the mana her heals need, so both stay for
   emergencies. The way back out to a farm is still walked.
-- **Only out of combat.** She recalls only with no recall under way, no
-  hostile contact in the last 10 s, and no threat as
-  `transit_threat_count` counts them (the engaged target, a creature
-  hitting her, or one within its detection radius). She never recalls on
-  a square or map known to block magic (`spell_blocked_here`)
-  (`recall_home_blocker`), nor on her savebed's own map, where the walk
-  is short.
+- **Only out of combat.** She recalls only when all of these hold:
+  - no recall is under way, each step judged by its own window. Older
+    bookkeeping (say a landed emergency recall's) is left over, not under
+    way;
+  - no hostile contact in the last 10 s;
+  - no threat as `transit_threat_count` counts them: the engaged target,
+    a creature hitting her, or one within its detection radius;
+  - not on a square or map known to block magic (`spell_blocked_here`).
+
+  `recall_home_blocker` checks these. While one of them stops it, she
+  walks and the walk asks again every `RECALL_HOME_RETRY_SECONDS` (3 s),
+  so a walk that began just after a fight still recalls once the contact
+  has aged out. Autoplay hands over 5 s after a fight, and contact counts
+  for 10 s. On her savebed's own map she walks the rest, the short way to
+  the bed.
 - **The emergency recall's own machinery.** The rod is readied and fired
-  as in an emergency (`_fire_when_recovered`): the fire waits for her
+  as in an emergency (`_fire_when_recovered`). The fire waits for her
   action timer in recall mode (`recall_waiting`, so nothing swings or
   casts), and counts only once the server answers "You feel a force
-  starting to build up inside you." While it is readied, fired and in
-  flight she holds where she stands. Recall mode comes first
-  (`recall_pending_step`), then her defence under contact (the force lands
-  however she moves or is hit), else her safety policy. A recall in
-  flight holds off an emergency one for `RECALL_IN_FLIGHT_SECONDS` (30 s),
-  since that would bring her to the same bed. Its confirmation is not an
-  `emergency-recall` decision, so the failure review never sees it.
-- **Landed, the walk is done.** Back at her savebed (within 2 squares) the
-  walk completes without a step, recorded as `recall-home` with the map
-  she left and the rod. Nothing of the trip holds the emergency recall
-  back afterwards: its in-flight guard is cleared on landing.
-- **Otherwise she walks, as before.** With no ready rod, or a recall that
-  is refused ("Something blocks your spell.", a rod that "whines"),
-  unanswered within `RECALL_CONFIRM_SECONDS`, or not landed within 30 s of
-  building, she walks at once and records `recall-home-dropped` with the
-  reason. A rod that whined gives way for `RECALL_DEVICE_RETRY_SECONDS`
-  (20 s) only, as in an emergency. A force that fizzles (the server checks
-  her square when it lands, and tells the force, not her) shows only as no
-  landing. Each trip tries the rod once. Recovery's strict walk home
-  carries it; the ordinary walk it falls back to does not. All of it
-  gives up after `RECALL_HOME_TIMEOUT_SECONDS` (45 s).
-- **Counted against the walks.** Each walk home begun from another map
-  records `home-walk` with why it was not a recall (a few squares back
-  to the bed on its own map is no such trip). `home_trips_total{how}`
-  counts `recall` (landed) against `walk`, so the owner can see the
-  saving.
+  starting to build up inside you." While the rod is readied, fired and
+  in flight she holds where she stands, as recovery's own hold does:
+  recall mode first (`recall_pending_step`). Under contact she then heals,
+  takes the low-health retreat or defends: the force lands however she
+  moves or is hit. Otherwise her safety policy runs.
+
+  A recall in flight holds off an emergency one for
+  `RECALL_IN_FLIGHT_SECONDS` (30 s), since that would bring her to the
+  same bed. Its confirmation is not an `emergency-recall` decision, so the
+  failure review never sees it. When the emergency recall's own
+  bookkeeping expires the trip home's recall, or starts one of its own,
+  the trip's recall ends there (`recall-home-dropped`). That emergency
+  recall counts as one.
+- **Landed, the walk is done.** Back at her savebed (within 2 squares)
+  the walk completes without a further step, recorded as `recall-home`
+  with the map she left and the rod. Nothing of the trip holds the
+  emergency recall back afterwards: its in-flight guard is cleared on
+  landing. Home by a death while the force built is no trip by recall.
+- **Otherwise she walks, as before.** She walks on and records
+  `recall-home-dropped` with the reason when a recall:
+  - is refused ("Something blocks your spell.", or a rod that "whines");
+  - goes unanswered within `RECALL_CONFIRM_SECONDS`;
+  - doesn't land within 30 s of building;
+  - doesn't land within `RECALL_HOME_TIMEOUT_SECONDS` (45 s) in all.
+
+  A walk fires at most one recall. A rod that whined gives way for
+  `RECALL_DEVICE_RETRY_SECONDS` (20 s) only, as in an emergency. A force
+  that fizzles shows only as no landing: the server checks her square
+  when the force lands, and tells the force, not her.
+
+  Recovery's ordinary walk, which follows a strict walk that found no
+  route, carries on the same trip and its rod.
+- **Counted against the walks.** A trip home walked counts when it
+  arrives (`home-walk`), with why no recall took her: the last thing that
+  stopped it, or "the recall failed". A walk that fails, a respawn at
+  the bed, or a few squares back to the bed on its own map counts for
+  nothing. `home_trips_total{how}` counts `recall` against `walk`, so the
+  owner can see the saving.
+- **Not covered.** The care-crossing staging walk to her savebed, a short
+  redirect inside an essential trip that waits there for full HP and SP
+  (`NavigateTask._begin_care_staging`), still walks. So do the farm
+  circuit's direct trips to town services, which are planned from where
+  she stands and never go via her savebed.
 
 ## An unaffordable cure is never a blocker (owner decision, 2026-11-23)
 

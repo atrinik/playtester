@@ -300,7 +300,8 @@ class BotMetrics:
                                      "kind")
         self.home_trips = counter(
             "home_trips_total",
-            "Trips home to her savebed, by how: a recall that landed her there, or a walk.",
+            "Trips home to her savebed, by how: a recall that landed her there, "
+            "or a walk that arrived.",
             "how")
         self.purchases = counter("purchases_total", "Purchases paid for.")
         self.sales = counter("sales_total", "Items sold.")

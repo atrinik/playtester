@@ -1426,7 +1426,8 @@ RECALL_DEVICE_RETRY_SECONDS = 20.0
 # (about 9 s for a level-17 device) fit well within it.
 RECALL_HOME_TIMEOUT_SECONDS = 45.0
 # What a trip home records: landed by recall, a recall given up for the
-# walk, and a walk begun (metrics count recall trips against walk trips).
+# walk, and a walk home that arrived (metrics count recall trips against
+# walked ones).
 RECALL_HOME = "recall-home"
 RECALL_HOME_DROPPED = "recall-home-dropped"
 HOME_WALK = "home-walk"
@@ -4108,6 +4109,7 @@ class FarmTask(BotTask):
         # emergency, since this monotonic time (0: none). It shares the
         # emergency recall's apply, fire, answer and in-flight bookkeeping.
         self._home_recall_at = 0.0
+        self._home_recall_wall = 0.0
         # A recall wand fired (tag, wall-clock time), to catch "says poof";
         # a recall wand examined for its charges, and those examined once.
         self._recall_wand_fired: tuple[int, float] | None = None
@@ -9930,6 +9932,9 @@ class FarmTask(BotTask):
             # retry instead of suppressing recall forever in this FarmTask.
             self._emergency_recall_cast_at = 0.0
             self._emergency_recall_source = 0
+            self._abandon_recall_home(client, "not home within "
+                                      f"{int(self.RECALL_IN_FLIGHT_SECONDS)} s "
+                                      "of the force building")
         if self._emergency_recall_apply_at:
             source = client.state.items.get(self._emergency_recall_source)
             ready = source is not None and (
@@ -9944,6 +9949,7 @@ class FarmTask(BotTask):
                 return True
             self._emergency_recall_apply_at = 0.0
             self._emergency_recall_source = 0
+            self._abandon_recall_home(client, "the rod was not readied")
         if not hostile_contact:
             return False
         healing_costs = [
@@ -9971,6 +9977,10 @@ class FarmTask(BotTask):
         if not candidates or spell_blocked_here(client):
             return False
         source = candidates[0]
+        # An emergency recall of its own: no trip home's recall is under
+        # way any more (the checks above expired it), and this one must
+        # count as the emergency it is.
+        self._abandon_recall_home(client, "an emergency recall took over")
         self._emergency_recall_source = source.tag
         await client.clear_actions()
         await client.set_combat(False)
@@ -10132,6 +10142,36 @@ class FarmTask(BotTask):
         return next((item for item in FarmTask.emergency_recall_candidates(client)
                      if item.item_type == c.TYPE_ROD), None)
 
+    def _recall_under_way(self) -> bool:
+        """Whether a recall of this farm task's is readied, fired or in
+        flight now, each step judged by its own window. Bookkeeping older
+        than that is left over (only emergency_recall expires it, and it
+        runs only under contact): live, a landed emergency recall would
+        otherwise hold off every trip home's recall for the rest of a
+        recovery."""
+        now = time.monotonic()
+        return bool(
+            self._home_recall_at and
+            now - self._home_recall_at <= RECALL_HOME_TIMEOUT_SECONDS or
+            self._emergency_recall_apply_at and
+            now - self._emergency_recall_apply_at <= self.RECALL_APPLY_WINDOW_SECONDS or
+            self._emergency_recall_sent_at and
+            now - self._emergency_recall_sent_at <= self.RECALL_CONFIRM_SECONDS or
+            self._emergency_recall_cast_at and
+            now - self._emergency_recall_cast_at <= self.RECALL_IN_FLIGHT_SECONDS)
+
+    def _abandon_recall_home(self, client: AtrinikClient, reason: str) -> None:
+        """The emergency recall's own bookkeeping ended or replaced the
+        trip home's recall: it is no trip home any more (recorded as
+        recall-home-dropped), so an emergency recall it starts counts as
+        one, and the trip's own timeout never clears its guard."""
+        if not self._home_recall_at:
+            return
+        self._home_recall_at = 0.0
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder(RECALL_HOME_DROPPED, reason)
+
     def recall_home_blocker(self, client: AtrinikClient, node=None) -> str:
         """Why a trip home may not recall now; empty when it may.
 
@@ -10141,10 +10181,7 @@ class FarmTask(BotTask):
         detection radius, on ``node``). Never where magic is known to be
         blocked (spell_blocked_here): the server refuses the fire there.
         And only with a ready rod (home_recall_rod)."""
-        if (self._home_recall_at or self._emergency_recall_source or
-                self._emergency_recall_apply_at or
-                self._emergency_recall_sent_at or
-                self._emergency_recall_cast_at):
+        if self._recall_under_way():
             return "a recall under way"
         if spell_blocked_here(client):
             return "magic is blocked here"
@@ -10172,7 +10209,12 @@ class FarmTask(BotTask):
         rod = self.home_recall_rod(client)
         assert rod is not None
         now = time.monotonic()
+        # Whatever older bookkeeping is left over (_recall_under_way) is
+        # past its window: none of it is under way.
+        self._emergency_recall_sent_at = 0.0
+        self._emergency_recall_cast_at = 0.0
         self._home_recall_at = now
+        self._home_recall_wall = time.time()
         self._emergency_recall_source = rod.tag
         self._emergency_recall_origin = client.state.map.path
         self._emergency_recall_apply_at = now
@@ -10235,11 +10277,18 @@ class FarmTask(BotTask):
             return "walk"
         now = time.monotonic()
         if self._recall_landed_home(client):
-            if self._emergency_recall_cast_at:
+            # Home by a death meanwhile (a respawn at her savebed), or
+            # before any recall built: nothing to walk to, and no trip
+            # by recall to count.
+            died = any(
+                isinstance(record, dict) and record.get("action") == "death" and
+                float(record.get("time", 0.0) or 0.0) >= self._home_recall_wall
+                for record in getattr(client, "decision_history", ()))
+            if died:
+                self._end_recall_home(client, "home by a death")
+            elif self._emergency_recall_cast_at:
                 self._end_recall_home(client)
             else:
-                # Home before any recall built (a respawn): nothing to
-                # walk to, and no recall to count.
                 self._end_recall_home(client, "home before the recall")
             return "home"
         if now - self._home_recall_at > RECALL_HOME_TIMEOUT_SECONDS:

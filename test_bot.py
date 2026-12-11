@@ -28180,7 +28180,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             asyncio.run(recovery.tick(client))
         self.assertEqual((fired, self.moves), ([(0, 0)], []))
         self.assertIs(recovery._home_walk, walk)
-        self.assertEqual(walk.navigation.route, [])
+        self.assertEqual(walk.navigation.status, TaskStatus.READY)
         # No emergency: nothing for the failure review, and the recall in
         # flight holds off an emergency one (it lands at the same bed).
         self.assertNotIn("emergency-recall", self.actions(client))
@@ -28206,6 +28206,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(recovery.busy())
 
     def test_without_a_ready_rod_she_walks_home_and_keeps_wands_for_emergencies(self):
+        from .navigation import farm_home_walk
         from .tasks import HOME_WALK
 
         client, _ = self.client(depletion=92, bank=1_038, recall=False)
@@ -28228,15 +28229,32 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.place(client, self.SHOP)
         for _ in range(4):
             asyncio.run(recovery.tick(client))
-        self.assertIsNone(recovery._home_walk.recall_home)
+        walk = recovery._home_walk
+        self.assertEqual((applied, fired), ([], []))
+        self.assertNotEqual(self.moves, [])
+        # A walk counts once it arrives, with why no recall took her.
+        self.assertNotIn(HOME_WALK, self.actions(client))
+        self.place(client, self.HOME)
+        for _ in range(3):
+            asyncio.run(recovery.tick(client))
+        self.assertEqual(walk.status, TaskStatus.COMPLETE)
         self.assertEqual(self.details(client, HOME_WALK), [
             f"from {self.SHOP[0]} to {self.HOME[0]}: "
             "no ready rod of word of recall"])
         self.assertEqual((applied, fired), ([], []))
-        self.assertNotEqual(self.moves, [])
+        # Home by a death (a respawn at her bed) is no walk.
+        walk = farm_home_walk(built_graph(), client, self.HOME)
+        self.place(client, self.SHOP)
+        asyncio.run(walk.tick(client))
+        client.record_action("death", "killed on the way")
+        self.place(client, self.HOME)
+        for _ in range(3):
+            asyncio.run(walk.tick(client))
+        self.assertEqual(walk.status, TaskStatus.COMPLETE)
+        self.assertEqual(self.actions(client).count(HOME_WALK), 1)
 
     def test_a_recall_home_that_fails_gives_way_to_the_walk(self):
-        from .tasks import HOME_WALK, RECALL_HOME_DROPPED, FarmTask
+        from .tasks import RECALL_HOME_DROPPED, FarmTask
 
         def trip(answer=None):
             """A recovery trip home from the shop floor whose recall the
@@ -28253,15 +28271,17 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             asyncio.run(recovery.tick(client))
             return client, recovery, fired
 
-        # Refused on a blocked square: she walks at once, and this trip
+        # Refused on a blocked square: she walks at once, and this walk
         # fires no second recall.
         client, recovery, fired = trip("Something blocks your spell.")
+        walk = recovery._home_walk
         self.assertEqual(self.details(client, RECALL_HOME_DROPPED), [
             "via rod of word of recall: Something blocks your spell."])
-        self.assertEqual(self.actions(client).count(HOME_WALK), 1)
         self.assertNotIn("emergency-recall-dropped", self.actions(client))
-        self.assertIsNone(recovery._home_walk.recall_home)
+        self.assertIsNone(walk.recall_home)
+        self.assertEqual(walk._home_trip[1], "the recall failed")
         for _ in range(3):
+            walk._recall_home_next_try = 0.0
             asyncio.run(recovery.tick(client))
         self.assertEqual(fired, [(0, 0)])
         self.assertNotEqual(self.moves, [])
@@ -28269,7 +28289,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         # emergency source for RECALL_DEVICE_RETRY_SECONDS only.
         client, recovery, fired = trip(
             "The rod of word of recall whines for a while, but nothing happens.")
-        self.assertEqual(self.actions(client).count(HOME_WALK), 1)
+        self.assertIsNone(recovery._home_walk.recall_home)
         self.assertEqual(FarmTask.emergency_recall_candidates(client), [])
         client.recall_device_retry_at[76] -= 21.0
         self.assertEqual([item.tag for item in
@@ -28279,18 +28299,125 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         # and the emergency recall may fire again at once.
         client, recovery, fired = trip()
         guard = recovery.guard
-        self.assertEqual(self.actions(client).count(HOME_WALK), 0)
+        self.assertIsNotNone(recovery._home_walk.recall_home)
         guard._emergency_recall_cast_at -= FarmTask.RECALL_IN_FLIGHT_SECONDS + 1
         asyncio.run(recovery.tick(client))
         self.assertEqual(self.details(client, RECALL_HOME_DROPPED), [
             "via rod of word of recall: not home within 30 s of the force "
             "building"])
-        self.assertEqual(self.actions(client).count(HOME_WALK), 1)
+        self.assertIsNone(recovery._home_walk.recall_home)
         self.assertEqual((guard._emergency_recall_cast_at, guard._home_recall_at),
                          (0.0, 0.0))
         self.assertTrue(asyncio.run(guard.emergency_recall(
             client, ratio=0.05, nearby_count=2, hostile_contact=True)))
         self.assertEqual(fired, [(0, 0), (0, 0)])
+
+    def test_every_other_end_of_a_recall_home_is_a_walk_or_no_trip(self):
+        from .tasks import RECALL_HOME, RECALL_HOME_DROPPED, FarmTask
+
+        def started(*, readied=True):
+            client, _ = self.client()
+            rod, applied, fired = self.rod_trip(client)
+            if readied:
+                rod.flags |= c.ITEM_APPLIED
+            else:
+                async def apply(tag):
+                    applied.append(tag)     # never acknowledged
+
+                client.apply = apply
+            self.place(client, self.SHOP)
+            farm = FarmTask()
+            self.assertEqual(asyncio.run(farm.start_recall_home(client)), "")
+            return client, farm
+
+        def last_drop(client):
+            return self.details(client, RECALL_HOME_DROPPED)[-1].split(": ", 1)[1]
+
+        # Never answered.
+        client, farm = started()
+        farm._emergency_recall_sent_at -= FarmTask.RECALL_CONFIRM_SECONDS + 0.1
+        self.assertEqual(asyncio.run(farm.recall_home_step(client)), "walk")
+        self.assertEqual(last_drop(client), "no answer from the server")
+        # The rod never shows as readied.
+        client, farm = started(readied=False)
+        self.assertEqual(asyncio.run(farm.recall_home_step(client)), "busy")
+        farm._emergency_recall_apply_at -= FarmTask.RECALL_APPLY_WINDOW_SECONDS + 0.1
+        self.assertEqual(asyncio.run(farm.recall_home_step(client)), "walk")
+        self.assertEqual(last_drop(client), "the rod was not readied")
+        # Nothing landed within RECALL_HOME_TIMEOUT_SECONDS in all.
+        client, farm = started()
+        client.state.add_message(0, "ffffff", self.BUILDING)
+        self.assertEqual(asyncio.run(farm.recall_home_step(client)), "busy")
+        farm._home_recall_at -= 46.0
+        self.assertEqual(asyncio.run(farm.recall_home_step(client)), "walk")
+        self.assertEqual(last_drop(client), "not home within 45 s")
+        # Home by a death while the force built: no trip by recall.
+        client, farm = started()
+        client.state.add_message(0, "ffffff", self.BUILDING)
+        self.assertEqual(asyncio.run(farm.recall_home_step(client)), "busy")
+        client.record_action("death", "killed while it built")
+        self.place(client, self.HOME)
+        self.assertEqual(asyncio.run(farm.recall_home_step(client)), "home")
+        self.assertEqual(last_drop(client), "home by a death")
+        self.assertNotIn(RECALL_HOME, self.actions(client))
+
+    def test_old_recall_bookkeeping_never_holds_off_a_recall_home(self):
+        # A landed emergency recall leaves its guard's bookkeeping set until
+        # emergency_recall runs again, which it does only under contact.
+        client, _ = self.client(depletion=92, bank=1_038)
+        rod, applied, fired = self.rod_trip(client)
+        recovery, _ = self.recovery(client)
+        guard = recovery.guard
+        long_ago = time.monotonic() - 120.0
+        guard._emergency_recall_source = 76
+        guard._emergency_recall_cast_at = long_ago
+        guard._emergency_recall_sent_at = long_ago
+        guard._emergency_recall_apply_at = long_ago
+        self.place(client, self.SHOP)
+        asyncio.run(recovery.tick(client))
+        self.assertEqual(applied, [76])
+        self.assertEqual((guard._emergency_recall_cast_at,
+                          guard._emergency_recall_sent_at), (0.0, 0.0))
+        # Fresh bookkeeping is a recall under way: none is started.
+        client, _ = self.client()
+        rod, applied, fired = self.rod_trip(client)
+        guard = FarmTask()
+        guard._emergency_recall_cast_at = time.monotonic()
+        self.place(client, self.SHOP)
+        self.assertEqual(asyncio.run(guard.start_recall_home(client)),
+                         "a recall under way")
+        self.assertEqual(applied, [])
+
+    def test_an_emergency_recall_is_never_counted_as_a_trip_home(self):
+        from .tasks import RECALL_HOME, RECALL_HOME_DROPPED
+
+        client, _ = self.client()
+        rod, applied, fired = self.rod_trip(client)
+        rod.flags |= c.ITEM_APPLIED
+        farm = FarmTask()
+        self.place(client, self.SHOP)
+        self.assertEqual(asyncio.run(farm.start_recall_home(client)), "")
+        client.state.add_message(0, "ffffff", self.BUILDING)
+        self.assertEqual(asyncio.run(farm.recall_home_step(client)), "busy")
+        # It fizzled; 30 s on she is hit and critical: the emergency path
+        # expires the trip home's recall and fires one of its own.
+        farm._emergency_recall_cast_at -= FarmTask.RECALL_IN_FLIGHT_SECONDS + 1
+        self.assertTrue(asyncio.run(farm.emergency_recall(
+            client, ratio=0.05, nearby_count=2, hostile_contact=True)))
+        self.assertEqual(fired, [(0, 0), (0, 0)])
+        self.assertEqual(farm._home_recall_at, 0.0)
+        self.assertEqual(self.details(client, RECALL_HOME_DROPPED)[-1],
+                         "not home within 30 s of the force building")
+        client.state.add_message(0, "ffffff", self.BUILDING)
+        self.assertFalse(asyncio.run(farm.emergency_recall(
+            client, ratio=0.05, nearby_count=2, hostile_contact=True)))
+        # Recorded as the emergency it is, and its guard holds.
+        self.assertIn("emergency-recall", self.actions(client))
+        self.assertEqual(asyncio.run(farm.recall_home_step(client)), "walk")
+        self.assertGreater(farm._emergency_recall_cast_at, 0.0)
+        self.place(client, self.HOME)
+        self.assertEqual(asyncio.run(farm.recall_home_step(client)), "walk")
+        self.assertNotIn(RECALL_HOME, self.actions(client))
 
     def test_a_trip_home_recalls_only_out_of_combat_and_off_her_savebed_map(self):
         from .navigation import farm_home_walk
@@ -28306,26 +28433,42 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             asyncio.run(walk.tick(client))
             return walk
 
-        # Hit within the last 10 s: she walks.
+        # Hit within the last 10 s: she walks, and asks again as she goes.
         client.state.add_message(
             2, "ff0000", "brown cave pudding hit you for 4 (-4) acid damage.")
-        self.assertIsNone(walk_from(self.SHOP).recall_home)
+        walk = walk_from(self.SHOP)
+        self.assertEqual(walk._home_trip[1], "a threat near her")
+        self.assertIsNotNone(walk.recall_home)
         client.state.messages.clear()
-        # Where magic is known to be blocked: she walks.
+        # A hostile beside her, no hit yet (transit_threat_count).
+        m = client.state.map
+        m.tile(m.width // 2 + 1, m.height // 2).objects[3] = MapObject(
+            3, 1, 0, 0, name="brown cave pudding", target_id=100, target_hp=100)
+        self.assertEqual(walk_from(self.SHOP)._home_trip[1], "a threat near her")
+        m.tile(m.width // 2 + 1, m.height // 2).objects.clear()
+        # Where magic is known to be blocked.
         with patch("atrinik_bot.tasks.spell_blocked_here", return_value=True):
-            self.assertIsNone(walk_from(self.SHOP).recall_home)
+            self.assertEqual(walk_from(self.SHOP)._home_trip[1],
+                             "magic is blocked here")
         # On her savebed's own map the walk is short: she walks, and it is
         # no trip home the rod would save, so not counted.
-        self.assertIsNone(walk_from((self.HOME[0], (12, 12))).recall_home)
-        self.assertEqual([detail.rsplit(": ", 1)[1] for detail in
-                          self.details(client, HOME_WALK)],
-                         ["a threat near her", "magic is blocked here"])
+        walk = walk_from((self.HOME[0], (12, 12)))
+        self.assertEqual((walk.recall_home, walk._home_trip), (None, None))
         self.assertEqual((applied, fired), ([], []))
-        # Out of combat, off her savebed's map: the rod. The fire waits
-        # for her action timer in recall mode, then goes.
+        # Once the threat has passed, the walk under way recalls after all:
+        # the fire waits for her action timer in recall mode, then goes.
+        client.state.add_message(
+            2, "ff0000", "brown cave pudding hit you for 4 (-4) acid damage.")
+        walk = walk_from(self.SHOP)
+        self.assertEqual(applied, [])
+        client.state.messages.clear()
         self.moves.clear()
         client.state.stats["action_time"] = 1.5
-        walk = walk_from(self.SHOP)
+        asyncio.run(walk.tick(client))
+        self.assertEqual(applied, [])    # not before RECALL_HOME_RETRY_SECONDS
+        self.moves.clear()
+        walk._recall_home_next_try = 0.0
+        asyncio.run(walk.tick(client))
         self.assertEqual(applied, [76])
         asyncio.run(walk.tick(client))
         self.assertTrue(recall_waiting(client))
@@ -28340,6 +28483,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         asyncio.run(walk.tick(client))
         self.assertEqual(walk.status, TaskStatus.COMPLETE)
         self.assertEqual(self.actions(client).count(RECALL_HOME), 1)
+        self.assertNotIn(HOME_WALK, self.actions(client))
         self.assertEqual(self.moves, [])
 
     def test_the_errand_trip_home_lands_by_rod(self):

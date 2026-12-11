@@ -803,19 +803,27 @@ because it can cross Dragons Island maps.
 
 ### 1.14 Home by rod of recall (2026-12-11)
 
-The owner's decision: "Rod only, wands for emergencies". Every walk to
-her savebed, whatever starts it, now tries a ready rod of word of recall
-first (`recall_home_walk`, [COMBAT.md](../COMBAT.md)). These are
-recovery's walk home (its strict walk, which also serves the
-cure-funding farm's break home), the errand trip home (1.13), and the
-walk home before farming (`farm_home_first`). The recall is tried when
-the walk first ticks, before it plans a route. Landed home, the walk
-completes without planning one at all. Otherwise it walks as before,
-planned on the worker (1.12), and records `home-walk`. On her savebed's
-own map she always walks, uncounted.
-The way back out to a farm is unchanged: still walked. No trip to a town
-service goes home first for the recall: a trip to the bank, a shop or a
-temple is planned from where she stands, as before.
+The owner's decision: "Rod only, wands for emergencies". A ready rod of
+word of recall now replaces each of these walks to her savebed
+(`recall_home_walk`, [COMBAT.md](../COMBAT.md)):
+- recovery's walk home, which also serves the cure-funding farm's break
+  home;
+- the errand trip home (1.13);
+- the walk home before farming (`farm_home_first`).
+
+The recall is tried before the walk plans a route, and again every few
+seconds while contact, a threat or a blocked square stops it. Landed
+home, the walk completes without planning (or finishing) a route.
+Otherwise she walks as before, planned on the worker (1.12). A walk home
+that arrives is recorded as `home-walk`. On her savebed's own map she
+walks, uncounted.
+
+Not covered:
+- the care-crossing staging walk to her savebed inside an essential trip
+  (`_begin_care_staging`);
+- the way back out to a farm, which is still walked;
+- trips to town services, which are planned from where she stands, as
+  before. No trip goes home first for the recall.
 
 ## 2. The 2026-11-14 incident
 
