@@ -2111,7 +2111,7 @@ Now (`SafetyPolicy.enforce`, `_heal`):
   with combat off as it arrives, keeping the heal's pending restore. That
   narrows the race to her round trip: a hit in the timer's last server
   tick with a reply slower than that tick still lets the swing win, and
-  the dropped cast is retried (`heal-unconfirmed`). The cast is sent only
+  the dropped cast is retried (`heal-lost-to-swing`, below). The cast is sent only
   once her action timer has run out (`effective_action_time`), plus one
   server tick (`HEAL_TIMER_MARGIN`, 125 ms) since the client's countdown
   can end just before the server's, as the emergency recall does. The
@@ -2140,20 +2140,50 @@ Now (`SafetyPolicy.enforce`, `_heal`):
 - **A heal counts once it lands** (`heal_landed`). The server answers
   every heal it runs, spell, potion, scroll, rod or wand, with "The spell
   heals you for N hp!" (or "The healing spell fails!", `cast_heal`); a
-  potion or scroll is also counted when its quantity falls. Only then
+  heal that went to the friendly target she had selected says "The spell
+  heals <name> for N hp!" and lands too (`HEAL_ANSWER_MESSAGE`; her own
+  health counts still read only heals of her). A potion or scroll is also
+  counted when its quantity falls. Only then
   does the cooldown, and the out-healed heal gap, count from it
   (`_last_heal`). A refusal with a word (no mana, a blocked square, a
   device that cannot fire now) waits out the cooldown.
+- **The action timer settles each cast** (`heal_timer_answer`,
+  2026-12-11). The server sends her action timer only
+  when it sets a new one: a FIRE it took, or an automatic swing. A FIRE it
+  drops sends nothing. So the first timer update after a spell, rod or
+  wand is sent says what became of it (`install_action_timer_log` keeps
+  each update as it arrives, since a swing can follow a cast one server
+  tick later, before her next 0.25 s tick):
+  - one server tick (`HEAL_FAILED_TIMER_TICKS`): the server took it, but
+    it healed no one and said nothing (no SP spent, so no spell time). It
+    waits out the cooldown, like a refusal (`heal-failed`);
+  - her swing's timer (her `weapon_speed` stat in whole server ticks,
+    `swing_timer`): the swing took the server tick her timer ran out, and
+    the cast that followed found the timer running again. This is the
+    melee race above, accepted with combat on between heals; it is
+    recorded and counted as `heal-lost-to-swing` and sent again at the
+    next allowed moment, without a cooldown, and is never feedback;
+  - any other timer, the cast's own (about 9 ticks for minor healing):
+    the server took it, and it counts as landed.
+  A heal's message comes before its timer (the server sends both in the
+  tick that ran it, the message first), so a heal that healed is never
+  taken for a swing of the same length. Without her weapon speed a swing
+  cannot be told from the cast, and the cast waits for the server's word.
+- **Only a true drop is feedback.** A heal with no answer, and for a cast
+  no timer either, for `heal_confirm_seconds` (1 s) was dropped with no
+  swing of hers in the way (an unknown item, a failed skill check, or a
+  timer the server still ran): it is recorded as `heal-unconfirmed`, sent
+  again at the next allowed moment, without waiting out a cooldown, and
+  counted towards the playtester's `heal_unanswered` draft
+  (`feedback_producers.py`, five in a UTC day). Swing losses and failed
+  casts never count towards it.
 - **Refused devices give way.** A healing rod or wand that "whines for a
   while, but nothing happens" or "is impossible to handle for you" is
   backed off for `RECALL_DEVICE_RETRY_SECONDS` (20 s, the recall's own
   back-off, shared with it), and a wand that "says poof" is known empty
   (`wand_known_empty`; the name in the message must be the wand's). Neither counts as a usable heal meanwhile, so the
   next heal in her pack, her spell among them, heals instead of the
-  combat-off wait repeating on a device that cannot fire. A cast unanswered
-  for `heal_confirm_seconds` (1 s) was dropped: it is recorded as
-  `heal-unconfirmed` and sent again at the next allowed moment, without
-  waiting out a cooldown.
+  combat-off wait repeating on a device that cannot fire.
 
 `healing_outpaced` and `heals_losing` (the
 [heals-losing disengage](#heals-losing-on-the-farm-2026-11-23)) already
