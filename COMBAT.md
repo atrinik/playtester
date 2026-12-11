@@ -1012,13 +1012,12 @@ The rules:
     the patrol cannot reach and cycles past records nothing more.
   - With no square she can pull, she holds. She rests to a full bar and
     banks her crystal before a pull anyway.
-  - Standing on a patrol square, she holds rather than step onto the next
-    one beside her (`PATROL_HOLD_TILES`) when it is a lone spawn's pull
-    square and every spawn it pulls is no farther from her than from it
-    (`patrol_holds`). The patrol counts it as visited.
-    - Range is compared, not sight. In the planner's plans such a spawn is
-      one of the group on her square, which senses her there by
-      construction.
+  - Standing on a patrol square of the farm map, she holds rather than
+    step onto the next one beside her (`PATROL_HOLD_TILES`) when it is a
+    lone spawn's pull square and every spawn it pulls already senses her
+    where she stands: in sight, and within the range at which it would
+    sense her on its square (`patrol_holds`, `senses`). The step would wake
+    none she does not wake already. The patrol counts it as visited.
     - A group's square she can pull she still steps onto: the square
       wakes the group. On it she holds while she can pay for the group;
       one she can no longer pay for she steps off, as before.

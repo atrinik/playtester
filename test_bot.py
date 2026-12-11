@@ -7292,11 +7292,22 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                                   {**pulls, (14, 7): (11, 9)})
         ticks(client, task, 1)
         self.assertEqual(steps(client), [(1, -1)])
+        # So does one whose spawn a wall hides her from where she stands:
+        # (9, 10) is on the ray from (8, 9) to her, not to (11, 9).
+        client, task = quiet_farm((10, 10), [(10, 10), (11, 9)])
+        task.map_node.blocked.add((9, 10))
+        ticks(client, task, 1)
+        self.assertEqual(steps(client), [(1, -1)])
         # Nor does she pass squares that pull no spawn (a quest's squares,
         # squares to stand on and pick up).
         client, task = quiet_farm((10, 10), [(10, 10), (11, 9)], {})
         ticks(client, task, 1)
         self.assertEqual(steps(client), [(1, -1)])
+        # Nor any off the farm map she knows (no map node).
+        client, task = quiet_farm((10, 10), [(10, 10), (11, 9)])
+        task.map_node = None
+        ticks(client, task, 1)
+        self.assertEqual(len(client.direct_moves) + len(client.moves), 1)
 
     def test_farm_examines_gear_only_on_a_quiet_tick_behind_the_wand(self):
         calls = []

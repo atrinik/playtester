@@ -10099,33 +10099,33 @@ class FarmTask(BotTask):
         """Whether she holds on ``here`` rather than step to the patrol's
         next ``square``, counting it as visited.
 
-        She must stand on a patrol square, and ``square`` must be within
-        PATROL_HOLD_TILES of it and be the pull square of one or more lone
-        spawns (pull_squares; a storm group's square is never passed this
-        way: standing on it wakes the group). Each of those spawns must be
-        no farther from ``here`` than from ``square`` (as the server
-        measures range, by dx^2 + dy^2), so the step brings her no nearer
-        any of them. Sight is not compared: the planner's pull squares
-        keep clear of every other resident, so in its plans such a spawn
-        is one of the group on ``here``, which senses her there by
-        construction. Any other patrol (a quest's squares, squares to
-        stand on and pick up) she walks as before. On a storm group's
-        square she holds only while she can pay for its group
-        (storm_patrol_skip); one she cannot pay for she steps off, as
-        before.
+        She must stand on a patrol square of the farm map (map_node), and
+        ``square`` must be within PATROL_HOLD_TILES of it and be the pull
+        square of one or more lone spawns (pull_squares; a storm group's
+        square is never passed this way: standing on it wakes the group).
+        Each of those spawns must sense her on ``here`` (senses: in sight,
+        and within the range at which it would sense her on ``square``),
+        so the step would wake none she does not wake already. Any other
+        patrol (a quest's squares, squares to stand on and pick up) she
+        walks as before. On a storm group's square she holds only while
+        she can pay for its group (storm_patrol_skip); one she cannot pay
+        for she steps off, as before.
         """
+        node = self.map_node
         square = (int(square[0]), int(square[1]))
-        if (square == here or square in self.storm_groups or
+        if (node is None or node.path != client.state.map.path or
+                square == here or square in self.storm_groups or
                 max(abs(square[0] - here[0]), abs(square[1] - here[1])) >
                 self.PATROL_HOLD_TILES or
                 not any(tuple(point) == here for point in self.patrol)):
             return False
         spawns = [spawn for spawn, goal in self.pull_squares.items()
                   if goal == square]
-        if not spawns or any(
-                (x - here[0]) ** 2 + (y - here[1]) ** 2 >
-                (x - square[0]) ** 2 + (y - square[1]) ** 2
-                for x, y in spawns):
+        if not spawns or not all(
+                senses(node, spawn, here, math.isqrt(
+                    (spawn[0] - square[0]) ** 2 +
+                    (spawn[1] - square[1]) ** 2))
+                for spawn in spawns):
             return False
         return (here not in self.storm_groups or
                 not self.storm_patrol_skip(client, here))
