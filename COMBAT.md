@@ -3095,7 +3095,8 @@ and on the objective's own map.
   (`passer-in-way`; one that steps into a step going round them is an
   ordinary failed step); on a walk, once her own plan finds no way on
   (NavigateTask's `_no_route_since`), and no way goes round the live
-  occupants in view now (her goal square, an NPC's say, left open), the
+  occupants in view now (her goal square, an NPC's say, left open unless
+  a passer-by stands on it), the
   first passer-by within `PASSER_REACH` (4, the gap the walk closes to
   fight) along the way that opens with their squares open is in her way
   (`navigation-passer-in-way`, `_blocking_passer`). Hit or not, held
@@ -3106,18 +3107,21 @@ and on the objective's own map.
   of hers starts it again), the nearest of the named kind is fought
   (`passer-pest`, `navigation-passer-pest`), ending the contact that held
   the circuit's errands. Their hits keep no rest from her on the farm
-  (pull rest, training rest): she stands, so the count can run.
+  (pull rest, training rest): she stands, so the count can run. On a walk
+  it counts only while she is committed to nothing else.
 - **With her weapon when her spell cannot hurt it** (`cone_useless`) and
   she wields one: the ordinary melee rules for that engagement only
   (`FarmTask.engage_blocker`, `passer-weapon`, the `no_shot_melee` switch
   a target with no shot gets). The spells-only rule stands for the rest.
-  It stays her fight while she is engaged with it, across the walk's
-  hand-over, out of league or not, within `CASTER_MAX_RANGE` on the farm
-  and, with nothing else within `PASSER_CLEAR`, `PASSER_REACH` on a walk.
-- **Something else first.** A walk fights no passer-by in her way while
-  anything else (not a passer-by) is within `PASSER_CLEAR` (6, her pack
-  pull's reach), and none while she is hit by anything else; her targets
-  are fought however far below her.
+  The passer-by she fights stays her fight, in her way or pest, across
+  the walk's hand-over and out of league or not: on the farm while she is
+  engaged with it within `CASTER_MAX_RANGE`, on a walk while it is within
+  `PASSER_REACH` and nothing else comes first.
+- **Something else first.** A walk fights no passer-by while she is
+  committed to anything else in view or hit by it, and looks for one in
+  her way only with nothing else (not a passer-by) within `PASSER_CLEAR`
+  (6, her pack pull's reach). Her targets are fought however far below
+  her.
 - **Nothing under way, no passers-by.** A walk whose navigation failed,
   the farm circuit's escape from a failed route (and the walk's own
   defence for `ROUTE_FAILURE_ESCAPE_GAP_SECONDS` after it,
@@ -3132,8 +3136,11 @@ bat over water beside her) waits on it, unless its hits make it a pest;
 whether her spell can hurt a
 creature is known only for cone elements and cone casts; a cone at her
 target still burns a passer-by inside it (a pack cast wakes none, as for
-any bystander); a passer-by's hits hold the circuit's errands for up to
-a minute; safety still counts a passed pack, so three golems near her set
+any bystander); a passer-by's hits hold the circuit's errands while they
+last: for up to a minute while she stands, longer if it follows her as
+she moves; a dry caster's rest under them is not cut short by its stall
+clock (`_dry_rest_rising`), only by the minute; safety still counts a
+passed pack, so three golems near her set
 the farm's flee line to 94% (`pack_flee`) and a hit among them still
 sends her into the low-health retreat; and her own target counts toward
 `OUTCLASSED_PACK`, so Torathog and the two stone giant captains beside
