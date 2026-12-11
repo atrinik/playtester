@@ -40355,6 +40355,10 @@ class FeedbackRouteTests(unittest.IsolatedAsyncioTestCase):
 class FakeGitHub:
     """GitHub's REST API as the filer uses it, recording every call."""
     TOKEN = "ghs_FakeInstallationToken0123456789abcdefXYZ"
+    # The App (GET /app): its issues are written by "<slug>[bot]", and, as
+    # on GitHub, carry no performed_via_github_app.
+    SLUG = "atrinik-playtester-feedback"
+    LOGIN = SLUG + "[bot]"
     # GitHub's per-resource quotas: core 5,000 an hour, search 30 a minute.
     OK = {"x-ratelimit-resource": "core", "x-ratelimit-limit": "5000",
           "x-ratelimit-remaining": "4000", "x-ratelimit-reset": "0"}
@@ -40397,6 +40401,9 @@ class FakeGitHub:
             return status, dict(self.OK), json.dumps(value).encode()
 
         auth = headers.get("Authorization", "")
+        if method == "GET" and path == "/app":
+            assert auth.startswith("Bearer eyJ"), auth[:12]
+            return reply(200, {"id": 12345, "slug": self.SLUG})
         if method == "GET" and re.fullmatch(r"/repos/atrinik/\w+/installation", path):
             self.jwts.append(auth.removeprefix("Bearer "))
             return reply(200, {"id": 77})
@@ -40422,8 +40429,8 @@ class FakeGitHub:
                 "labels": [] if self.drop_labels else [{"name": n} for n in data["labels"]],
                 "type": None if self.drop_type else {"name": data.get("type")},
                 "title": data["title"], "body": data["body"], "state": "open",
-                "state_reason": None, "user": {"type": "Bot"},
-                "performed_via_github_app": {"id": 12345}}
+                "state_reason": None, "user": {"login": self.LOGIN, "type": "Bot"},
+                "performed_via_github_app": None}
             return reply(201, self.issues[number])
         one = re.fullmatch(r"/repos/(atrinik/\w+)/issues/(\d+)", path)
         if method == "GET" and one:
@@ -40728,12 +40735,12 @@ class FeedbackFilingTests(unittest.TestCase):
         from .feedback import short_fingerprint
         item_id = self.approved()
         short = short_fingerprint(self.item(item_id)["fingerprint"])
-        app = {"id": 12345}
+        app = {"login": FakeGitHub.LOGIN, "type": "Bot"}
         github = FakeGitHub()
         github.search["fingerprint"] = [
             # A fingerprint quoted in a code block counts for nothing.
             {"html_url": "https://github.com/atrinik/content/issues/7", "title": "x",
-             "number": 7, "state": "open", "performed_via_github_app": app,
+             "number": 7, "state": "open", "user": app, "performed_via_github_app": None,
              "body": f"```\nPlaytester fingerprint: {short}\n```\n"},
             # A person's issue that shows it is related, not hers.
             {"html_url": "https://github.com/atrinik/content/issues/8", "title": "y",
@@ -40741,15 +40748,15 @@ class FeedbackFilingTests(unittest.TestCase):
              "body": f"text\n---\nPlaytester fingerprint: {short}\n"},
             # Another App's issue, and her own closed one: related.
             {"html_url": "https://github.com/atrinik/content/issues/6", "title": "w",
-             "number": 6, "state": "open", "user": {"type": "Bot"},
-             "performed_via_github_app": {"id": 999},
+             "number": 6, "state": "open", "performed_via_github_app": None,
+             "user": {"login": "renovate[bot]", "type": "Bot"},
              "body": f"Playtester fingerprint: {short}\n"},
             {"html_url": "https://github.com/atrinik/content/issues/5", "title": "v",
-             "number": 5, "state": "closed", "performed_via_github_app": app,
+             "number": 5, "state": "closed", "user": app, "performed_via_github_app": None,
              "body": f"Playtester fingerprint: {short}\n"},
             # Another repository's URL is never taken.
             {"html_url": "https://example.invalid/issues/9", "title": "z", "number": 9,
-             "state": "open", "performed_via_github_app": app,
+             "state": "open", "user": app, "performed_via_github_app": None,
              "body": f"Playtester fingerprint: {short}\n"}]
         github.search["title"] = [
             {"html_url": "https://github.com/atrinik/content/issues/3",
@@ -40787,7 +40794,8 @@ class FeedbackFilingTests(unittest.TestCase):
         github = FakeGitHub()
         found = [{"html_url": f"https://github.com/atrinik/content/issues/{number}",
                   "title": "Typo in the door text", "number": number, "state": "open",
-                  "performed_via_github_app": app, "body": body} for number in (12, 11)]
+                  "user": app, "performed_via_github_app": None, "body": body}
+                 for number in (12, 11)]
         github.search["fingerprint"] = found
         github.issues[11] = dict(found[1])
         self.assertEqual(self.filer(github).run(), 0)
@@ -40821,13 +40829,36 @@ class FeedbackFilingTests(unittest.TestCase):
         github = FakeGitHub()
         github.comments = [
             {"html_url": "https://github.com/atrinik/content/issues/12#issuecomment-2",
-             "user": {"type": "Bot"}, "body": f"Playtester fingerprint: {theirs}\n"},
+             "user": {"login": "renovate[bot]", "type": "Bot"},
+             "performed_via_github_app": {"id": 999},
+             "body": f"Playtester fingerprint: {theirs}\n"},
+            # A comment names the App that wrote it.
             {"html_url": "https://github.com/atrinik/content/issues/12#issuecomment-3",
-             "performed_via_github_app": app, "body": f"Playtester fingerprint: {theirs}\n"}]
+             "user": {"login": "someone-else[bot]", "type": "Bot"},
+             "performed_via_github_app": {"id": 12345},
+             "body": f"Playtester fingerprint: {theirs}\n"}]
         self.assertEqual(self.filer(github, sleeps=[]).run(), 0)
         self.assertEqual(self.item(third)["issue_url"],
                          "https://github.com/atrinik/content/issues/12#issuecomment-3")
         self.assertEqual(github.posted, [])
+        # The App's slug is read once a run, audited; without it nothing is
+        # adopted and her open issue is only related.
+        self.assertEqual(github.paths().count("/app"), 1)
+        self.assertIn("GET /app", [row["request"] for row in
+                                   self.game._memory_store().feedback_filings()])
+        fourth = self.approved("sign:/test/hall:9,9")
+        own = short_fingerprint(self.item(fourth)["fingerprint"])
+        github = FakeGitHub()
+        github.queue("GET", "/app", 500, {}, {"message": "boom"})
+        github.search["fingerprint"] = [
+            {"html_url": "https://github.com/atrinik/content/issues/13", "title": "t",
+             "number": 13, "state": "open", "user": app, "performed_via_github_app": None,
+             "body": f"Playtester fingerprint: {own}\n"}]
+        self.assertEqual(self.filer(github, sleeps=[]).run(), 0)
+        unknown = self.item(fourth)
+        self.assertEqual(unknown["issue_url"], "https://github.com/atrinik/content/issues/100")
+        self.assertEqual(json.loads(unknown["remote_candidates_json"]), [
+            {"url": "https://github.com/atrinik/content/issues/13", "match": "fingerprint"}])
 
     def test_dropped_labels_or_type_mark_it_filed_unlabelled(self):
         from .web_server import WebControlServer
@@ -41210,8 +41241,11 @@ class FeedbackFilingTests(unittest.TestCase):
         # Counted as sent with its text; with no hash (its text may have
         # changed since that run), its next update is a comment that says
         # she cannot tell.
-        self.assertEqual((item["synced_updated_at"], item["issue_body_sha"],
-                          item["remote_candidates_json"]), (item["updated_at"], None, None))
+        # Its candidates are kept; the body never links its own issue.
+        self.assertEqual((item["synced_updated_at"], item["issue_body_sha"]),
+                         (item["updated_at"], None))
+        self.assertEqual(json.loads(item["remote_candidates_json"])[0]["url"],
+                         "https://github.com/atrinik/content/issues/41")
         self.assertNotIn("/repos/atrinik/content/issues", github.paths("POST"))
         from .feedback_filer import UNKNOWN_NOTE
         github.issues[41] = {"number": 41, "title": item["title"], "body": "Older text.\n",
@@ -41345,9 +41379,34 @@ class FeedbackFilingTests(unittest.TestCase):
         self.assertEqual(github.calls, [])
         # Its text never changed while it was being filed: counted as sent,
         # with the hash of exactly what was sent.
-        from .feedback import issue_sha
+        from .feedback import issue_sha, outgoing
         self.assertEqual((item["synced_updated_at"], item["issue_body_sha"]),
                          (item["updated_at"], issue_sha(item["title"], item["body_md"])))
+        # With related issues kept before the create, they stay in later
+        # edits of the recovered issue.
+        other = self.approved("sign:/test/hall:7,7")
+        related = [{"url": "https://github.com/atrinik/content/issues/3", "match": "title"}]
+        memory.update_feedback("Sera", other, expect_status=("approved",),
+                               fields={"status": "filing",
+                                       "remote_candidates_json": json.dumps(related)})
+        sent = outgoing(self.item(other))
+        memory.record_feedback_filing({
+            "item_id": other, "at": time.time() - 5, "repo": "atrinik/content",
+            "request": "POST /repos/atrinik/content/issues", "http_status": 201,
+            "issue_url": "https://github.com/atrinik/content/issues/56"})
+        self.filer(github).run()
+        recovered = self.item(other)
+        self.assertEqual(json.loads(recovered["remote_candidates_json"]), related)
+        self.assertEqual(recovered["issue_body_sha"], issue_sha(recovered["title"], sent))
+        github.issues[56] = {"number": 56, "title": recovered["title"], "body": sent,
+                             "state": "open", "state_reason": None,
+                             "html_url": "https://github.com/atrinik/content/issues/56"}
+        self.note("sign:/test/hall:7,7", occurrence="b")
+        self.age(other)
+        self.filer(github).run()
+        self.assertEqual(github.paths("PATCH"), ["/repos/atrinik/content/issues/56"])
+        self.assertIn("Possibly related: https://github.com/atrinik/content/issues/3",
+                      github.issues[56]["body"])
 
     def test_the_claims_refuse_edits_and_stale_screens(self):
         memory = self.game._memory_store()
@@ -41753,6 +41812,69 @@ class FeedbackFilingTests(unittest.TestCase):
         self.assertEqual(filer.run(), 0)
         self.assertEqual(len(sleeps), 1)
         self.assertEqual(github.posted, [])
+
+    def test_a_change_right_before_the_edit_stops_it(self):
+        # The conditional write before an edit is the last check: a change
+        # or a withhold after the item was read again sends nothing.
+        memory = self.game._memory_store()
+        item_id, github = self.filed()
+        self.note(occurrence="b")
+        self.age(item_id)
+
+        def racing(change):
+            filer = self.filer(github)
+            original = filer.memory.update_feedback
+
+            def update(character, target, **kwargs):
+                if "," in str(kwargs.get("fields", {}).get("issue_body_sha") or ""):
+                    change()
+                return original(character, target, **kwargs)
+
+            filer.memory.update_feedback = update
+            return filer
+
+        # The text changes between the last read and the write.
+        self.assertEqual(racing(lambda: memory.update_feedback(
+            "Sera", item_id, expect_status=("filed",),
+            fields={"updated_at": time.time()})).run(), 0)
+        self.assertEqual(github.paths("PATCH"), [])
+        self.assertNotIn(",", self.item(item_id)["issue_body_sha"])
+        # Screened again, then withheld between the last read and the write.
+        self.game.screen_feedback_queue()
+        self.assertEqual([item["id"] for item in self.filer(github).due()], [item_id])
+        self.assertEqual(racing(lambda: memory.withhold_feedback("Sera", [item_id])).run(), 0)
+        self.assertEqual(github.paths("PATCH"), [])
+        self.assertEqual(github.posted, [])
+        self.assertNotIn(",", self.item(item_id)["issue_body_sha"])
+
+    def test_a_recurrence_adopts_its_reopened_issue(self):
+        from .feedback_filer import UNKNOWN_NOTE
+        versions = {"content": "v1.14.0"}
+        item_id, github = self.filed(versions=versions)
+        old = "https://github.com/atrinik/content/issues/100"
+        github.issues[100].update(state="closed", state_reason="completed")
+        self.note(occurrence="b", versions=versions)
+        self.age(item_id)
+        self.filer(github).run()
+        self.assertEqual(self.item(item_id)["status"], "fixed")
+        self.note(occurrence="c", versions={"content": "v1.15.0"})
+        self.assertEqual((self.item(item_id)["status"], self.item(item_id)["previous_issue_url"]),
+                         ("draft", old))
+        # Someone reopened it meanwhile: her open issue is adopted, not
+        # filed again, and her update names neither itself nor the
+        # came-back line.
+        github.issues[100].update(state="open", state_reason="reopened")
+        github.search["fingerprint"] = [dict(github.issues[100])]
+        self.game.screen_feedback_queue()
+        self.assertEqual(self.filer(github).run(), 0)
+        adopted = self.item(item_id)
+        self.assertEqual((adopted["status"], adopted["issue_url"]), ("filed", old))
+        self.assertEqual(github.paths("POST").count("/repos/atrinik/content/issues"), 1)
+        (number, comment), = github.posted
+        self.assertEqual(number, 100)
+        self.assertTrue(comment.startswith(UNKNOWN_NOTE))
+        self.assertNotIn("It came back after", comment)
+        self.assertNotIn("Possibly related", comment)
 
     def test_an_edit_whose_answer_was_lost_is_still_hers(self):
         from .feedback import issue_sha

@@ -2307,14 +2307,20 @@ As built:
   (`previous_issue_url` the old issue; counts, dates, evidence and all
   filing state from this occurrence); anything else only counts.
 - **Filing.** The fingerprint is searched in every state; an open issue
-  this App wrote (`performed_via_github_app.id` equal to the filer's App
-  ID; never with a client ID) showing it outside code is adopted (`filed`,
-  with the version she reports, no hash and nothing counted as sent, so
-  the next update is a comment); with several, the lowest number, and the
-  others are related. Any other issue with the fingerprint (closed, a
-  person's or another App's), or a title match, is related; at most 10 are
-  kept, never the item's own issue or the one it came back after. The same
-  rule adopts only this App's comment for a `comment:` target. The body
+  this App wrote showing it outside code is adopted (`filed`, with the
+  version she reports, no hash and nothing counted as sent, so the next
+  update is a comment); with several, the lowest number, and the others
+  are related. GitHub leaves `performed_via_github_app` empty on issues an
+  App opens, so an issue is the App's when its author's login is
+  `SLUG[bot]`, the slug read once a run with the JWT (`GET /app`, audited
+  like every request); a comment is also the App's when its
+  `performed_via_github_app.id` is the filer's App ID. When `GET /app`
+  fails, nothing is adopted and every fingerprint hit is related. Any
+  other issue with the fingerprint (closed, a person's or another App's),
+  or a title match, is related; at most 10 are kept, never the item's own
+  issue or the one it came back after (which is adopted instead when it
+  was reopened; the came-back line is then left out). The same rule adopts
+  only this App's comment for a `comment:` target. The body
   sent is composed at send time (and is what the Markdown copy shows): the
   stored body
   with a line "It came back after URL was closed as completed." and a
@@ -2357,9 +2363,9 @@ As built:
   update a comment. Every write expects the status read, so a concurrent
   reject wins. An item recovered after a crash counts as sent, with the hash of
   what was sent (its text cannot change while it is being filed). One
-  adopted from an earlier run's URL counts as sent with its current text,
-  loses its stored candidates (they may name its own issue) and has no
-  hash, so its next update is a comment that starts "The
+  adopted from an earlier run's URL counts as sent with its current text
+  and keeps its stored candidates (the body never links its own issue),
+  but has no hash, so its next update is a comment that starts "The
   playtester cannot tell whether this issue still shows her last report,
   so her updated report is posted as a comment instead of replacing it."
 - **The strict-route aggregate** has the subject

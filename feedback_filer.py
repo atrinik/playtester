@@ -17,7 +17,8 @@ item, oldest decision first:
    configuration and every chat sender in her memory). Otherwise it is
    skipped (and withheld, when a term matches).
 2. ``checking``: the remote check (4.10.2) with the target repository's
-   installation token. An open issue this App opened that shows the item's
+   installation token. An open issue this App opened (its author is the
+   App's bot account, from ``GET /app``) that shows the item's
    fingerprint outside a code block is adopted (the item is ``filed`` with
    it, and its updates are comments: a person may have edited it); any
    other issue with the fingerprint, or with the subject's map path or name
@@ -244,6 +245,10 @@ def comment_target(item: dict[str, Any]) -> int | None:
     if not target.startswith("comment:") or match is None:
         raise FilingError("its target is neither a new issue nor an issue of its repository")
     return int(match.group(1))
+
+
+# A GitHub App's slug, as ``GET /app`` names it.
+_SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,98}$")
 
 
 def accepted_hashes(item: dict[str, Any]) -> set[str]:
@@ -484,6 +489,10 @@ class Filer:
         self.clock = clock
         self.out = out
         self._sessions: dict[str, Session] = {}
+        # The App's slug (``GET /app``), read once a run: its issues are
+        # written by "<slug>[bot]". None until read, "" when unknown (then
+        # nothing is adopted).
+        self._slug: str | None = None
         self.failures = 0
 
     # -- the queue -------------------------------------------------------
@@ -698,9 +707,7 @@ class Filer:
         comment = "#issuecomment-" in url
         fields: dict[str, Any] = {
             "status": "filed" if comment else "filed-unlabelled", "issue_url": url,
-            "error": None if comment else f"{why}: labels and type were not read back",
-            # Never a link to itself (an earlier run's candidates may name it).
-            "remote_candidates_json": None}
+            "error": None if comment else f"{why}: labels and type were not read back"}
         if not comment:
             fields.update(synced_at=self.clock(), synced_updated_at=item["updated_at"],
                           synced_version=self._version(item),
@@ -747,6 +754,16 @@ class Filer:
         owner, name = repo.split("/", 1)
         jwt = app_jwt(self._key, self.app_id, self.clock())
         try:
+            if self._slug is None:
+                try:
+                    app = self.github.request("GET", "/app", auth=f"Bearer {jwt}", repo=repo)
+                    slug = _dict(app.data).get("slug")
+                    self._slug = slug if isinstance(slug, str) and _SLUG.match(slug) else ""
+                except Throttled:
+                    raise
+                except FilingError:
+                    # Unknown: nothing is adopted, fingerprint hits are related.
+                    self._slug = ""
             installation = self.github.request(
                 "GET", f"/repos/{owner}/{name}/installation", auth=f"Bearer {jwt}", repo=repo)
             installation_id = _dict(installation.data).get("id")
@@ -783,18 +800,28 @@ class Filer:
             self._sessions.clear()
             self._key = None
 
-    def _ours(self, data: Any) -> bool:
-        """Whether this App wrote an issue or comment
-        (``performed_via_github_app``): only then may it be adopted."""
-        app = data.get("performed_via_github_app") if isinstance(data, dict) else None
-        return (self.app_id.isdigit() and isinstance(app, dict) and
+    def _ours(self, data: Any, *, comment: bool = False) -> bool:
+        """Whether this App wrote an issue or comment: its author is
+        "<slug>[bot]" (GitHub leaves ``performed_via_github_app`` empty on
+        issues an App opens), or for a comment ``performed_via_github_app``
+        is this App. Only then may it be adopted; with the slug unknown,
+        no issue is."""
+        if not isinstance(data, dict):
+            return False
+        user = data.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        if self._slug and login == f"{self._slug}[bot]":
+            return True
+        app = data.get("performed_via_github_app")
+        return (comment and self.app_id.isdigit() and isinstance(app, dict) and
                 app.get("id") == int(self.app_id))
 
     def candidates(self, item: dict[str, Any], session: Session, number: int | None
                    ) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
         """What GitHub already has of this item (4.10.2): the open issue (or
         comment, for a ``comment:`` target) this App wrote that shows its
-        fingerprint outside a code block, to adopt; and related issues:
+        fingerprint outside a code block, to adopt (the closed issue a
+        recurrence came back after too, once reopened); and related issues:
         every other issue that shows the fingerprint (closed, or not this
         App's), and for a new issue one with the subject's map path or name
         in its title. Neither the item's own issue nor the one a recurrence
@@ -810,12 +837,16 @@ class Filer:
                 if not isinstance(comment, dict):
                     continue
                 url = str(comment.get("html_url", ""))
-                if (pattern.match(url) and self._ours(comment) and short in
+                if (pattern.match(url) and self._ours(comment, comment=True) and short in
                         feedback.fingerprints_outside_code(str(comment.get("body") or ""))):
                     return {"url": url}, []
             return None, []
         pattern = issue_url_pattern(repo)
-        skip = {str(item.get("previous_issue_url") or ""), str(item.get("issue_url") or "")}
+        own = str(item.get("issue_url") or "")
+        # Never related: its own issue, and the closed issue it came back
+        # after (it has its own line). That one is adopted if it is open
+        # (reopened) and hers.
+        skip = {str(item.get("previous_issue_url") or ""), own}
         adopt: dict[str, Any] | None = None
         found: dict[str, str] = {}
         searches = [(f'repo:{repo} is:issue "{short}"', "fingerprint", short)]
@@ -839,7 +870,7 @@ class Filer:
                         continue
                     number_of = issue.get("number")
                     if (issue.get("state") == "open" and self._ours(issue) and
-                            isinstance(number_of, int) and url not in skip and
+                            isinstance(number_of, int) and url != own and
                             (adopt is None or number_of < adopt["number"])):
                         if adopt is not None:
                             found.setdefault(adopt["url"], "fingerprint")

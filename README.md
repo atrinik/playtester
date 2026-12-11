@@ -898,13 +898,16 @@ time: it refuses an item that is withheld or that the running bot has not
 screened since it was queued (checked again when it claims the item, so
 one withheld or edited meanwhile is never filed) and screens it again
 itself. It then searches the repository: an open issue this App opened
-(its `performed_via_github_app` is the App's ID) that shows the item's
-fingerprint outside a code block is adopted, and the item is `filed` with
-it; since a person may have edited that issue, its updates are always
-comments. Every other issue with the fingerprint (closed, a person's or
-another App's) or with the same map in its title is only related, and the
-item is filed anyway with a "Possibly related:" line listing those issues;
-neither the item's own issue nor the one it came back after is listed. It
+(its author is the App's bot account, `SLUG[bot]`, with the slug read once
+a run from `GET /app`; GitHub does not name the App on issues) that shows
+the item's fingerprint outside a code block is adopted, and the item is
+`filed` with it; since a person may have edited that issue, its updates
+are always comments. When the slug cannot be read, nothing is adopted.
+Every other issue with the fingerprint (closed, a person's or another
+App's) or with the same map in its title is only related, and the item is
+filed anyway with a "Possibly related:" line listing those issues; neither
+the item's own issue nor the one it came back after is listed, but that
+one is adopted when it has been reopened. It
 creates the issue with the item's labels, the
 `playtester` label and the type (`Bug`, `Feature` or `Task`), reads it
 back, and marks it `filed`, or `filed-unlabelled` when GitHub dropped a
