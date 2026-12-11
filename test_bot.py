@@ -14357,15 +14357,18 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
     def test_outclassed_pack_does_not_split_her(self):
         """At level 37 two of the Old Outpost's level 17 giants are no
-        pack: with a retreat square open she fights them."""
+        pack, and on her way they are passers-by (owner decision,
+        2026-12-11): hitting her while she stands, they start no fight and
+        no split; she walks on."""
         client, node, task = self._outpost_box(golem_level=16, giant_level=17)
         node.blocked.clear()  # open room: a retreat square exists
         client.state.map.tile(8, 9).objects.clear()  # the golem is gone
         self._hit(client)
         self._corner(task, client)
-        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
         self.assertEqual(client.direct_moves, [])
-        self.assertEqual(client.combat, [True])
+        self.assertNotIn(True, client.combat)
+        self.assertEqual(client.targets, [])
         self.assertNotIn("navigation-cornered-fight",
                          [action for action, _ in client.decisions])
 
@@ -14397,7 +14400,10 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task._trail = [("/outpost", 4, 24), ("/outpost", 5, 19)]
         return client, task
 
-    def test_exit_room_golems_far_below_her_are_fought_not_shuffled(self):
+    def test_exit_room_golems_far_below_her_are_passed_not_shuffled(self):
+        """Two level 16 golems within 4 tiles of her at level 37, hitting
+        her as she stands: passers-by on her way (owner decision,
+        2026-12-11), neither fought nor split from. She walks on."""
         client, task = self._exit_room(golem_level=16)
         # Two within 4 tiles, the other two farther off.
         m = client.state.map
@@ -14408,11 +14414,11 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             self._hit(client, "lava golem")
             self._corner(task, client)
             task._last_defense_action = 0.0
-            self.assertTrue(asyncio.run(
+            self.assertFalse(asyncio.run(
                 task._defend_while_navigating(client)))
         self.assertEqual(client.direct_moves, [])
-        self.assertNotIn(False, client.combat)
-        self.assertEqual(client.targets[-1][2], 901)
+        self.assertNotIn(True, client.combat)
+        self.assertEqual(client.targets, [])
 
     def test_exit_room_golems_near_her_level_still_split(self):
         """A pack within OUTCLASSED_LEVEL_GAP of her still splits: she
@@ -14537,6 +14543,482 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                    return_value={(1, 0): neighbour}):
             self.assertEqual(task._outclassed_ids(client, threats), set())
         self.assertEqual(task._outclassed_ids(client, threats), {901, 903})
+
+    def _passer_corridor(self, destination):
+        """The shore corridor's dry row (y=13), her way west to (0, 13): on
+        a transit map ("/farm" beyond) or her walk's own map ("/test",
+        with that square as its destination). She is level 54; lava
+        golems are level 16 (OUTCLASSED_LEVEL_GAP below her)."""
+        client, task = self._shore_corridor()
+        if destination == "/test":
+            task = NavigateThenTask(
+                task.navigation.graph, "/test",
+                BuyGroundItemsTask(r"^staple food$", 5),
+                destination_xy=(0, 13), combat_approach=True)
+            m = client.state.map
+            task._last_position = (m.path, m.world_x, m.world_y)
+            task._last_moved_at = time.monotonic()
+        client.state.stats.update(hp=330, maxhp=330, level=54)
+        task.navigation.graph.monster_levels["lava golem"] = 16
+        return client, task
+
+    @staticmethod
+    def _golem_at(client, world_x, world_y=13, target_id=901):
+        m = client.state.map
+        m.tile(8 + world_x - m.world_x, 8 + world_y - m.world_y).objects[3] = (
+            MapObject(3, 1, 0, 0, name="lava golem", target_id=target_id,
+                      target_hp=100))
+
+    def test_a_passer_by_off_her_way_is_walked_past(self):
+        """Owner decision, 2026-12-11: on the way to an objective, on a
+        transit map and on the objective's own map alike, an outclassed
+        creature she is not there for is left alone unless it is in her
+        way. A level 16 golem behind her on the row, hitting her as she
+        stands past the cornered threshold, starts no fight; nor does one
+        ahead of her where a second row lets her go round it."""
+        for destination in ("/farm", "/test"):
+            for golem_x, second_row in ((23, False), (21, True)):
+                with self.subTest(destination=destination, golem_x=golem_x):
+                    client, task = self._passer_corridor(destination)
+                    if second_row:
+                        node = task.navigation.graph.nodes["/test"]
+                        node.terrain.update({(x, 12): 1 for x in range(25)})
+                    self._golem_at(client, golem_x)
+                    for _ in range(3):
+                        self._hit(client, "lava golem")
+                        self._corner(task, client)
+                        task._last_defense_action = 0.0
+                        self.assertFalse(asyncio.run(
+                            task._defend_while_navigating(client)))
+                    self.assertNotIn(True, client.combat)
+                    self.assertEqual(client.targets, [])
+                    self.assertEqual(client.direct_moves, [])
+                    self.assertNotIn(
+                        "navigation-passer-in-way",
+                        [action for action, _ in client.decisions])
+
+    def test_a_passer_by_blocking_her_way_is_fought_unhit(self):
+        """A golem on the one dry row, beside her or 3 squares on: once her
+        own plan finds no way on (_click_path: live occupants close it) and
+        her way would open without it, it blocks her way and she fights
+        it, though it never hit her, on a transit map and on her walk's own
+        map alike. Before her plan has found no way, it is let be."""
+        for destination in ("/farm", "/test"):
+            for golem_x in (21, 19):
+                with self.subTest(destination=destination, golem_x=golem_x):
+                    client, task = self._passer_corridor(destination)
+                    self._golem_at(client, golem_x)
+                    self.assertFalse(asyncio.run(
+                        task._defend_while_navigating(client)))
+                    self.assertEqual(client.targets, [])
+                    asyncio.run(task.navigation._click_path(client, 0, 13))
+                    self.assertTrue(task.navigation._no_route_since)
+                    task._last_defense_action = 0.0
+                    self.assertTrue(asyncio.run(
+                        task._defend_while_navigating(client)))
+                    self.assertEqual(client.targets[-1][2], 901)
+                    self.assertEqual(client.combat[-1], True)
+                    self.assertIn(("navigation-passer-in-way", "target=901"),
+                                  client.decisions)
+
+    def test_a_passer_by_blocking_her_stays_her_fight_as_it_steps(self):
+        """The golem blocking the dry row steps towards her mid-fight: it
+        stays her fight (committed, in reach), not dropped and found again
+        with each of its steps."""
+        for destination in ("/farm", "/test"):
+            with self.subTest(destination=destination):
+                client, task = self._passer_corridor(destination)
+                self._golem_at(client, 19)
+                asyncio.run(task.navigation._click_path(client, 0, 13))
+                self.assertTrue(asyncio.run(
+                    task._defend_while_navigating(client)))
+                self.assertEqual(task._last_pull_target, 901)
+                client.state.map.tiles.clear()
+                self._golem_at(client, 20)
+                task._last_defense_action = 0.0
+                self.assertTrue(asyncio.run(
+                    task._defend_while_navigating(client)))
+                self.assertEqual(client.targets[-1][2], 901)
+                self.assertNotIn(
+                    "navigation-passer-left",
+                    [action for action, _ in client.decisions])
+
+    def test_an_errand_to_an_occupied_square_still_finds_her_blocker(self):
+        """Her destination square (an NPC's, say) is no blocked square to
+        the check: with a merchant on it and a golem on the row between
+        them, the golem blocks her way."""
+        client, task = self._passer_corridor("/test")
+        task.navigation.destination_xy = (16, 13)
+        self._golem_at(client, 19)
+        client.state.map.tile(2, 8).objects[3] = MapObject(
+            3, 1, 0, 0, name="merchant", target_id=700, target_hp=100,
+            is_friend=True)
+        asyncio.run(task.navigation._click_path(client, 16, 13))
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets[-1][2], 901)
+
+    def test_a_passer_by_with_a_way_round_it_is_not_in_her_way(self):
+        """With a second dry row round it, the golem on the row closes no
+        way of hers, even with her plan's no-way clock left from earlier:
+        it is not fought. One standing on her goal square is."""
+        client, task = self._passer_corridor("/test")
+        node = task.navigation.graph.nodes["/test"]
+        node.terrain.update({(x, 12): 1 for x in range(25)})
+        self._golem_at(client, 21)
+        task.navigation._no_route_since = time.monotonic()
+        self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets, [])
+        client, task = self._passer_corridor("/test")
+        task.navigation.destination_xy = (19, 13)
+        self._golem_at(client, 19)
+        asyncio.run(task.navigation._click_path(client, 19, 13))
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets[-1][2], 901)
+
+    def test_a_passer_by_she_fights_stays_her_fight_off_her_way(self):
+        """Once she fights the golem that blocked the row, it stays her
+        fight while it is in reach, though it steps aside onto a second
+        row where it blocks nothing."""
+        client, task = self._passer_corridor("/test")
+        self._golem_at(client, 21)
+        asyncio.run(task.navigation._click_path(client, 0, 13))
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        node = task.navigation.graph.nodes["/test"]
+        node.terrain.update({(x, 12): 1 for x in range(25)})
+        client.state.map.tiles.clear()
+        self._golem_at(client, 21, 12)
+        task._last_defense_action = 0.0
+        targets = len(client.targets)
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual([t for _, _, t in client.targets[targets:]], [901])
+        self.assertNotIn("navigation-passer-left",
+                         [action for action, _ in client.decisions])
+        # Out of reach, it is let be.
+        client.state.map.tiles.clear()
+        self._golem_at(client, 16, 12)
+        targets = len(client.targets)
+        asyncio.run(task._defend_while_navigating(client))
+        self.assertIn(("navigation-passer-left", "target=901"),
+                      client.decisions)
+        self.assertEqual(len(client.targets), targets)
+        self.assertEqual(task._passer_blocker_id, 0)
+
+    def test_a_pest_is_fought_with_a_bat_across_the_water(self):
+        """A bat of unknown level over the water beside her, that never
+        hits her, keeps her from looking for one in her way, not from a
+        golem pestering her: once that has hit her for a minute she fights
+        it, and goes on fighting it."""
+        from .tasks import PASSER_PEST_SECONDS
+        client, task = self._passer_corridor("/farm")
+        self._golem_at(client, 23)
+        client.state.map.tile(4, 7).objects[3] = MapObject(
+            3, 1, 0, 0, name="brown bat", target_id=900, target_hp=100)
+        self._hit(client, "lava golem")
+        asyncio.run(task._defend_while_navigating(client))
+        here, _ = task._passer_pest.since
+        task._passer_pest.since = (
+            here, time.monotonic() - PASSER_PEST_SECONDS - 1)
+        for _ in range(3):
+            self._hit(client, "lava golem")
+            task._last_defense_action = 0.0
+            self.assertTrue(asyncio.run(
+                task._defend_while_navigating(client)))
+        self.assertEqual({t for _, _, t in client.targets}, {901})
+        self.assertNotIn(False, client.combat)
+
+    def test_a_passer_by_fight_yields_to_a_real_attacker(self):
+        """She fights the golem blocking the row; an orc of unknown level
+        (no passer-by) steps beside her and hits her: she lets the golem go
+        and fights the orc. Once the orc is gone, the golem, stepped aside
+        onto a second row where it blocks nothing, is not fought again."""
+        for destination in ("/farm", "/test"):
+            with self.subTest(destination=destination):
+                client, task = self._passer_corridor(destination)
+                self._golem_at(client, 21)
+                asyncio.run(task.navigation._click_path(client, 0, 13))
+                self.assertTrue(asyncio.run(
+                    task._defend_while_navigating(client)))
+                self.assertEqual(client.targets[-1][2], 901)
+                client.state.map.tile(9, 8).objects[3] = MapObject(
+                    3, 1, 0, 0, name="orc", target_id=801, target_hp=100)
+                for _ in range(2):
+                    self._hit(client, "orc")
+                    self._corner(task, client)
+                    task._last_defense_action = 0.0
+                    self.assertTrue(asyncio.run(
+                        task._defend_while_navigating(client)))
+                    self.assertEqual(client.targets[-1][2], 801)
+                self.assertIn(("navigation-passer-left", "target=901"),
+                              client.decisions)
+                self.assertEqual(task._passer_blocker_id, 0)
+                # The orc is gone; the golem has stepped aside.
+                node = task.navigation.graph.nodes["/test"]
+                node.terrain.update({(x, 12): 1 for x in range(25)})
+                client.state.map.tiles.clear()
+                client.state.messages = []
+                self._golem_at(client, 21, 12)
+                task._last_pull_target = 0
+                targets = len(client.targets)
+                task._last_defense_action = 0.0
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertEqual(client.targets[targets:], [])
+
+    def test_no_pest_while_she_is_committed_to_something_else(self):
+        """Committed to an orc in view seven tiles off (it does not hit
+        her), a golem's minute of hits beside her makes no pest."""
+        from .tasks import PASSER_PEST_SECONDS
+        client, task = self._passer_corridor("/test")
+        self._golem_at(client, 23)
+        client.state.map.tile(1, 8).objects[3] = MapObject(
+            3, 1, 0, 0, name="orc", target_id=801, target_hp=100)
+        task._last_pull_target = 801
+        self._hit(client, "lava golem")
+        asyncio.run(task._defend_while_navigating(client))
+        self.assertIsNone(task._passer_pest.since)
+        task._passer_pest.since = (
+            ("/test", 22, 13), time.monotonic() - PASSER_PEST_SECONDS - 1)
+        self._hit(client, "lava golem")
+        asyncio.run(task._defend_while_navigating(client))
+        self.assertNotIn("navigation-passer-pest",
+                         [action for action, _ in client.decisions])
+        self.assertNotIn(901, [t for _, _, t in client.targets])
+        # Her commitment ends: the minute counted while she was committed
+        # is no pest; the count starts again.
+        client.state.map.tile(1, 8).objects.clear()
+        task._last_pull_target = 0
+        self._hit(client, "lava golem")
+        asyncio.run(task._defend_while_navigating(client))
+        self.assertNotIn("navigation-passer-pest",
+                         [action for action, _ in client.decisions])
+        self.assertGreater(task._passer_pest.since[1], time.monotonic() - 5)
+
+    def test_a_blocker_found_but_not_yet_selected_stays_hers(self):
+        """The tick the golem is found blocking the row, she selects no one
+        (her defence's own pace); it steps aside onto a second row: it is
+        still her fight, by its own id, not by a selection."""
+        client, task = self._passer_corridor("/test")
+        self._golem_at(client, 21)
+        asyncio.run(task.navigation._click_path(client, 0, 13))
+        task._last_defense_action = time.monotonic()
+        asyncio.run(task._defend_while_navigating(client))
+        self.assertEqual(client.targets, [])
+        self.assertEqual(task._passer_blocker_id, 901)
+        node = task.navigation.graph.nodes["/test"]
+        node.terrain.update({(x, 12): 1 for x in range(25)})
+        client.state.map.tiles.clear()
+        self._golem_at(client, 21, 12)
+        task._last_defense_action = 0.0
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets[-1][2], 901)
+
+    def test_something_else_near_her_comes_before_a_passer_by(self):
+        """An orc of unknown level (no passer-by) beside her and hitting
+        her comes first: the golem blocking her way is not fought
+        meanwhile (nothing else may be within PASSER_CLEAR)."""
+        for destination in ("/farm", "/test"):
+            with self.subTest(destination=destination):
+                client, task = self._passer_corridor(destination)
+                self._golem_at(client, 21)
+                client.state.map.tile(9, 8).objects[3] = MapObject(
+                    3, 1, 0, 0, name="orc", target_id=801, target_hp=100)
+                asyncio.run(task.navigation._click_path(client, 0, 13))
+                for _ in range(2):
+                    self._hit(client, "orc")
+                    self._corner(task, client)
+                    task._last_defense_action = 0.0
+                    self.assertTrue(asyncio.run(
+                        task._defend_while_navigating(client)))
+                self.assertEqual({t for _, _, t in client.targets}, {801})
+                self.assertNotIn(
+                    "navigation-passer-in-way",
+                    [action for action, _ in client.decisions])
+
+    def test_a_passer_by_pestering_her_on_her_way_is_fought(self):
+        """Owner decision, 2026-12-11: a golem behind her (not in her way)
+        that has hit her for PASSER_PEST_SECONDS (60 s) while she stood is
+        fought (navigation-passer-pest), and stays her fight."""
+        from .tasks import PASSER_PEST_SECONDS
+        client, task = self._passer_corridor("/test")
+        self._golem_at(client, 23)
+        self._hit(client, "lava golem")
+        self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets, [])
+        here, _ = task._passer_pest.since
+        task._passer_pest.since = (
+            here, time.monotonic() - PASSER_PEST_SECONDS - 1)
+        self._hit(client, "lava golem")
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets, [(9, 8, 901)])
+        self.assertIn(("navigation-passer-pest", "target=901"),
+                      client.decisions)
+        task._last_defense_action = 0.0
+        self._hit(client, "lava golem")
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual({target for _, _, target in client.targets}, {901})
+        self.assertNotIn(False, client.combat)
+
+    def test_the_pest_count_starts_again_on_a_step_or_a_gap(self):
+        """PasserPest counts only while passers-by alone hit her where she
+        stands: a step of hers, or 10 s with no hit, starts it again."""
+        from .tasks import PASSER_PEST_SECONDS, PasserPest
+        client, _ = self._passer_corridor("/farm")
+        self._golem_at(client, 23)
+        threats = [(1, 9, 8, client.state.map.tile(9, 8).objects[3])]
+        pest = PasserPest()
+        self._hit(client, "lava golem")
+        self.assertIsNone(pest.due(client, threats, {901}))
+        old = time.monotonic() - PASSER_PEST_SECONDS - 1
+        pest.since = (pest.since[0], old)
+        self.assertEqual(pest.due(client, threats, {901}), threats[0])
+        # A step.
+        pest.since = (pest.since[0], old)
+        client.state.map.world_x += 1
+        self.assertIsNone(pest.due(client, threats, {901}))
+        self.assertGreater(pest.since[1], old)
+        # A gap with no hit.
+        pest.since = (pest.since[0], old)
+        client.state.messages = []
+        self.assertIsNone(pest.due(client, threats, {901}))
+        self.assertIsNone(pest.since)
+
+    def test_passers_by_stay_off_while_a_failed_route_is_escaped(self):
+        """After the farm circuit's escape from a failed route
+        (_passers_off_until), the walk's own defence between its failures
+        fights the golem hitting her too, rather than drop that fight on
+        the next tick."""
+        client, task = self._passer_corridor("/farm")
+        self._golem_at(client, 23)
+        # The escape clears her route; a route planned again ends it.
+        task.navigation.route = []
+        task._passers_off_until = time.monotonic() + 10.0
+        self._hit(client, "lava golem")
+        self._corner(task, client)
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets[-1][2], 901)
+        self.assertEqual(client.combat, [True])
+
+    def _passer_room(self, destination):
+        """Open ground at (10, 10) on /room, a walk to (0, 10) on it
+        (destination "/room") or across it to /pool; level 54, lava golems
+        level 16."""
+        client = self._combat_client()
+        client.state.map.tiles.clear()
+        client.state.map.path = "/room"
+        client.state.map.world_x, client.state.map.world_y = 10, 10
+        client.state.stats.update(hp=330, maxhp=330, level=54)
+        client.decisions = []
+        client.record_action = lambda action, detail="": (
+            client.decisions.append((action, detail)))
+        node = MapNode(path="/room", width=24, height=24)
+        node.terrain = {(x, y): 1 for x in range(24) for y in range(24)}
+        graph = WorldGraph()
+        graph.nodes = {"/room": node,
+                       "/pool": MapNode(path="/pool", width=24, height=24)}
+        graph.monster_levels["lava golem"] = 16
+        task = NavigateThenTask(
+            graph, destination, BuyGroundItemsTask(r"^staple food$", 5),
+            destination_xy=(0, 10) if destination == "/room" else None,
+            combat_approach=True)
+        if destination != "/room":
+            task.navigation.route = [MapEdge("/room", destination, 0, 10)]
+        return client, node, task
+
+    @staticmethod
+    def _creature(client, world_x, world_y, name, target_id):
+        m = client.state.map
+        m.tile(8 + world_x - m.world_x, 8 + world_y - m.world_y).objects[3] = (
+            MapObject(3, 1, 0, 0, name=name, target_id=target_id,
+                      target_hp=100))
+
+    def test_a_defence_with_nothing_under_way_fights_a_passer_by(self):
+        """The recovery phase's defence (and the farm circuit's escape from
+        a failed route) has no way under way (passers=False): the golem
+        hitting her is fought as before, not left to hit her for ever."""
+        client, _, task = self._passer_room("/pool")
+        self._creature(client, 11, 10, "lava golem", 901)
+        for _ in range(2):
+            self._hit(client, "lava golem")
+            self._corner(task, client)
+            task._last_defense_action = 0.0
+            self.assertTrue(asyncio.run(
+                task._defend_while_navigating(client, passers=False)))
+        self.assertEqual({target for _, _, target in client.targets}, {901})
+        self.assertNotIn(False, client.combat)
+
+    def test_a_passer_by_beside_a_pack_never_holds_her_split(self):
+        """Two orcs of unknown level west of her are a pack; a golem beside
+        her east is a passer-by. The split's cornered probe counts the
+        golem too, as the split's own step does: with no step that gains
+        distance from all three she is cornered and fights an orc, never
+        the golem, rather than hold with combat off for ever."""
+        client, _, task = self._passer_room("/room")
+        task._trail = [("/room", 12, 10), ("/room", 10, 10)]
+        self._creature(client, 9, 10, "orc", 801)
+        self._creature(client, 9, 11, "orc", 802)
+        self._creature(client, 11, 10, "lava golem", 901)
+        for _ in range(4):
+            self._hit(client, "orc")
+            self._corner(task, client)
+            task._last_defense_action = 0.0
+            task._retreat_sent_at = 0.0
+            task._retreat_attempt = None
+            self.assertTrue(asyncio.run(
+                task._defend_while_navigating(client)))
+        fought = {target for _, _, target in client.targets}
+        self.assertTrue(fought)
+        self.assertLessEqual(fought, {801, 802})
+        self.assertIn(True, client.combat)
+
+    def test_a_passer_by_selected_by_its_hit_turns_combat_off(self):
+        """A hit with combat off selects the attacker and turns combat on
+        (attack_player_retarget). With a passer-by selected she turns
+        combat off and clears the target, and the tick ends there: a clear
+        after them in the same server tick would drop them."""
+        client, _, task = self._passer_room("/room")
+        self._creature(client, 11, 11, "lava golem", 901)
+        self._hit(client, "lava golem")
+        client.state.combat, client.state.target_id = True, 901
+        clears = client.clears
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.combat, [False])
+        self.assertEqual(client.cleared_targets, 1)
+        self.assertEqual(client.clears, clears)
+        self.assertEqual(client.targets, [])
+
+    def test_a_critical_escape_with_no_step_fights_a_passer_by(self):
+        """The critical escape is safety's: cornered in a pocket at critical
+        health with no step to take, she fights the golem beside her,
+        passer-by or not."""
+        client, node, task = self._passer_room("/pool")
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                if (dx, dy) not in ((0, 0), (-1, 0), (1, 0), (0, 1)):
+                    node.blocked.add((10 + dx, 10 + dy))
+        for y in range(24):
+            if y != 10:
+                node.blocked.update({(9, y), (11, y)})
+        task._escaping = task._defending = True
+        client.state.stats.update(hp=40, maxhp=330)
+        self._creature(client, 10, 11, "lava golem", 901)
+        for _ in range(3):
+            self._hit(client, "lava golem")
+            self._corner(task, client)
+            task._last_defense_action = 0.0
+            asyncio.run(task._defend_while_navigating(client, own_walk=True))
+        self.assertIn(901, [target for _, _, target in client.targets])
+        self.assertIn(True, client.combat)
+
+    def test_three_passers_by_near_her_are_a_pack_as_before(self):
+        """OUTCLASSED_PACK (3) golems within 4 tiles are no passers-by:
+        hitting her as she stands, they are her last resort as before."""
+        client, task = self._passer_corridor("/farm")
+        for target_id, golem_x in ((901, 23), (902, 24), (903, 21)):
+            self._golem_at(client, golem_x, target_id=target_id)
+        self._hit(client, "lava golem")
+        self._corner(task, client)
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertIn(True, client.combat)
+        self.assertTrue(client.targets)
 
     def test_cornered_hit_text_matches_a_visual_kind(self):
         client, task = self._exit_room(golem_level=30)
@@ -15663,6 +16145,10 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(circuit.status, TaskStatus.READY)
         self.assertTrue(client.direct_moves)
         self.assertEqual(client.combat[-1], False)
+        # No route, no passers-by: the walk's own defence between this
+        # escape's failures keeps them off too (_passers_off_until).
+        self.assertGreater(circuit.child._passers_off_until,
+                           time.monotonic())
 
     def _failed_route_in_view_of(self, *, contact: bool):
         """A circuit whose route just failed with two hostiles in view,
@@ -28524,11 +29010,13 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         # Not hit: her safety policy only.
         asyncio.run(walk.tick(client))
         self.assertEqual((defend.await_count, retreat.await_count), (0, 0))
-        # Hit, healthy: she defends.
+        # Hit, healthy: she defends, every attacker fought (she holds, so
+        # no passer-by is left alone).
         client.state.add_message(
             2, "ff0000", "brown cave pudding hit you for 4 (-4) acid damage.")
         asyncio.run(walk.tick(client))
         self.assertEqual((defend.await_count, retreat.await_count), (1, 0))
+        defend.assert_awaited_with(client, passers=False)
         # Hit, at the flee threshold: the low-health retreat.
         client.state.stats["hp"] = int(client.state.stats["maxhp"] *
                                        walk.safety.flee_below)
@@ -28885,15 +29373,17 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         recovery, _ = self.recovery(client)
         defended = []
 
-        async def defend(client):
-            defended.append(1)
+        async def defend(client, **kwargs):
+            defended.append(kwargs)
             return True
 
         recovery._defense._defend_while_navigating = defend
         client.state.add_message(2, "ff0000",
                                  "singed deer hit you for 22 (-15) impact damage.")
         asyncio.run(recovery.tick(client))
-        self.assertEqual(defended, [1])
+        # Nothing under way: no passers-by, every attacker may be fought
+        # (COMBAT.md, "Passers-by on the way").
+        self.assertEqual(defended, [{"passers": False}])
         # The cure she can afford waits until the fight is over.
         self.assertIsNone(recovery.services._restoration)
 
@@ -52843,6 +53333,286 @@ class FirestormPackTacticsTests(unittest.TestCase):
         task.safety._heal_pending = (time.monotonic(), 0, 45,
                                      c.TYPE_POTION, 1)
         self.assertTrue(task.cast_timer_ready(client))
+
+    # -- Passers-by on the way (owner decision, 2026-12-11) ---------------
+
+    GOLEM_IMMUNE = {"lava golem": frozenset({"fire"})}
+
+    def passer_farm(self, *creatures, target="Torathog", row=False,
+                    patrol=((30, 20),)):
+        """Galann's Revenge's kill step as her Firestorm build fights it
+        (_quest_kill_fighting), inside its walk (NavigateThenTask, which
+        hands the farm its levels): Torathog (level 19) is her target and
+        his spawn (30, 20) her patrol. She is level 54 and wields a sword;
+        lava golems are level 16 and immune to fire. ``creatures``: (view
+        x, view y, name), target ids from 900. ``row``: only her row
+        (y 20) is walkable."""
+        client, _ = self.farm()
+        client.state.map.tiles.clear()
+        client.state.stats["level"] = 54
+        for target_id, (x, y, name) in enumerate(creatures, start=900):
+            client.state.map.tile(x, y).objects[3] = MapObject(
+                3, 1, 0, 0, name=name, target_id=target_id, target_hp=100)
+        task = FarmTask(zone="/test", target=target,
+                        combat_skill="wizardry spells",
+                        combat_spell="firestorm",
+                        patrol=list(patrol or ()),
+                        priority_spawns=[(30, 20, target)])
+        task.fielded_caster = True
+        node = QuestTests._open_farm(task, client)
+        if row:
+            node.terrain = {(x, y): int(y == 20)
+                            for x in range(40) for y in range(40)}
+        graph = WorldGraph()
+        graph.nodes = {"/test": node}
+        graph.monster_levels.update(
+            {"lava golem": 16, "torathog": 19, "kobold": 3})
+        NavigateThenTask(graph, "/test", task, combat_approach=True)
+        client.state.items[60] = Item(
+            60, item_type=c.TYPE_WEAPON, name="long sword",
+            flags=c.ITEM_APPLIED)
+        client.state.equipment[c.EQUIP_WEAPON] = 60
+        return client, task
+
+    def test_a_golem_on_her_way_to_torathog_is_left_alone(self):
+        """Live (2026-12-11, old_outpost_0202): at level 54 Sera circled
+        the map's level 16 lava golems, which her Firestorm cannot hurt,
+        instead of going on to Torathog. A golem beside her, hitting her
+        (the server selects it and turns combat on), is now neither
+        targeted, coned nor kited: combat goes off, with nothing after it
+        in that tick (a clear would drop it), and then she steps on
+        towards his square, round the golem."""
+        client, task = self.passer_farm((9, 9, "lava golem"))
+        client.state.messages = [
+            (time.time(), 2, "", "lava golem hit you for 9 damage.")]
+        asyncio.run(self.hit(client, 900))
+        with patch("atrinik_bot.tasks.authored_cone_immunities",
+                   return_value=self.GOLEM_IMMUNE):
+            self.tick(client, task)
+            self.assertFalse(client.state.combat)
+            self.assertEqual(client.state.target_id, 0)
+            self.assertEqual(client.direct_moves, [])
+            self.wait(client, task)
+            self.tick(client, task)
+        self.assertEqual(client.targets, [])
+        self.assertEqual(self.casts(client), [])
+        self.assertNotIn(True, client.combat)
+        self.assertFalse(client.state.combat)
+        self.assertIsNone(task._engaged_target)
+        self.assertNotIn("caster-kite", self.actions(client))
+        self.assertEqual(len(client.direct_moves), 1)
+        dx, dy = c.DIRECTION_DELTAS[client.direct_moves[0][0]]
+        self.assertEqual(dx, 1)
+        self.assertNotEqual((dx, dy), (1, 1))
+
+    def test_a_golem_in_her_way_is_fought_with_her_sword(self):
+        """On a one-wide row to Torathog's square a golem stands on her next
+        square: her step cannot go round it, so she steps on into it, and
+        the step that does not land makes it the passer-by in her way. Her
+        cone cannot hurt it (immune to fire), so the fight is her sword's
+        (no_shot_melee), and it stays her fight."""
+        client, task = self.passer_farm((9, 8, "lava golem"), row=True)
+        with patch("atrinik_bot.tasks.authored_cone_immunities",
+                   return_value=self.GOLEM_IMMUNE):
+            self.tick(client, task)
+            self.assertEqual(len(client.direct_moves), 1)
+            self.assertEqual(c.DIRECTION_DELTAS[client.direct_moves[0][0]],
+                             (1, 0))
+            self.assertIsNone(task._engaged_target)
+            # Her step never lands.
+            self.wait(client, task, seconds=10.0)
+            path, *attempt = task._patrol_step_attempt
+            task._patrol_step_attempt = (path, *attempt[:-1], 0.0)
+            self.tick(client, task)
+            self.assertIn(("passer-in-way", "target=900 at=21,20"),
+                          client.recorded)
+            self.assertIn(("passer-weapon", "target=900"), client.recorded)
+            self.assertEqual(task._no_shot_melee_id, 900)
+            self.assertNotIn((client.state.map.path, 21, 20),
+                             task._patrol_blocked)
+            for _ in range(2):
+                self.wait(client, task)
+                self.tick(client, task)
+                self.assertEqual(client.targets[-1][2], 900)
+                self.assertEqual(client.combat[-1], True)
+            self.assertEqual(self.casts(client), [])
+        self.assertEqual(task._engaged_target[0], 900)
+
+    def test_a_golem_in_her_way_is_fought_though_out_of_league(self):
+        """A passer-by she fights in her way is not let go as an
+        out-of-league kind that is not hitting her: let go, it would only
+        block her again."""
+        client, task = self.passer_farm((9, 8, "lava golem"), row=True)
+        client.out_of_league_kinds = {"lava golem": time.monotonic() + 600}
+        with patch("atrinik_bot.tasks.authored_cone_immunities",
+                   return_value=self.GOLEM_IMMUNE):
+            self.tick(client, task)
+            self.wait(client, task, seconds=10.0)
+            path, *attempt = task._patrol_step_attempt
+            task._patrol_step_attempt = (path, *attempt[:-1], 0.0)
+            self.tick(client, task)
+            for _ in range(2):
+                self.wait(client, task)
+                self.tick(client, task)
+        self.assertEqual(task._engaged_target[0], 900)
+        self.assertEqual(client.targets[-1][2], 900)
+        self.assertNotIn("passer-left", self.actions(client))
+
+    def test_her_patrol_steps_round_a_passer_by_on_her_way(self):
+        """A golem on the straight way to Torathog's square on open ground:
+        her patrol step goes round it, and one that steps into her step
+        meanwhile is an ordinary failed step, not one in her way."""
+        client, task = self.passer_farm((9, 8, "lava golem"))
+        with patch("atrinik_bot.tasks.authored_cone_immunities",
+                   return_value=self.GOLEM_IMMUNE):
+            self.tick(client, task)
+            self.assertEqual(len(client.direct_moves), 1)
+            dx, dy = c.DIRECTION_DELTAS[client.direct_moves[0][0]]
+            self.assertEqual(dx, 1)
+            self.assertNotEqual(dy, 0)
+            # The golem steps onto that square; her step never lands.
+            client.state.map.tiles.clear()
+            client.state.map.tile(9, 8 + dy).objects[3] = MapObject(
+                3, 1, 0, 0, name="lava golem", target_id=900, target_hp=100)
+            self.wait(client, task, seconds=10.0)
+            path, *attempt = task._patrol_step_attempt
+            task._patrol_step_attempt = (path, *attempt[:-1], 0.0)
+            self.tick(client, task)
+        self.assertNotIn("passer-in-way", self.actions(client))
+        self.assertIsNone(task._engaged_target)
+
+    def test_she_rests_under_a_passer_bys_hits(self):
+        """Low on mana between pulls, a golem beside her that keeps missing
+        her keeps no rest from her: she rests (training-rest), standing, so
+        that the pest count can run."""
+        client, task = self.passer_farm((9, 9, "lava golem"))
+        client.state.stats["sp"] = 30
+        client.state.messages = [
+            (time.time(), 2, "", "lava golem misses you.")]
+        with patch("atrinik_bot.tasks.authored_cone_immunities",
+                   return_value=self.GOLEM_IMMUNE):
+            self.tick(client, task)
+        self.assertIn("training-rest", self.actions(client))
+        self.assertEqual(client.direct_moves, [])
+
+    def test_she_rests_after_a_costly_kill_under_a_passer_bys_hits(self):
+        """After a costly kill she rests before the next pull (pull-rest),
+        a golem beside her missing her or not."""
+        client, task = self.passer_farm((9, 9, "lava golem"))
+        client.state.stats["hp"] = 320  # below PULL_REST_HEALTH, no heal
+        task._costly_kill = True
+        client.state.messages = [
+            (time.time(), 2, "", "lava golem misses you.")]
+        with patch("atrinik_bot.tasks.authored_cone_immunities",
+                   return_value=self.GOLEM_IMMUNE):
+            self.tick(client, task)
+        self.assertIn("pull-rest", self.actions(client))
+        self.assertEqual(client.direct_moves, [])
+
+    def test_her_target_far_below_her_is_still_fought(self):
+        """Her target is fought however far below her: Torathog (level 19)
+        two tiles off takes her cone while a golem beside her is left
+        alone; on a kobold farm, a level 3 kobold is fought likewise."""
+        for target, name in (("Torathog", "Torathog"), ("kobold", "kobold")):
+            with self.subTest(target=target):
+                client, task = self.passer_farm(
+                    (10, 8, name), (8, 10, "lava golem"), target=target)
+                with patch("atrinik_bot.tasks.authored_cone_immunities",
+                           return_value=self.GOLEM_IMMUNE):
+                    self.tick(client, task)
+                self.assertEqual(task._engaged_target[0], 900)
+                self.assertEqual(client.aimed, [900])
+                self.assertNotIn(901, [t for _, _, t in client.targets])
+
+    def test_a_passer_by_still_counts_for_her_safety(self):
+        """Its hits start no fight, but safety counts it: on a neutral farm
+        too, the golem hitting her beside her is one of the attackers
+        near her that emergency recall weighs."""
+        seen = []
+
+        async def recall(farm, client, *, ratio, nearby_count,
+                         hostile_contact, healing_outpaced):
+            seen.append((nearby_count, hostile_contact))
+            return False
+
+        for neutral in (False, True):
+            with self.subTest(neutral=neutral):
+                seen.clear()
+                client, task = self.passer_farm(
+                    (9, 9, "lava golem"), (14, 14, "kobold"),
+                    target="kobold")
+                task.neutral_targets = neutral
+                client.state.messages = [
+                    (time.time(), 2, "", "lava golem hit you for 9 damage.")]
+                with patch.object(FarmTask, "emergency_recall", recall), \
+                        patch("atrinik_bot.tasks.authored_cone_immunities",
+                              return_value=self.GOLEM_IMMUNE):
+                    self.tick(client, task)
+                self.assertEqual(seen, [(1, True)])
+                self.assertNotIn(900, [t for _, _, t in client.targets])
+
+    def test_a_pack_her_cone_cannot_hurt_is_walked_past(self):
+        """Owner decision, 2026-12-11: OUTCLASSED_PACK (3) golems within 4
+        tiles, none of which her Firestorm can hurt, are passed as single
+        ones are: no pack split (before: farm-pack-split reason=futile,
+        the circling), she steps on towards Torathog's square."""
+        client, task = self.passer_farm(
+            (9, 8, "lava golem"), (8, 10, "lava golem"),
+            (6, 8, "lava golem"))
+        with patch("atrinik_bot.tasks.authored_cone_immunities",
+                   return_value=self.GOLEM_IMMUNE):
+            self.tick(client, task)
+        self.assertNotIn("farm-pack-split", self.actions(client))
+        self.assertEqual(client.targets, [])
+        self.assertEqual(self.casts(client), [])
+        self.assertEqual(len(client.direct_moves), 1)
+
+    def test_a_pack_her_cone_can_hurt_is_a_pack_as_before(self):
+        """Three level 3 kobolds within 4 tiles on Torathog's map are a
+        pack (OUTCLASSED_PACK) her cone can hurt: no passers-by, the pack
+        rules apply as before and she casts at them."""
+        client, task = self.passer_farm(
+            (9, 8, "kobold"), (8, 10, "kobold"), (10, 9, "kobold"))
+        with patch("atrinik_bot.tasks.authored_cone_immunities",
+                   return_value=self.GOLEM_IMMUNE):
+            self.tick(client, task)
+        self.assertIn("farm-pack-cast", self.actions(client))
+        self.assertEqual(len(self.casts(client)), 1)
+
+    def test_a_golem_pestering_her_for_a_minute_is_fought(self):
+        """Owner decision, 2026-12-11: passers-by alone hitting her where
+        she stands for PASSER_PEST_SECONDS (60 s) make the one hitting her
+        fightable, with her sword as her cone cannot hurt it. Before that
+        its hits start no fight; a step of hers starts the count again."""
+        from .tasks import PASSER_PEST_SECONDS
+        client, task = self.passer_farm((9, 9, "lava golem"), patrol=None)
+        with patch("atrinik_bot.tasks.authored_cone_immunities",
+                   return_value=self.GOLEM_IMMUNE):
+            client.state.messages = [
+                (time.time(), 2, "", "lava golem misses you.")]
+            self.tick(client, task)
+            self.assertIsNone(task._engaged_target)
+            self.assertNotIn("passer-pest", self.actions(client))
+            # 59 s of it: still left alone.
+            here, _ = task._passer_pest.since
+            task._passer_pest.since = (
+                here, time.monotonic() - PASSER_PEST_SECONDS + 1)
+            self.wait(client, task)
+            self.tick(client, task)
+            self.assertIsNone(task._engaged_target)
+            # A minute of it.
+            task._passer_pest.since = (
+                here, time.monotonic() - PASSER_PEST_SECONDS - 1)
+            self.wait(client, task)
+            self.tick(client, task)
+            self.assertIn(("passer-pest", "target=900"), client.recorded)
+            self.assertEqual(task._engaged_target[0], 900)
+            self.assertEqual(task._no_shot_melee_id, 900)
+            self.wait(client, task)
+            self.tick(client, task)
+        self.assertEqual(client.targets[-1][2], 900)
+        self.assertEqual(client.combat[-1], True)
+        self.assertEqual(self.casts(client), [])
 
 
 class StormWorld:
