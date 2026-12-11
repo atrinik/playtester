@@ -14729,7 +14729,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
     def test_a_passer_by_fight_yields_to_a_real_attacker(self):
         """She fights the golem blocking the row; an orc of unknown level
         (no passer-by) steps beside her and hits her: she lets the golem go
-        and fights the orc, and does not go back to the golem after."""
+        and fights the orc. Once the orc is gone, the golem, stepped aside
+        onto a second row where it blocks nothing, is not fought again."""
         for destination in ("/farm", "/test"):
             with self.subTest(destination=destination):
                 client, task = self._passer_corridor(destination)
@@ -14750,6 +14751,17 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 self.assertIn(("navigation-passer-left", "target=901"),
                               client.decisions)
                 self.assertEqual(task._passer_blocker_id, 0)
+                # The orc is gone; the golem has stepped aside.
+                node = task.navigation.graph.nodes["/test"]
+                node.terrain.update({(x, 12): 1 for x in range(25)})
+                client.state.map.tiles.clear()
+                client.state.messages = []
+                self._golem_at(client, 21, 12)
+                task._last_pull_target = 0
+                targets = len(client.targets)
+                task._last_defense_action = 0.0
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertEqual(client.targets[targets:], [])
 
     def test_no_pest_while_she_is_committed_to_something_else(self):
         """Committed to an orc in view seven tiles off (it does not hit
@@ -14770,6 +14782,15 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertNotIn("navigation-passer-pest",
                          [action for action, _ in client.decisions])
         self.assertNotIn(901, [t for _, _, t in client.targets])
+        # Her commitment ends: the minute counted while she was committed
+        # is no pest; the count starts again.
+        client.state.map.tile(1, 8).objects.clear()
+        task._last_pull_target = 0
+        self._hit(client, "lava golem")
+        asyncio.run(task._defend_while_navigating(client))
+        self.assertNotIn("navigation-passer-pest",
+                         [action for action, _ in client.decisions])
+        self.assertGreater(task._passer_pest.since[1], time.monotonic() - 5)
 
     def test_a_blocker_found_but_not_yet_selected_stays_hers(self):
         """The tick the golem is found blocking the row, she selects no one
