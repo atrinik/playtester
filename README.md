@@ -677,7 +677,9 @@ consumables. The rest goes to her apartment chests, and some is sold:
   count only when they alone are worth the fee, and are then fetched
   first. The smiths: Kulgar (world_8_79, 1,450), John Markor (world_5_58,
   2,200) or Conbran Strongfist (world_0_69, 3,200); a smith she cannot
-  reach is passed over for 6 hours. Stored unknown gear is taken out of
+  reach is passed over for 6 hours, or until an errand trip home
+  (docs/ROUTING.md 1.13) brings her back to her savebed. Stored unknown
+  gear is taken out of
   the chest first, and the next storage trip puts it back; if that fetch
   fails, she identifies what she carries and the fetch waits. Unknown gear
   stays carried while identify-all is affordable, and goes home while it

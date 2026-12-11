@@ -424,6 +424,9 @@ class AtrinikClient:
         # Friction counts for the playtester's own drafts, per UTC day
         # (note_strict_unroutable, note_heal_unanswered).
         self._friction_counts: dict[tuple[str, ...], int] = {}
+        # The maps each strict errand was refused from, per UTC day,
+        # errand and destination (note_strict_unroutable), newest last.
+        self._strict_sources: dict[tuple[str, ...], list[str]] = {}
         self.feedback_private_names: set[str] = set()
         # Chat senders her memory keeps, read once a login and extended by
         # each new sender (_log_chat); None until first needed.
@@ -2686,21 +2689,34 @@ class AtrinikClient:
             return count
         return None
 
-    def note_strict_unroutable(self, errand: str, error: str) -> None:
-        """A strict-safety errand found no route (FarmCircuitTask
-        _strict_trip_refused): an occurrence of the playtester's one
-        aggregate draft once it keeps failing for the same destination.
-        Never fails play."""
+    def note_strict_unroutable(self, errand: str, error: str, source: str = "") -> None:
+        """A strict-safety errand found no route from map ``source`` (else
+        the one its error names; FarmCircuitTask _strict_trip_refused): an
+        occurrence of the playtester's one aggregate draft once it keeps
+        failing for the same destination, naming the maps it failed from
+        today. Never fails play."""
         try:
             destination = feedback_producers.strict_destination(error)
             if destination is None:
                 return
+            source = feedback_producers.public_map(
+                source or feedback_producers.strict_source(error))
+            day = time.strftime("%Y-%m-%d", time.gmtime())
+            if len(self._strict_sources) > 200:
+                self._strict_sources.clear()
+            sources = self._strict_sources.setdefault((day, errand, destination), [])
+            if source:
+                if source in sources:
+                    sources.remove(source)
+                sources.append(source)
+                del sources[:-feedback_producers.STRICT_SOURCES]
             count = self._count_friction(("strict", errand, destination),
                                          feedback_producers.STRICT_REPEATS)
             if count is None:
                 return
             found = feedback_producers.strict_unroutable(
-                errand, destination, count, stats=self.state.stats, at=time.time())
+                errand, destination, count, stats=self.state.stats, at=time.time(),
+                sources=tuple(sources))
         except Exception:
             log.exception("strict-route feedback producer failed")
             return

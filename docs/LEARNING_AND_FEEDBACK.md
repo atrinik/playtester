@@ -2370,8 +2370,10 @@ As built:
   so her updated report is posted as a comment instead of replacing it."
 - **The strict-route aggregate** has the subject
   `routing:strict-unroutable`, the same claim, an item per map and errand
-  (key `MAP|ERRAND`, with the last day) and a tried line per day, errand
-  and map (occurrence key `DAY|ERRAND|MAP`). Each screen pass first merges
+  (key `MAP|ERRAND`, with the last day and up to five maps she was refused
+  from that day, newest last; never a player's own map) and a tried line
+  per day, errand and map (occurrence key `DAY|ERRAND|MAP`). Each screen
+  pass first merges
   any per-map draft (subject `routing:strict-unroutable:/…`, status
   `draft`, `approved`, `needs-review` or `failed`): each of its tried lines
   is noted again as an occurrence of the aggregate at noon UTC of its day,

@@ -12,8 +12,9 @@ from . import route_events, self_improvement, storage, unlocks
 from .client import AtrinikClient
 from .catalog_quest_tasks import (CatalogQuestTask, ManaCrystalUpgradeTask,
                                   POLICIES, QuestErrandTask)
-from .navigation import (RECALL_REQUIRED_LEVEL, FarmCircuitTask,
-                         NavigateThenTask, RecoveryTask,
+from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
+                         FarmCircuitTask, NavigateThenTask, RecoveryTask,
+                         begin_errand_home, smith_unreachable,
                          cure_funding_farm, cure_funding_farm_alerts,
                          cure_funding_farm_home,
                          has_working_recall, heal_restock_alerts, identify_alerts, bag_alerts,
@@ -76,9 +77,10 @@ class AutoplayTask(BotTask):
     MANA_CRYSTAL_DANGER_SECONDS = 7 * 24 * 60 * 60
     MANA_CRYSTAL_APARTMENT = (
         "/shattered_islands/strakewood_island/apartments/apartment_cheap")
-    # A switch to the recovery phase waits at most this long for the
-    # circuit's essential trip or farm fight: farm combat can pull the next
-    # target, and a cure trip can stall.
+    # A switch to the recovery phase, or to an errand trip home
+    # (_start_errand_home), waits at most this long for the circuit's
+    # essential trip or farm fight: farm combat can pull the next target,
+    # and a cure trip can stall.
     HANDOVER_SECONDS = 120.0
     # While she carries unpaid stock, the wait for its settling trip.
     HANDOVER_UNPAID_SECONDS = 300.0
@@ -641,6 +643,40 @@ class AutoplayTask(BotTask):
         await self._set_child(client, "recovery", RecoveryTask(
             self.graph, backoffs=self._circuit_backoffs))
 
+    async def _start_errand_home(self, client: AtrinikClient, detail: str) -> None:
+        """End the farm circuit for its errand trip home
+        (FarmCircuitTask.errand_home, navigation.request_errand_home): the
+        farm's own walk to her savebed (farm_home_walk), defended and not
+        strict, counted from now (begin_errand_home). There the next
+        circuit runs the refused town trips first: it drops the retries
+        strict refusals set on other maps
+        (FarmCircuitTask._release_strict_retries). With her savebed unknown
+        or unmapped meanwhile, the next tick chooses a farm afresh."""
+        await client.clear_actions()
+        await client.set_combat(False)
+        await client.clear_target()
+        self._handover_since = None
+        path = getattr(client.state, "savebed_map", "") or ""
+        xy = getattr(client.state, "savebed_xy", None)
+        if not path or xy is None or path not in self.graph.nodes:
+            self.child = None
+            return
+        begin_errand_home(client, detail)
+        await self._set_child(client, "errand-home", farm_home_walk(
+            self.graph, client, (path, (int(xy[0]), int(xy[1])))))
+
+    def _errand_home_arrived(self, client: AtrinikClient) -> None:
+        """Home from an errand trip, recorded: the circuit started next, at
+        her savebed, runs the refused trips before it walks back to a farm
+        (FarmCircuitTask._release_strict_retries). The smiths she could not
+        reach from the farm (smith_unreachable) are tried again from here:
+        identify-all goes to the cheapest she can reach from home."""
+        smith_unreachable(client).clear()
+        log.info("errand trip home arrived at %s", client.state.map.path)
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder(ERRAND_HOME_ARRIVED, f"at {client.state.map.path}")
+
     @staticmethod
     def _forget_stale_recall_note(client: AtrinikClient) -> None:
         """Clear the persisted recall-unavailable note once recall works
@@ -837,15 +873,22 @@ class AutoplayTask(BotTask):
             # Unsafe to farm: the recovery phase replaces the circuit. Its
             # discretionary trips end now; an essential trip, or a fight on
             # the farm map, finishes first, for at most HANDOVER_SECONDS.
-            if (self.phase == "adaptive-farming" and
-                    isinstance(self.child, FarmCircuitTask) and
-                    farming_unsafe_reason(client)):
+            # A strict town trip the circuit could not start from its spot
+            # (FarmCircuitTask.errand_home) ends it the same way, for a walk
+            # home (_start_errand_home).
+            circuit = (self.phase == "adaptive-farming" and
+                       isinstance(self.child, FarmCircuitTask))
+            unsafe = bool(circuit and farming_unsafe_reason(client))
+            errand_home = bool(circuit and not unsafe and self.child.errand_home)
+            if unsafe or errand_home:
                 dropped = self.child.drop_discretionary_trips(client)
                 if dropped:
                     await client.clear_actions()
                     recorder = getattr(client, "record_action", None)
                     if recorder is not None:
-                        recorder("recovery-handover-dropped", ", ".join(dropped))
+                        recorder("recovery-handover-dropped" if unsafe
+                                 else "errand-home-handover-dropped",
+                                 ", ".join(dropped))
                 now = time.monotonic()
                 if self._handover_since is None:
                     self._handover_since = now
@@ -858,7 +901,10 @@ class AutoplayTask(BotTask):
                     else self.HANDOVER_SECONDS)
                 if self.child.ready_for_handover(client) or capped:
                     self._circuit_backoffs = self.child.backoffs()
-                    await self._start_recovery(client)
+                    if unsafe:
+                        await self._start_recovery(client)
+                    else:
+                        await self._start_errand_home(client, self.child.errand_home)
                     return
                 self.child.hold_new_pulls()
             else:
@@ -867,7 +913,8 @@ class AutoplayTask(BotTask):
                     # Safe again before the switch (a rod's retry ran out):
                     # farm normally.
                     self.child.hold_new_pulls(False)
-            if (self.phase == "adaptive-farming" and
+            # Nor while a walk home for errands waits for its handover.
+            if (self.phase == "adaptive-farming" and not errand_home and
                     isinstance(self.child, FarmCircuitTask) and
                     self.child.safe_for_progression_detour(client) and
                     await self._start_mana_crystal_detours(client)):
@@ -948,6 +995,8 @@ class AutoplayTask(BotTask):
                         self.target_level:
                     self.complete()
                     return
+            elif completed_phase == "errand-home":
+                self._errand_home_arrived(client)
 
         # Always ask the live quest journal first.  On an established
         # character this child completes immediately; on a fresh character it
@@ -1008,7 +1057,8 @@ class AutoplayTask(BotTask):
                 analyzer_driven=True, spot=spot,
                 backoffs=self._circuit_backoffs,
                 avoid_priests=self._avoided_priests,
-                food_planner=self.food_planner))
+                food_planner=self.food_planner,
+                errands_from_home=True))
 
 
 class IdleSurvival:

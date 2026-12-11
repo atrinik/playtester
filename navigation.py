@@ -3308,24 +3308,58 @@ class NavigateTask(BotTask):
             return self._approach
         return [self.destination_xy]
 
+    # Below this level the ordinary planner avoids every ranged/caster map
+    # (_known_ranged_hazard_maps); from it, only strict trips do.
+    RANGED_HAZARD_LEVEL = 18
+
     def _known_ranged_hazard_maps(self, client: AtrinikClient, *,
-                                  any_level: bool = False) -> set[str]:
-        """Avoid authored ranged/caster transit maps while Sera is fragile."""
+                                  any_level: bool = False,
+                                  trivial_at_most: int = 0) -> set[str]:
+        """Avoid authored ranged/caster transit maps while Sera is fragile.
+
+        A ranged spawn whose authored level is at most ``trivial_at_most``
+        does not count. One with no authored level, or one whose level is
+        rerolled from the map's difficulty, always counts (as for packs,
+        WorldGraph.transit_max_aggro_pack)."""
         stats = getattr(client.state, "stats", {})
-        if not any_level and int(stats.get("level", 0) or 0) >= 18:
+        if (not any_level and
+                int(stats.get("level", 0) or 0) >= self.RANGED_HAZARD_LEVEL):
             return set()
         hazards = set()
+        rerolls = getattr(self.graph, "map_rerolled_monsters", None) or {}
         for path, identities in self.graph.map_monster_levels.items():
             node = self.graph.nodes.get(path)
             peaceful = node.peaceful_identities if node is not None else set()
-            for identity in identities:
+            rerolled = rerolls.get(path, ())
+            for identity, monster_level in identities.items():
                 normalized = identity.casefold().strip().replace("_", " ")
                 normalized = re.sub(r"\.\d+$", "", normalized)
                 if (self.EARLY_ROUTE_HAZARD.search(normalized) and
-                        normalized not in peaceful):
+                        normalized not in peaceful and
+                        (identity in rerolled or
+                         not 0 < int(monster_level or 0) <= trivial_at_most)):
                     hazards.add(path)
                     break
         return hazards
+
+    def _strict_ranged_hazard_maps(self, client: AtrinikClient) -> set[str]:
+        """The ranged/caster maps a strict trip avoids.
+
+        While she is depleted (pack_fragile), or below RANGED_HAZARD_LEVEL
+        (where her ordinary trips avoid them all too), every ranged spawn
+        counts, whatever its level. Otherwise one at most
+        PACK_TRIVIAL_LEVEL_FRACTION of her level does not, as for packs.
+        In content v1.14.0, level-5 to level-7 lost souls and rock throwers
+        near Brynknot (world_9_78, world_4_67, world_3_69) were walls for
+        level-54 Sera's strict errands, which they cannot hurt
+        (https://github.com/atrinik/playtester/issues/181)."""
+        stats = getattr(client.state, "stats", {}) or {}
+        level = int(stats.get("level", 0) or 0)
+        if level < self.RANGED_HAZARD_LEVEL or pack_fragile(client.state):
+            return self._known_ranged_hazard_maps(client, any_level=True)
+        return self._known_ranged_hazard_maps(
+            client, any_level=True,
+            trivial_at_most=int(level * self.PACK_TRIVIAL_LEVEL_FRACTION))
 
     def _known_overlevel_hazard_maps(self, client: AtrinikClient) -> set[str]:
         """Return maps with aggressive spawns materially above the player.
@@ -4209,7 +4243,7 @@ class NavigateTask(BotTask):
         strict_avoided = frozenset()
         if self.strict_safety:
             strict_avoided = frozenset(
-                self._known_ranged_hazard_maps(client, any_level=True) |
+                self._strict_ranged_hazard_maps(client) |
                 self._known_overlevel_hazard_maps(client) |
                 self._known_pack_hazard_maps(source, client) |
                 set(self.KNOWN_LETHAL_TRANSIT) |
@@ -4289,8 +4323,11 @@ class NavigateTask(BotTask):
                      ) -> list[MapEdge]:
         """Route around every known hazard, or raise ValueError.
 
-        Ranged maps count at any level here: a depleted character is fragile
-        whatever her level. Avoidance applies to entering a map, so leaving a
+        Ranged maps count at any level here while she is depleted, when she
+        is fragile whatever her level, and below RANGED_HAZARD_LEVEL;
+        otherwise only those above PACK_TRIVIAL_LEVEL_FRACTION of her level
+        (_strict_ranged_hazard_maps).
+        Avoidance applies to entering a map, so leaving a
         hazardous map she stands on stays possible while re-entering it as
         transit does not. A hazardous destination is refused outright (the
         graph would otherwise enter it): the trip waits, for example until a
@@ -4300,7 +4337,7 @@ class NavigateTask(BotTask):
             client.state.map.path,
             (client.state.map.world_x, client.state.map.world_y))
         avoided = (
-            self._known_ranged_hazard_maps(client, any_level=True) |
+            self._strict_ranged_hazard_maps(client) |
             self._known_overlevel_hazard_maps(client) |
             self._known_pack_hazard_maps(source, client) |
             set(self.KNOWN_LETHAL_TRANSIT) | learned
@@ -8996,7 +9033,8 @@ CURE_FUNDING_FARM_HOME_TRIPS = (
 
 def note_cure_funding_errand(client: AtrinikClient) -> None:
     """A town errand (bank deposit, junk sale, identify-all, the apartment
-    chest, a heal restock) completed: a break home achieved something."""
+    chest, a heal restock) completed: a break home, or an errand trip home
+    (request_errand_home), achieved something."""
     client.state.cure_funding_farm_errand_at = time.time()
 
 
@@ -9056,6 +9094,108 @@ def resume_cure_funding_farm(client: AtrinikClient) -> bool:
     if recorder is not None:
         recorder(CURE_FUNDING_FARM_RESUMED, "errands done at her savebed")
     return True
+
+
+# A strict town trip (a bank deposit, a junk sale, identify-all, the
+# apartment chest, a curse removal) that cannot start from a farm spot
+# sends her home for it (owner decision, 2026-12-11,
+# https://github.com/atrinik/playtester/issues/181): autoplay ends the
+# circuit, walks her home the farm's own way (farm_home_walk, defended,
+# not strict) and starts a new circuit at her savebed, whose first ticks
+# run the refused trips from there (a strict refusal's retry holds only on
+# the map it came from: FarmCircuitTask._release_strict_retries). Live,
+# on 2026-12-10 and 11, level-54 Sera farmed the Burnt Forest and the
+# Underground City, from which no strictly safe route reaches any town
+# service, and her bank deposit, junk sale, identify and storage trips
+# were refused there about 40 times an hour for a day. The cure-funding
+# farm keeps its own break home (send_cure_funding_farm_home). Only a
+# refusal for want of a route from
+# where she stands counts (strict_route_refused): a destination that is
+# itself a hazard is one wherever she starts. A trip home starts at most
+# once every ERRAND_HOME_SECONDS. After ERRAND_HOME_FRUITLESS trips in a row
+# with no town errand completed since the trip before
+# (note_cure_funding_errand), she goes home for none for
+# ERRAND_HOME_GIVE_UP_SECONDS and farms on, the refused trips backing off
+# meanwhile (FarmCircuitTask.strict_retry_seconds). A request that never
+# became a walk (a temple food trip took over first) counts for neither.
+ERRAND_HOME_SECONDS = 1800.0
+ERRAND_HOME_FRUITLESS = 2
+ERRAND_HOME_GIVE_UP_SECONDS = 6 * 3600.0
+ERRAND_HOME = "errand-home"
+ERRAND_HOME_ARRIVED = "errand-home-arrived"
+ERRAND_HOME_GIVEN_UP = "errand-home-given-up"
+
+
+def strict_route_refused(error: str) -> bool:
+    """Whether a strict trip failed for want of a strictly safe route from
+    where she stood, which another start can fix, rather than for a
+    destination that is itself a known hazard."""
+    return "avoiding every known hazard" in str(error or "")
+
+
+def _errand_home_fruitless(state: Any, at: float) -> int:
+    """Errand trips home in a row, up to the one that began at ``at``,
+    with no town errand completed since the trip before."""
+    errand = float(getattr(state, "cure_funding_farm_errand_at", 0.0) or 0.0)
+    return (0 if errand >= at else
+            int(getattr(state, "errand_home_fruitless", 0) or 0) + 1)
+
+
+def request_errand_home(client: AtrinikClient, graph: "WorldGraph",
+                        detail: str) -> bool:
+    """Whether a strict town trip refused on the farm may send her home:
+    she has a mapped savebed and is off its map, and neither
+    ERRAND_HOME_SECONDS since the last trip home nor a give-up
+    (errand-home-given-up, recorded here) holds her. Only a request: the
+    trip counts from when autoplay starts the walk (begin_errand_home)."""
+    state = client.state
+    home = getattr(state, "savebed_map", "") or ""
+    if (not home or getattr(state, "savebed_xy", None) is None or
+            home not in graph.nodes or state.map.path == home):
+        return False
+    now = time.time()
+    if now < float(getattr(state, "errand_home_given_up_until", 0.0) or 0.0):
+        return False
+    at = float(getattr(state, "errand_home_at", 0.0) or 0.0)
+    if at and now - at < ERRAND_HOME_SECONDS:
+        return False
+    fruitless = _errand_home_fruitless(state, at) if at else 0
+    if fruitless >= ERRAND_HOME_FRUITLESS:
+        # After the pause she may try again, counting afresh.
+        state.errand_home_at, state.errand_home_fruitless = 0.0, 0
+        state.errand_home_given_up_until = now + ERRAND_HOME_GIVE_UP_SECONDS
+        hours = ERRAND_HOME_GIVE_UP_SECONDS / 3600
+        log.warning("errand trips home: %d in a row achieved nothing; "
+                    "farming on for %.0f h: %s", fruitless, hours, detail)
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder(ERRAND_HOME_GIVEN_UP,
+                     f"{fruitless} trips home in a row achieved nothing; "
+                     f"none for {hours:.0f} h; {detail}")
+        return False
+    return True
+
+
+def begin_errand_home(client: AtrinikClient, detail: str) -> None:
+    """Autoplay starts an errand trip home (request_errand_home): from now
+    it counts for ERRAND_HOME_SECONDS and the fruitless limit; recorded as
+    errand-home."""
+    state = client.state
+    at = float(getattr(state, "errand_home_at", 0.0) or 0.0)
+    state.errand_home_fruitless = _errand_home_fruitless(state, at) if at else 0
+    state.errand_home_at = time.time()
+    log.warning("errand trip home: %s", detail)
+    recorder = getattr(client, "record_action", None)
+    if recorder is not None:
+        recorder(ERRAND_HOME, detail)
+
+
+# A retry deadline that a strict refusal set (FarmCircuitTask
+# _strict_trip_refused) travels to a successor circuit (backoffs) under
+# this prefix, its name and the map it was refused from
+# ("strict:_banking_retry_at@/shattered_islands/world_17_74"), with the
+# deadline it was set to.
+STRICT_RETRY_PREFIX = "strict:"
 
 
 def start_cure_funding_farm(client: AtrinikClient, detail: str) -> None:
@@ -11451,9 +11591,19 @@ class FarmCircuitTask(BotTask):
                  backoffs: dict[str, float] | None = None,
                  avoid_priests: Callable[[], Iterable[str]] = tuple,
                  food_planner: "TempleFoodPlanner | None" = None,
+                 errands_from_home: bool = False,
                  clock: Callable[[], float] = time.monotonic):
         if not legs:
             raise ValueError("a farm circuit needs at least one leg")
+        # Autoplay's circuit: a strict town trip refused on the farm asks
+        # autoplay to end it and walk her home for it (errand_home,
+        # request_errand_home). Nothing else would act on that request.
+        self.errands_from_home = bool(errands_from_home)
+        self.errand_home = ""
+        # Retry deadlines set by a strict refusal: name -> (the deadline,
+        # the map it was refused from) (_strict_trip_refused,
+        # _release_strict_retries).
+        self._strict_retries: dict[str, tuple[float, str]] = {}
         super().__init__("farm-circuit:" + "+".join(
             path.rsplit("/", 1)[-1] for path, _ in legs))
         self.graph = graph
@@ -11662,10 +11812,15 @@ class FarmCircuitTask(BotTask):
         # Priests to pass over for temple food (autoplay's failed trips).
         self.avoid_priests = avoid_priests
         # A rebuilt circuit starts with fresh service tasks but keeps the
-        # backoffs of the circuit it replaces (see backoffs()).
+        # backoffs of the circuit it replaces (see backoffs()), and which
+        # of them a strict refusal set.
         for name, until in (backoffs or {}).items():
             if name in self.BACKOFF_ATTRIBUTES:
                 setattr(self, name, max(getattr(self, name), float(until)))
+            elif name.startswith(STRICT_RETRY_PREFIX):
+                attribute, _, source = name[len(STRICT_RETRY_PREFIX):].partition("@")
+                if attribute in self.BACKOFF_ATTRIBUTES:
+                    self._strict_retries[attribute] = (float(until), source)
 
     # Maintenance retry deadlines (on ``clock``) a replacement circuit
     # inherits. Live: autoplay rebuilt the circuit after every temple food
@@ -11684,10 +11839,38 @@ class FarmCircuitTask(BotTask):
     )
 
     def backoffs(self) -> dict[str, float]:
-        """The maintenance retry deadlines still pending, for a successor."""
+        """The maintenance retry deadlines still pending, for a successor,
+        each one a strict refusal set marked as such (STRICT_RETRY_PREFIX)."""
         now = self.clock()
-        return {name: getattr(self, name) for name in self.BACKOFF_ATTRIBUTES
-                if getattr(self, name) > now}
+        pending = {name: getattr(self, name) for name in self.BACKOFF_ATTRIBUTES
+                   if getattr(self, name) > now}
+        pending.update({f"{STRICT_RETRY_PREFIX}{name}@{source}": until
+                        for name, (until, source) in self._strict_retries.items()
+                        if name in pending and until > now})
+        return pending
+
+    def _release_strict_retries(self, client: AtrinikClient) -> list[str]:
+        """A strict refusal's retry holds only on the map it came from
+        (strict_retry_seconds counts per map): a circuit that starts
+        elsewhere (home from an errand trip, recovery, a temple food trip
+        or a break home, or another farm) runs the trip again at once, and
+        so does recovery's own circuit at her savebed (RecoveryTask). A
+        deadline pushed later since (a full chest, a failed trip) is kept.
+        At most one plan per rebuild elsewhere: a refusal there backs off
+        for that map. The names released."""
+        here = client.state.map.path
+        released = []
+        for name, (until, source) in list(self._strict_retries.items()):
+            if source == here:
+                continue
+            if 0.0 < getattr(self, name) <= until:
+                setattr(self, name, 0.0)
+                released.append(name)
+            del self._strict_retries[name]
+        if released:
+            log.info("strict-route retries released off the map they were "
+                     "refused from: %s", ", ".join(sorted(released)))
+        return released
 
     def _observe_farm_death(self, client: AtrinikClient) -> bool:
         """Quarantine an analyzer pick after a death or an emergency recall."""
@@ -14620,24 +14803,70 @@ class FarmCircuitTask(BotTask):
     PAID_RESTORATION_RETRY_SECONDS = 6 * 3600.0
 
     # A strict trip with no safe route from where she stands has not failed:
-    # it retries shortly, once farming has moved her somewhere it routes from
-    # (or a map that killed her stops counting), never after a long backoff.
+    # it retries once farming has moved her somewhere it routes from (or a
+    # map that killed her stops counting). From one map, each refusal in a
+    # row doubles the wait, from STRICT_ROUTE_RETRY_SECONDS up to
+    # STRICT_ROUTE_RETRY_MAX_SECONDS (strict_retry_seconds); refusals more
+    # than STRICT_REFUSAL_STREAK_SECONDS apart start over. Live, on
+    # 2026-12-10 and 11, she retried every 120 s from farm spots ringed by
+    # strict hazards: about 40 whole-world searches an hour
+    # (https://github.com/atrinik/playtester/issues/181).
     STRICT_ROUTE_RETRY_SECONDS = 120.0
+    STRICT_ROUTE_RETRY_MAX_SECONDS = 3600.0
+    STRICT_REFUSAL_STREAK_SECONDS = 2 * STRICT_ROUTE_RETRY_MAX_SECONDS
     # A full apartment chest stays full until a later visit has taken
     # sellable stock back out and sold it; do not walk back every half hour.
     STORAGE_FULL_RETRY_SECONDS = 6 * 3600.0
 
+    @classmethod
+    def strict_retry_seconds(cls, client: AtrinikClient, errand: str,
+                             source: str) -> float:
+        """Count a strict refusal of ``errand`` from map ``source``; the
+        wait before its retry: STRICT_ROUTE_RETRY_SECONDS, doubled for each
+        refusal in a row from the same map, at most
+        STRICT_ROUTE_RETRY_MAX_SECONDS."""
+        refusals = getattr(client.state, "strict_refusals", None)
+        if refusals is None:
+            refusals = client.state.strict_refusals = {}
+        now = time.time()
+        for key, (_, last) in list(refusals.items()):
+            if now - last > cls.STRICT_REFUSAL_STREAK_SECONDS:
+                del refusals[key]
+        key = f"{source}|{errand}"
+        count = refusals.get(key, (0, now))[0] + 1
+        refusals[key] = (count, now)
+        return min(cls.STRICT_ROUTE_RETRY_MAX_SECONDS,
+                   cls.STRICT_ROUTE_RETRY_SECONDS * 2 ** min(count - 1, 16))
+
     def _strict_trip_refused(self, client: AtrinikClient, what: str,
-                             error: str) -> None:
-        """A strict town trip found no strictly safe route: on the
-        cure-funding farm, go home for it (send_cure_funding_farm_home), and
-        count it for her feedback (note_strict_unroutable)."""
-        if (self.failure_backoff(error, 0.0) ==
-                self.STRICT_ROUTE_RETRY_SECONDS):
-            send_cure_funding_farm_home(client, f"{what}: {error}")
-            noter = getattr(client, "note_strict_unroutable", None)
-            if callable(noter):
-                noter(what, error)
+                             error: str, *deadlines: str) -> None:
+        """A strict town trip found no strictly safe route from where she
+        stands: its retry ``deadlines`` (attribute names) wait
+        strict_retry_seconds; on the cure-funding farm she goes home for it
+        (send_cure_funding_farm_home), on autoplay's other farms she asks
+        to (errand_home, request_errand_home) when it has a deadline to
+        clear there and no route from here was the cause
+        (strict_route_refused); and it counts for her feedback, with the
+        map she stood on (note_strict_unroutable). Any other failure:
+        nothing."""
+        if self.failure_backoff(error, 0.0) != self.STRICT_ROUTE_RETRY_SECONDS:
+            return
+        source = client.state.map.path
+        if deadlines:
+            until = self.clock() + self.strict_retry_seconds(client, what, source)
+            for name in deadlines:
+                setattr(self, name, until)
+                self._strict_retries[name] = (until, source)
+        detail = f"{what} from {source}: {error}"
+        if (not send_cure_funding_farm_home(client, detail) and deadlines and
+                self.errands_from_home and not self.errand_home and
+                strict_route_refused(error) and
+                not depleted_for_temple(client.state) and
+                request_errand_home(client, self.graph, detail)):
+            self.errand_home = detail
+        noter = getattr(client, "note_strict_unroutable", None)
+        if callable(noter):
+            noter(what, error, source)
 
     @classmethod
     def failure_backoff(cls, error: str, default: float) -> float:
@@ -14957,7 +15186,8 @@ class FarmCircuitTask(BotTask):
                 log.warning("cursed gear fetch failed: %s", trip.error)
                 self._uncurse_fetch_retry_at = now + self.failure_backoff(
                     trip.error, self.UNCURSE_RETRY_SECONDS)
-                self._strict_trip_refused(client, "cursed gear fetch", trip.error)
+                self._strict_trip_refused(client, "cursed gear fetch", trip.error,
+                                          "_uncurse_fetch_retry_at")
             else:
                 self._uncurse_fetch_retry_at = now + self.UNCURSE_FETCH_RETRY_SECONDS
                 # What came out that the carried rule does not judge worth
@@ -14993,7 +15223,8 @@ class FarmCircuitTask(BotTask):
         self._uncurse_retry_at = now + self.failure_backoff(
             trip.error, self.PAID_UNCURSE_RETRY_SECONDS if paid
             else self.UNCURSE_RETRY_SECONDS)
-        self._strict_trip_refused(client, "temple curse removal", trip.error)
+        self._strict_trip_refused(client, "temple curse removal", trip.error,
+                                  "_uncurse_retry_at")
 
     # Seconds before another funding trip once one found nothing to take, or
     # failed; after a productive one the follow-up sale decides.
@@ -15469,7 +15700,8 @@ class FarmCircuitTask(BotTask):
             farm.hold_new_pulls = hold
 
     def ready_for_handover(self, client: AtrinikClient) -> bool:
-        """Whether autoplay may replace this circuit by its recovery phase.
+        """Whether autoplay may replace this circuit by its recovery phase,
+        or by an errand trip home (errand_home).
 
         Not while an essential trip is under way, nor while she fights on
         the farm map: the farm's own combat and emergency recall finish
@@ -16367,6 +16599,7 @@ class FarmCircuitTask(BotTask):
         self.leg_index = self._next_ready_leg(
             self.leg_index, self._progression_level)
         self.child = self._new_child()
+        self._release_strict_retries(client)
 
     def _hostile_route_abort_reason(self, client: AtrinikClient) -> str:
         """Reject a staged-clear premise once independently named adds join."""
@@ -16773,7 +17006,7 @@ class FarmCircuitTask(BotTask):
                 self._banking_retry_at = self.clock() + self.failure_backoff(
                     self._banking.error, 1800.0)
                 self._strict_trip_refused(
-                    client, "bank deposit", self._banking.error)
+                    client, "bank deposit", self._banking.error, "_banking_retry_at")
                 self._banking = None
             elif self._banking.status == TaskStatus.COMPLETE:
                 log.info("all carried cash banked; returning to farm")
@@ -16795,7 +17028,7 @@ class FarmCircuitTask(BotTask):
                 self._selling_retry_at = self.clock() + self.failure_backoff(
                     self._selling.error, 1800.0)
                 self._strict_trip_refused(
-                    client, "junk sale", self._selling.error)
+                    client, "junk sale", self._selling.error, "_selling_retry_at")
                 self._selling = None
             elif self._selling.status == TaskStatus.COMPLETE:
                 log.info("identified junk sale complete; returning to farm")
@@ -16822,7 +17055,8 @@ class FarmCircuitTask(BotTask):
                 log.warning("identify fetch failed: %s", trip.error)
                 self._identify_fetch_retry_at = (
                     self.clock() + self.failure_backoff(trip.error, 1800.0))
-                self._strict_trip_refused(client, "identify fetch", trip.error)
+                self._strict_trip_refused(client, "identify fetch", trip.error,
+                                          "_identify_fetch_retry_at")
                 if (unidentified_gear(client) or valuables_worth_identifying(
                         client, identify_smith(client)[3], stored=False)[1]):
                     smith = self._new_mass_identification(client, fetch=False)
@@ -16835,7 +17069,9 @@ class FarmCircuitTask(BotTask):
                 smith = getattr(trip, "identify_smith", "")
                 if smith and trip.task.status == TaskStatus.READY:
                     # She never reached this smith: the next cheapest
-                    # one is tried shortly (identify_smith).
+                    # one is tried shortly (identify_smith). An errand
+                    # trip home tries them all again on arrival
+                    # (AutoplayTask._errand_home_arrived).
                     smith_unreachable(client)[smith] = (
                         time.time() + SMITH_UNREACHABLE_SECONDS)
                     self._identification_retry_at = (
@@ -16843,7 +17079,8 @@ class FarmCircuitTask(BotTask):
                 else:
                     self._identification_retry_at = self.clock() + self.failure_backoff(
                         trip.error, 1800.0)
-                self._strict_trip_refused(client, "identify-all", trip.error)
+                self._strict_trip_refused(client, "identify-all", trip.error,
+                                          "_identification_retry_at")
                 self._identification = None
             elif (trip.status == TaskStatus.COMPLETE and
                   getattr(trip, "identify_fetch", False)):
@@ -16927,7 +17164,8 @@ class FarmCircuitTask(BotTask):
                                    f"next the one at {nxt[0]},{nxt[1]}")
                 self._storage_backoff_until = self._storage_retry_at
                 self._strict_trip_refused(
-                    client, "apartment storage", self._storage.error)
+                    client, "apartment storage", self._storage.error,
+                    "_storage_retry_at", "_storage_backoff_until")
                 self._end_swap(client)
                 self._storage = None
             elif self._storage.status == TaskStatus.COMPLETE:
@@ -18041,6 +18279,11 @@ class RecoveryTask(BotTask):
         # next walk home.
         if self.at_home(client):
             self._home_failures, self._home_error = 0, ""
+            # Its circuit is never started: the retries strict refusals set
+            # on the farm are dropped here (_release_strict_retries), so
+            # the funding errands run from her savebed rather than wait
+            # out a farm map's backoff.
+            self.services._release_strict_retries(client)
             if await self._start_errand(client, reason):
                 return
             if not self.busy() and resume_cure_funding_farm(client):
@@ -18048,8 +18291,11 @@ class RecoveryTask(BotTask):
                 # same farm resumes, deaths kept, and the town trips it
                 # came home for (the heal restock and the storage chest
                 # are not recovery errands) run from here first. Only
-                # their strict-route retries are cleared: a longer backoff
-                # (a full chest, a failed trip) still holds.
+                # their strict-route retries are cleared: those within the
+                # first retry's window here (any a strict refusal set on
+                # another map were dropped above, however far they backed
+                # off: _release_strict_retries). A longer backoff (a full
+                # chest, a failed trip) still holds.
                 services = self.services
                 now = services.clock()
                 for name in CURE_FUNDING_FARM_HOME_TRIPS:
