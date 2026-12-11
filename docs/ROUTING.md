@@ -747,7 +747,8 @@ because it can cross Dragons Island maps.
   farm fight finish first, for at most `HANDOVER_SECONDS`. No
   mana-crystal detour takes the circuit meanwhile. She walks home the
   farm's way (`farm_home_walk`: defended, not strict, with the level-18
-  hazard fallback), planned on the worker as any trip is (1.12). The
+  hazard fallback), planned on the worker as any trip is (1.12), unless
+  a ready rod of word of recall takes her (1.14). The
   trip counts from when the walk starts (`begin_errand_home`, recorded
   as `errand-home`). A request that a temple food trip, say, overtook
   counts for nothing. On arrival (`errand-home-arrived`) the next circuit
@@ -799,6 +800,30 @@ because it can cross Dragons Island maps.
   draft, the item for an errand and destination lists the maps she was
   refused from that day: at most `STRICT_SOURCES` (5), newest last, and
   never a player's own map.
+
+### 1.14 Home by rod of recall (2026-12-11)
+
+The owner's decision: "Rod only, wands for emergencies". A ready rod of
+word of recall now replaces each of these walks to her savebed
+(`recall_home_walk`, [COMBAT.md](../COMBAT.md)):
+- recovery's walk home, which also serves the cure-funding farm's break
+  home;
+- the errand trip home (1.13);
+- the walk home before farming (`farm_home_first`).
+
+The recall is tried before the walk plans a route, and again every few
+seconds while contact, a threat or a blocked square stops it. Landed
+home, the walk completes without planning (or finishing) a route.
+Otherwise she walks as before, planned on the worker (1.12). A walk home
+that arrives is recorded as `home-walk`. On her savebed's own map she
+walks, uncounted.
+
+Not covered:
+- the care-crossing staging walk to her savebed inside an essential trip
+  (`_begin_care_staging`);
+- the way back out to a farm, which is still walked;
+- trips to town services, which are planned from where she stands, as
+  before. No trip goes home first for the recall.
 
 ## 2. The 2026-11-14 incident
 

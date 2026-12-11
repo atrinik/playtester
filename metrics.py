@@ -62,8 +62,11 @@ FIGHTING_ACTIONS = frozenset({
 RESTING_ACTIONS = frozenset({"training-rest", "navigation-recovery-hold"})
 TRAVELLING_ACTIONS = frozenset({
     "step", "retreat", "pathfind", "approach-step", "savebed-move",
-    "emergency-recall",
+    "emergency-recall", "recall-home", "home-walk",
 })
+# Her trips home to her savebed (tasks.RECALL_HOME, tasks.HOME_WALK): one
+# that a rod of word of recall landed, and one walked, so the saving shows.
+HOME_TRIP_ACTIONS = {"recall-home": "recall", "home-walk": "walk"}
 SHOPPING_ACTIONS = frozenset({
     "talk", "dialogue-stock-buy", "temple-service", "temple-food",
     "mass-identify",
@@ -295,6 +298,11 @@ class BotMetrics:
         self.rests = counter("rests_total", "Rests started to regain spell points or health.")
         self.actions_total = counter("actions_total", "Actions and decisions recorded, by kind.",
                                      "kind")
+        self.home_trips = counter(
+            "home_trips_total",
+            "Trips home to her savebed, by how: a recall that landed her there, "
+            "or a walk that arrived.",
+            "how")
         self.purchases = counter("purchases_total", "Purchases paid for.")
         self.sales = counter("sales_total", "Items sold.")
         self.money_spent = counter("money_spent_copper_total", "Money spent, in copper.",
@@ -419,6 +427,8 @@ class BotMetrics:
         """One record_action entry: its kind, and what it says about state."""
         base = self.base()
         self.actions_total.inc((*base, self.actions(action)))
+        if action in HOME_TRIP_ACTIONS:
+            self.home_trips.inc((*base, HOME_TRIP_ACTIONS[action]))
         if action == "training-rest":
             self.rests.inc(base)
         elif action in ("task-start", "task-end"):
