@@ -15645,28 +15645,99 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(navigation.error, "no component route")
         action, detail = client.decisions[-1]
         self.assertEqual(action, "navigation-route-failure-escape-ended")
-        self.assertEqual(detail, "no component route: escaped 30 s with "
-                         "2 hostile(s) in view and none in contact")
+        self.assertRegex(detail, r"^no component route: escaped 3\d s with "
+                         r"2 hostile\(s\) in view and none attacking her$")
         # The next failure starts a count of its own.
         self.assertTrue(asyncio.run(
             circuit._recover_failed_navigation(client, farm)))
         self.assertEqual(navigation.status, TaskStatus.RUNNING)
 
-    def test_failed_route_keeps_escaping_hostiles_in_contact(self):
-        client, circuit, farm = self._failed_route_in_view_of(contact=True)
+    @staticmethod
+    def _escaping_for(circuit, seconds):
+        """The circuit's navigation escaped for ``seconds``, the last
+        escape 2 seconds ago."""
         now = time.monotonic()
-        circuit._failure_escape_since = now - 10 * 60
+        circuit._failure_escape_navigation = circuit.child.navigation
+        circuit._failure_escape_since = now - seconds
         circuit._failure_escape_at = now - 2
+        return now
+
+    def _ended(self, client):
+        return "navigation-route-failure-escape-ended" in [
+            action for action, _ in client.decisions]
+
+    def test_failed_route_keeps_escaping_hostiles_attacking_her(self):
+        client, circuit, farm = self._failed_route_in_view_of(contact=True)
+        now = self._escaping_for(circuit, 10 * 60)
         self.assertTrue(asyncio.run(
             circuit._recover_failed_navigation(client, farm)))
         self.assertEqual(circuit.child.navigation.status, TaskStatus.RUNNING)
-        self.assertNotIn("navigation-route-failure-escape-ended",
-                         [action for action, _ in client.decisions])
+        self.assertFalse(self._ended(client))
+        # Counted from the attack.
+        self.assertGreaterEqual(circuit._failure_escape_since, now)
+
+    def test_the_count_starts_at_the_last_attack(self):
+        # Hit for 40 s while escaping, then clear with the pack still in
+        # view: hostiles only in view get their own 30 s.
+        client, circuit, farm = self._failed_route_in_view_of(contact=True)
+        self._escaping_for(circuit, 40)
+        self.assertTrue(asyncio.run(
+            circuit._recover_failed_navigation(client, farm)))
+        client.state.messages = [(
+            time.time() - FarmCircuitTask.ATTACK_WINDOW_SECONDS - 1, 2,
+            "cc66ff", "orc outlaw hit you for 18 damage.")]
+        self._fail_route(circuit)
+        circuit._failure_escape_at = time.monotonic() - 2
+        self.assertTrue(asyncio.run(
+            circuit._recover_failed_navigation(client, farm)))
+        self.assertFalse(self._ended(client))
+        self._fail_route(circuit)
+        circuit._failure_escape_since -= (
+            FarmCircuitTask.ROUTE_FAILURE_ESCAPE_SECONDS)
+        self.assertFalse(asyncio.run(
+            circuit._recover_failed_navigation(client, farm)))
+        self.assertTrue(self._ended(client))
+
+    def test_her_own_poison_a_symptom_or_chat_is_no_attack(self):
+        from . import navigation as navigation_module
+        from .tasks import recent_hostile_contact
+        client, circuit, farm = self._failed_route_in_view_of(contact=False)
+        now = time.time()
+        client.state.messages = [
+            (now, 2, "00ff00", "poison hit you for 3 (3) poison damage."),
+            (now, 2, "00ff00", "flu hit you for 2 damage."),
+            # Someone typing on a player channel.
+            (now, 3, "ffffff", "Bob: orc outlaw misses you lol"),
+        ]
+        self.assertTrue(recent_hostile_contact(client, seconds=15.0))
+        self._escaping_for(circuit, 10 * 60)
+        with patch.object(navigation_module, "disease_names",
+                          lambda: frozenset({"flu"})):
+            self.assertFalse(FarmCircuitTask._attacked_recently(client))
+            self.assertFalse(asyncio.run(
+                circuit._recover_failed_navigation(client, farm)))
+        self.assertTrue(self._ended(client))
+        # A creature's miss is an attack.
+        client.state.messages.append(
+            (now, 2, "cc66ff", "orc outlaw misses you."))
+        self.assertTrue(FarmCircuitTask._attacked_recently(client))
+
+    def test_a_new_walk_starts_its_own_count(self):
+        # A new leg's walk does not inherit the last one's escapes.
+        client, circuit, farm = self._failed_route_in_view_of(contact=False)
+        now = self._escaping_for(circuit, 10 * 60)
+        circuit._failure_escape_navigation = NavigateTask(
+            circuit.child.navigation.graph, "/safe")
+        self.assertTrue(asyncio.run(
+            circuit._recover_failed_navigation(client, farm)))
+        self.assertFalse(self._ended(client))
+        self.assertGreaterEqual(circuit._failure_escape_since, now)
+        self.assertIs(circuit._failure_escape_navigation,
+                      circuit.child.navigation)
 
     def test_escapes_further_apart_than_the_gap_start_the_count_again(self):
         client, circuit, farm = self._failed_route_in_view_of(contact=False)
-        now = time.monotonic()
-        circuit._failure_escape_since = now - 10 * 60
+        now = self._escaping_for(circuit, 10 * 60)
         circuit._failure_escape_at = (
             now - FarmCircuitTask.ROUTE_FAILURE_ESCAPE_GAP_SECONDS - 1)
         self.assertTrue(asyncio.run(
@@ -27264,6 +27335,67 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(circuit._exclude_unreachable_leg(client, circuit.child.task))
         self.assertIn(self.TREES, client.state.farm_zone_quarantine)
         self.assertEqual(circuit.spot["name"], "Pocket")
+
+    def test_a_pick_unroutable_beside_idle_hostiles_is_excluded_in_time(self):
+        # Live, on 2026-12-11: the route to the pick failed on every tick
+        # with orcs in view that never came, each failure was escaped, and
+        # the pick was never excluded.
+        trees = analyzer_spot("Trees", [self.TREES], ["evil treant L13"])
+        pocket = analyzer_spot("Pocket", [self.POCKET], ["evil treant L13"])
+        client = self.client({"xp": [trees, pocket]})
+        circuit = self.circuit(client, trees)
+        circuit.status = TaskStatus.RUNNING
+
+        async def idle(*args, **kwargs):
+            return False
+
+        steps = []
+
+        async def step(client, threats, **kwargs):
+            steps.append(len(threats))
+            return True
+
+        circuit.server_clock.sync = idle
+        for name in dir(circuit):
+            if name.startswith("_needs_"):
+                setattr(circuit, name, lambda *args, **kwargs: False)
+        circuit.child._defend_while_navigating = idle
+        circuit.child._retreat_step = step
+        navigation = circuit.child.navigation
+
+        async def unroutable(client):
+            navigation.status = TaskStatus.FAILED
+            navigation.error = "no component route"
+
+        navigation.tick = unroutable
+        # In transit, an orc four squares off that never attacks.
+        client.state.map.path = self.UPPER
+        client.state.map.world_x = client.state.map.world_y = 12
+        middle = (client.state.map.width // 2, client.state.map.height // 2)
+        client.state.map.tile(middle[0] + 4, middle[1]).objects[3] = MapObject(
+            3, 1, 0, 0, name="orc outlaw", target_id=100)
+
+        def actions():
+            return [entry["action"] for entry in client.decision_history]
+
+        # As live: the first failure retries with the hostile-transit
+        # fallback (_retry_unavoidable_return_route), once.
+        asyncio.run(circuit.tick(client))
+        self.assertEqual(actions()[-1], "farm-return-threat-fallback")
+        self.assertEqual(steps, [])
+        asyncio.run(circuit.tick(client))
+        self.assertEqual(steps, [1])
+        self.assertIn("navigation-route-failure-escape", actions())
+        self.assertNotIn(self.TREES, client.state.farm_zone_quarantine)
+        # ROUTE_FAILURE_ESCAPE_SECONDS of escapes later.
+        circuit._failure_escape_since -= (
+            FarmCircuitTask.ROUTE_FAILURE_ESCAPE_SECONDS)
+        asyncio.run(circuit.tick(client))
+        self.assertEqual(steps, [1])
+        self.assertIn("navigation-route-failure-escape-ended", actions())
+        self.assertIn(self.TREES, client.state.farm_zone_quarantine)
+        self.assertEqual(circuit.spot["name"], "Pocket")
+        self.assertEqual(circuit.status, TaskStatus.RUNNING)
 
     def test_excluding_the_last_usable_spot_stops_farming_it(self):
         trees = analyzer_spot("Trees", [self.TREES], ["evil treant L13"])

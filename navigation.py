@@ -88,10 +88,12 @@ from .tasks import (ApartmentUpgradeTask, BankBalanceTask, BankTask, BindSavebed
                     MAX_AGGRO_RANGE, safe_square_route,
                     CONE_SPELL, authored_cone_immunities, cone_element,
                     monster_max_hp, senses)
-from .terrain import features as terrain_features, tile_directions
+from .terrain import (DAMAGE_OVER_TIME, features as terrain_features,
+                      tile_directions)
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
                     reads_scrolls, sellable_valuables, dead_weight_consumables,
-                    identify_payoff, weaker_than_her_cast, _quest_wanted_names)
+                    identify_payoff, weaker_than_her_cast, _quest_wanted_names,
+                    disease_names)
 log = logging.getLogger(__name__)
 
 
@@ -11640,9 +11642,11 @@ class FarmCircuitTask(BotTask):
         self._combat_cleared_after = (self._failure_epoch -
                                       ROUTE_DEATH_VERDICT_WAIT_SECONDS)
         self._verdict_hold = False
-        # When the current run of escaped route failures began and the last
-        # was escaped (_recover_failed_navigation).
+        # The current run of escaped route failures
+        # (_recover_failed_navigation): when it began (or she was last
+        # attacked), the navigation it escapes for, and the last escape.
         self._failure_escape_since = 0.0
+        self._failure_escape_navigation: NavigateTask | None = None
         self._failure_escape_at = float("-inf")
         self._tier_progress_exp = 0
         # The live-XP window on the current spot (_observe_underperforming_spot):
@@ -12698,27 +12702,61 @@ class FarmCircuitTask(BotTask):
         elif previous is not None and previous[2]:
             recorder("farm-spot-encounter-clear", f"{spot.get('name', '?')}")
 
-    # A failed route is escaped (_recover_failed_navigation) while a hostile
-    # acts on her; for hostiles only in view this long at most. Escapes
-    # further apart than ROUTE_FAILURE_ESCAPE_GAP_SECONDS (the route went
-    # on in between) start the count again.
+    # A failed route is escaped (_recover_failed_navigation) while a
+    # creature attacks her; with none attacking, the first failure this
+    # long after the last attack, or after the escapes began, ends it.
+    # Escapes further apart than ROUTE_FAILURE_ESCAPE_GAP_SECONDS start the
+    # count again: a failure that long after the last is taken as a new one
+    # (a slow plan postpones the limit, it does not lift it).
     ROUTE_FAILURE_ESCAPE_SECONDS = 30.0
     ROUTE_FAILURE_ESCAPE_GAP_SECONDS = 10.0
+    ATTACK_WINDOW_SECONDS = 15.0
+
+    @classmethod
+    def _attacked_recently(cls, client: AtrinikClient) -> bool:
+        """Whether a server line in the last ATTACK_WINDOW_SECONDS shows a
+        creature acting on her: a hit, a miss, or her block, dodge or
+        parry. Her own damage over time is no attacker (a poisoning pulse,
+        terrain.DAMAGE_OVER_TIME, or a disease's symptom, which the server
+        names after the disease, tasks.disease_names), and a chat line is
+        anyone's typing (self_improvement.from_server)."""
+        cutoff = time.time() - cls.ATTACK_WINDOW_SECONDS
+        ignored: frozenset[str] | None = None
+        for entry in reversed(getattr(client.state, "messages", ())):
+            if float(entry[0]) < cutoff:
+                break
+            if not self_improvement.from_server(entry):
+                continue
+            text = str(entry[-1]).strip()
+            hit = self_improvement.parse_hit(text)
+            if hit is not None:
+                if ignored is None:
+                    ignored = DAMAGE_OVER_TIME | disease_names()
+                if plain(hit[0]) not in ignored:
+                    return True
+                continue
+            folded = text.casefold()
+            if " misses you" in folded or folded.startswith(
+                    ("you block ", "you dodge ", "you parry ")):
+                return True
+        return False
 
     async def _recover_failed_navigation(
             self, client: AtrinikClient, farm: FarmTask) -> bool:
         """Keep escaping a live threat instead of dropping to idle safety.
 
-        Hostiles only in view, with none in contact for the last 15
-        seconds, are escaped for ROUTE_FAILURE_ESCAPE_SECONDS at most; the
-        failure is then handled as it is with no threat about
-        (navigation-route-failure-escape-ended): an analyzer pick is
+        With no creature attacking her (_attacked_recently), the escape
+        ends at the first failure ROUTE_FAILURE_ESCAPE_SECONDS after the
+        last attack, or after this navigation's escapes began
+        (navigation-route-failure-escape-ended). The failure is then
+        handled as it is with no threat about: an analyzer pick is
         quarantined as unreachable and another chosen
-        (_exclude_unreachable_leg). Live, on 2026-12-11, three orcs stood
-        in view in the Underground City and never came; every plan to the
-        Muddy Pit failed, each failure was escaped here with one more step
-        between the same two squares, and she earned nothing for an hour
-        until the operator restarted her."""
+        (_exclude_unreachable_leg), or, when none can be chosen now, the
+        circuit fails into autoplay's retry. Live, on 2026-12-11, three
+        orcs stood in view in the Underground City and never came; every
+        plan to the Muddy Pit failed, each failure was escaped here with
+        one more step between the same two squares, and she earned
+        nothing for an hour until the operator restarted her."""
         assert self.child is not None
         navigation = self.child.navigation
         if navigation.status != TaskStatus.FAILED:
@@ -12729,21 +12767,26 @@ class FarmCircuitTask(BotTask):
              x, y, obj)
             for x, y, obj in m.targets(friendly=False)
         ]
-        contact = recent_hostile_contact(client, seconds=15.0)
-        if not threats and not contact:
+        if not threats and not recent_hostile_contact(client, seconds=15.0):
             return False
+        attacked = self._attacked_recently(client)
         now = time.monotonic()
-        if (now - self._failure_escape_at >
+        # Counted from the last attack, per navigation (a new leg's walk
+        # starts its own), and anew after a gap.
+        if (attacked or navigation is not self._failure_escape_navigation or
+                now - self._failure_escape_at >
                 self.ROUTE_FAILURE_ESCAPE_GAP_SECONDS):
             self._failure_escape_since = now
+        self._failure_escape_navigation = navigation
         self._failure_escape_at = now
         escaped = now - self._failure_escape_since
         recorder = getattr(client, "record_action", None)
-        if not contact and escaped >= self.ROUTE_FAILURE_ESCAPE_SECONDS:
+        if not attacked and escaped >= self.ROUTE_FAILURE_ESCAPE_SECONDS:
             # The next failure starts a count of its own.
             self._failure_escape_at = float("-inf")
             detail = (f"{navigation.error}: escaped {int(escaped)} s with "
-                      f"{len(threats)} hostile(s) in view and none in contact")
+                      f"{len(threats)} hostile(s) in view and none "
+                      "attacking her")
             log.warning("route failure escape ended: %s", detail)
             if recorder is not None:
                 recorder("navigation-route-failure-escape-ended", detail)

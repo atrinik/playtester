@@ -1247,15 +1247,18 @@ next-ranked spot, after:
 - ten minutes there without any character XP;
 - a route there that the world graph cannot plan.
 
-A route that fails while hostiles are in view is escaped instead, a step
-away at a time, and planned again (`navigation-route-failure-escape`). For
-hostiles that only stand in view, with none hitting her for 15 seconds,
-that lasts 30 seconds at most. After that the failure stands
-(`navigation-route-failure-escape-ended`) and the spot is quarantined as
-unreachable, as it would be with no hostile about. Live, on 2026-12-11,
-three orcs stood in view in the Underground City and never came. Every
-plan to the Muddy Pit failed, and she stepped between the same two squares
-for an hour.
+A route that fails while hostiles are in view, or while something is
+attacking her, is escaped instead, a step away at a time, and planned again
+(`navigation-route-failure-escape`). An attack is a creature's hit or miss,
+or her block, dodge or parry, in the last 15 seconds. Her own poison, a
+disease's symptoms and chat lines are not attacks. With no attack, the
+escape ends at the first failure 30 seconds after the last attack or after
+the escapes began (`navigation-route-failure-escape-ended`). The failure
+then stands, as it would with no hostile about: the spot is quarantined as
+unreachable and another chosen, or, if none can be chosen yet, the circuit
+ends into autoplay's retry. Live, on 2026-12-11, three orcs stood in view
+in the Underground City and never came. Every plan to the Muddy Pit
+failed, and she stepped between the same two squares for an hour.
 
 Autoplay also watches each farm circuit as a whole. After twenty minutes in
 which nothing changes (no XP, HP, SP or map change, and no step more than
