@@ -3088,19 +3088,27 @@ objective's own map.
   safety has had its say she turns combat off and clears the target, and
   that tick ends there, since a clear sent after them in the same server
   tick would drop them (`socket_server_command_queue_reset`).
-- **Safety is unchanged.** Heals, the flee line and its attacker count,
-  out-healed retreats, emergency recall, the critical escape, retreat
-  steps and the walk's held-fire halos still count passers-by.
+- **Safety is unchanged.** Heals, the flee line and its attacker count
+  (on a neutral farm too), out-healed retreats, emergency recall, retreat
+  steps and the walk's held-fire halos still count passers-by. So does the
+  critical escape: under way, a passer-by's hits make her cornered as any
+  attacker's do, and with no step to take she fights whoever is beside
+  her. A pack split's cornered probe steps from passers-by too, though it
+  fights only one of the pack.
 - **One in her way is fought.** It is in her way when it stands on one of
   the next `PASSER_WAY_SQUARES` (2) squares of her path and no path goes
-  round the passers-by in view (`passer_in_way`). Her path is, on a walk,
-  the local path to where her route leaves the map (`_way_out`: the next
-  route edge's square, or her destination square on the destination
-  map); on the farm, while she is engaged with nothing, the path to her
-  next patrol square. A learned blocked square that a passer-by stands
-  on counts as the passer-by, not the map. She fights that one on any
-  map, held fire or not, hit or not (`navigation-passer-in-way`,
-  `passer-in-way`), and it stays her fight while she is committed to it.
+  round the passers-by within those 2 tiles of her (`passer_in_way`); one
+  farther along a corridor is judged once she nears it. Her path is, on a
+  walk, the local path to where her route leaves the map (`_way_out`: the
+  next route edge's square, or her destination square on the destination
+  map), round learned fixtures and live occupants as her own plan goes;
+  on the farm, her patrol step's path to the square it is taking her to
+  (after its storm and hold rules), round its learned squares: there she
+  engages the one in her way and fights it from the next tick. A learned
+  blocked square that a passer-by stands on counts as the passer-by, not
+  the map. She fights that one on any map, held fire or not, hit or not
+  (`navigation-passer-in-way`, `passer-in-way`), and it stays her fight
+  while she is committed to it, across the walk's hand-over to the farm.
 - **With her weapon when her spell cannot hurt it.** When her spell
   cannot hurt the passer-by in her way (`cone_useless`: the content makes
   it immune to her cone's element, or her casts at it did nothing) and
@@ -3115,15 +3123,23 @@ objective's own map.
 - **Packs keep today's handling.** `OUTCLASSED_PACK` (3) or more
   outclassed creatures within 4 tiles leave none outclassed, so none is
   a passer-by and the pack rules apply as before.
-- **No route, no passers-by.** A walk whose navigation failed (no route
-  at all) has none: its last resort stands.
+- **Nothing under way, no passers-by.** A walk whose navigation failed (no
+  route at all), the farm circuit's escape from a failed route
+  (`_recover_failed_navigation`) and the recovery phase's defence (hit
+  with nothing under way) have none: every attacker is fought as before
+  (`_defend_while_navigating(passers=False)`).
 
 Regression tests: `test_a_golem_on_her_way_to_torathog_is_left_alone`,
 `test_a_golem_in_her_way_is_fought_with_her_sword`,
 `test_her_target_far_below_her_is_still_fought`,
+`test_a_passer_by_still_counts_for_her_safety`,
 `test_three_golems_near_her_are_a_pack_as_before` (the farm), and
 `test_a_passer_by_off_her_way_is_walked_past`,
 `test_a_passer_by_in_her_way_is_fought_unhit`,
+`test_a_passer_by_selected_by_its_hit_turns_combat_off`,
+`test_a_passer_by_beside_a_pack_never_holds_her_split`,
+`test_a_critical_escape_with_no_step_fights_a_passer_by`,
+`test_a_defence_with_nothing_under_way_fights_a_passer_by`,
 `test_three_passers_by_near_her_are_a_pack_as_before` (the walk).
 
 Accepted limits: "in her way" looks two squares along her path, so she
@@ -3134,7 +3150,13 @@ round occupied squares, as before); whether her spell can hurt a
 creature is known only for cone elements and cone casts, so a
 single-target caster casts at one in her way; a cone she casts at a
 target still burns a passer-by inside it (a pack cast never wakes one,
-as for any bystander).
+as for any bystander); a passer-by that keeps hitting her while she
+holds still on the farm keeps her in contact, so she takes no rest and
+the circuit starts no errand until it gives up or she moves on; and her
+own target counts toward `OUTCLASSED_PACK` as before, so Torathog and the
+two stone giant captains beside his spawn ((12, 17), (13, 22)), all
+within 4 tiles of her, are a pack, as are three of the exit room's four
+lava golems.
 
 ## Retreat tactics (2026-11-25)
 

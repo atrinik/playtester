@@ -358,8 +358,9 @@ def passer_in_way(path_to: Callable[[frozenset], Sequence[tuple[int, int]]],
     ``path_to(excluded)`` is her path from ``start`` (its first square) to
     where she is going, around the squares in ``excluded`` ([] when there
     is none). One is in her way when it stands on one of the next
-    PASSER_WAY_SQUARES squares of that path and no path goes around every
-    passer-by in view; of several, the first along the path.
+    PASSER_WAY_SQUARES squares of that path and no path goes around the
+    passers-by that near her; of several, the first along the path. One
+    farther off (in a chokepoint ahead, say) is judged once she nears it.
     """
     near = {target_id: square for target_id, square in squares.items()
             if max(abs(square[0] - start[0]),
@@ -369,7 +370,7 @@ def passer_in_way(path_to: Callable[[frozenset], Sequence[tuple[int, int]]],
     ahead = list(path_to(frozenset()))[1:1 + PASSER_WAY_SQUARES]
     in_way = sorted((ahead.index(square), target_id)
                     for target_id, square in near.items() if square in ahead)
-    if not in_way or path_to(frozenset(squares.values())):
+    if not in_way or path_to(frozenset(near.values())):
         return None
     return in_way[0][1]
 
@@ -10443,33 +10444,18 @@ class FarmTask(BotTask):
             max(abs(world_x - spawn_x), abs(world_y - spawn_y)) <= 1
             for spawn_x, spawn_y, named in self.priority_spawns)
 
-    def _patrol_goal(self, client: AtrinikClient) -> tuple[int, int] | None:
-        """The patrol square she is walking to on the farm map, or None
-        (no patrol, off the map, or holding on its only square)."""
-        m = client.state.map
-        if (not self.patrol or self.map_node is None or
-                self.map_node.path != m.path):
-            return None
-        here = (m.world_x, m.world_y)
-        goal = tuple(self.patrol[self._patrol_index % len(self.patrol)])
-        if goal == here:
-            goal = tuple(self.patrol[
-                (self._patrol_index + 1) % len(self.patrol)])
-        return None if goal == here else (int(goal[0]), int(goal[1]))
-
     def passers_by(self, client: AtrinikClient, threats
                    ) -> tuple[set[int], tuple | None]:
         """The passers-by among ``threats`` (distance, view x, view y,
-        object) and the one in her way (COMBAT.md, "Passers-by on the
-        way"): ids, then that threat or None.
+        object) and the one in her way she is fighting (COMBAT.md,
+        "Passers-by on the way"): ids, then that threat or None.
 
         A passer-by is outclassed (outclassed_ids, the walk's
         _outclassed_ids: OUTCLASSED_PACK or more within 4 tiles leave none)
         and not one she is here for (hunts). She leaves it alone, unless it
-        stands in her way: with nothing engaged, on the next
-        PASSER_WAY_SQUARES squares of her patrol path with no way around
-        the passers-by (passer_in_way). That one she fights, and it stays
-        her fight while she is engaged with it.
+        stands in her way (passer_in_patrol_way, judged by her patrol
+        step): that one she fights, and it stays her fight while she is
+        engaged with it (engage_blocker).
         """
         if self.outclassed_ids is None or not threats:
             return set(), None
@@ -10477,41 +10463,33 @@ class FarmTask(BotTask):
         candidates = [entry for entry in threats
                       if entry[3].target_id in outclassed and
                       not self.hunts(client, entry[1], entry[2], entry[3])]
-        if not candidates:
-            return set(), None
         engaged_id = self._engaged_target[0] if self._engaged_target else 0
         blocker = next((entry for entry in candidates
                         if engaged_id == self._passer_blocker_id and
                         entry[3].target_id == engaged_id), None)
-        goal = (self._patrol_goal(client)
-                if blocker is None and not engaged_id else None)
-        if goal is not None:
-            m = client.state.map
-            cx, cy = m.width // 2, m.height // 2
-            here = (m.world_x, m.world_y)
-            squares = {entry[3].target_id: (m.world_x + entry[1] - cx,
-                                            m.world_y + entry[2] - cy)
-                       for entry in candidates}
-            # A learned blocked square a passer-by stands on is that
-            # passer-by, not the map: it must not hide her way.
-            learned = ({(x, y) for path, x, y in self._patrol_blocked
-                        if path == m.path} |
-                       self.pull_avoidance.get(goal, set())
-                       ) - set(squares.values())
-            in_way = passer_in_way(
-                lambda held: self.patrol_path(here, goal, learned, held=held),
-                here, squares)
-            blocker = next((entry for entry in candidates
-                            if entry[3].target_id == in_way), None)
-            if blocker is not None and in_way != self._passer_blocker_id:
-                self._passer_blocker_id = in_way
-                recorder = getattr(client, "record_action", None)
-                if recorder is not None:
-                    recorder("passer-in-way",
-                             f"target={in_way} goal={goal[0]},{goal[1]}")
         passers = {entry[3].target_id for entry in candidates
                    if entry is not blocker}
         return passers, blocker
+
+    def passer_in_patrol_way(self, client: AtrinikClient,
+                             here: tuple[int, int], goal: tuple[int, int],
+                             learned: set[tuple[int, int]],
+                             passer_entries: dict[int, tuple]
+                             ) -> tuple | None:
+        """The passer-by in her way to the patrol square ``goal``
+        (passer_in_way, around ``learned`` squares and the map's occupied
+        ones), or None. A learned square a passer-by stands on is that
+        passer-by, not the map: it must not hide her way."""
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        squares = {target_id: (m.world_x + entry[1] - cx,
+                               m.world_y + entry[2] - cy)
+                   for target_id, entry in passer_entries.items()}
+        base = set(learned) - set(squares.values())
+        in_way = passer_in_way(
+            lambda held: self.patrol_path(here, goal, base, held=held),
+            here, squares)
+        return passer_entries.get(in_way) if in_way is not None else None
 
     def release_passers(self, client: AtrinikClient,
                         passers: set[int]) -> None:
@@ -10548,6 +10526,9 @@ class FarmTask(BotTask):
         melee rules, as for a target her spell has no shot at
         (no_shot_melee): for this engagement only, spells-only or not."""
         self.remember_engagement(client, x, y, obj.target_id)
+        # Her fight while she is engaged with it (passers_by), whichever
+        # layer found it in her way.
+        self._passer_blocker_id = obj.target_id
         if (self._no_shot_melee_id == obj.target_id or
                 self.combat_spell_item(client) is None or
                 not self.cone_useless(client, obj) or
@@ -10762,9 +10743,11 @@ class FarmTask(BotTask):
                 client, initial_threats, passers, 10.0)
             initial_threats = [entry for entry in initial_threats
                                if entry[3].target_id not in passers]
+        passer_entries = {entry[3].target_id: entry for entry in safety_threats
+                          if entry[3].target_id in passers}
         passer_squares = frozenset(
             (m.world_x + entry[1] - cx, m.world_y + entry[2] - cy)
-            for entry in safety_threats if entry[3].target_id in passers)
+            for entry in passer_entries.values())
         proven_attackers = recent_hostile_attackers(client)
         self.note_trail(client)
 
@@ -10787,9 +10770,11 @@ class FarmTask(BotTask):
                 if _same_semantic_identity(name, semantic)
             ]
             if matched:
+                # Every hostile in view, passers-by too: who is active
+                # feeds the safety counts as before (safety_threats).
                 engaged_semantic = next((
                     map_object_semantic(client, candidate[3]).casefold()
-                    for candidate in initial_threats
+                    for candidate in safety_threats
                     if candidate[3].target_id == current_engaged), "")
                 if engaged_semantic and any(
                         _same_semantic_identity(name, engaged_semantic)
@@ -10805,7 +10790,7 @@ class FarmTask(BotTask):
                     # bystander. Select one representative per ambiguous name;
                     # differently named adds still become separate threats.
                     candidates = [
-                        candidate for candidate in initial_threats
+                        candidate for candidate in safety_threats
                         if any(_same_semantic_identity(
                             name, map_object_semantic(
                                 client, candidate[3]).casefold())
@@ -11227,9 +11212,6 @@ class FarmTask(BotTask):
                        if entry[3].target_id not in pulled_aside_ids and
                        not self.out_of_league_idle(
                            client, entry[3], hostile_contact)]
-        if blocker is not None and caster is None and engaged is None:
-            # A passer-by in her way (passers_by): fought before she goes on.
-            targets = [blocker]
         unprepared = (engaged is None and
                       self._unprepared_hold.active(client, self.safety))
         if not unprepared:
@@ -11466,8 +11448,24 @@ class FarmTask(BotTask):
                 learned = ({(x, y) for path, x, y in self._patrol_blocked
                             if path == client.state.map.path} |
                            self.pull_avoidance.get((world_x, world_y), set()))
+                in_way = (self.passer_in_patrol_way(
+                    client, here, (world_x, world_y), learned, passer_entries)
+                    if passer_entries else None)
+                if in_way is not None:
+                    # A passer-by in her way: she engages it, and fights it
+                    # from the next tick (passers_by keeps it her fight).
+                    _, x, y, obj = in_way
+                    if obj.target_id != self._passer_blocker_id:
+                        recorder = getattr(client, "record_action", None)
+                        if recorder is not None:
+                            recorder("passer-in-way",
+                                     f"target={obj.target_id} "
+                                     f"goal={world_x},{world_y}")
+                    self.engage_blocker(client, x, y, obj)
+                    self._last_action = time.monotonic()
+                    return
                 # Around passers-by where a way goes round them; else on
-                # towards them, and one in her way is fought (passers_by).
+                # towards them: one in her way is fought (above).
                 direction = ((passer_squares and self.patrol_step_direction(
                     here, (world_x, world_y), learned,
                     held=passer_squares)) or
