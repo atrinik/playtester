@@ -1565,7 +1565,8 @@ savebed is the shorter, she recalls home first and walks from there.
 
 - **Which trips.** Each maintenance trip the circuit starts as a walk
   (`RECALL_FIRST_SERVICES`, the walk to bind a bed nearer the farm
-  excepted; the upgrade shopping sweep and capability uses are no walks)
+  excepted; the upgrade shopping sweep, capability uses and the ship key
+  task are no walks)
   is considered once, on its first tick under way (`_arm_recall_first`,
   `recall_first_walk`). Recovery's trips run through the same path, but
   they start at her savebed, so there is nothing to compare.
@@ -1593,9 +1594,8 @@ savebed is the shorter, she recalls home first and walks from there.
   strict trip refused from the farm (ROUTING 1.13) may plan from town.
   The verdict is recorded as `recall-first` with both walks, and kept
   `RECALL_FIRST_VERDICT_SECONDS` (30 min) for the same start, trip
-  (destination, strictness, hazard fallback, essential kind), depletion
-  state and savebed: her circuit goes to the same services from the same
-  farm.
+  (destination, strictness, hazard fallback), depletion state and
+  savebed: her circuit goes to the same services from the same farm.
 - **The recall.** It is the trip home's own (above): out of combat, held
   where she stands, the emergency recall's machinery. When the rod can't
   fire yet (a fight just ended, a threat near her), the trip waits up to

@@ -10273,9 +10273,10 @@ class FarmTask(BotTask):
 
     def _abandon_recall_home(self, client: AtrinikClient, reason: str) -> None:
         """The emergency recall's own bookkeeping ended or replaced the
-        trip home's recall: it is no trip home any more (recorded as
-        recall-home-dropped), so an emergency recall it starts counts as
-        one, and the trip's own timeout never clears its guard."""
+        trip home's recall: it is no trip home any more (recorded as its
+        RECALL_RECORDS drop, recall-home-dropped or errand-recall-dropped),
+        so an emergency recall it starts counts as one, and the trip's own
+        timeout never clears its guard."""
         if not self._home_recall_at:
             return
         self._home_recall_at = 0.0
@@ -10385,9 +10386,10 @@ class FarmTask(BotTask):
 
         "busy" while it is readied, fired, answered or in flight: the
         caller holds her where she is (recall_pending_step first).
-        "home" once it has landed her at her savebed (recorded as
-        recall-home). "walk" once none is under way any more: refused or
-        unanswered (_drop_recall, recall-home-dropped), not landed within
+        "home" once it has landed her at her savebed (recorded as its
+        action, recall-home or errand-recall). "walk" once none is under
+        way any more, recorded as that action's RECALL_RECORDS drop:
+        refused or unanswered (_drop_recall), not landed within
         RECALL_IN_FLIGHT_SECONDS of building (fizzled: the server tells
         the force, not her) or within RECALL_HOME_TIMEOUT_SECONDS in all.
         """

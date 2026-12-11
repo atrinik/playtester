@@ -93,7 +93,8 @@ from .terrain import (DAMAGE_OVER_TIME, features as terrain_features,
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
                     reads_scrolls, sellable_valuables, dead_weight_consumables,
                     identify_payoff, weaker_than_her_cast, _quest_wanted_names,
-                    own_force_names, HOME_WALK, RECALL_ERRAND)
+                    own_force_names, HOME_WALK, RECALL_ERRAND,
+                    RECALL_ERRAND_DROPPED)
 log = logging.getLogger(__name__)
 
 
@@ -8123,7 +8124,7 @@ class NavigateThenTask(BotTask):
         if time.monotonic() - self._recall_first_since > RECALL_FIRST_WAIT_SECONDS:
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
-                recorder("errand-recall-dropped",
+                recorder(RECALL_ERRAND_DROPPED,
                          f"to {self.navigation.destination}: {why}")
             self._settle_recall_first()
             return False
@@ -8138,6 +8139,8 @@ class NavigateThenTask(BotTask):
             await client.clear_actions()
             navigation._issued_goal = None
             navigation._issued_click = None
+        # The hold is no stall (as NavigateTask._replan's wait for a plan).
+        navigation._last_progress = time.monotonic()
 
     def _settle_recall_first(self) -> None:
         """No recall first any more: the trip walks from wherever she now
@@ -8145,17 +8148,19 @@ class NavigateThenTask(BotTask):
         or step the trip had is dropped too, so it plans from here."""
         if self._recall_first_plans is not None:
             self._recall_first_plans.forget("recall-first")
-        busy = self._recall_first_stage == "busy"
+        stage = self._recall_first_stage
         self.recall_first = None
         self._recall_first_stage = ""
         self._recall_first_plans = None
-        if busy:
-            navigation = self.navigation
+        navigation = self.navigation
+        if stage:
+            # Holding was no stall: her progress counts from now.
+            navigation._last_progress = time.monotonic()
+        if stage == "busy":
             navigation._drop_plan()
             navigation.route = []
             navigation._issued_goal = None
             navigation._issued_click = None
-            navigation._last_progress = time.monotonic()
 
     def _recall_first_verdict(self, client: AtrinikClient,
                               origin: tuple[str, tuple[int, int]]
@@ -8174,7 +8179,7 @@ class NavigateThenTask(BotTask):
         navigation = self.navigation
         key = (navigation._plan_key(client), navigation.destination,
                navigation.destination_xy, origin, navigation.strict_safety,
-               navigation.allow_ranged_hazard_fallback, navigation.essential,
+               navigation.allow_ranged_hazard_fallback,
                pack_fragile(client.state))
         verdicts = recall_first_verdicts(client)
         now = time.time()

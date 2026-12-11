@@ -29392,6 +29392,72 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIsNone(trip.recall_first)
         self.assertEqual(applied, [])
 
+    def test_kept_verdicts_hold_like_fresh_ones_and_dropped_trips_cancel(self):
+        import concurrent.futures
+        import gc
+
+        client, _ = self.client()
+        rod, applied, fired = self.rod_trip(client)
+        with patch("atrinik_bot.navigation._recall_first_costs",
+                   return_value=(100.0, 90.0)) as costs:
+            circuit, trip = self.town_trip(client)
+            asyncio.run(circuit._tick_running_service(client))
+            # A hold that ends in a walk was no stall: her progress counts
+            # from its end (the path it stopped is sent afresh).
+            held = self.town_trip(client)[1]
+            held._recall_first_stage = "compare"
+            held.navigation._last_progress = 0.0
+            held._settle_recall_first()
+            self.assertGreater(held.navigation._last_progress, 0.0)
+            # Another trip with another hazard fallback, or while depleted,
+            # is compared afresh.
+            circuit._banking = circuit._new_bank_deposit(client)
+            circuit._banking.navigation.allow_ranged_hazard_fallback = (
+                not trip.navigation.allow_ranged_hazard_fallback)
+            asyncio.run(circuit._tick_running_service(client))
+            self.assertEqual(costs.call_count, 2)
+            client.state.depletion_points = 92
+            client.state.depletion_points_known = True
+            client.state.place_item(Item(
+                502, item_type=c.TYPE_FORCE, quality=0, name="depletion"),
+                client.state.player_tag)
+            circuit._banking = circuit._new_bank_deposit(client)
+            asyncio.run(circuit._tick_running_service(client))
+            self.assertEqual(costs.call_count, 3)
+        # A kept verdict to recall stops a path the trip had sent, as a
+        # fresh one does, while the rod waits (a fight just ended).
+        client, _ = self.client()
+        rod, applied, fired = self.rod_trip(client)
+        with patch("atrinik_bot.navigation._recall_first_costs",
+                   return_value=(900.0, 40.0)) as costs:
+            circuit, trip = self.town_trip(client)
+            client.state.add_message(
+                2, "ff0000", "evil treant hit you for 4 (-4) impact damage.")
+            asyncio.run(circuit._tick_running_service(client))
+            circuit._banking = circuit._new_bank_deposit(client)
+            circuit._banking.navigation._issued_goal = (self.TREES, 1, 1)
+            asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(costs.call_count, 1)
+        self.assertEqual(circuit._banking._recall_first_stage, "recall")
+        self.assertIsNone(circuit._banking.navigation._issued_goal)
+        self.assertEqual(applied, [])
+        # A trip dropped with its comparison under way cancels it.
+        jobs = []
+
+        def submit(fn, /, *args, priority=None, **kwargs):
+            jobs.append(concurrent.futures.Future())
+            return jobs[-1]
+
+        client, _ = self.client()
+        rod, applied, fired = self.rod_trip(client)
+        circuit, trip = self.town_trip(client)
+        with patch("atrinik_bot.planner.submit", submit):
+            asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(trip._recall_first_stage, "compare")
+        circuit._banking = trip = None
+        gc.collect()
+        self.assertTrue(jobs[-1].cancelled())
+
     def test_no_recall_first_for_urgent_trips_or_unknown_apartment_exits(self):
         client, _ = self.client()
         rod, applied, fired = self.rod_trip(client)
