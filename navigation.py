@@ -7751,6 +7751,9 @@ class NavigateThenTask(BotTask):
             if getattr(self.navigation, "_voyage", None) is not None:
                 # Mid-conversation with a ship's captain: the voyage goes
                 # on, and the rod is asked again once she is off it.
+                if self._home_trip is not None:
+                    self._home_trip = (self._home_trip[0], "on a voyage",
+                                       self._home_trip[2])
                 return False
             self._recall_home_next_try = now + self.RECALL_HOME_RETRY_SECONDS
             why = await farm.start_recall_home(
@@ -7813,14 +7816,23 @@ class NavigateThenTask(BotTask):
         if self._home_trip is not None and self.status == TaskStatus.COMPLETE:
             # A trip home walked, counted against those a recall made. Home
             # by a death (a respawn at her savebed) or by an emergency
-            # recall (recovery's guard fires one on the way) is no walk.
+            # recall (recovery's guard fires one on the way, or one still in
+            # flight as the walk began) is no walk. Rarely, a real walk after
+            # an emergency recall that fizzled is left uncounted too.
             origin, why, began = self._home_trip
             self._home_trip = None
-            carried = any(
-                isinstance(record, dict) and
-                record.get("action") in ("death", "emergency-recall") and
-                float(record.get("time", 0.0) or 0.0) >= began
-                for record in getattr(client, "decision_history", ()))
+            flight = FarmTask.RECALL_IN_FLIGHT_SECONDS
+
+            def carried_by(record) -> bool:
+                if not isinstance(record, dict):
+                    return False
+                at = float(record.get("time", 0.0) or 0.0)
+                action = record.get("action")
+                return (action == "death" and at >= began or
+                        action == "emergency-recall" and at >= began - flight)
+
+            carried = any(carried_by(record)
+                          for record in getattr(client, "decision_history", ()))
             recorder = getattr(client, "record_action", None)
             if recorder is not None and not carried:
                 recorder(HOME_WALK, f"from {origin} to "

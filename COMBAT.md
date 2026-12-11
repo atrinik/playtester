@@ -1535,8 +1535,9 @@ substantially". The decision was: "Rod only, wands for emergencies".
   arrives (`home-walk`), with why no recall took her: the last thing that
   stopped it, or "the recall failed". Any of these counts for nothing:
   - a walk that fails;
-  - home by a death (a respawn at the bed) or by an emergency recall on
-    the way;
+  - home by a death (a respawn at the bed), or by an emergency recall on
+    the way or still in flight as the walk began. Rarely, a real walk
+    after an emergency recall that fizzled goes uncounted too;
   - a few squares back to the bed on its own map.
 
   `home_trips_total{how}` counts `recall` against `walk`, so the

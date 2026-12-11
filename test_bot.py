@@ -28503,7 +28503,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(walk._recall_home_busy)
         return walk, fired
 
-    def test_the_hold_for_a_recall_home_heals_retreats_or_defends(self):
+    def test_the_hold_for_a_recall_home_retreats_or_defends_under_contact(self):
         # As recovery's own hold (RecoveryTask._defend): the force lands
         # however she moves or is hit.
         client, _ = self.client()
@@ -28561,6 +28561,27 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertNotEqual(self.moves, [])
         self.assertEqual(fired, [(0, 0)])
 
+    def test_no_recall_home_mid_way_through_a_voyage_dialogue(self):
+        from .navigation import farm_home_walk
+
+        client, _ = self.client()
+        rod, applied, fired = self.rod_trip(client)
+        self.place(client, self.SHOP)
+        walk = farm_home_walk(built_graph(), client, self.HOME)
+        client.recall_device_retry_at = {76: time.monotonic() + 20.0}
+        asyncio.run(walk.tick(client))
+        # Talking to a ship's captain: no rod, whatever else allows it.
+        client.recall_device_retry_at.clear()
+        walk.navigation._voyage = object()
+        walk._recall_home_next_try = 0.0
+        asyncio.run(walk._tick_recall_home(client))
+        self.assertEqual(applied, [])
+        self.assertEqual(walk._home_trip[1], "on a voyage")
+        # Off it, the rod is asked at once: no retry was used up.
+        walk.navigation._voyage = None
+        asyncio.run(walk._tick_recall_home(client))
+        self.assertEqual(applied, [76])
+
     def test_a_recall_home_on_the_way_drops_the_walks_plan(self):
         from .navigation import farm_home_walk
         from .tasks import HOME_WALK, RECALL_HOME
@@ -28603,6 +28624,16 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             asyncio.run(walk.tick(client))
         self.assertEqual(walk.status, TaskStatus.COMPLETE)
         self.assertNotIn(HOME_WALK, self.actions(client))
+        # Nor one still in flight as the walk began (decided 10 s before).
+        walk = farm_home_walk(built_graph(), client, self.HOME)
+        self.place(client, self.SHOP)
+        asyncio.run(walk.tick(client))
+        client.decision_history[-1]["time"] = walk._home_trip[2] - 10.0
+        self.place(client, self.HOME)
+        for _ in range(3):
+            asyncio.run(walk.tick(client))
+        self.assertEqual(walk.status, TaskStatus.COMPLETE)
+        self.assertNotIn(HOME_WALK, self.actions(client))
 
     def test_recovery_carries_the_rod_to_its_ordinary_walk_before_any_rest(self):
         from .tasks import HOME_WALK, RECALL_HOME
@@ -28630,7 +28661,9 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIs(walk.recall_home, recovery.guard)
         self.assertEqual(walk._home_trip[1], "magic is blocked here")
         self.assertEqual(applied, [])
-        # A rest before a hazard crossing would hold her: the rod goes first.
+        # A rest before a hazard crossing would hold her (not yet rested):
+        # the rod goes first.
+        client.state.stats["hp"] = 100
         recovery._hazard_rest_until = now[0] + recovery.HAZARD_REST_SECONDS
         walk._recall_home_next_try = 0.0
         asyncio.run(recovery.tick(client))
