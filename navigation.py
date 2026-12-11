@@ -79,7 +79,7 @@ from .tasks import (ApartmentUpgradeTask, BankBalanceTask, BankTask, BindSavebed
                     CorpseLootHost, corpse_looter,
                     corpse_tile_standable, movement_ack_timeout,
                     healing_outpaced, recent_hostile_attackers,
-                    recent_hostile_contact,
+                    recent_hostile_contact, passer_contact, passer_in_way,
                     retreat_mobility, unresolved_hostile_contact,
                     combat_allowed, heal_waiting, out_of_heals_and_recall,
                     UnpreparedHold, empty_recall_wand,
@@ -5572,10 +5572,12 @@ class NavigateThenTask(BotTask):
     # Ticks further apart than this restart the no-step count.
     NO_STEP_TICK_GAP_SECONDS = 5.0
     # A hostile whose authored level is more than this many levels below
-    # hers does not count toward a pack (_outclassed_ids): she still fights
-    # it, but two of them do not make her split and retreat.
+    # hers does not count toward a pack (_outclassed_ids), and one she is
+    # not here for is a passer-by she leaves alone unless it is in her way
+    # (_passers_by; COMBAT.md, "Passers-by on the way").
     OUTCLASSED_LEVEL_GAP = 10
-    # This many outclassed creatures within 4 tiles count as a pack again.
+    # This many outclassed creatures within 4 tiles count as a pack again:
+    # none is outclassed, nor a passer-by.
     OUTCLASSED_PACK = 3
     # A cornered pack split that holds (nothing beside her, nothing hitting
     # her, no step that gains distance) fights the nearest after this long.
@@ -5641,6 +5643,9 @@ class NavigateThenTask(BotTask):
             if node is not None:
                 task.map_bounds = (node.width, node.height)
                 task.map_node = node
+            # Its passers-by (FarmTask.passers_by) by this graph's levels.
+            task.outclassed_ids = functools.partial(
+                type(self).outclassed_in, graph=graph)
         self.combat_approach = combat_approach
         if isinstance(task, FarmTask):
             # On an optional trip the walk skirts the aggressive spawns of
@@ -5757,10 +5762,14 @@ class NavigateThenTask(BotTask):
         # Whether the last tick was under contact after a farm retreat's
         # seam step (_seam_retreat_contact): it holds while contact lasts.
         self._seam_contact = False
+        # The last passer-by found in her way (_passers_by): it stays her
+        # fight while she is committed to it.
+        self._passer_blocker_id = 0
 
     async def start(self, client: AtrinikClient) -> None:
         await super().start(client)
         # A new walk starts no escape, lead-away or stand of an earlier one.
+        self._passer_blocker_id = 0
         self._escaping = False
         self._lead = None
         self._stand_since = 0.0
@@ -6418,7 +6427,15 @@ class NavigateThenTask(BotTask):
                    for attacker in attackers)
 
     def _outclassed_ids(self, client: AtrinikClient, threats) -> set[int]:
-        """Threats far below her level, which count toward no pack.
+        """Threats far below her level (outclassed_in): they count toward
+        no pack, and one she is not here for is a passer-by
+        (_passers_by)."""
+        return self.outclassed_in(client, threats, graph=self.navigation.graph)
+
+    @classmethod
+    def outclassed_in(cls, client: AtrinikClient, threats, *,
+                      graph) -> set[int]:
+        """Threats far below her level, by the authored levels of ``graph``.
 
         One is outclassed when its authored level (the world graph's, for
         this map and the maps tiled to it) is known and more than
@@ -6434,11 +6451,10 @@ class NavigateThenTask(BotTask):
         their 102 attacks missed.
         """
         player_level = int(client.state.stats.get("level", 0) or 0)
-        resolver = getattr(self.navigation.graph, "monster_level", None)
-        if resolver is None or player_level <= self.OUTCLASSED_LEVEL_GAP:
+        resolver = getattr(graph, "monster_level", None)
+        if resolver is None or player_level <= cls.OUTCLASSED_LEVEL_GAP:
             return set()
         m = client.state.map
-        graph = self.navigation.graph
         rerolled = getattr(graph, "level_rerolled", None)
         node = getattr(graph, "nodes", {}).get(m.path)
         # Casters of this map and of the maps tiled to it, as for levels.
@@ -6453,12 +6469,79 @@ class NavigateThenTask(BotTask):
                      rerolled(obj.name, visual, map_path=m.path))):
                 continue
             level = resolver(obj.name, visual, map_path=m.path)
-            if 0 < level < player_level - self.OUTCLASSED_LEVEL_GAP:
+            if 0 < level < player_level - cls.OUTCLASSED_LEVEL_GAP:
                 outclassed.add(obj.target_id)
         if sum(threat[0] <= 4 and threat[3].target_id in outclassed
-               for threat in threats) >= self.OUTCLASSED_PACK:
+               for threat in threats) >= cls.OUTCLASSED_PACK:
             return set()
         return outclassed
+
+    def _passers_by(self, client: AtrinikClient, threats,
+                    outclassed: set[int], committed_id: int
+                    ) -> tuple[set[int], tuple | None]:
+        """The walk's passers-by among ``threats`` and the one in her way
+        (COMBAT.md, "Passers-by on the way"): ids, then that threat or None.
+
+        A passer-by is outclassed (_outclassed_ids) and not one she is here
+        for: on a farm walk's own map, its farm's (FarmTask.hunts); on any
+        other map, and on any other walk, she is here for none. She leaves
+        it alone, unless it stands in her way: committed to nothing else in
+        view, on the next PASSER_WAY_SQUARES squares of her path to where
+        her route leaves the map (_way_out) with no way around the
+        passers-by (passer_in_way). That one she fights, and it stays her
+        fight while she is committed to it. A walk with no route (its
+        navigation failed) has no passers-by: its last resort stands.
+        """
+        navigation = self.navigation
+        if not outclassed or navigation.status == TaskStatus.FAILED:
+            return set(), None
+        m = client.state.map
+        farm = (isinstance(self.task, FarmTask) and
+                m.path == navigation.destination)
+        candidates = [entry for entry in threats
+                      if entry[3].target_id in outclassed and not (
+                          farm and self.task.hunts(
+                              client, entry[1], entry[2], entry[3]))]
+        if not candidates:
+            return set(), None
+        ids = {entry[3].target_id for entry in candidates}
+        blocker = next((entry for entry in candidates
+                        if committed_id == self._passer_blocker_id and
+                        entry[3].target_id == committed_id), None)
+        busy = committed_id not in ids and any(
+            entry[3].target_id == committed_id for entry in threats)
+        goal = self._way_out(client) if blocker is None and not busy else None
+        if goal is not None:
+            cx, cy = m.width // 2, m.height // 2
+            here = (m.world_x, m.world_y)
+            squares = {entry[3].target_id: (m.world_x + entry[1] - cx,
+                                            m.world_y + entry[2] - cy)
+                       for entry in candidates}
+            # A learned stall block a passer-by stands on is that passer-by,
+            # not the map: it must not hide her way.
+            learned = set(navigation._temporary_blocked) - set(squares.values())
+            allow_locked = navigation._allow_locked(client)
+
+            def path_to(held):
+                try:
+                    return navigation.graph.local_path(
+                        m.path, here, goal, allow_locked=allow_locked,
+                        excluded=learned | held)
+                except (AttributeError, ValueError):
+                    return []
+
+            in_way = passer_in_way(path_to, here, squares)
+            blocker = next((entry for entry in candidates
+                            if entry[3].target_id == in_way), None)
+            if blocker is not None and in_way != self._passer_blocker_id:
+                self._passer_blocker_id = in_way
+                recorder = getattr(client, "record_action", None)
+                if recorder is not None:
+                    recorder("navigation-passer-in-way",
+                             f"target={in_way} goal={goal[0]},{goal[1]}")
+        if blocker is not None:
+            ids.discard(blocker[3].target_id)
+        return ids, blocker
 
     def _seam_retreat_contact(self, client: AtrinikClient) -> bool:
         """Whether she is off the farm map under hostile contact after the
@@ -7068,16 +7151,36 @@ class NavigateThenTask(BotTask):
         committed_id = self._last_pull_target
         if isinstance(self.task, FarmTask) and self.task._engaged_target:
             committed_id = self.task._engaged_target[0]
-        committed = next((entry for entry in threats
+        nearby = [threat for threat in threats if threat[0] <= 4]
+        # Pack counts leave out creatures far below her (_outclassed_ids).
+        outclassed = self._outclassed_ids(client, threats)
+        # Passers-by (_passers_by; COMBAT.md, "Passers-by on the way"): of
+        # those, the ones she is not here for are left out of every fight
+        # below unless one is in her way, which she fights, and their hits
+        # alone start none. Halos, retreats and the critical escape still
+        # count them (nearby).
+        passers, blocker = self._passers_by(
+            client, threats, outclassed, committed_id)
+        if committed_id in passers:
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder("navigation-passer-left", f"target={committed_id}")
+            self._last_pull_target = 0
+            if isinstance(self.task, FarmTask):
+                self.task.release_engagement(committed_id)
+            committed_id = 0
+        if blocker is not None:
+            committed_id = blocker[3].target_id
+        fight_threats = [threat for threat in threats
+                         if threat[3].target_id not in passers]
+        fight_nearby = [threat for threat in nearby
+                        if threat[3].target_id not in passers]
+        committed = next((entry for entry in fight_threats
                           if entry[3].target_id == committed_id), None)
         nearest = committed or min(
-            threats, key=lambda value: value[0], default=None)
+            fight_threats, key=lambda value: value[0], default=None)
         if committed_id and committed is None:
             self._last_pull_target = 0
-        nearby = [threat for threat in threats if threat[0] <= 4]
-        # Pack counts leave out creatures far below her (_outclassed_ids);
-        # she still fights them, one at a time.
-        outclassed = self._outclassed_ids(client, threats)
         pull_pack = [threat for threat in threats if threat[0] <= 6 and
                      threat[3].target_id not in outclassed]
         # The pack-split hold of the last tick, if this tick repeats it.
@@ -7095,18 +7198,23 @@ class NavigateThenTask(BotTask):
         # keeps fighting there, combat on and target kept, and does not
         # split the pack (_seam_retreat_contact): the retreat already ran.
         seam_contact = self._seam_retreat_contact(client)
+        # A passer-by in her way is fought on any map; hits from passers-by
+        # alone are no last resort.
+        contact = (recent_hostile_contact(client, 3.0) and
+                   not passer_contact(client, threats, passers, 3.0))
         hold_fire = (
             ((m.path != self.navigation.destination and not seam_contact) or
              self.navigation.care_holds_fire(m.path)) and
-            not (recent_hostile_contact(client, 3.0) and
+            not (contact and
                  (self.navigation.status == TaskStatus.FAILED or
                   time.monotonic() - self._last_moved_at >=
-                  self.TRANSIT_CORNERED_SECONDS)))
+                  self.TRANSIT_CORNERED_SECONDS)) and
+            blocker is None)
         # The seam fight replaces the pack split and avoidance only with an
         # attacker beside her; with the pack still at range they run as
         # before, so she never closes in on it.
         seam_beside = seam_contact and any(
-            threat[0] <= 1 for threat in nearby)
+            threat[0] <= 1 for threat in fight_nearby)
         # Approach discipline (COMBAT.md): near the farm map with a train
         # behind her she stands at a defensible square and fights them as
         # they come (no hold-fire), or leads a bigger one away first.
@@ -7116,7 +7224,8 @@ class NavigateThenTask(BotTask):
             if threat[3].target_id not in outclassed])
         approach = self._approach_mode(client, pursuers, threats,
                                        seam_contact)
-        if approach == "lead" and any(threat[0] <= 1 for threat in nearby):
+        if approach == "lead" and any(
+                threat[0] <= 1 for threat in fight_nearby):
             approach = "stand"
         approach_stand = (approach == "stand" and
                           not self.navigation.care_holds_fire(m.path))
@@ -7158,6 +7267,13 @@ class NavigateThenTask(BotTask):
         # to finish the enemy after healing.
         # On the farm's own map, spell-only training fights after safety
         # instead (see below). Transit keeps the last-resort fight.
+        if (blocker is not None and nearest is not None and
+                nearest[3].target_id == blocker[3].target_id and
+                isinstance(self.task, FarmTask)):
+            # The passer-by in her way: her weapon's fight when her spell
+            # cannot hurt it (FarmTask.engage_blocker).
+            self.task.engage_blocker(client, blocker[1], blocker[2],
+                                     blocker[3])
         spells_only = (isinstance(self.task, FarmTask) and
                        m.path == self.navigation.destination and
                        self.task.spell_only_training(client))
@@ -7202,6 +7318,16 @@ class NavigateThenTask(BotTask):
             if getattr(client.state, "combat", False):
                 await client.set_combat(False)
             return True
+        if (passers and not combat_released and not safety_action_issued and
+                getattr(client.state, "combat", False) and
+                getattr(client.state, "target_id", 0) in passers):
+            # A passer-by's hit with combat off selected it and turned
+            # combat on (the server's attack_player_retarget): no fight.
+            # The tick ends here, as a clear sent after these in the same
+            # server tick would drop them (socket_server_command_queue_reset).
+            await client.set_combat(False)
+            await client.clear_target()
+            return True
         if approach == "lead":
             if safety_action_issued:
                 # A heal just sent: a step now would cancel it.
@@ -7227,12 +7353,16 @@ class NavigateThenTask(BotTask):
             danger_ids = {threat[3].target_id for threat in dangerous}
             manageable = [threat for threat in threats
                           if threat[3].target_id not in danger_ids]
+            fight_manageable = [threat for threat in manageable
+                                if threat[3].target_id not in passers]
             committed = next((
-                entry for entry in manageable
+                entry for entry in fight_manageable
                 if entry[3].target_id == committed_id), None)
             nearest = committed or min(
-                manageable, key=lambda value: value[0], default=None)
+                fight_manageable, key=lambda value: value[0], default=None)
             nearby = [threat for threat in manageable if threat[0] <= 4]
+            fight_nearby = [threat for threat in nearby
+                            if threat[3].target_id not in passers]
             pull_pack = [threat for threat in manageable if threat[0] <= 6 and
                          threat[3].target_id not in outclassed]
             overwhelmed = sum(threat[3].target_id not in outclassed
@@ -7400,7 +7530,7 @@ class NavigateThenTask(BotTask):
         # below would restart the timer it waits for.
         safety_hold = not safe and (not starving_without_food(client) or
                                     heal_waiting(client))
-        beside = [threat for threat in nearby if threat[0] <= 1]
+        beside = [threat for threat in fight_nearby if threat[0] <= 1]
         if (seam_contact and not hold_fire and beside and
                 not heal_waiting(client)):
             # Under contact after the farm retreat's seam step, with an
@@ -7446,7 +7576,7 @@ class NavigateThenTask(BotTask):
                  not seam_beside and not holding)
         cornered = None
         if split and not escape_due:
-            cornered = await self._cornered_split(client, nearby)
+            cornered = await self._cornered_split(client, fight_nearby)
         if cornered is not None:
             if safety_action_issued:
                 # A heal or meal just sent: the fight below would clear it.
@@ -7569,10 +7699,10 @@ class NavigateThenTask(BotTask):
         # viewport was what repeatedly pulled the character into larger packs.
         # After a critical escape she closes no gap until she has recovered;
         # one within two tiles that she cannot step away from is fought.
-        if self._escaping and nearby:
+        if self._escaping and fight_nearby:
             # Cornered in an escape: the closest attacker, not a committed
             # one farther off.
-            nearest = min(nearby, key=lambda value: value[0])
+            nearest = min(fight_nearby, key=lambda value: value[0])
         if approach_stand and (nearest is None or nearest[0] > 1):
             # The approach stand closes no gap: she holds her square (or
             # takes it) and lets each pursuer come to her.
