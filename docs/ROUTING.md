@@ -2086,8 +2086,8 @@ is set. Notes against the text above:
   underfoot or still on her route. Each tick checks the remaining route, so
   hold-fire ends once she has crossed, without a replan. The cornered last
   resort still fights back, though not at a passer-by's hits, and a
-  passer-by in her way is fought ([COMBAT.md](../COMBAT.md), "Passers-by
-  on the way").
+  passer-by that blocks her way is fought ([COMBAT.md](../COMBAT.md),
+  "Passers-by on the way").
 - **Dashboard.** `/api/state` has a `route_blocks` field: the active blocks,
   the care crossings under way and the last 25 care decisions. The Tasks
   tab's **Owner blocks** section has the form (subject, 1 h to 7 d, note),

@@ -343,52 +343,10 @@ def recent_hostile_attackers(client: AtrinikClient,
 
 
 # Passers-by (COMBAT.md, "Passers-by on the way", owner decisions
-# 2026-12-11): on the way to an objective, an outclassed creature she is
-# not there for is left alone unless it is in her way (passer_in_way) or
-# has kept hitting her where she stands for PASSER_PEST_SECONDS
-# (PasserPest). The farm judges only the passers-by within
-# PASSER_WAY_SQUARES of her (its patrol walks up to the others), the walk
-# those within NavigateThenTask.PASSER_REACH.
-PASSER_WAY_SQUARES = 2
+# 2026-12-11): an outclassed creature she is not there for is left alone
+# on her way unless it blocks her way, or its hits alone have held her
+# where she stands for PASSER_PEST_SECONDS (PasserPest).
 PASSER_PEST_SECONDS = 60.0
-
-
-def passer_in_way(path_to: Callable[[frozenset], Sequence[tuple[int, int]]],
-                  start: tuple[int, int],
-                  squares: dict[int, tuple[int, int]], *,
-                  reach: int | None = None) -> int | None:
-    """The passer-by in her way, by id, or None.
-
-    ``squares`` maps each passer-by in view to its square on her map, and
-    ``path_to(excluded)`` is her path from ``start`` (its first square) to
-    where she is going, around the squares in ``excluded`` ([] when there
-    is none). Only passers-by within ``reach`` tiles of her count (None:
-    all). They are in her way when her path goes through one and no path
-    goes round them all; the one in her way is the first along her path
-    whose square alone, left open, lets a path through, else the first
-    along her path. So a passer-by in a chokepoint is the one, not another
-    she could walk round on the way to it.
-    """
-    if reach is not None:
-        squares = {target_id: square for target_id, square in squares.items()
-                   if max(abs(square[0] - start[0]),
-                          abs(square[1] - start[1])) <= reach}
-    if not squares:
-        return None
-    path = list(path_to(frozenset()))
-    order = {square: index for index, square in enumerate(path[1:], 1)}
-    on_path = sorted((order[square], target_id)
-                     for target_id, square in squares.items()
-                     if square in order)
-    if not on_path:
-        return None
-    held = frozenset(squares.values())
-    if path_to(held):
-        return None
-    for _, target_id in on_path:
-        if path_to(held - {squares[target_id]}):
-            return target_id
-    return on_path[0][1]
 
 
 def passer_contact(client: AtrinikClient, threats, passers: set[int],
@@ -418,9 +376,9 @@ def passer_contact(client: AtrinikClient, threats, passers: set[int],
 
 class PasserPest:
     """Since when passers-by alone have been hitting her where she stands
-    (owner decision, 2026-12-11): once they have for PASSER_PEST_SECONDS
-    with no step of hers, the one hitting her is fought, as one in her
-    way is, so the contact ends and her rests and errands go on."""
+    (owner decision, 2026-12-11): after PASSER_PEST_SECONDS with no step
+    of hers the one hitting her is fought, so the contact ends and her
+    rests and errands go on."""
 
     def __init__(self) -> None:
         # (map, x, y) where the hits began, and when.
@@ -4309,12 +4267,13 @@ class FarmTask(BotTask):
         # the node here lets combat distinguish ground the player can enter
         # from water/void which flying monsters may occupy.
         self.map_node = None
-        # Also filled by NavigateThenTask: (client, threats) -> the ids of
-        # the threats far below her level (NavigateThenTask.outclassed_in).
-        # Without it no creature is a passer-by (passers_by).
+        # Also filled by NavigateThenTask: (client, threats, futile=...) ->
+        # the ids of the threats far below her level
+        # (NavigateThenTask.outclassed_in). Without it no creature is a
+        # passer-by (passers_by).
         self.outclassed_ids: Callable[..., set[int]] | None = None
-        # The last passer-by found in her way, or pestering her (passers_by):
-        # it stays her fight while she is engaged with it.
+        # The passer-by she fights (in her way, or pestering her): her
+        # fight while she is engaged with it (passers_by).
         self._passer_blocker_id = 0
         self._passer_pest = PasserPest()
 
@@ -10437,22 +10396,20 @@ class FarmTask(BotTask):
         return (here not in self.storm_groups or
                 not self.storm_patrol_skip(client, here))
 
-    def patrol_path(self, start: tuple[int, int], goal: tuple[int, int],
-                    excluded: set[tuple[int, int]] | None = None, *,
-                    held: frozenset[tuple[int, int]] = frozenset()
-                    ) -> list[tuple[int, int]]:
-        """Her authored-map path from ``start`` to ``goal`` (both squares
-        included) without crossing a coordinate seam, or [] when there is
-        none. It goes around ``excluded`` and the map's occupied squares,
-        neither of which closes ``start`` or ``goal``, and around ``held``
-        (passers-by standing there: passers_by), which may close the goal."""
+    def patrol_step_direction(
+            self, start: tuple[int, int], goal: tuple[int, int],
+            excluded: set[tuple[int, int]] | None = None, *,
+            held: frozenset[tuple[int, int]] = frozenset()) -> int:
+        """Find one authored-map step without crossing a coordinate seam,
+        round ``excluded``, the map's occupied squares and ``held`` (squares
+        passers-by stand on; unlike the others they may close the goal)."""
         if self.map_node is None or start == goal:
-            return []
+            return 0
         width = self.map_node.width
         height = self.map_node.height
         if not all(0 <= x < width and 0 <= y < height
                    for x, y in (start, goal)):
-            return []
+            return 0
         blocked = set(excluded or ()) | set(self.map_node.occupied)
         blocked.discard(start)
         blocked.discard(goal)
@@ -10464,20 +10421,10 @@ class FarmTask(BotTask):
         result = grid_search(
             width, height, walkable, start[1] * width + start[0],
             (goal[1] * width + goal[0],))
-        if result.status != "found":
-            return []
-        return [(state % width, state // width) for state in result.path]
-
-    def patrol_step_direction(
-            self, start: tuple[int, int], goal: tuple[int, int],
-            excluded: set[tuple[int, int]] | None = None, *,
-            held: frozenset[tuple[int, int]] = frozenset()) -> int:
-        """Find one authored-map step without crossing a coordinate seam
-        (patrol_path)."""
-        path = self.patrol_path(start, goal, excluded, held=held)
-        if len(path) < 2:
+        if result.status != "found" or len(result.path) < 2:
             return 0
-        delta = path[1][0] - start[0], path[1][1] - start[1]
+        step = result.path[1] % width, result.path[1] // width
+        delta = step[0] - start[0], step[1] - start[1]
         return next((direction for direction, value in
                      c.DIRECTION_DELTAS.items() if value == delta), 0)
 
@@ -10516,16 +10463,14 @@ class FarmTask(BotTask):
         object) and the one she fights of them (COMBAT.md, "Passers-by on
         the way"): ids, then that threat or None.
 
-        A passer-by is outclassed (outclassed_ids, the walk's
-        outclassed_in; OUTCLASSED_PACK or more within 4 tiles are a pack
-        and none is outclassed, unless her spell can hurt none of them:
-        spell_cannot_hurt) and not one she is here for (hunts). She leaves
-        it alone, unless it stands in her way (passer_in_patrol_way, judged
-        by her patrol step), or, engaged with nothing, passers-by alone
-        have hit her where she stands for PASSER_PEST_SECONDS (PasserPest):
-        then she fights the one hitting her. Either stays her fight while
-        she is engaged with it (engage_blocker) and it keeps within
-        CASTER_MAX_RANGE.
+        A passer-by is outclassed (outclassed_ids: the walk's
+        outclassed_in, with packs her spell cannot hurt passed:
+        spell_cannot_hurt) and not one she is here for (hunts). She fights
+        one only once it blocks her patrol step (the tick's patrol) or,
+        engaged with nothing, passers-by alone have hit her where she
+        stands for PASSER_PEST_SECONDS (PasserPest); either stays her fight
+        while she is engaged with it (engage_blocker) and it keeps within
+        CASTER_MAX_RANGE, the farthest she kites.
         """
         if self.outclassed_ids is None or not threats:
             self._passer_pest.since = None
@@ -10537,9 +10482,6 @@ class FarmTask(BotTask):
                       if entry[3].target_id in outclassed and
                       not self.hunts(client, entry[1], entry[2], entry[3])]
         engaged_id = self._engaged_target[0] if self._engaged_target else 0
-        # Fought while she is engaged with it and it keeps within the
-        # farthest she kites a spell target (CASTER_MAX_RANGE): one that
-        # walks off is let be again.
         blocker = next((entry for entry in candidates
                         if engaged_id == self._passer_blocker_id and
                         entry[3].target_id == engaged_id and
@@ -10560,27 +10502,6 @@ class FarmTask(BotTask):
                    if entry is not blocker}
         return passers, blocker
 
-    def passer_in_patrol_way(self, client: AtrinikClient,
-                             here: tuple[int, int], goal: tuple[int, int],
-                             learned: set[tuple[int, int]],
-                             passer_entries: dict[int, tuple]
-                             ) -> tuple | None:
-        """The passer-by in her way to the patrol square ``goal``
-        (passer_in_way, around ``learned`` squares and the map's occupied
-        ones), or None. Only those within PASSER_WAY_SQUARES count: her
-        patrol walks up to the others. A learned square a passer-by stands
-        on is that passer-by, not the map: it must not hide her way."""
-        m = client.state.map
-        cx, cy = m.width // 2, m.height // 2
-        squares = {target_id: (m.world_x + entry[1] - cx,
-                               m.world_y + entry[2] - cy)
-                   for target_id, entry in passer_entries.items()}
-        base = set(learned) - set(squares.values())
-        in_way = passer_in_way(
-            lambda held: self.patrol_path(here, goal, base, held=held),
-            here, squares, reach=PASSER_WAY_SQUARES)
-        return passer_entries.get(in_way) if in_way is not None else None
-
     def release_passers(self, client: AtrinikClient,
                         passers: set[int]) -> None:
         """Let passers-by be: an engagement with one is dropped."""
@@ -10596,8 +10517,8 @@ class FarmTask(BotTask):
         """Turn combat off and clear the target when a passer-by is her
         selected target with combat on: a hit while combat is off selects
         the attacker and turns combat on (the server's
-        attack_player_retarget). True when sent: the tick ends there, as
-        a clear sent after them in the same server tick would drop them
+        attack_player_retarget). True when sent: the tick ends there, as a
+        clear sent after them in the same server tick would drop them
         (socket_server_command_queue_reset)."""
         if not (getattr(client.state, "combat", False) and
                 getattr(client.state, "target_id", 0) in passers):
@@ -10610,14 +10531,13 @@ class FarmTask(BotTask):
 
     def engage_blocker(self, client: AtrinikClient, x: int, y: int,
                        obj) -> None:
-        """Engage the passer-by in her way (passers_by). When her spell
-        cannot hurt it (cone_useless: immune, or casts at it did nothing)
-        and she wields a weapon, this fight is her weapon's by the ordinary
-        melee rules, as for a target her spell has no shot at
-        (no_shot_melee): for this engagement only, spells-only or not."""
+        """Engage the passer-by she fights (passers_by): her fight while she
+        is engaged with it, whichever layer found it. When her spell cannot
+        hurt it (cone_useless: immune, or casts at it did nothing) and she
+        wields a weapon, the fight is her weapon's by the ordinary melee
+        rules, as for a target her spell has no shot at (no_shot_melee):
+        for this engagement only, spells-only or not."""
         self.remember_engagement(client, x, y, obj.target_id)
-        # Her fight while she is engaged with it (passers_by), whichever
-        # layer found it in her way.
         self._passer_blocker_id = obj.target_id
         if (self._no_shot_melee_id == obj.target_id or
                 self.combat_spell_item(client) is None or
@@ -10821,8 +10741,8 @@ class FarmTask(BotTask):
         hostile_contact = unresolved_hostile_contact(client, seconds=10.0)
         # Passers-by (passers_by; COMBAT.md, "Passers-by on the way"):
         # outclassed creatures she is not here for are left out of every
-        # fight below unless one stands in her way, and their hits alone
-        # start none (fight_contact). Heal and flee still count them
+        # fight below but the one she fights of them, and their hits alone
+        # start none (fight_contact). Safety still counts them
         # (safety_threats).
         safety_threats = initial_threats
         passers, blocker = self.passers_by(client, initial_threats)
@@ -10833,11 +10753,10 @@ class FarmTask(BotTask):
                 client, initial_threats, passers, 10.0)
             initial_threats = [entry for entry in initial_threats
                                if entry[3].target_id not in passers]
-        passer_entries = {entry[3].target_id: entry for entry in safety_threats
-                          if entry[3].target_id in passers}
-        passer_squares = frozenset(
-            (m.world_x + entry[1] - cx, m.world_y + entry[2] - cy)
-            for entry in passer_entries.values())
+        passer_squares = {
+            (m.world_x + entry[1] - cx, m.world_y + entry[2] - cy):
+            entry for entry in safety_threats
+            if entry[3].target_id in passers}
         proven_attackers = recent_hostile_attackers(client)
         self.note_trail(client)
 
@@ -11129,8 +11048,8 @@ class FarmTask(BotTask):
             engaged_entry = next((
                 entry for entry in threats
                 if entry[3].target_id == self._engaged_target[0]), None)
-            # A passer-by she fights (passers_by) is fought to the end:
-            # released, it would only be found again on her way.
+            # The passer-by she fights is fought to the end: let go, it
+            # would only block her again.
             if (engaged_entry is not None and
                     (blocker is None or engaged_entry[3].target_id !=
                      blocker[3].target_id) and
@@ -11508,6 +11427,22 @@ class FarmTask(BotTask):
                     self._patrol_step_attempt)
                 if position == (path, to_x, to_y):
                     self._patrol_step_attempt = None
+                elif (position == (path, from_x, from_y) and
+                      path == client.state.map.path and
+                      (to_x, to_y) in passer_squares and
+                      now - sent_at >= movement_ack_timeout(client)):
+                    # A passer-by on the square she stepped to, with no way
+                    # round it (her step went round passers-by where it
+                    # could): it blocks her way, and she fights it.
+                    self._patrol_step_attempt = None
+                    _, x, y, obj = passer_squares[(to_x, to_y)]
+                    recorder = getattr(client, "record_action", None)
+                    if recorder is not None:
+                        recorder("passer-in-way",
+                                 f"target={obj.target_id} at={to_x},{to_y}")
+                    self.engage_blocker(client, x, y, obj)
+                    self._last_action = now
+                    return
                 elif (position != (path, from_x, from_y) or
                       now - sent_at >= movement_ack_timeout(client)):
                     self._patrol_blocked.add((path, to_x, to_y))
@@ -11543,36 +11478,13 @@ class FarmTask(BotTask):
                 learned = ({(x, y) for path, x, y in self._patrol_blocked
                             if path == client.state.map.path} |
                            self.pull_avoidance.get((world_x, world_y), set()))
-                in_way = (self.passer_in_patrol_way(
-                    client, here, (world_x, world_y), learned, passer_entries)
-                    if passer_entries else None)
-                if in_way is not None:
-                    # A passer-by in her way: she engages it, and fights it
-                    # from the next tick (passers_by keeps it her fight).
-                    _, x, y, obj = in_way
-                    if obj.target_id != self._passer_blocker_id:
-                        recorder = getattr(client, "record_action", None)
-                        if recorder is not None:
-                            recorder("passer-in-way",
-                                     f"target={obj.target_id} "
-                                     f"goal={world_x},{world_y}")
-                    self.engage_blocker(client, x, y, obj)
-                    self._last_action = time.monotonic()
-                    return
-                # Around passers-by where a way goes round them all, else
-                # round those near her (as passer_in_patrol_way judged),
-                # else on towards them: one in her way is fought (above).
-                near_squares = frozenset(
-                    square for square in passer_squares
-                    if max(abs(square[0] - here[0]),
-                           abs(square[1] - here[1])) <= PASSER_WAY_SQUARES)
-                direction = 0
-                for held in dict.fromkeys(
-                        (passer_squares, near_squares, frozenset())):
-                    direction = self.patrol_step_direction(
-                        here, (world_x, world_y), learned, held=held)
-                    if direction:
-                        break
+                # Round passers-by where a way goes round them; else on into
+                # one, which then blocks her way (above).
+                direction = ((passer_squares and self.patrol_step_direction(
+                    here, (world_x, world_y), learned,
+                    held=frozenset(passer_squares))) or
+                    self.patrol_step_direction(
+                        here, (world_x, world_y), learned))
                 if direction:
                     self.note_storm_plan(client, (world_x, world_y))
                     await client.clear_actions()
