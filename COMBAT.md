@@ -1012,6 +1012,12 @@ The rules:
     the patrol cannot reach and cycles past records nothing more.
   - With no square she can pull, she holds. She rests to a full bar and
     banks her crystal before a pull anyway.
+  - Standing on a patrol square, she counts the next one beside her
+    (`PATROL_HOLD_TILES`) as visited and holds, rather than step onto it
+    and back. A group's square she can pull she still steps onto: the
+    square wakes the group. Live, on 2026-12-11, she paced every 2 seconds
+    between a group's square and the pull square beside it at
+    `underground_city_0_1` while she waited for respawns.
 - **Waking the group** (`_storm_tag`, `storm-pull-tag`). A monster within
   its radius may not have noticed her yet, and the pack rules would cast at
   the first two within reach before they come.

@@ -3520,6 +3520,10 @@ class FarmTask(BotTask):
     # provided the square is this close to her.
     PULL_SQUARE_SPAWN_RANGE = 6
     PULL_SQUARE_REACH = 7
+    # Standing on a patrol square, she holds rather than step onto the next
+    # one this close (it shows her nothing new), unless it is a storm
+    # group's square she can pay for.
+    PATROL_HOLD_TILES = 1
     FINISHER_FEEDBACK_GRACE_SECONDS = 2.0
     WIZARD_FINISHER_CAST_LIMIT = 6
     # Spell-only training holds its target this far away between casts:
@@ -10980,6 +10984,21 @@ class FarmTask(BotTask):
                 world_x, world_y = self.patrol[
                     self._patrol_index % len(self.patrol)]
             else:
+                self._last_action = time.monotonic()
+                return
+            # Standing on a patrol square, she counts the next one within
+            # PATROL_HOLD_TILES as visited from where she stands, and holds:
+            # live on 2026-12-11 she paced between two neighbouring squares
+            # every 2 s while she waited for respawns. A storm group's
+            # square she can pay for (storm_patrol_skip made it _storm_goal)
+            # she still steps onto: the square wakes the group.
+            here = (client.state.map.world_x, client.state.map.world_y)
+            if ((world_x, world_y) != here and
+                    self._storm_goal != (world_x, world_y) and
+                    max(abs(world_x - here[0]), abs(world_y - here[1])) <=
+                    self.PATROL_HOLD_TILES and
+                    any(tuple(square) == here for square in self.patrol)):
+                self._patrol_index += 1
                 self._last_action = time.monotonic()
                 return
             if self.map_node is not None:

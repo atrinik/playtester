@@ -7235,6 +7235,44 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(len(client.direct_moves), 2)
         self.assertNotEqual(client.direct_moves[1][0], first_direction)
 
+    def test_farm_patrol_holds_between_neighbouring_squares(self):
+        # Live on 2026-12-11 she paced between two neighbouring patrol
+        # squares every 2 s while she waited for respawns.
+        def quiet_farm(at, patrol):
+            client = self._combat_client()
+            client.state.map.tiles.clear()
+            client.state.map.world_x, client.state.map.world_y = at
+            node = MapNode(path="/test", width=24, height=24)
+            node.terrain = {(x, y): 1 for x in range(24) for y in range(24)}
+            task = FarmTask(zone="/test", patrol=patrol)
+            task.map_node, task.map_bounds = node, (24, 24)
+            return client, task
+
+        def ticks(client, task, count):
+            for _ in range(count):
+                task._last_action = 0
+                asyncio.run(task.tick(client))
+
+        # On one of them she holds, and counts the other as visited: the
+        # sweep the circuit's empty check waits for completes.
+        client, task = quiet_farm((10, 10), [(10, 10), (11, 9)])
+        ticks(client, task, 4)
+        self.assertEqual(client.direct_moves, [])
+        self.assertGreaterEqual(task._patrol_index, len(task.patrol))
+        # Off them she steps onto the next one as before, though it is
+        # beside her.
+        client, task = quiet_farm((12, 10), [(11, 9), (10, 10)])
+        ticks(client, task, 1)
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertEqual(c.DIRECTION_DELTAS[client.direct_moves[0][0]],
+                         (-1, -1))
+        # A square farther off she still walks to, after one tick that
+        # passes the neighbour.
+        client, task = quiet_farm((10, 10), [(10, 10), (11, 9), (17, 10)])
+        ticks(client, task, 2)
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertEqual(c.DIRECTION_DELTAS[client.direct_moves[0][0]][0], 1)
+
     def test_farm_examines_gear_only_on_a_quiet_tick_behind_the_wand(self):
         calls = []
 
@@ -51970,6 +52008,26 @@ class StormPullPlannerTests(unittest.TestCase):
         self.assertEqual(self.records(client, "storm-pull-skip"), [
             "goal=21,20 group=2 need=10 budget=13 cap=4 kinds=orc "
             "reason=out-of-league"])
+
+    def test_she_holds_on_a_group_square_rather_than_pace_beside_it(self):
+        # Live on 2026-12-11 she paced every 2 s between a group's square
+        # and the pull square beside it while she waited for respawns.
+        group = {(21, 20): ((23, 18, "orc", 331), (24, 22, "orc", 331))}
+        patrol = [(21, 20), (20, 21)]
+        # Beside a square she can pay for, she steps onto it, and holds.
+        client, task, world = self.farm(groups=group, patrol=patrol,
+                                        at=(20, 21))
+        self.run_world(client, task, world, 3.0)
+        self.assertEqual(world.her(), (21, 20))
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertEqual(self.records(client, "storm-pull-plan"), [
+            "goal=21,20 group=2 need=10 budget=13 cap=4 kinds=orc"])
+        # One she cannot pay she passes, and holds beside it.
+        client, task, world = self.farm(groups=group, patrol=patrol,
+                                        crystal=None, at=(20, 21))
+        self.run_world(client, task, world, 3.0)
+        self.assertEqual(client.direct_moves, [])
+        self.assertEqual(world.her(), (20, 21))
 
     def test_help_calls_beyond_the_budget_abort_the_pull(self):
         # She stands on the pair's square and pays for two orcs (10 casts on
