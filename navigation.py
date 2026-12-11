@@ -12118,6 +12118,40 @@ class FarmCircuitTask(BotTask):
         self._tier_progress_at = None
         return True
 
+    def stall_report(self, client: AtrinikClient) -> str:
+        """What the circuit holds on, for the autoplay farm-stall record
+        (AutoplayTask._end_stalled_farm): its running services, its leg,
+        walk and farm, what counts as a fight or loot still being finished
+        (_busy_reasons, which holds off the no-XP check), and her selected
+        target."""
+        services = [name.lstrip("_") for name in self.SERVICE_ATTRIBUTES
+                    if getattr(self, name, None) is not None]
+        parts = [f"services: {', '.join(services) or 'none'}"]
+        if self.child is None:
+            parts.append("no farm child")
+        else:
+            navigation = self.child.navigation
+            parts.append(f"leg {navigation.destination} (walk "
+                         f"{navigation.status.value}, farm "
+                         f"{self.child.status.value})")
+            farm = self.child.task
+            if isinstance(farm, FarmTask):
+                busy = self._busy_reasons(client, farm)
+                parts.append(f"busy: {', '.join(busy) or 'no'}")
+        parts.append(f"target: {client.state.target_id or 'none'}, combat "
+                     f"{'on' if client.state.combat else 'off'}")
+        return "; ".join(parts)
+
+    def quarantine_stalled_leg(self, client: AtrinikClient,
+                               reason: str) -> None:
+        """Quarantine the leg map she stands on for a farm stall
+        (AutoplayTask._end_stalled_farm), as the no-XP check quarantines
+        its leg (_observe_stalled_farm). Off the circuit's legs, on a trip
+        or in transit, nothing is quarantined."""
+        path = client.state.map.path
+        if self.analyzer_driven and path in {leg for leg, _ in self.legs}:
+            self._quarantine_farm_path(client, path, reason)
+
     def _build_there(self, client: AtrinikClient, spot: dict) -> str:
         """The build she would field on ``spot``: the operator's choice for
         it or for every spot (builds.EVERY_SPOT), else the one she fields."""
@@ -16107,6 +16141,14 @@ class FarmCircuitTask(BotTask):
         (attack_player_retarget) that has stopped attacking, such as a
         stationary guard still in view: either would hold her for good.
         """
+        return bool(FarmCircuitTask._busy_reasons(client, farm, held=held))
+
+    @staticmethod
+    def _busy_reasons(client: AtrinikClient, farm: FarmTask, *,
+                      held: bool = False) -> list[str]:
+        """What _busy_finishing_fight_or_loot counts as a fight or loot
+        still being finished, by name, for the farm-stall record
+        (stall_report); empty when it counts nothing."""
         selected_is_visible = any(
             obj.target_id == client.state.target_id
             for _, _, obj in client.state.map.targets(friendly=False))
@@ -16129,11 +16171,18 @@ class FarmCircuitTask(BotTask):
             int(client.state.stats.get("target_hp", 0) or 0) > 0)
         # Hits from before her last death were her last life's fight.
         fighting = bool(_contact_this_life(client) or farm._engaged_target)
+        reasons = ["fighting"] if fighting else []
         if held:
-            return fighting
-        return fighting or selected_is_visible or selected_is_alive or bool(
-            corpse_with_contents or
-            corpse_operation or farm.corpse_probe_pending(client))
+            return reasons
+        for reason, counts in (
+                ("selected target in view", selected_is_visible),
+                ("selected target alive", selected_is_alive),
+                ("corpse with contents on the ground", corpse_with_contents),
+                ("corpse operation", corpse_operation),
+                ("corpse probe pending", farm.corpse_probe_pending(client))):
+            if counts:
+                reasons.append(reason)
+        return reasons
 
     async def start(self, client: AtrinikClient) -> None:
         await super().start(client)

@@ -1247,6 +1247,16 @@ next-ranked spot, after:
 - ten minutes there without any character XP;
 - a route there that the world graph cannot plan.
 
+Autoplay also watches the farm circuit as a whole. After twenty minutes in
+which nothing changes (no XP, no step or map change, no HP or SP change) it
+records `autoplay-farm-stall` with what the circuit was holding on (its
+running services, its leg, walk and farm, what still counts as a fight or
+loot to finish, and her selected target). It quarantines the leg map she
+stands on for six hours, as the no-XP check would, and ends the circuit
+into the usual retry, which chooses a spot afresh. Live, on 2026-12-10, she
+held on a Burnt Forest map for over four hours, full HP and SP, logging
+nothing; that check never fired and the cause is not known.
+
 A spot farmed for XP (the `xp` or `balanced` objective) is judged by its
 live XP rate over 30-minute windows spent on its maps (time away on services
 or travel does not count; the window is kept per spot in her memory, across

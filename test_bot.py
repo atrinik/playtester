@@ -30290,6 +30290,149 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             town.assert_called()
 
 
+class FarmStallTests(RouteDeathReachIsolation, unittest.TestCase):
+    """AutoplayTask._end_stalled_farm: a farm circuit with no XP, step, HP
+    or SP change for FARM_STALL_SECONDS is recorded, its leg quarantined,
+    and ended into the retry.
+
+    Live, on 2026-12-10, she held on world_19_73 of the Burnt Forest
+    circuit from 23:38 until the operator stopped her at 03:58, full HP
+    and SP, logging nothing but the clock's /time.
+    """
+
+    TREES = UnsafeFarmingTests.TREES
+    HOME = UnsafeFarmingTests.HOME
+    client = UnsafeFarmingTests.client
+    place = staticmethod(UnsafeFarmingTests.place)
+    actions = staticmethod(UnsafeFarmingTests.actions)
+    autoplay_farming = UnsafeFarmingTests.autoplay_farming
+
+    def watched(self, client):
+        """Autoplay farming, with the stall watch's first look taken."""
+        autoplay = self.autoplay_farming(client)
+        asyncio.run(autoplay.tick(client))
+        self.assertIsInstance(autoplay.child, FarmCircuitTask)
+        self.assertIsNotNone(autoplay._stall_mark)
+        return autoplay
+
+    @staticmethod
+    def backdate(autoplay, seconds=AutoplayTask.FARM_STALL_SECONDS + 1):
+        now = time.monotonic()
+        autoplay._stall_since = now - seconds
+        autoplay._stall_seen_at = now
+
+    @staticmethod
+    def detail(client, action):
+        return next(entry["detail"] for entry in client.decision_history
+                    if entry["action"] == action)
+
+    def test_twenty_still_minutes_end_the_circuit_and_quarantine_its_leg(self):
+        client, _ = self.client()
+        self.place(client, (self.TREES, (10, 10)))
+        autoplay = self.watched(client)
+        circuit = autoplay.child
+        # Under the limit: she farms on.
+        self.backdate(autoplay, AutoplayTask.FARM_STALL_SECONDS - 5)
+        asyncio.run(autoplay.tick(client))
+        self.assertIs(autoplay.child, circuit)
+        self.assertNotIn("autoplay-farm-stall", self.actions(client))
+        self.backdate(autoplay)
+        asyncio.run(autoplay.tick(client))
+        self.assertIsNone(autoplay.child)
+        self.assertEqual(circuit.status, TaskStatus.FAILED)
+        actions = self.actions(client)
+        self.assertLess(actions.index("autoplay-farm-stall"),
+                        actions.index("autoplay-retry"))
+        detail = self.detail(client, "autoplay-farm-stall")
+        self.assertIn(f"for 20 min on {self.TREES} (10, 10)", detail)
+        # The test world's circuit has a resupply trip under way.
+        self.assertIn("; services: resupply; ", detail)
+        self.assertIn(f"leg {self.TREES} (walk ", detail)
+        self.assertIn("busy: no", detail)
+        self.assertIn("target: none, combat off", detail)
+        self.assertGreater(
+            client.state.farm_zone_quarantine.get(self.TREES, 0.0),
+            time.time() + 5 * 60 * 60)
+        self.assertIn("stalled for 20 min",
+                      self.detail(client, "autoplay-retry"))
+
+    def test_any_change_or_a_gap_between_looks_starts_the_count_again(self):
+        client, _ = self.client()
+        self.place(client, (self.TREES, (10, 10)))
+        autoplay = self.watched(client)
+        circuit = autoplay.child
+        for change in (
+                lambda: client.state.stats.update(sp=19),
+                lambda: client.state.stats.update(hp=133),
+                lambda: client.state.stats.update(exp=1001),
+                lambda: self.place(client, (self.TREES, (11, 10))),
+                lambda: self.place(client, (self.HOME[0], (10, 10)))):
+            self.backdate(autoplay)
+            change()
+            before = time.monotonic()
+            asyncio.run(autoplay.tick(client))
+            self.assertIs(autoplay.child, circuit)
+            self.assertGreaterEqual(autoplay._stall_since, before)
+        # Looks further apart than FARM_STALL_GAP_SECONDS (a disconnect,
+        # an event-loop hold) start it again too.
+        self.backdate(autoplay)
+        autoplay._stall_seen_at = (time.monotonic() -
+                                   AutoplayTask.FARM_STALL_GAP_SECONDS - 1)
+        before = time.monotonic()
+        asyncio.run(autoplay.tick(client))
+        self.assertIs(autoplay.child, circuit)
+        self.assertGreaterEqual(autoplay._stall_since, before)
+        self.assertNotIn("autoplay-farm-stall", self.actions(client))
+
+    def test_only_the_farm_circuit_is_watched(self):
+        client, _ = self.client()
+        autoplay = self.watched(client)
+        autoplay.phase = "recovery"
+        self.assertFalse(asyncio.run(autoplay._end_stalled_farm(client)))
+        self.assertIsNone(autoplay._stall_mark)
+
+    def test_a_stall_off_the_legs_quarantines_nothing(self):
+        client, _ = self.client()
+        autoplay = self.watched(client)
+        self.assertNotEqual(client.state.map.path, self.TREES)
+        self.backdate(autoplay)
+        asyncio.run(autoplay.tick(client))
+        self.assertIsNone(autoplay.child)
+        self.assertIn("autoplay-farm-stall", self.actions(client))
+        self.assertNotIn("farm-zone-quarantine", self.actions(client))
+        self.assertFalse(client.state.farm_zone_quarantine)
+
+    def test_the_report_names_services_busy_and_target(self):
+        client, _ = self.client()
+        self.place(client, (self.TREES, (10, 10)))
+        autoplay = self.watched(client)
+        circuit = autoplay.child
+        circuit._shopping = _DoneErrand(status=TaskStatus.RUNNING)
+        circuit._bank_sync = _DoneErrand(status=TaskStatus.RUNNING)
+        client.state.target_id = 4242
+        client.state.combat = True
+        client.state.stats["target_hp"] = 40
+        report = circuit.stall_report(client)
+        self.assertIn("services: bank_sync, shopping", report)
+        self.assertIn(f"leg {self.TREES} (walk ", report)
+        self.assertIn("busy: selected target alive", report)
+        self.assertIn("target: 4242, combat on", report)
+        farm = circuit.child.task
+        self.assertEqual(FarmCircuitTask._busy_reasons(client, farm),
+                         ["selected target alive"])
+        self.assertTrue(
+            FarmCircuitTask._busy_finishing_fight_or_loot(client, farm))
+        # Held for a route-death verdict, only a fight of hers counts.
+        self.assertEqual(
+            FarmCircuitTask._busy_reasons(client, farm, held=True), [])
+        self.assertFalse(FarmCircuitTask._busy_finishing_fight_or_loot(
+            client, farm, held=True))
+        farm._engaged_target = 4242
+        self.assertEqual(
+            FarmCircuitTask._busy_reasons(client, farm, held=True),
+            ["fighting"])
+
+
 class RouteFailureTests(unittest.TestCase):
     """Expiring, per-exit route exclusions."""
 
