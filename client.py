@@ -2709,8 +2709,8 @@ class AtrinikClient:
 
     def note_heal_unanswered(self, heal: str) -> None:
         """A heal got no answer from the server (SafetyPolicy._settle_heal:
-        a true drop, not a single loss to her swing): a playtester draft
-        once it keeps happening. ``heal`` is an authored spell name or a generic
+        a true drop, no swing of hers in the way): a playtester draft once
+        it keeps happening. ``heal`` is an authored spell name or a generic
         family. Never fails play."""
         try:
             count = self._count_friction(("heal",), feedback_producers.HEAL_REPEATS)

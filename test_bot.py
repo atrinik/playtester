@@ -43929,8 +43929,12 @@ class HealsLandInMeleeTests(unittest.TestCase):
                 result = handler(types.SimpleNamespace(
                     kind="stats", data={"action_time": seconds}))
                 if asyncio.iscoroutine(result):
-                    with suppress(StopIteration):
+                    try:
                         result.send(None)
+                    except StopIteration:
+                        continue
+                    result.close()
+                    raise AssertionError("a stats handler awaited")
 
         def tick(self):
             now = self.clock.now
@@ -44337,24 +44341,30 @@ class HealsLandInMeleeTests(unittest.TestCase):
         self.assertEqual(self.heal_records(client), [])
 
     def test_heals_lost_to_the_swing_race_are_no_feedback(self):
-        # https://github.com/atrinik/playtester/issues/180 end to end: in
-        # melee, the server's timer runs out a little after her countdown
-        # plus its margin, and a hit re-armed combat during the wait. The
-        # cast is dropped, combat comes back on with it (as before), and the
-        # swing takes the timer: recorded as the race and sent again, never
-        # heal feedback, and the next cast lands.
+        # https://github.com/atrinik/playtester/issues/180 end to end: a
+        # hit re-armed combat during the wait, and her swing took her
+        # timer as it ran out; its new timer is still on its way to her
+        # when her countdown and margin run out. The cast that follows is
+        # dropped, combat comes back on with it (as before), and the
+        # swing's timer answers it: recorded as the race and sent again,
+        # never heal feedback, and the next cast lands.
         client, server = self.melee(self.spell())
         self.watched(client)
         policy = SafetyPolicy()
-        server.action_until += 0.3
         asyncio.run(policy.enforce(client))
         self.assertFalse(server.combat)
+        self.clock.now += self.WEAPON_SPEED
         server.combat = client.state.combat = True
-        self.clock.now += self.WEAPON_SPEED + 0.15
+        server.swings += 1
+        server.action_until = self.clock.now + self.WEAPON_SPEED
+        self.clock.now += 0.15
         asyncio.run(policy.enforce(client))
         self.assertEqual(len(server.fires), 1)
         self.assertEqual(server.landed, [])
         self.assertTrue(server.combat)
+        # The swing's timer reaches her after the cast went.
+        self.clock.now += 0.05
+        server.set_timer(self.WEAPON_SPEED)
         self.run_for(client, server, policy, 3.0)
         self.assertEqual(len(server.landed), 1)
         self.assertEqual(self.heal_records(client),
@@ -44362,36 +44372,20 @@ class HealsLandInMeleeTests(unittest.TestCase):
         self.assertEqual(client.noted, [])
         self.assertEqual(policy._last_heal, server.landed[0])
 
-    def test_a_lasting_drop_in_melee_still_counts(self):
-        # A cast the server drops for any reason is followed by her swing,
-        # combat being back on: from the HEAL_SWING_LOSS_LIMIT-th in a row
-        # each is taken for a true drop and counted.
-        from .tasks import HEAL_SWING_LOSS_LIMIT
-        client, server = self.melee(self.spell())
-        self.watched(client)
-
-        async def fire(direction, tag=0):
-            server.fires.append(self.clock.now)  # dropped, whatever the timer
-
-        client.fire = fire
-        policy = SafetyPolicy()
-        self.run_for(client, server, policy, 20.0)
-        records = [action for action, _ in self.heal_records(client)]
-        self.assertGreater(len(records), HEAL_SWING_LOSS_LIMIT)
-        self.assertEqual(records[:HEAL_SWING_LOSS_LIMIT - 1],
-                         ["heal-lost-to-swing"] * (HEAL_SWING_LOSS_LIMIT - 1))
-        self.assertEqual(set(records[HEAL_SWING_LOSS_LIMIT - 1:]),
-                         {"heal-unconfirmed"})
-        self.assertEqual(len(client.noted),
-                         len(records) - (HEAL_SWING_LOSS_LIMIT - 1))
-        self.assertEqual(server.landed, [])
-        # A heal that lands starts the count again.
-        self.assertGreaterEqual(policy._swing_losses, HEAL_SWING_LOSS_LIMIT)
-        policy._heal_pending = (self.clock.now, client.state.message_count,
-                                24, c.TYPE_SPELL, 1)
-        server.heal()
-        policy._settle_heal(client, self.clock.now)
-        self.assertEqual(policy._swing_losses, 0)
+    def test_a_timer_after_the_heals_wait_is_not_its_answer(self):
+        # A heal settled late (a tick that skipped her safety policy): the
+        # first timer after its send came only after its wait for one, so
+        # it is another action's (here a cone's nine ticks): a true drop,
+        # not a heal taken.
+        client, server, policy = self.cast_the_server_drops()
+        self.clock.now += policy.heal_confirm_seconds + 0.05
+        server.set_timer(1.125)
+        self.clock.now += 0.2
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(policy._last_heal, 0.0)
+        self.assertEqual(self.heal_records(client),
+                         [("heal-unconfirmed", "via minor healing")])
+        self.assertEqual(client.noted, ["minor healing"])
 
     def test_a_heal_message_wins_over_a_timer_of_her_swings_length(self):
         # Her weapon as fast as the cast: the heal's message comes before
@@ -44408,7 +44402,6 @@ class HealsLandInMeleeTests(unittest.TestCase):
         asyncio.run(policy.enforce(client))
         self.assertEqual(policy._last_heal, server.landed[0])
         self.assertEqual(self.heal_records(client), [])
-        self.assertEqual(policy._swing_losses, 0)
 
     def test_a_rod_answered_by_its_own_delay_lands(self):
         # A rod answers with her magic-device skill time plus its own
