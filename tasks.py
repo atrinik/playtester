@@ -1219,8 +1219,9 @@ def install_caster_combat_guard(client: AtrinikClient) -> None:
     2026-12-07, 18 minor-healing casts in an hour of pack fights went
     unanswered, the swing at the end of her timer having restarted it. Its
     combat-off keeps the heal's pending restore (heal_combat_force), so
-    combat comes back on after the cast as before. It narrows the race to
-    her round trip; a cast still lost is retried (_settle_heal).
+    combat comes back on after the cast as before. It narrows the race but
+    does not close it (COMBAT.md, "Heals in melee"); a cast still lost is
+    retried (_settle_heal).
     """
     if getattr(client, "_caster_combat_guard", False):
         return
@@ -1787,8 +1788,9 @@ def install_action_timer_log(client: AtrinikClient) -> None:
     it took, or an automatic swing (socket_command_fire; the auto-melee in
     server/types/player.c). The stat holds only the latest, and her engine
     ticks every 0.25 s while a swing can follow a cast one server tick
-    later, so a heal is settled from the first update after its send, kept
-    here as each arrives. Installed once per client.
+    later, so a heal is settled from the first update within its wait for
+    an answer (heal_timer_answer), kept here as each arrives. Installed
+    once per client.
     """
     if getattr(client, "_action_timer_log", None) is not None:
         return

@@ -2182,9 +2182,10 @@ Now (`SafetyPolicy.enforce`, `_heal`):
   cannot be told from the cast, and the cast waits for the server's word.
   Only an update within `heal_confirm_seconds` of the send answers it: a
   later one is another action's (her next cast, or a swing after a drop),
-  so a heal settled late is never taken for one. While a cast waits for its answer, a fielded cone caster's next cone
-  waits too, for up to `heal_confirm_seconds` (`cast_timer_ready`), so
-  the cone's timer never answers for the heal.
+  so a heal settled late is never taken for one; nor is an update from
+  before the send. While a cast waits for its answer, a fielded cone
+  caster's next cone waits too, for up to `heal_confirm_seconds`
+  (`cast_timer_ready`), so the cone's timer never answers for the heal.
 - **Only a true drop is feedback.** A heal with no answer, and for a cast
   no timer either, for `heal_confirm_seconds` (1 s) was dropped with no
   swing of hers in the way (an unknown item, a failed skill check, or a

@@ -44387,6 +44387,49 @@ class HealsLandInMeleeTests(unittest.TestCase):
                          [("heal-unconfirmed", "via minor healing")])
         self.assertEqual(client.noted, ["minor healing"])
 
+    def test_a_timer_before_the_heal_is_not_its_answer(self):
+        # Her swing's timer, logged before the cast went: a cast the server
+        # then drops without a word, combat off, is a true drop, never read
+        # from that older swing.
+        from .tasks import install_action_timer_log
+        client, server = self.melee(self.spell())
+        self.watched(client)
+        install_action_timer_log(client)
+        server.set_timer(self.WEAPON_SPEED)
+        server.combat = client.state.combat = False
+        self.clock.now += self.WEAPON_SPEED + 0.2
+        server.action_until = self.clock.now + 1.0
+        policy = SafetyPolicy()
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(len(server.fires), 1)
+        self.assertEqual(server.landed, [])
+        self.clock.now += policy.heal_confirm_seconds + 0.05
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(self.heal_records(client),
+                         [("heal-unconfirmed", "via minor healing")])
+        self.assertEqual(client.noted, ["minor healing"])
+
+    def test_a_drop_in_melee_reads_as_the_race(self):
+        # The accepted trade-off: in melee a cast dropped for another
+        # reason (here every one, as for a spell the server does not find)
+        # is followed by her swing, combat being back on, and reads as the
+        # race: no feedback. Out of melee the same drop has no swing after
+        # it and is a true drop (test_only_a_true_drop_counts_towards_heal_
+        # feedback).
+        client, server = self.melee(self.spell())
+        self.watched(client)
+
+        async def fire(direction, tag=0):
+            server.fires.append(self.clock.now)
+
+        client.fire = fire
+        policy = SafetyPolicy()
+        self.run_for(client, server, policy, 3.0)
+        self.assertEqual(server.landed, [])
+        self.assertIn(("heal-lost-to-swing", "via minor healing"),
+                      self.heal_records(client))
+        self.assertEqual(client.noted, [])
+
     def test_a_heal_message_wins_over_a_timer_of_her_swings_length(self):
         # Her weapon as fast as the cast: the heal's message comes before
         # its timer, so the cast is landed, not lost to a swing.
