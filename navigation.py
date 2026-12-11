@@ -8063,8 +8063,11 @@ class NavigateThenTask(BotTask):
         While she stands on the map it was armed on, off her savebed's map
         and off the trip's destination map, with a ready rod of word of
         recall, the trip is planned and priced twice on the worker, from
-        where she stands and from her savebed (_recall_first_verdict). She
-        holds meanwhile, as for the trip's own first plan. When the trip
+        where she stands and from her savebed (_recall_first_verdict; an
+        apartment bed from her recorded return, none recorded: no
+        comparison). She holds meanwhile, as for the trip's own first plan,
+        and a path the trip had sent is stopped. An essential or critical
+        trip is never compared: it never waits behind the worker. When the trip
         from her savebed is the shorter by more than the recall costs her,
         she recalls home (FarmTask.start_recall_home, recorded as
         errand-recall once it lands), as soon as her rod may fire and for
@@ -8086,29 +8089,28 @@ class NavigateThenTask(BotTask):
             return False
         here = client.state.map.path
         home = _savebed_of(client, self.navigation.graph)
-        if (home is None or here == home[0] or
+        origin = _recall_first_origin(client, home)
+        if (home is None or origin is None or here == home[0] or
                 here == self.navigation.destination or
                 (self._recall_first_map and here != self._recall_first_map) or
+                # An essential or critical trip (food, the cure) never
+                # waits behind the worker (_plan_off_loop): it walks.
+                self.navigation._urgent() or
                 FarmTask.home_recall_rod(client) is None):
             self._settle_recall_first()
             return False
         self._recall_first_map = here
         if self._recall_first_stage in ("", "compare"):
-            verdict = self._recall_first_verdict(client, home)
+            verdict = self._recall_first_verdict(client, origin)
+            if not verdict and verdict is not PLANNING:
+                self._settle_recall_first()
+                return False
+            if not self._recall_first_stage:
+                await self._stop_sent_path(client)
             if verdict is PLANNING:
-                if not self._recall_first_stage and (
-                        self.navigation._issued_goal is not None or
-                        self.navigation._issued_click is not None):
-                    # The trip's first tick sent her a path: she holds.
-                    await client.clear_actions()
-                    self.navigation._issued_goal = None
-                    self.navigation._issued_click = None
                 self._recall_first_stage = "compare"
                 await self._hold_for_recall_home(client, farm)
                 return True
-            if not verdict:
-                self._settle_recall_first()
-                return False
             self._recall_first_stage = "recall"
             self._recall_first_since = time.monotonic()
         why = await farm.start_recall_home(
@@ -8127,6 +8129,15 @@ class NavigateThenTask(BotTask):
             return False
         await self._hold_for_recall_home(client, farm)
         return True
+
+    async def _stop_sent_path(self, client: AtrinikClient) -> None:
+        """The trip's first tick may have sent her a path (a trip planned
+        on the loop): she holds for its recall first, so it is stopped."""
+        navigation = self.navigation
+        if navigation._issued_goal is not None or navigation._issued_click is not None:
+            await client.clear_actions()
+            navigation._issued_goal = None
+            navigation._issued_click = None
 
     def _settle_recall_first(self) -> None:
         """No recall first any more: the trip walks from wherever she now
@@ -8147,30 +8158,36 @@ class NavigateThenTask(BotTask):
             navigation._last_progress = time.monotonic()
 
     def _recall_first_verdict(self, client: AtrinikClient,
-                              home: tuple[str, tuple[int, int]]
+                              origin: tuple[str, tuple[int, int]]
                               ) -> "bool | _Planning":
         """Whether this trip goes home first: the walk from her savebed
         plus the recall's own time (RECALL_FIRST_SECONDS, in her steps,
         route_costs.seconds_per_tile) is shorter than the walk from where
         she stands, or only her savebed has a route at all. Both are
         planned and priced on the worker (_recall_first_costs), PLANNING
-        until done. A verdict is kept RECALL_FIRST_VERDICT_SECONDS for the
-        same start (her map and the part of it), destination and savebed:
-        her circuit goes to the same services from the same farm. A
-        recall first is recorded as recall-first, with both walks."""
+        until done; the trip from her savebed from ``origin``, where she
+        stands once she is out of it (_recall_first_origin). A verdict is
+        kept RECALL_FIRST_VERDICT_SECONDS for the same start (her map and
+        the part of it), trip and savebed: her circuit goes to the same
+        services from the same farm. A recall first is recorded as
+        recall-first, with both walks."""
         navigation = self.navigation
         key = (navigation._plan_key(client), navigation.destination,
-               navigation.destination_xy, home, navigation.strict_safety)
+               navigation.destination_xy, origin, navigation.strict_safety,
+               navigation.allow_ranged_hazard_fallback, navigation.essential,
+               pack_fragile(client.state))
         verdicts = recall_first_verdicts(client)
         now = time.time()
         kept = verdicts.get(key)
         if kept is not None and now - kept[1] < RECALL_FIRST_VERDICT_SECONDS:
             return kept[0]
         if self._recall_first_plans is None:
-            self._recall_first_plans = BackgroundPlans()
+            plans = self._recall_first_plans = BackgroundPlans()
+            # A trip dropped with its comparison under way cancels it.
+            weakref.finalize(self, plans.forget, "recall-first")
         build = functools.partial(
             _recall_first_costs, navigation._planning_copy(),
-            navigation._planning_copy(), home=home)
+            navigation._planning_copy(), home=origin)
         result = self._recall_first_plans.get(
             "recall-first", navigation._graph, client, build, key=key)
         if result is PLANNING:
@@ -10236,12 +10253,30 @@ def _savebed_of(client: AtrinikClient, graph: "WorldGraph"
     return path, (int(xy[0]), int(xy[1]))
 
 
+def _recall_first_origin(client: AtrinikClient,
+                         home: tuple[str, tuple[int, int]] | None
+                         ) -> tuple[str, tuple[int, int]] | None:
+    """Where a trip from her savebed ``home`` really starts: the bed
+    itself, or for an apartment bed her recorded return from it
+    (apartment_returns), as route_death_origin judges. The graph gives an
+    apartment a static exit to every entrance in its region, so a plan
+    from inside one starts from an entrance she never arrives at. None
+    while no return is recorded: the trip is not compared."""
+    if home is None or "/apartments/" not in home[0]:
+        return home
+    back = (getattr(client.state, "apartment_returns", {}) or {}).get(home[0])
+    if not back:
+        return None
+    return back[0], (int(back[1][0]), int(back[1][1]))
+
+
 def _recall_first_costs(here: "NavigateTask", there: "NavigateTask",
                         proxy: Any, *, home: tuple[str, tuple[int, int]]
                         ) -> tuple[float, float]:
     """On the planner worker: a town trip's walk, in steps
-    (NavigateTask._walk_cost), from where she stands and from her savebed
-    ``home``; math.inf where it has no route. Each is planned on its own
+    (NavigateTask._walk_cost), from where she stands and from ``home``,
+    where a trip from her savebed starts (_recall_first_origin); math.inf
+    where it has no route. Each is planned on its own
     copy of the trip and of her planning client, whose recorded actions
     are never replayed: neither is the trip's own plan. From her savebed
     she is planned as standing there with nothing in view."""

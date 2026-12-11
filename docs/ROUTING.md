@@ -827,12 +827,13 @@ A farm circuit's town trip goes home first by rod when the trip from her
 savebed is the shorter (owner decision, 2026-12-11, "Recall first when
 shorter"; [COMBAT.md](../COMBAT.md)). Before it walks, the trip is planned
 and priced twice on the worker (1.12), from where she stands and from her
-savebed (`_recall_first_costs`, priced by `_walk_cost`). It recalls first
-when the walk from home plus the recall's 15 s is shorter, or when only
-home has a route. A strict trip refused from a farm (1.13) may so start
-from town without walking home. The verdict is kept for 30 min. The
-comparison costs two more whole-world searches per trip, all on the
-worker.
+savebed (`_recall_first_costs`, priced by `_walk_cost`; an apartment bed
+from her recorded return). It recalls first when the walk from home plus
+the recall's 15 s is shorter, or when only home has a route. A strict trip
+refused from a farm (1.13) may so start from town without walking home.
+An essential or critical trip is never compared. The verdict is kept for
+30 min. The comparison costs two more whole-world searches per trip, and
+a recall one more, all on the worker.
 
 ## 2. The 2026-11-14 incident
 

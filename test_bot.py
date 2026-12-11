@@ -29225,9 +29225,12 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.add_message(0, "ffffff", self.BUILDING)
         asyncio.run(circuit._tick_running_service(client))
         self.assertEqual(self.moves, [])
-        # Landed beside the bank: the trip plans again from there.
+        # Landed beside the bank: the trip plans again from there, with
+        # nothing left of a path sent from the farm.
+        trip.navigation._issued_goal = (self.TREES, 1, 1)
         self.place(client, self.HOME)
         asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(trip.navigation._issued_goal)
         self.assertIsNone(trip.recall_first)
         self.assertEqual(self.details(client, RECALL_ERRAND),
                          [f"from {self.TREES} via rod of word of recall"])
@@ -29300,7 +29303,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertNotIn("_bed_binding", FarmCircuitTask.RECALL_FIRST_SERVICES)
 
     def test_a_recall_first_that_cannot_start_or_fails_walks_the_trip(self):
-        from .tasks import RECALL_HOME_DROPPED
+        from .tasks import RECALL_ERRAND_DROPPED, RECALL_HOME_DROPPED
 
         client, _ = self.client()
         rod, applied, fired = self.rod_trip(client)
@@ -29332,11 +29335,88 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.add_message(0, "ffffff", "Something blocks your spell.")
         asyncio.run(circuit._tick_running_service(client))
         self.assertIsNone(trip.recall_first)
-        self.assertEqual(self.details(client, RECALL_HOME_DROPPED),
+        # Told apart from a walk home's recall.
+        self.assertEqual(self.details(client, RECALL_ERRAND_DROPPED),
                          ["via rod of word of recall: Something blocks your spell."])
+        self.assertNotIn(RECALL_HOME_DROPPED, self.actions(client))
         # No second recall on this trip.
         asyncio.run(circuit._tick_running_service(client))
         self.assertEqual(fired, [(0, 0)])
+
+    def test_a_recall_first_holds_while_compared_and_only_where_armed(self):
+        import concurrent.futures
+
+        client, _ = self.client()
+        rod, applied, fired = self.rod_trip(client)
+        jobs = []
+
+        def submit(fn, /, *args, priority=None, **kwargs):
+            jobs.append(concurrent.futures.Future())
+            return jobs[-1]
+
+        def compared(sent=False):
+            circuit, trip = self.town_trip(client)
+            if sent:
+                # The tick that started the trip sent her a path.
+                trip.navigation._issued_goal = (self.TREES, 1, 1)
+            with patch("atrinik_bot.planner.submit", submit):
+                asyncio.run(circuit._tick_running_service(client))
+            return circuit, trip
+
+        # The comparison runs on the worker: she holds, and the path the
+        # trip had sent is stopped.
+        circuit, trip = compared(sent=True)
+        self.assertEqual(trip._recall_first_stage, "compare")
+        self.assertIsNone(trip.navigation._issued_goal)
+        self.assertEqual(trip.navigation.status, TaskStatus.READY)
+        self.assertEqual((applied, self.moves), ([], []))
+        jobs[-1].set_result((900.0, 40.0))
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(applied, [76])
+        # Moved off the map it was armed on meanwhile: no recall.
+        client.recall_first_verdicts.clear()
+        applied.clear()
+        circuit, trip = compared()
+        self.place(client, ("/shattered_islands/world_14_78", (10, 10)))
+        jobs[-1].set_result((900.0, 40.0))
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(trip.recall_first)
+        # On the trip's destination map: nothing to compare.
+        client.recall_first_verdicts.clear()
+        circuit, trip = self.town_trip(client)
+        self.place(client, (self.HOME[0], (5, 5)))
+        client.state.savebed_map, client.state.savebed_xy = self.SHOP
+        with patch("atrinik_bot.navigation._recall_first_costs") as costs:
+            asyncio.run(circuit._tick_running_service(client))
+        costs.assert_not_called()
+        self.assertIsNone(trip.recall_first)
+        self.assertEqual(applied, [])
+
+    def test_no_recall_first_for_urgent_trips_or_unknown_apartment_exits(self):
+        client, _ = self.client()
+        rod, applied, fired = self.rod_trip(client)
+        with patch("atrinik_bot.navigation._recall_first_costs",
+                   return_value=(900.0, 40.0)) as costs:
+            # An essential trip never waits behind the worker.
+            circuit, trip = self.town_trip(client)
+            trip.navigation.essential = "food"
+            asyncio.run(circuit._tick_running_service(client))
+            self.assertIsNone(trip.recall_first)
+            costs.assert_not_called()
+            # An apartment bed whose exit she has not seen: not compared.
+            client.state.savebed_map = STARTER_APARTMENT
+            client.state.savebed_xy = (2, 2)
+            circuit, trip = self.town_trip(client)
+            asyncio.run(circuit._tick_running_service(client))
+            self.assertIsNone(trip.recall_first)
+            costs.assert_not_called()
+            # Its recorded return is where a trip from it starts.
+            back = ("/shattered_islands/world_0_68", (5, 5))
+            client.state.apartment_returns = {STARTER_APARTMENT: back}
+            circuit, trip = self.town_trip(client)
+            asyncio.run(circuit._tick_running_service(client))
+        self.assertEqual(costs.call_args.kwargs["home"], back)
+        self.assertEqual(applied, [76])
 
     def test_a_recall_first_compares_real_routes_on_the_planner(self):
         # Her savebed is the bank square itself: from there the deposit is
@@ -29347,6 +29427,8 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         asyncio.run(circuit._tick_running_service(client))
         detail = self.details(client, "recall-first")[0]
         self.assertIn("from home 0 steps + 30 for the recall", detail)
+        here = int(re.search(r"from here (\d+) steps", detail).group(1))
+        self.assertGreater(here, 30)
         self.assertEqual(applied, [76])
 
     def test_the_errand_trip_home_lands_by_rod(self):

@@ -1508,6 +1508,11 @@ HOME_WALK = "home-walk"
 # the trip from her savebed is the shorter (NavigateThenTask's recall
 # first, navigation.recall_first_walk).
 RECALL_ERRAND = "errand-recall"
+RECALL_ERRAND_DROPPED = "errand-recall-dropped"
+# What each trip home's recall records once it lands, and once it is given
+# up for the walk.
+RECALL_RECORDS = {RECALL_HOME: RECALL_HOME_DROPPED,
+                  RECALL_ERRAND: RECALL_ERRAND_DROPPED}
 # From this level recall shopping buys a recall source when she can afford
 # one (navigation.FarmCircuitTask._needs_recall_shopping), and a farm with
 # neither a usable heal nor a ready recall rests before pulling
@@ -10204,8 +10209,8 @@ class FarmTask(BotTask):
         self._emergency_recall_cast_at = 0.0
         self._emergency_recall_source = 0
         kind = "recall home" if self._home_recall_at else "emergency recall"
-        action = (RECALL_HOME_DROPPED if self._home_recall_at
-                  else "emergency-recall-dropped")
+        action = (RECALL_RECORDS[self._home_recall_action]
+                  if self._home_recall_at else "emergency-recall-dropped")
         # A trip home's recall that did not start ends here: she walks
         # (recall_home_step answers "walk").
         self._home_recall_at = 0.0
@@ -10276,7 +10281,7 @@ class FarmTask(BotTask):
         self._home_recall_at = 0.0
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
-            recorder(RECALL_HOME_DROPPED, reason)
+            recorder(RECALL_RECORDS[self._home_recall_action], reason)
 
     def recall_home_blocker(self, client: AtrinikClient, node=None) -> str:
         """Why a trip home may not recall now; empty when it may.
@@ -10310,7 +10315,8 @@ class FarmTask(BotTask):
         mode (recall_waiting), and a recall in flight holds off an
         emergency one, which would bring her to the same savebed.
         ``action``: what it is recorded as once it lands (RECALL_HOME, or
-        RECALL_ERRAND for a town trip that goes home first).
+        RECALL_ERRAND for a town trip that goes home first); given up, as
+        its RECALL_RECORDS drop.
         """
         blocker = self.recall_home_blocker(client, node)
         if blocker:
@@ -10366,7 +10372,8 @@ class FarmTask(BotTask):
         if dropped:
             log.warning("recall home via %s given up: %s", via, dropped)
             if recorder is not None:
-                recorder(RECALL_HOME_DROPPED, f"via {via}: {dropped}")
+                recorder(RECALL_RECORDS[self._home_recall_action],
+                         f"via {via}: {dropped}")
         else:
             log.info("recalled home from %s via %s", origin, via)
             if recorder is not None:
