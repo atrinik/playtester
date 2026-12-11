@@ -327,8 +327,9 @@ Getting the crystal and upgrading it:
     Sera (level 54) circled them, kiting with her spell, and never went
     on to Torathog. Now they, and the map's stone giant guards and
     captain, are passers-by on her way (below, "Passers-by on the
-    way"): left alone unless one stands in her way, which she fights
-    with her sword. Three or more within 4 tiles are still a pack.
+    way"): left alone unless one stands in her way or keeps hitting her
+    for a minute, which she fights with her sword. A pack of them is
+    passed too, as her cone can hurt none of them.
   - **The kill fights with her fielded build.** Live, on 2026-12-07, Sera
     (level 43, fielding the Wizardry cone build) met Torathog's stone
     giant guards with her sword at full mana: the kill step
@@ -3007,7 +3008,8 @@ below it was never reached; 100 of the 102 attacks on her missed.
   `WorldGraph.level_rerolled`), whose authored level says nothing (the
   difficulty 60 world_2_67_-2 spawns ghouls authored at a low level).
   `OUTCLASSED_PACK` (3) or more outclassed creatures within 4 tiles are a
-  pack again: then none is outclassed. The protections against dangerous
+  pack again: then none is outclassed (unless her farm's cone can hurt
+  none of them: below, "Passers-by on the way"). The protections against dangerous
   packs stand: creatures 4 or more levels above her are avoided as before,
   and two within the gap still split.
 - **Cornered, she fights.** Cornered is a pack split with no retreat step
@@ -3048,16 +3050,18 @@ every active threat but its passers-by (its walk hands the farm the
 authored levels: `outclassed_ids`), with its cornered breakout
 unchanged.
 
-## Passers-by on the way (owner decision, 2026-12-11)
+## Passers-by on the way (owner decisions, 2026-12-11)
 
 Live (2026-12-11, `old_outpost_0202`): Sera, level 54 and fielding the
 Wizardry cone build, was on Galann's Revenge's kill step for Torathog
 (stone giant, level 19, at (12, 20)). Instead she circled the map's four
 level 16 lava golems and never killed them: they are immune to fire, so
 Firestorm did nothing, and the spells-only farm kited them (`targets`
-took every threat within 3 tiles; a hit committed her to its attacker).
-The owner: there is little point in killing low-level monsters on the
-way to her farm when they do not block her way.
+took every threat within 3 tiles; a hit committed her to its attacker)
+or, with three of them near her, split from them as a pack
+(`farm-pack-split reason=futile`). The owner: there is little point in
+killing low-level monsters on the way to her farm when they do not block
+her way.
 
 The rule holds on the way to any objective (a quest kill or farm, a farm
 circuit's farm, an errand: every walk with a defence, which the recovery
@@ -3079,15 +3083,31 @@ objective's own map.
   (`NavigateThenTask._passers_by`). An engagement with one is dropped
   (`passer-left`, `navigation-passer-left`). On the farm, her patrol
   steps go round passers-by where a way goes round them.
+- **Packs.** `OUTCLASSED_PACK` (3) or more outclassed creatures within 4
+  tiles are a pack: none is outclassed, so the pack rules apply as
+  before. Unless her spell cannot hurt any of them (owner decision): a
+  farm whose cone none of them takes (`FarmTask.spell_cannot_hurt`: she
+  can cast it, and each is immune to its element or her casts at it did
+  nothing, `cone_useless`) passes them as it would one, the exit room's
+  four lava golems included. A walk with no farm has no spell of hers to
+  judge: its packs keep the pack rules.
 - **Its hits start no fight.** When hit text names only passer-by kinds,
   by name or visual name (or, naming none, only passers-by stand beside
   her: `passer_contact`), the hit neither commits her to an attacker, nor
   starts the off-screen-contact retreat, nor makes the walk's cornered
-  last resort fight. A damaging hit while combat is off makes the server
-  select the attacker and turn combat on (`attack_player_retarget`): once
-  safety has had its say she turns combat off and clears the target, and
-  that tick ends there, since a clear sent after them in the same server
-  tick would drop them (`socket_server_command_queue_reset`).
+  last resort fight, nor makes a pack split's cornered hold close on the
+  pack. A damaging hit while combat is off makes the server select the
+  attacker and turn combat on (`attack_player_retarget`): once safety has
+  had its say she turns combat off and clears the target, and that tick
+  ends there, since a clear sent after them in the same server tick would
+  drop them (`socket_server_command_queue_reset`).
+- **Unless it pesters her** (owner decision). Once passers-by alone have
+  hit or missed her for `PASSER_PEST_SECONDS` (60 s) with no step of hers,
+  every hit of the last 10 s theirs (`PasserPest`), she fights the
+  nearest of the kind the hit text names (`passer-pest`,
+  `navigation-passer-pest`), as one in her way: the contact ends, and
+  with it the hold on her rests and the farm circuit's errands. On the
+  farm only while she is engaged with nothing.
 - **Safety is unchanged.** Heals, the flee line and its attacker count
   (on a neutral farm too), out-healed retreats, emergency recall, retreat
   steps and the walk's held-fire halos still count passers-by. So does the
@@ -3095,68 +3115,76 @@ objective's own map.
   attacker's do, and with no step to take she fights whoever is beside
   her. A pack split's cornered probe steps from passers-by too, though it
   fights only one of the pack.
-- **One in her way is fought.** It is in her way when it stands on one of
-  the next `PASSER_WAY_SQUARES` (2) squares of her path and no path goes
-  round the passers-by within those 2 tiles of her (`passer_in_way`); one
-  farther along a corridor is judged once she nears it. Her path is, on a
-  walk, the local path to where her route leaves the map (`_way_out`: the
-  next route edge's square, or her destination square on the destination
-  map), round learned fixtures and live occupants as her own plan goes;
-  on the farm, her patrol step's path to the square it is taking her to
-  (after its storm and hold rules), round its learned squares: there she
-  engages the one in her way and fights it from the next tick. A learned
-  blocked square that a passer-by stands on counts as the passer-by, not
-  the map. She fights that one on any map, held fire or not, hit or not
-  (`navigation-passer-in-way`, `passer-in-way`), and it stays her fight
-  while she is committed to it, across the walk's hand-over to the farm.
+- **One in her way is fought.** Her way is, on a walk, the local path to
+  where her route leaves the map (`_way_out`: the next route edge's
+  square, or her destination square on the destination map), round
+  learned fixtures and live occupants as her own plan goes; on the farm,
+  her patrol step's path to the square it is taking her to (after its
+  storm and hold rules). Passers-by are in her way when that path, laid
+  through them, runs through one and no path goes round them
+  (`passer_in_way`). The one she fights is the first along her path whose
+  square alone, left open, lets a path through (a golem in a one-wide gap
+  ahead, not one she could walk round before it), else the first along
+  her path. On a walk any passer-by in view counts, at any distance: her
+  plan would never walk her up to one, so she walks up to it and fights
+  it; the walk judges it again every tick, so one that steps aside is let
+  be. On the farm only those within `PASSER_WAY_SQUARES` (2) of her count:
+  its patrol walks up to the others; there she engages the one in her way
+  and fights it from the next tick. A learned blocked square that a
+  passer-by stands on counts as the passer-by, not the map. She fights
+  that one on any map, held fire or not, hit or not
+  (`navigation-passer-in-way`, `passer-in-way`).
 - **With her weapon when her spell cannot hurt it.** When her spell
-  cannot hurt the passer-by in her way (`cone_useless`: the content makes
-  it immune to her cone's element, or her casts at it did nothing) and
-  she wields a weapon, that fight is her weapon's by the ordinary melee
-  rules (`FarmTask.engage_blocker`, `passer-weapon`), as for a target her
-  spell has no shot at (`no_shot_melee`): for that engagement only. So
-  the spells-only rule stands for everything else: her targets are cast
-  at, and a passer-by she is not fighting is never meleed. Without a
-  weapon she fights it as before.
+  cannot hurt the passer-by she fights (`cone_useless`) and she wields a
+  weapon, that fight is her weapon's by the ordinary melee rules
+  (`FarmTask.engage_blocker`, `passer-weapon`), as for a target her spell
+  has no shot at (`no_shot_melee`): for that engagement only. So the
+  spells-only rule stands for everything else: her targets are cast at,
+  and a passer-by she is not fighting is never meleed. Without a weapon
+  she fights it as before. On the farm it stays her fight while she is
+  engaged with it, across the walk's hand-over to the farm, out of
+  league or not.
 - **Her targets are fought** however far below her: Torathog at level 19
   against her 54, and a farm's species on its own map.
-- **Packs keep today's handling.** `OUTCLASSED_PACK` (3) or more
-  outclassed creatures within 4 tiles leave none outclassed, so none is
-  a passer-by and the pack rules apply as before.
 - **Nothing under way, no passers-by.** A walk whose navigation failed (no
   route at all), the farm circuit's escape from a failed route
-  (`_recover_failed_navigation`) and the recovery phase's defence (hit
-  with nothing under way) have none: every attacker is fought as before
+  (`_recover_failed_navigation`, and the walk's own defence for
+  `ROUTE_FAILURE_ESCAPE_GAP_SECONDS` after it: `_passers_off_until`) and
+  the recovery phase's defence (hit with nothing under way) have none:
+  every attacker is fought as before
   (`_defend_while_navigating(passers=False)`).
 
 Regression tests: `test_a_golem_on_her_way_to_torathog_is_left_alone`,
 `test_a_golem_in_her_way_is_fought_with_her_sword`,
 `test_her_target_far_below_her_is_still_fought`,
 `test_a_passer_by_still_counts_for_her_safety`,
-`test_three_golems_near_her_are_a_pack_as_before` (the farm), and
+`test_a_pack_her_cone_cannot_hurt_is_walked_past`,
+`test_a_pack_her_cone_can_hurt_is_a_pack_as_before`,
+`test_a_golem_pestering_her_for_a_minute_is_fought` (the farm), and
 `test_a_passer_by_off_her_way_is_walked_past`,
 `test_a_passer_by_in_her_way_is_fought_unhit`,
+`test_a_passer_by_farther_along_a_one_wide_way_is_walked_up_to`,
+`test_a_chokepoint_passer_by_is_the_one_in_her_way`,
+`test_a_passer_by_pestering_her_on_her_way_is_fought`,
 `test_a_passer_by_selected_by_its_hit_turns_combat_off`,
 `test_a_passer_by_beside_a_pack_never_holds_her_split`,
 `test_a_critical_escape_with_no_step_fights_a_passer_by`,
 `test_a_defence_with_nothing_under_way_fights_a_passer_by`,
+`test_passers_by_stay_off_while_a_failed_route_is_escaped`,
 `test_three_passers_by_near_her_are_a_pack_as_before` (the walk).
 
-Accepted limits: "in her way" looks two squares along her path, so she
-walks up to a passer-by farther along a corridor before it counts; on the
-farm her way is her patrol path only, so a passer-by between her and a
-target she is engaged with is not judged (approach and kite steps go
-round occupied squares, as before); whether her spell can hurt a
-creature is known only for cone elements and cone casts, so a
-single-target caster casts at one in her way; a cone she casts at a
-target still burns a passer-by inside it (a pack cast never wakes one,
-as for any bystander); a passer-by that keeps hitting her while she
-holds still on the farm keeps her in contact, so she takes no rest and
-the circuit starts no errand until it gives up or she moves on; and her
-own target counts toward `OUTCLASSED_PACK` as before, so Torathog and the
-two stone giant captains beside his spawn ((12, 17), (13, 22)), all
-within 4 tiles of her, are a pack, as are three of the exit room's four
-lava golems.
+Accepted limits: on the farm her way is her patrol path only, so a
+passer-by between her and a target she is engaged with is not judged
+(approach and kite steps go round occupied squares, as before); whether
+her spell can hurt a creature is known only for cone elements and cone
+casts, so a single-target caster casts at one in her way, and a pack of
+creatures such a spell cannot hurt keeps the pack rules; a cone she casts
+at a target still burns a passer-by inside it (a pack cast never wakes
+one, as for any bystander); a passer-by's hits still hold her rests and
+the circuit's errands for up to `PASSER_PEST_SECONDS`; and her own
+target counts toward `OUTCLASSED_PACK` as before, so Torathog and the two
+stone giant captains beside his spawn ((12, 17), (13, 22)), all within 4
+tiles of her, are a pack her cone can hurt: the pack rules apply there.
 
 ## Retreat tactics (2026-11-25)
 
