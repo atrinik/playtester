@@ -14846,8 +14846,9 @@ class FarmCircuitTask(BotTask):
         (send_cure_funding_farm_home), on autoplay's other farms she asks
         to (errand_home, request_errand_home) when it has a deadline to
         clear there and no route from here was the cause
-        (strict_route_refused); and it counts for her feedback, with the map she
-        stood on (note_strict_unroutable). Any other failure: nothing."""
+        (strict_route_refused); and it counts for her feedback, with the
+        map she stood on (note_strict_unroutable). Any other failure:
+        nothing."""
         if self.failure_backoff(error, 0.0) != self.STRICT_ROUTE_RETRY_SECONDS:
             return
         source = client.state.map.path
@@ -17066,16 +17067,11 @@ class FarmCircuitTask(BotTask):
             elif trip.status == TaskStatus.FAILED:
                 log.warning("mass identification failed: %s", trip.error)
                 smith = getattr(trip, "identify_smith", "")
-                # Not for want of a strict route from off her savebed's
-                # map: that is no fault of this smith, and a trip home
-                # (request_errand_home) or a move fixes it. From home, the
-                # next smith is the way on.
-                home = getattr(client.state, "savebed_map", "") or ""
-                away = bool(home) and client.state.map.path != home
-                if (smith and trip.task.status == TaskStatus.READY and
-                        not (away and strict_route_refused(trip.error))):
+                if smith and trip.task.status == TaskStatus.READY:
                     # She never reached this smith: the next cheapest
-                    # one is tried shortly (identify_smith).
+                    # one is tried shortly (identify_smith). An errand
+                    # trip home tries them all again on arrival
+                    # (AutoplayTask._errand_home_arrived).
                     smith_unreachable(client)[smith] = (
                         time.time() + SMITH_UNREACHABLE_SECONDS)
                     self._identification_retry_at = (
@@ -18296,10 +18292,10 @@ class RecoveryTask(BotTask):
                 # came home for (the heal restock and the storage chest
                 # are not recovery errands) run from here first. Only
                 # their strict-route retries are cleared: those within the
-                # first retry's window here, and the resumed circuit drops
-                # any a strict refusal set on another map, however far it
-                # backed off (_release_strict_retries). A longer backoff (a
-                # full chest, a failed trip) still holds.
+                # first retry's window here (any a strict refusal set on
+                # another map were dropped above, however far they backed
+                # off: _release_strict_retries). A longer backoff (a full
+                # chest, a failed trip) still holds.
                 services = self.services
                 now = services.clock()
                 for name in CURE_FUNDING_FARM_HOME_TRIPS:

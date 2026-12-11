@@ -760,10 +760,11 @@ because it can cross Dragons Island maps.
   `ERRAND_HOME_GIVE_UP_SECONDS` (6 h, `errand-home-given-up`) and farms
   on. The cure-funding farm keeps its own break home
   ([COMBAT.md](../COMBAT.md)). A circuit started by hand never asks. The
-  state is in memory only. A strict refusal off her savebed's map no
-  longer passes over the smith she was going to (`smith_unreachable`): a
-  trip home fixes it. From her savebed, or for a smith whose map is
-  itself a hazard, the next smith is tried as before.
+  state is in memory only. A smith she could not reach is still passed
+  over for 6 h (`smith_unreachable`), but arriving home from an errand
+  trip clears those marks, so identify-all goes to the cheapest smith
+  she can reach from her savebed. Successive smiths refused from one map
+  back off like any strict trip (120 s, 240 s, ...).
 - **Back-off.** A refused strict trip no longer retries every 120 s.
   Each refusal in a row of the same errand from the same map doubles
   the wait, from `STRICT_ROUTE_RETRY_SECONDS` (120 s) up to

@@ -14,7 +14,7 @@ from .catalog_quest_tasks import (CatalogQuestTask, ManaCrystalUpgradeTask,
                                   POLICIES, QuestErrandTask)
 from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          FarmCircuitTask, NavigateThenTask, RecoveryTask,
-                         begin_errand_home,
+                         begin_errand_home, smith_unreachable,
                          cure_funding_farm, cure_funding_farm_alerts,
                          cure_funding_farm_home,
                          has_working_recall, heal_restock_alerts, identify_alerts, bag_alerts,
@@ -668,7 +668,10 @@ class AutoplayTask(BotTask):
     def _errand_home_arrived(self, client: AtrinikClient) -> None:
         """Home from an errand trip, recorded: the circuit started next, at
         her savebed, runs the refused trips before it walks back to a farm
-        (FarmCircuitTask._release_strict_retries)."""
+        (FarmCircuitTask._release_strict_retries). The smiths she could not
+        reach from the farm (smith_unreachable) are tried again from here:
+        identify-all goes to the cheapest she can reach from home."""
+        smith_unreachable(client).clear()
         log.info("errand trip home arrived at %s", client.state.map.path)
         recorder = getattr(client, "record_action", None)
         if recorder is not None:

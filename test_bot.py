@@ -30099,37 +30099,38 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                                          "_banking_retry_at")
         self.assertTrue(replacement.errand_home)
 
-    def test_a_strict_refusal_from_the_farm_bans_no_smith(self):
-        # Review of https://github.com/atrinik/playtester/pull/184: a
-        # refusal for want of a strict route from where she stands is no
-        # fault of the smith. Banning Kulgar for hours sent the identify she
-        # went home for to a dearer smith, or skipped it. A smith whose map
-        # is itself a hazard is still passed over.
+    def test_an_errand_trip_home_tries_every_smith_again(self):
+        # Review of https://github.com/atrinik/playtester/pull/184: a smith
+        # she could not reach from the farm is passed over, as before, so
+        # the next is tried; but from home, where the errand trip takes
+        # her, the cheapest she can reach should get the identify, not a
+        # dearer one for 6 h.
         from .navigation import smith_unreachable
 
         client, _ = self.client(level=54)
+        autoplay = self.autoplay_farming(client)
+        circuit = autoplay.child
         self.place(client, (self.TREES, (12, 12)))
-        circuit = FarmCircuitTask(built_graph(), [(self.TREES, "")])
-
-        def refuse(error):
-            trip = _DoneErrand(status=TaskStatus.FAILED, error=error)
-            trip.identify_smith = "Kulgar"
-            circuit._identification = trip
-            asyncio.run(circuit._tick_running_service(client))
-            self.assertIsNone(circuit._identification)
-
-        no_route = ("no route to /shattered_islands/world_8_79 avoiding every "
-                    "known hazard: no component route")
-        refuse(no_route)
-        self.assertNotIn("Kulgar", smith_unreachable(client))
-        refuse("/shattered_islands/world_8_79 is itself a known hazard")
+        trip = _DoneErrand(status=TaskStatus.FAILED, error=(
+            "no route to /shattered_islands/world_8_79 avoiding every known "
+            "hazard: no component route"))
+        trip.identify_smith = "Kulgar"
+        circuit._identification = trip
+        asyncio.run(circuit._tick_running_service(client))
         self.assertIn("Kulgar", smith_unreachable(client))
-        # From her savebed a trip home cannot help: the next smith is the
-        # way on, as before.
-        smith_unreachable(client).clear()
+        self.assertIn("identify-all from", circuit.errand_home)
+        circuit.ready_for_handover = lambda client: True
+        asyncio.run(autoplay.tick(client))
+        self.assertEqual(autoplay.phase, "errand-home")
+        walk = autoplay.child
+
+        async def arrived(client):
+            walk.complete()
+
+        walk.tick = arrived
         self.place(client, self.HOME)
-        refuse(no_route)
-        self.assertIn("Kulgar", smith_unreachable(client))
+        asyncio.run(autoplay.tick(client))
+        self.assertNotIn("Kulgar", smith_unreachable(client))
 
     def test_recovery_at_home_drops_strict_retries_from_the_farm(self):
         # Review of https://github.com/atrinik/playtester/pull/184:
