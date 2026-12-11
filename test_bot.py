@@ -30427,8 +30427,10 @@ class FarmStallTests(RouteDeathReachIsolation, unittest.TestCase):
         # The stall path, not the ordinary child tick's handler (which
         # leaves the watched circuit in place), dropped it.
         self.assertIsNone(autoplay._stall_child)
-        self.assertIn("farm stalled 20 min on " + self.TREES,
-                      self.detail(client, "autoplay-disconnect"))
+        disconnect = self.detail(client, "autoplay-disconnect")
+        self.assertIn("farm stalled 20 min on " + self.TREES, disconnect)
+        # The state that held her is kept with it.
+        self.assertIn("; services: ", disconnect)
         self.assertNotIn("autoplay-farm-stall", self.actions(client))
         self.assertFalse(client.state.farm_zone_quarantine)
 

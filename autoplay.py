@@ -764,7 +764,7 @@ class AutoplayTask(BotTask):
             if recorder is not None:
                 recorder("autoplay-disconnect",
                          f"{self.phase}: {self.child.name}: "
-                         f"farm stalled {minutes} min on {where}")
+                         f"farm stalled {minutes} min on {where}; {report}")
             self.child = None
             self._stall_child = self._stall_mark = None
             raise
