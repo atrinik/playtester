@@ -44002,6 +44002,18 @@ class HealsLandInMeleeTests(unittest.TestCase):
             self.action_until = now + seconds
             self.client.state.stats["action_time"] = seconds
             self.client.state.stat_observed_at["action_time"] = now
+            # The stats event, to a test's own handlers (watched). None
+            # awaits on a stats event, so each coroutine runs to its end.
+            for handler in list(getattr(self.client, "handlers", ())):
+                result = handler(types.SimpleNamespace(
+                    kind="stats", data={"action_time": seconds}))
+                if asyncio.iscoroutine(result):
+                    try:
+                        result.send(None)
+                    except StopIteration:
+                        continue
+                    result.close()
+                    raise AssertionError("a stats handler awaited")
 
         def tick(self):
             now = self.clock.now
@@ -44131,7 +44143,9 @@ class HealsLandInMeleeTests(unittest.TestCase):
                 server.combat = True
                 client.state.combat = True
                 for handler in list(handlers):
-                    asyncio.run(handler(types.SimpleNamespace(kind="target")))
+                    result = handler(types.SimpleNamespace(kind="target"))
+                    if asyncio.iscoroutine(result):
+                        asyncio.run(result)
             if step % engine_every == 0:
                 asyncio.run(policy.enforce(client))
             self.clock.now += server_tick
@@ -44145,7 +44159,7 @@ class HealsLandInMeleeTests(unittest.TestCase):
         self.assertGreater(server.swings, 0)
 
     def test_the_retarget_answer_keeps_the_heals_restore(self):
-        from .tasks import install_caster_combat_guard
+        from .tasks import install_action_timer_log, install_caster_combat_guard
         client, server = self.melee(self.spell())
         handlers = []
         client.add_handler = handlers.append
@@ -44166,8 +44180,10 @@ class HealsLandInMeleeTests(unittest.TestCase):
         self.assertEqual(len(server.landed), 1)
         self.assertTrue(server.combat)
         self.assertEqual(client.combat[-1], True)
+        # The guard and the action-timer log, each installed once.
         install_caster_combat_guard(client)
-        self.assertEqual(len(handlers), 1)
+        install_action_timer_log(client)
+        self.assertEqual(len(handlers), 2)
 
     def test_combat_comes_back_on_with_each_cast(self):
         from .tasks import heal_waiting
@@ -44253,6 +44269,306 @@ class HealsLandInMeleeTests(unittest.TestCase):
         asyncio.run(policy.enforce(client))
         self.assertEqual(policy._last_heal, server.landed[0])
         self.assertFalse(policy.heal_in_flight())
+
+    @staticmethod
+    def watched(client, weapon_speed=WEAPON_SPEED):
+        """Her event handlers kept (the simulated server's stats events
+        reach them), her weapon speed known, and her heal feedback
+        counted in ``client.noted``."""
+        client.state.stats["weapon_speed"] = weapon_speed
+        client.handlers = []
+        client.add_handler = client.handlers.append
+        client.noted = []
+        client.note_heal_unanswered = client.noted.append
+        return client
+
+    def cast_the_server_drops(self, weapon_speed=WEAPON_SPEED, heal=None):
+        """Her heal (minor healing by default) sent once her timer ran out
+        as she counts it, while the server's still runs, so it is dropped
+        without a word; watched, combat off."""
+        client, server = self.melee(heal or self.spell())
+        self.watched(client, weapon_speed)
+        client.state.stats["action_time"] = 0
+        server.combat = client.state.combat = False
+        policy = SafetyPolicy()
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(len(server.fires), 1)
+        self.assertEqual(server.landed, [])
+        self.assertTrue(policy.heal_in_flight())
+        return client, server, policy
+
+    def answered_by(self, client, server, *timers):
+        """The server's action-timer updates after her cast, one every
+        50 ms, each seen by her handlers as it arrives (the stats event)."""
+        for seconds in timers:
+            self.clock.now += 0.05
+            server.set_timer(seconds)
+
+    @staticmethod
+    def heal_records(client):
+        return [record for record in client.decisions
+                if record[0].startswith("heal-")]
+
+    def test_a_cast_lost_to_her_swing_is_the_known_race(self):
+        # https://github.com/atrinik/playtester/issues/180: her swing took
+        # the server tick her timer ran out, and the FIRE that followed
+        # found it running again. The update that answers the cast is her
+        # swing's (her weapon speed): the known race, recorded and retried,
+        # never heal feedback.
+        client, server, policy = self.cast_the_server_drops()
+        self.answered_by(client, server, self.WEAPON_SPEED)
+        asyncio.run(policy.enforce(client))
+        self.assertFalse(policy.heal_in_flight())
+        self.assertEqual(self.heal_records(client),
+                         [("heal-lost-to-swing", "via minor healing")])
+        self.assertEqual(client.noted, [])
+        self.assertEqual(policy._last_heal, 0.0)
+        # Sent again once the swing's timer has run out, with no cooldown.
+        self.assertLessEqual(policy._heal_retry_at, self.clock.now)
+        self.clock.now += self.WEAPON_SPEED + 0.2
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(len(server.fires), 2)
+        self.assertEqual(len(server.landed), 1)
+        self.clock.now += 0.1
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(policy._last_heal, server.landed[0])
+        self.assertEqual(len(self.heal_records(client)), 1)
+
+    def test_the_first_timer_after_the_cast_answers_it(self):
+        # Taken but failed without a word (one tick: no SP spent), and her
+        # swing a server tick later, both before her next tick: the first
+        # answers the cast. It waits out the cooldown and is no drop.
+        client, server, policy = self.cast_the_server_drops()
+        self.answered_by(client, server, 0.125, self.WEAPON_SPEED)
+        asyncio.run(policy.enforce(client))
+        self.assertFalse(policy.heal_in_flight())
+        self.assertEqual(self.heal_records(client),
+                         [("heal-failed", "via minor healing")])
+        self.assertEqual(client.noted, [])
+        self.assertEqual(policy._last_heal, 0.0)
+        self.assertGreater(policy._heal_retry_at, self.clock.now)
+
+    def test_a_cast_answered_by_its_own_timer_lands(self):
+        # The cast's own timer (minor healing: 9 ticks), with no heal
+        # message read: the server took it.
+        client, server, policy = self.cast_the_server_drops()
+        sent = policy._heal_pending[0]
+        self.answered_by(client, server, 1.125)
+        asyncio.run(policy.enforce(client))
+        self.assertFalse(policy.heal_in_flight())
+        self.assertEqual(policy._last_heal, sent)
+        self.assertEqual(self.heal_records(client), [])
+        self.assertEqual(client.noted, [])
+
+    def test_only_a_true_drop_counts_towards_heal_feedback(self):
+        # No answer and no timer for heal_confirm_seconds, no swing in the
+        # way (combat off): a true drop, counted for the playtester draft.
+        client, server, policy = self.cast_the_server_drops()
+        self.clock.now += 0.5
+        asyncio.run(policy.enforce(client))
+        self.assertTrue(policy.heal_in_flight())
+        self.clock.now += 0.6
+        asyncio.run(policy.enforce(client))
+        self.assertIn(("heal-unconfirmed", "via minor healing"),
+                      client.decisions)
+        self.assertEqual(client.noted, ["minor healing"])
+
+    def test_without_her_weapon_speed_a_timer_waits_for_the_word(self):
+        # A swing cannot be told from the cast's own timer: the heal waits
+        # for the server's word, as before, then counts as unanswered.
+        client, server, policy = self.cast_the_server_drops(weapon_speed=0)
+        self.answered_by(client, server, self.WEAPON_SPEED)
+        asyncio.run(policy.enforce(client))
+        self.assertTrue(policy.heal_in_flight())
+        self.clock.now += 1.0
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(self.heal_records(client),
+                         [("heal-unconfirmed", "via minor healing")])
+        # One tick still reads as a failed cast.
+        client, server, policy = self.cast_the_server_drops(weapon_speed=0)
+        self.answered_by(client, server, 0.125)
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(self.heal_records(client),
+                         [("heal-failed", "via minor healing")])
+
+    def test_a_heal_on_her_friendly_target_settles_it(self):
+        # A heal goes to the friendly target she has selected: "The spell
+        # heals <name> ..." (cast_heal). It landed, recorded as gone to her
+        # target; her own health counts (HEALED_MESSAGE) still read only
+        # heals of her.
+        from .tasks import HEALED_MESSAGE, heal_landed
+        client, _ = self.melee(self.spell())
+        pending = (self.clock.now, client.state.message_count, 24,
+                   c.TYPE_SPELL, 1)
+        self.assertIsNone(heal_landed(client, pending))
+        client.state.add_message(0, "white", "The spell heals Tilly for 12 hp!")
+        self.assertIs(heal_landed(client, pending), True)
+        self.assertIsNone(HEALED_MESSAGE.match("The spell heals Tilly for 12 hp!"))
+        client, server, policy = self.cast_the_server_drops()
+        sent = policy._heal_pending[0]
+        client.state.add_message(0, "white", "The spell heals Tilly for 12 hp!")
+        self.answered_by(client, server, 1.125)
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(policy._last_heal, sent)
+        self.assertEqual(self.heal_records(client),
+                         [("heal-went-to-target", "via minor healing")])
+        # Healing her: no such record.
+        client, server, policy = self.cast_the_server_drops()
+        client.state.add_message(0, "white", "The spell heals you for 12 hp!")
+        asyncio.run(policy.enforce(client))
+        self.assertFalse(policy.heal_in_flight())
+        self.assertEqual(self.heal_records(client), [])
+
+    def test_heals_lost_to_the_swing_race_are_no_feedback(self):
+        # https://github.com/atrinik/playtester/issues/180 end to end: a
+        # hit re-armed combat during the wait, and her swing took her
+        # timer as it ran out; its new timer is still on its way to her
+        # when her countdown and margin run out. The cast that follows is
+        # dropped, combat comes back on with it (as before), and the
+        # swing's timer answers it: recorded as the race and sent again,
+        # never heal feedback, and the next cast lands.
+        client, server = self.melee(self.spell())
+        self.watched(client)
+        policy = SafetyPolicy()
+        asyncio.run(policy.enforce(client))
+        self.assertFalse(server.combat)
+        self.clock.now += self.WEAPON_SPEED
+        server.combat = client.state.combat = True
+        server.swings += 1
+        server.action_until = self.clock.now + self.WEAPON_SPEED
+        self.clock.now += 0.15
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(len(server.fires), 1)
+        self.assertEqual(server.landed, [])
+        self.assertTrue(server.combat)
+        # The swing's timer reaches her after the cast went.
+        self.clock.now += 0.05
+        server.set_timer(self.WEAPON_SPEED)
+        self.run_for(client, server, policy, 3.0)
+        self.assertEqual(len(server.landed), 1)
+        self.assertEqual(self.heal_records(client),
+                         [("heal-lost-to-swing", "via minor healing")])
+        self.assertEqual(client.noted, [])
+        self.assertEqual(policy._last_heal, server.landed[0])
+
+    def test_a_timer_after_the_heals_wait_is_not_its_answer(self):
+        # A heal settled late (a tick that skipped her safety policy): the
+        # first timer after its send came only after its wait for one, so
+        # it is another action's (here a cone's nine ticks): a true drop,
+        # not a heal taken.
+        client, server, policy = self.cast_the_server_drops()
+        self.clock.now += policy.heal_confirm_seconds + 0.05
+        server.set_timer(1.125)
+        self.clock.now += 0.2
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(policy._last_heal, 0.0)
+        self.assertEqual(self.heal_records(client),
+                         [("heal-unconfirmed", "via minor healing")])
+        self.assertEqual(client.noted, ["minor healing"])
+
+    def test_a_timer_before_the_heal_is_not_its_answer(self):
+        # Her swing's timer, logged before the cast went: a cast the server
+        # then drops without a word, combat off, is a true drop, never read
+        # from that older swing.
+        from .tasks import install_action_timer_log
+        client, server = self.melee(self.spell())
+        self.watched(client)
+        install_action_timer_log(client)
+        server.set_timer(self.WEAPON_SPEED)
+        server.combat = client.state.combat = False
+        self.clock.now += self.WEAPON_SPEED + 0.2
+        server.action_until = self.clock.now + 1.0
+        policy = SafetyPolicy()
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(len(server.fires), 1)
+        self.assertEqual(server.landed, [])
+        self.clock.now += policy.heal_confirm_seconds + 0.05
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(self.heal_records(client),
+                         [("heal-unconfirmed", "via minor healing")])
+        self.assertEqual(client.noted, ["minor healing"])
+
+    def test_a_drop_in_melee_reads_as_the_race(self):
+        # The accepted trade-off: in melee a cast dropped for another
+        # reason (here every one, as for a spell the server does not find)
+        # is followed by her swing, combat being back on, and reads as the
+        # race: no feedback. Out of melee the same drop has no swing after
+        # it and is a true drop (test_only_a_true_drop_counts_towards_heal_
+        # feedback).
+        client, server = self.melee(self.spell())
+        self.watched(client)
+
+        async def fire(direction, tag=0):
+            server.fires.append(self.clock.now)
+
+        client.fire = fire
+        policy = SafetyPolicy()
+        self.run_for(client, server, policy, 3.0)
+        self.assertEqual(server.landed, [])
+        self.assertIn(("heal-lost-to-swing", "via minor healing"),
+                      self.heal_records(client))
+        self.assertEqual(client.noted, [])
+
+    def test_a_heal_message_wins_over_a_timer_of_her_swings_length(self):
+        # Her weapon as fast as the cast: the heal's message comes before
+        # its timer, so the cast is landed, not lost to a swing.
+        client, server = self.melee(self.spell())
+        self.watched(client, weapon_speed=self.CAST_TIME)
+        client.state.stats["action_time"] = 0
+        server.action_until = 0.0
+        server.combat = client.state.combat = False
+        policy = SafetyPolicy()
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(len(server.landed), 1)
+        self.clock.now += 0.1
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(policy._last_heal, server.landed[0])
+        self.assertEqual(self.heal_records(client), [])
+
+    def test_a_rod_answered_by_its_own_delay_lands(self):
+        # A rod answers with her magic-device skill time plus its own
+        # delay, never one tick: its timer is taken.
+        rod = Item(26, item_type=c.TYPE_ROD, quality=100,
+                   name="rod of minor healing", flags=c.ITEM_APPLIED)
+        client, server, policy = self.cast_the_server_drops(heal=rod)
+        sent = policy._heal_pending[0]
+        self.answered_by(client, server, 0.625)
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(policy._last_heal, sent)
+        self.assertEqual(self.heal_records(client), [])
+
+    def test_the_real_client_keeps_each_timer_update(self):
+        # Through AtrinikClient's own stats packets: the cast's one-tick
+        # answer, then her swing, both before her next tick.
+        import struct
+        client, _ = self.real_client()
+        client.state.stats["weapon_speed"] = self.WEAPON_SPEED
+        fired = []
+
+        async def fire(direction, tag=0):
+            fired.append(tag)
+
+        async def clear():
+            pass
+
+        client.fire = fire
+        client.clear_actions = clear
+        policy = SafetyPolicy()
+        asyncio.run(policy.enforce(client))
+        self.clock.now += self.WEAPON_SPEED + 0.2
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(fired, [24])
+        for seconds in (0.125, self.WEAPON_SPEED):
+            self.clock.now += 0.05
+            payload = bytes((c.STAT_ACTION_TIME,)) + struct.pack(
+                ">" + c.STAT_FORMATS[c.STAT_ACTION_TIME], seconds)
+            asyncio.run(client._handle_stats(Cursor(payload), payload))
+        self.assertEqual(client.state.stats["action_time"], self.WEAPON_SPEED)
+        asyncio.run(policy.enforce(client))
+        self.assertFalse(policy.heal_in_flight())
+        self.assertEqual([record["action"] for record in client.action_history
+                          if record["action"].startswith("heal-")],
+                         ["heal-failed"])
 
     def test_a_potion_goes_at_once_with_combat_on(self):
         potion = Item(27, item_type=c.TYPE_POTION, quality=100,
@@ -51302,6 +51618,17 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.answer(client, self.ACTION_TIME)
         self.assertFalse(task.cast_timer_ready(client))
         self.wait(client, task)
+        self.assertTrue(task.cast_timer_ready(client))
+        # Unanswered, the heal holds the cone for as long as it waits for
+        # its own answer (heal_confirm_seconds), past the cone's 0.5 s: a
+        # cone sent sooner would answer for it (heal_timer_answer).
+        client, task = self.farm((10, 8))
+        task.safety._heal_pending = (time.monotonic() - 0.7, 0, self.HEAL,
+                                     c.TYPE_SPELL, 1)
+        self.assertFalse(task.cast_timer_ready(client))
+        task.safety._heal_pending = (
+            time.monotonic() - task.safety.heal_confirm_seconds - 0.1, 0,
+            self.HEAL, c.TYPE_SPELL, 1)
         self.assertTrue(task.cast_timer_ready(client))
 
     def test_fighting_back_skips_only_the_top_up(self):
