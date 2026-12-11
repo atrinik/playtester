@@ -201,8 +201,9 @@ def parser() -> argparse.ArgumentParser:
              "the bot's service user")
     feedback = sub.add_parser(
         "feedback",
-        help="her feedback queue in her memory database: list, show, approve, "
-             "reject and edit (no network), and the separate filer (file)")
+        help="her feedback queue in her memory database: list, show, reject, edit "
+             "and approve (no network), and the separate filer (file), which files "
+             "every screened item and keeps its issue up to date")
     feedback_sub = feedback.add_subparsers(dest="feedback_command", required=True)
     feedback_list = feedback_sub.add_parser("list", help="list feedback items")
     feedback_list.add_argument("--kind", default="")
@@ -217,20 +218,25 @@ def parser() -> argparse.ArgumentParser:
     feedback_show.add_argument("--markdown", action="store_true",
                                help="print the Markdown copy to file by hand")
     feedback_approve = feedback_sub.add_parser(
-        "approve", help="approve one screened item for the filer (run as the bot's "
-                        "service user on CT130)")
+        "approve", help="queue one screened item for the filer now (optional: the "
+                        "running bot queues every screened item itself; run as the "
+                        "bot's service user on CT130)")
     feedback_approve.add_argument("item", help="its id, or its fingerprint (pt-...)")
     feedback_approve.add_argument(
         "--file-anyway", action="store_true",
-        help="for an item in needs-review: file it despite the possible duplicates")
-    feedback_reject = feedback_sub.add_parser("reject", help="reject one item for good")
+        help="no effect, kept for compatibility: the filer never holds an item back "
+             "for possible duplicates")
+    feedback_reject = feedback_sub.add_parser(
+        "reject", help="reject one item for good; for a filed or fixed item, the "
+                       "playtester stops updating its issue (GitHub is left as it is)")
     feedback_reject.add_argument("item", help="its id, or its fingerprint (pt-...)")
     feedback_reject.add_argument(
         "--duplicate", metavar="ISSUE_URL", default="",
         help="mark it a duplicate of this existing issue instead")
     feedback_edit = feedback_sub.add_parser(
-        "edit", help="change an item's title, body, labels, type, repository or "
-                     "target; it becomes a draft again and is screened again")
+        "edit", help="change the title, body, labels, type, repository or target of "
+                     "an item not yet filed; it becomes a draft again, is screened "
+                     "again and then queued for the filer")
     feedback_edit.add_argument("item", help="its id, or its fingerprint (pt-...)")
     feedback_edit.add_argument("--title")
     feedback_edit.add_argument("--body-file", type=Path,
@@ -243,8 +249,8 @@ def parser() -> argparse.ArgumentParser:
     feedback_edit.add_argument("--target", metavar="new-issue|ISSUE_URL",
                                help="a new issue, or a comment on this existing issue")
     feedback_file = feedback_sub.add_parser(
-        "file", help="the filer: file approved items with the GitHub App (its own "
-                     "systemd unit; without the App key, a dry run)")
+        "file", help="the filer: file queued items and update their issues with the "
+                     "GitHub App (its own systemd unit; without the App key, a dry run)")
     feedback_file.add_argument(
         "--app-id", default=os.getenv("ATRINIK_PLAYTESTER_FEEDBACK_APP_ID", ""),
         help="the GitHub App's ID or client ID")
@@ -255,7 +261,8 @@ def parser() -> argparse.ArgumentParser:
     feedback_file.add_argument("--dry-run", action="store_true",
                                help="send nothing; print the Markdown copies")
     feedback_file.add_argument("--limit", type=int, default=5,
-                               help="at most this many items a run (default: %(default)s)")
+                               help="at most this many new filings a run "
+                                    "(default: %(default)s)")
     shadow = sub.add_parser(
         "route-shadow",
         help="her shadow planning report, read from her memory database (no network)")
@@ -279,11 +286,16 @@ def memory_path(runtime_state: str) -> Path:
 
 FEEDBACK_WRITES = ("approve", "reject", "edit", "file")
 NOT_SCREENED = "(not yet screened by the running bot)"
+# What each decision takes (automatic filing, owner decision 2026-12-11):
+# a filed or fixed item can still be rejected, which stops its updates.
+FEEDBACK_UNFILED = ("draft", "approved", "needs-review", "failed", "snoozed")
+FEEDBACK_REJECTABLE = (*FEEDBACK_UNFILED, "filed", "filed-unlabelled", "fixed")
 
 
 def feedback_command(args: argparse.Namespace) -> int:
     """``feedback list|show|approve|reject|edit|file``: local, and no
-    network except ``file`` (the filer, feedback_filer.py).
+    network except ``file`` (the filer, feedback_filer.py, which files the
+    items the running bot queued and keeps their issues up to date).
 
     Reads the rows of the server, account and character given by
     ``--host``, ``--port``, ``--account`` and ``--character``, as the bot
@@ -295,7 +307,7 @@ def feedback_command(args: argparse.Namespace) -> int:
     import sys
 
     from .feedback import common_terms
-    from .memory import BotMemory
+    from .memory import FEEDBACK_SYNC_COLUMNS, BotMemory
 
     path = memory_path(args.runtime_state)
     if not args.character:
@@ -320,7 +332,8 @@ def feedback_command(args: argparse.Namespace) -> int:
             print(f"feedback: {path} has no feedback queue yet (no bot of this "
                   "version has opened it)")
             return 1
-        if writes and not (memory.has_columns("feedback_items", ("edited", "file_anyway"))
+        if writes and not (memory.has_columns("feedback_items", ("edited", "file_anyway",
+                                                                 *FEEDBACK_SYNC_COLUMNS))
                            and memory.has_table("feedback_filings")):
             print(f"feedback: {path} has a queue from an older version; start the bot "
                   "of this version once so it can update it")
@@ -395,7 +408,7 @@ def _feedback_read(args: argparse.Namespace, memory, path: Path, private: list) 
             print("No feedback items.")
         for item in items:
             print(f"{item['id']:>5}  {item['short_fingerprint']}  "
-                  f"{'withheld' if item['withheld'] else item['status']:<8} "
+                  f"{'withheld' if item['withheld'] else item['status']:<16} "
                   f"{item['kind']:<8} {item['repo']:<19} x{item['occurrences']:<4} "
                   f"{item['title']}")
         return 0
@@ -419,11 +432,27 @@ def _feedback_read(args: argparse.Namespace, memory, path: Path, private: list) 
           f"{'; type ' + item['issue_type'] if item['issue_type'] else ''}")
     if item.get("issue_url"):
         print(f"Issue: {item['issue_url']}")
+    if item.get("previous_issue_url"):
+        print(f"Came back after: {item['previous_issue_url']}")
+    if item.get("synced_at"):
+        print("Issue last updated: "
+              + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(float(item["synced_at"])))
+              + (f" (version {item['synced_version']})" if item.get("synced_version") else ""))
+    if item["status"] == "fixed":
+        print(f"Closed as completed; filed again only if it comes back in a version newer "
+              f"than {item.get('fixed_version') or '(unknown: never)'}")
+    elif item["status"] == "closed":
+        print("Closed as not planned or a duplicate; the playtester leaves it alone")
     if item["screened"] and item.get("error"):
         print(f"Error: {item['error']}")
-    if item.get("remote_candidates_json") and item["status"] == "needs-review":
-        for candidate in json.loads(item["remote_candidates_json"] or "[]"):
-            print(f"Possible duplicate ({candidate.get('match')}): {candidate.get('url')}")
+    if item.get("remote_candidates_json") and not item["withheld"]:
+        try:
+            candidates = json.loads(item["remote_candidates_json"] or "[]")
+        except ValueError:
+            candidates = []
+        for candidate in candidates if isinstance(candidates, list) else []:
+            if isinstance(candidate, dict):
+                print(f"Possibly related ({candidate.get('match')}): {candidate.get('url')}")
     print(f"Title: {item['title']}")
     print()
     print(item["body_md"], end="")
@@ -432,7 +461,10 @@ def _feedback_read(args: argparse.Namespace, memory, path: Path, private: list) 
 
 def _feedback_decide(args: argparse.Namespace, memory, private: list) -> int:
     """``approve``, ``reject`` and ``edit`` (owner decision, 2026-11-19: the
-    CLI is the only way to decide; the dashboard stays read-only). Each
+    CLI is the only way to decide; the dashboard stays read-only). Since
+    automatic filing (owner decision, 2026-12-11) none is needed: the
+    running bot queues every screened item, approving only queues one
+    sooner, and rejecting a filed or fixed item stops its updates. Each
     changes one row in one statement, only if it has not changed since it
     was read here."""
     import re
@@ -446,8 +478,10 @@ def _feedback_decide(args: argparse.Namespace, memory, private: list) -> int:
         return 1
     item_id, status, now = int(item["id"]), str(item["status"]), time.time()
     label = f"#{item_id} {feedback.short_fingerprint(item['fingerprint'])}"
-    if status not in ("draft", "approved", "needs-review", "failed", "snoozed"):
-        print(f"feedback: {label} is {status}; it can no longer be decided")
+    allowed = FEEDBACK_REJECTABLE if args.feedback_command == "reject" else FEEDBACK_UNFILED
+    if status not in allowed:
+        print(f"feedback: {label} is {status}; it can no longer be "
+              f"{'rejected' if args.feedback_command == 'reject' else 'changed'}")
         return 1
     scope = {"expect_status": (status,), "updated_at": item["updated_at"]}
     changed = (f"feedback: {label} changed meanwhile (the bot, the filer or another "
@@ -455,7 +489,11 @@ def _feedback_decide(args: argparse.Namespace, memory, private: list) -> int:
 
     if args.feedback_command == "reject":
         fields = {"status": "rejected", "decided_at": now, "decided_via": "cli"}
+        filed = status not in FEEDBACK_UNFILED
         if args.duplicate:
+            if filed:
+                print(f"feedback: {label} is already filed; reject it without --duplicate")
+                return 2
             if re.fullmatch(r"https://github\.com/(atrinik/(content|classic|playtester))"
                             r"/issues/\d+", args.duplicate) is None:
                 print("feedback: --duplicate must be an issue URL in atrinik/content, "
@@ -465,6 +503,11 @@ def _feedback_decide(args: argparse.Namespace, memory, private: list) -> int:
         if not memory.update_feedback(args.character, item_id, fields=fields, **scope):
             print(changed)
             return 1
+        if filed:
+            print(f"Rejected {label}: the playtester no longer updates "
+                  f"{item.get('issue_url') or 'its issue'}; the issue on GitHub is left "
+                  "as it is.")
+            return 0
         print(f"{'Marked' if args.duplicate else 'Rejected'} {label}"
               f"{' a duplicate of ' + args.duplicate if args.duplicate else ''}.")
         return 0
@@ -484,25 +527,20 @@ def _feedback_decide(args: argparse.Namespace, memory, private: list) -> int:
         return 1
 
     if args.feedback_command == "approve":
+        # Optional: the running bot queues every screened item itself.
+        # --file-anyway has no effect: nothing is held back for duplicates.
         if status == "approved":
-            print(f"feedback: {label} is already approved")
+            print(f"feedback: {label} is already queued for the filer")
             return 0
-        if status == "needs-review" and not args.file_anyway:
-            print(f"feedback: {label} has possible duplicates (see `feedback show`); "
-                  "reject it with --duplicate ISSUE_URL, or approve it with --file-anyway")
-            return 1
-        if args.file_anyway and status != "needs-review":
-            print("feedback: --file-anyway is only for an item in needs-review")
-            return 2
         fields = {"status": "approved", "decided_at": now, "decided_via": "cli",
-                  "error": None, "file_anyway": int(args.file_anyway)}
+                  "error": None}
         if not memory.update_feedback(args.character, item_id, fields=fields,
                                       require_screened=True, **scope):
             print(changed)
             return 1
-        print(f"Approved {label}. The filer files it once the running bot has screened it "
-              "again; without the App key it stays approved, and this is its Markdown "
-              "copy to file by hand:\n")
+        print(f"Queued {label} for the filer. It files it once the running bot has "
+              "screened it again; without the App key it stays queued, and this is its "
+              "Markdown copy to file by hand:\n")
         print(feedback.markdown_copy(item), end="")
         return 0
 
@@ -551,7 +589,7 @@ def _feedback_decide(args: argparse.Namespace, memory, private: list) -> int:
         print(changed)
         return 1
     print(f"Edited {label}; it is a draft again. The running bot screens it within "
-          "about a minute; then approve it.")
+          "about a minute and then queues it for the filer.")
     return 0
 
 

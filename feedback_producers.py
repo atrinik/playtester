@@ -20,7 +20,9 @@ Friction producers (owner request, 2026-12-07) report her own trouble to
 
 - **Strict errand with no route**: a strict-safety errand (bank, sale,
   storage, identify) found no route to the same authored map
-  ``STRICT_REPEATS`` times in a UTC day. One ``bug`` draft per destination.
+  ``STRICT_REPEATS`` times in a UTC day. One aggregate ``bug`` draft lists
+  every map and errand (owner decision, 2026-12-11; the per-map drafts of
+  before are merged into it, client.AtrinikClient.merge_strict_drafts).
 - **Unanswered heal casts**: ``HEAL_REPEATS`` heals in a UTC day got no
   answer from the server and were sent again. One ``bug`` draft.
 """
@@ -307,10 +309,13 @@ def typo(row: dict[str, Any], *, names: Collection[str] = (), stats: dict[str, A
 
 
 # Friction producers: her own trouble, for atrinik/playtester.
-STRICT_SUBJECT = "routing:strict-unroutable:"
+STRICT_SUBJECT = "routing:strict-unroutable"
+# The per-map drafts before the aggregate (subject: this and the map path).
+STRICT_LEGACY_PREFIX = STRICT_SUBJECT + ":/"
 STRICT_CLAIM = "a strict-safety errand finds no route to its destination"
 STRICT_REPEATS = 10
 _STRICT_DESTINATION = re.compile(r"no route to (/\S+) avoiding every known hazard")
+_STRICT_DAY = re.compile(r"^(\d{4}-\d{2}-\d{2}): ")
 
 
 def strict_destination(error: str) -> str | None:
@@ -322,36 +327,60 @@ def strict_destination(error: str) -> str | None:
 def strict_unroutable(errand: str, destination: str, failures: int, *,
                       stats: dict[str, Any], at: float) -> Finding | None:
     """A strict-safety errand that found no route to ``destination``
-    ``failures`` times today, once that is ``STRICT_REPEATS`` or more."""
+    ``failures`` times today, once that is ``STRICT_REPEATS`` or more: an
+    occurrence of the one aggregate draft, whose items list every map and
+    errand (keyed map and errand, each with the last day it happened)."""
     where = public_map(destination)
     if where is None or failures < STRICT_REPEATS or not errand:
         return None
     day = utc_day(at)
     return Finding(
-        kind="bug", repo="atrinik/playtester", subject=STRICT_SUBJECT + where,
+        kind="bug", repo="atrinik/playtester", subject=STRICT_SUBJECT,
         claim=STRICT_CLAIM,
-        title=f"Strict-safety errands find no route to {where}",
+        title="Strict-safety errands find no route to some destinations",
         evidence={
             "what": prose(
                 "Her strict-safety errands (bank, junk sale, apartment storage, "
                 "identify) route around every known hazard and give up when no "
-                "route remains. One kept failing for the same destination, so the "
-                "errand never ran: money stays unbanked, junk unsold, loot "
-                "unstored."),
-            "where": prose("Map ", name(where), "; the playtester's hazard sets "
-                           "(navigation.py ", name("_plan_strict"), ")."),
+                "route remains. The errands below kept failing for the same "
+                "destination, so they never ran: money stays unbanked, junk "
+                "unsold, loot unstored."),
+            "where": prose("The playtester's hazard sets (navigation.py ",
+                           name("_plan_strict"), "); the destinations are listed "
+                           "under What she saw."),
             "versions": versions(),
-            # No count in the line: a day keeps one line however often
-            # the draft is updated (feedback.merge_evidence).
-            "tried": [prose(f"{day}: ", name(errand), " found no route "
-                            f"{STRICT_REPEATS} or more times.")],
+            # No count in the line: a day keeps one line an errand and map
+            # however often the draft is updated (feedback.merge_evidence).
+            "tried": [prose(f"{day}: ", name(errand), " found no route to ", name(where),
+                            f" {STRICT_REPEATS} or more times.")],
+            "items": [{"key": f"{where}|{errand}",
+                       "text": prose(name(errand), " to ", name(where),
+                                     f": no route {STRICT_REPEATS} or more times a day; "
+                                     f"last {day}.")}],
             "expected": prose(
                 "A strictly safe route, or the hazard sets relaxed where they "
                 "cannot hurt her, so the errand runs."),
             "state": state_parts(stats),
         },
-        labels=("bug",), issue_type="Bug", occurrence=day,
+        labels=("bug",), issue_type="Bug", occurrence=f"{day}|{errand}|{where}",
     )
+
+
+def strict_legacy_tries(evidence: Any) -> list[tuple[str, str]]:
+    """(day, errand) of each "What she tried" line of a per-map draft from
+    before the aggregate ("2026-12-01: `bank deposit` found no route ...")."""
+    found: list[tuple[str, str]] = []
+    tried = evidence.get("tried", []) if isinstance(evidence, dict) else []
+    for line in tried if isinstance(tried, list) else []:
+        parts = [line] if isinstance(line, str) else line
+        if not isinstance(parts, list) or not parts or not isinstance(parts[0], str):
+            continue
+        day = _STRICT_DAY.match(parts[0])
+        errand = next((str(part["code"]) for part in parts
+                       if isinstance(part, dict) and part.get("code")), "")
+        if day and errand:
+            found.append((day.group(1), errand))
+    return found
 
 
 HEAL_SUBJECT = "safety:heal-unanswered"

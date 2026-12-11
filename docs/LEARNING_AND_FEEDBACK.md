@@ -2,7 +2,7 @@
 
 Status: design proposal. Phases F1 (the observation ledger), F2 (fact
 parsers and tile facts), F3 (effective item stats), F4 (scoring gear by
-effective stats), F5 (the draft feedback queue), F6 (owner approval and GitHub filing), F10 (fights by
+effective stats), F5 (the draft feedback queue), F6 (GitHub filing, automatic since 2026-12-11), F10 (fights by
 terrain) and W1 (watching the owner, recording only, behind a flag) are
 implemented; "F1 as built", "F2 as built", "F3 as built", "F4 as built", "F5 as built",
 "F6 as built", "F10 as built" and "W1 as built" in section 6 record where
@@ -26,14 +26,16 @@ all of the following:
    kiting, and no open ground near ranged or caster monsters.
 4. **Unclear hints become feedback.** A door or quest she cannot work out
    from its hints becomes a feedback item, so the map can be fixed.
-5. **A playtester feedback queue that the owner approves.** Sera collects
-   deduplicated findings with evidence in a draft queue on her dashboard.
-   Only an item the owner approves (with the CLI on CT130) is filed as a
-   GitHub issue: on
+5. **A playtester feedback queue.** Sera collects deduplicated findings
+   with evidence in a draft queue on her dashboard and files them as GitHub
+   issues: on
    `atrinik/content` for content, on `atrinik/classic` for engine and client
    bugs, and on `atrinik/playtester` for findings about the bot itself. The
+   owner first chose to approve each item with the CLI on CT130; since
+   2026-12-11 (owner decision) every item that passes the privacy screen is
+   filed without approval and its issue kept up to date (4.10.6). The
    only credential is a small GitHub App with Issues write, whose key only
-   the separate filer reads, and only when an item is filed.
+   the separate filer reads.
 6. **Anything else her history shows,** including equipment comparison,
    clearer item examination (what "+N" really does), and evidence-based
    balance comparisons. She does not duplicate the balance issues that
@@ -259,8 +261,8 @@ reach a square.
   authenticates, and whether it forwards, strips or rewrites `Origin`, was
   not checked: the bot is stopped and contact was limited to GET. The
   check is a single owner-run request (open question 1). The design does
-  not depend on the answer: since 2026-11-19 approval is CLI-only and the
-  dashboard has no feedback write route (4.10.5).
+  not depend on the answer: since 2026-11-19 the owner decides only with
+  the CLI and the dashboard has no feedback write route (4.10.5).
 - The page builds HTML with template strings and an `esc` helper
   (`web_static/app.js:8`). Responses send `X-Content-Type-Options: nosniff`
   (`web_server.py:795`) but no Content-Security-Policy.
@@ -382,9 +384,14 @@ is unverified (ROUTING section 7).
    first runs as "would do" decisions, behind a flag that the owner sets in
    the bot's configuration on CT130. Recording and the draft queue change no
    behaviour.
-6. **Nothing leaves the machine without the owner.** Drafts stay local. No
-   GitHub request of any kind, searches included, happens before the owner
-   approves an item, and she approves only with the CLI on CT130, never on
+6. **Nothing leaves the machine unscreened.** Drafts stay local until the
+   running bot has screened them with her full private terms; it then
+   queues them for filing without waiting on anyone (owner decision,
+   2026-12-11; before, the owner approved each item). No GitHub request of
+   any kind, searches included, happens for an item before it is queued,
+   and an issue is updated only with text the running bot screened in the
+   last 15 minutes. A withheld item is never filed or updated. The owner
+   can still reject or edit an item, only with the CLI on CT130, never on
    the dashboard (4.10.5). The GitHub App key is read only by the filer
    (4.10.6).
 7. **The world is shared.** She never changes the world in a way another
@@ -504,12 +511,18 @@ CREATE TABLE feedback_items (
   evidence_json TEXT NOT NULL,
   status TEXT NOT NULL,       -- draft | approved | checking | needs-review |
                               -- filing | filed | filed-unlabelled |
+                              -- fixed | closed |
                               -- rejected | duplicate | snoozed | failed
   occurrences INTEGER NOT NULL,
   first_seen REAL, last_seen REAL,
-  remote_candidates_json TEXT,-- possible existing issues, after approval
-  decided_at REAL, decided_via TEXT,  -- cli (the only way, 4.10.5)
+  remote_candidates_json TEXT,-- related existing issues, once queued
+  decided_at REAL, decided_via TEXT,  -- auto | cli | merged (4.10.5)
   issue_url TEXT, error TEXT,
+  synced_at REAL, synced_updated_at REAL,  -- the last issue update (4.10.6)
+  synced_version TEXT,        -- the component version it sent
+  issue_body_sha TEXT,        -- sha256 of the issue as she last wrote it
+  previous_issue_url TEXT,    -- the closed issue a recurrence came back after
+  fixed_version TEXT,         -- the version an issue closed as completed had
   UNIQUE (server, account, character, fingerprint)
 );
 CREATE TABLE feedback_filings (          -- append-only audit
@@ -1037,8 +1050,8 @@ Routing to a repo is by producer: lock, sign, book, dialogue and quest
 findings go to `atrinik/content`; item presentation, client display and
 server formulas go to `atrinik/classic`; findings about the playtester
 itself (section 2's starvation loop, futile casts) go to
-`atrinik/playtester` through the same approval (owner decision,
-2026-11-18). The owner can change the repo before approving.
+`atrinik/playtester` through the same queue (owner decision,
+2026-11-18). The owner can change the repo before an item is filed.
 
 #### 4.10.2 Deduplication
 
@@ -1047,18 +1060,24 @@ itself (section 2's starvation loop, futile casts) go to
   `lock:/map:x,y`, `region-generic:<region>`, `item-family:<archetype>`,
   `formula:book_exp_mod`. A new occurrence of an existing fingerprint
   increments `occurrences` and `last_seen`; it never creates a second
-  draft. A rejected fingerprint stays rejected; a filed one only gains
-  occurrences. The local record of filed items (`issue_url`) is the
-  authoritative dedup source, so remote search is a second check only.
-- **Remote, after approval only.** Nothing is searched before the owner
-  approves (principle 6). After approval the filer searches the target repo,
-  with its installation token, for the fingerprint and for the subject's map
-  path, object or item name in titles. The fingerprint is a visible line in
-  the issue footer (`Playtester fingerprint: pt-4f1c2a9b0d3e`), because
-  whether GitHub search indexes HTML comments was not verified. A match
-  outside a code block sets `needs-review` with the candidates; the owner then
-  marks it a duplicate (`feedback reject --duplicate URL`) or files anyway
-  (`feedback approve --file-anyway`). No match proceeds to filing.
+  draft. A rejected fingerprint stays rejected; a filed one keeps its
+  issue, which the filer updates with new occurrences (4.10.6). The local
+  record of filed items (`issue_url`) is the authoritative dedup source, so
+  remote search is a second check only.
+- **Remote, once queued only.** Nothing is searched before the running bot
+  has screened and queued an item (principle 6). Then the filer searches
+  the target repo, with its installation token, for the fingerprint among
+  open issues and for the subject's map path, object or item name in
+  titles. The fingerprint is a visible line in the issue footer
+  (`Playtester fingerprint: pt-4f1c2a9b0d3e`), because whether GitHub
+  search indexes HTML comments was not verified. Nothing waits on a person
+  (owner decision, 2026-12-11): an open issue that a bot (the App) wrote
+  and that shows the fingerprint outside a code block is adopted, and the
+  item is filed with it; any other match, a closed issue or a person's
+  showing the fingerprint or a title match, is related, and the item is
+  filed anyway with a "Possibly related:" line naming those issues. The
+  owner can still mark an item not yet filed a duplicate (`feedback reject
+  --duplicate URL`).
 - **Existing balance issues.** A `balance` item whose subject matches an
   existing issue (for example
   [atrinik/classic#628](https://github.com/atrinik/classic/issues/628),
@@ -1106,7 +1125,7 @@ Level 36; Slash 34, Wizardry 15, Literacy 3; HP 275/275.
 
 ---
 Playtester fingerprint: pt-4f1c2a9b0d3e
-Filed by the Atrinik playtester after owner review.
+Filed by the Atrinik playtester, which keeps this issue up to date.
 ````
 
 (The magic mouth has `last_sp 1`, so it speaks only to a player without the
@@ -1135,16 +1154,19 @@ from what the maps say.
   present, as a count.
 - The owner sees the exact body that will be filed and can edit it.
 
-#### 4.10.5 Approval and dashboard security
+#### 4.10.5 Owner actions and dashboard security
 
-Approval is CLI-only (owner decision, 2026-11-19, question 1). The
+No item needs the owner: the running bot queues every item it has screened
+(owner decision, 2026-12-11). What the owner can still do (reject, edit,
+queue at once) is CLI-only (owner decision, 2026-11-19, question 1). The
 dashboard shows the queue and never changes it.
 
-- **The Feedback tab** lists the items with filters by kind and repo, each
-  body as the plain Markdown text that would be filed (the copy to file by
-  hand), the issue URL once filed, the filer's error, and for an item in
-  `needs-review` the filer's duplicate candidates. It has no buttons that
-  change anything.
+- **The Feedback tab** lists the items with filters by kind and repo and a
+  count by status (`fixed` and `closed` included), each body as the plain
+  Markdown text that would be filed (the copy to file by hand), the issue
+  URL once filed, when the filer last updated it, the closed issue a
+  recurrence came back after, the filer's error, and the related issues the
+  filer found. It has no buttons that change anything.
 - **Rendering.** All game-derived text is escaped with `esc`
   (`web_static/app.js:8`) or built as text nodes; bodies are never
   rendered as Markdown. Every response gains a Content-Security-Policy
@@ -1158,13 +1180,19 @@ dashboard shows the queue and never changes it.
   of any method, so neither the lab proxy's handling of `Origin` (1.9) nor
   any header can approve, edit or reject an item from the dashboard, and no
   approval key exists.
+- **The queue.** Every minute the running bot screens the queue with its
+  full private terms and moves each clean draft to `approved` with
+  `decided_via = auto` (a `failed` item a day after its last attempt). The
+  filer files an item only after the running bot has screened it since it
+  was queued.
 - **The CLI.** `atrinik-playtester feedback list|show|approve|reject|edit`
   runs on CT130 as the bot's service user and writes the same SQLite rows
   directly through `BotMemory` (WAL, short lock timeout), with
-  `decided_via = cli`. It works whether or not the bot is running; it
-  approves only an item the running bot has screened with its full private
-  terms since the item last changed, and the filer files it only after the
-  running bot has screened it again since the approval.
+  `decided_via = cli`. It works whether or not the bot is running. `reject`
+  also stops the updates of a filed or fixed item; `edit` takes only an item
+  not yet filed; `approve` is optional and queues an item at once. It
+  changes text only of an item the running bot has screened with its full
+  private terms since the item last changed.
 - **Behaviour flags are not dashboard-controlled.** `try_locks`,
   `persist_tile_facts`, `terrain_tactics`, `effective_gear_scoring` and
   `measure_gear` are read from the bot's configuration on CT130 at start.
@@ -1189,11 +1217,23 @@ dashboard shows the queue and never changes it.
   metrics, decisions or `doctor` output. The existing `GITHUB_TOKEN` for
   dependency downloads is a different credential and is not used.
 - **Steps.** For each `approved` item, one at a time: set `checking`; run
-  the remote dedup (4.10.2); on candidates, set `needs-review` and stop;
-  otherwise set `filing`, then `POST /repos/{repo}/issues` (or
-  `/issues/{n}/comments` for a comment target) with title, body, labels and
-  type. Record the URL and a `feedback_filings` row. On failure, `failed`
-  with the error; the owner can retry.
+  the remote dedup (4.10.2); adopt her own open issue, or set `filing`,
+  then `POST /repos/{repo}/issues` (or `/issues/{n}/comments` for a comment
+  target) with title, body (with the related issues), labels and type.
+  Record the URL, a hash of the issue's title and body as sent, and a
+  `feedback_filings` row. On failure, `failed` with the error; the bot
+  queues it again after a day.
+- **Updates** (owner decision, 2026-12-11). After filing, the same run
+  reads each filed new issue whose text changed since she last sent it, at
+  most once a day an issue. Open and unchanged since she last wrote it
+  (the hash matches), its title and body are replaced in place, which
+  notifies nobody; edited by a person since, her updated report is posted
+  as a comment instead. Closed as completed, the item is `fixed`: when the
+  problem recurs in a newer version of the component the repository is
+  about (content, the Classic server or the playtester) than the one in
+  the issue as she last wrote it, the item starts over and a new issue
+  links the old one. Closed any other way (not planned, a duplicate), the
+  item is `closed` and never touched again; it only counts.
 - **Labels and types.** The filer never creates labels; it uses only labels
   that already exist. `atrinik/content` has `bug`, `enhancement`, `maps`,
   `question`; `atrinik/classic` has `bug`, `enhancement`, `component: server`,
@@ -1208,12 +1248,14 @@ dashboard shows the queue and never changes it.
   hand in all three repositories (owner decision, 2026-11-19, question 3);
   the App has no right to create labels. Issue types are the
   organization's `Bug`, `Feature` and `Task`.
-- **Rate limits.** At most 5 filings an hour and 20 a day, at least 60 s
-  apart, and no request while GitHub's `x-ratelimit-remaining` is under 50.
+- **Rate limits.** At most 5 filings an hour and 20 a day (an update
+  posted as a comment counts as one), at least 60 s apart; at most 10 issue
+  updates a run and 100 body edits a day; and no request while GitHub's
+  `x-ratelimit-remaining` is under 50.
   A 403 or 429 honours `Retry-After` and backs off exponentially from 10
   minutes. These limits are well inside GitHub's secondary limits for
   content creation.
-- **Dry run.** Without the App key, an approved item stays `approved` and the
+- **Dry run.** Without the App key, a queued item stays `approved` and the
   dashboard and CLI offer "copy as Markdown" so the owner can file it
   herself.
 
@@ -1323,7 +1365,8 @@ rates by feature).
 - Feedback: fingerprints are stable across restarts; redaction drops a line
   naming a seen player; an excerpt containing a backtick fence, `<!--`,
   `@someone` and a fingerprint line renders inert; no network call happens
-  before approval; mocked GitHub for duplicate, success, labels dropped, 403
+  before the running bot queues an item; mocked GitHub for related issues,
+  adoption, updates, closed issues, success, labels dropped, 403
   with `Retry-After` and the hourly cap; neither the App key, its file path, a
   JWT nor a token appears in any state the game process serializes (a test
   serializes all of it and searches); the dashboard has no feedback write
@@ -2105,8 +2148,10 @@ refuses withheld and unscreened items.
   that passes the CLI's own screen (the configured terms and every chat
   sender); a failing item is withheld. Reject also works on a withheld
   item. Items can be decided from `draft`, `approved`, `needs-review`,
-  `failed` (approving again is the retry) and `snoozed`; `--file-anyway` is
-  only for `needs-review` and makes the filer skip the remote check.
+  `failed` and `snoozed`, and since automatic filing (below) a `filed`,
+  `filed-unlabelled` or `fixed` item can still be rejected (without
+  `--duplicate`), which stops its updates and leaves GitHub as it is.
+  Approving is optional since then and `--file-anyway` does nothing.
   Approval prints the Markdown copy (`feedback show --markdown` prints it
   again).
 - **Edit** cleans the new text (comment markers and invisible characters
@@ -2117,16 +2162,20 @@ refuses withheld and unscreened items.
   code block open), and without `--body-file` renders the body again from
   its evidence (or keeps an earlier edited body). It is screened before it
   is stored; then the item is a `draft` again with `edited` set, needs a
-  new screen by the running bot and a new approval, and later occurrences
-  only raise its counts (its text is the owner's). A `comment:` target must
-  be an issue of the item's own repository.
+  new screen by the running bot, which then queues it again, and later
+  occurrences only raise its counts (its text is the owner's). A `comment:`
+  target must be an issue of the item's own repository. A filed item cannot
+  be edited.
 - **The running bot screens the queue** every 60 s in every mode (and the
   dashboard on each read, as in F5): every approved item, every item the
   filer is checking or filing, and every open item whose text changed
-  since its last screen (an edit). Only text unchanged since it was read
+  since its last screen (an edit); since automatic filing, every draft,
+  `needs-review` and `failed` item and every filed issue with an update to
+  send, too. Only text unchanged since it was read
   is marked screened, and as of the read, not of the write. The same pass counts `filed-unlabelled`,
   `needs-review` and `failed` items for the dashboard's alerts, so a live
-  poll never reads the database for them.
+  poll never reads the database for them (the dashboard shows only the
+  `filed-unlabelled` and `failed` alerts since automatic filing).
 - **The filer** (`atrinik-playtester feedback file [--app-id ID]
   [--app-key-file PATH] [--dry-run] [--limit N]`) takes an exclusive lock
   beside the database, resets an item a crashed run left in `checking` to
@@ -2145,8 +2194,9 @@ refuses withheld and unscreened items.
   with the text unchanged, and the filer files exactly the row it claimed,
   read again after the claim: an item withheld or edited after the run
   began is never filed. An item that already has an issue URL from an
-  earlier run goes to `needs-review` (match `earlier-run`) unless the owner
-  approved it `--file-anyway`. Any unexpected error fails the item with
+  earlier run went to `needs-review` (match `earlier-run`); since automatic
+  filing it is `filed-unlabelled` with that issue, as after a crash. Any
+  unexpected error fails the item with
   only its error type ("internal error (ValueError)"), never leaving it in
   `checking` or `filing`. A SIGTERM ends the run through the same cleanup,
   and one during the cleanup waits until the token is revoked and the key
@@ -2170,7 +2220,8 @@ refuses withheld and unscreened items.
   and never follow a redirect (urllib would resend the `Authorization`
   header to the new location); a 3xx is a failure. The App ID (not secret) comes from `--app-id` or
   `ATRINIK_PLAYTESTER_FEEDBACK_APP_ID`.
-- **Remote dedup** searches `repo:R is:issue "pt-…"` and, for a new issue,
+- **Remote dedup** searches `repo:R is:issue "pt-…"` (since automatic
+  filing, `repo:R is:issue is:open "pt-…"`) and, for a new issue,
   `repo:R is:issue in:title "TERM"`, where the term is the subject's map
   path (`door:/map:x,y` gives `/map`) or its name (`formula:book_exp_mod`
   gives `book_exp_mod`). A result counts when its fingerprint is outside a
@@ -2200,10 +2251,113 @@ refuses withheld and unscreened items.
   non-2xx answer marks the item `failed`.
 - **Dry run.** Without a key (or with `--dry-run`) nothing is sent and no
   audit row is written: approved items stay approved and their Markdown
-  copies (repository, labels, type, title, body) are printed.
+  copies (repository, labels, type, title, body) are printed, with the
+  issues due an update.
 - **Not built in F6:** snoozing, and releasing a withheld item (it can only
   be rejected; the finding is drafted again if its fingerprint is ever
   free). The `feedback_items` gauge of 4.12 is still not built.
+
+*Automatic filing* (owner decision, 2026-12-11; `client.py`, `memory.py`,
+`feedback.py`, `feedback_filer.py`, `feedback_producers.py`, `cli.py`, the
+Feedback tab). The owner dropped approval and review: the playtester files
+every item and keeps its issues up to date. Her four choices:
+
+1. **Updates** edit the issue's body in place, at most once a day an issue
+   (an edit notifies nobody). If a person edited the issue's title or body
+   since she last wrote it, her updated report is posted as a comment
+   instead.
+2. **Closed issues.** Closed as completed: when the problem recurs in a
+   newer version of the relevant component than the one in the issue as
+   she last wrote it, a new issue is filed that links the old one. Closed
+   any other way: never touched again (counts only, locally).
+3. **Look-alikes.** An open issue carrying her fingerprint outside code is
+   adopted and updated instead of filed again. A title match that is not
+   hers is linked from her own new issue ("Possibly related:"). Nothing
+   waits on a person: `needs-review` is no longer produced.
+4. **Strict-route friction** is one aggregate issue listing every map and
+   errand, and the per-map drafts of before are merged into it.
+
+As built:
+
+- **Queueing.** The bot's 60 s screen pass reads every draft,
+  `needs-review` and `failed` item (and the filer's work first), screens
+  and marks them as before, then moves each clean draft or `needs-review`
+  item, and each `failed` item whose `decided_at` is a day old, to
+  `approved` with `decided_at` the pass's read time and `decided_via =
+  auto` (`BotMemory.queue_feedback`): one statement an item, only while it
+  has the status, the text (`updated_at`) the pass screened, is not
+  withheld and is screened since its text changed. The filer's existing
+  rule (screened since queued) holds at once. A withheld item stays a
+  draft.
+- **Text follows occurrences.** A new occurrence renders the text again
+  for `draft`, `approved`, `needs-review`, `failed`, `filed` and
+  `filed-unlabelled` new issues the owner did not edit; an item being
+  checked or filed, a comment target, an edited, rejected, duplicate or
+  closed item only counts. A render that produces the same title, body,
+  labels and type keeps `updated_at` (and so sends no update).
+- **The relevant version** is the draft's `versions` evidence for the
+  repository: content for `atrinik/content`, the Classic server for
+  `atrinik/classic`, the playtester's build for `atrinik/playtester`,
+  compared by the first `v?MAJOR.MINOR.PATCH` in each; when either side
+  has none, it is not newer. An issue closed as completed makes the item
+  `fixed` with `fixed_version` the version the filer last sent. An
+  occurrence in a newer version starts the item over as a draft
+  (`previous_issue_url` the old issue; counts, dates, evidence and all
+  filing state from this occurrence); anything else only counts.
+- **Filing.** The fingerprint is searched among open issues; an open issue
+  by a bot account (`user.type` `Bot`) showing it outside code is adopted
+  (`filed`, with a hash of the title and body the search returned and
+  nothing counted as sent, so the next update replaces its text); with
+  several, the lowest number, and the others are related. A closed or a
+  person's issue with the fingerprint, or a title match, is related; at
+  most 10 are kept. The body sent is composed at send time: the stored body
+  with a line "It came back after URL was closed as completed." and a
+  "Possibly related:" line before the footer's `---`, and the footer
+  "Filed by the Atrinik playtester after owner review." replaced by
+  "Filed by the Atrinik playtester, which keeps this issue up to date."
+  Only issue URLs of the item's own repository are added, so the stored
+  body's screen still covers it. The related issues are stored before the
+  create. The filer keeps a sha256 of the issue's title and body as GitHub
+  answered (what was sent when the answer has none), with line ends and
+  outer white space normalized, when it sent it, the text's `updated_at`
+  and the version. Issues filed before automatic filing get that record
+  once, when the bot of this version first opens her memory, from the
+  stored title and body (exactly what the filer of before sent).
+- **Updates** run after filing in the same run, not after a stop (a
+  throttle, a cap or a low quota), for at most 10 issues a run and 100
+  successful body edits (`PATCH`) a day, counted from the audit. An item
+  is due when it is a filed new issue not edited by the owner and not
+  withheld, its text changed since it was last sent, it was last sent a
+  day ago or more, the running bot screened its text since the change and
+  in the last 15 minutes (the bot's pass refreshes these every minute),
+  and it passes the filer's own screen. The filer reads the issue (never
+  following a redirect), reads the item again (a change meanwhile waits for
+  the next run), and then edits the title and body, finds it already up to
+  date, or posts a comment that starts "This issue was edited since the
+  playtester last wrote it, so her updated report is posted as a comment
+  instead of replacing it." (a filing: the hourly and daily caps and the
+  60 s spacing apply). A failed update records `update failed: …` on the
+  item, keeps its status and is tried a day later; the next successful one
+  clears it. Every write expects the status read, so a concurrent reject
+  wins. An item recovered after a crash counts as sent, with the hash of
+  what was sent (its text cannot change while it is being filed). One
+  adopted from an earlier run's URL counts as sent with its current text
+  but has no hash, so its next update is a comment that starts "The
+  playtester cannot tell whether this issue still shows her last report,
+  so her updated report is posted as a comment instead of replacing it."
+- **The strict-route aggregate** has the subject
+  `routing:strict-unroutable`, the same claim, an item per map and errand
+  (key `MAP|ERRAND`, with the last day) and a tried line per day, errand
+  and map (occurrence key `DAY|ERRAND|MAP`). Each screen pass first merges
+  any per-map draft (subject `routing:strict-unroutable:/…`, status
+  `draft`, `approved`, `needs-review` or `failed`): each of its tried lines
+  is noted again as an occurrence of the aggregate at noon UTC of its day,
+  then the old item is rejected with `decided_via = merged`. One whose
+  lines cannot all be noted stays as it is and is never queued; one
+  already filed is left alone.
+- **The CLI** shows `fixed` and `closed`, the issue it came back after,
+  when its issue was last updated and the related issues. The dashboard
+  drops the `needs-review` alert.
 
 **F7. `feat(exploration)`: safe lock and lever trials.** `locks`,
 `interactions`, `LockTrialTask` with connection resolution (4.4.1), the
@@ -2520,6 +2674,12 @@ Settled on 2026-11-19, before F6:
   hand when F6 lands (the App has no label rights and the filer never
   creates labels), and the organization's issue types `Bug`, `Feature` and
   `Task` (4.10.6).
+
+Settled on 2026-12-11, after F6:
+
+- **Approval (question 1, again).** None: the playtester files every item
+  that passes the privacy screen and keeps its issues up to date; the owner
+  can still reject or edit with the CLI ("Automatic filing" in section 6).
 
 Questions 5, 6, 7 and 11 remain open. Each is asked before the phase that
 needs it: questions 5 and 6 before F9, question 7 before F16, and question

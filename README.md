@@ -26,8 +26,8 @@ into the single start-to-finish campaign described above.
 
 Design notes: [COMBAT.md](COMBAT.md) describes how she fights, and the
 proposal [docs/LEARNING_AND_FEEDBACK.md](docs/LEARNING_AND_FEEDBACK.md)
-covers learning from doors, books and fights, and an owner-approved
-playtester feedback queue.
+covers learning from doors, books and fights, and a playtester feedback
+queue she files to GitHub herself.
 
 ## Install and acquire compatible inputs
 
@@ -772,11 +772,13 @@ fights weighted with a 7-day half-life (`GET /api/terrain?limit=N`, up to
 She collects what confuses her as deduplicated drafts in a local queue
 (`feedback.py`, `feedback_producers.py`; the design is
 [docs/LEARNING_AND_FEEDBACK.md](docs/LEARNING_AND_FEEDBACK.md) 4.10, phases
-F5 and F6). Nothing leaves the machine until the owner approves an item with
-the CLI on CT130: the game process and the queue's code open no socket and
-never see the GitHub credential. Only the separate filer (`feedback file`,
-its own systemd unit) files approved items, as issues signed by a small
-GitHub App; see "Approval and filing" below.
+F5 and F6). She files every item herself and keeps its issue up to date
+(owner decision, 2026-12-11): nothing waits on a person, and only text that
+passed the privacy screen leaves the machine. The game process and the
+queue's code open no socket and never see the GitHub credential: the running
+bot screens and queues items, and only the separate filer (`feedback file`,
+its own systemd unit) files them, as issues signed by a small GitHub App;
+see "Automatic filing" below.
 
 - **Producers.** "+N with no effect": an examined item of hers whose name
   shows "+N" on a type and base that gain nothing from it (a `silk cape +2`),
@@ -792,17 +794,23 @@ GitHub App; see "Approval and filing" below.
   drafts for `atrinik/playtester`, from her own counts in a UTC day: a
   strict-safety errand (bank, junk sale, apartment storage, identify)
   that found no route to the same authored map 10 times
-  (`strict_unroutable`; only authored map paths, never a player's own
-  map file, an apartment by its template path), and 5 heals the server
-  never answered (`heal_unanswered`; the last one named by its authored
-  spell name, an item only as "a heal item"). A draft is updated at the
-  threshold and every five times it after; a day counts once and keeps
-  one line.
+  (`strict_unroutable`; one aggregate draft listing every map and errand,
+  each with the last day it happened; only authored map paths, never a
+  player's own map file, an apartment by its template path), and 5 heals
+  the server never answered (`heal_unanswered`; the last one named by its
+  authored spell name, an item only as "a heal item"). A draft is updated
+  at the threshold and every five times it after; a day counts once and
+  keeps one line (for the strict draft, one a day, errand and map). The
+  per-map strict drafts of earlier versions are merged into the aggregate
+  the first time the bot screens its queue, and marked rejected
+  (`decided_via` `merged`); one already filed is left alone.
 - **Deduplication.** Each draft has a fingerprint, the sha256 of its kind,
   repository, subject and claim, shown as `pt-` and 12 hex digits. The same
   fingerprint never makes a second draft, across restarts too; a new
-  occurrence raises its count, and a draft's body is rendered again from its
-  evidence each time; its day count is the number of distinct dates. At
+  occurrence raises its count, and the item's body is rendered again from
+  its evidence each time, also after it is filed (the filer sends the new
+  text to its issue), unless the owner edited it; its day count is the
+  number of distinct dates. At
   most 500 drafts a character: a new draft evicts the one with the fewest
   occurrences, then the least recently seen. Drafts carry dates, never times
   of day, and name a map only by its authored path, never a player's own
@@ -821,12 +829,14 @@ GitHub App; see "Approval and filing" below.
   stays withheld; it can only be rejected.
 
 The dashboard's read-only **Feedback** tab lists the items, filtered by
-kind and repository, with the exact body that would be filed (the Markdown
-copy), the issue once filed, the filer's error and an item's possible
-duplicates (`GET /api/feedback?kind=KIND&repo=OWNER/NAME&status=STATUS&limit=N`).
-It has no write route: approving, rejecting and editing are CLI-only (owner
-decision, 2026-11-19). Items filed without their labels or type, waiting on
-a duplicate review, or failed raise dashboard alerts. On CT130:
+kind and repository, with a count by status, the exact body that would be
+filed (the Markdown copy), the issue once filed, when the filer last updated
+it, the issue a recurrence came back after, the filer's error and the
+related issues it found
+(`GET /api/feedback?kind=KIND&repo=OWNER/NAME&status=STATUS&limit=N`).
+It has no write route: rejecting and editing are CLI-only (owner decision,
+2026-11-19). Items filed without their labels or type, or failed, raise
+dashboard alerts. On CT130:
 
 ```sh
 # With the service's ATRINIK_BOT_ACCOUNT, ATRINIK_BOT_CHARACTER and
@@ -847,54 +857,89 @@ may create the database's `-wal` and `-shm` files even for a read-only
 reader when the bot is stopped, and files created by another user can then
 stop the bot from opening its database.
 
-### Approval and filing
+### Automatic filing
 
-The owner decides on CT130, as the bot's service user (with its
+Nobody approves or reviews an item (owner decision, 2026-12-11). Every
+minute the running bot screens the queue with her full private terms and
+queues each clean draft for the filer (`approved`, `decided_via` `auto`);
+an item withheld, or changed since the screen read it, waits for the next
+screen, and a `failed` item is queued again a day after its last attempt.
+The owner can still act on CT130, as the bot's service user (with its
 environment, so the CLI knows the account, character and the other private
 terms; for example `sudo -u playtester` and the release's full path, as for
 operator assist below):
 
 ```sh
-atrinik-playtester --host HOST --port 1728 feedback approve 12
 atrinik-playtester --host HOST --port 1728 feedback reject 13
 atrinik-playtester --host HOST --port 1728 feedback reject 14 --duplicate https://github.com/atrinik/content/issues/9
-atrinik-playtester --host HOST --port 1728 feedback approve 14 --file-anyway
 atrinik-playtester --host HOST --port 1728 feedback edit 12 --title "..." --labels bug,maps --type Bug
 atrinik-playtester --host HOST --port 1728 feedback edit 12 --body-file body.md
+atrinik-playtester --host HOST --port 1728 feedback approve 12
 atrinik-playtester --host HOST --port 1728 feedback show 12 --markdown
 ```
 
-- `approve` takes only an item that is not withheld and that the running
-  bot has screened with her full private terms since it last changed (the
-  bot screens approved and edited items every minute); it prints the
-  Markdown copy. `--file-anyway` files an item the filer held in
-  `needs-review` despite its possible duplicates. Approving a `failed` item
-  is the retry.
-- `reject` ends an item; `--duplicate URL` marks it a duplicate of an
-  existing issue. A withheld item can only be rejected.
+- `reject` ends an item; `--duplicate URL` marks one not yet filed a
+  duplicate of an existing issue. Rejecting a `filed`, `filed-unlabelled`
+  or `fixed` item stops the playtester from filing or updating it again;
+  GitHub is left as it is. A withheld item can only be rejected.
 - `edit` changes the title, body (`-` reads standard input), labels, type
   (`default` chooses by kind), repository or target (`new-issue`, or an
-  issue URL in the item's repository to post it as a comment). The body
-  keeps its fingerprint footer, is screened before it is stored, and the
-  item becomes a draft again, to be screened by the bot and approved again.
+  issue URL in the item's repository to post it as a comment) of an item
+  not yet filed. The body keeps its fingerprint footer, is screened before
+  it is stored, and the item becomes a draft again, which the bot screens
+  and queues within about a minute. Later occurrences only raise the
+  counts of an edited item.
+- `approve` is optional: it queues a screened item at once and prints its
+  Markdown copy. `--file-anyway` is kept for compatibility and does
+  nothing.
 
-The filer, `atrinik-playtester feedback file`, files approved items one at
-a time: it refuses an item that is withheld or that the running bot has not
-screened since its approval (checked again when it claims the item, so one
-withheld or edited meanwhile is never filed), screens it again itself, checks GitHub for an
-issue with the same fingerprint or the same map in its title (holding a
-match in `needs-review`), creates the issue with the item's labels, the
+The filer, `atrinik-playtester feedback file`, files queued items one at a
+time: it refuses an item that is withheld or that the running bot has not
+screened since it was queued (checked again when it claims the item, so
+one withheld or edited meanwhile is never filed) and screens it again
+itself. It then searches the repository: an open issue written by a bot
+(the App) that shows the item's fingerprint outside a code block is
+adopted, and the item is `filed` with it; an issue with the fingerprint
+that is closed or a person's, or with the same map in its title, is only
+related, and the item is filed anyway with a "Possibly related:" line
+listing those issues. It creates the issue with the item's labels, the
 `playtester` label and the type (`Bug`, `Feature` or `Task`), reads it
 back, and marks it `filed`, or `filed-unlabelled` when GitHub dropped a
-label or the type. A `comment:` target is posted as a comment instead. It
-files at most 5 items an hour and 20 a day, 60 s apart, honours GitHub's
-`Retry-After` and secondary limits with a back-off from 10 minutes, and
-stops while GitHub's remaining core quota is under 50. It never follows a
-redirect, and an item an earlier run already filed goes to `needs-review`.
-The commands run only as the user that owns her memory database. Every request is a row in her memory's
-`feedback_filings` audit table. Without the App key (or with `--dry-run`)
-it sends nothing, leaves the items approved and prints their Markdown
-copies.
+label or the type. A `comment:` target is posted as a comment instead. An
+item an earlier run already filed is adopted with that issue.
+
+After filing, in the same run, the filer keeps the issues up to date. For a
+filed new issue whose text changed since she last sent it, at most once a
+day an issue, at most 10 issues a run and 100 body edits a day, and only
+with text the running bot screened in the last 15 minutes and that passes
+the filer's own screen, it reads the issue:
+
+- **Open, unchanged since she last wrote it:** its title and body are
+  replaced in place, which notifies nobody.
+- **Open, edited by a person since:** her updated report is posted as a
+  comment instead, which counts as a filing below.
+- **Closed as completed:** the item is `fixed`. If the problem comes back
+  in a newer version of the component the issue is about (content for
+  `atrinik/content`, the Classic server for `atrinik/classic`, the
+  playtester for `atrinik/playtester`) than the one in the issue as she
+  last wrote it, the item starts over as a draft and becomes a new issue
+  that says which closed issue it came back after.
+- **Closed any other way** (not planned, a duplicate): the item is
+  `closed` and only counts from then on.
+
+An update that fails keeps the item's status, records the error and is
+tried again after a day. Bodies filed before automatic filing end with
+"Filed by the Atrinik playtester after owner review."; the filer replaces
+that line when it sends them.
+
+It files and comments at most 5 times an hour and 20 a day, 60 s apart,
+honours GitHub's `Retry-After` and secondary limits with a back-off from 10
+minutes, and stops while GitHub's remaining core quota is under 50; after a
+stop it does not update issues in that run. It never follows a redirect.
+The commands run only as the user that owns her memory database. Every
+request is a row in her memory's `feedback_filings` audit table. Without the
+App key (or with `--dry-run`) it sends nothing, leaves the items queued,
+prints their Markdown copies and lists the issues due an update.
 
 The key is read only by the filer, from its systemd credential
 (`$CREDENTIALS_DIRECTORY/feedback-app.pem`) or `--app-key-file`, which
@@ -921,7 +966,8 @@ the key, its path, the JWT or the token. One-time setup before live filing:
    `ATRINIK_BOT_PARTY`, `ATRINIK_BOT_OPERATOR_CHARACTER` and
    `ATRINIK_BOT_CERTIFICATE_SHA256`. It does not need the game password or
    invite code: it never logs in, and the running bot's screen with every
-   private term, which the filer requires after each approval, covers them.
+   private term, which the filer requires after an item is queued and
+   before each update, covers them.
 
    ```ini
    # atrinik-playtester-feedback-file.service

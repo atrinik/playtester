@@ -24,10 +24,15 @@
   as operator-assisted so later progress is never counted as earned. Do not
   widen it (more gold, other items, other commands, automatic triggers)
   without a new owner decision.
-- Feedback (docs/LEARNING_AND_FEEDBACK.md 4.10): the owner approves,
-  rejects and edits items only with the `atrinik-playtester feedback` CLI
-  on CT130 (owner decision, 2026-11-19); the dashboard has no feedback
-  write route. Only `feedback_filer.py`, run as `feedback file` in its own
+- Feedback (docs/LEARNING_AND_FEEDBACK.md 4.10): nothing waits on the
+  owner (owner decision, 2026-12-11). The running bot queues every item it
+  screened with her full private terms, and the filer files it and keeps
+  its issue up to date (in place at most daily, a comment when a person
+  edited it; a new issue when a problem fixed in an older version comes
+  back). Never file or update a withheld or unscreened item. The owner
+  rejects and edits only with the `atrinik-playtester feedback` CLI on
+  CT130 (owner decision, 2026-11-19); the dashboard has no feedback write
+  route. Only `feedback_filer.py`, run as `feedback file` in its own
   systemd unit, reads the GitHub App key or holds a JWT or token; no game
   module imports it, and none of them is ever printed, logged or stored.
   The filer never creates labels.

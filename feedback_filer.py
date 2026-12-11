@@ -1,4 +1,5 @@
-"""The feedback filer: files the owner's approved items as GitHub issues.
+"""The feedback filer: files the queued items as GitHub issues and keeps
+those issues up to date.
 
 docs/LEARNING_AND_FEEDBACK.md 4.10.6, phase F6 ("F6 as built" there records
 how this differs from the design). ``atrinik-playtester feedback file`` runs
@@ -6,28 +7,41 @@ this module in its own process, started by its own systemd unit (a oneshot
 on a timer) or by hand. The game process never imports it: it is the only
 code that reads the GitHub App's private key or holds a token.
 
-For each ``approved`` item, oldest decision first:
+The running bot queues every item it has screened (``approved``; owner
+decision, 2026-12-11: nothing waits on a person). For each ``approved``
+item, oldest decision first:
 
 1. It must not be withheld, must have been screened by the running bot with
-   its full private terms since its text last changed and since the owner
-   approved it, and must pass this process's own screen (the terms in its
+   its full private terms since its text last changed and since it was
+   queued, and must pass this process's own screen (the terms in its
    configuration and every chat sender in her memory). Otherwise it is
    skipped (and withheld, when a term matches).
-2. ``checking``: the remote duplicate check (4.10.2) with the target
-   repository's installation token; a fingerprint outside a code block, or
-   the subject's map path or name in a title, sets ``needs-review`` with
-   the candidates, unless the owner chose to file anyway.
+2. ``checking``: the remote check (4.10.2) with the target repository's
+   installation token. An open issue a bot opened that shows the item's
+   fingerprint outside a code block is adopted (the item is ``filed`` with
+   it and updated by the next sync); a closed one, or an issue with the
+   subject's map path or name in its title, is only related: the item is
+   filed anyway, with a "Possibly related:" line naming them.
 3. ``filing``: the issue (or, for a ``comment:`` target, the comment) is
    created, the issue read back, and the item set ``filed``, or
    ``filed-unlabelled`` when a label or the type is missing from it.
+
+Then, unless GitHub or a cap stopped the run, the sync: each filed new issue
+whose text changed since it was last sent, at most once a day an issue, is
+read again. Closed as completed, the item is ``fixed`` (a recurrence in a
+newer component version files a new issue linking it); closed any other
+way, ``closed`` for good. Open and unchanged since she last wrote it, its
+title and body are replaced (an edit notifies nobody); changed by a person,
+her updated report is posted as a comment instead.
 
 Every request is one ``feedback_filings`` row: method, path, repository,
 status, the issue's URL, an error and when GitHub said to come back; never
 a query, a header, a key, a JWT or a token. Neither the key, the JWT nor a
 token is ever logged, printed, stored or put in an error message.
 
-Without the App key nothing is sent: approved items stay approved and their
-Markdown copies are printed for the owner to file by hand (the dry run).
+Without the App key nothing is sent: queued items stay ``approved`` and
+their Markdown copies are printed for the owner to file by hand (the dry
+run).
 """
 
 from __future__ import annotations
@@ -48,6 +62,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from . import feedback
+from .feedback import issue_sha
 
 API = "https://api.github.com"
 API_VERSION = "2022-11-28"
@@ -61,6 +76,19 @@ KEY_BYTES = 64 * 1024
 HOURLY_FILINGS = 5
 DAILY_FILINGS = 20
 FILING_SPACING = 60.0
+# Issue updates (the sync): at most this many issues a run and this many
+# body edits (PATCH) a day; a comment counts as a creation above.
+SYNCS_PER_RUN = 10
+DAILY_PATCHES = 100
+SYNC_ERROR = "update failed: "
+# The first line of a report posted as a comment because a person edited
+# the issue since the playtester last wrote it, or because she cannot tell
+# (an issue filed by a run that stopped before it recorded what it sent).
+EDITED_NOTE = ("This issue was edited since the playtester last wrote it, so her "
+               "updated report is posted as a comment instead of replacing it.")
+UNKNOWN_NOTE = ("The playtester cannot tell whether this issue still shows her last "
+                "report, so her updated report is posted as a comment instead of "
+                "replacing it.")
 RATE_FLOOR = 50
 BACKOFF_START = 600.0
 BACKOFF_MAX = 24 * 3600.0
@@ -215,6 +243,12 @@ def comment_target(item: dict[str, Any]) -> int | None:
     return int(match.group(1))
 
 
+def _bot(data: Any) -> bool:
+    """Whether an issue or comment was written by a bot account (an App)."""
+    user = data.get("user") if isinstance(data, dict) else None
+    return isinstance(user, dict) and user.get("type") == "Bot"
+
+
 def _message(response: Response) -> str:
     data = response.data
     message = data.get("message", "") if isinstance(data, dict) else ""
@@ -281,6 +315,12 @@ class GitHub:
     def creations(self) -> list[dict[str, Any]]:
         return [row for row in self.memory.feedback_filings(since=self.clock() - 86400.0)
                 if row["request"].startswith("POST /repos/")]
+
+    def patches_today(self) -> int:
+        """Issue edits that succeeded in the last day."""
+        return sum(1 for row in self.memory.feedback_filings(since=self.clock() - 86400.0)
+                   if row["request"].startswith("PATCH /repos/") and
+                   200 <= int(row["http_status"] or 0) < 300)
 
     def check_caps(self) -> None:
         """Before an item is touched: the hourly and daily caps on issues
@@ -446,8 +486,11 @@ class Filer:
         ``approved`` (nothing was created). ``filing`` whose create the audit
         shows succeeded (or whose URL was kept) is filed, unverified
         (``filed-unlabelled`` for an issue: its labels and type were never
-        read back); any other ``filing`` becomes ``failed``, since GitHub
-        may have created it."""
+        read back), and counts as sent with its current text (an item being
+        filed is never rendered again). Any other ``filing`` becomes
+        ``failed``, since
+        GitHub may have created it: it is tried again after a day, when the
+        remote check adopts such an issue."""
         for item in self.memory.feedback_items(self.character, status="checking", limit=1000):
             self.memory.update_feedback(self.character, item["id"], expect_status=("checking",),
                                         fields={"status": "approved"})
@@ -459,20 +502,17 @@ class Filer:
                            200 <= int(row["http_status"] or 0) < 300 and row["issue_url"]]
                 url = created[-1]["issue_url"] if created else ""
             if url:
-                comment = "#issuecomment-" in url
-                self.memory.update_feedback(
-                    self.character, item["id"], expect_status=("filing",),
-                    fields={"status": "filed" if comment else "filed-unlabelled",
-                            "issue_url": url,
-                            "error": None if comment else (
-                                "a filer run stopped after creating it: labels and type "
-                                "were not read back")})
+                # Being filed, its text never changed since the claim, and
+                # its related issues were kept before the create: the hash
+                # is of exactly what was sent.
+                self._adopt_earlier(item, url, "filing", "a filer run stopped after creating "
+                                                         "it", sent=True)
                 continue
             self.memory.update_feedback(
                 self.character, item["id"], expect_status=("filing",),
                 fields={"status": "failed", "error": (
-                    "a filer run stopped while filing it: check GitHub for it "
-                    "before approving it again")})
+                    "a filer run stopped while filing it; it is tried again after a "
+                    "day, and an issue GitHub made of it then is adopted")})
 
     def approved(self) -> list[dict[str, Any]]:
         items = self.memory.feedback_items(self.character, status="approved", limit=1000)
@@ -484,7 +524,7 @@ class Filer:
             return "withheld: it names a private term"
         if (not feedback.readable(item) or
                 float(item["screened_at"] or 0) < float(item["decided_at"] or 0)):
-            return "not yet screened by the running bot since it was approved or changed"
+            return "not yet screened by the running bot since it was queued or changed"
         copy = dict(item)
         if feedback.screen([copy], self.private):
             self.memory.withhold_feedback(self.character, [item["id"]])
@@ -494,7 +534,9 @@ class Filer:
         return ""
 
     def run(self, *, dry_run: bool = False, limit: int = HOURLY_FILINGS) -> int:
-        """File up to ``limit`` approved items; returns an exit status."""
+        """File up to ``limit`` queued items, then update the issues due an
+        update (``sync``) unless the run was stopped; returns an exit
+        status."""
         self.recover()
         items = self.approved()
         ready: list[dict[str, Any]] = []
@@ -505,18 +547,22 @@ class Filer:
                          f"skipped: {reason}")
             else:
                 ready.append(item)
-        if not ready:
-            self.out("No approved item is ready to file.")
+        due = self.due()
+        if not ready and not due:
+            self.out("No queued item is ready to file and no issue is due an update.")
             return 0
         if dry_run or self._key is None:
             why = "dry run" if dry_run else "no App key"
-            self.out(f"{why}: nothing is sent; {len(ready)} approved "
-                     f"item{'s' if len(ready) != 1 else ''} stay approved. "
+            self.out(f"{why}: nothing is sent; {len(ready)} queued "
+                     f"item{'s' if len(ready) != 1 else ''} stay queued. "
                      "File them by hand from these Markdown copies:")
             for item in ready:
                 self.out(f"\n===== #{item['id']} "
                          f"{feedback.short_fingerprint(item['fingerprint'])} =====")
                 self.out(feedback.markdown_copy(item))
+            for item in due:
+                self.out(f"#{item['id']} {feedback.short_fingerprint(item['fingerprint'])} "
+                         f"is due an update of {item['issue_url']}")
             return 0
         if not self.app_id:
             self.out("ERROR set --app-id (or ATRINIK_PLAYTESTER_FEEDBACK_APP_ID)")
@@ -527,14 +573,18 @@ class Filer:
                 try:
                     self.file(item)
                 except Throttled as error:
-                    when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(error.retry_at))
-                    self.out(f"stopped: {error}; trying again after {when}")
+                    self._stopped(error)
                     return 0
                 except Exception as error:
                     # Never stranded mid-way, and never a request in the text.
                     self._fail(int(item["id"]), ("checking", "filing"),
                                f"internal error ({error.__class__.__name__}); nothing "
                                "more was sent for it")
+            try:
+                self.sync()
+            except Throttled as error:
+                self._stopped(error)
+                return 0
         finally:
             # A SIGTERM now waits until the token is revoked and the key
             # forgotten, then reaches the handler the run started with.
@@ -546,6 +596,10 @@ class Filer:
                     signal.signal(signal.SIGTERM, previous)
                 _unblock_sigterm(blocked)
         return 1 if self.failures else 0
+
+    def _stopped(self, error: Throttled) -> None:
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(error.retry_at))
+        self.out(f"stopped: {error}; trying again after {when}")
 
     @staticmethod
     def _on_sigterm() -> Any:
@@ -581,26 +635,23 @@ class Filer:
             self._set(item_id, ("checking",), status="approved")
             self.out(f"#{item_id} {short} not filed: {reason}")
             return
-        if item.get("issue_url") and not item.get("file_anyway"):
-            # A filing an earlier run started may exist: the owner decides.
-            self._set(item_id, ("checking",), status="needs-review",
-                      remote_candidates_json=json.dumps(
-                          [{"url": item["issue_url"], "match": "earlier-run"}]))
-            self.out(f"#{item_id} {short} needs review: an earlier run filed it as "
-                     f"{item['issue_url']}")
+        if item.get("issue_url"):
+            # An earlier run filed it: adopted unverified, as recover() does.
+            self._adopt_earlier(item, str(item["issue_url"]), "checking",
+                                "an earlier run filed it")
+            self.out(f"#{item_id} {short} was filed by an earlier run: {item['issue_url']}")
             return
         try:
             number = comment_target(item)
             session = self.session(item["repo"])
-            if not item.get("file_anyway"):
-                found = self.candidates(item, session, number)
-                if found:
-                    self._set(item_id, ("checking",), status="needs-review",
-                              remote_candidates_json=json.dumps(found),
-                              error=None)
-                    self.out(f"#{item_id} {short} needs review: possible duplicates "
-                             + ", ".join(entry["url"] for entry in found))
-                    return
+            adopt, related = self.candidates(item, session, number)
+            if adopt is not None:
+                self.adopt(item, adopt, related)
+                return
+            # Kept before the create, so a run that stops after it knows
+            # exactly what was sent (recover).
+            self._set(item_id, ("checking",), remote_candidates_json=json.dumps(related))
+            item["remote_candidates_json"] = json.dumps(related)
             self.github.space()
         except Throttled:
             self._set(item_id, ("checking",), status="approved")
@@ -615,7 +666,7 @@ class Filer:
             return
         try:
             if number is None:
-                self.create_issue(item, session)
+                self.create_issue(item, session, related)
             else:
                 self.create_comment(item, session, number)
         except Throttled:
@@ -624,6 +675,41 @@ class Filer:
             raise
         except FilingError as error:
             self._fail(item_id, ("filing",), str(error))
+
+    def _adopt_earlier(self, item: dict[str, Any], url: str, expect: str, why: str, *,
+                       sent: bool = False) -> None:
+        """Filed with the issue (or comment) an earlier run created, which was
+        never read back: counted as sent with the item's current text. With
+        ``sent`` that text is exactly what was sent, and its hash is kept;
+        otherwise there is no hash, and the next update is a comment."""
+        comment = "#issuecomment-" in url
+        fields: dict[str, Any] = {
+            "status": "filed" if comment else "filed-unlabelled", "issue_url": url,
+            "error": None if comment else f"{why}: labels and type were not read back"}
+        if not comment:
+            fields.update(synced_at=self.clock(), synced_updated_at=item["updated_at"],
+                          synced_version=self._version(item),
+                          issue_body_sha=(issue_sha(item["title"], self.outgoing(item))
+                                          if sent else None))
+        self.memory.update_feedback(self.character, int(item["id"]), expect_status=(expect,),
+                                    fields=fields)
+
+    def adopt(self, item: dict[str, Any], found: dict[str, Any],
+              related: list[dict[str, str]]) -> None:
+        """The item is already on GitHub, in an open issue (or comment) a bot
+        wrote that shows its fingerprint: filed with it, nothing created. An
+        issue's text is sent by the next sync (the hash of what is there now
+        tells a later edit by a person apart)."""
+        item_id = int(item["id"])
+        url = str(found["url"])
+        fields: dict[str, Any] = {"status": "filed", "issue_url": url, "error": None,
+                                  "remote_candidates_json": json.dumps(related)}
+        if "#issuecomment-" not in url:
+            fields.update(issue_body_sha=issue_sha(found.get("title"), found.get("body")),
+                          synced_updated_at=0)
+        self._set(item_id, ("checking",), **fields)
+        self.out(f"#{item_id} {feedback.short_fingerprint(item['fingerprint'])} is already "
+                 f"on GitHub: {url}")
 
     def _set(self, item_id: int, expect: tuple[str, ...], **fields: Any) -> bool:
         return self.memory.update_feedback(self.character, item_id, expect_status=expect,
@@ -678,15 +764,19 @@ class Filer:
             self._sessions.clear()
             self._key = None
 
-    def candidates(self, item: dict[str, Any], session: Session,
-                   number: int | None) -> list[dict[str, str]]:
-        """Existing issues (or comments) that may already report this item
-        (4.10.2): its fingerprint outside a code block, or for a new issue
-        the subject's map path or name in a title."""
+    def candidates(self, item: dict[str, Any], session: Session, number: int | None
+                   ) -> tuple[dict[str, Any] | None, list[dict[str, str]]]:
+        """What GitHub already has of this item (4.10.2): the open issue (or
+        comment, for a ``comment:`` target) a bot wrote that shows its
+        fingerprint outside a code block, to adopt; and related issues: one
+        that shows the fingerprint but is closed or a person's, or for a new
+        issue one with the subject's map path or name in its title. The
+        fingerprint is searched among open issues only; the issue a
+        recurrence came back after is never "related" (it has its own
+        line)."""
         repo, item_id = str(item["repo"]), int(item["id"])
         short = feedback.short_fingerprint(item["fingerprint"])
         auth = f"Bearer {session.token}"
-        found: dict[str, str] = {}
         if number is not None:
             comments = self.github.pages(f"/repos/{repo}/issues/{number}/comments",
                                          auth=auth, repo=repo, item_id=item_id)
@@ -695,12 +785,15 @@ class Filer:
                 if not isinstance(comment, dict):
                     continue
                 url = str(comment.get("html_url", ""))
-                if pattern.match(url) and short in feedback.fingerprints_outside_code(
-                        str(comment.get("body") or "")):
-                    found.setdefault(url, "fingerprint")
-            return [{"url": url, "match": match} for url, match in found.items()]
+                if (pattern.match(url) and _bot(comment) and short in
+                        feedback.fingerprints_outside_code(str(comment.get("body") or ""))):
+                    return {"url": url}, []
+            return None, []
         pattern = issue_url_pattern(repo)
-        searches = [(f'repo:{repo} is:issue "{short}"', "fingerprint", short)]
+        previous = str(item.get("previous_issue_url") or "")
+        adopt: dict[str, Any] | None = None
+        found: dict[str, str] = {}
+        searches = [(f'repo:{repo} is:issue is:open "{short}"', "fingerprint", short)]
         searches += [(f'repo:{repo} is:issue in:title "{term}"', "title", term)
                      for term in feedback.search_terms(str(item["subject"]))]
         for query, match, needle in searches:
@@ -716,22 +809,54 @@ class Filer:
                 if not pattern.match(url):
                     continue
                 if match == "fingerprint":
-                    hit = short in feedback.fingerprints_outside_code(
-                        str(issue.get("body") or ""))
-                else:
-                    hit = needle.casefold() in str(issue.get("title") or "").casefold()
-                if hit:
-                    found.setdefault(url, match)
-        return [{"url": url, "match": match} for url, match in found.items()]
+                    if short not in feedback.fingerprints_outside_code(
+                            str(issue.get("body") or "")):
+                        continue
+                    number_of = issue.get("number")
+                    if (issue.get("state") == "open" and _bot(issue) and
+                            isinstance(number_of, int) and
+                            (adopt is None or number_of < adopt["number"])):
+                        if adopt is not None:
+                            found.setdefault(adopt["url"], "fingerprint")
+                        adopt = {"url": url, "number": number_of,
+                                 "title": issue.get("title"), "body": issue.get("body")}
+                        continue
+                elif needle.casefold() not in str(issue.get("title") or "").casefold():
+                    continue
+                found.setdefault(url, match)
+        if adopt is not None:
+            found.pop(adopt["url"], None)
+        return adopt, [{"url": url, "match": match} for url, match in found.items()
+                       if url != previous][:feedback.RELATED_LIMIT]
 
-    def create_issue(self, item: dict[str, Any], session: Session) -> None:
+    def outgoing(self, item: dict[str, Any], related: list[dict[str, str]] | None = None
+                 ) -> str:
+        """The body sent for an item (feedback.compose): its stored body with
+        the issue it came back after and the related issues, both only as
+        URLs of its own repository, and the current footer."""
+        pattern = issue_url_pattern(str(item["repo"]))
+        if related is None:
+            try:
+                related = json.loads(item.get("remote_candidates_json") or "[]")
+            except ValueError:
+                related = []
+        urls = [str(entry.get("url", "")) for entry in related or []
+                if isinstance(entry, dict)]
+        previous = str(item.get("previous_issue_url") or "")
+        return feedback.compose(
+            str(item["body_md"]), related=[url for url in urls if pattern.match(url)],
+            previous=previous if pattern.match(previous) else "")
+
+    def create_issue(self, item: dict[str, Any], session: Session,
+                     related: list[dict[str, str]] | None = None) -> None:
         item_id, repo = int(item["id"]), str(item["repo"])
+        body = self.outgoing(item, related or [])
         wanted = feedback.clean_labels([*feedback.labels(item), feedback.FILED_LABEL])
         sendable = [session.labels[label.casefold()] for label in wanted
                     if label.casefold() in session.labels]
         absent = [label for label in wanted if label.casefold() not in session.labels]
         kind = feedback.issue_type(item)
-        payload: dict[str, Any] = {"title": item["title"], "body": item["body_md"],
+        payload: dict[str, Any] = {"title": item["title"], "body": body,
                                    "labels": sendable, "type": kind}
         pattern = issue_url_pattern(repo)
 
@@ -746,8 +871,15 @@ class Filer:
         number = (created.data or {}).get("number") if isinstance(created.data, dict) else None
         if not url or not isinstance(number, int):
             raise FilingError("GitHub created an issue but returned no usable URL")
-        # Kept at once: a failure from here on must not file it twice.
-        self._set(item_id, ("filing",), issue_url=url)
+        # Kept at once: a failure from here on must not file it twice. The
+        # hash is of the issue as GitHub holds it (what was sent, unless the
+        # answer says otherwise), so a later edit by a person is noticed.
+        made = _dict(created.data)
+        self._set(item_id, ("filing",), issue_url=url,
+                  remote_candidates_json=json.dumps(related or []),
+                  issue_body_sha=issue_sha(*self._written(made, item["title"], body)),
+                  synced_at=self.clock(), synced_updated_at=item["updated_at"],
+                  synced_version=self._version(item))
         missing = list(absent)
         try:
             back = self.github.request("GET", f"/repos/{repo}/issues/{number}", auth=auth,
@@ -790,3 +922,121 @@ class Filer:
             raise FilingError("GitHub created a comment but returned no usable URL")
         self._set(item_id, ("filing",), status="filed", issue_url=url, error=None)
         self.out(f"#{item_id} filed as a comment: {url}")
+
+    # -- keeping issues up to date (the sync) --------------------------------
+    @staticmethod
+    def _written(data: dict[str, Any], title: str, body: str) -> tuple[str, str]:
+        """The title and body GitHub answered with, else those sent."""
+        shown_title, shown_body = data.get("title"), data.get("body")
+        return (shown_title if isinstance(shown_title, str) else title,
+                shown_body if isinstance(shown_body, str) else body)
+
+    @staticmethod
+    def _version(item: dict[str, Any]) -> str:
+        """The relevant component version in an item's text."""
+        try:
+            evidence = json.loads(item.get("evidence_json") or "{}")
+        except ValueError:
+            evidence = {}
+        versions = evidence.get("versions") if isinstance(evidence, dict) else None
+        return feedback.relevant_version(str(item["repo"]), versions)
+
+    def due(self) -> list[dict[str, Any]]:
+        """Filed new issues due an update: text changed since it was last
+        sent, sent a day or more ago, screened by the running bot since the
+        change and in the last 15 minutes (BotMemory.feedback_items_to_sync),
+        and passing this process's own screen."""
+        ready = []
+        for item in self.memory.feedback_items_to_sync(self.character, now=self.clock()):
+            if issue_url_pattern(str(item["repo"])).match(str(item["issue_url"] or "")) is None:
+                continue
+            if self.refusal(item):
+                continue
+            ready.append(item)
+        return ready
+
+    def sync(self) -> None:
+        """Update the issues due an update, oldest update first: at most
+        ``SYNCS_PER_RUN`` a run and ``DAILY_PATCHES`` body edits a day."""
+        for item in self.due()[:SYNCS_PER_RUN]:
+            try:
+                self.sync_one(item)
+            except Throttled:
+                raise
+            except FilingError as error:
+                # Kept in its status and tried again after a day.
+                self.failures += 1
+                text = (SYNC_ERROR + str(error))[:ERROR_CHARS]
+                self._set(int(item["id"]), (str(item["status"]),), error=text,
+                          synced_at=self.clock())
+                self.out(f"#{item['id']} {text}")
+
+    def sync_one(self, item: dict[str, Any]) -> None:
+        item_id, repo = int(item["id"]), str(item["repo"])
+        status, short = str(item["status"]), feedback.short_fingerprint(item["fingerprint"])
+        match = issue_url_pattern(repo).match(str(item["issue_url"] or ""))
+        if match is None:
+            return
+        number = int(match.group(1))
+        session = self.session(repo)
+        auth = f"Bearer {session.token}"
+        shown = _dict(self.github.request("GET", f"/repos/{repo}/issues/{number}", auth=auth,
+                                          repo=repo, item_id=item_id).data)
+        state = shown.get("state")
+        if state == "closed":
+            if shown.get("state_reason") == "completed":
+                # A recurrence in a newer version than this files a new issue.
+                self._set(item_id, (status,), status="fixed",
+                          fixed_version=item.get("synced_version") or "")
+                self.out(f"#{item_id} {short}: {item['issue_url']} was closed as completed")
+            else:
+                self._set(item_id, (status,), status="closed")
+                self.out(f"#{item_id} {short}: {item['issue_url']} was closed; it is left "
+                         "alone for good")
+            return
+        if state != "open":
+            raise FilingError("GitHub returned no usable issue")
+        # Exactly the text the running bot screened, read again now.
+        current = self.memory.feedback_item(self.character, str(item_id)) or {}
+        if (current.get("status") != status or self.refusal(current) or
+                current.get("updated_at") != item["updated_at"] or
+                current.get("issue_url") != item["issue_url"]):
+            self.out(f"#{item_id} {short} changed meanwhile; updated by a later run")
+            return
+        body = self.outgoing(current)
+        fields: dict[str, Any] = {}
+        remote = issue_sha(shown.get("title"), shown.get("body"))
+        if remote == issue_sha(current["title"], body):
+            # It already shows exactly this text: nothing to send.
+            fields["issue_body_sha"] = remote
+            how = "found up to date"
+        elif remote == current.get("issue_body_sha"):
+            if self.github.patches_today() >= DAILY_PATCHES:
+                raise Throttled(f"the daily cap of {DAILY_PATCHES} issue updates is reached",
+                                self.clock() + 3600.0)
+            edited = self.github.request(
+                "PATCH", f"/repos/{repo}/issues/{number}", auth=auth, repo=repo,
+                item_id=item_id, body={"title": current["title"], "body": body})
+            fields["issue_body_sha"] = issue_sha(*self._written(
+                _dict(edited.data), current["title"], body))
+            how = "updated"
+        else:
+            # A person edited it (or she cannot tell): her report goes below,
+            # the issue stays as it is.
+            note = EDITED_NOTE if current.get("issue_body_sha") else UNKNOWN_NOTE
+            self.github.check_caps()
+            self.github.space()
+            pattern = issue_url_pattern(repo, comment=True)
+            self.github.request(
+                "POST", f"/repos/{repo}/issues/{number}/comments", auth=auth, repo=repo,
+                item_id=item_id, body={"body": f"{note}\n\n{body}"},
+                audit_url=lambda data: (str(data.get("html_url", "")) if isinstance(data, dict)
+                                        and pattern.match(str(data.get("html_url", "")))
+                                        else ""))
+            how = "commented on"
+        fields.update(synced_at=self.clock(), synced_updated_at=current["updated_at"],
+                      synced_version=self._version(current))
+        if str(current.get("error") or "").startswith(SYNC_ERROR):
+            fields["error"] = None
+        self._set(item_id, (status,), **fields)
+        self.out(f"#{item_id} {short} {how} {item['issue_url']}")

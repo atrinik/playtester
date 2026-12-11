@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 from collections import deque
 import contextlib
 import copy
@@ -248,8 +249,8 @@ TILE_FACT_RETRY_SECONDS = 60.0
 FEEDBACK_READ_TIMEOUT = 0.25
 EQUIPMENT_FEEDBACK_SECONDS = 30.0
 # How often the running bot screens the feedback queue with her full
-# private terms (approved items, and items the owner edited), so the CLI
-# may approve them and the filer file them (phase F6).
+# private terms and queues the clean items for the filer (phase F6;
+# automatic filing, owner decision 2026-12-11).
 FEEDBACK_SCREEN_SECONDS = 60.0
 
 
@@ -431,9 +432,9 @@ class AtrinikClient:
         self._feedback_common_warned: set[str] = set()
         # When the "+N with no effect" producer last ran (monotonic).
         self._equipment_feedback_at = float("-inf")
-        # Items needing the owner after filing (filed-unlabelled,
-        # needs-review, failed), counted by the queue screen for the
-        # dashboard's alerts; never read from the database on a live poll.
+        # Items needing the owner after filing (filed-unlabelled, failed),
+        # counted by the queue screen for the dashboard's alerts; never read
+        # from the database on a live poll.
         self.feedback_attention: dict[str, int] = {}
         # Her confirmed tile facts (facts.py), by (map, x, y), x = y = -1 for
         # a whole map, loaded with her memory: each property and when it was
@@ -2609,8 +2610,9 @@ class AtrinikClient:
             self.metrics.fight_position(str(row.get("feature")), str(row.get("outcome")))
         return True
 
-    # The feedback queue (feedback.py, feedback_producers.py): drafts only;
-    # nothing here sends anything anywhere.
+    # The feedback queue (feedback.py, feedback_producers.py): drafts, the
+    # screen and the queue for the filer; nothing here sends anything
+    # anywhere (only the separate filer, feedback_filer.py, does).
 
     def _feedback_other_names(self) -> list[str]:
         """Other characters she has seen: in this process, and every chat
@@ -2686,8 +2688,9 @@ class AtrinikClient:
 
     def note_strict_unroutable(self, errand: str, error: str) -> None:
         """A strict-safety errand found no route (FarmCircuitTask
-        _strict_trip_refused): a playtester draft once it keeps failing for
-        the same destination. Never fails play."""
+        _strict_trip_refused): an occurrence of the playtester's one
+        aggregate draft once it keeps failing for the same destination.
+        Never fails play."""
         try:
             destination = feedback_producers.strict_destination(error)
             if destination is None:
@@ -2774,18 +2777,29 @@ class AtrinikClient:
         self._note_feedback(findings, others=others)
 
     def screen_feedback_queue(self) -> int:
-        """Screen the queue with her full private terms (feedback.screen):
-        every approved item, and every open item whose text changed since
-        its last screen (an owner's edit). A failing item is withheld; the
-        rest are marked screened, so the CLI may approve them and the filer
-        may file them (the filer also needs a screen after approval). Only
-        text unchanged since it was read here is marked. Returns how many
-        were screened clean; never raises."""
+        """Screen the queue with her full private terms (feedback.screen)
+        and queue the clean items for the filer (owner decision,
+        2026-12-11): every draft, needs-review and failed item, every item
+        the filer works on, and every filed issue whose text changed since
+        the filer sent it (BotMemory.feedback_items_to_screen). A failing
+        item is withheld; the rest are marked screened as of the read (only
+        text unchanged since then), so the CLI may show them and the filer
+        file or update them. Then each clean draft or needs-review item, and
+        each failed one a day after its last attempt, becomes ``approved``
+        (BotMemory.queue_feedback). The per-map strict-route drafts of
+        before are merged into their aggregate first, so they are never
+        queued. Returns how many were screened clean; never raises."""
         character = getattr(self, "_memory_character", "")
         if not character:
             return 0
         try:
             memory = self._memory_store()
+            try:
+                self.merge_strict_drafts(character)
+            except Exception as error:
+                # Tried again next pass; meanwhile the old drafts are never
+                # queued (below), so the screen goes on without it.
+                log.warning("strict-route drafts not merged: %s", error)
             # Marked screened as of the read: an approval after it needs
             # the next pass.
             read_at = time.time()
@@ -2794,15 +2808,68 @@ class AtrinikClient:
             newly = feedback.screen(items, self.feedback_private_terms())
             if newly:
                 memory.withhold_feedback(character, newly, timeout=FEEDBACK_READ_TIMEOUT)
-            clean = [int(item["id"]) for item in items if not item["withheld"]]
-            memory.mark_feedback_screened(character, clean, versions=versions, refresh=True,
-                                          at=read_at, timeout=FEEDBACK_READ_TIMEOUT)
+            clean = [item for item in items if not item["withheld"]]
+            memory.mark_feedback_screened(character, [int(item["id"]) for item in clean],
+                                          versions=versions, refresh=True, at=read_at,
+                                          timeout=FEEDBACK_READ_TIMEOUT)
+            # A per-map strict draft left unmerged (it could not be merged
+            # yet) is never queued on its own.
+            memory.queue_feedback(
+                character, [item for item in clean if not str(item.get("subject") or "")
+                            .startswith(feedback_producers.STRICT_LEGACY_PREFIX)],
+                at=read_at, timeout=FEEDBACK_READ_TIMEOUT)
             self.feedback_attention = memory.feedback_attention(
                 character, timeout=FEEDBACK_READ_TIMEOUT)
         except Exception as error:
             log.warning("feedback queue not screened: %s", error)
             return 0
         return len(clean)
+
+    def merge_strict_drafts(self, character: str) -> int:
+        """Merge the per-map strict-route drafts of before into the one
+        aggregate draft (owner decision, 2026-12-11): each line of what she
+        tried is noted again as an occurrence of the aggregate, at noon UTC
+        of its day, and the old item is then rejected with ``decided_via``
+        "merged". Only items not yet filed are merged; one whose lines could
+        not all be noted is left for the next pass. Returns how many were
+        merged."""
+        memory = self._memory_store()
+        legacy = [item for item in memory.feedback_items(
+                      character, subject_prefix=feedback_producers.STRICT_LEGACY_PREFIX,
+                      limit=1000, timeout=FEEDBACK_READ_TIMEOUT)
+                  if item["status"] in ("draft", "approved", "needs-review", "failed")]
+        if not legacy:
+            return 0
+        private = self.feedback_private_terms()
+        merged = 0
+        for item in legacy:
+            destination = str(item["subject"])[len(feedback_producers.STRICT_SUBJECT) + 1:]
+            try:
+                evidence = json.loads(item.get("evidence_json") or "{}")
+            except ValueError:
+                evidence = {}
+            tries = sorted(set(feedback_producers.strict_legacy_tries(evidence)))
+            stored = bool(tries)
+            for day, errand in tries:
+                try:
+                    at = calendar.timegm(time.strptime(day, "%Y-%m-%d")) + 43200.0
+                except ValueError:
+                    stored = False
+                    break
+                found = feedback_producers.strict_unroutable(
+                    errand, destination, feedback_producers.STRICT_REPEATS,
+                    stats=self.state.stats, at=at)
+                if found is None or feedback.note(memory, character, found, at=at,
+                                                  private=private,
+                                                  timeout=FEEDBACK_READ_TIMEOUT) is None:
+                    stored = False
+                    break
+            if stored and memory.update_feedback(
+                    character, int(item["id"]), expect_status=(item["status"],),
+                    fields={"status": "rejected", "decided_at": time.time(),
+                            "decided_via": "merged"}, timeout=FEEDBACK_READ_TIMEOUT):
+                merged += 1
+        return merged
 
     async def screen_feedback_periodically(self,
                                            interval: float = FEEDBACK_SCREEN_SECONDS) -> None:

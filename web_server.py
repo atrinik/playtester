@@ -738,10 +738,8 @@ class DashboardState:
         for status, level, text in (
                 ("filed-unlabelled", "warn", "filed without its labels or type: add them "
                                              "on GitHub"),
-                ("needs-review", "info", "possibly a duplicate: decide with "
-                                         "`feedback approve --file-anyway` or "
-                                         "`feedback reject --duplicate`"),
-                ("failed", "warn", "failed to file: see `feedback show`")):
+                ("failed", "warn", "failed to file (tried again after a day): see "
+                                   "`feedback show`")):
             count = int(attention.get(status, 0) or 0)
             if count:
                 alerts.append({"id": f"feedback-{status}", "level": level,
@@ -1285,10 +1283,12 @@ class WebControlServer:
         if method == "GET" and path == "/api/feedback":
             # Her feedback queue (feedback.py), read-only:
             # ?kind=KIND&repo=OWNER/NAME&status=STATUS&limit=N. Drafts hold
-            # only authored text and her own state. Nothing is approved or
-            # filed from here: the owner decides with the CLI on CT130
-            # (owner decision, 2026-11-19) and only the separate filer
-            # talks to GitHub. There is no feedback write route.
+            # only authored text and her own state. Nothing is decided or
+            # filed from here: the running bot queues screened items, only
+            # the separate filer talks to GitHub (owner decision,
+            # 2026-12-11), and the owner rejects or edits with the CLI on
+            # CT130 (owner decision, 2026-11-19). There is no feedback
+            # write route.
             params = parse_qs(query)
             character = getattr(self.client, "_memory_character", "")
             items, counts, busy = [], {}, False
@@ -1331,14 +1331,17 @@ class WebControlServer:
                 except ValueError:
                     item["labels"] = []
                 item.pop("evidence_json", None)
+                item.pop("issue_body_sha", None)
                 try:
                     candidates = json.loads(item.pop("remote_candidates_json") or "[]")
                 except ValueError:
                     candidates = []
+                # Issues the filer found related (or, from before automatic
+                # filing, possible duplicates); none for a withheld item.
                 item["remote_candidates"] = (
                     [str(entry.get("url", "")) for entry in candidates
                      if isinstance(entry, dict)]
-                    if item["status"] == "needs-review" and not item["withheld"] else [])
+                    if isinstance(candidates, list) and not item["withheld"] else [])
             await self._reply(writer, 200, _json_bytes({
                 "items": items, "counts": counts, "busy": busy, "read_only": True,
                 "kinds": list(FEEDBACK_KINDS), "repos": list(FEEDBACK_REPOS)}))

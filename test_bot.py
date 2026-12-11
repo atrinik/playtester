@@ -39371,6 +39371,97 @@ class FeedbackQueueTests(unittest.TestCase):
                              for item in memory.feedback_items("Sera")), 3)
 
 
+    def test_items_are_rendered_again_until_they_are_done(self):
+        # Automatic filing (owner decision, 2026-12-11): the filer keeps a
+        # filed issue up to date, so its text follows new occurrences.
+        from .feedback import note
+        memory = self.memory()
+        rendered = ("approved", "needs-review", "failed", "filed", "filed-unlabelled")
+        kept = ("checking", "filing", "rejected", "duplicate", "closed", "fixed", "snoozed")
+        ids = {}
+        for status in (*rendered, *kept, "edited", "comment"):
+            ids[status], _ = note(memory, "Sera", self.finding(f"s:{status}", occurrence="a"),
+                                  at=1_795_000_000.0)
+            fields = {"status": "draft" if status in ("edited", "comment") else status}
+            if status == "edited":
+                fields["edited"] = 1
+            if status == "comment":
+                fields["target"] = "comment:https://github.com/atrinik/content/issues/3"
+            self.assertTrue(memory.update_feedback("Sera", ids[status],
+                                                   expect_status=("draft",), fields=fields))
+        before = {item["id"]: item for item in memory.feedback_items("Sera")}
+        # The same occurrence again: the same text, and its time unchanged.
+        for status in ids:
+            note(memory, "Sera", self.finding(f"s:{status}", occurrence="a"),
+                 at=1_795_000_000.0)
+        same = {item["id"]: item for item in memory.feedback_items("Sera")}
+        for status, item_id in ids.items():
+            self.assertEqual((same[item_id]["body_md"], same[item_id]["updated_at"]),
+                             (before[item_id]["body_md"], before[item_id]["updated_at"]),
+                             status)
+        for status in ids:
+            note(memory, "Sera", self.finding(f"s:{status}", occurrence="b"),
+                 at=1_795_000_000.0 + 86400)
+        after = {item["id"]: item for item in memory.feedback_items("Sera")}
+        for status, item_id in ids.items():
+            with self.subTest(status=status):
+                self.assertEqual(after[item_id]["occurrences"], 2)
+                if status in rendered:
+                    self.assertIn("2 times on 2 days", after[item_id]["body_md"])
+                    self.assertGreater(after[item_id]["updated_at"],
+                                       before[item_id]["updated_at"])
+                    self.assertEqual(after[item_id]["screened_at"],
+                                     after[item_id]["updated_at"])
+                else:
+                    self.assertEqual(after[item_id]["body_md"], before[item_id]["body_md"])
+                    self.assertEqual(after[item_id]["updated_at"],
+                                     before[item_id]["updated_at"])
+
+    def test_bodies_are_composed_for_sending_and_versions_compared(self):
+        from .feedback import (FOOTER, LEGACY_FOOTER, clean_body, compose, fingerprint,
+                               newer, relevant_version, render, short_fingerprint)
+        digest = fingerprint("bug", "atrinik/content", "s", "c")
+        short = short_fingerprint(digest)
+        legacy = f"Text.\n\n---\nPlaytester fingerprint: {short}\n{LEGACY_FOOTER}\n"
+        self.assertEqual(compose(legacy),
+                         f"Text.\n\n---\nPlaytester fingerprint: {short}\n{FOOTER}\n")
+        # The owner's body with the legacy footer is still accepted.
+        self.assertEqual(clean_body(legacy, digest), legacy)
+        # A legacy footer quoted from the game, inside a code block above
+        # the fingerprint, is left alone.
+        quoted = f"```text\n{LEGACY_FOOTER}\n```\n" + legacy
+        self.assertEqual(compose(quoted).count(LEGACY_FOOTER), 1)
+        body = render({"what": ["A slip."]}, digest=digest, occurrences=1, days=1,
+                      first_seen=0.0, last_seen=0.0)
+        self.assertTrue(body.endswith(f"---\nPlaytester fingerprint: {short}\n{FOOTER}\n"))
+        self.assertEqual(compose(body), body)
+        sent = compose(body, related=["https://github.com/atrinik/content/issues/3",
+                                      "https://github.com/atrinik/content/issues/4",
+                                      "https://github.com/atrinik/content/issues/2"],
+                       previous="https://github.com/atrinik/content/issues/2")
+        self.assertTrue(sent.endswith(
+            "\n\nIt came back after https://github.com/atrinik/content/issues/2 was closed "
+            "as completed.\nPossibly related: https://github.com/atrinik/content/issues/3, "
+            "https://github.com/atrinik/content/issues/4\n\n---\n"
+            f"Playtester fingerprint: {short}\n{FOOTER}\n"), sent)
+        # A body whose fingerprint line has no rule above it.
+        self.assertEqual(compose(f"Text.\nPlaytester fingerprint: {short}\n",
+                                 related=["https://github.com/atrinik/content/issues/3"]),
+                         "Text.\n\nPossibly related: https://github.com/atrinik/content/"
+                         f"issues/3\n\nPlaytester fingerprint: {short}\n")
+        self.assertTrue(newer("v1.15.0", "v1.14.9"))
+        self.assertTrue(newer("1.147.0 (abc1234)", "v1.146.12"))
+        self.assertFalse(newer("v1.14.0", "1.14.0"))
+        self.assertFalse(newer("unreleased (abc1234)", "v1.0.0"))
+        self.assertFalse(newer("v2.0.0", ""))
+        self.assertFalse(newer("v2.0.0", None))
+        versions = {"content": "v1.14.0", "server": "v5.99.0", "playtester": "1.147.0 (x)"}
+        self.assertEqual([relevant_version(repo, versions) for repo in (
+            "atrinik/content", "atrinik/classic", "atrinik/playtester", "someone/else")],
+                         ["v1.14.0", "v5.99.0", "1.147.0 (x)", ""])
+        self.assertEqual(relevant_version("atrinik/content", None), "")
+
+
 class FeedbackProducerTests(unittest.TestCase):
     def test_typos_from_the_small_list(self):
         from .feedback_producers import find_typos
@@ -39561,12 +39652,15 @@ class FeedbackClientTests(unittest.TestCase):
                 "apartment storage", "no route to /players/sera/home avoiding "
                 "every known hazard: none")
         drafts = {item["subject"]: item for item in self.drafts(client)}
-        self.assertEqual(set(drafts), {
-            "routing:strict-unroutable:/shattered_islands/world_0_67",
-            "safety:heal-unanswered"})
-        strict = drafts["routing:strict-unroutable:/shattered_islands/world_0_67"]
-        self.assertEqual((strict["repo"], strict["kind"]), ("atrinik/playtester", "bug"))
-        self.assertIn("`bank deposit` found no route 10 or more times", strict["body_md"])
+        self.assertEqual(set(drafts), {"routing:strict-unroutable", "safety:heal-unanswered"})
+        strict = drafts["routing:strict-unroutable"]
+        self.assertEqual((strict["repo"], strict["kind"], strict["title"]),
+                         ("atrinik/playtester", "bug",
+                          "Strict-safety errands find no route to some destinations"))
+        self.assertIn("`bank deposit` found no route to `/shattered_islands/world_0_67` "
+                      "10 or more times", strict["body_md"])
+        self.assertIn("- `bank deposit` to `/shattered_islands/world_0_67`: no route",
+                      strict["body_md"])
         heal = drafts["safety:heal-unanswered"]
         self.assertIn("5 or more heals went unanswered (the last: `minor healing`)",
                       heal["body_md"])
@@ -39576,22 +39670,94 @@ class FeedbackClientTests(unittest.TestCase):
                 self.assertNotRegex(text, rf"(?<!\w){private}(?!\w)")
         # More of the same today updates the draft at every fifth threshold,
         # adding no occurrence and no second line for the day; another
-        # errand to the same map the same day is the same occurrence.
+        # errand, or another map, is another occurrence and item of the one
+        # aggregate draft (owner decision, 2026-12-11).
         for _ in range(feedback_producers.HEAL_REPEATS * 5 - feedback_producers.HEAL_REPEATS):
             client.note_heal_unanswered("minor healing")
-        for _ in range(feedback_producers.STRICT_REPEATS):
-            client.note_strict_unroutable("junk sale", error)
+        for _ in range(feedback_producers.STRICT_REPEATS * 5 - feedback_producers.STRICT_REPEATS):
+            client.note_strict_unroutable("bank deposit", error)
         drafts = {item["subject"]: item for item in self.drafts(client)}
         heal = drafts["safety:heal-unanswered"]
         self.assertEqual(heal["occurrences"], 1)
         self.assertEqual(heal["body_md"].count("heals went unanswered"), 1)
-        strict = drafts["routing:strict-unroutable:/shattered_islands/world_0_67"]
-        self.assertEqual(strict["occurrences"], 1)
+        self.assertEqual(drafts["routing:strict-unroutable"]["occurrences"], 1)
+        for _ in range(feedback_producers.STRICT_REPEATS):
+            client.note_strict_unroutable("junk sale", error)
+            client.note_strict_unroutable(
+                "bank deposit", error.replace("world_0_67 avoiding", "world_1_2 avoiding"))
+        drafts = {item["subject"]: item for item in self.drafts(client)}
+        self.assertEqual(len(drafts), 2)
+        strict = drafts["routing:strict-unroutable"]
+        self.assertEqual(strict["occurrences"], 3)
+        items = json.loads(strict["evidence_json"])["items"]
+        self.assertEqual(sorted(item["key"] for item in items), [
+            "/shattered_islands/world_0_67|bank deposit",
+            "/shattered_islands/world_0_67|junk sale",
+            "/shattered_islands/world_1_2|bank deposit"])
+        self.assertEqual(strict["body_md"].count("found no route to"), 3)
         # A destination that is itself a hazard names no route: no count.
         for _ in range(feedback_producers.STRICT_REPEATS):
             client.note_strict_unroutable(
                 "bank deposit", "/shattered_islands/world_9_9 is itself a known hazard")
         self.assertEqual(len(self.drafts(client)), 2)
+
+    def test_old_per_map_strict_drafts_merge_into_the_aggregate(self):
+        # Owner decision, 2026-12-11: one aggregate issue; the per-map
+        # drafts of before are merged into it, never filed on their own.
+        import calendar
+        from . import feedback, feedback_producers
+        from .feedback import Finding, name, prose
+        client = self.client()
+        memory = client._memory_store()
+
+        def legacy(where, days, errand="bank deposit", tried=True):
+            for day in days:
+                at = calendar.timegm(time.strptime(day, "%Y-%m-%d")) + 3600
+                found = Finding(
+                    kind="bug", repo="atrinik/playtester",
+                    subject=feedback_producers.STRICT_LEGACY_PREFIX + where[1:],
+                    claim=feedback_producers.STRICT_CLAIM,
+                    title=f"Strict-safety errands find no route to {where}",
+                    evidence={"what": prose("Old."), "tried": [prose(
+                        f"{day}: ", name(errand), " found no route 10 or more times.")]
+                        if tried else []},
+                    labels=("bug",), issue_type="Bug", occurrence=day)
+                item_id, _ = feedback.note(memory, "Sera", found, at=at)
+            return item_id
+
+        first = legacy("/shattered_islands/world_0_67", ["2026-12-01", "2026-12-03"])
+        second = legacy("/shattered_islands/world_1_2", ["2026-12-02"], errand="junk sale")
+        filed = legacy("/shattered_islands/world_9_9", ["2026-12-01"])
+        memory.update_feedback("Sera", filed, expect_status=("draft",), fields={
+            "status": "filed", "issue_url": "https://github.com/atrinik/playtester/issues/5"})
+        unreadable = legacy("/shattered_islands/world_8_8", ["2026-12-01"], tried=False)
+        client.screen_feedback_queue()
+        items = {item["subject"]: item for item in self.drafts(client)}
+        aggregate = items["routing:strict-unroutable"]
+        # Merged before the queue: the aggregate is queued in the same pass.
+        self.assertEqual((aggregate["status"], aggregate["occurrences"], aggregate["days"]),
+                         ("approved", 3, 3))
+        noon = calendar.timegm(time.strptime("2026-12-01", "%Y-%m-%d")) + 43200
+        self.assertEqual((aggregate["first_seen"], aggregate["last_seen"]),
+                         (noon, noon + 2 * 86400))
+        self.assertEqual(sorted(item["key"] for item in
+                                json.loads(aggregate["evidence_json"])["items"]),
+                         ["/shattered_islands/world_0_67|bank deposit",
+                          "/shattered_islands/world_1_2|junk sale"])
+        self.assertIn("- 2026-12-03: `bank deposit` found no route to "
+                      "`/shattered_islands/world_0_67` 10 or more times.", aggregate["body_md"])
+        self.assertIn("- `junk sale` to `/shattered_islands/world_1_2`: no route 10 or more "
+                      "times a day; last 2026-12-02.", aggregate["body_md"])
+        for item_id in (first, second):
+            merged = memory.feedback_item("Sera", str(item_id))
+            self.assertEqual((merged["status"], merged["decided_via"]), ("rejected", "merged"))
+        self.assertEqual(memory.feedback_item("Sera", str(filed))["status"], "filed")
+        # One that cannot be merged stays a draft and is never queued.
+        self.assertEqual(memory.feedback_item("Sera", str(unreadable))["status"], "draft")
+        # Merged once: another pass adds nothing.
+        client.screen_feedback_queue()
+        self.assertEqual(memory.feedback_item("Sera", str(aggregate["id"]))["occurrences"], 3)
+        self.assertEqual(memory.feedback_item("Sera", str(unreadable))["status"], "draft")
 
     def test_her_carried_cape_plus_two_becomes_one_draft(self):
         client = self.client()
@@ -39938,6 +40104,7 @@ class FakeGitHub:
         self.issues = {}
         self.jwts = []
         self.on_search = None
+        self.posted = []
 
     def queue(self, method, path, status, headers=None, body=None):
         self.queued.setdefault((method, path), []).append((status, headers or {}, body))
@@ -39981,15 +40148,22 @@ class FakeGitHub:
                 "number": number,
                 "html_url": f"https://github.com/{created.group(1)}/issues/{number}",
                 "labels": [] if self.drop_labels else [{"name": n} for n in data["labels"]],
-                "type": None if self.drop_type else {"name": data.get("type")}}
+                "type": None if self.drop_type else {"name": data.get("type")},
+                "title": data["title"], "body": data["body"], "state": "open",
+                "state_reason": None, "user": {"type": "Bot"}}
             return reply(201, self.issues[number])
         one = re.fullmatch(r"/repos/(atrinik/\w+)/issues/(\d+)", path)
         if method == "GET" and one:
             return reply(200, self.issues[int(one.group(2))])
+        if method == "PATCH" and one:
+            issue = self.issues[int(one.group(2))]
+            issue.update(title=data["title"], body=data["body"])
+            return reply(200, issue)
         comments = re.fullmatch(r"/repos/(atrinik/\w+)/issues/(\d+)/comments", path)
         if comments and method == "GET":
             return reply(200, self.comments)
         if comments and method == "POST":
+            self.posted.append((int(comments.group(2)), data["body"]))
             return reply(201, {"html_url": f"https://github.com/{comments.group(1)}/issues/"
                                            f"{comments.group(2)}#issuecomment-5"})
         raise AssertionError(f"unexpected {method} {path}")
@@ -40057,6 +40231,20 @@ class FeedbackFilingTests(unittest.TestCase):
         self.game.screen_feedback_queue()
         return item_id
 
+    def filed(self, subject="door:/test/hall:5,4", **evidence):
+        """An item filed as a new issue by the fake GitHub."""
+        item_id = self.approved(subject, **evidence)
+        github = FakeGitHub()
+        self.assertEqual(self.filer(github).run(), 0)
+        self.assertEqual(self.item(item_id)["status"], "filed")
+        return item_id, github
+
+    def age(self, item_id, seconds=86401.0):
+        """The filer last updated the item's issue ``seconds`` ago."""
+        self.assertTrue(self.game._memory_store().update_feedback(
+            "Sera", item_id, expect_status=("filed", "filed-unlabelled"),
+            fields={"synced_at": time.time() - seconds}))
+
     def filer(self, github, *, clock=None, key=True, out=None, sleeps=None):
         from .feedback_filer import Filer, load_app_key
         from .memory import BotMemory
@@ -40084,11 +40272,17 @@ class FeedbackFilingTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("not yet screened by the running bot", out)
         self.assertEqual(self.item(item_id)["status"], "draft")
-        self.assertEqual(self.game.screen_feedback_queue(), 1)
-        code, out = self.cli("approve", str(item_id))
+        # Screened without being queued (a dashboard read): approving queues
+        # it at once (optional: the bot's own pass queues it too), and
+        # --file-anyway is a harmless no-op.
+        self.game._memory_store().mark_feedback_screened("Sera", [item_id])
+        code, out = self.cli("approve", str(item_id), "--file-anyway")
         self.assertEqual(code, 0, out)
         approved = self.item(item_id)
-        self.assertEqual((approved["status"], approved["decided_via"]), ("approved", "cli"))
+        self.assertEqual((approved["status"], approved["decided_via"], approved["file_anyway"]),
+                         ("approved", "cli", 0))
+        self.assertIn("Queued #", out)
+        self.assertNotIn("then approve", out)
         # Approval prints the Markdown copy to file by hand.
         self.assertIn("Repository: atrinik/content (a new issue)", out)
         self.assertIn("Labels: bug, maps, playtester", out)
@@ -40134,8 +40328,6 @@ class FeedbackFilingTests(unittest.TestCase):
 
     def test_cli_refuses_withheld_items_but_rejects_them(self):
         item_id = self.note("sign:/m:1,1", excerpts=["Kiri waits."])
-        self.game.observations.player_names["kiri"] = 1.0
-        self.game.screen_feedback_queue()  # not approved and unchanged: not screened
         self.assertEqual(self.item(item_id)["withheld"], 0)
         # The CLI knows Kiri from the chat log: it withholds and refuses.
         self.game._memory_store().append_chat("Sera", c.CHAT_TYPE_CHAT, "in", "Kiri", "hi")
@@ -40236,8 +40428,13 @@ class FeedbackFilingTests(unittest.TestCase):
         queries = [query["q"][0] for _, path, query, _, _ in github.calls
                    if path == "/search/issues"]
         self.assertEqual(queries, [
-            f'repo:atrinik/content is:issue "pt-{item["fingerprint"][:12]}"',
+            f'repo:atrinik/content is:issue is:open "pt-{item["fingerprint"][:12]}"',
             'repo:atrinik/content is:issue in:title "/test/hall"'])
+        # Sent once: the hash of what she wrote, the text and version sent.
+        from .feedback_filer import issue_sha
+        self.assertEqual(item["issue_body_sha"], issue_sha(item["title"], item["body_md"]))
+        self.assertEqual(item["synced_updated_at"], item["updated_at"])
+        self.assertGreater(item["synced_at"], 0)
         self.assertEqual(github.paths()[-1], "/installation/token")
         # Audit rows: requests only, no credential.
         rows = self.game._memory_store().feedback_filings()
@@ -40254,7 +40451,7 @@ class FeedbackFilingTests(unittest.TestCase):
         self.assertEqual(self.filer(github).run(), 0)
         self.assertEqual(github.calls, [])
 
-    def test_a_possible_duplicate_needs_review(self):
+    def test_related_issues_are_linked_and_her_open_issue_is_adopted(self):
         from .feedback import short_fingerprint
         item_id = self.approved()
         short = short_fingerprint(self.item(item_id)["fingerprint"])
@@ -40262,11 +40459,15 @@ class FeedbackFilingTests(unittest.TestCase):
         github.search["fingerprint"] = [
             # A fingerprint quoted in a code block counts for nothing.
             {"html_url": "https://github.com/atrinik/content/issues/7", "title": "x",
+             "number": 7, "state": "open", "user": {"type": "Bot"},
              "body": f"```\nPlaytester fingerprint: {short}\n```\n"},
+            # A person's issue that shows it is related, not hers.
             {"html_url": "https://github.com/atrinik/content/issues/8", "title": "y",
+             "number": 8, "state": "open", "user": {"type": "User"},
              "body": f"text\n---\nPlaytester fingerprint: {short}\n"},
             # Another repository's URL is never taken.
-            {"html_url": "https://example.invalid/issues/9", "title": "z",
+            {"html_url": "https://example.invalid/issues/9", "title": "z", "number": 9,
+             "state": "open", "user": {"type": "Bot"},
              "body": f"Playtester fingerprint: {short}\n"}]
         github.search["title"] = [
             {"html_url": "https://github.com/atrinik/content/issues/3",
@@ -40274,26 +40475,56 @@ class FeedbackFilingTests(unittest.TestCase):
             {"html_url": "https://github.com/atrinik/content/pull/4",
              "title": "/test/hall", "pull_request": {}}]
         self.assertEqual(self.filer(github).run(), 0)
+        # Filed anyway: nothing waits on a person.
         item = self.item(item_id)
-        self.assertEqual(item["status"], "needs-review")
+        self.assertEqual((item["status"], item["issue_url"]),
+                         ("filed", "https://github.com/atrinik/content/issues/100"))
         self.assertEqual(json.loads(item["remote_candidates_json"]), [
             {"url": "https://github.com/atrinik/content/issues/8", "match": "fingerprint"},
             {"url": "https://github.com/atrinik/content/issues/3", "match": "title"}])
-        self.assertNotIn("POST /repos/atrinik/content/issues",
-                         [f"{verb} {path}" for verb, path, *_ in github.calls])
+        posted, = [data for verb, path, _, _, data in github.calls
+                   if verb == "POST" and path == "/repos/atrinik/content/issues"]
+        lines = posted["body"].splitlines()
+        footer = lines.index("---")
+        self.assertEqual(lines[footer - 2:footer + 3], [
+            "Possibly related: https://github.com/atrinik/content/issues/8, "
+            "https://github.com/atrinik/content/issues/3", "", "---",
+            f"Playtester fingerprint: {short}",
+            "Filed by the Atrinik playtester, which keeps this issue up to date."])
+        self.assertNotIn("example.invalid", posted["body"])
         code, out = self.cli("show", str(item_id))
-        self.assertIn("Possible duplicate (fingerprint): "
+        self.assertIn("Possibly related (fingerprint): "
                       "https://github.com/atrinik/content/issues/8", out)
-        code, out = self.cli("approve", str(item_id))
-        self.assertEqual(code, 1)
-        self.assertIn("--file-anyway", out)
-        code, out = self.cli("approve", str(item_id), "--file-anyway")
-        self.assertEqual(code, 0, out)
-        self.game.screen_feedback_queue()
-        github.calls.clear()
+        # Her own open issue (a bot wrote it) is adopted, not filed again;
+        # the lowest-numbered one when there are several.
+        other = self.approved("sign:/test/hall:7,7")
+        mine = short_fingerprint(self.item(other)["fingerprint"])
+        body = f"Old text.\n\n---\nPlaytester fingerprint: {mine}\nFiled by the Atrinik playtester after owner review.\n"
+        github = FakeGitHub()
+        found = [{"html_url": f"https://github.com/atrinik/content/issues/{number}",
+                  "title": "Typo in the door text", "number": number, "state": "open",
+                  "user": {"type": "Bot"}, "body": body} for number in (12, 11)]
+        github.search["fingerprint"] = found
+        github.issues[11] = dict(found[1])
         self.assertEqual(self.filer(github).run(), 0)
-        self.assertEqual(self.item(item_id)["status"], "filed")
-        self.assertNotIn("/search/issues", github.paths())
+        adopted = self.item(other)
+        self.assertEqual((adopted["status"], adopted["issue_url"]),
+                         ("filed", "https://github.com/atrinik/content/issues/11"))
+        self.assertEqual(json.loads(adopted["remote_candidates_json"]), [
+            {"url": "https://github.com/atrinik/content/issues/12", "match": "fingerprint"}])
+        self.assertNotIn("/repos/atrinik/content/issues", github.paths("POST"))
+        # Adopted with the hash of what is there, and nothing counted as
+        # sent: the sync in the same run replaces its text in place.
+        from .feedback_filer import issue_sha
+        self.assertEqual(github.paths("PATCH"), ["/repos/atrinik/content/issues/11"])
+        issue = github.issues[11]
+        self.assertEqual(issue["title"], adopted["title"])
+        self.assertIn("Possibly related: https://github.com/atrinik/content/issues/12",
+                      issue["body"])
+        self.assertTrue(issue["body"].endswith(
+            "Filed by the Atrinik playtester, which keeps this issue up to date.\n"))
+        self.assertEqual(adopted["issue_body_sha"], issue_sha(issue["title"], issue["body"]))
+        self.assertEqual(adopted["synced_updated_at"], adopted["updated_at"])
 
     def test_dropped_labels_or_type_mark_it_filed_unlabelled(self):
         from .web_server import WebControlServer
@@ -40656,7 +40887,7 @@ class FeedbackFilingTests(unittest.TestCase):
                if row["http_status"] == 403][-1]
         self.assertAlmostEqual(row["retry_at"] - row["at"], 600.0, delta=1)
 
-    def test_an_item_an_earlier_run_filed_needs_review(self):
+    def test_an_item_an_earlier_run_filed_is_adopted(self):
         item_id = self.approved()
         self.game._memory_store().update_feedback(
             "Sera", item_id, expect_status=("approved",),
@@ -40667,10 +40898,26 @@ class FeedbackFilingTests(unittest.TestCase):
         github = FakeGitHub()
         self.filer(github).run()
         item = self.item(item_id)
-        self.assertEqual(item["status"], "needs-review")
-        self.assertEqual(json.loads(item["remote_candidates_json"]), [
-            {"url": "https://github.com/atrinik/content/issues/41", "match": "earlier-run"}])
+        self.assertEqual((item["status"], item["issue_url"]),
+                         ("filed-unlabelled", "https://github.com/atrinik/content/issues/41"))
+        self.assertIn("an earlier run filed it", item["error"])
+        # Counted as sent with its text; with no hash (its text may have
+        # changed since that run), its next update is a comment that says
+        # she cannot tell.
+        self.assertEqual((item["synced_updated_at"], item["issue_body_sha"]),
+                         (item["updated_at"], None))
         self.assertNotIn("/repos/atrinik/content/issues", github.paths("POST"))
+        from .feedback_filer import UNKNOWN_NOTE
+        github.issues[41] = {"number": 41, "title": item["title"], "body": "Older text.\n",
+                             "state": "open", "state_reason": None,
+                             "html_url": "https://github.com/atrinik/content/issues/41"}
+        self.note(occurrence="b")
+        self.age(item_id)
+        self.assertEqual(self.filer(github).run(), 0)
+        (number, comment), = github.posted
+        self.assertEqual(number, 41)
+        self.assertTrue(comment.startswith(UNKNOWN_NOTE + "\n\n"))
+        self.assertEqual(github.issues[41]["body"], "Older text.\n")
 
     def test_only_the_database_owner_runs_the_commands_and_keys_are_files(self):
         from .feedback_filer import FilingError, load_app_key
@@ -40789,6 +41036,11 @@ class FeedbackFilingTests(unittest.TestCase):
                          ("filed-unlabelled", "https://github.com/atrinik/content/issues/55"))
         self.assertIn("not read back", item["error"])
         self.assertEqual(github.calls, [])
+        # Its text never changed while it was being filed: counted as sent,
+        # with the hash of exactly what was sent.
+        from .feedback import issue_sha
+        self.assertEqual((item["synced_updated_at"], item["issue_body_sha"]),
+                         (item["updated_at"], issue_sha(item["title"], item["body_md"])))
 
     def test_the_claims_refuse_edits_and_stale_screens(self):
         memory = self.game._memory_store()
@@ -40854,6 +41106,357 @@ class FeedbackFilingTests(unittest.TestCase):
         self.assertEqual(self.item(item_id)["status"], "filing")
         self.filer(FakeGitHub()).run()
         self.assertEqual(self.item(item_id)["status"], "failed")
+
+    def test_the_bot_queues_screened_drafts_by_itself(self):
+        # Owner decision, 2026-12-11: nothing waits on a person.
+        from . import feedback
+        memory = self.game._memory_store()
+        clean = self.note()
+        named = self.note("sign:/m:1,1", excerpts=["Kiri waits."])
+        moving = self.note("sign:/m:2,2", excerpts=["The gate is shut."])
+        failed = self.note("sign:/m:3,3", excerpts=["A lever creaks."])
+        retry = self.note("sign:/m:4,4", excerpts=["A sign stands."])
+        now = time.time()
+        for item_id, decided in ((failed, now - 3600), (retry, now - 86401)):
+            self.assertTrue(memory.update_feedback(
+                "Sera", item_id, expect_status=("draft",),
+                fields={"status": "failed", "decided_at": decided, "error": "GitHub answered 500"}))
+        self.game.observations.player_names["kiri"] = 1.0
+        original = feedback.screen
+
+        def screen_then_change(items, private):
+            newly = original(items, private)
+            # Changed after the screen read it (an edit, say): not queued.
+            memory.update_feedback("Sera", moving, expect_status=("draft",),
+                                   fields={"updated_at": time.time()})
+            return newly
+
+        with patch.object(feedback, "screen", screen_then_change):
+            self.game.screen_feedback_queue()
+        status = {item_id: (self.item(item_id)["status"], self.item(item_id)["decided_via"])
+                  for item_id in (clean, named, moving, failed, retry)}
+        self.assertEqual(status, {clean: ("approved", "auto"), named: ("draft", None),
+                                  moving: ("draft", None), failed: ("failed", None),
+                                  retry: ("approved", "auto")})
+        self.assertEqual(self.item(named)["withheld"], 1)
+        queued = self.item(clean)
+        self.assertGreaterEqual(queued["screened_at"], queued["decided_at"])
+        self.assertIsNone(self.item(retry)["error"])
+        # Text not screened since it changed is never queued.
+        self.assertEqual(memory.queue_feedback("Sera", [self.item(moving)], at=time.time()), [])
+        # The filer files what the bot queued, without anyone approving it.
+        github = FakeGitHub()
+        self.assertEqual(self.filer(github).run(), 0)
+        self.assertEqual((self.item(clean)["status"], self.item(retry)["status"]),
+                         ("filed", "filed"))
+        self.assertEqual(self.item(named)["status"], "draft")
+        # The next pass screens the changed text and queues it.
+        self.game.screen_feedback_queue()
+        self.assertEqual(self.item(moving)["status"], "approved")
+
+    def test_a_filed_issue_is_updated_in_place_at_most_once_a_day(self):
+        from .feedback_filer import EDITED_NOTE, issue_sha
+        item_id, github = self.filed()
+        url = "https://github.com/atrinik/content/issues/100"
+        # Nothing changed: nothing is sent, even a day later.
+        self.age(item_id)
+        github.calls.clear()
+        self.assertEqual(self.filer(github).run(), 0)
+        self.assertEqual(github.calls, [])
+        # The same occurrence again renders the same text: still nothing.
+        self.note()
+        self.assertEqual(self.filer(github).due(), [])
+        # A new occurrence changes the text; within a day of the last
+        # update nothing is sent.
+        self.age(item_id, 3600)
+        self.note(occurrence="b")
+        changed = self.item(item_id)
+        self.assertGreater(changed["updated_at"], changed["synced_updated_at"])
+        self.assertIn("2 times", changed["body_md"])
+        self.filer(github).run()
+        self.assertEqual(github.calls, [])
+        # A day after the last update, the body is replaced in place (an
+        # edit notifies nobody).
+        self.age(item_id)
+        lines = []
+        self.assertEqual(self.filer(github, out=lines.append).run(), 0)
+        self.assertEqual(github.paths("PATCH"), ["/repos/atrinik/content/issues/100"])
+        self.assertEqual(github.posted, [])
+        issue = github.issues[100]
+        self.assertEqual((issue["title"], issue["body"]), (changed["title"], changed["body_md"]))
+        synced = self.item(item_id)
+        self.assertEqual((synced["synced_updated_at"], synced["issue_body_sha"]),
+                         (changed["updated_at"], issue_sha(issue["title"], issue["body"])))
+        self.assertTrue(any(f"updated {url}" in line for line in lines), lines)
+        # A person edits the issue: her next report is a comment, and the
+        # edit stays.
+        issue["body"] += "\nA maintainer's note."
+        self.note(occurrence="c")
+        self.age(item_id)
+        github.calls.clear()
+        self.assertEqual(self.filer(github).run(), 0)
+        self.assertEqual(github.paths("PATCH"), [])
+        (number, comment), = github.posted
+        self.assertEqual(number, 100)
+        self.assertTrue(comment.startswith(EDITED_NOTE + "\n\n"))
+        self.assertIn("3 times", comment)
+        self.assertTrue(issue["body"].endswith("A maintainer's note."))
+        after = self.item(item_id)
+        self.assertEqual(after["issue_body_sha"], synced["issue_body_sha"])
+        self.assertEqual(after["synced_updated_at"], after["updated_at"])
+        # The comment is a creation: it counts against the caps.
+        self.assertIn("POST /repos/atrinik/content/issues/100/comments",
+                      [row["request"] for row in self.game._memory_store().feedback_filings()])
+        # Unreadable on GitHub: an error on the item, which stays filed and
+        # is tried again after a day.
+        del github.issues[100]
+        self.note(occurrence="d")
+        self.age(item_id)
+        self.assertEqual(self.filer(github).run(), 1)
+        failed = self.item(item_id)
+        self.assertEqual(failed["status"], "filed")
+        self.assertTrue(failed["error"].startswith("update failed: "), failed["error"])
+        self.assertEqual(self.filer(github).due(), [])
+
+    def test_only_text_the_bot_screened_lately_is_sent_to_an_issue(self):
+        item_id, github = self.filed()
+        memory = self.game._memory_store()
+        self.note(occurrence="b")
+        self.age(item_id)
+        self.assertEqual([item["id"] for item in self.filer(github).due()], [item_id])
+        # Last screened more than 15 minutes ago: not sent until the running
+        # bot screens it again.
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE feedback_items SET updated_at = updated_at - 1000, "
+                       "screened_at = updated_at - 1000, "
+                       "synced_updated_at = synced_updated_at - 2000 WHERE id = ?",
+                       (item_id,))
+        github.calls.clear()
+        self.filer(github).run()
+        self.assertEqual(github.calls, [])
+        self.game.screen_feedback_queue()
+        self.assertEqual([item["id"] for item in self.filer(github).due()], [item_id])
+        # Changed since its last screen: not sent.
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE feedback_items SET updated_at = screened_at + 0.001 "
+                       "WHERE id = ?", (item_id,))
+        self.filer(github).run()
+        self.assertEqual(github.calls, [])
+        self.game.screen_feedback_queue()
+        self.assertEqual([item["id"] for item in self.filer(github).due()], [item_id])
+        # The filer's own screen catches a term: withheld, never sent.
+        filer = self.filer(github)
+        filer.private.append("slip")
+        self.assertEqual(filer.run(), 0)
+        self.assertEqual(github.calls, [])
+        self.assertEqual(self.item(item_id)["withheld"], 1)
+        self.game.screen_feedback_queue()
+        self.filer(github).run()
+        self.assertEqual(github.calls, [])
+        # The issue still has the text first filed.
+        self.assertIn("1 time on 1 day", github.issues[100]["body"])
+        self.assertEqual(memory.feedback_items_to_sync("Sera", now=time.time()), [])
+
+    def test_closed_issues_end_as_fixed_or_closed_and_a_recurrence_is_filed_anew(self):
+        versions = {"content": "v1.14.0", "server": "v5.99.0"}
+        item_id, github = self.filed(versions=versions)
+        old = "https://github.com/atrinik/content/issues/100"
+        self.assertEqual(self.item(item_id)["synced_version"], "v1.14.0")
+        github.issues[100].update(state="closed", state_reason="completed")
+        self.note(occurrence="b", versions=versions)
+        self.age(item_id)
+        self.filer(github).run()
+        fixed = self.item(item_id)
+        self.assertEqual((fixed["status"], fixed["fixed_version"]), ("fixed", "v1.14.0"))
+        self.assertEqual(github.paths("PATCH"), [])
+        code, out = self.cli("show", str(item_id))
+        self.assertIn("Closed as completed", out)
+        self.assertIn("newer than v1.14.0", out)
+        # Back in the same version, or one that cannot be compared: counts
+        # only.
+        for occurrence, version in (("c", "v1.14.0"), ("d", "unreleased (abc1234)")):
+            self.note(occurrence=occurrence, versions={"content": version})
+        again = self.item(item_id)
+        self.assertEqual((again["status"], again["occurrences"], again["body_md"]),
+                         ("fixed", 4, fixed["body_md"]))
+        # Back in a newer content release: a fresh draft that links the
+        # closed issue.
+        self.note(occurrence="e", versions={"content": "1.15.0"})
+        fresh = self.item(item_id)
+        self.assertEqual(
+            (fresh["status"], fresh["occurrences"], fresh["days"], fresh["issue_url"],
+             fresh["previous_issue_url"], fresh["synced_at"], fresh["fixed_version"],
+             fresh["decided_at"], fresh["issue_body_sha"]),
+            ("draft", 1, 1, None, old, None, None, None, None))
+        self.assertIn("1 time on 1 day", fresh["body_md"])
+        from .feedback import readable
+        self.assertTrue(readable(fresh))
+        self.game.screen_feedback_queue()
+        self.assertEqual(self.item(item_id)["status"], "approved")
+        self.filer(github).run()
+        new = self.item(item_id)
+        self.assertEqual((new["status"], new["issue_url"], new["synced_version"]),
+                         ("filed", "https://github.com/atrinik/content/issues/101", "1.15.0"))
+        body = github.issues[101]["body"]
+        self.assertIn(f"It came back after {old} was closed as completed.", body)
+        self.assertNotIn("Possibly related", body)
+        # Closed any other way: left alone for good, counts only.
+        other = self.approved("sign:/test/hall:7,7")
+        self.filer(github).run()
+        self.assertEqual(self.item(other)["issue_url"],
+                         "https://github.com/atrinik/content/issues/102")
+        github.issues[102].update(state="closed", state_reason="not_planned")
+        self.note("sign:/test/hall:7,7", occurrence="b", versions={"content": "v9.0.0"})
+        self.age(other)
+        self.filer(github).run()
+        closed = self.item(other)
+        self.assertEqual(closed["status"], "closed")
+        self.note("sign:/test/hall:7,7", occurrence="c", versions={"content": "v9.1.0"})
+        self.assertEqual((self.item(other)["status"], self.item(other)["body_md"]),
+                         ("closed", closed["body_md"]))
+        github.calls.clear()
+        self.game.screen_feedback_queue()
+        self.filer(github).run()
+        self.assertEqual(github.calls, [])
+
+    def test_issue_updates_are_capped(self):
+        from .feedback_filer import DAILY_PATCHES, HOURLY_FILINGS, SYNCS_PER_RUN, issue_sha
+        memory = self.game._memory_store()
+        github = FakeGitHub()
+        ids = []
+        for index in range(SYNCS_PER_RUN + 2):
+            item_id = self.note(f"sign:/test/hall:{index},1")
+            item = self.item(item_id)
+            number = 200 + index
+            github.issues[number] = {
+                "number": number, "title": item["title"], "body": "Old text.\n",
+                "state": "open", "state_reason": None,
+                "html_url": f"https://github.com/atrinik/content/issues/{number}"}
+            self.assertTrue(memory.update_feedback("Sera", item_id, expect_status=("draft",),
+                fields={"status": "filed",
+                        "issue_url": f"https://github.com/atrinik/content/issues/{number}",
+                        "issue_body_sha": issue_sha(item["title"], "Old text.\n"),
+                        "synced_at": time.time() - 86401, "synced_updated_at": 0}))
+            ids.append(item_id)
+        self.assertEqual(self.filer(github).run(), 0)
+        self.assertEqual(len(github.paths("PATCH")), SYNCS_PER_RUN)
+        github.calls.clear()
+        self.filer(github).run()
+        self.assertEqual(len(github.paths("PATCH")), 2)
+        # At most DAILY_PATCHES body edits a day.
+        now = time.time()
+        for _ in range(DAILY_PATCHES - SYNCS_PER_RUN - 2):
+            memory.record_feedback_filing({
+                "item_id": 0, "at": now - 60, "repo": "atrinik/content",
+                "request": "PATCH /repos/atrinik/content/issues/1", "http_status": 200})
+        self.note("sign:/test/hall:0,1", occurrence="b")
+        self.age(ids[0])
+        github.calls.clear()
+        lines = []
+        self.assertEqual(self.filer(github, out=lines.append).run(), 0)
+        self.assertEqual(github.paths("PATCH"), [])
+        self.assertTrue(any(f"daily cap of {DAILY_PATCHES} issue updates" in line
+                            for line in lines), lines)
+        # A comment (the issue was edited) is a creation: none past the
+        # hourly cap.
+        github.issues[201]["body"] = "Edited by a person.\n"
+        self.note("sign:/test/hall:1,1", occurrence="b")
+        self.age(ids[1])
+        for minutes in range(HOURLY_FILINGS):
+            memory.record_feedback_filing({
+                "item_id": 0, "at": now - minutes * 60, "repo": "atrinik/content",
+                "request": "POST /repos/atrinik/content/issues", "http_status": 201})
+        lines = []
+        with patch("atrinik_bot.feedback_filer.DAILY_PATCHES", 10_000):
+            self.filer(github, out=lines.append).run()
+        self.assertEqual(github.posted, [])
+        self.assertTrue(any("hourly cap" in line for line in lines), lines)
+        self.assertLess(self.item(ids[1])["synced_updated_at"], self.item(ids[1])["updated_at"])
+
+    def test_issues_filed_before_automatic_filing_are_updated_in_place(self):
+        from .feedback import FOOTER, LEGACY_FOOTER, issue_sha
+        from .memory import BotMemory
+        item_id = self.note(versions={"content": "v1.14.0"})
+        url = "https://github.com/atrinik/content/issues/7"
+        with sqlite3.connect(self.path) as db:
+            # As the filer of before left it: the body sent verbatim, with
+            # the old footer, and no update state.
+            db.execute("UPDATE feedback_items SET status = 'filed', issue_url = ?, "
+                       "body_md = replace(body_md, ?, ?), decided_via = 'cli' WHERE id = ?",
+                       (url, FOOTER, LEGACY_FOOTER, item_id))
+        before = self.item(item_id)
+        self.assertIsNone(before["synced_updated_at"])
+        # The bot of this version opens her memory: a one-time baseline.
+        BotMemory(self.path, server="127.0.0.1:1728", account="seraacct")
+        baseline = self.item(item_id)
+        self.assertEqual((baseline["issue_body_sha"], baseline["synced_updated_at"],
+                          baseline["synced_version"], baseline["synced_at"]),
+                         (issue_sha(before["title"], before["body_md"]), before["updated_at"],
+                          "v1.14.0", None))
+        github = FakeGitHub()
+        # GitHub may hand the body back with other line ends and no final
+        # newline: still hers.
+        github.issues[7] = {"number": 7, "title": before["title"],
+                            "body": before["body_md"].rstrip("\n").replace("\n", "\r\n"),
+                            "state": "open", "state_reason": None, "html_url": url}
+        self.assertEqual(self.filer(github).run(), 0)
+        self.assertEqual(github.calls, [])
+        self.note(occurrence="b", versions={"content": "v1.14.0"})
+        # A second start records nothing again.
+        BotMemory(self.path, server="127.0.0.1:1728", account="seraacct")
+        self.assertEqual(self.item(item_id)["issue_body_sha"], baseline["issue_body_sha"])
+        self.assertEqual(self.filer(github).run(), 0)
+        self.assertEqual(github.paths("PATCH"), ["/repos/atrinik/content/issues/7"])
+        self.assertEqual(github.posted, [])
+        body = github.issues[7]["body"]
+        self.assertIn("2 times", body)
+        self.assertTrue(body.endswith(f"\n{FOOTER}\n"))
+
+    def test_a_legacy_footer_is_replaced_when_sent(self):
+        from .feedback import FOOTER, LEGACY_FOOTER
+        item_id = self.note()
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE feedback_items SET body_md = replace(body_md, ?, ?)",
+                       (FOOTER, LEGACY_FOOTER))
+        self.assertIn(LEGACY_FOOTER, self.item(item_id)["body_md"])
+        self.game.screen_feedback_queue()
+        github = FakeGitHub()
+        self.assertEqual(self.filer(github).run(), 0)
+        body = github.issues[100]["body"]
+        self.assertTrue(body.endswith(f"\n{FOOTER}\n"))
+        self.assertNotIn(LEGACY_FOOTER, body)
+
+    def test_reject_stops_the_updates_of_a_filed_issue(self):
+        from .web_server import WebControlServer
+        item_id, github = self.filed()
+        code, out = self.cli("edit", str(item_id), "--title", "Another title")
+        self.assertEqual(code, 1)
+        self.assertIn("can no longer be changed", out)
+        code, out = self.cli("approve", str(item_id))
+        self.assertEqual(code, 1)
+        code, out = self.cli("reject", str(item_id), "--duplicate",
+                             "https://github.com/atrinik/content/issues/9")
+        self.assertEqual(code, 2)
+        code, out = self.cli("reject", str(item_id))
+        self.assertEqual(code, 0, out)
+        self.assertIn("no longer updates https://github.com/atrinik/content/issues/100", out)
+        self.assertIn("left as it is", out)
+        rejected = self.item(item_id)
+        self.assertEqual((rejected["status"], rejected["decided_via"]), ("rejected", "cli"))
+        # Later occurrences only count; the filer never touches the issue.
+        self.note(occurrence="b")
+        self.assertEqual(self.item(item_id)["body_md"], rejected["body_md"])
+        github.calls.clear()
+        self.game.screen_feedback_queue()
+        self.filer(github).run()
+        self.assertEqual(github.calls, [])
+        # The dashboard no longer raises a needs-review alert.
+        self.game.feedback_attention = {"needs-review": 2, "failed": 1}
+        server = WebControlServer(self.game, TaskEngine(self.game), WorldGraph(),
+                                  "127.0.0.1", 0)
+        ids = [alert["id"] for alert in server.dashboard.alerts()]
+        self.assertIn("feedback-failed", ids)
+        self.assertNotIn("feedback-needs-review", ids)
 
     def test_helpers(self):
         from .feedback import (clean_body, clean_labels, issue_type, search_terms,
