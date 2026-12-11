@@ -87,13 +87,15 @@ class AutoplayTask(BotTask):
     # After a failed walk home before farming (farm_home_first), she farms
     # from where she stands for this long.
     FARM_HOME_FIRST_RETRY = 15 * 60
-    # A farm circuit with no XP, step, map, HP or SP change for this long
+    # A farm circuit with no XP, map, HP or SP change, and no step further
+    # than FARM_STALL_RADIUS squares from where that began, for this long
     # is stuck (_end_stalled_farm): twice the circuit's own no-XP check
     # (FarmCircuitTask.FARM_NO_PROGRESS_SECONDS). Looks further apart than
     # FARM_STALL_GAP_SECONDS (a disconnect, an operator hold) start the
     # count again.
     FARM_STALL_SECONDS = 20 * 60.0
     FARM_STALL_GAP_SECONDS = 60.0
+    FARM_STALL_RADIUS = 3
 
     def __init__(self, graph: WorldGraph, *, target_level: int = 115):
         super().__init__(f"autoplay:level-{max(1, int(target_level))}")
@@ -127,10 +129,11 @@ class AutoplayTask(BotTask):
         # circuit (AutoplayTask.HANDOVER_SECONDS).
         self._handover_since: float | None = None
         # The farm stall watch (_end_stalled_farm): the circuit watched,
-        # what she last looked like, since when, and when it was last
-        # looked at.
+        # what she last looked like, the square that began it, since when,
+        # and when it was last looked at.
         self._stall_child: BotTask | None = None
         self._stall_mark: tuple | None = None
+        self._stall_anchor = (0, 0)
         self._stall_since = 0.0
         self._stall_seen_at = 0.0
         self.safety = SafetyPolicy()
@@ -713,15 +716,20 @@ class AutoplayTask(BotTask):
 
     async def _end_stalled_farm(self, client: AtrinikClient) -> bool:
         """End a farm circuit that has changed nothing for
-        FARM_STALL_SECONDS: no XP, no step or map change, and no HP or SP
-        change. No farm, rest, trip or wait is known to do that for 20
-        minutes.
+        FARM_STALL_SECONDS: no XP, HP, SP or map change, and no step
+        further than FARM_STALL_RADIUS squares from where that began. No
+        farm, rest, trip or wait is known to do that for 20 minutes.
 
         Live, on 2026-12-10, she banked mana on world_19_73 of the Burnt
         Forest circuit at 23:38 and then held, full HP and SP, logging
         nothing but the clock's /time every 10 minutes, until the operator
         stopped her at 03:58: the circuit's own no-XP check never fired
-        and the cause is not known. Here the hold is recorded
+        and the cause is not known. On 2026-12-11 she stepped between two
+        squares of the Underground City for an hour, escaping hostiles in
+        view that never came (FarmCircuitTask._recover_failed_navigation):
+        every step was a change, so a watch that any step reset never
+        fired; a step within the radius does not reset it. Here the hold
+        is recorded
         (autoplay-farm-stall, with where one more, traced tick ended,
         FarmCircuitTask.traced_tick, and FarmCircuitTask.stall_report, so
         the next one names its cause), the leg map she stands on is
@@ -737,14 +745,19 @@ class AutoplayTask(BotTask):
             return False
         now = time.monotonic()
         stats, m = client.state.stats, client.state.map
-        mark = (int(stats.get("exp", 0) or 0), m.path, m.world_x, m.world_y,
+        mark = (int(stats.get("exp", 0) or 0), m.path,
                 int(stats.get("hp", 0) or 0), int(stats.get("sp", 0) or 0))
+        here = (m.world_x, m.world_y)
+        moved = (max(abs(here[0] - self._stall_anchor[0]),
+                     abs(here[1] - self._stall_anchor[1])) >
+                 self.FARM_STALL_RADIUS)
         gap = now - self._stall_seen_at > self.FARM_STALL_GAP_SECONDS
         self._stall_seen_at = now
         if (self._stall_child is not self.child or mark != self._stall_mark or
-                gap):
+                moved or gap):
             self._stall_child = self.child
             self._stall_mark, self._stall_since = mark, now
+            self._stall_anchor = here
             return False
         if now - self._stall_since < self.FARM_STALL_SECONDS:
             return False
@@ -768,14 +781,15 @@ class AutoplayTask(BotTask):
             self.child = None
             self._stall_child = self._stall_mark = None
             raise
-        detail = (f"no XP, step, HP or SP change for {minutes} min on "
-                  f"{where}; {traced}; {report}")
+        still = (f"no XP, HP or SP change and no step beyond "
+                 f"{self.FARM_STALL_RADIUS} squares of {self._stall_anchor} "
+                 f"for {minutes} min")
+        detail = f"{still} on {where}; {traced}; {report}"
         log.warning("autoplay farm stalled: %s", detail)
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("autoplay-farm-stall", detail)
-        self.child.quarantine_stalled_leg(
-            client, f"no XP, step, HP or SP change for {minutes} min")
+        self.child.quarantine_stalled_leg(client, still)
         self.child.fail(f"stalled for {minutes} min")
         self._stall_child = self._stall_mark = None
         await self._recover_child_failure(client)
