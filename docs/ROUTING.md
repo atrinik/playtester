@@ -760,9 +760,10 @@ because it can cross Dragons Island maps.
   `ERRAND_HOME_GIVE_UP_SECONDS` (6 h, `errand-home-given-up`) and farms
   on. The cure-funding farm keeps its own break home
   ([COMBAT.md](../COMBAT.md)). A circuit started by hand never asks. The
-  state is in memory only. A strict refusal from the farm no longer
-  passes over the smith she was going to (`smith_unreachable`); a smith
-  whose map is itself a hazard still is.
+  state is in memory only. A strict refusal off her savebed's map no
+  longer passes over the smith she was going to (`smith_unreachable`): a
+  trip home fixes it. From her savebed, or for a smith whose map is
+  itself a hazard, the next smith is tried as before.
 - **Back-off.** A refused strict trip no longer retries every 120 s.
   Each refusal in a row of the same errand from the same map doubles
   the wait, from `STRICT_ROUTE_RETRY_SECONDS` (120 s) up to
@@ -774,8 +775,11 @@ because it can cross Dragons Island maps.
   in `backoffs`), and one that starts elsewhere drops it
   (`_release_strict_retries`), whether she came home from an errand
   trip, from recovery or a temple food trip, or from the cure-funding
-  farm's break home. A deadline pushed later since (a full chest's 6 h,
-  a failed trip's) is kept. Recovery's funding errands (identify-all,
+  farm's break home. Recovery's own circuit, which is never started,
+  drops them when she is at her savebed. A deadline pushed later since
+  (a full chest's 6 h, a failed trip's) is kept. Each circuit rebuilt on
+  another map (another leg, a restart) may so plan the trip once more,
+  then backs off for that map. Recovery's funding errands (identify-all,
   junk sale, deposit) back off the same way when refused from her
   savebed; the temple trip itself keeps its 120 s retry.
 - **Ranged hazards follow her level.** A strict trip used to count

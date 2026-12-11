@@ -24768,6 +24768,12 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
             circuit._strict_trip_refused(client, "bank deposit", refusal,
                                          "_banking_retry_at")
         self.assertEqual(circuit._banking_retry_at - now[0], 120.0)
+        # A destination that is itself a hazard backs off the same way.
+        hazard = "/shattered_islands/world_8_79 is itself a known hazard"
+        for wait in (120.0, 240.0):
+            circuit._strict_trip_refused(client, "identify-all", hazard,
+                                         "_identification_retry_at")
+            self.assertEqual(circuit._identification_retry_at - now[0], wait)
 
     def test_a_spot_with_a_dangerous_approach_loses_to_a_safer_one(self):
         from .navigation import analyzer_farm_selection
@@ -30112,11 +30118,46 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             asyncio.run(circuit._tick_running_service(client))
             self.assertIsNone(circuit._identification)
 
-        refuse("no route to /shattered_islands/world_8_79 avoiding every known "
-               "hazard: no component route")
+        no_route = ("no route to /shattered_islands/world_8_79 avoiding every "
+                    "known hazard: no component route")
+        refuse(no_route)
         self.assertNotIn("Kulgar", smith_unreachable(client))
         refuse("/shattered_islands/world_8_79 is itself a known hazard")
         self.assertIn("Kulgar", smith_unreachable(client))
+        # From her savebed a trip home cannot help: the next smith is the
+        # way on, as before.
+        smith_unreachable(client).clear()
+        self.place(client, self.HOME)
+        refuse(no_route)
+        self.assertIn("Kulgar", smith_unreachable(client))
+
+    def test_recovery_at_home_drops_strict_retries_from_the_farm(self):
+        # Review of https://github.com/atrinik/playtester/pull/184:
+        # recovery's own circuit is never started, so a sale refused on the
+        # farm an hour's backoff ago held her at her savebed, and with junk
+        # unsold she began a cure-funding farm. At home the farm's retries
+        # are dropped before she picks an errand; one refused from her
+        # savebed itself still holds.
+        from .navigation import STRICT_RETRY_PREFIX, RecoveryTask
+
+        client, _ = self.client(depletion=92, level=54)
+        now = [1_000.0]
+        until = now[0] + 960.0
+        recovery = RecoveryTask(built_graph(), clock=lambda: now[0], backoffs={
+            "_selling_retry_at": until,
+            f"{STRICT_RETRY_PREFIX}_selling_retry_at@{self.TREES}": until,
+            "_banking_retry_at": until,
+            f"{STRICT_RETRY_PREFIX}_banking_retry_at@{self.HOME[0]}": until})
+        seen = []
+
+        async def errand(client, reason):
+            services = recovery.services
+            seen.append((services._selling_retry_at, services._banking_retry_at))
+            return True
+
+        recovery._start_errand = errand
+        asyncio.run(recovery.tick(client))
+        self.assertEqual(seen, [(0.0, until)])
 
     def test_errand_trips_home_are_spaced_and_stop_when_fruitless(self):
         from .navigation import (ERRAND_HOME, ERRAND_HOME_FRUITLESS,

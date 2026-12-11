@@ -9107,8 +9107,9 @@ def resume_cure_funding_farm(client: AtrinikClient) -> bool:
 # on 2026-12-10 and 11, level-54 Sera farmed the Burnt Forest and the
 # Underground City, from which no strictly safe route reaches any town
 # service, and her bank deposit, junk sale, identify and storage trips
-# were refused there about 40 times an hour for a day. The cure-funding farm keeps its own break home
-# (send_cure_funding_farm_home). Only a refusal for want of a route from
+# were refused there about 40 times an hour for a day. The cure-funding
+# farm keeps its own break home (send_cure_funding_farm_home). Only a
+# refusal for want of a route from
 # where she stands counts (strict_route_refused): a destination that is
 # itself a hazard is one wherever she starts. A trip home starts at most
 # once every ERRAND_HOME_SECONDS. After ERRAND_HOME_FRUITLESS trips in a row
@@ -11852,9 +11853,11 @@ class FarmCircuitTask(BotTask):
         """A strict refusal's retry holds only on the map it came from
         (strict_retry_seconds counts per map): a circuit that starts
         elsewhere (home from an errand trip, recovery, a temple food trip
-        or a break home, or another farm) runs the trip again at once. A
+        or a break home, or another farm) runs the trip again at once, and
+        so does recovery's own circuit at her savebed (RecoveryTask). A
         deadline pushed later since (a full chest, a failed trip) is kept.
-        The names released."""
+        At most one plan per rebuild elsewhere: a refusal there backs off
+        for that map. The names released."""
         here = client.state.map.path
         released = []
         for name, (until, source) in list(self._strict_retries.items()):
@@ -17063,11 +17066,14 @@ class FarmCircuitTask(BotTask):
             elif trip.status == TaskStatus.FAILED:
                 log.warning("mass identification failed: %s", trip.error)
                 smith = getattr(trip, "identify_smith", "")
-                # Not for want of a strict route from where she stands:
-                # that is no fault of this smith, and an errand trip home
-                # (request_errand_home) or a move fixes it.
+                # Not for want of a strict route from off her savebed's
+                # map: that is no fault of this smith, and a trip home
+                # (request_errand_home) or a move fixes it. From home, the
+                # next smith is the way on.
+                home = getattr(client.state, "savebed_map", "") or ""
+                away = bool(home) and client.state.map.path != home
                 if (smith and trip.task.status == TaskStatus.READY and
-                        not strict_route_refused(trip.error)):
+                        not (away and strict_route_refused(trip.error))):
                     # She never reached this smith: the next cheapest
                     # one is tried shortly (identify_smith).
                     smith_unreachable(client)[smith] = (
@@ -18277,6 +18283,11 @@ class RecoveryTask(BotTask):
         # next walk home.
         if self.at_home(client):
             self._home_failures, self._home_error = 0, ""
+            # Its circuit is never started: the retries strict refusals set
+            # on the farm are dropped here (_release_strict_retries), so
+            # the funding errands run from her savebed rather than wait
+            # out a farm map's backoff.
+            self.services._release_strict_retries(client)
             if await self._start_errand(client, reason):
                 return
             if not self.busy() and resume_cure_funding_farm(client):
