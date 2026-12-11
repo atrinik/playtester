@@ -1504,6 +1504,10 @@ RECALL_HOME_TIMEOUT_SECONDS = 45.0
 RECALL_HOME = "recall-home"
 RECALL_HOME_DROPPED = "recall-home-dropped"
 HOME_WALK = "home-walk"
+# A recall home that took a farm circuit's town trip home first, because
+# the trip from her savebed is the shorter (NavigateThenTask's recall
+# first, navigation.recall_first_walk).
+RECALL_ERRAND = "errand-recall"
 # From this level recall shopping buys a recall source when she can afford
 # one (navigation.FarmCircuitTask._needs_recall_shopping), and a farm with
 # neither a usable heal nor a ready recall rests before pulling
@@ -4183,6 +4187,8 @@ class FarmTask(BotTask):
         # emergency recall's apply, fire, answer and in-flight bookkeeping.
         self._home_recall_at = 0.0
         self._home_recall_wall = 0.0
+        # What a landed recall home is recorded as (start_recall_home).
+        self._home_recall_action = RECALL_HOME
         # A recall wand fired (tag, wall-clock time), to catch "says poof";
         # a recall wand examined for its charges, and those examined once.
         self._recall_wand_fired: tuple[int, float] | None = None
@@ -10292,7 +10298,8 @@ class FarmTask(BotTask):
             return "no ready rod of word of recall"
         return ""
 
-    async def start_recall_home(self, client: AtrinikClient, node=None) -> str:
+    async def start_recall_home(self, client: AtrinikClient, node=None, *,
+                                action: str = RECALL_HOME) -> str:
         """Start a trip home by a ready rod of word of recall.
 
         Answers why not (recall_home_blocker), or an empty string once the
@@ -10302,6 +10309,8 @@ class FarmTask(BotTask):
         _recall_answer), so the fire waits for her action timer in recall
         mode (recall_waiting), and a recall in flight holds off an
         emergency one, which would bring her to the same savebed.
+        ``action``: what it is recorded as once it lands (RECALL_HOME, or
+        RECALL_ERRAND for a town trip that goes home first).
         """
         blocker = self.recall_home_blocker(client, node)
         if blocker:
@@ -10315,6 +10324,7 @@ class FarmTask(BotTask):
         self._emergency_recall_cast_at = 0.0
         self._home_recall_at = now
         self._home_recall_wall = time.time()
+        self._home_recall_action = action
         self._emergency_recall_source = rod.tag
         self._emergency_recall_origin = client.state.map.path
         self._emergency_recall_apply_at = now
@@ -10360,7 +10370,8 @@ class FarmTask(BotTask):
         else:
             log.info("recalled home from %s via %s", origin, via)
             if recorder is not None:
-                recorder(RECALL_HOME, f"from {origin or '?'} via {via}")
+                recorder(self._home_recall_action,
+                         f"from {origin or '?'} via {via}")
 
     async def recall_home_step(self, client: AtrinikClient) -> str:
         """One tick of the trip home's recall (start_recall_home).
