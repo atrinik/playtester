@@ -28388,7 +28388,15 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             setattr(guard, name, time.monotonic())
             self.assertEqual(asyncio.run(guard.start_recall_home(client)),
                              "a recall under way", name)
+        # Another task's emergency recall, still in flight: the server would
+        # build a second force beside it.
+        client.record_action("emergency-recall", "via wand of word of recall")
+        self.assertEqual(asyncio.run(FarmTask().start_recall_home(client)),
+                         "a recall under way")
         self.assertEqual(applied, [])
+        client.decision_history[-1]["time"] -= FarmTask.RECALL_IN_FLIGHT_SECONDS + 1
+        self.assertEqual(asyncio.run(FarmTask().start_recall_home(client)), "")
+        self.assertEqual(applied, [76])
 
     def test_an_emergency_recall_is_never_counted_as_a_trip_home(self):
         from .tasks import RECALL_HOME, RECALL_HOME_DROPPED
@@ -28624,16 +28632,26 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             asyncio.run(walk.tick(client))
         self.assertEqual(walk.status, TaskStatus.COMPLETE)
         self.assertNotIn(HOME_WALK, self.actions(client))
-        # Nor one still in flight as the walk began (decided 10 s before).
-        walk = farm_home_walk(built_graph(), client, self.HOME)
-        self.place(client, self.SHOP)
-        asyncio.run(walk.tick(client))
-        client.decision_history[-1]["time"] = walk._home_trip[2] - 10.0
-        self.place(client, self.HOME)
-        for _ in range(3):
+        def walk_home(recalled_before):
+            """A walk from the shop floor; the emergency recall decided
+            ``recalled_before`` seconds before it began."""
+            walk = farm_home_walk(built_graph(), client, self.HOME)
+            self.place(client, self.SHOP)
             asyncio.run(walk.tick(client))
-        self.assertEqual(walk.status, TaskStatus.COMPLETE)
+            recall = next(record for record in client.decision_history
+                          if record["action"] == "emergency-recall")
+            recall["time"] = walk._home_trip[2] - recalled_before
+            self.place(client, self.HOME)
+            for _ in range(3):
+                asyncio.run(walk.tick(client))
+            self.assertEqual(walk.status, TaskStatus.COMPLETE)
+
+        # Nor one still in flight as the walk began (decided 10 s before).
+        walk_home(10.0)
         self.assertNotIn(HOME_WALK, self.actions(client))
+        # One long landed before is no part of this trip: it was walked.
+        walk_home(FarmTask.RECALL_IN_FLIGHT_SECONDS + 1.0)
+        self.assertEqual(self.actions(client).count(HOME_WALK), 1)
 
     def test_recovery_carries_the_rod_to_its_ordinary_walk_before_any_rest(self):
         from .tasks import HOME_WALK, RECALL_HOME

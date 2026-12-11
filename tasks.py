@@ -10160,6 +10160,22 @@ class FarmTask(BotTask):
             self._emergency_recall_cast_at and
             now - self._emergency_recall_cast_at <= self.RECALL_IN_FLIGHT_SECONDS)
 
+    def _emergency_recall_landing(self, client: AtrinikClient) -> bool:
+        """Whether an emergency recall confirmed within
+        RECALL_IN_FLIGHT_SECONDS may still land her: any task's, read from
+        her shared decisions. A trip home's own farm task is often a fresh
+        one (farm_home_walk) that never saw the circuit's recall, and the
+        server builds a second force beside the first (cast_wor)."""
+        cutoff = time.time() - self.RECALL_IN_FLIGHT_SECONDS
+        for record in reversed(getattr(client, "decision_history", ())):
+            if not isinstance(record, dict):
+                continue
+            if float(record.get("time", 0.0) or 0.0) < cutoff:
+                return False
+            if record.get("action") == "emergency-recall":
+                return True
+        return False
+
     def _abandon_recall_home(self, client: AtrinikClient, reason: str) -> None:
         """The emergency recall's own bookkeeping ended or replaced the
         trip home's recall: it is no trip home any more (recorded as
@@ -10181,7 +10197,7 @@ class FarmTask(BotTask):
         detection radius, on ``node``). Never where magic is known to be
         blocked (spell_blocked_here): the server refuses the fire there.
         And only with a ready rod (home_recall_rod)."""
-        if self._recall_under_way():
+        if self._recall_under_way() or self._emergency_recall_landing(client):
             return "a recall under way"
         if spell_blocked_here(client):
             return "magic is blocked here"

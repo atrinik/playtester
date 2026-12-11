@@ -1479,7 +1479,8 @@ substantially". The decision was: "Rod only, wands for emergencies".
 - **Only out of combat.** She recalls only when all of these hold:
   - no recall is under way, each step judged by its own window. Older
     bookkeeping (say a landed emergency recall's) is left over, not under
-    way;
+    way. An emergency recall any task confirmed in the last 30 s does
+    count as under way: the server would build a second force beside it;
   - no hostile contact in the last 10 s;
   - no threat as `transit_threat_count` counts them: the engaged target,
     a creature hitting her, or one within its detection radius;
