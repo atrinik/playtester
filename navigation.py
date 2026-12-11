@@ -93,7 +93,7 @@ from .terrain import (DAMAGE_OVER_TIME, features as terrain_features,
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
                     reads_scrolls, sellable_valuables, dead_weight_consumables,
                     identify_payoff, weaker_than_her_cast, _quest_wanted_names,
-                    disease_names)
+                    own_force_names)
 log = logging.getLogger(__name__)
 
 
@@ -11644,9 +11644,11 @@ class FarmCircuitTask(BotTask):
         self._verdict_hold = False
         # The current run of escaped route failures
         # (_recover_failed_navigation): when it began (or she was last
-        # attacked), the navigation it escapes for, and the last escape.
+        # attacked), the navigation it escapes for (weakly), and the last
+        # escape.
         self._failure_escape_since = 0.0
-        self._failure_escape_navigation: NavigateTask | None = None
+        self._failure_escape_navigation: (
+            weakref.ReferenceType[NavigateTask] | None) = None
         self._failure_escape_at = float("-inf")
         self._tier_progress_exp = 0
         # The live-XP window on the current spot (_observe_underperforming_spot):
@@ -12704,7 +12706,8 @@ class FarmCircuitTask(BotTask):
 
     # A failed route is escaped (_recover_failed_navigation) while a
     # creature attacks her; with none attacking, the first failure this
-    # long after the last attack, or after the escapes began, ends it.
+    # long after the last escape made under attack, or after the escapes
+    # began, ends it.
     # Escapes further apart than ROUTE_FAILURE_ESCAPE_GAP_SECONDS start the
     # count again: a failure that long after the last is taken as a new one
     # (a slow plan postpones the limit, it does not lift it).
@@ -12716,10 +12719,12 @@ class FarmCircuitTask(BotTask):
     def _attacked_recently(cls, client: AtrinikClient) -> bool:
         """Whether a server line in the last ATTACK_WINDOW_SECONDS shows a
         creature acting on her: a hit, a miss, or her block, dodge or
-        parry. Her own damage over time is no attacker (a poisoning pulse,
-        terrain.DAMAGE_OVER_TIME, or a disease's symptom, which the server
-        names after the disease, tasks.disease_names), and a chat line is
-        anyone's typing (self_improvement.from_server)."""
+        parry. Her own damage over time is no attacker, as for her fight
+        recorder (tasks.fight_view): a poisoning pulse
+        (terrain.DAMAGE_OVER_TIME), a disease's symptom, which the server
+        names after the disease, or a force she carries
+        (tasks.own_force_names). A chat line is anyone's typing
+        (self_improvement.from_server)."""
         cutoff = time.time() - cls.ATTACK_WINDOW_SECONDS
         ignored: frozenset[str] | None = None
         for entry in reversed(getattr(client.state, "messages", ())):
@@ -12731,7 +12736,7 @@ class FarmCircuitTask(BotTask):
             hit = self_improvement.parse_hit(text)
             if hit is not None:
                 if ignored is None:
-                    ignored = DAMAGE_OVER_TIME | disease_names()
+                    ignored = DAMAGE_OVER_TIME | own_force_names(client.state)
                 if plain(hit[0]) not in ignored:
                     return True
                 continue
@@ -12747,12 +12752,14 @@ class FarmCircuitTask(BotTask):
 
         With no creature attacking her (_attacked_recently), the escape
         ends at the first failure ROUTE_FAILURE_ESCAPE_SECONDS after the
-        last attack, or after this navigation's escapes began
-        (navigation-route-failure-escape-ended). The failure is then
-        handled as it is with no threat about: an analyzer pick is
-        quarantined as unreachable and another chosen
-        (_exclude_unreachable_leg), or, when none can be chosen now, the
-        circuit fails into autoplay's retry. Live, on 2026-12-11, three
+        last escape made under attack, or after this navigation's escapes
+        began (navigation-route-failure-escape-ended). The failure is then
+        handled as it is with no threat about (_exclude_unreachable_leg):
+        an analyzer pick is quarantined as unreachable and another chosen;
+        with every ranked spot unusable the circuit completes
+        (farm-spots-exhausted) and autoplay holds until one is usable; when
+        none can be chosen now (mid-fight, say) the circuit fails into
+        autoplay's retry. Live, on 2026-12-11, three
         orcs stood in view in the Underground City and never came; every
         plan to the Muddy Pit failed, each failure was escaped here with
         one more step between the same two squares, and she earned
@@ -12767,17 +12774,21 @@ class FarmCircuitTask(BotTask):
              x, y, obj)
             for x, y, obj in m.targets(friendly=False)
         ]
-        if not threats and not recent_hostile_contact(client, seconds=15.0):
+        if not threats and not recent_hostile_contact(
+                client, seconds=self.ATTACK_WINDOW_SECONDS):
             return False
         attacked = self._attacked_recently(client)
         now = time.monotonic()
-        # Counted from the last attack, per navigation (a new leg's walk
-        # starts its own), and anew after a gap.
-        if (attacked or navigation is not self._failure_escape_navigation or
+        # Counted from the last escape under attack, per navigation (a new
+        # leg's walk starts its own), and anew after a gap. Only a weak
+        # reference: a dropped walk's plan is cancelled when it is
+        # collected (NavigateTask._plan_off_loop).
+        tracked = self._failure_escape_navigation
+        if (attacked or tracked is None or tracked() is not navigation or
                 now - self._failure_escape_at >
                 self.ROUTE_FAILURE_ESCAPE_GAP_SECONDS):
             self._failure_escape_since = now
-        self._failure_escape_navigation = navigation
+        self._failure_escape_navigation = weakref.ref(navigation)
         self._failure_escape_at = now
         escaped = now - self._failure_escape_since
         recorder = getattr(client, "record_action", None)

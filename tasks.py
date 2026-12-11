@@ -13296,6 +13296,15 @@ def disease_names() -> frozenset[str]:
     return frozenset(names)
 
 
+def own_force_names(state: Any) -> frozenset[str]:
+    """The folded names damage over time hits her under, which are no
+    attacker: an authored disease (its symptoms carry its name,
+    disease_names) or a force she carries (OWN_FORCE_TYPES)."""
+    return disease_names() | frozenset(
+        plain(item.name) for item in state.inventory
+        if item.item_type in OWN_FORCE_TYPES and item.name)
+
+
 def fight_view(client: AtrinikClient, recorder: terrain.FightRecorder
                ) -> terrain.FightView | None:
     """What this step shows the fight recorder: her square, the new server
@@ -13336,9 +13345,7 @@ def fight_view(client: AtrinikClient, recorder: terrain.FightRecorder
 
     # Damage over time names its force as the hitter: an authored disease
     # (its symptoms carry its name) or a force she carries.
-    ignored = disease_names() | frozenset(
-        plain(item.name) for item in state.inventory
-        if item.item_type in OWN_FORCE_TYPES and item.name) if messages else frozenset()
+    ignored = own_force_names(state) if messages else frozenset()
     return terrain.FightView(
         now=time.time(), character=state.player_name, map=m.path,
         x=m.world_x, y=m.world_y, node=node, messages=messages, scan=scan,

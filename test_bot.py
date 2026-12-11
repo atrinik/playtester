@@ -15656,8 +15656,10 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
     def _escaping_for(circuit, seconds):
         """The circuit's navigation escaped for ``seconds``, the last
         escape 2 seconds ago."""
+        import weakref
         now = time.monotonic()
-        circuit._failure_escape_navigation = circuit.child.navigation
+        circuit._failure_escape_navigation = weakref.ref(
+            circuit.child.navigation)
         circuit._failure_escape_since = now - seconds
         circuit._failure_escape_at = now - 2
         return now
@@ -15698,20 +15700,25 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             circuit._recover_failed_navigation(client, farm)))
         self.assertTrue(self._ended(client))
 
-    def test_her_own_poison_a_symptom_or_chat_is_no_attack(self):
-        from . import navigation as navigation_module
+    def test_her_own_damage_over_time_or_chat_is_no_attack(self):
+        from . import tasks as tasks_module
         from .tasks import recent_hostile_contact
         client, circuit, farm = self._failed_route_in_view_of(contact=False)
+        client.state.inventory.append(Item(
+            501, item_type=c.TYPE_FORCE, name="burning"))
         now = time.time()
         client.state.messages = [
             (now, 2, "00ff00", "poison hit you for 3 (3) poison damage."),
+            # A disease's symptom, named after the disease.
             (now, 2, "00ff00", "flu hit you for 2 damage."),
+            # A force she carries.
+            (now, 2, "00ff00", "burning hit you for 4 (4) fire damage."),
             # Someone typing on a player channel.
             (now, 3, "ffffff", "Bob: orc outlaw misses you lol"),
         ]
         self.assertTrue(recent_hostile_contact(client, seconds=15.0))
         self._escaping_for(circuit, 10 * 60)
-        with patch.object(navigation_module, "disease_names",
+        with patch.object(tasks_module, "disease_names",
                           lambda: frozenset({"flu"})):
             self.assertFalse(FarmCircuitTask._attacked_recently(client))
             self.assertFalse(asyncio.run(
@@ -15724,16 +15731,31 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
     def test_a_new_walk_starts_its_own_count(self):
         # A new leg's walk does not inherit the last one's escapes.
+        import weakref
         client, circuit, farm = self._failed_route_in_view_of(contact=False)
         now = self._escaping_for(circuit, 10 * 60)
-        circuit._failure_escape_navigation = NavigateTask(
-            circuit.child.navigation.graph, "/safe")
+        previous = NavigateTask(circuit.child.navigation.graph, "/safe")
+        circuit._failure_escape_navigation = weakref.ref(previous)
         self.assertTrue(asyncio.run(
             circuit._recover_failed_navigation(client, farm)))
         self.assertFalse(self._ended(client))
         self.assertGreaterEqual(circuit._failure_escape_since, now)
-        self.assertIs(circuit._failure_escape_navigation,
+        self.assertIs(circuit._failure_escape_navigation(),
                       circuit.child.navigation)
+        # Held weakly: a walk the circuit drops is collected (and its route
+        # plan cancelled, NavigateTask._plan_off_loop), and a new walk
+        # starts its own count.
+        circuit.child = NavigateThenTask(
+            circuit.child.navigation.graph, "/safe",
+            FarmTask(zone="/safe", target="tree"), combat_approach=True)
+        gc.collect()
+        self.assertIsNone(circuit._failure_escape_navigation())
+        self._fail_route(circuit)
+        circuit._failure_escape_at = time.monotonic() - 2
+        circuit._failure_escape_since -= 10 * 60
+        self.assertTrue(asyncio.run(
+            circuit._recover_failed_navigation(client, farm)))
+        self.assertFalse(self._ended(client))
 
     def test_escapes_further_apart_than_the_gap_start_the_count_again(self):
         client, circuit, farm = self._failed_route_in_view_of(contact=False)

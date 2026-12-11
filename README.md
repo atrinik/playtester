@@ -1251,14 +1251,17 @@ A route that fails while hostiles are in view, or while something is
 attacking her, is escaped instead, a step away at a time, and planned again
 (`navigation-route-failure-escape`). An attack is a creature's hit or miss,
 or her block, dodge or parry, in the last 15 seconds. Her own poison, a
-disease's symptoms and chat lines are not attacks. With no attack, the
-escape ends at the first failure 30 seconds after the last attack or after
-the escapes began (`navigation-route-failure-escape-ended`). The failure
-then stands, as it would with no hostile about: the spot is quarantined as
-unreachable and another chosen, or, if none can be chosen yet, the circuit
-ends into autoplay's retry. Live, on 2026-12-11, three orcs stood in view
-in the Underground City and never came. Every plan to the Muddy Pit
-failed, and she stepped between the same two squares for an hour.
+disease's symptoms, a force she carries and chat lines are not attacks.
+With no attack, the escape ends at the first failure 30 seconds after the
+last escape made under attack, or after the escapes began
+(`navigation-route-failure-escape-ended`). The failure then stands, as it
+would with no hostile about: the spot is quarantined as unreachable and
+another chosen. If every ranked spot is unusable, the circuit ends and
+autoplay holds until one is usable (`farm-spots-exhausted`); if none can be
+chosen just then (mid-fight, say), the circuit fails into autoplay's
+retry. Live, on 2026-12-11, three orcs stood in view in the Underground
+City and never came. Every plan to the Muddy Pit failed, and she stepped
+between the same two squares for an hour.
 
 Autoplay also watches each farm circuit as a whole. After twenty minutes in
 which nothing changes (no XP, HP, SP or map change, and no step more than
