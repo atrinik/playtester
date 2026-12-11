@@ -734,37 +734,50 @@ level-scoped ranged hazards. A fewest-hazard fallback was rejected,
 because it can cross Dragons Island maps.
 
 - **Errand trip home.** Autoplay's circuit (`errands_from_home`) asks
-  to go home (`request_errand_home`, recorded as `errand-home`) when a
-  strict town trip is refused off her savebed's map. Only trips with a
-  short retry of their own count: the bank deposit, junk sale, identify
-  fetch and identify-all, apartment storage, and the cursed-gear fetch
-  and curse removal. Autoplay hands the circuit over as it does for
+  to go home (`request_errand_home`) when a strict town trip is refused
+  off her savebed's map for want of a strict route from where she stands
+  (`strict_route_refused`). A destination that is itself a hazard is one
+  from anywhere, so it only backs off. Only trips with a short retry of
+  their own count: the bank deposit, junk sale, identify fetch and
+  identify-all, apartment storage, and a cursed-gear fetch or curse
+  removal whose trip was refused. A curse removal whose strict priest
+  ranking finds no priest is still deferred on its own
+  (`uncurse-deferred`). Autoplay hands the circuit over as it does for
   recovery: discretionary trips are dropped, and essential trips and a
-  farm fight finish first, for at most `HANDOVER_SECONDS`. She walks
-  home the farm's way (`farm_home_walk`: defended, not strict, with the
-  level-18 hazard fallback), planned on the worker as any trip is
-  (1.12). On arrival (`errand-home-arrived`), autoplay clears the retries
-  that strict refusals set (`clear_strict_backoffs`). A longer backoff,
-  such as a full chest's, is kept. The next circuit starts at her
-  savebed, and its first maintenance ticks run those trips from there,
-  where strict routes exist, before she walks out. She takes at most
-  one trip home every `ERRAND_HOME_SECONDS` (30 min). After
+  farm fight finish first, for at most `HANDOVER_SECONDS`. No
+  mana-crystal detour takes the circuit meanwhile. She walks home the
+  farm's way (`farm_home_walk`: defended, not strict, with the level-18
+  hazard fallback), planned on the worker as any trip is (1.12). The
+  trip counts from when the walk starts (`begin_errand_home`, recorded
+  as `errand-home`). A request that a temple food trip, say, overtook
+  counts for nothing. On arrival (`errand-home-arrived`) the next circuit
+  starts at her savebed. It drops the retries that strict refusals set
+  on other maps (below), so its first maintenance ticks run those trips
+  from there, where strict routes exist, before she walks out. She takes
+  at most one trip home every `ERRAND_HOME_SECONDS` (30 min). After
   `ERRAND_HOME_FRUITLESS` (2) trips in a row with no town errand
   completed since the trip before, she goes home for none for
   `ERRAND_HOME_GIVE_UP_SECONDS` (6 h, `errand-home-given-up`) and farms
   on. The cure-funding farm keeps its own break home
-  ([COMBAT.md](../COMBAT.md)). A circuit started by hand never asks.
-  The state is in memory only.
+  ([COMBAT.md](../COMBAT.md)). A circuit started by hand never asks. The
+  state is in memory only. A strict refusal from the farm no longer
+  passes over the smith she was going to (`smith_unreachable`); a smith
+  whose map is itself a hazard still is.
 - **Back-off.** A refused strict trip no longer retries every 120 s.
   Each refusal in a row of the same errand from the same map doubles
   the wait, from `STRICT_ROUTE_RETRY_SECONDS` (120 s) up to
   `STRICT_ROUTE_RETRY_MAX_SECONDS` (1 h). Refusals more than
   `STRICT_REFUSAL_STREAK_SECONDS` (2 h) apart start over
   (`FarmCircuitTask.strict_retry_seconds`). Another map or errand counts
-  on its own. A successor circuit inherits which retries a strict
-  refusal set (`STRICT_RETRY_PREFIX` in `backoffs`), so a trip home, or
-  the cure-funding farm's break home, clears them however far they had
-  backed off.
+  on its own. The wait holds only on the map it came from: a successor
+  circuit inherits each such retry with its map (`STRICT_RETRY_PREFIX`
+  in `backoffs`), and one that starts elsewhere drops it
+  (`_release_strict_retries`), whether she came home from an errand
+  trip, from recovery or a temple food trip, or from the cure-funding
+  farm's break home. A deadline pushed later since (a full chest's 6 h,
+  a failed trip's) is kept. Recovery's funding errands (identify-all,
+  junk sale, deposit) back off the same way when refused from her
+  savebed; the temple trip itself keeps its 120 s retry.
 - **Ranged hazards follow her level.** A strict trip used to count
   every ranged or caster map at any level. Now, from level 18
   (`RANGED_HAZARD_LEVEL`) and while she is not depleted

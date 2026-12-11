@@ -14,7 +14,7 @@ from .catalog_quest_tasks import (CatalogQuestTask, ManaCrystalUpgradeTask,
                                   POLICIES, QuestErrandTask)
 from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          FarmCircuitTask, NavigateThenTask, RecoveryTask,
-                         clear_strict_backoffs,
+                         begin_errand_home,
                          cure_funding_farm, cure_funding_farm_alerts,
                          cure_funding_farm_home,
                          has_working_recall, heal_restock_alerts, identify_alerts, bag_alerts,
@@ -643,14 +643,15 @@ class AutoplayTask(BotTask):
         await self._set_child(client, "recovery", RecoveryTask(
             self.graph, backoffs=self._circuit_backoffs))
 
-    async def _start_errand_home(self, client: AtrinikClient) -> None:
+    async def _start_errand_home(self, client: AtrinikClient, detail: str) -> None:
         """End the farm circuit for its errand trip home
         (FarmCircuitTask.errand_home, navigation.request_errand_home): the
         farm's own walk to her savebed (farm_home_walk), defended and not
-        strict. There the next circuit runs the refused town trips first
-        (_errand_home_arrived). With her savebed unknown or unmapped
-        meanwhile, the next tick chooses a farm afresh and the trips back
-        off where she stands."""
+        strict, counted from now (begin_errand_home). There the next
+        circuit runs the refused town trips first: it drops the retries
+        strict refusals set on other maps
+        (FarmCircuitTask._release_strict_retries). With her savebed unknown
+        or unmapped meanwhile, the next tick chooses a farm afresh."""
         await client.clear_actions()
         await client.set_combat(False)
         await client.clear_target()
@@ -660,23 +661,18 @@ class AutoplayTask(BotTask):
         if not path or xy is None or path not in self.graph.nodes:
             self.child = None
             return
+        begin_errand_home(client, detail)
         await self._set_child(client, "errand-home", farm_home_walk(
             self.graph, client, (path, (int(xy[0]), int(xy[1])))))
 
     def _errand_home_arrived(self, client: AtrinikClient) -> None:
-        """Home from an errand trip: the retries its strict refusals set
-        are cleared (clear_strict_backoffs; a longer backoff is kept), so
-        the next circuit runs those trips from her savebed before it walks
-        back to a farm; recorded."""
-        cleared = clear_strict_backoffs(self._circuit_backoffs)
-        trips = ", ".join(sorted(
-            name.strip("_").removesuffix("_retry_at")
-            for name in cleared if name.endswith("_retry_at"))) or "none waiting"
-        log.info("errand trip home arrived; town trips due: %s", trips)
+        """Home from an errand trip, recorded: the circuit started next, at
+        her savebed, runs the refused trips before it walks back to a farm
+        (FarmCircuitTask._release_strict_retries)."""
+        log.info("errand trip home arrived at %s", client.state.map.path)
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
-            recorder(ERRAND_HOME_ARRIVED,
-                     f"at {client.state.map.path}; strict retries cleared: {trips}")
+            recorder(ERRAND_HOME_ARRIVED, f"at {client.state.map.path}")
 
     @staticmethod
     def _forget_stale_recall_note(client: AtrinikClient) -> None:
@@ -905,7 +901,7 @@ class AutoplayTask(BotTask):
                     if unsafe:
                         await self._start_recovery(client)
                     else:
-                        await self._start_errand_home(client)
+                        await self._start_errand_home(client, self.child.errand_home)
                     return
                 self.child.hold_new_pulls()
             else:
@@ -914,7 +910,8 @@ class AutoplayTask(BotTask):
                     # Safe again before the switch (a rod's retry ran out):
                     # farm normally.
                     self.child.hold_new_pulls(False)
-            if (self.phase == "adaptive-farming" and
+            # Nor while a walk home for errands waits for its handover.
+            if (self.phase == "adaptive-farming" and not errand_home and
                     isinstance(self.child, FarmCircuitTask) and
                     self.child.safe_for_progression_detour(client) and
                     await self._start_mana_crystal_detours(client)):

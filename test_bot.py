@@ -24686,7 +24686,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         # (https://github.com/atrinik/playtester/issues/181). Each refusal
         # in a row from one map doubles the wait, up to an hour; another
         # map, or another errand, counts on its own.
-        from .navigation import STRICT_RETRY_PREFIX, clear_strict_backoffs
+        from .navigation import STRICT_RETRY_PREFIX
 
         now = [1_000.0]
         legs = [("/shattered_islands/world_14_79", "")]
@@ -24723,25 +24723,43 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit._strict_trip_refused(client, "apartment upgrade", refusal)
         self.assertEqual(len(notes), 10)
         # A successor circuit inherits the deadlines a strict refusal set,
-        # marked; at her savebed those are cleared, while one pushed later
-        # since (a full chest, a failed trip) is kept.
+        # marked with the map each came from.
         backoffs = circuit.backoffs()
-        self.assertEqual(backoffs[STRICT_RETRY_PREFIX + "_banking_retry_at"],
-                         now[0] + 120.0)
-        self.assertNotIn(STRICT_RETRY_PREFIX + "_storage_retry_at", backoffs)
-        successor = FarmCircuitTask(built_graph(), legs, backoffs=backoffs,
-                                    clock=lambda: now[0])
-        self.assertEqual(successor._banking_retry_at, now[0] + 120.0)
-        successor._selling_retry_at = now[0] + FarmCircuitTask.STORAGE_FULL_RETRY_SECONDS
-        self.assertEqual(successor.clear_strict_retries(), ["_banking_retry_at"])
-        self.assertEqual(successor._banking_retry_at, 0.0)
-        self.assertGreater(successor._selling_retry_at, now[0])
-        self.assertEqual(successor._storage_retry_at, now[0] + 1800.0)
-        # The same on the backoffs autoplay keeps between circuits.
-        kept = dict(backoffs, _selling_retry_at=now[0] + 7200.0)
-        self.assertEqual(clear_strict_backoffs(kept), ["_banking_retry_at"])
-        self.assertEqual(kept, {"_selling_retry_at": now[0] + 7200.0,
-                                "_storage_retry_at": now[0] + 1800.0})
+        self.assertEqual(backoffs[STRICT_RETRY_PREFIX + "_banking_retry_at@"
+                                  "/shattered_islands/world_18_73"], now[0] + 120.0)
+        self.assertEqual(backoffs[STRICT_RETRY_PREFIX + "_selling_retry_at@"
+                                  "/shattered_islands/world_17_74"], now[0] + 120.0)
+        self.assertFalse(any(key.startswith(STRICT_RETRY_PREFIX + "_storage")
+                             for key in backoffs))
+
+        def successor():
+            return FarmCircuitTask(built_graph(), legs, backoffs=backoffs,
+                                   clock=lambda: now[0])
+
+        # On the map a deadline came from (here world_18_73, the deposit's),
+        # it holds: that map still cannot route. The sale's, from
+        # world_17_74, runs again at once.
+        here = successor()
+        self.assertEqual(here._banking_retry_at, now[0] + 120.0)
+        self.assertEqual(here._release_strict_retries(client), ["_selling_retry_at"])
+        self.assertEqual(here._banking_retry_at, now[0] + 120.0)
+        self.assertEqual(here._selling_retry_at, 0.0)
+        # Started anywhere else (home from an errand trip, a recovery or a
+        # temple food trip), the trip runs again at once; a deadline pushed
+        # later since (a full chest, a failed trip) is kept, and so is one
+        # from the map she stands on.
+        client.state.map.path = "/shattered_islands/world_17_74"
+        elsewhere = successor()
+        elsewhere._banking_retry_at = now[0] + FarmCircuitTask.STORAGE_FULL_RETRY_SECONDS
+        self.assertEqual(elsewhere._release_strict_retries(client), [])
+        self.assertGreater(elsewhere._banking_retry_at, now[0] + 120.0)
+        self.assertEqual(elsewhere._selling_retry_at, now[0] + 120.0)
+        client.state.map.path = "/shattered_islands/world_0_67"
+        home = successor()
+        self.assertEqual(sorted(home._release_strict_retries(client)),
+                         ["_banking_retry_at", "_selling_retry_at"])
+        self.assertEqual((home._banking_retry_at, home._selling_retry_at), (0.0, 0.0))
+        self.assertEqual(home._storage_retry_at, now[0] + 1800.0)
         # Refusals further apart than STRICT_REFUSAL_STREAK_SECONDS start
         # over.
         client.state.map.path = "/shattered_islands/world_17_74"
@@ -29950,15 +29968,24 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         # At her savebed a refusal only backs off: home is no other place.
         circuit._strict_trip_refused(client, "bank deposit", refusal, "_banking_retry_at")
         self.assertEqual(circuit.errand_home, "")
-        # On the farm she asks to go home, once.
+        # Nor does a destination that is itself a hazard: it is one from
+        # anywhere.
         self.place(client, (self.TREES, (12, 12)))
+        circuit._strict_trip_refused(
+            client, "bank deposit",
+            "/shattered_islands/world_0_67 is itself a known hazard", "_banking_retry_at")
+        self.assertEqual(circuit.errand_home, "")
+        # Without a route from the farm she asks to go home, once.
         circuit._strict_trip_refused(client, "bank deposit", refusal, "_banking_retry_at")
         circuit._strict_trip_refused(client, "junk sale", refusal, "_selling_retry_at")
         self.assertIn(f"bank deposit from {self.TREES}", circuit.errand_home)
-        self.assertEqual(self.actions(client).count(ERRAND_HOME), 1)
+        # The trip counts only once it starts.
+        self.assertNotIn(ERRAND_HOME, self.actions(client))
+        self.assertEqual(client.state.errand_home_at, 0.0)
         # A longer backoff set since a strict refusal is kept at home.
         circuit._storage_retry_at = circuit.clock() + 60.0
-        circuit._strict_retries["_storage_retry_at"] = circuit._storage_retry_at
+        circuit._strict_retries["_storage_retry_at"] = (circuit._storage_retry_at,
+                                                        self.TREES)
         circuit._storage_retry_at += FarmCircuitTask.STORAGE_FULL_RETRY_SECONDS
         # Autoplay hands over (its usual handover, once the circuit's trips
         # and fight settle) to the farm's walk home: defended, not strict.
@@ -29970,9 +29997,13 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(walk.navigation.destination, self.HOME[0])
         self.assertFalse(walk.navigation.strict_safety)
         self.assertTrue(walk.navigation.allow_ranged_hazard_fallback)
-        self.assertIn(STRICT_RETRY_PREFIX + "_banking_retry_at", autoplay._circuit_backoffs)
-        # Home: the strict retries are cleared and a new circuit starts
-        # there, so the refused trips run from her savebed first.
+        self.assertEqual(self.actions(client).count(ERRAND_HOME), 1)
+        self.assertGreater(client.state.errand_home_at, 0.0)
+        self.assertIn(f"{STRICT_RETRY_PREFIX}_banking_retry_at@{self.TREES}",
+                      autoplay._circuit_backoffs)
+        # Home: a new circuit starts there and drops the retries strict
+        # refusals set on the farm, so the refused trips run from her
+        # savebed first.
         self.place(client, self.HOME)
 
         async def arrived(client):
@@ -29987,8 +30018,34 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(circuit._banking_retry_at, 0.0)
         self.assertEqual(circuit._selling_retry_at, 0.0)
         self.assertGreater(circuit._storage_retry_at, circuit.clock())
-        self.assertFalse(any(name.startswith(STRICT_RETRY_PREFIX)
-                             for name in autoplay._circuit_backoffs))
+        self.assertEqual(circuit._strict_retries, {})
+        # Its first maintenance tick, at her savebed, starts the refused
+        # deposit there (the other trips stubbed out, as in the restock
+        # tests).
+        circuit.status = TaskStatus.RUNNING
+
+        async def idle(*args, **kwargs):
+            return False
+
+        circuit.server_clock.sync = idle
+        for name in dir(circuit):
+            if name.startswith("_needs_") and name != "_needs_bank_deposit":
+                setattr(circuit, name, lambda *args, **kwargs: False)
+        circuit._needs_bank_deposit = lambda client: True
+        circuit._queue_inventory_capability = lambda *args: False
+        circuit._apply_disease_cure = idle
+        circuit._queue_depletion_service = lambda client: False
+        circuit._fill_bag = idle
+        planned = []
+
+        def deposit(client):
+            planned.append(client.state.map.path)
+            return _DoneErrand(status=TaskStatus.RUNNING)
+
+        circuit._new_bank_deposit = deposit
+        asyncio.run(circuit.tick(client))
+        self.assertEqual(planned, [self.HOME[0]])
+        self.assertIsNotNone(circuit._banking)
         # A circuit autoplay does not run (one started by hand) never asks.
         manual = FarmCircuitTask(built_graph(), [(self.TREES, "")])
         self.place(client, (self.TREES, (12, 12)))
@@ -29999,19 +30056,85 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(manual.errand_home, "")
         self.assertEqual(self.actions(client).count(ERRAND_HOME), 1)
 
+    def test_a_lost_errand_home_request_costs_no_trip(self):
+        # A request the circuit's replacement never acted on (a temple food
+        # trip took over first) counts neither for the spacing nor as a
+        # fruitless trip; the next circuit may ask again. No mana-crystal
+        # detour takes the circuit while a walk home waits.
+        from .navigation import ERRAND_HOME
+
+        client, _ = self.client(level=54)
+        autoplay = self.autoplay_farming(client)
+        circuit = autoplay.child
+        self.place(client, (self.TREES, (12, 12)))
+        refusal = ("no route to /shattered_islands/world_0_67 avoiding every "
+                   "known hazard: no component route")
+        circuit._strict_trip_refused(client, "bank deposit", refusal, "_banking_retry_at")
+        self.assertTrue(circuit.errand_home)
+        circuit.ready_for_handover = lambda client: False
+        detours = []
+
+        async def detour(client):
+            detours.append(client)
+            return True
+
+        autoplay._start_mana_crystal_detours = detour
+        circuit.safe_for_progression_detour = lambda client: True
+        asyncio.run(autoplay.tick(client))
+        self.assertEqual(detours, [])
+        self.assertIs(autoplay.child, circuit)
+        # The circuit is replaced before the handover: nothing counted.
+        autoplay.child = None
+        self.assertEqual(client.state.errand_home_at, 0.0)
+        self.assertNotIn(ERRAND_HOME, self.actions(client))
+        replacement = FarmCircuitTask(built_graph(), [(self.TREES, "")],
+                                      errands_from_home=True)
+        replacement._strict_trip_refused(client, "bank deposit", refusal,
+                                         "_banking_retry_at")
+        self.assertTrue(replacement.errand_home)
+
+    def test_a_strict_refusal_from_the_farm_bans_no_smith(self):
+        # Review of https://github.com/atrinik/playtester/pull/184: a
+        # refusal for want of a strict route from where she stands is no
+        # fault of the smith. Banning Kulgar for hours sent the identify she
+        # went home for to a dearer smith, or skipped it. A smith whose map
+        # is itself a hazard is still passed over.
+        from .navigation import smith_unreachable
+
+        client, _ = self.client(level=54)
+        self.place(client, (self.TREES, (12, 12)))
+        circuit = FarmCircuitTask(built_graph(), [(self.TREES, "")])
+
+        def refuse(error):
+            trip = _DoneErrand(status=TaskStatus.FAILED, error=error)
+            trip.identify_smith = "Kulgar"
+            circuit._identification = trip
+            asyncio.run(circuit._tick_running_service(client))
+            self.assertIsNone(circuit._identification)
+
+        refuse("no route to /shattered_islands/world_8_79 avoiding every known "
+               "hazard: no component route")
+        self.assertNotIn("Kulgar", smith_unreachable(client))
+        refuse("/shattered_islands/world_8_79 is itself a known hazard")
+        self.assertIn("Kulgar", smith_unreachable(client))
+
     def test_errand_trips_home_are_spaced_and_stop_when_fruitless(self):
         from .navigation import (ERRAND_HOME, ERRAND_HOME_FRUITLESS,
                                  ERRAND_HOME_GIVE_UP_SECONDS, ERRAND_HOME_GIVEN_UP,
-                                 ERRAND_HOME_SECONDS, note_cure_funding_errand,
-                                 request_errand_home)
+                                 ERRAND_HOME_SECONDS, begin_errand_home,
+                                 note_cure_funding_errand, request_errand_home)
 
         client, _ = self.client(level=54)
         graph = built_graph()
         start = time.time()
 
         def request(offset):
+            """A request, and the walk it starts when granted."""
             with patch("atrinik_bot.navigation.time.time", return_value=start + offset):
-                return request_errand_home(client, graph, "bank deposit")
+                granted = request_errand_home(client, graph, "bank deposit")
+                if granted:
+                    begin_errand_home(client, "bank deposit")
+                return granted
 
         # Never from her savebed's own map, nor without a known savebed.
         self.assertFalse(request(0))
