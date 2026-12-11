@@ -1014,12 +1014,14 @@ The rules:
     banks her crystal before a pull anyway.
   - Standing on a patrol square, she holds rather than step onto the next
     one beside her (`PATROL_HOLD_TILES`) when it is a lone spawn's pull
-    square and every spawn it pulls is no farther from her than from it:
-    the step would wake nothing new (`patrol_holds`). The patrol counts it
-    as visited.
+    square and every spawn it pulls is no farther from her than from it
+    (`patrol_holds`). The patrol counts it as visited.
+    - Range is compared, not sight. In the planner's plans such a spawn is
+      one of the group on her square, which senses her there by
+      construction.
     - A group's square she can pull she still steps onto: the square
-      wakes the group. On it she holds with the group as her goal; one she
-      can no longer pay for she steps off, as before.
+      wakes the group. On it she holds while she can pay for the group;
+      one she can no longer pay for she steps off, as before.
     - Patrols whose squares pull no spawn (a quest's squares, squares to
       stand on and pick up) she walks as before.
     - Live, on 2026-12-11, she paced every 2 seconds between the group's

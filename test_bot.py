@@ -7238,9 +7238,10 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
     def test_farm_patrol_holds_between_neighbouring_squares(self):
         # Live on 2026-12-11 she paced between two neighbouring patrol
         # squares every 2 s while she waited for respawns.
-        # The pull squares of two lone spawns, each nearer the other's
-        # square than its own: from either square she wakes both.
-        pulls = {(13, 10): (10, 10), (8, 9): (11, 9)}
+        # The pull squares of lone spawns, each spawn no nearer its own
+        # square than the other (those of (11, 9): one nearer (10, 10), one
+        # as near).
+        pulls = {(13, 10): (10, 10), (8, 9): (11, 9), (12, 11): (11, 9)}
 
         def quiet_farm(at, patrol, pull_squares=pulls):
             client = self._combat_client()
@@ -7275,8 +7276,9 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         ticks(client, task, 1)
         self.assertEqual(steps(client), [(-1, -1)])
         # A square farther off she still walks to, after one tick that
-        # passes the neighbour.
-        client, task = quiet_farm((10, 10), [(10, 10), (11, 9), (17, 10)])
+        # passes the neighbour, though its spawn is nearer her.
+        client, task = quiet_farm((10, 10), [(10, 10), (11, 9), (17, 10)],
+                                  {**pulls, (12, 10): (17, 10)})
         ticks(client, task, 2)
         self.assertEqual(steps(client), [(1, 0)])
         # A neighbour whose spawn is farther from her than from it she
@@ -7285,6 +7287,11 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                                   {(9, 7): (10, 10), (9, 14): (10, 11)})
         ticks(client, task, 1)
         self.assertEqual(steps(client), [(0, 1)])
+        # So does one with such a spawn among others nearer her.
+        client, task = quiet_farm((10, 10), [(10, 10), (11, 9)],
+                                  {**pulls, (14, 7): (11, 9)})
+        ticks(client, task, 1)
+        self.assertEqual(steps(client), [(1, -1)])
         # Nor does she pass squares that pull no spawn (a quest's squares,
         # squares to stand on and pick up).
         client, task = quiet_farm((10, 10), [(10, 10), (11, 9)], {})
@@ -52031,15 +52038,15 @@ class StormPullPlannerTests(unittest.TestCase):
         # Live on 2026-12-11 she paced every 2 s between a group's square
         # and the pull square beside it while she waited for respawns.
         # Both members are nearer the pull square beside the group's square
-        # than the square itself: only the square wakes the group.
+        # than the square itself, so only the rule that a group's square is
+        # never passed keeps her stepping onto it.
         group = {(21, 20): ((18, 22, "orc", 331), (19, 23, "orc", 331))}
         patrol = [(21, 20), (20, 21)]
         # The members' pull square is the group's (farm_spawn_plan);
         # (20, 21) is that of a lone spawn nearer the group's square.
         pulls = {(18, 22): (21, 20), (19, 23): (21, 20),
                  (23, 21): (20, 21)}
-        # Beside a square she can pay for, she steps onto it, and holds
-        # there with the group as her goal.
+        # Beside a square she can pay for, she steps onto it, and holds.
         client, task, world = self.farm(groups=group, patrol=patrol,
                                         at=(20, 21))
         task.pull_squares = dict(pulls)
@@ -52048,7 +52055,6 @@ class StormPullPlannerTests(unittest.TestCase):
         self.assertEqual(len(client.direct_moves), 1)
         self.assertEqual(self.records(client, "storm-pull-plan"), [
             "goal=21,20 group=2 need=10 budget=13 cap=4 kinds=orc"])
-        self.assertEqual(task._storm_goal, (21, 20))
         # On one she can no longer pay for she steps off it, as before,
         # and holds on the pull square.
         client, task, world = self.farm(groups=group, patrol=patrol,

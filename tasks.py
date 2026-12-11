@@ -10104,12 +10104,14 @@ class FarmTask(BotTask):
         spawns (pull_squares; a storm group's square is never passed this
         way: standing on it wakes the group). Each of those spawns must be
         no farther from ``here`` than from ``square`` (as the server
-        measures, by dx^2 + dy^2), so the step would wake none she does
-        not wake already. Any other patrol (a quest's squares, squares to
+        measures range, by dx^2 + dy^2), so the step brings her no nearer
+        any of them. Sight is not compared: the planner's pull squares
+        keep clear of every other resident, so in its plans such a spawn
+        is one of the group on ``here``, which senses her there by
+        construction. Any other patrol (a quest's squares, squares to
         stand on and pick up) she walks as before. On a storm group's
         square she holds only while she can pay for its group
-        (storm_patrol_skip, which then makes it _storm_goal, as it is
-        while she steps onto it); one she cannot pay for she steps off, as
+        (storm_patrol_skip); one she cannot pay for she steps off, as
         before.
         """
         square = (int(square[0]), int(square[1]))
