@@ -7256,7 +7256,6 @@ class NavigateThenTask(BotTask):
         passers, blocker = (
             self._passers_by(client, threats, outclassed, committed_id)
             if passers else (set(), None))
-
         if committed_id in passers:
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
