@@ -897,16 +897,21 @@ The filer, `atrinik-playtester feedback file`, files queued items one at a
 time: it refuses an item that is withheld or that the running bot has not
 screened since it was queued (checked again when it claims the item, so
 one withheld or edited meanwhile is never filed) and screens it again
-itself. It then searches the repository: an open issue written by a bot
-(the App) that shows the item's fingerprint outside a code block is
-adopted, and the item is `filed` with it; an issue with the fingerprint
-that is closed or a person's, or with the same map in its title, is only
-related, and the item is filed anyway with a "Possibly related:" line
-listing those issues. It creates the issue with the item's labels, the
+itself. It then searches the repository: an open issue this App opened
+(its `performed_via_github_app` is the App's ID) that shows the item's
+fingerprint outside a code block is adopted, and the item is `filed` with
+it; since a person may have edited that issue, its updates are always
+comments. Every other issue with the fingerprint (closed, a person's or
+another App's) or with the same map in its title is only related, and the
+item is filed anyway with a "Possibly related:" line listing those issues;
+neither the item's own issue nor the one it came back after is listed. It
+creates the issue with the item's labels, the
 `playtester` label and the type (`Bug`, `Feature` or `Task`), reads it
 back, and marks it `filed`, or `filed-unlabelled` when GitHub dropped a
 label or the type. A `comment:` target is posted as a comment instead. An
-item an earlier run already filed is adopted with that issue.
+item an earlier run already filed is adopted with that issue (its updates
+are comments too). The Markdown copy (`feedback show --markdown`, the dry
+run) is the body exactly as the App would send it.
 
 After filing, in the same run, the filer keeps the issues up to date. For a
 filed new issue whose text changed since she last sent it, at most once a
@@ -927,15 +932,24 @@ the filer's own screen, it reads the issue:
 - **Closed any other way** (not planned, a duplicate): the item is
   `closed` and only counts from then on.
 
-An update that fails keeps the item's status, records the error and is
-tried again after a day. Bodies filed before automatic filing end with
+Right before each edit or comment, the filer reads the item again and sends
+nothing when it changed, was withheld or lost its recent screen. While an
+edit is in flight both the old and the new text count as hers, so an edit
+whose answer was lost is not mistaken for a person's. An update that fails
+keeps the item's status, records the error and is tried again after a day;
+a filing that fails is queued again a day after that attempt. Bodies filed
+before automatic filing end with
 "Filed by the Atrinik playtester after owner review."; the filer replaces
 that line when it sends them.
 
 It files and comments at most 5 times an hour and 20 a day, 60 s apart,
 honours GitHub's `Retry-After` and secondary limits with a back-off from 10
-minutes, and stops while GitHub's remaining core quota is under 50; after a
-stop it does not update issues in that run. It never follows a redirect.
+minutes, and stops while GitHub's remaining core quota is under 50. Its own
+caps stop only what they limit: past the filing caps it still edits issues
+in place (an update that needs a comment waits for the next run), and past
+100 edits a day it still comments; GitHub asking it to wait stops the whole
+run. It never follows a redirect. The per-map strict-route drafts of
+earlier versions are never filed, even when queued.
 The commands run only as the user that owns her memory database. Every
 request is a row in her memory's `feedback_filings` audit table. Without the
 App key (or with `--dry-run`) it sends nothing, leaves the items queued,

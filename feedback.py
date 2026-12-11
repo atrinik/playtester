@@ -77,6 +77,9 @@ LEGACY_FOOTER = "Filed by the Atrinik playtester after owner review."
 SHORT_FINGERPRINT = re.compile(r"^pt-[0-9a-f]{12}$")
 RELATED_PREFIX = "Possibly related: "
 RELATED_LIMIT = 10
+# The per-map strict-route drafts of before the aggregate (owner decision,
+# 2026-12-11): merged by the running bot, never queued or filed on their own.
+STRICT_LEGACY_PREFIX = "routing:strict-unroutable:/"
 
 # The component version that matters for an issue in each repository, from
 # a draft's ``versions`` evidence: a closed issue's problem counts as back
@@ -363,6 +366,34 @@ def fingerprints_outside_code(body: str) -> list[str]:
     return [value for _, value in _fingerprint_lines(body.splitlines())]
 
 
+def issue_url_pattern(repo: str, *, comment: bool = False) -> re.Pattern:
+    """An issue URL (or, with ``comment``, also an issue comment URL) of
+    ``repo``: the only links the filer stores or adds to a body."""
+    suffix = r"(?:#issuecomment-\d+)?" if comment else ""
+    return re.compile(rf"^https://github\.com/{re.escape(repo)}/issues/(\d+){suffix}$")
+
+
+def outgoing(item: dict[str, Any], related: Iterable[Any] | None = None) -> str:
+    """The body the filer sends for an item (``compose``): its stored body
+    with the closed issue it came back after and its related issues, both
+    only as issue URLs of its own repository and never its own issue, and
+    the current footer. ``related`` (``{"url": ...}`` entries) defaults to
+    the item's stored ones."""
+    pattern = issue_url_pattern(str(item.get("repo") or ""))
+    if related is None:
+        try:
+            related = json.loads(item.get("remote_candidates_json") or "[]")
+        except (TypeError, ValueError):
+            related = []
+    own = str(item.get("issue_url") or "")
+    urls = [str(entry.get("url", "")) for entry in (related if isinstance(related, list) else [])
+            if isinstance(entry, dict)]
+    previous = str(item.get("previous_issue_url") or "")
+    return compose(str(item.get("body_md") or ""),
+                   related=[url for url in urls if pattern.match(url) and url != own],
+                   previous=previous if pattern.match(previous) and previous != own else "")
+
+
 def compose(body: str, *, related: Iterable[str] = (), previous: str = "") -> str:
     """The body the filer sends, from a stored one: a legacy footer replaced
     by ``FOOTER``, and before the footer's ``---`` (or its fingerprint
@@ -596,7 +627,8 @@ def rerender(item: dict[str, Any]) -> str:
 
 def markdown_copy(item: dict[str, Any]) -> str:
     """What the owner files by hand without the App key (the dry run): where
-    it goes, its labels, type and title, then the exact Markdown body."""
+    it goes, its labels, type and title, then the Markdown body exactly as
+    the filer would send it (``outgoing``)."""
     target = str(item.get("target") or "new-issue")
     if target.startswith("comment:"):
         head = [f"Comment on: {target.removeprefix('comment:')}"]
@@ -605,7 +637,7 @@ def markdown_copy(item: dict[str, Any]) -> str:
                 f"Labels: {', '.join([*labels(item), FILED_LABEL])}",
                 f"Type: {issue_type(item)}",
                 f"Title: {item['title']}"]
-    return "\n".join(head) + "\n\n" + str(item["body_md"])
+    return "\n".join(head) + "\n\n" + outgoing(item)
 
 
 def search_terms(subject: str) -> list[str]:

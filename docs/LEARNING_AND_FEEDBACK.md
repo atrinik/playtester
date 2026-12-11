@@ -1066,16 +1066,16 @@ itself (section 2's starvation loop, futile casts) go to
   remote search is a second check only.
 - **Remote, once queued only.** Nothing is searched before the running bot
   has screened and queued an item (principle 6). Then the filer searches
-  the target repo, with its installation token, for the fingerprint among
-  open issues and for the subject's map path, object or item name in
-  titles. The fingerprint is a visible line in the issue footer
+  the target repo, with its installation token, for the fingerprint and
+  for the subject's map path, object or item name in titles. The fingerprint is a visible line in the issue footer
   (`Playtester fingerprint: pt-4f1c2a9b0d3e`), because whether GitHub
   search indexes HTML comments was not verified. Nothing waits on a person
-  (owner decision, 2026-12-11): an open issue that a bot (the App) wrote
-  and that shows the fingerprint outside a code block is adopted, and the
-  item is filed with it; any other match, a closed issue or a person's
-  showing the fingerprint or a title match, is related, and the item is
-  filed anyway with a "Possibly related:" line naming those issues. The
+  (owner decision, 2026-12-11): an open issue that this App wrote and that
+  shows the fingerprint outside a code block is adopted, and the item is
+  filed with it (its updates are comments: a person may have edited it);
+  any other match, a closed issue, a person's or another App's showing the
+  fingerprint or a title match, is related, and the item is filed anyway
+  with a "Possibly related:" line naming those issues. The
   owner can still mark an item not yet filed a duplicate (`feedback reject
   --duplicate URL`).
 - **Existing balance issues.** A `balance` item whose subject matches an
@@ -1227,8 +1227,9 @@ dashboard shows the queue and never changes it.
   reads each filed new issue whose text changed since she last sent it, at
   most once a day an issue. Open and unchanged since she last wrote it
   (the hash matches), its title and body are replaced in place, which
-  notifies nobody; edited by a person since, her updated report is posted
-  as a comment instead. Closed as completed, the item is `fixed`: when the
+  notifies nobody; edited by a person since, or adopted (whether a person
+  edited it is unknown), her updated report is posted as a comment
+  instead. Closed as completed, the item is `fixed`: when the
   problem recurs in a newer version of the component the repository is
   about (content, the Classic server or the playtester) than the one in
   the issue as she last wrote it, the item starts over and a new issue
@@ -2221,7 +2222,7 @@ refuses withheld and unscreened items.
   header to the new location); a 3xx is a failure. The App ID (not secret) comes from `--app-id` or
   `ATRINIK_PLAYTESTER_FEEDBACK_APP_ID`.
 - **Remote dedup** searches `repo:R is:issue "pt-…"` (since automatic
-  filing, `repo:R is:issue is:open "pt-…"`) and, for a new issue,
+  filing too; adoption checks that an issue is open) and, for a new issue,
   `repo:R is:issue in:title "TERM"`, where the term is the subject's map
   path (`door:/map:x,y` gives `/map`) or its name (`formula:book_exp_mod`
   gives `book_exp_mod`). A result counts when its fingerprint is outside a
@@ -2300,17 +2301,22 @@ As built:
   `atrinik/classic`, the playtester's build for `atrinik/playtester`,
   compared by the first `v?MAJOR.MINOR.PATCH` in each; when either side
   has none, it is not newer. An issue closed as completed makes the item
-  `fixed` with `fixed_version` the version the filer last sent. An
+  `fixed` with `fixed_version` the version the filer last sent (or, when
+  none was recorded, the one in the item's current text). An
   occurrence in a newer version starts the item over as a draft
   (`previous_issue_url` the old issue; counts, dates, evidence and all
   filing state from this occurrence); anything else only counts.
-- **Filing.** The fingerprint is searched among open issues; an open issue
-  by a bot account (`user.type` `Bot`) showing it outside code is adopted
-  (`filed`, with a hash of the title and body the search returned and
-  nothing counted as sent, so the next update replaces its text); with
-  several, the lowest number, and the others are related. A closed or a
-  person's issue with the fingerprint, or a title match, is related; at
-  most 10 are kept. The body sent is composed at send time: the stored body
+- **Filing.** The fingerprint is searched in every state; an open issue
+  this App wrote (`performed_via_github_app.id` equal to the filer's App
+  ID; never with a client ID) showing it outside code is adopted (`filed`,
+  with the version she reports, no hash and nothing counted as sent, so
+  the next update is a comment); with several, the lowest number, and the
+  others are related. Any other issue with the fingerprint (closed, a
+  person's or another App's), or a title match, is related; at most 10 are
+  kept, never the item's own issue or the one it came back after. The same
+  rule adopts only this App's comment for a `comment:` target. The body
+  sent is composed at send time (and is what the Markdown copy shows): the
+  stored body
   with a line "It came back after URL was closed as completed." and a
   "Possibly related:" line before the footer's `---`, and the footer
   "Filed by the Atrinik playtester after owner review." replaced by
@@ -2323,26 +2329,37 @@ As built:
   and the version. Issues filed before automatic filing get that record
   once, when the bot of this version first opens her memory, from the
   stored title and body (exactly what the filer of before sent).
-- **Updates** run after filing in the same run, not after a stop (a
-  throttle, a cap or a low quota), for at most 10 issues a run and 100
-  successful body edits (`PATCH`) a day, counted from the audit. An item
+- **Updates** run after filing in the same run, for at most 10 issues a
+  run and 100 successful body edits (`PATCH`) a day, counted from the
+  audit. The filer's own caps (`CapReached`) stop only what they limit:
+  past the filing caps, filing stops but edits in place go on and an
+  update that needs a comment stays due; past 100 edits, an update that
+  needs an edit stays due. GitHub asking to wait (a throttle, a back-off,
+  the quota floor) stops the whole run. An item
   is due when it is a filed new issue not edited by the owner and not
   withheld, its text changed since it was last sent, it was last sent a
   day ago or more, the running bot screened its text since the change and
   in the last 15 minutes (the bot's pass refreshes these every minute),
   and it passes the filer's own screen. The filer reads the issue (never
-  following a redirect), reads the item again (a change meanwhile waits for
-  the next run), and then edits the title and body, finds it already up to
-  date, or posts a comment that starts "This issue was edited since the
+  following a redirect), reads the item again right before each edit or
+  comment (after the comment spacing too: a change, a withhold or a lost
+  screen meanwhile waits for the next run), and then edits the title and
+  body, finds it already up to date, or posts a comment that starts "This
+  issue was edited since the
   playtester last wrote it, so her updated report is posted as a comment
   instead of replacing it." (a filing: the hourly and daily caps and the
   60 s spacing apply). A failed update records `update failed: …` on the
   item, keeps its status and is tried a day later; the next successful one
-  clears it. Every write expects the status read, so a concurrent reject
-  wins. An item recovered after a crash counts as sent, with the hash of
+  clears it. Before an edit the filer stores both the issue's hash and the
+  hash of the text it sends ("old,new"), in the same conditional write
+  that checks the item; either counts as hers until the edit's answer
+  replaces them, so an edit whose answer was lost does not make the next
+  update a comment. Every write expects the status read, so a concurrent
+  reject wins. An item recovered after a crash counts as sent, with the hash of
   what was sent (its text cannot change while it is being filed). One
-  adopted from an earlier run's URL counts as sent with its current text
-  but has no hash, so its next update is a comment that starts "The
+  adopted from an earlier run's URL counts as sent with its current text,
+  loses its stored candidates (they may name its own issue) and has no
+  hash, so its next update is a comment that starts "The
   playtester cannot tell whether this issue still shows her last report,
   so her updated report is posted as a comment instead of replacing it."
 - **The strict-route aggregate** has the subject
@@ -2353,8 +2370,11 @@ As built:
   `draft`, `approved`, `needs-review` or `failed`): each of its tried lines
   is noted again as an occurrence of the aggregate at noon UTC of its day,
   then the old item is rejected with `decided_via = merged`. One whose
-  lines cannot all be noted stays as it is and is never queued; one
-  already filed is left alone.
+  lines cannot all be noted, or a withheld one, stays as it is; none is
+  ever queued (`queue_feedback` refuses the subject) or filed (the filer
+  refuses it); one already filed is left alone.
+- **A failed filing** sets `decided_at` to the attempt, so the bot queues
+  it again a day after its last attempt.
 - **The CLI** shows `fixed` and `closed`, the issue it came back after,
   when its issue was last updated and the related issues. The dashboard
   drops the `needs-review` alert.

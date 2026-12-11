@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
-from .feedback import issue_sha, newer as version_newer, relevant_version
+from .feedback import STRICT_LEGACY_PREFIX, issue_sha, newer as version_newer, relevant_version
 
 log = logging.getLogger(__name__)
 
@@ -1315,8 +1315,10 @@ class BotMemory:
         ``decided_via`` "auto". One statement an item, only while it is in
         the status it was read with, its text is the one screened
         (``updated_at``), it is not withheld and screened since its text
-        changed: a reject, an edit or a withhold in between wins. Returns
-        the ids queued."""
+        changed: a reject, an edit or a withhold in between wins. A per-map
+        strict-route draft of before (``STRICT_LEGACY_PREFIX``) is never
+        queued: the bot merges it into the aggregate. Returns the ids
+        queued."""
         queued: list[int] = []
         scope = (self.server, self.account, character.casefold())
         with self._connect(timeout) as db:
@@ -1331,9 +1333,11 @@ class BotMemory:
                        WHERE server = ? AND account = ? AND character = ? AND id = ?
                          AND status = ? AND updated_at = ? AND withheld = 0
                          AND updated_at > 0 AND screened_at >= updated_at
-                         AND (status != 'failed' OR coalesce(decided_at, 0) <= ?)""",
+                         AND (status != 'failed' OR coalesce(decided_at, 0) <= ?)
+                         AND substr(subject, 1, ?) != ?""",
                     (at, *scope, int(item["id"]), status, item["updated_at"],
-                     at - FEEDBACK_RETRY_SECONDS)).rowcount
+                     at - FEEDBACK_RETRY_SECONDS, len(STRICT_LEGACY_PREFIX),
+                     STRICT_LEGACY_PREFIX)).rowcount
                 if changed == 1:
                     queued.append(int(item["id"]))
         return queued

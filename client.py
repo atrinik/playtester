@@ -2812,12 +2812,10 @@ class AtrinikClient:
             memory.mark_feedback_screened(character, [int(item["id"]) for item in clean],
                                           versions=versions, refresh=True, at=read_at,
                                           timeout=FEEDBACK_READ_TIMEOUT)
-            # A per-map strict draft left unmerged (it could not be merged
-            # yet) is never queued on its own.
-            memory.queue_feedback(
-                character, [item for item in clean if not str(item.get("subject") or "")
-                            .startswith(feedback_producers.STRICT_LEGACY_PREFIX)],
-                at=read_at, timeout=FEEDBACK_READ_TIMEOUT)
+            # A per-map strict draft left unmerged is never queued on its
+            # own (BotMemory.queue_feedback refuses it).
+            memory.queue_feedback(character, clean, at=read_at,
+                                  timeout=FEEDBACK_READ_TIMEOUT)
             self.feedback_attention = memory.feedback_attention(
                 character, timeout=FEEDBACK_READ_TIMEOUT)
         except Exception as error:
@@ -2830,14 +2828,15 @@ class AtrinikClient:
         aggregate draft (owner decision, 2026-12-11): each line of what she
         tried is noted again as an occurrence of the aggregate, at noon UTC
         of its day, and the old item is then rejected with ``decided_via``
-        "merged". Only items not yet filed are merged; one whose lines could
-        not all be noted is left for the next pass. Returns how many were
-        merged."""
+        "merged". Only items not yet filed and not withheld are merged (a
+        withheld one stays withheld); one whose lines could not all be noted
+        is left for the next pass. Returns how many were merged."""
         memory = self._memory_store()
         legacy = [item for item in memory.feedback_items(
                       character, subject_prefix=feedback_producers.STRICT_LEGACY_PREFIX,
                       limit=1000, timeout=FEEDBACK_READ_TIMEOUT)
-                  if item["status"] in ("draft", "approved", "needs-review", "failed")]
+                  if item["status"] in ("draft", "approved", "needs-review", "failed")
+                  and not item["withheld"]]
         if not legacy:
             return 0
         private = self.feedback_private_terms()

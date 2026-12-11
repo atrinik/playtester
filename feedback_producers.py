@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Collection, Iterable
 
 from . import constants as c
+from . import feedback
 from .feedback import Finding, excerpt, name, prose, utc_day
 from .observations import MARKUP
 
@@ -311,7 +312,7 @@ def typo(row: dict[str, Any], *, names: Collection[str] = (), stats: dict[str, A
 # Friction producers: her own trouble, for atrinik/playtester.
 STRICT_SUBJECT = "routing:strict-unroutable"
 # The per-map drafts before the aggregate (subject: this and the map path).
-STRICT_LEGACY_PREFIX = STRICT_SUBJECT + ":/"
+STRICT_LEGACY_PREFIX = feedback.STRICT_LEGACY_PREFIX
 STRICT_CLAIM = "a strict-safety errand finds no route to its destination"
 STRICT_REPEATS = 10
 _STRICT_DESTINATION = re.compile(r"no route to (/\S+) avoiding every known hazard")
