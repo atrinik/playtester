@@ -25,7 +25,9 @@ Friction producers (owner request, 2026-12-07) report her own trouble to
   before are merged into it, client.AtrinikClient.merge_strict_drafts),
   each with the maps she was refused from that day.
 - **Unanswered heal casts**: ``HEAL_REPEATS`` heals in a UTC day got no
-  answer from the server and were sent again. One ``bug`` draft.
+  answer from the server and were sent again: true drops only, with no
+  new action timer and no swing of hers in the way. A heal lost to her own
+  swing is the known melee race and never counts. One ``bug`` draft.
 """
 
 from __future__ import annotations
@@ -408,9 +410,12 @@ HEAL_REPEATS = 5
 
 def heal_unanswered(heal: str, count: int, *, stats: dict[str, Any],
                     at: float) -> Finding | None:
-    """``count`` heals today that got no answer from the server, once that
-    is ``HEAL_REPEATS`` or more. ``heal`` is the last one's authored spell
-    name, or "a heal item", never a shown name."""
+    """``count`` heals today that the server dropped, once that is
+    ``HEAL_REPEATS`` or more: true drops only (SafetyPolicy._settle_heal),
+    no heal, no refusal and no new action timer, with no swing of hers in
+    the way. A heal lost to her own swing is the known melee race and never
+    counts. ``heal`` is the last one's authored spell name, or "a heal
+    item", never a shown name."""
     if count < HEAL_REPEATS or not heal:
         return None
     day = utc_day(at)
@@ -419,12 +424,15 @@ def heal_unanswered(heal: str, count: int, *, stats: dict[str, Any],
         title="Heal casts get no answer from the server",
         evidence={
             "what": prose(
-                "A heal she cast got no answer from the server (no heal, no "
-                "refusal) and was sent again. The server drops a cast without a "
-                "word while her action timer runs, so each one is a heal lost in "
-                "a fight."),
+                "A heal she sent got no answer from the server (no heal, no "
+                "refusal and, for a cast, no new action timer) and was sent "
+                "again. No swing of hers answered in its place, so it was not "
+                "the known melee race. The server drops a cast without a word "
+                "when it finds no such spell or skill, or her action timer "
+                "still runs; which one is not known from her side."),
             "where": prose("Her safety policy (tasks.py ", name("SafetyPolicy._heal"),
-                           "); the server's ", name("socket/request.c"), " FIRE check."),
+                           ", ", name("SafetyPolicy._settle_heal"), "); the server's ",
+                           name("socket/request.c"), " FIRE checks."),
             "versions": versions(),
             "tried": [prose(f"{day}: {HEAL_REPEATS} or more heals went unanswered "
                             "(the last: ", name(heal), ").")],
