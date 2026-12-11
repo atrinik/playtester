@@ -9,10 +9,11 @@ evidence with one template.
 Nothing here leaves the machine. This module opens no socket and imports
 no network library: drafts are rows in her memory database, shown on the
 dashboard's read-only Feedback tab and by ``atrinik-playtester feedback
-list|show``. The owner approves, rejects and edits them with
-``atrinik-playtester feedback approve|reject|edit`` (cli.py), and only the
-separate filer (``feedback file``, feedback_filer.py, phase F6) talks to
-GitHub, for approved items only.
+list|show``. The running bot queues every draft it has screened for the
+filer, and only the separate filer (``feedback file``, feedback_filer.py,
+phase F6) talks to GitHub: it files queued items and keeps their issues up
+to date (owner decision, 2026-12-11). The owner may still reject or edit an
+item with ``atrinik-playtester feedback reject|edit`` (cli.py).
 
 Privacy (4.10.4): drafts carry only authored text and her own state.
 
@@ -44,7 +45,8 @@ log = logging.getLogger(__name__)
 KINDS = ("bug", "hint", "balance", "qol", "clarity")
 REPOS = ("atrinik/content", "atrinik/classic", "atrinik/playtester")
 STATUSES = ("draft", "approved", "checking", "needs-review", "filing", "filed",
-            "filed-unlabelled", "rejected", "duplicate", "snoozed", "failed")
+            "filed-unlabelled", "fixed", "closed", "rejected", "duplicate", "snoozed",
+            "failed")
 
 # Excerpts: at most this many lines and characters in a draft (4.10.3).
 EXCERPT_LINES = 10
@@ -68,8 +70,23 @@ TITLE_CHARS = 256
 BODY_CHARS = 60_000
 
 FINGERPRINT_PREFIX = "Playtester fingerprint: "
-FOOTER = "Filed by the Atrinik playtester after owner review."
+FOOTER = "Filed by the Atrinik playtester, which keeps this issue up to date."
+# The footer of bodies rendered before automatic filing (owner decision,
+# 2026-12-11): still accepted, and replaced by ``FOOTER`` when sent.
+LEGACY_FOOTER = "Filed by the Atrinik playtester after owner review."
 SHORT_FINGERPRINT = re.compile(r"^pt-[0-9a-f]{12}$")
+RELATED_PREFIX = "Possibly related: "
+RELATED_LIMIT = 10
+# The per-map strict-route drafts of before the aggregate (owner decision,
+# 2026-12-11): merged by the running bot, never queued or filed on their own.
+STRICT_LEGACY_PREFIX = "routing:strict-unroutable:/"
+
+# The component version that matters for an issue in each repository, from
+# a draft's ``versions`` evidence: a closed issue's problem counts as back
+# only in a newer one (owner decision, 2026-12-11).
+RELEVANT_VERSION = {"atrinik/content": "content", "atrinik/classic": "server",
+                    "atrinik/playtester": "playtester"}
+_VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 
 # Removed from anything rendered: HTML comment delimiters (a comment would
 # hide text from the reader but not from the filer), control characters
@@ -321,13 +338,11 @@ def render(evidence: dict[str, Any], *, digest: str, occurrences: int, days: int
     return "\n".join(out) + "\n"
 
 
-def fingerprints_outside_code(body: str) -> list[str]:
-    """The fingerprint lines of a body outside fenced code blocks: the only
-    ones the filer (F6) may read, so one quoted from the game counts for
-    nothing."""
-    found: list[str] = []
+def _fingerprint_lines(lines: list[str]) -> list[tuple[int, str]]:
+    """(index, fingerprint) of each fingerprint line outside fenced code."""
+    found: list[tuple[int, str]] = []
     fence = ""
-    for line in body.splitlines():
+    for index, line in enumerate(lines):
         match = _FENCE.match(line)
         if fence:
             if (match and match.group(1)[0] == fence[0] and
@@ -340,8 +355,99 @@ def fingerprints_outside_code(body: str) -> list[str]:
             fence = match.group(1)
             continue
         if line.startswith(FINGERPRINT_PREFIX):
-            found.append(line[len(FINGERPRINT_PREFIX):].strip())
+            found.append((index, line[len(FINGERPRINT_PREFIX):].strip()))
     return found
+
+
+def fingerprints_outside_code(body: str) -> list[str]:
+    """The fingerprint lines of a body outside fenced code blocks: the only
+    ones the filer (F6) may read, so one quoted from the game counts for
+    nothing."""
+    return [value for _, value in _fingerprint_lines(body.splitlines())]
+
+
+def issue_url_pattern(repo: str, *, comment: bool = False) -> re.Pattern:
+    """An issue URL (or, with ``comment``, also an issue comment URL) of
+    ``repo``: the only links the filer stores or adds to a body."""
+    suffix = r"(?:#issuecomment-\d+)?" if comment else ""
+    return re.compile(rf"^https://github\.com/{re.escape(repo)}/issues/(\d+){suffix}$")
+
+
+def outgoing(item: dict[str, Any], related: Iterable[Any] | None = None) -> str:
+    """The body the filer sends for an item (``compose``): its stored body
+    with the closed issue it came back after and its related issues, both
+    only as issue URLs of its own repository and never its own issue, and
+    the current footer. ``related`` (``{"url": ...}`` entries) defaults to
+    the item's stored ones."""
+    pattern = issue_url_pattern(str(item.get("repo") or ""))
+    if related is None:
+        try:
+            related = json.loads(item.get("remote_candidates_json") or "[]")
+        except (TypeError, ValueError):
+            related = []
+    own = str(item.get("issue_url") or "")
+    urls = [str(entry.get("url", "")) for entry in (related if isinstance(related, list) else [])
+            if isinstance(entry, dict)]
+    previous = str(item.get("previous_issue_url") or "")
+    return compose(str(item.get("body_md") or ""),
+                   related=[url for url in urls if pattern.match(url) and url != own],
+                   previous=previous if pattern.match(previous) and previous != own else "")
+
+
+def compose(body: str, *, related: Iterable[str] = (), previous: str = "") -> str:
+    """The body the filer sends, from a stored one: a legacy footer replaced
+    by ``FOOTER``, and before the footer's ``---`` (or its fingerprint
+    line) a line naming the issue this problem came back after and a
+    "Possibly related:" line. ``related`` and ``previous`` must be issue
+    URLs the filer validated; nothing else is added, so the stored body's
+    screen still covers the result."""
+    lines = str(body).rstrip("\n").split("\n")
+    marks = _fingerprint_lines(lines)
+    end = marks[-1][0] if marks else len(lines)
+    for index in range(len(lines) - 1, end, -1):
+        if lines[index] == LEGACY_FOOTER:
+            lines[index] = FOOTER
+            break
+    related = [str(url) for url in related if url and url != previous][:RELATED_LIMIT]
+    added = ([f"It came back after {previous} was closed as completed."] if previous else []) + (
+        [RELATED_PREFIX + ", ".join(related)] if related else [])
+    if added:
+        at = end - 1 if marks and end > 0 and lines[end - 1] == "---" else end
+        block = [*added, ""]
+        if at > 0 and lines[at - 1].strip():
+            block.insert(0, "")
+        lines[at:at] = block
+    return "\n".join(lines) + "\n"
+
+
+def issue_sha(title: Any, body: Any) -> str:
+    """sha256 of an issue's title and body, compared as GitHub may store
+    them (line ends as "\\n", outer white space dropped): how the filer
+    tells whether a person edited an issue since she last wrote it."""
+    title = str(title or "").strip()
+    body = str(body or "").replace("\r\n", "\n").strip()
+    return hashlib.sha256(f"{title}\n{body}".encode("utf-8")).hexdigest()
+
+
+def version_key(text: Any) -> tuple[int, int, int] | None:
+    """The first ``v?MAJOR.MINOR.PATCH`` in ``text``, or None."""
+    match = _VERSION.search(str(text or ""))
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3))) if match else None
+
+
+def newer(version: Any, than: Any) -> bool:
+    """Whether ``version`` is newer than ``than``; unparseable on either
+    side is never newer."""
+    mine, theirs = version_key(version), version_key(than)
+    return mine is not None and theirs is not None and mine > theirs
+
+
+def relevant_version(repo: str, versions: Any) -> str:
+    """The version of the component an issue in ``repo`` is about, from a
+    draft's ``versions`` evidence ("" when unknown)."""
+    key = RELEVANT_VERSION.get(str(repo))
+    value = versions.get(key) if key and isinstance(versions, dict) else None
+    return str(value) if value else ""
 
 
 def note(memory: Any, character: str, finding: Finding, *, at: float | None = None,
@@ -350,11 +456,13 @@ def note(memory: Any, character: str, finding: Finding, *, at: float | None = No
     """Store ``finding`` as a new draft or another occurrence of its draft.
 
     Returns the row id and whether the draft is new, or None when the draft
-    would contain a private term (nothing is stored). A draft's title and
-    body are rendered again on each occurrence while it is a draft; a
-    rejected or filed item only gains occurrences. ``private`` must be the
-    running bot's full set of private terms: a stored render counts as
-    screened (``screened_at``).
+    would contain a private term (nothing is stored). An item's title and
+    body are rendered again on each occurrence until it is filed, and while
+    the playtester keeps its issue up to date (``BotMemory.record_feedback``);
+    a rejected or closed item only gains occurrences, and a fixed one starts
+    over as a new draft when the problem comes back in a newer version.
+    ``private`` must be the running bot's full set of private terms: a
+    stored render counts as screened (``screened_at``).
     """
     at = time.time() if at is None else at
     digest = finding.fingerprint
@@ -380,7 +488,8 @@ def note(memory: Any, character: str, finding: Finding, *, at: float | None = No
         return memory.record_feedback(
             character, fingerprint=digest, repo=finding.repo, kind=finding.kind,
             subject=finding.subject, at=at, occurrence=finding.occurrence,
-            build=build, timeout=timeout)
+            build=build, timeout=timeout,
+            version=relevant_version(finding.repo, finding.evidence.get("versions")))
     except PrivateText:
         # Never logged with the term or the text: only that it happened. A
         # stored item that would now name one is withheld for good (only an
@@ -488,9 +597,10 @@ def clean_labels(values: Iterable[str]) -> list[str]:
 
 def clean_body(body: str, digest: str) -> str:
     """A body the owner wrote: made inert, and ending with this item's
-    fingerprint footer outside any code block (added when missing). A body
-    that shows another fingerprint outside code is refused: the filer reads
-    those for deduplication."""
+    fingerprint footer outside any code block (added when missing; a body
+    with the legacy footer keeps it, and the filer replaces it when it
+    sends the body). A body that shows another fingerprint outside code is
+    refused: the filer reads those for deduplication."""
     text = "\n".join(inert(line).rstrip() for line in str(body).splitlines()).strip("\n")
     short = short_fingerprint(digest)
     found = fingerprints_outside_code(text)
@@ -517,7 +627,8 @@ def rerender(item: dict[str, Any]) -> str:
 
 def markdown_copy(item: dict[str, Any]) -> str:
     """What the owner files by hand without the App key (the dry run): where
-    it goes, its labels, type and title, then the exact Markdown body."""
+    it goes, its labels, type and title, then the Markdown body exactly as
+    the filer would send it (``outgoing``)."""
     target = str(item.get("target") or "new-issue")
     if target.startswith("comment:"):
         head = [f"Comment on: {target.removeprefix('comment:')}"]
@@ -526,7 +637,7 @@ def markdown_copy(item: dict[str, Any]) -> str:
                 f"Labels: {', '.join([*labels(item), FILED_LABEL])}",
                 f"Type: {issue_type(item)}",
                 f"Title: {item['title']}"]
-    return "\n".join(head) + "\n\n" + str(item["body_md"])
+    return "\n".join(head) + "\n\n" + outgoing(item)
 
 
 def search_terms(subject: str) -> list[str]:

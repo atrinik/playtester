@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
+from .feedback import STRICT_LEGACY_PREFIX, issue_sha, newer as version_newer, relevant_version
+
 log = logging.getLogger(__name__)
 
 # Chat lines are kept this long, pruned now and then while appending.
@@ -76,13 +78,31 @@ FEEDBACK_COLUMNS = ("id", "fingerprint", "repo", "kind", "subject", "target", "t
                     "body_md", "labels_json", "issue_type", "evidence_json", "status",
                     "occurrences", "days", "first_seen", "last_seen", "decided_at",
                     "decided_via", "issue_url", "error", "withheld", "updated_at",
-                    "screened_at", "remote_candidates_json", "edited", "file_anyway")
+                    "screened_at", "remote_candidates_json", "edited", "file_anyway",
+                    "synced_at", "synced_updated_at", "synced_version", "issue_body_sha",
+                    "previous_issue_url", "fixed_version")
+# The columns automatic filing added (owner decision, 2026-12-11): the CLI's
+# writes and the filer need them.
+FEEDBACK_SYNC_COLUMNS = ("synced_at", "synced_updated_at", "synced_version",
+                         "issue_body_sha", "previous_issue_url", "fixed_version")
 # The filer's append-only audit (4.10.6, phase F6, feedback_filer.py): one row
 # a request it made to GitHub. Never a key, a JWT or a token.
 FEEDBACK_FILING_COLUMNS = ("id", "item_id", "at", "request", "repo", "http_status",
                            "issue_url", "error", "retry_at")
-# The statuses the owner decides from (cli.py ``feedback approve|reject|edit``).
-FEEDBACK_OPEN_STATUSES = ("draft", "approved", "needs-review", "failed", "snoozed")
+# Automatic filing (owner decision, 2026-12-11). An item's text is rendered
+# again on each occurrence in these statuses (a new issue, not edited by the
+# owner); the running bot queues screened items in ``FEEDBACK_QUEUE_STATUSES``
+# for the filer, a failed one only a day after its last attempt; the filer
+# keeps the issues of ``FEEDBACK_SYNC_STATUSES`` up to date.
+FEEDBACK_RENDER_STATUSES = ("draft", "approved", "needs-review", "failed", "filed",
+                            "filed-unlabelled")
+FEEDBACK_QUEUE_STATUSES = ("draft", "needs-review", "failed")
+FEEDBACK_SYNC_STATUSES = ("filed", "filed-unlabelled")
+FEEDBACK_RETRY_SECONDS = 86400.0
+# An issue's body is updated at most once a day, and only with text the
+# running bot screened in the last 15 minutes.
+FEEDBACK_SYNC_SECONDS = 86400.0
+FEEDBACK_SYNC_SCREEN_SECONDS = 900.0
 # Distinct UTC dates kept per item for its day count.
 FEEDBACK_DATES = 1000
 
@@ -427,6 +447,41 @@ class BotMemory:
             # despite duplicate candidates skips the remote check.
             _add_column(db, "feedback_items", "edited INTEGER NOT NULL DEFAULT 0")
             _add_column(db, "feedback_items", "file_anyway INTEGER NOT NULL DEFAULT 0")
+            # Automatic filing (owner decision, 2026-12-11): when the filer
+            # last updated an item's issue, the text (its ``updated_at``) and
+            # component version it sent, a hash of the issue's title and body
+            # as she last wrote them (a person's edit since is kept: she
+            # comments instead), the issue a recurrence came back after, and
+            # the version an issue closed as completed was fixed in.
+            _add_column(db, "feedback_items", "synced_at REAL")
+            _add_column(db, "feedback_items", "synced_updated_at REAL")
+            _add_column(db, "feedback_items", "synced_version TEXT")
+            _add_column(db, "feedback_items", "issue_body_sha TEXT")
+            _add_column(db, "feedback_items", "previous_issue_url TEXT")
+            _add_column(db, "feedback_items", "fixed_version TEXT")
+            # Issues filed before automatic filing: the old filer sent the
+            # stored title and body exactly, and nothing past draft was
+            # rendered again, so they are what the issue showed. Recorded
+            # once (``synced_updated_at`` is then set), so a person's later
+            # edit is told apart and the first update replaces the text.
+            legacy = db.execute(
+                """SELECT id, repo, title, body_md, evidence_json, updated_at
+                   FROM feedback_items
+                   WHERE status IN ('filed', 'filed-unlabelled') AND target = 'new-issue'
+                     AND coalesce(issue_url, '') != '' AND issue_body_sha IS NULL
+                     AND synced_updated_at IS NULL""").fetchall()
+            for row_id, repo, title, body, evidence_json, updated_at in legacy:
+                try:
+                    evidence = json.loads(evidence_json or "{}")
+                except ValueError:
+                    evidence = {}
+                versions = evidence.get("versions") if isinstance(evidence, dict) else None
+                db.execute(
+                    """UPDATE feedback_items SET issue_body_sha = ?, synced_updated_at = ?,
+                           synced_version = ?
+                       WHERE id = ?""",
+                    (issue_sha(title, body), updated_at, relevant_version(repo, versions),
+                     row_id))
             # The filer's audit (feedback_filer.py): append-only, one row a
             # GitHub request; ``retry_at`` is when GitHub said to come back.
             db.execute(
@@ -961,7 +1016,8 @@ class BotMemory:
     def record_feedback(self, character: str, *, fingerprint: str, repo: str, kind: str,
                         subject: str, at: float, occurrence: str,
                         build: Callable[..., dict[str, Any]],
-                        timeout: float = FEEDBACK_SAVE_TIMEOUT) -> tuple[int, bool]:
+                        timeout: float = FEEDBACK_SAVE_TIMEOUT,
+                        version: str = "") -> tuple[int, bool]:
         """Start a draft for ``fingerprint`` or count another occurrence of it,
         in one transaction (feedback.note).
 
@@ -970,8 +1026,15 @@ class BotMemory:
         adds one. ``days`` is the number of distinct UTC dates of counted
         occurrences, whatever order they arrive in. ``build(stored_evidence,
         occurrences, days, first_seen, last_seen)`` returns the title, body,
-        evidence, labels and type; it is called for a new draft and for a
-        draft, never for an item past draft, which only gains occurrences.
+        evidence, labels and type; it is called for a new draft and, for a
+        new issue whose text the owner did not edit, in every status of
+        ``FEEDBACK_RENDER_STATUSES`` (the filer sends a filed item's new text
+        to its issue). Any other item (being checked or filed, a comment,
+        edited, rejected, a duplicate, closed) only gains occurrences. A
+        ``fixed`` item (its issue closed as completed) starts over as a new
+        draft, linked to that issue, when ``version`` (this occurrence's
+        relevant component version) is newer than the one the issue was
+        fixed in; otherwise it only counts.
         ``build`` checks the text against the running bot's full private
         terms, so a stored render is also screened (``updated_at`` and
         ``screened_at`` both set to the time of the write). A withheld item
@@ -979,7 +1042,7 @@ class BotMemory:
         it. Whatever ``build`` raises
         leaves the row as it was. A new draft in a full queue first evicts
         the weakest draft (``_make_room``). Returns the id and whether it is
-        new.
+        new (or started over).
         """
         folded = character.casefold()
         scope = (self.server, self.account, folded)
@@ -990,7 +1053,8 @@ class BotMemory:
         with self._connect(timeout) as db:
             row = db.execute(
                 """SELECT id, status, occurrences, occurrence_keys_json, dates_json,
-                          first_seen, last_seen, evidence_json, edited
+                          first_seen, last_seen, evidence_json, edited, target,
+                          fixed_version, title, body_md, labels_json, issue_type
                    FROM feedback_items
                    WHERE server = ? AND account = ? AND character = ? AND fingerprint = ?""",
                 (*scope, fingerprint)).fetchone()
@@ -1010,7 +1074,29 @@ class BotMemory:
                      json.dumps([day]), at, at, written, written))
                 return int(cursor.lastrowid), True
             (row_id, status, occurrences, keys_json, dates_json, first_seen, last_seen,
-             stored, edited) = row
+             stored, edited, target, fixed_version, *shown) = row
+            if status == "fixed" and version_newer(version, fixed_version):
+                # Back in a newer version than its issue was fixed in: a new
+                # draft, counted from this occurrence, that links the old
+                # issue when it is filed (owner decision, 2026-12-11).
+                fields = build(None, 1, 1, at, at)
+                self._make_room(db, folded)
+                db.execute(
+                    """UPDATE feedback_items SET status = 'draft',
+                           previous_issue_url = issue_url, issue_url = NULL,
+                           occurrences = 1, days = 1, occurrence_keys_json = ?,
+                           dates_json = ?, first_seen = ?, last_seen = ?, title = ?,
+                           body_md = ?, labels_json = ?, issue_type = ?, evidence_json = ?,
+                           updated_at = ?, screened_at = ?, synced_at = NULL,
+                           synced_updated_at = NULL, synced_version = NULL,
+                           issue_body_sha = NULL, fixed_version = NULL, decided_at = NULL,
+                           decided_via = NULL, error = NULL, remote_candidates_json = NULL,
+                           edited = 0, file_anyway = 0
+                       WHERE id = ?""",
+                    (json.dumps([occurrence] if occurrence else []), json.dumps([day]), at, at,
+                     fields["title"], fields["body_md"], fields["labels_json"],
+                     fields["issue_type"], fields["evidence_json"], written, written, row_id))
+                return int(row_id), True
 
             def decoded(value: str) -> list[str]:
                 try:
@@ -1028,8 +1114,9 @@ class BotMemory:
             first_seen, last_seen = min(first_seen, at), max(last_seen, at)
             counts = (occurrences, len(ordered), json.dumps(keys), json.dumps(ordered),
                       first_seen, last_seen)
-            if status != "draft" or edited:
-                # Past draft, or text the owner edited: counts only.
+            if status not in FEEDBACK_RENDER_STATUSES or edited or target != "new-issue":
+                # Being filed, a comment, ended, or text the owner edited:
+                # counts only.
                 db.execute(
                     """UPDATE feedback_items SET occurrences = ?, days = ?,
                            occurrence_keys_json = ?, dates_json = ?, first_seen = ?,
@@ -1041,6 +1128,16 @@ class BotMemory:
             except (TypeError, ValueError):
                 evidence = None
             fields = build(evidence, occurrences, len(ordered), first_seen, last_seen)
+            text = [fields[key] for key in ("title", "body_md", "labels_json", "issue_type")]
+            if text == list(shown):
+                # The same text: its time (and so its screen, and whether the
+                # filer has an update to send) stays as it was.
+                db.execute(
+                    """UPDATE feedback_items SET occurrences = ?, days = ?,
+                           occurrence_keys_json = ?, dates_json = ?, first_seen = ?,
+                           last_seen = ?, evidence_json = ?
+                       WHERE id = ?""", (*counts, fields["evidence_json"], row_id))
+                return int(row_id), False
             db.execute(
                 """UPDATE feedback_items SET occurrences = ?, days = ?,
                        occurrence_keys_json = ?, dates_json = ?, first_seen = ?,
@@ -1048,8 +1145,7 @@ class BotMemory:
                        issue_type = ?, evidence_json = ?, updated_at = ?,
                        screened_at = ?
                    WHERE id = ?""",
-                (*counts, fields["title"], fields["body_md"], fields["labels_json"],
-                 fields["issue_type"], fields["evidence_json"], written, written, row_id))
+                (*counts, *text, fields["evidence_json"], written, written, row_id))
         return int(row_id), False
 
     def _make_room(self, db: sqlite3.Connection, character: str) -> None:
@@ -1120,7 +1216,7 @@ class BotMemory:
                 (self.server, self.account, character.casefold(), fingerprint))
 
     def feedback_items(self, character: str, *, kind: str = "", repo: str = "",
-                       status: str = "", limit: int = 200,
+                       status: str = "", subject_prefix: str = "", limit: int = 200,
                        timeout: float = 10.0) -> list[dict[str, Any]]:
         """Her feedback items, most recently seen first."""
         query = f"""SELECT {", ".join(FEEDBACK_COLUMNS)} FROM feedback_items
@@ -1130,6 +1226,9 @@ class BotMemory:
             if value:
                 query += f" AND {column} = ?"
                 params.append(value)
+        if subject_prefix:
+            query += " AND substr(subject, 1, ?) = ?"
+            params.extend((len(subject_prefix), subject_prefix))
         query += " ORDER BY last_seen DESC, id DESC LIMIT ?"
         params.append(max(1, min(int(limit), 1000)))
         with self._connect(timeout) as db:
@@ -1179,18 +1278,92 @@ class BotMemory:
                                  ) -> list[dict[str, Any]]:
         """The items the running bot screens on its poll: every approved
         item and every item the filer is working on (it needs a screen after
-        approval, and stops filing one withheld meanwhile), and every other
-        open item whose text changed since its last screen (an edit)."""
+        approval, and stops filing one withheld meanwhile); every draft,
+        needs-review and failed item, so the screen can queue it
+        (``queue_feedback``); every filed new issue whose text changed since
+        the filer last sent it (the filer updates an issue only with text
+        screened in the last ``FEEDBACK_SYNC_SCREEN_SECONDS``); and a
+        snoozed item whose text changed since its last screen (an edit).
+        The filer's work comes first when there are more than ``limit``."""
+        sync = ", ".join("?" * len(FEEDBACK_SYNC_STATUSES))
+        queue = ", ".join("?" * len(FEEDBACK_QUEUE_STATUSES))
         with self._connect(timeout) as db:
             rows = db.execute(
                 f"""SELECT {", ".join(FEEDBACK_COLUMNS)} FROM feedback_items
                     WHERE server = ? AND account = ? AND character = ? AND withheld = 0
-                      AND (status IN ('approved', 'checking', 'filing') OR
-                           (status IN ({", ".join("?" * len(FEEDBACK_OPEN_STATUSES))})
-                            AND screened_at < updated_at))
-                    ORDER BY updated_at LIMIT ?""",
-                (self.server, self.account, character.casefold(), *FEEDBACK_OPEN_STATUSES,
+                      AND (status IN ('approved', 'checking', 'filing')
+                           OR status IN ({queue})
+                           OR (status IN ({sync}) AND target = 'new-issue'
+                               AND coalesce(issue_url, '') != '' AND edited = 0
+                               AND updated_at > coalesce(synced_updated_at, 0))
+                           OR (status = 'snoozed' AND screened_at < updated_at))
+                    ORDER BY CASE WHEN status IN ('approved', 'checking', 'filing') THEN 0
+                                  WHEN status IN ({sync}) THEN 1 ELSE 2 END,
+                             updated_at
+                    LIMIT ?""",
+                (self.server, self.account, character.casefold(), *FEEDBACK_QUEUE_STATUSES,
+                 *FEEDBACK_SYNC_STATUSES, *FEEDBACK_SYNC_STATUSES,
                  max(1, int(limit)))).fetchall()
+        return [dict(zip(FEEDBACK_COLUMNS, row)) for row in rows]
+
+    def queue_feedback(self, character: str, items: Iterable[dict[str, Any]], *,
+                       at: float, timeout: float = FEEDBACK_SAVE_TIMEOUT) -> list[int]:
+        """Queue screened items for the filer (owner decision, 2026-12-11):
+        each draft or needs-review item, and each failed one whose last
+        attempt (``decided_at``) is ``FEEDBACK_RETRY_SECONDS`` old, becomes
+        ``approved`` with ``decided_at`` ``at`` (the screen's read) and
+        ``decided_via`` "auto". One statement an item, only while it is in
+        the status it was read with, its text is the one screened
+        (``updated_at``), it is not withheld and screened since its text
+        changed: a reject, an edit or a withhold in between wins. A per-map
+        strict-route draft of before (``STRICT_LEGACY_PREFIX``) is never
+        queued: the bot merges it into the aggregate. Returns the ids
+        queued."""
+        queued: list[int] = []
+        scope = (self.server, self.account, character.casefold())
+        with self._connect(timeout) as db:
+            for item in items:
+                status = str(item.get("status") or "")
+                if status not in FEEDBACK_QUEUE_STATUSES:
+                    continue
+                changed = db.execute(
+                    """UPDATE feedback_items
+                       SET status = 'approved', decided_at = ?, decided_via = 'auto',
+                           error = NULL
+                       WHERE server = ? AND account = ? AND character = ? AND id = ?
+                         AND status = ? AND updated_at = ? AND withheld = 0
+                         AND updated_at > 0 AND screened_at >= updated_at
+                         AND (status != 'failed' OR coalesce(decided_at, 0) <= ?)
+                         AND substr(subject, 1, ?) != ?""",
+                    (at, *scope, int(item["id"]), status, item["updated_at"],
+                     at - FEEDBACK_RETRY_SECONDS, len(STRICT_LEGACY_PREFIX),
+                     STRICT_LEGACY_PREFIX)).rowcount
+                if changed == 1:
+                    queued.append(int(item["id"]))
+        return queued
+
+    def feedback_items_to_sync(self, character: str, *, now: float, limit: int = 1000,
+                               timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Filed new issues whose text changed since the filer last sent it,
+        last sent a day or more ago, not edited by the owner, not withheld,
+        and screened by the running bot since the change and within the last
+        ``FEEDBACK_SYNC_SCREEN_SECONDS`` (feedback_filer.Filer.sync): the
+        oldest update first."""
+        sync = ", ".join("?" * len(FEEDBACK_SYNC_STATUSES))
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                f"""SELECT {", ".join(FEEDBACK_COLUMNS)} FROM feedback_items
+                    WHERE server = ? AND account = ? AND character = ?
+                      AND status IN ({sync}) AND target = 'new-issue'
+                      AND coalesce(issue_url, '') != '' AND edited = 0 AND withheld = 0
+                      AND updated_at > coalesce(synced_updated_at, 0)
+                      AND coalesce(synced_at, 0) <= ?
+                      AND updated_at > 0 AND screened_at >= updated_at
+                      AND screened_at >= ?
+                    ORDER BY coalesce(synced_at, 0), id LIMIT ?""",
+                (self.server, self.account, character.casefold(), *FEEDBACK_SYNC_STATUSES,
+                 now - FEEDBACK_SYNC_SECONDS, now - FEEDBACK_SYNC_SCREEN_SECONDS,
+                 max(1, min(int(limit), 1000)))).fetchall()
         return [dict(zip(FEEDBACK_COLUMNS, row)) for row in rows]
 
     def update_feedback(self, character: str, item_id: int, *, expect_status: Iterable[str],
@@ -1208,7 +1381,7 @@ class BotMemory:
         allowed = {"status", "title", "body_md", "labels_json", "issue_type", "repo",
                    "target", "decided_at", "decided_via", "issue_url", "error",
                    "remote_candidates_json", "updated_at", "edited", "file_anyway",
-                   "withheld"}
+                   "withheld", *FEEDBACK_SYNC_COLUMNS}
         if not fields or set(fields) - allowed:
             raise ValueError(f"cannot set {sorted(set(fields) - allowed)}")
         statuses = list(expect_status)
@@ -1230,7 +1403,9 @@ class BotMemory:
     def feedback_attention(self, character: str, *,
                            timeout: float = FEEDBACK_SAVE_TIMEOUT) -> dict[str, int]:
         """How many items need the owner: filed without their labels or
-        type, waiting on a duplicate review, or failed."""
+        type, or failed (the dashboard's alerts). Items left in
+        ``needs-review`` from before automatic filing are counted too; the
+        running bot queues them again."""
         with self._connect(timeout) as db:
             rows = db.execute(
                 """SELECT status, count(*) FROM feedback_items
