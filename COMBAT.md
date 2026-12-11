@@ -2142,7 +2142,8 @@ Now (`SafetyPolicy.enforce`, `_heal`):
   heals you for N hp!" (or "The healing spell fails!", `cast_heal`); a
   heal that went to the friendly target she had selected says "The spell
   heals <name> for N hp!" and lands too (`HEAL_ANSWER_MESSAGE`; her own
-  health counts still read only heals of her). A potion or scroll is also
+  health counts still read only heals of her). It is recorded as
+  `heal-went-to-target`, since it did not heal her. A potion or scroll is also
   counted when its quantity falls. Only then
   does the cooldown, and the out-healed heal gap, count from it
   (`_last_heal`). A refusal with a word (no mana, a blocked square, a
@@ -2154,29 +2155,41 @@ Now (`SafetyPolicy.enforce`, `_heal`):
   wand is sent says what became of it (`install_action_timer_log` keeps
   each update as it arrives, since a swing can follow a cast one server
   tick later, before her next 0.25 s tick):
-  - one server tick (`HEAL_FAILED_TIMER_TICKS`): the server took it, but
-    it healed no one and said nothing (no SP spent, so no spell time). It
-    waits out the cooldown, like a refusal (`heal-failed`);
+  - one server tick (`HEAL_FAILED_TIMER_TICKS`): the server took a
+    healing spell, but it healed no one without a refusal she reads (no
+    SP spent, so no spell time). It waits out the cooldown, like a
+    refusal (`heal-failed`). A rod or wand adds its own delay whether or
+    not its spell ran, so it never answers so: a device that fails
+    without a refusal counts as taken;
   - her swing's timer (her `weapon_speed` stat in whole server ticks,
-    `swing_timer`): the swing took the server tick her timer ran out, and
-    the cast that followed found the timer running again. This is the
-    melee race above, accepted with combat on between heals; it is
-    recorded and counted as `heal-lost-to-swing` and sent again at the
-    next allowed moment, without a cooldown, and is never feedback;
+    `swing_timer`): the cast was dropped and her swing answered instead.
+    Usually this is the melee race above, accepted with combat on between
+    heals: the swing took the server tick her timer ran out, and the cast
+    that followed found the timer running again. It is recorded and
+    counted as `heal-lost-to-swing` and sent again at the next allowed
+    moment, without a cooldown, and is not feedback. A cast dropped for
+    any other reason is followed by her swing too, combat being back on,
+    so the `HEAL_SWING_LOSS_LIMIT`-th (3) swing loss in a row, with no
+    heal settled any other way in between, is taken for a true drop
+    (below);
   - any other timer, the cast's own (about 9 ticks for minor healing):
     the server took it, and it counts as landed.
   A heal's message comes before its timer (the server sends both in the
   tick that ran it, the message first), so a heal that healed is never
   taken for a swing of the same length. Without her weapon speed a swing
   cannot be told from the cast, and the cast waits for the server's word.
+  While a cast waits for its answer, a fielded cone caster's next cone
+  waits too, for up to `heal_confirm_seconds` (`cast_timer_ready`), so
+  the cone's timer never answers for the heal.
 - **Only a true drop is feedback.** A heal with no answer, and for a cast
-  no timer either, for `heal_confirm_seconds` (1 s) was dropped with no
-  swing of hers in the way (an unknown item, a failed skill check, or a
-  timer the server still ran): it is recorded as `heal-unconfirmed`, sent
-  again at the next allowed moment, without waiting out a cooldown, and
-  counted towards the playtester's `heal_unanswered` draft
-  (`feedback_producers.py`, five in a UTC day). Swing losses and failed
-  casts never count towards it.
+  no timer either, for `heal_confirm_seconds` (1 s), or a cast lost to her
+  swing for the third time in a row, was dropped (an unknown item, a
+  failed skill check, or a timer the server still ran): it is recorded as
+  `heal-unconfirmed`, sent again at the next allowed moment, without
+  waiting out a cooldown, and counted towards the playtester's
+  `heal_unanswered` draft (`feedback_producers.py`, five in a UTC day).
+  Failed casts and the first two swing losses in a row never count
+  towards it.
 - **Refused devices give way.** A healing rod or wand that "whines for a
   while, but nothing happens" or "is impossible to handle for you" is
   backed off for `RECALL_DEVICE_RETRY_SECONDS` (20 s, the recall's own

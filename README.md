@@ -798,9 +798,10 @@ see "Automatic filing" below.
   each with the last day it happened; only authored map paths, never a
   player's own map file, an apartment by its template path), and 5 heals
   the server dropped (`heal_unanswered`: no answer and, for a cast, no new
-  action timer, with no swing of hers in the way; a heal lost to her own
-  swing is the known melee race and never counts; the last one named by
-  its authored spell name, an item only as "a heal item"). A draft is updated
+  action timer, or lost to her own swing three times in a row; a single
+  heal lost to her swing is the known melee race and does not count; the
+  last one named by its authored spell name, an item only as "a heal
+  item"). A draft is updated
   at the threshold and every five times it after; a day counts once and
   keeps one line (for the strict draft, one a day, errand and map). The
   per-map strict drafts of earlier versions are merged into the aggregate

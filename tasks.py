@@ -1766,11 +1766,20 @@ HEAL_TIMER_MARGIN = 0.125
 # Heals fired like a spell, on her action timer (SafetyPolicy._heal);
 # potions and scrolls are applied, which no timer gates.
 TIMED_HEAL_TYPES = (c.TYPE_SPELL, c.TYPE_ROD, c.TYPE_WAND)
-# The timer a heal fired on her action timer answers with when the server
-# took it but it healed no one and said nothing (cast_spell spent no SP,
-# so the spell's own time is not added): her casting skill's one tick, as
-# a cone that found no first step (CONE_FAILED_TIMER_TICKS).
+# The timer a healing spell answers with when the server took it but it
+# healed no one (cast_spell spent no SP, so the spell's own time is not
+# added, server/types/spell.c): her casting skill's one tick, as a cone
+# that found no first step (CONE_FAILED_TIMER_TICKS). A rod or wand adds
+# its own delay whether or not its spell ran, so a device that fails
+# without a refusal answers like one that ran and counts as taken.
 HEAL_FAILED_TIMER_TICKS = 1
+# Heals lost to her swing in a row, with no heal settled any other way in
+# between, after which each is taken for a true drop (_settle_heal). The
+# race needs a hit within her round trip of the end of her timer
+# (COMBAT.md, "Heals in melee"), so three in a row is no race: a cast the
+# server drops for any reason is followed by her swing, combat being back
+# on, and a lasting drop would otherwise never count.
+HEAL_SWING_LOSS_LIMIT = 3
 # The action-timer updates kept (install_action_timer_log): a heal is
 # settled within a second of its send, a few updates at most.
 ACTION_TIMER_LOG_SIZE = 8
@@ -1794,7 +1803,7 @@ def install_action_timer_log(client: AtrinikClient) -> None:
         return
     updates: deque[tuple[float, float]] = deque(maxlen=ACTION_TIMER_LOG_SIZE)
 
-    async def note(event) -> None:
+    def note(event) -> None:
         data = getattr(event, "data", None)
         if (getattr(event, "kind", "") != "stats" or
                 not isinstance(data, dict) or "action_time" not in data):
@@ -1845,12 +1854,16 @@ def heal_timer_answer(client: AtrinikClient,
     update at or after its send (action_timer_since); None for a potion or
     scroll, or while no update came.
 
-    - "failed": one tick (HEAL_FAILED_TIMER_TICKS): the server took the
-      cast, but it healed no one and said nothing.
-    - "swing": her automatic swing's timer (swing_timer): the swing took
-      the server tick her timer ran out, and the FIRE that followed found
-      the timer running again and was dropped without a word: the known
-      race (COMBAT.md, "Heals in melee").
+    - "failed": one tick (HEAL_FAILED_TIMER_TICKS): the server took a
+      healing spell, but it healed no one, without a refusal she reads (a
+      rod or wand never answers so: HEAL_FAILED_TIMER_TICKS).
+    - "swing": her automatic swing's timer (swing_timer): the FIRE was
+      dropped without a word, and her swing answered instead. Usually the
+      known race (COMBAT.md, "Heals in melee"): the swing took the server
+      tick her timer ran out, and the FIRE found the timer running again.
+      A FIRE dropped for another reason is followed by her swing too,
+      combat being back on, so _settle_heal bounds these
+      (HEAL_SWING_LOSS_LIMIT).
     - "taken": any other timer, the cast's own: the server took it.
 
     Each is within half a server tick. A heal's message comes before its
@@ -1911,6 +1924,26 @@ def heal_landed(client: AtrinikClient,
     return None
 
 
+def heal_went_to_target(client: AtrinikClient,
+                        pending: tuple[float, int, int, int, int]) -> bool:
+    """Whether the heal sent as ``pending`` landed on someone else: the
+    server healed the friendly target she had selected
+    (HEAL_ANSWER_MESSAGE, find_target_for_spell), not her
+    (HEALED_MESSAGE)."""
+    state = client.state
+    messages = list(getattr(state, "messages", ()) or ())
+    offset = int(getattr(state, "message_offset", 0) or 0)
+    for entry in messages[max(0, pending[1] - offset):]:
+        if not self_improvement.from_server(entry):
+            continue
+        text = str(entry[-1]).strip()
+        if HEALED_MESSAGE.match(text):
+            return False
+        if HEAL_ANSWER_MESSAGE.match(text):
+            return True
+    return False
+
+
 def usable_heal_item(client: AtrinikClient, item: Item,
                      patterns: tuple[str, ...]) -> bool:
     """Whether a carried item is a heal she can use: named like one
@@ -1968,6 +2001,8 @@ class SafetyPolicy:
         default=None, init=False, repr=False)
     # No heal before this: the server refused the last one with a word.
     _heal_retry_at: float = field(default=0.0, init=False, repr=False)
+    # Heals lost to her swing in a row (HEAL_SWING_LOSS_LIMIT).
+    _swing_losses: int = field(default=0, init=False, repr=False)
     # A heal device being readied: (tag, applied at).
     _heal_readied: tuple[int, float] | None = field(
         default=None, init=False, repr=False)
@@ -2128,28 +2163,50 @@ class SafetyPolicy:
         answered it (heal_timer_answer).
 
         Landed, or taken (its own timer): the cooldown counts from it
-        (_last_heal). Refused with a word, or taken but failed without one
-        (one tick): the next waits out the cooldown. Lost to her swing:
-        the known race, recorded as heal-lost-to-swing, and the next
-        allowed tick sends another without waiting out the cooldown. No
-        answer and no timer for heal_confirm_seconds: the server dropped
-        it with no swing of hers in the way, a true drop; it is recorded
-        as heal-unconfirmed, counted towards the playtester's heal
-        feedback (note_heal_unanswered) and sent again the same way.
+        (_last_heal); a heal that went to her selected friendly target
+        instead of her is recorded as heal-went-to-target. Refused with a
+        word, or taken but failed without one (one tick): the next waits
+        out the cooldown. Lost to her swing: the known race, recorded as
+        heal-lost-to-swing, and the next allowed tick sends another
+        without waiting out the cooldown. No answer and no timer for
+        heal_confirm_seconds, or the HEAL_SWING_LOSS_LIMIT-th swing loss in
+        a row: the server dropped it, a true drop; it is recorded as
+        heal-unconfirmed, counted towards the playtester's heal feedback
+        (note_heal_unanswered) and sent again the same way.
         """
         pending = self._heal_pending
         if pending is None:
             return
         answer = heal_landed(client, pending)
         timer = heal_timer_answer(client, pending) if answer is None else None
-        if answer is True or timer == "taken":
-            self._last_heal = pending[0]
-            self._heal_pending = None
-            return
         if (answer is None and timer is None and
                 now - pending[0] < self.heal_confirm_seconds):
             return
         self._heal_pending = None
+        items = getattr(client.state, "items", None) or {}
+        item = items.get(pending[2])
+        name = item.name if item is not None else str(pending[2])
+        recorder = getattr(client, "record_action", None)
+        if timer == "swing":
+            self._swing_losses += 1
+            if self._swing_losses < HEAL_SWING_LOSS_LIMIT:
+                log.info("heal via %s lost to her swing (the melee race); "
+                         "retrying", name)
+                if recorder is not None:
+                    recorder("heal-lost-to-swing", f"via {name}")
+                return
+            log.warning("heal via %s lost to her swing %d times in a row: "
+                        "taken for a drop", name, self._swing_losses)
+        else:
+            self._swing_losses = 0
+        if answer is True or timer == "taken":
+            self._last_heal = pending[0]
+            if answer is True and heal_went_to_target(client, pending):
+                log.warning("heal via %s healed her friendly target, not "
+                            "her", name)
+                if recorder is not None:
+                    recorder("heal-went-to-target", f"via {name}")
+            return
         if answer is not None:
             self._heal_retry_at = now + self.heal_cooldown
             if WAND_EMPTY_MESSAGE.match(answer):
@@ -2160,16 +2217,6 @@ class SafetyPolicy:
                     retry = {}
                     _set_client(client, "recall_device_retry_at", retry)
                 retry[pending[2]] = now + RECALL_DEVICE_RETRY_SECONDS
-            return
-        items = getattr(client.state, "items", None) or {}
-        item = items.get(pending[2])
-        name = item.name if item is not None else str(pending[2])
-        recorder = getattr(client, "record_action", None)
-        if timer == "swing":
-            log.info("heal via %s lost to her swing (the melee race); "
-                     "retrying", name)
-            if recorder is not None:
-                recorder("heal-lost-to-swing", f"via {name}")
             return
         if timer == "failed":
             log.warning("heal via %s was taken but healed no one, without "
@@ -6272,9 +6319,12 @@ class FarmTask(BotTask):
         cone failed without its SP. Any other timer answering after the send (an
         automatic swing) means the cone was dropped, and so does no answer
         in time: she casts again (cast-dropped). A healing cast in flight
-        holds the cone until its own answer, for at most CAST_ACK_SECONDS,
-        so the two answers are never confused (SafetyPolicy._heal waits for
-        a cone in flight the same way). Otherwise she casts once the timer
+        holds the cone until its own answer, for at most the heal's own
+        wait for one (SafetyPolicy.heal_confirm_seconds), so the two
+        answers are never confused: the heal is settled from the first
+        timer after its send (heal_timer_answer), and a cone sent before
+        that would answer for it. SafetyPolicy._heal waits for a cone in
+        flight the same way. Otherwise she casts once the timer
         as last reported has run out, plus one server tick
         (HEAL_TIMER_MARGIN), as heals wait.
         """
@@ -6305,7 +6355,9 @@ class FarmTask(BotTask):
         # Only a heal fired on the timer answers with one; a potion or
         # scroll never does (SafetyPolicy._heal).
         if (heal is not None and heal[3] in TIMED_HEAL_TYPES and
-                observed < heal[0] and now - heal[0] < self.CAST_ACK_SECONDS):
+                observed < heal[0] and
+                now - heal[0] < getattr(self.safety, "heal_confirm_seconds",
+                                        self.CAST_ACK_SECONDS)):
             return False
         return not effective_action_time(client, now - HEAL_TIMER_MARGIN)
 
