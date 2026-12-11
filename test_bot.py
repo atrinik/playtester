@@ -30419,9 +30419,16 @@ class FarmStallTests(RouteDeathReachIsolation, unittest.TestCase):
 
             circuit.server_clock.sync = synced
             self.backdate(autoplay)
+            previous = sys.gettrace()
             with self.assertRaises(ConnectionError):
                 asyncio.run(autoplay.tick(client))
+            self.assertIs(sys.gettrace(), previous)
         self.assertIsNone(autoplay.child)
+        # The stall path, not the ordinary child tick's handler (which
+        # leaves the watched circuit in place), dropped it.
+        self.assertIsNone(autoplay._stall_child)
+        self.assertIn("farm stalled 20 min on " + self.TREES,
+                      self.detail(client, "autoplay-disconnect"))
         self.assertNotIn("autoplay-farm-stall", self.actions(client))
         self.assertFalse(client.state.farm_zone_quarantine)
 

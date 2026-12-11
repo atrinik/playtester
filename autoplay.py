@@ -754,8 +754,17 @@ class AutoplayTask(BotTask):
         report = self.child.stall_report(client)
         try:
             traced = await self.child.traced_tick(client)
-        except ConnectionError:
-            # As for the child's own tick: rebuilt after the reconnect.
+        except ConnectionError as exc:
+            # As for the child's own tick (tick): rebuilt after the
+            # reconnect, and recorded with the stall the tick found.
+            log.warning("autoplay farm stalled %d min and lost its "
+                        "connection (%s); rebuilding it after the reconnect",
+                        minutes, exc or "closed")
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder("autoplay-disconnect",
+                         f"{self.phase}: {self.child.name}: "
+                         f"farm stalled {minutes} min on {where}")
             self.child = None
             self._stall_child = self._stall_mark = None
             raise
