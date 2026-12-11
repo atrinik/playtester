@@ -5580,9 +5580,9 @@ class NavigateThenTask(BotTask):
     # unless her spell can hurt none of them (outclassed_in).
     OUTCLASSED_PACK = 3
     # A passer-by this close that blocks her way, or pesters her, is fought
-    # (_passers_by): the gap the walk's defence closes to fight. Not with
-    # anything else, a passer-by or not, within PASSER_CLEAR (the reach of
-    # her pack pull): that comes first.
+    # (_passers_by): the gap the walk's defence closes to fight. One in her
+    # way is not while anything else, not a passer-by, is within
+    # PASSER_CLEAR (the reach of her pack pull): that comes first.
     PASSER_REACH = 4
     PASSER_CLEAR = 6
     # A cornered pack split that holds (nothing beside her, nothing hitting
@@ -5768,19 +5768,18 @@ class NavigateThenTask(BotTask):
         # Whether the last tick was under contact after a farm retreat's
         # seam step (_seam_retreat_contact): it holds while contact lasts.
         self._seam_contact = False
-        # Passers-by (_passers_by): the last one found blocking her
-        # (recorded once), the one pestering her (PasserPest) and her
-        # fight while she is committed to it, and until when the farm
-        # circuit's escape from a failed route keeps them off.
+        # Passers-by (_passers_by): the one she fights (blocking her way,
+        # or pestering her: PasserPest), her fight while she is committed
+        # to it, and until when the farm circuit's escape from a failed
+        # route keeps them off.
         self._passer_blocker_id = 0
         self._passer_pest = PasserPest()
-        self._passer_pest_id = 0
         self._passers_off_until = 0.0
 
     async def start(self, client: AtrinikClient) -> None:
         await super().start(client)
         # A new walk starts no escape, lead-away or stand of an earlier one.
-        self._passer_blocker_id = self._passer_pest_id = 0
+        self._passer_blocker_id = 0
         self._passer_pest = PasserPest()
         self._escaping = False
         self._lead = None
@@ -6517,13 +6516,14 @@ class NavigateThenTask(BotTask):
 
         A passer-by is outclassed (_outclassed_ids) and not one she is here
         for: on a farm walk's own map, its farm's (FarmTask.hunts); on any
-        other map, and on any other walk, she is here for none. With
-        nothing else within PASSER_CLEAR, she fights one within
-        PASSER_REACH that blocks her way (_blocking_passer), or whose hits
+        other map, and on any other walk, she is here for none. She fights
+        one within PASSER_REACH that blocks her way (_blocking_passer;
+        not while anything else is within PASSER_CLEAR), or whose hits
         alone have held her where she stands for PASSER_PEST_SECONDS
-        (PasserPest; her fight while she is committed to it). A walk with
-        no route (its navigation failed), or just after the farm circuit's
-        escape from a failed route (_passers_off_until), has none.
+        (PasserPest); either stays her fight while she is committed to it
+        and it is in reach. A walk with no route (its navigation failed),
+        or just after the farm circuit's escape from a failed route
+        (_passers_off_until), has none.
         """
         if (not outclassed or
                 self.navigation.status == TaskStatus.FAILED or
@@ -6538,35 +6538,37 @@ class NavigateThenTask(BotTask):
                           farm and self.task.hunts(
                               client, entry[1], entry[2], entry[3]))]
         ids = {entry[3].target_id for entry in candidates}
-        if not ids or any(entry[0] <= self.PASSER_CLEAR and
-                          entry[3].target_id not in ids for entry in threats):
-            self._passer_pest.since = None
-            return ids, None
         near = [entry for entry in candidates
                 if entry[0] <= self.PASSER_REACH]
-        blocker = next((entry for entry in near
-                        if committed_id and
-                        entry[3].target_id == committed_id ==
-                        self._passer_pest_id), None)
-        if blocker is None:
-            blocker = self._blocking_passer(client, near)
-            if (blocker is not None and
-                    blocker[3].target_id != self._passer_blocker_id):
-                self._passer_blocker_id = blocker[3].target_id
+        blocker = None
+        if ids and not any(entry[0] <= self.PASSER_CLEAR and
+                           entry[3].target_id not in ids for entry in threats):
+            # The one she fights stays her fight while she is committed to
+            # it and it is in reach; else one blocking her way.
+            blocker = next((entry for entry in near
+                            if committed_id and
+                            entry[3].target_id == committed_id ==
+                            self._passer_blocker_id), None)
+            found = blocker is None and self._blocking_passer(client, near)
+            if found:
+                blocker = found
                 recorder = getattr(client, "record_action", None)
-                if recorder is not None:
+                if (recorder is not None and
+                        found[3].target_id != self._passer_blocker_id):
                     recorder("navigation-passer-in-way",
                              f"target={blocker[3].target_id}")
         if blocker is None:
+            # Hits from passers-by alone (no other attacker): the pest
+            # count needs nothing else away.
             blocker = self._passer_pest.due(client, near, ids)
             if blocker is not None:
-                self._passer_pest_id = blocker[3].target_id
                 recorder = getattr(client, "record_action", None)
                 if recorder is not None:
                     recorder("navigation-passer-pest",
                              f"target={blocker[3].target_id}")
         if blocker is not None:
             self._passer_pest.since = None
+            self._passer_blocker_id = blocker[3].target_id
             ids.discard(blocker[3].target_id)
         return ids, blocker
 
@@ -6574,28 +6576,40 @@ class NavigateThenTask(BotTask):
         """The passer-by among ``near`` that blocks her way, or None.
 
         Only once her own plan has found no way on (NavigateTask's
-        _no_route_since, from _click_path): the way is then judged as that
-        plan judges it, round its learned blocks, halos and live occupants
-        (_movement_blockers), but with these passers-by's squares open. If
-        that opens a way, the first of them along it blocks her."""
+        _no_route_since, from _click_path), and judged as that plan judges
+        it: round its learned blocks and halos and the live occupants in
+        view now (its goal, an NPC's square say, left open). If no way goes
+        round them but one opens with these passers-by's squares open, the
+        first of them along it blocks her."""
         navigation = self.navigation
         goal = self._way_out(client) if navigation._no_route_since else None
         if goal is None or not near:
             return None
         m = client.state.map
         cx, cy = m.width // 2, m.height // 2
-        squares = {entry[3].target_id: (m.world_x + entry[1] - cx,
-                                        m.world_y + entry[2] - cy)
+
+        def square(view_x, view_y):
+            return m.world_x + view_x - cx, m.world_y + view_y - cy
+
+        squares = {entry[3].target_id: square(entry[1], entry[2])
                    for entry in near}
+        occupied = {square(x, y) for x, y, obj in m.targets()
+                    if obj.target_id and not navigation._passable(client, obj)}
         blocked = (navigation._runtime_blocked | navigation._threat_blocked |
-                   navigation._temporary_blocked) - set(squares.values())
-        try:
-            path = navigation.graph.local_path(
-                m.path, (m.world_x, m.world_y), goal,
-                allow_locked=navigation._allow_locked(client),
-                excluded=blocked)
-        except (AttributeError, ValueError):
+                   occupied) - {goal, (m.world_x, m.world_y)}
+
+        def path_to(excluded):
+            try:
+                return navigation.graph.local_path(
+                    m.path, (m.world_x, m.world_y), goal,
+                    allow_locked=navigation._allow_locked(client),
+                    excluded=excluded)
+            except (AttributeError, ValueError):
+                return []
+
+        if path_to(blocked):
             return None
+        path = path_to(blocked - set(squares.values()))
         order = {square: index for index, square in enumerate(path)}
         return min((entry for entry in near
                     if squares[entry[3].target_id] in order),

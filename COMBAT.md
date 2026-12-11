@@ -3090,12 +3090,14 @@ and on the objective's own map.
   cornered probe steps from them too, though it fights only the pack.
 - **One that blocks her way is fought**, judged by her own movement, not
   a second search: on the farm, her patrol step goes round passers-by
-  where a way goes round them, else steps on, and a step that does not
-  land on a passer-by's square makes it the one in her way
-  (`passer-in-way`); on a walk, once her own plan finds no way on
-  (NavigateTask's `_no_route_since`), the first passer-by within
-  `PASSER_REACH` (4, the gap the walk closes to fight) along the way her
-  plan would have with their squares open is in her way
+  where a way goes round them, else steps on into them, and such a step
+  that does not land on a passer-by's square makes it the one in her way
+  (`passer-in-way`; one that steps into a step going round them is an
+  ordinary failed step); on a walk, once her own plan finds no way on
+  (NavigateTask's `_no_route_since`), and no way goes round the live
+  occupants in view now (her goal square, an NPC's say, left open), the
+  first passer-by within `PASSER_REACH` (4, the gap the walk closes to
+  fight) along the way that opens with their squares open is in her way
   (`navigation-passer-in-way`, `_blocking_passer`). Hit or not, held
   fire or not.
 - **One that pesters her is fought** (owner decision). After
@@ -3103,17 +3105,19 @@ and on the objective's own map.
   alone hit or missed her (`PasserPest`; a step, a 10 s gap or a fight
   of hers starts it again), the nearest of the named kind is fought
   (`passer-pest`, `navigation-passer-pest`), ending the contact that held
-  her rests and the circuit's errands.
+  the circuit's errands. Their hits keep no rest from her on the farm
+  (pull rest, training rest): she stands, so the count can run.
 - **With her weapon when her spell cannot hurt it** (`cone_useless`) and
   she wields one: the ordinary melee rules for that engagement only
   (`FarmTask.engage_blocker`, `passer-weapon`, the `no_shot_melee` switch
   a target with no shot gets). The spells-only rule stands for the rest.
   It stays her fight while she is engaged with it, across the walk's
   hand-over, out of league or not, within `CASTER_MAX_RANGE` on the farm
-  and `PASSER_REACH` on a walk.
-- **Something else first.** A walk fights no passer-by while anything
-  else (not a passer-by) is within `PASSER_CLEAR` (6, her pack pull's
-  reach); her targets are fought however far below her.
+  and, with nothing else within `PASSER_CLEAR`, `PASSER_REACH` on a walk.
+- **Something else first.** A walk fights no passer-by in her way while
+  anything else (not a passer-by) is within `PASSER_CLEAR` (6, her pack
+  pull's reach), and none while she is hit by anything else; her targets
+  are fought however far below her.
 - **Nothing under way, no passers-by.** A walk whose navigation failed,
   the farm circuit's escape from a failed route (and the walk's own
   defence for `ROUTE_FAILURE_ESCAPE_GAP_SECONDS` after it,
@@ -3124,11 +3128,12 @@ Accepted limits: on the farm her way is her patrol only, so a passer-by
 between her and a target she is engaged with is not judged; a walk's
 passer-by blocking her way farther than `PASSER_REACH` off is left as any
 creature that far, and one with something else within `PASSER_CLEAR` (a
-bat over water beside her) waits on it; whether her spell can hurt a
+bat over water beside her) waits on it, unless its hits make it a pest;
+whether her spell can hurt a
 creature is known only for cone elements and cone casts; a cone at her
 target still burns a passer-by inside it (a pack cast wakes none, as for
-any bystander); a passer-by's hits hold her rests and errands for up to a
-minute; safety still counts a passed pack, so three golems near her set
+any bystander); a passer-by's hits hold the circuit's errands for up to
+a minute; safety still counts a passed pack, so three golems near her set
 the farm's flee line to 94% (`pack_flee`) and a hit among them still
 sends her into the low-health retreat; and her own target counts toward
 `OUTCLASSED_PACK`, so Torathog and the two stone giant captains beside

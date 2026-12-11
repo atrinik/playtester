@@ -4273,9 +4273,11 @@ class FarmTask(BotTask):
         # passer-by (passers_by).
         self.outclassed_ids: Callable[..., set[int]] | None = None
         # The passer-by she fights (in her way, or pestering her): her
-        # fight while she is engaged with it (passers_by).
+        # fight while she is engaged with it (passers_by); and whether her
+        # last patrol step went on into passers-by, no way going round them.
         self._passer_blocker_id = 0
         self._passer_pest = PasserPest()
+        self._patrol_step_through = False
 
     def _looter_view(name: str):  # noqa: N805 - class-body helper
         def get(self):
@@ -11136,11 +11138,15 @@ class FarmTask(BotTask):
             await client.set_combat(False)
             self.complete()
             return
+        # Hits from passers-by alone keep no rest from her: she stands, and
+        # if they go on for PASSER_PEST_SECONDS she fights one (passers_by).
+        hit = recent_hostile_contact(client) and not passer_contact(
+            client, safety_threats, passers, 5.0)
         quiet = (engaged is None and
                  (nearest_threat is None or nearest_threat[0] > 2) and
                  not any(active_threat(entry) for entry in threats
                          if entry[3].target_id not in pulled_aside_ids) and
-                 not recent_hostile_contact(client))
+                 not hit)
         if not quiet:
             # A dry caster's rest-stall clock counts quiet rest time only.
             self._dry_rest_sp = None
@@ -11177,7 +11183,7 @@ class FarmTask(BotTask):
                 (nearest_threat is None or nearest_threat[0] > 2) and
                 not any(active_threat(entry) for entry in threats
                         if entry[3].target_id not in pulled_aside_ids) and
-                not recent_hostile_contact(client)):
+                not hit):
             if self.pull_rest_due(client):
                 # A kill cost much of her health (or the spot's kills do):
                 # rest to near full before the next pull, combat off.
@@ -11427,13 +11433,15 @@ class FarmTask(BotTask):
                     self._patrol_step_attempt)
                 if position == (path, to_x, to_y):
                     self._patrol_step_attempt = None
-                elif (position == (path, from_x, from_y) and
+                elif (self._patrol_step_through and
+                      position == (path, from_x, from_y) and
                       path == client.state.map.path and
                       (to_x, to_y) in passer_squares and
                       now - sent_at >= movement_ack_timeout(client)):
-                    # A passer-by on the square she stepped to, with no way
-                    # round it (her step went round passers-by where it
-                    # could): it blocks her way, and she fights it.
+                    # A passer-by on the square her step went on to, no way
+                    # going round passers-by: it blocks her way, and she
+                    # fights it. (One that stepped into a step going round
+                    # them is an ordinary failed step.)
                     self._patrol_step_attempt = None
                     _, x, y, obj = passer_squares[(to_x, to_y)]
                     recorder = getattr(client, "record_action", None)
@@ -11480,11 +11488,14 @@ class FarmTask(BotTask):
                            self.pull_avoidance.get((world_x, world_y), set()))
                 # Round passers-by where a way goes round them; else on into
                 # one, which then blocks her way (above).
-                direction = ((passer_squares and self.patrol_step_direction(
+                direction = (self.patrol_step_direction(
                     here, (world_x, world_y), learned,
-                    held=frozenset(passer_squares))) or
-                    self.patrol_step_direction(
-                        here, (world_x, world_y), learned))
+                    held=frozenset(passer_squares))
+                    if passer_squares else 0)
+                self._patrol_step_through = bool(passer_squares and
+                                                 not direction)
+                direction = direction or self.patrol_step_direction(
+                    here, (world_x, world_y), learned)
                 if direction:
                     self.note_storm_plan(client, (world_x, world_y))
                     await client.clear_actions()
