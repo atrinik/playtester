@@ -1569,7 +1569,8 @@ not block her either.
   break state is in memory only. Its `cure-unfunded` alert is a warning.
   Live, on 2026-11-23, no town service was strictly reachable from
   `hemlock_cave_0102`: from the farm she could never sell, bank or
-  restock heals.
+  restock heals. Her other farms go home for such a trip too, through
+  autoplay's errand trip home ([ROUTING.md](docs/ROUTING.md) 1.13).
 - **Until she can pay.** Affordability is read live on every tick: as
   soon as the coins she carries, or they and her known bank balance, pay
   for the cure, farming is unsafe again,

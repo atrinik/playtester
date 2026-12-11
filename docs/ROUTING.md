@@ -714,6 +714,74 @@ caps its new strict plans per call; `graph_route_open` in
 `_wait_for_exclusions` (cooperative only in `graph_route_open_async`);
 and the farm choice's reach checks.
 
+### 1.13 Strict errands from a farm (2026-12-11)
+
+https://github.com/atrinik/playtester/issues/181. Live on 2026-12-10 and
+11, level-54 Sera's bank deposit, junk sale, identify and apartment
+storage trips were refused about 700 times. Every refusal came from a
+farm spot (the Burnt Forest, `world_17_74` to `world_19_73`, and the
+Underground City); strict trips that started in town planned normally.
+From those spots no strictly safe route reaches any town service. They
+sit inside a ring of strict hazards: the Eld Woods and Burnt Forest
+treant and bear packs, the ranged Hemlock Cave and Vielumin Ruins,
+Dragons Island, and the orcs at the Underground City entrance
+(`world_5_65`, where a pack of `PACK_TRIVIAL_MAX` or more counts at any
+level). Every town service reaches every other strictly at her level,
+even while depleted. Learned costs were off, and no learned danger lay
+near town. She retried each trip every 120 s from the same map: about
+40 whole-world searches an hour. The owner chose a trip home and
+level-scoped ranged hazards. A fewest-hazard fallback was rejected,
+because it can cross Dragons Island maps.
+
+- **Errand trip home.** Autoplay's circuit (`errands_from_home`) asks
+  to go home (`request_errand_home`, recorded as `errand-home`) when a
+  strict town trip is refused off her savebed's map. Only trips with a
+  short retry of their own count: the bank deposit, junk sale, identify
+  fetch and identify-all, apartment storage, and the cursed-gear fetch
+  and curse removal. Autoplay hands the circuit over as it does for
+  recovery: discretionary trips are dropped, and essential trips and a
+  farm fight finish first, for at most `HANDOVER_SECONDS`. She walks
+  home the farm's way (`farm_home_walk`: defended, not strict, with the
+  level-18 hazard fallback), planned on the worker as any trip is
+  (1.12). On arrival (`errand-home-arrived`), autoplay clears the retries
+  that strict refusals set (`clear_strict_backoffs`). A longer backoff,
+  such as a full chest's, is kept. The next circuit starts at her
+  savebed, and its first maintenance ticks run those trips from there,
+  where strict routes exist, before she walks out. She takes at most
+  one trip home every `ERRAND_HOME_SECONDS` (30 min). After
+  `ERRAND_HOME_FRUITLESS` (2) trips in a row with no town errand
+  completed since the trip before, she goes home for none for
+  `ERRAND_HOME_GIVE_UP_SECONDS` (6 h, `errand-home-given-up`) and farms
+  on. The cure-funding farm keeps its own break home
+  ([COMBAT.md](../COMBAT.md)). A circuit started by hand never asks.
+  The state is in memory only.
+- **Back-off.** A refused strict trip no longer retries every 120 s.
+  Each refusal in a row of the same errand from the same map doubles
+  the wait, from `STRICT_ROUTE_RETRY_SECONDS` (120 s) up to
+  `STRICT_ROUTE_RETRY_MAX_SECONDS` (1 h). Refusals more than
+  `STRICT_REFUSAL_STREAK_SECONDS` (2 h) apart start over
+  (`FarmCircuitTask.strict_retry_seconds`). Another map or errand counts
+  on its own. A successor circuit inherits which retries a strict
+  refusal set (`STRICT_RETRY_PREFIX` in `backoffs`), so a trip home, or
+  the cure-funding farm's break home, clears them however far they had
+  backed off.
+- **Ranged hazards follow her level.** A strict trip used to count
+  every ranged or caster map at any level. Now, from level 18
+  (`RANGED_HAZARD_LEVEL`) and while she is not depleted
+  (`pack_fragile`), a ranged spawn at most a third of her level does not
+  count (`PACK_TRIVIAL_LEVEL_FRACTION`, as for packs, unchanged). One
+  with no authored level, or a rerolled one, always counts
+  (`_strict_ranged_hazard_maps`). Below level 18, where her ordinary
+  trips avoid every ranged map, and while she is depleted, every one
+  counts. In content v1.14.0 this frees 14 maps at level 54, among them
+  the level-5 to level-7 lost souls and rock thrower by Brynknot
+  (`world_9_78`, `world_4_67`, `world_3_69`). Hemlock Cave (levels 27 to
+  41) and the Vielumin Ruins (44 to 48) stay walls.
+- **The draft names the map.** In the `routing:strict-unroutable`
+  draft, the item for an errand and destination lists the maps she was
+  refused from that day: at most `STRICT_SOURCES` (5), newest last, and
+  never a player's own map.
+
 ## 2. The 2026-11-14 incident
 
 From the live decision log and post-mortems (all times UTC, all on the way
@@ -1226,7 +1294,8 @@ ties. That matches "always choose the safest available route".
 
 `strict_safety` stays an exclusion, not a huge cost, and is framed as the
 strict form of the trip budget: a per-map budget. Its avoided set is today's
-(ranged at any level, over-level, pack, `KNOWN_LETHAL_TRANSIT`, learned),
+(ranged at any level, over-level, pack, `KNOWN_LETHAL_TRANSIT`, learned;
+since 2026-12-11 ranged maps follow her level as packs do, 1.13),
 with "learned" redefined as every map whose learned danger is at least
 `STRICT_LEARNED_AVOID_SECONDS` (900 s, half a death). So learned danger is
 part of "above avoid", as it is today in `_plan_strict`. Building it as an

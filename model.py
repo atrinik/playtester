@@ -394,6 +394,16 @@ class GameState:
     cure_funding_farm_errand_at: float = 0.0
     cure_funding_farm_home_fruitless: int = 0
     cure_funding_farm_home_given_up: bool = False
+    # In memory only: strict town trips refused in a row from one map
+    # ("map|errand": [refusals, wall-clock time of the last];
+    # FarmCircuitTask.strict_retry_seconds), and the farm's errand trips
+    # home (navigation.request_errand_home): when the last began, trips in
+    # a row with no town errand completed since the trip before, and the
+    # wall-clock time before which she goes home for none.
+    strict_refusals: dict = field(default_factory=dict)
+    errand_home_at: float = 0.0
+    errand_home_fruitless: int = 0
+    errand_home_given_up_until: float = 0.0
     # Gandyld's mana-crystal errands ("start", "recovery", "upgrade"), each
     # with the wall-clock time before which autoplay does not start it again
     # (after a failure, or a recent death on its route), kept across

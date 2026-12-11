@@ -22,7 +22,8 @@ Friction producers (owner request, 2026-12-07) report her own trouble to
   storage, identify) found no route to the same authored map
   ``STRICT_REPEATS`` times in a UTC day. One aggregate ``bug`` draft lists
   every map and errand (owner decision, 2026-12-11; the per-map drafts of
-  before are merged into it, client.AtrinikClient.merge_strict_drafts).
+  before are merged into it, client.AtrinikClient.merge_strict_drafts),
+  each with the maps she was refused from that day.
 - **Unanswered heal casts**: ``HEAL_REPEATS`` heals in a UTC day got no
   answer from the server and were sent again. One ``bug`` draft.
 """
@@ -33,7 +34,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any, Collection, Iterable
+from typing import Any, Collection, Iterable, Sequence
 
 from . import constants as c
 from . import feedback
@@ -315,7 +316,10 @@ STRICT_SUBJECT = "routing:strict-unroutable"
 STRICT_LEGACY_PREFIX = feedback.STRICT_LEGACY_PREFIX
 STRICT_CLAIM = "a strict-safety errand finds no route to its destination"
 STRICT_REPEATS = 10
+# The maps an item names that the errand was refused from (the newest).
+STRICT_SOURCES = 5
 _STRICT_DESTINATION = re.compile(r"no route to (/\S+) avoiding every known hazard")
+_STRICT_SOURCE = re.compile(r"no component route from (/\S+)")
 _STRICT_DAY = re.compile(r"^(\d{4}-\d{2}-\d{2}): ")
 
 
@@ -325,16 +329,28 @@ def strict_destination(error: str) -> str | None:
     return public_map(match.group(1)) if match else None
 
 
+def strict_source(error: str) -> str | None:
+    """The authored map a strict trip's no-route error planned from."""
+    match = _STRICT_SOURCE.search(str(error or ""))
+    return public_map(match.group(1)) if match else None
+
+
 def strict_unroutable(errand: str, destination: str, failures: int, *,
-                      stats: dict[str, Any], at: float) -> Finding | None:
+                      stats: dict[str, Any], at: float,
+                      sources: Sequence[str] = ()) -> Finding | None:
     """A strict-safety errand that found no route to ``destination``
     ``failures`` times today, once that is ``STRICT_REPEATS`` or more: an
     occurrence of the one aggregate draft, whose items list every map and
-    errand (keyed map and errand, each with the last day it happened)."""
+    errand (keyed map and errand, each with the last day it happened and
+    the authored ``sources`` it failed from that day, newest last)."""
     where = public_map(destination)
     if where is None or failures < STRICT_REPEATS or not errand:
         return None
     day = utc_day(at)
+    named = [source for source in map(public_map, sources) if source][-STRICT_SOURCES:]
+    origins: list[Any] = []
+    for index, source in enumerate(named):
+        origins.extend(((" from " if not index else ", "), name(source)))
     return Finding(
         kind="bug", repo="atrinik/playtester", subject=STRICT_SUBJECT,
         claim=STRICT_CLAIM,
@@ -347,15 +363,16 @@ def strict_unroutable(errand: str, destination: str, failures: int, *,
                 "destination, so they never ran: money stays unbanked, junk "
                 "unsold, loot unstored."),
             "where": prose("The playtester's hazard sets (navigation.py ",
-                           name("_plan_strict"), "); the destinations are listed "
-                           "under What she saw."),
+                           name("_plan_strict"), "); the destinations, and the "
+                           "maps she was refused from, are listed under What "
+                           "she saw."),
             "versions": versions(),
             # No count in the line: a day keeps one line an errand and map
             # however often the draft is updated (feedback.merge_evidence).
             "tried": [prose(f"{day}: ", name(errand), " found no route to ", name(where),
                             f" {STRICT_REPEATS} or more times.")],
             "items": [{"key": f"{where}|{errand}",
-                       "text": prose(name(errand), " to ", name(where),
+                       "text": prose(name(errand), " to ", name(where), *origins,
                                      f": no route {STRICT_REPEATS} or more times a day; "
                                      f"last {day}.")}],
             "expected": prose(
