@@ -8139,13 +8139,15 @@ class NavigateThenTask(BotTask):
             await client.clear_actions()
             navigation._issued_goal = None
             navigation._issued_click = None
-        # The hold is no stall (as NavigateTask._replan's wait for a plan).
-        navigation._last_progress = time.monotonic()
 
     def _settle_recall_first(self) -> None:
         """No recall first any more: the trip walks from wherever she now
-        stands. A comparison still under way is dropped, and whatever plan
-        or step the trip had is dropped too, so it plans from here."""
+        stands. A comparison still under way is dropped. After a hold, her
+        progress counts from now (the hold was no stall, as NavigateTask's
+        own wait for a plan). After a recall (landed, refused or never
+        landed), whatever plan, route or step the trip had is dropped too,
+        so it plans from where she now stands; after a comparison or a
+        wait for the rod, its plan and route from here are kept."""
         if self._recall_first_plans is not None:
             self._recall_first_plans.forget("recall-first")
         stage = self._recall_first_stage

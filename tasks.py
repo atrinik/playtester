@@ -10386,9 +10386,11 @@ class FarmTask(BotTask):
 
         "busy" while it is readied, fired, answered or in flight: the
         caller holds her where she is (recall_pending_step first).
-        "home" once it has landed her at her savebed (recorded as its
-        action, recall-home or errand-recall). "walk" once none is under
-        way any more, recorded as that action's RECALL_RECORDS drop:
+        "home" once she is at her savebed: landed by it (recorded as its
+        action, recall-home or errand-recall), or home by a death or before
+        it built (recorded as its drop: no trip by recall). "walk" once
+        none is under way any more, recorded as that action's
+        RECALL_RECORDS drop:
         refused or unanswered (_drop_recall), not landed within
         RECALL_IN_FLIGHT_SECONDS of building (fizzled: the server tells
         the force, not her) or within RECALL_HOME_TIMEOUT_SECONDS in all.
