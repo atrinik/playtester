@@ -945,6 +945,24 @@ chausses, which have AC), plain gloves, and every light source
 (`arch/items/armour/...`, `arch/items/light/...`). Artifacts can add base
 stats to such an item; then "+N" works again.
 
+**From Classic v5.128.0** (https://github.com/atrinik/classic/pull/673,
+an accepted balance change for https://github.com/atrinik/classic/issues/672)
+every worn armour piece (body armour, shield, helmet, legwear, cloak,
+boots, gloves, bracers and girdle) adds its "+N" to AC even with no base
+AC, players and monsters alike, so the cape's "+2" is AC 2 and a curse
+lowers it. Block, absorb, WC and damage keep the rows above. A light's
+"+N" raises the strength it glows with when lit: its authored `last_sp`
+plus N, at most 13, and a curse dims it to no less than 1; a darkness
+source keeps its strength (`types/light_apply.c`
+`light_apply_lit_glow`). A light still adds no stats. The playtester
+follows this rule only once her live server says so: after each login
+she asks the ordinary `/version` ("This is Atrinik vX.Y.Z") and keeps
+the release on her state (`server_release` on `/api/state`, the
+`server_release_info` metric). An unknown or unparsed release, or a
+development build (v5.1.0), keeps the old rule. Issue versions and
+recurrence still use the lock (`feedback_producers.versions`; owner
+decision, 2026-12-11).
+
 The examine text shows base `(wc+N)(dam+N)(ac+N)(block+N)(absorb+N%)`
 values (`item.c:1003-1011`, `item.c:1102-1107`), **without** the magic,
 while the name shows the "+N" separately. A `forged silksteel ball and

@@ -245,6 +245,8 @@ Gauges, read from live state on each scrape:
   the spot autoplay farms (its usable pick, not always the first-ranked);
 - `task_info{task}` and `phase_info{phase}`: 1 for the running top-level task
   type and autoplay phase;
+- `server_release_info{release}`: 1 for the live server's release, once her
+  `/version` after login has answered (it decides her "+N" gear rule);
 - `operator_stopped`: 1 while the owner's dashboard Stop holds her idle (set
   by Stop, or at startup by a persisted Stop; any task the dashboard starts
   ends it), 0 otherwise, including when a task failed or ended on its own.

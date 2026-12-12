@@ -50,7 +50,7 @@ from . import route_variety
 from . import storage
 from . import unlocks
 from .equipment import (ENCUMBRANCE_START, WEIGHT_UNWORN, abandon_gear_examine,
-                        freed_sale_value, gear_style)
+                        freed_sale_value, gear_style, live_plus_n_effect)
 from .observations import WHITE as WHITE_NAME, is_player, plain
 from .route_blocks import NO_WALLS, OwnerWalls
 from .route_costs import drain
@@ -14219,7 +14219,7 @@ class FarmCircuitTask(BotTask):
         if (self._swap_build or self._bag_fetch_due(client) or
                 self._restow_pickup_due(client)):
             return True
-        policy = InventoryPolicy()
+        policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         items = self._storable_items(client, keep_unknown=self._keep_unknown(client))
         if items and self._restowing_here(client):
             # A load from the upgrade pile goes in at once.
@@ -14988,7 +14988,8 @@ class FarmCircuitTask(BotTask):
 
     def _inventory_signature(self, client: AtrinikClient) -> tuple:
         """What the storage and sale choices depend on: her items, worn
-        gear, stats, wand charges, index and build."""
+        gear, stats, wand charges, index, build and her live server's "+N"
+        rule (learned from "/version" after login)."""
         state = client.state
         stats = state.stats
         return (
@@ -15004,7 +15005,7 @@ class FarmCircuitTask(BotTask):
             tuple(sorted(wand_charges(client).items())),
             len(storage.stored(state)), id(getattr(state, "apartment_storage", None)),
             self.combat_skill, self.combat_spell, self._build_name,
-            len(self._storage_refused))
+            len(self._storage_refused), live_plus_n_effect(client))
 
     def _cached(self, client: AtrinikClient, key: tuple, compute: Callable[[], Any]) -> Any:
         """One computation per inventory state: the storage and sale
@@ -15122,7 +15123,7 @@ class FarmCircuitTask(BotTask):
         key ring and a needed bag of holding, other wands and rods, ammo
         her build does not shoot, valuables and (unless ``keep_unknown``)
         unknown items. What is sold instead (_identified_junk) stays."""
-        policy = InventoryPolicy()
+        policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         state = client.state
         build = self._build(client)
         active = storage.set_tags(self._owned_sets(client, builds=(build,)))
@@ -15287,7 +15288,7 @@ class FarmCircuitTask(BotTask):
         state = client.state
         if not storage.bag_wanted(state, carried=True):
             return None
-        policy = InventoryPolicy()
+        policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         build = self._build(client)
         for_sale = self._valuable_sale_tags(client)
         return next((item for item in state.inventory
@@ -15953,7 +15954,7 @@ class FarmCircuitTask(BotTask):
         """What to take from the chest: identified sellable junk and
         consumables she never uses (tasks.dead_weight_consumables), and the
         unidentified stock too once identify-all is affordable."""
-        policy = InventoryPolicy()
+        policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         identify = (BuyShopUpgradeTask.wallet_value(client) >=
                     self.MASS_IDENTIFY_COST + 1_000)
         return lambda item: (
@@ -15993,12 +15994,14 @@ class FarmCircuitTask(BotTask):
                  len(task.task.retrieved))
 
     @staticmethod
-    def _junk_policy(tags=(), *, sell_tags=(), keep_tags=()) -> JunkPolicy:
+    def _junk_policy(tags=(), *, sell_tags=(), keep_tags=(),
+                     plus_n_effect: bool = False) -> JunkPolicy:
         return JunkPolicy((
             r"^paper ",
             r"^(?:iron|bronze|steel|wooden|spruce|soft leather) .*(?:sword|axe|mace|club|spear|bow|shield|armour|skirt|sandals|boots|gloves|helmet)$",
         ), tags=frozenset(tags), sell_identified_junk=True,
-            sell_tags=frozenset(sell_tags), keep_tags=frozenset(keep_tags))
+            sell_tags=frozenset(sell_tags), keep_tags=frozenset(keep_tags),
+            plus_n_effect=plus_n_effect)
 
     def _sale_policy(self, client: AtrinikClient) -> JunkPolicy:
         """The junk sale's policy: spare gear no build of hers would use
@@ -16008,11 +16011,12 @@ class FarmCircuitTask(BotTask):
         what she does not use goes home for later use or is sold), so it
         joins sell_tags, which JunkPolicy sells although preserve() keeps."""
         surplus = self._surplus_equipment(client)
-        policy = InventoryPolicy()
+        policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         valuable = {item.tag for item in surplus if policy.preserve(item)}
         return self._junk_policy((item.tag for item in surplus),
                                  sell_tags=self._sell_tags(client) | valuable,
-                                 keep_tags=self._best_tags(client))
+                                 keep_tags=self._best_tags(client),
+                                 plus_n_effect=policy.plus_n_effect)
 
     def _stored_gear(self, client: AtrinikClient) -> list[Item]:
         """Stand-ins for the gear her chest holds, as her index knows it
@@ -16074,7 +16078,7 @@ class FarmCircuitTask(BotTask):
         sold), gear above her level (kept for later), cursed gear, named
         pieces (a capital letter or a possessive), rarities
         (SURPLUS_KEEP_WORDS) and anything a quest asks for never do."""
-        policy = InventoryPolicy()
+        policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         scorers = []
         # Her current build's style always counts (a fresh archer's bow).
         styles = dict.fromkeys([*self._fieldable_styles(client),

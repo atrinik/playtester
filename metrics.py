@@ -251,6 +251,9 @@ class BotMetrics:
             "objective")
         self.task_info = gauge("task_info", "1 for the running top-level task type.", "task")
         self.phase_info = gauge("phase_info", "1 for the current autoplay phase.", "phase")
+        self.server_release_info = gauge(
+            "server_release_info",
+            "1 for the live server's release, from her \"/version\".", "release")
         # Owner-triggered operator help (operator_assist.py): from the first
         # completed run on, her progress is not all earned in play.
         self.operator_assisted = gauge(
@@ -596,6 +599,7 @@ class BotMetrics:
         for family in (self.connected, self.level, self.experience, self.skill_level,
                        self.skill_experience, self.money_carried, self.money_banked,
                        self.depletion, self.predicted_xp, self.task_info, self.phase_info,
+                       self.server_release_info,
                        self.operator_assisted, self.operator_assist_copper,
                        self.operator_assist_last, self.operator_assist_running,
                        self.operator_stopped,
@@ -624,6 +628,9 @@ class BotMetrics:
             self.money_banked.set(base, banked)
         if getattr(state, "depletion_points_known", False):
             self.depletion.set(base, int(state.depletion_points or 0))
+        release = getattr(state, "server_release", None)
+        if release is not None:
+            self.server_release_info.set((*base, "{}.{}.{}".format(*release)), 1)
         if predicted_xp is not None:
             self.predicted_xp.set((*base, clean_label(predicted_xp[0])), predicted_xp[1])
         if operator_assist is not None:

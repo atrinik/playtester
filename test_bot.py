@@ -259,6 +259,7 @@ class ProtocolTests(unittest.TestCase):
                 return None
 
             client.request_quests = request_quests
+            client.request_server_release = request_quests
             client.load_character_memory = lambda _name: None
             player = Packet(0).u32(7).u32(0).u32(0).string("Sera")
             await client._handle_player(
@@ -275,6 +276,84 @@ class ProtocolTests(unittest.TestCase):
 
             self.assertTrue(client.state.inventory_replay_complete)
             self.assertEqual(client.state.inventory, [])
+
+        asyncio.run(scenario())
+
+    def test_version_after_login_learns_the_live_server_release(self):
+        """Once a session after login she asks "/version"; only the game
+        channel's whole "This is Atrinik vX.Y.Z" line, while she awaits it,
+        sets her state (server main.c version())."""
+        from unittest.mock import AsyncMock
+
+        from .equipment import live_plus_n_effect
+        from .web_server import WebControlServer
+
+        async def scenario():
+            client = AtrinikClient(ClientConfig())
+            client.send = AsyncMock()
+            client.load_character_memory = lambda _name: None
+            recorded = []
+            client.record_action = lambda action, detail="", **_: recorded.append(
+                (action, detail))
+
+            def say(text, msg_type=c.CHAT_TYPE_GAME):
+                data = bytes((msg_type,)) + b"ffffff\0" + text.encode() + b"\0"
+                return client._handle_drawinfo(Cursor(data), data)
+
+            # Nothing asked: a game line naming a release is not hers.
+            await say("This is Atrinik v5.128.0")
+            self.assertIsNone(client.state.server_release)
+            self.assertTrue(client.server_release_settled())
+            player = Packet(0).u32(7).u32(0).u32(0).string("Sera")
+            await client._handle_player(Cursor(bytes(player.data)), bytes(player.data))
+            commands = [bytes(call.args[0].data) for call in client.send.call_args_list
+                        if call.args[0].packet_type == c.S_PLAYER_CMD]
+            self.assertEqual(commands, [b"/version\0"])
+            self.assertIn(("command", "/version"), recorded)
+            # Awaited: the "+N" producer holds; the old rule meanwhile.
+            self.assertFalse(client.server_release_settled())
+            self.assertFalse(live_plus_n_effect(client))
+            # Another player's chat, a partial line or a quoted one never count.
+            await say("This is Atrinik v9.0.0", c.CHAT_TYPE_CHAT)
+            await say("This is Atrinik v5.128")
+            await say("Sera says: This is Atrinik v9.0.0")
+            self.assertIsNone(client.state.server_release)
+            await say("This is Atrinik v5.128.0")
+            self.assertEqual(client.state.server_release, (5, 128, 0))
+            self.assertTrue(client.server_release_settled())
+            self.assertTrue(live_plus_n_effect(client))
+            self.assertIn(("server-release", "v5.128.0"), recorded)
+            # Answered: a later line changes nothing.
+            await say("This is Atrinik v5.127.0")
+            self.assertEqual(client.state.server_release, (5, 128, 0))
+            # A reconnect asks again and keeps the last answer until then.
+            await client._handle_player(Cursor(bytes(player.data)), bytes(player.data))
+            self.assertTrue(client.server_release_settled())
+            await say("This is Atrinik v5.127.0")
+            self.assertEqual(client.state.server_release, (5, 127, 0))
+            self.assertFalse(live_plus_n_effect(client))
+            # The dashboard shows it.
+            server = WebControlServer(client, TaskEngine(client), WorldGraph(),
+                                      "127.0.0.1", 0)
+            self.assertEqual(server.dashboard.snapshot({"server_release"})["server_release"],
+                             "5.127.0")
+            client.state.server_release = None
+            self.assertIsNone(server.dashboard.snapshot({"server_release"})["server_release"])
+
+        asyncio.run(scenario())
+
+    def test_an_unanswered_version_stops_holding_the_plus_n_producer(self):
+        from unittest.mock import AsyncMock
+
+        async def scenario():
+            client = AtrinikClient(ClientConfig())
+            client.send = AsyncMock()
+            await client.request_server_release()
+            self.assertFalse(client.server_release_settled())
+            client._server_release_wait_until = time.monotonic() - 1
+            # Given up: unknown, so her gear follows the old rule.
+            self.assertTrue(client.server_release_settled())
+            self.assertIsNone(client.state.server_release)
 
         asyncio.run(scenario())
 
@@ -6602,6 +6681,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         async def scenario():
             client = AtrinikClient(ClientConfig())
             client.request_quests = lambda: asyncio.sleep(0)
+            client.request_server_release = lambda: asyncio.sleep(0)
             client.load_character_memory = lambda _name: None
 
             async def feed(packet, handler=client._handle_item):
@@ -17811,6 +17891,35 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(
             [item.tag for item in (torch, book)
              if JunkPolicy((r"^steel ",)).junk(item)], [])
+
+    def test_from_the_fix_release_a_plus_n_light_is_no_junk(self):
+        """A light's "+N" brightens it on a live server with the new rule
+        (equipment.PLUS_N_EFFECT_RELEASE), so no type's "+N" is worthless."""
+        torch = Item(1, item_type=c.TYPE_LIGHT_APPLY, quality=80,
+                     flags=c.ITEM_MAGICAL, name="torch +1")
+        book = Item(4, item_type=c.TYPE_BOOK, quality=80, name="book of tales")
+        policy = InventoryPolicy(plus_n_effect=True)
+        self.assertFalse(policy.worthless_plus(torch))
+        self.assertFalse(policy.sellable_junk(torch))
+        self.assertTrue(policy.preserve(torch))
+        self.assertTrue(policy.sellable_junk(book))
+        self.assertEqual(
+            [item.tag for item in (torch, book)
+             if JunkPolicy(sell_identified_junk=True, plus_n_effect=True).junk(item)], [4])
+        # Her live release decides the circuit's junk, cure funding and caches.
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertTrue(circuit._junk_policy(plus_n_effect=True).plus_n_effect)
+        self.assertFalse(circuit._junk_policy().plus_n_effect)
+        client = self._depleted_client(100_000)
+        client.state.place_item(torch, 7)
+        before = circuit._inventory_signature(client)
+        self.assertTrue(circuit._cure_funding_wants(client)(torch))
+        client.state.server_release = (5, 127, 0)
+        self.assertTrue(circuit._cure_funding_wants(client)(torch))
+        self.assertEqual(circuit._inventory_signature(client), before)
+        client.state.server_release = (5, 128, 0)
+        self.assertFalse(circuit._cure_funding_wants(client)(torch))
+        self.assertNotEqual(circuit._inventory_signature(client), before)
 
     def test_economy_trips_route_strictly_and_storage_brings_back_sellable_stock(self):
         circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
@@ -33304,6 +33413,98 @@ class EquipmentTests(unittest.TestCase):
         self.assertEqual(bow.protections, ())
         self.assertIn("a launcher's protections do not count", bow.notes)
 
+    def test_from_the_fix_release_armour_plus_n_is_ac_without_base_ac(self):
+        """atrinik/classic pull 673 (v5.128.0): every worn armour piece adds
+        its "+N" to AC; block, absorb, WC and damage keep the old rule."""
+        from .equipment import BaseStats, effective_stats
+        table = [
+            # No base AC: the "+N" is now AC, cursed or not.
+            ("cape.101", c.TYPE_CLOAK, 2, (2, 0, 0, 0, 0, 0, 0)),
+            ("cape.101", c.TYPE_CLOAK, -2, (-2, 0, 0, 0, 0, 0, 0)),
+            ("robe_grey.101", c.TYPE_CLOAK, 1, (1, 0, 0, 0, 0, 0, 0)),
+            ("girdle.101", c.TYPE_GIRDLE, 1, (1, 0, 0, 0, 0, 0, 0)),
+            ("sandals.101", c.TYPE_BOOTS, 1, (1, 0, 0, 0, 0, 0, 0)),
+            ("low_boots.101", c.TYPE_BOOTS, 3, (3, 0, 0, 0, 0, 0, 0)),
+            ("hat_feather.101", c.TYPE_HELMET, 4, (4, 0, 0, 0, 0, 0, 0)),
+            ("pants_blue.101", c.TYPE_PANTS, 1, (1, 0, 0, 0, 0, 0, 0)),
+            ("gloves.101", c.TYPE_GLOVES, 1, (1, 0, 0, 0, 0, 0, 0)),
+            ("torch_unlit.101", c.TYPE_LIGHT_APPLY, 1, (0, 0, 0, 0, 0, 0, 0)),
+            # A base AC: unchanged.
+            ("cloak_leather.101", c.TYPE_CLOAK, 2, (3, 0, 0, 0, 0, 0, 0)),
+            ("chainpants.101", c.TYPE_PANTS, 1, (2, 0, 0, 0, 0, 0, 0)),
+            ("ball_and_chain.101", c.TYPE_SHIELD, 2, (4, 3, 0, 4, 7, 0, 0)),
+            # Not armour: a weapon's and a launcher's are unchanged.
+            ("falchion.101", c.TYPE_WEAPON, 2, (0, 7, 8, 7, 9, 0, 0)),
+            ("bow_short.101", c.TYPE_BOW, 2, (0, 0, 0, 0, 0, 6, 2)),
+        ]
+        for face, item_type, magic, expected in table:
+            with self.subTest(face=face, magic=magic):
+                family, base = self.archetype(face, item_type)
+                stats = effective_stats(item_type, base, magic, 100, family,
+                                        plus_n_effect=True)
+                self.assertEqual((stats.ac, stats.wc, stats.dam, stats.block, stats.absorb,
+                                  stats.missile_wc, stats.missile_dam), expected)
+        family, base = self.archetype("cape.101", c.TYPE_CLOAK)
+        cape = effective_stats(c.TYPE_CLOAK, base, 2, 100, family, plus_n_effect=True)
+        self.assertEqual(cape.notes, ("+2 adds AC +2",
+                                      "not examined yet: base stats from its archetype"))
+        # A ring is no armour, and shows no "+N" anyway.
+        ring = effective_stats(c.TYPE_RING, BaseStats(), 2, plus_n_effect=True)
+        self.assertEqual(ring.ac, 0)
+        # The old rule is unchanged when the caller does not say otherwise.
+        self.assertEqual(effective_stats(c.TYPE_CLOAK, base, 2, 100, family).ac, 0)
+
+    def test_from_the_fix_release_a_lights_plus_n_brightens_it(self):
+        """types/light_apply.c light_apply_lit_glow: last_sp + magic, at most
+        13; a curse floors at 1; darkness is unchanged."""
+        from .equipment import LIGHT_MAX_GLOW, effective_stats, lit_glow
+        for glow, magic, lit in ((3, 0, 3), (3, 4, 7), (3, 1, 4), (12, 4, LIGHT_MAX_GLOW),
+                                 (13, 2, 13), (15, 1, 15), (3, -1, 2), (3, -5, 1),
+                                 (1, -1, 1), (-3, 2, -3), (-3, -2, -3), (0, 2, 0)):
+            with self.subTest(glow=glow, magic=magic):
+                self.assertEqual(lit_glow(glow, magic), lit)
+        family, base = self.archetype("torch_unlit.101", c.TYPE_LIGHT_APPLY)
+        self.assertEqual(base.glow, 3)
+        torch = effective_stats(c.TYPE_LIGHT_APPLY, base, 4, 100, family, plus_n_effect=True)
+        self.assertEqual(torch.glow, 7)
+        self.assertEqual(torch.notes, ("+4 makes it glow at strength 7 instead of 3 when lit",))
+        # Still no stats when worn.
+        self.assertEqual((torch.ac, torch.maxhp, torch.protections), (0, 0, ()))
+        # A light the "+N" cannot change says so, never "adds nothing".
+        dark = effective_stats(c.TYPE_LIGHT_APPLY, dataclasses.replace(base, glow=-3), 2,
+                               plus_n_effect=True)
+        self.assertEqual((dark.glow, dark.notes), (-3, ("+2 leaves its light unchanged "
+                                                        "at strength -3",)))
+        # The old rule: lit as authored, and the "+N" adds nothing.
+        old = effective_stats(c.TYPE_LIGHT_APPLY, base, 4, 100, family)
+        self.assertEqual(old.glow, 3)
+        self.assertEqual(old.notes, ("+4 on a torch adds nothing: a light gives no "
+                                     "stats when worn",))
+
+    def test_the_plus_n_rule_follows_her_live_release_and_unknown_keeps_the_old(self):
+        from .equipment import item_effective_stats, live_plus_n_effect, plus_n_effect_release
+        for release, new in ((None, False), ((5, 1, 0), False), ((5, 127, 0), False),
+                             ((5, 127, 9), False), ((5, 128, 0), True), ((5, 128, 3), True),
+                             ((5, 129, 0), True), ((6, 0, 0), True), ("5.128.0", False),
+                             ((5, 128), False), ((5, 128, True), False),
+                             ((5, "128", 0), False)):
+            with self.subTest(release=release):
+                self.assertIs(plus_n_effect_release(release), new)
+        client = self.section_two_client()
+        cape, torch_tag = client.state.items[15], 18
+        client.faces[7] = "torch_unlit.101"
+        client.state.place_item(Item(torch_tag, item_type=c.TYPE_LIGHT_APPLY, name="torch +2",
+                                     face=7, quality=80, condition=100), 1)
+        torch = client.state.items[torch_tag]
+        for release, ac, glow in ((None, 0, 3), ((5, 127, 0), 0, 3), ((5, 128, 0), 2, 5)):
+            with self.subTest(release=release):
+                client.state.server_release = release
+                self.assertIs(live_plus_n_effect(client), release == (5, 128, 0))
+                self.assertEqual(item_effective_stats(client, cape).ac, ac)
+                self.assertEqual(item_effective_stats(client, torch).glow, glow)
+        # A client without a state (an unknown release) keeps the old rule.
+        self.assertFalse(live_plus_n_effect(object()))
+
     def test_condition_scales_protections_attacks_and_weapon_damage(self):
         sword = self.effective("falchion.101", c.TYPE_WEAPON, 0, condition=50)
         self.assertEqual((sword.dam, sword.wc, sword.attacks), (3.0, 5, (("slash", 50.0),)))
@@ -34881,6 +35082,18 @@ class MetricsTests(unittest.TestCase):
             registry.counter("bad-name", "x")
         with self.assertRaises(ValueError):
             registry.counter("demo_hits_total", "again")
+
+    def test_her_live_server_release_is_a_gauge_label_once_known(self):
+        labels = '{character="sera",server="game.example:13327"'
+        self.assertNotIn("atrinik_playtester_server_release_info{", self.metrics.render())
+        self.client.state.server_release = (5, 128, 0)
+        self.assertIn(f'atrinik_playtester_server_release_info{labels},release="5.128.0"}} 1\n',
+                      self.metrics.render())
+        # One release at a time: a reconnect's new answer replaces it.
+        self.client.state.server_release = (5, 129, 1)
+        text = self.metrics.render()
+        self.assertIn('release="5.129.1"', text)
+        self.assertNotIn('release="5.128.0"', text)
 
     def test_trips_home_count_recalls_against_walks(self):
         self.client.record_action("recall-home", "from /a via rod of word of recall")
@@ -36676,6 +36889,21 @@ class OperatorAssistTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("operator_assist" in name for name in vars(self.client)))
         self.assertEqual(set(name for name in vars(self.engine) if "operator" in name),
                          {"operator_hold"})
+
+    async def test_the_operator_connection_never_asks_the_server_release(self):
+        """Its commands stay "/tp" and "/create": only the played character
+        sends "/version" after login."""
+        from unittest.mock import AsyncMock
+
+        from .operator_assist import operator_session
+        played = AtrinikClient(ClientConfig(character="Sera",
+                                            runtime_state_path=str(self.memory_path)))
+        session = operator_session(played, "Opal")
+        self.addCleanup(shutil.rmtree, session._scratch, True)
+        session.send = AsyncMock()
+        await session.request_server_release()
+        session.send.assert_not_called()
+        self.assertFalse(session._server_release_pending)
 
 
 class OperatorAssistRouteTests(unittest.IsolatedAsyncioTestCase):
@@ -42003,6 +42231,36 @@ class FeedbackClientTests(unittest.TestCase):
         self.assertIn("shown as +2", item["body_md"])
         self.assertNotIn("silk", item["body_md"])
         self.assertNotIn("combat boots", item["body_md"])
+
+    def test_the_plus_n_draft_waits_for_and_follows_her_live_release(self):
+        from .equipment import BaseStats, base_to_json
+        client = self.client()
+        client.faces = {5: "cape.101", 7: "torch_unlit.101"}
+        cape = Item(15, item_type=c.TYPE_CLOAK, name="silk cape +2", face=5,
+                    quality=80, condition=100)
+        cape.extra["gear_examine"] = {"name": "silk cape +2",
+                                      "base": base_to_json(BaseStats()), "at": 0}
+        client.state.place_item(cape, 1)
+        client.state.place_item(Item(18, item_type=c.TYPE_LIGHT_APPLY, name="torch +1",
+                                     face=7, quality=80, condition=100), 1)
+        # Her "/version" is awaited: nothing is judged, and the producer
+        # runs as soon as it answers (its rate limit untouched).
+        asyncio.run(client.request_server_release())
+        client.note_equipment_feedback()
+        self.assertEqual(client._equipment_feedback_at, float("-inf"))
+        self.assertEqual(self.drafts(client), [])
+        data = bytes((c.CHAT_TYPE_GAME,)) + b"ffffff\0This is Atrinik v5.128.0\0"
+        asyncio.run(client._handle_drawinfo(Cursor(data), data))
+        client.note_equipment_feedback()
+        # The fix release: the cape's "+2" is AC and the torch's brightens it.
+        self.assertEqual(self.drafts(client), [])
+        # An older live server: both qualify, as before.
+        client.state.server_release = (5, 127, 0)
+        client._equipment_feedback_at = float("-inf")
+        client.note_equipment_feedback()
+        item, = self.drafts(client)
+        self.assertIn("shown as +2", item["body_md"])
+        self.assertIn("shown as +1", item["body_md"])
 
     def test_nothing_opens_a_socket(self):
         import io

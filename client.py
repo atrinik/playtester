@@ -248,6 +248,12 @@ TILE_FACT_RETRY_SECONDS = 60.0
 # drafts are best effort and never stall a tick.
 FEEDBACK_READ_TIMEOUT = 0.25
 EQUIPMENT_FEEDBACK_SECONDS = 30.0
+# "/version" answers this, whole, on the game channel (server main.c
+# version()). A development build without a release tag says v5.1.0.
+SERVER_RELEASE_MESSAGE = re.compile(r"This is Atrinik v(\d{1,4})\.(\d{1,5})\.(\d{1,6})")
+# How long the "+N with no effect" producer waits for that answer after
+# login before it judges her gear by the old rule (seconds).
+SERVER_RELEASE_WAIT_SECONDS = 30.0
 # How often the running bot screens the feedback queue with her full
 # private terms and queues the clean items for the filer (phase F6;
 # automatic filing, owner decision 2026-12-11).
@@ -435,6 +441,10 @@ class AtrinikClient:
         self._feedback_common_warned: set[str] = set()
         # When the "+N with no effect" producer last ran (monotonic).
         self._equipment_feedback_at = float("-inf")
+        # Her "/version" this session: whether an answer is awaited, and
+        # until when the producer above waits for it (monotonic).
+        self._server_release_pending = False
+        self._server_release_wait_until = 0.0
         # Items needing the owner after filing (filed-unlabelled, failed),
         # counted by the queue screen for the dashboard's alerts; never read
         # from the database on a live poll.
@@ -2231,8 +2241,39 @@ class AtrinikClient:
             "name": self.state.player_name, "tag": self.state.player_tag,
             "weight": weight / 1000.0, "face": self.faces.get(face, str(face)),
         })
+        await self.request_server_release()
         await self.request_quests()
         await self._ensure_configured_party()
+
+    async def request_server_release(self) -> None:
+        """Ask the live server's release with the ordinary player command
+        "/version", once a session after login (owner decision,
+        2026-12-11). The answer (``_note_server_release``) decides which
+        "+N" rule her gear model follows (equipment.live_plus_n_effect);
+        issue versions stay on the lock (feedback_producers.versions)."""
+        self._server_release_pending = True
+        self._server_release_wait_until = time.monotonic() + SERVER_RELEASE_WAIT_SECONDS
+        await self.execute_client_command("/version")
+
+    def _note_server_release(self, msg_type: int, text: str) -> None:
+        """Keep the release from the answer to her "/version": only the
+        server's game channel, the whole line, while she awaits it."""
+        if not self._server_release_pending or msg_type != c.CHAT_TYPE_GAME:
+            return
+        match = SERVER_RELEASE_MESSAGE.fullmatch(text.strip())
+        if match is None:
+            return
+        self._server_release_pending = False
+        release = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        if release != self.state.server_release:
+            self.state.server_release = release
+            self.record_action("server-release", "v{}.{}.{}".format(*release))
+
+    def server_release_settled(self) -> bool:
+        """Whether her "/version" is answered, or awaited no longer: until
+        then a judgement by the old "+N" rule may be wrong."""
+        return (self.state.server_release is not None or
+                time.monotonic() >= self._server_release_wait_until)
 
     async def _ensure_configured_party(self) -> None:
         """Form the configured open party, or rejoin it after reconnect."""
@@ -2315,6 +2356,7 @@ class AtrinikClient:
         text = cur.cstring() if cur.remaining else ""
         self.state.add_message(msg_type, color, text)
         self._note_tile_refusal_line(text)
+        self._note_server_release(msg_type, text)
         # Only what a review reads (time, type, text), bounded in size as well
         # as count: a report's own text length of each line, and no other
         # server field (a frame can be megabytes).
@@ -2898,9 +2940,12 @@ class AtrinikClient:
         """The "+N with no effect" producer, over her identified gear. Called
         on the gear examiner's quiet tick; writes only when the set of items
         that qualify changes in this process (or a new day starts), and runs
-        at most every EQUIPMENT_FEEDBACK_SECONDS."""
+        at most every EQUIPMENT_FEEDBACK_SECONDS. It waits for her
+        "/version" (server_release_settled): on a release with the new "+N"
+        rule, armour and lights no longer qualify."""
         now = time.monotonic()
-        if now - self._equipment_feedback_at < EQUIPMENT_FEEDBACK_SECONDS:
+        if (now - self._equipment_feedback_at < EQUIPMENT_FEEDBACK_SECONDS or
+                not self.server_release_settled()):
             return
         self._equipment_feedback_at = now
         try:
