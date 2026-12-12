@@ -395,9 +395,9 @@ def live_plus_n_effect(client: Any) -> bool:
 def lit_glow(glow: int, magic: int) -> int:
     """The strength a light glows with when lit on a server with the new
     "+N" rule (types/light_apply.c ``light_apply_lit_glow``): its authored
-    strength plus its "+N", at most LIGHT_MAX_GLOW, and a curse dims it to
-    no less than 1. A darkness source, and a light already at or beyond
-    those bounds, keeps its authored strength."""
+    strength plus its "+N", never past LIGHT_MAX_GLOW (a light already
+    there keeps its strength), and a curse dims it to no less than 1. A
+    darkness source keeps its authored strength."""
     if glow > 0 and magic > 0 and glow < LIGHT_MAX_GLOW:
         return min(glow + magic, LIGHT_MAX_GLOW)
     if glow > 1 and magic < 0:

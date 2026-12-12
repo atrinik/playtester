@@ -2270,9 +2270,11 @@ class AtrinikClient:
             self.record_action("server-release", "v{}.{}.{}".format(*release))
 
     def server_release_settled(self) -> bool:
-        """Whether her "/version" is answered, or awaited no longer: until
-        then a judgement by the old "+N" rule may be wrong."""
-        return (self.state.server_release is not None or
+        """Whether this session's "/version" is answered, or awaited no
+        longer. Until then her last answer (a previous session's, perhaps
+        from before a server upgrade) may judge her gear by the wrong
+        "+N" rule."""
+        return (not self._server_release_pending or
                 time.monotonic() >= self._server_release_wait_until)
 
     async def _ensure_configured_party(self) -> None:

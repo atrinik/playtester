@@ -326,10 +326,14 @@ class ProtocolTests(unittest.TestCase):
             # Answered: a later line changes nothing.
             await say("This is Atrinik v5.127.0")
             self.assertEqual(client.state.server_release, (5, 128, 0))
-            # A reconnect asks again and keeps the last answer until then.
+            # A reconnect (after a server upgrade or rollback, say) asks
+            # again: her gear keeps the last answer until then, but the
+            # producer waits for this session's.
             await client._handle_player(Cursor(bytes(player.data)), bytes(player.data))
-            self.assertTrue(client.server_release_settled())
+            self.assertFalse(client.server_release_settled())
+            self.assertTrue(live_plus_n_effect(client))
             await say("This is Atrinik v5.127.0")
+            self.assertTrue(client.server_release_settled())
             self.assertEqual(client.state.server_release, (5, 127, 0))
             self.assertFalse(live_plus_n_effect(client))
             # The dashboard shows it.
@@ -354,6 +358,11 @@ class ProtocolTests(unittest.TestCase):
             # Given up: unknown, so her gear follows the old rule.
             self.assertTrue(client.server_release_settled())
             self.assertIsNone(client.state.server_release)
+            # A late answer still counts.
+            data = bytes((c.CHAT_TYPE_GAME,)) + b"ffffff\0This is Atrinik v5.128.0\0"
+            await client._handle_drawinfo(Cursor(data), data)
+            self.assertEqual(client.state.server_release, (5, 128, 0))
+            self.assertTrue(client.server_release_settled())
 
         asyncio.run(scenario())
 
@@ -17903,6 +17912,11 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertFalse(policy.sellable_junk(torch))
         self.assertTrue(policy.preserve(torch))
         self.assertTrue(policy.sellable_junk(book))
+        # A cursed light glows dimmer than a plain one: still junk.
+        dim = Item(5, item_type=c.TYPE_LIGHT_APPLY, quality=80,
+                   flags=c.ITEM_MAGICAL | c.ITEM_CURSED, name="torch -2")
+        self.assertTrue(policy.worthless_plus(dim))
+        self.assertTrue(policy.sellable_junk(dim))
         self.assertEqual(
             [item.tag for item in (torch, book)
              if JunkPolicy(sell_identified_junk=True, plus_n_effect=True).junk(item)], [4])
@@ -17917,9 +17931,16 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.server_release = (5, 127, 0)
         self.assertTrue(circuit._cure_funding_wants(client)(torch))
         self.assertEqual(circuit._inventory_signature(client), before)
+        self.assertEqual([item.tag for item in circuit._identified_junk(client)], [1])
+        self.assertTrue(
+            circuit._new_apartment_storage(client).task.then_retrieve.predicate(torch))
         client.state.server_release = (5, 128, 0)
         self.assertFalse(circuit._cure_funding_wants(client)(torch))
         self.assertNotEqual(circuit._inventory_signature(client), before)
+        # The junk sale and the storage visit's stock retrieval keep it.
+        self.assertEqual(circuit._identified_junk(client), [])
+        self.assertFalse(
+            circuit._new_apartment_storage(client).task.then_retrieve.predicate(torch))
 
     def test_economy_trips_route_strictly_and_storage_brings_back_sellable_stock(self):
         circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
@@ -42261,6 +42282,12 @@ class FeedbackClientTests(unittest.TestCase):
         item, = self.drafts(client)
         self.assertIn("shown as +2", item["body_md"])
         self.assertIn("shown as +1", item["body_md"])
+        # A reconnect (perhaps after an upgrade): the last answer may be
+        # stale, so the producer waits for this session's again.
+        asyncio.run(client.request_server_release())
+        client._equipment_feedback_at = float("-inf")
+        client.note_equipment_feedback()
+        self.assertEqual(client._equipment_feedback_at, float("-inf"))
 
     def test_nothing_opens_a_socket(self):
         import io

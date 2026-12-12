@@ -14773,7 +14773,8 @@ class FarmCircuitTask(BotTask):
         deposit = DepositItemsTask(
             name, predicate=lambda item: item.tag in tags, indexer=indexer,
             then_retrieve=RetrieveItemsTask(
-                name, predicate=InventoryPolicy().sellable_junk,
+                name, predicate=InventoryPolicy(
+                    plus_n_effect=live_plus_n_effect(client)).sellable_junk,
                 select=self._chest_wants, indexer=indexer,
                 max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT))
         self._storage_deposit = deposit

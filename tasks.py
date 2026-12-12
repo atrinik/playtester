@@ -3183,18 +3183,19 @@ class InventoryPolicy:
     # Item types whose + (magic) raises nothing on a server with the old
     # "+N" rule: they have no AC, WC or damage for it to add to. A bare
     # "+N" ends the identified name; any real bonus follows it as a title
-    # ("of strength"). From PLUS_N_EFFECT_RELEASE a light's + brightens it,
-    # so no type is worthless then (``plus_n_effect``).
+    # ("of strength"). From PLUS_N_EFFECT_RELEASE (``plus_n_effect``) a
+    # light's + brightens it, and only a cursed one ("-N", dimmed) stays.
     WORTHLESS_PLUS_TYPES: tuple[int, ...] = (c.TYPE_LIGHT_APPLY,)
 
     def worthless_plus(self, item: Item) -> bool:
         """An identified +N item whose + does nothing, such as a +1 torch
-        on a server with the old rule: junk, though shops still pay for it."""
+        on a server with the old rule: junk, though shops still pay for it.
+        On the new rule only a cursed light, which glows dimmer, is."""
+        bonus = r"\s-\d+$" if self.plus_n_effect else r"\s[+-]\d+$"
         return (
-            not self.plus_n_effect and
             item.item_type in self.WORTHLESS_PLUS_TYPES and
             self.identified(item) and
-            re.search(r"\s[+-]\d+$", item.name) is not None
+            re.search(bonus, item.name) is not None
         )
 
     def sellable_junk(self, item: Item) -> bool:
@@ -13045,8 +13046,8 @@ class JunkPolicy:
     # Never sold, whatever else matches: the best item of some build
     # (storage.best_sets).
     keep_tags: frozenset[int] = frozenset()
-    # Her live server has the new "+N" rule: a +N light is no junk then
-    # (InventoryPolicy.worthless_plus).
+    # Her live server has the new "+N" rule: a +N light (not a cursed
+    # one) is no junk then (InventoryPolicy.worthless_plus).
     plus_n_effect: bool = False
 
     def junk(self, item: Item) -> bool:
