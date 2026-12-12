@@ -1504,6 +1504,15 @@ RECALL_HOME_TIMEOUT_SECONDS = 45.0
 RECALL_HOME = "recall-home"
 RECALL_HOME_DROPPED = "recall-home-dropped"
 HOME_WALK = "home-walk"
+# A recall home that took a farm circuit's town trip home first, because
+# the trip from her savebed is the shorter (NavigateThenTask's recall
+# first, navigation.recall_first_walk).
+RECALL_ERRAND = "errand-recall"
+RECALL_ERRAND_DROPPED = "errand-recall-dropped"
+# What each trip home's recall records once it lands, and once it is given
+# up for the walk.
+RECALL_RECORDS = {RECALL_HOME: RECALL_HOME_DROPPED,
+                  RECALL_ERRAND: RECALL_ERRAND_DROPPED}
 # From this level recall shopping buys a recall source when she can afford
 # one (navigation.FarmCircuitTask._needs_recall_shopping), and a farm with
 # neither a usable heal nor a ready recall rests before pulling
@@ -4183,6 +4192,8 @@ class FarmTask(BotTask):
         # emergency recall's apply, fire, answer and in-flight bookkeeping.
         self._home_recall_at = 0.0
         self._home_recall_wall = 0.0
+        # What a landed recall home is recorded as (start_recall_home).
+        self._home_recall_action = RECALL_HOME
         # A recall wand fired (tag, wall-clock time), to catch "says poof";
         # a recall wand examined for its charges, and those examined once.
         self._recall_wand_fired: tuple[int, float] | None = None
@@ -10198,8 +10209,8 @@ class FarmTask(BotTask):
         self._emergency_recall_cast_at = 0.0
         self._emergency_recall_source = 0
         kind = "recall home" if self._home_recall_at else "emergency recall"
-        action = (RECALL_HOME_DROPPED if self._home_recall_at
-                  else "emergency-recall-dropped")
+        action = (RECALL_RECORDS[self._home_recall_action]
+                  if self._home_recall_at else "emergency-recall-dropped")
         # A trip home's recall that did not start ends here: she walks
         # (recall_home_step answers "walk").
         self._home_recall_at = 0.0
@@ -10262,15 +10273,16 @@ class FarmTask(BotTask):
 
     def _abandon_recall_home(self, client: AtrinikClient, reason: str) -> None:
         """The emergency recall's own bookkeeping ended or replaced the
-        trip home's recall: it is no trip home any more (recorded as
-        recall-home-dropped), so an emergency recall it starts counts as
-        one, and the trip's own timeout never clears its guard."""
+        trip home's recall: it is no trip home any more (recorded as its
+        RECALL_RECORDS drop, recall-home-dropped or errand-recall-dropped),
+        so an emergency recall it starts counts as one, and the trip's own
+        timeout never clears its guard."""
         if not self._home_recall_at:
             return
         self._home_recall_at = 0.0
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
-            recorder(RECALL_HOME_DROPPED, reason)
+            recorder(RECALL_RECORDS[self._home_recall_action], reason)
 
     def recall_home_blocker(self, client: AtrinikClient, node=None) -> str:
         """Why a trip home may not recall now; empty when it may.
@@ -10292,7 +10304,8 @@ class FarmTask(BotTask):
             return "no ready rod of word of recall"
         return ""
 
-    async def start_recall_home(self, client: AtrinikClient, node=None) -> str:
+    async def start_recall_home(self, client: AtrinikClient, node=None, *,
+                                action: str = RECALL_HOME) -> str:
         """Start a trip home by a ready rod of word of recall.
 
         Answers why not (recall_home_blocker), or an empty string once the
@@ -10302,6 +10315,9 @@ class FarmTask(BotTask):
         _recall_answer), so the fire waits for her action timer in recall
         mode (recall_waiting), and a recall in flight holds off an
         emergency one, which would bring her to the same savebed.
+        ``action``: what it is recorded as once it lands (RECALL_HOME, or
+        RECALL_ERRAND for a town trip that goes home first); given up, as
+        its RECALL_RECORDS drop.
         """
         blocker = self.recall_home_blocker(client, node)
         if blocker:
@@ -10315,6 +10331,7 @@ class FarmTask(BotTask):
         self._emergency_recall_cast_at = 0.0
         self._home_recall_at = now
         self._home_recall_wall = time.time()
+        self._home_recall_action = action
         self._emergency_recall_source = rod.tag
         self._emergency_recall_origin = client.state.map.path
         self._emergency_recall_apply_at = now
@@ -10356,20 +10373,25 @@ class FarmTask(BotTask):
         if dropped:
             log.warning("recall home via %s given up: %s", via, dropped)
             if recorder is not None:
-                recorder(RECALL_HOME_DROPPED, f"via {via}: {dropped}")
+                recorder(RECALL_RECORDS[self._home_recall_action],
+                         f"via {via}: {dropped}")
         else:
             log.info("recalled home from %s via %s", origin, via)
             if recorder is not None:
-                recorder(RECALL_HOME, f"from {origin or '?'} via {via}")
+                recorder(self._home_recall_action,
+                         f"from {origin or '?'} via {via}")
 
     async def recall_home_step(self, client: AtrinikClient) -> str:
         """One tick of the trip home's recall (start_recall_home).
 
         "busy" while it is readied, fired, answered or in flight: the
         caller holds her where she is (recall_pending_step first).
-        "home" once it has landed her at her savebed (recorded as
-        recall-home). "walk" once none is under way any more: refused or
-        unanswered (_drop_recall, recall-home-dropped), not landed within
+        "home" once she is at her savebed: landed by it (recorded as its
+        action, recall-home or errand-recall), or home by a death or before
+        it built (recorded as its drop: no trip by recall). "walk" once
+        none is under way any more, recorded as that action's
+        RECALL_RECORDS drop:
+        refused or unanswered (_drop_recall), not landed within
         RECALL_IN_FLIGHT_SECONDS of building (fizzled: the server tells
         the force, not her) or within RECALL_HOME_TIMEOUT_SECONDS in all.
         """

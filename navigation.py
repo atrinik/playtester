@@ -93,7 +93,8 @@ from .terrain import (DAMAGE_OVER_TIME, features as terrain_features,
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
                     reads_scrolls, sellable_valuables, dead_weight_consumables,
                     identify_payoff, weaker_than_her_cast, _quest_wanted_names,
-                    own_force_names, HOME_WALK)
+                    own_force_names, HOME_WALK, RECALL_ERRAND,
+                    RECALL_ERRAND_DROPPED)
 log = logging.getLogger(__name__)
 
 
@@ -5788,6 +5789,18 @@ class NavigateThenTask(BotTask):
         # clock); None for no trip to count (a recall landed her, or it
         # began on her savebed's map).
         self._home_trip: tuple[str, str, float] | None = None
+        # A farm circuit's town trip that goes home first by rod when the
+        # trip from her savebed is the shorter (recall_first_walk): the farm
+        # task whose recall bookkeeping it uses, None once that is settled.
+        # Whether the circuit considered it; its stage ("compare", "recall",
+        # "busy"); the map it was armed on; the comparison on the worker;
+        # since when a recall it chose waits for her rod.
+        self.recall_first: FarmTask | None = None
+        self._recall_first_armed = False
+        self._recall_first_stage = ""
+        self._recall_first_map = ""
+        self._recall_first_plans: BackgroundPlans | None = None
+        self._recall_first_since = 0.0
 
     async def start(self, client: AtrinikClient) -> None:
         await super().start(client)
@@ -8044,6 +8057,171 @@ class NavigateThenTask(BotTask):
         # fought, as in recovery's own hold.
         await self._defend_while_navigating(client, passers=False)
 
+    async def _tick_recall_first(self, client: AtrinikClient) -> bool:
+        """A town trip's recall first (recall_first_walk): True while it
+        holds the trip.
+
+        While she stands on the map it was armed on, off her savebed's map
+        and off the trip's destination map, with a ready rod of word of
+        recall, the trip is planned and priced twice on the worker, from
+        where she stands and from her savebed (_recall_first_verdict; an
+        apartment bed from her recorded return, none recorded: no
+        comparison). She holds meanwhile, as for the trip's own first plan,
+        and a path the trip had sent is stopped. An essential or critical
+        trip is never compared: it never waits behind the worker. When the trip
+        from her savebed is the shorter by more than the recall costs her,
+        she recalls home (FarmTask.start_recall_home, recorded as
+        errand-recall once it lands), as soon as her rod may fire and for
+        at most RECALL_FIRST_WAIT_SECONDS, holding as a walk home does
+        (_hold_for_recall_home). Landed, the trip plans again from her
+        savebed. Otherwise, or once the recall fails, she walks the trip
+        from where she stands, as before.
+        """
+        farm = self.recall_first
+        assert farm is not None
+        if self._recall_first_stage == "busy":
+            outcome = await farm.recall_home_step(client)
+            if outcome == "busy":
+                await self._hold_for_recall_home(client, farm)
+                return True
+            self._settle_recall_first()
+            # Landed, the trip plans again from her savebed; otherwise it
+            # walks on from here.
+            return False
+        here = client.state.map.path
+        home = _savebed_of(client, self.navigation.graph)
+        origin = _recall_first_origin(client, home)
+        if (home is None or origin is None or here == home[0] or
+                here == self.navigation.destination or
+                (self._recall_first_map and here != self._recall_first_map) or
+                # An essential or critical trip (food, the cure) never
+                # waits behind the worker (_plan_off_loop): it walks.
+                self.navigation._urgent() or
+                FarmTask.home_recall_rod(client) is None):
+            self._settle_recall_first()
+            return False
+        self._recall_first_map = here
+        if self._recall_first_stage in ("", "compare"):
+            verdict = self._recall_first_verdict(client, origin)
+            if not verdict and verdict is not PLANNING:
+                self._settle_recall_first()
+                return False
+            if not self._recall_first_stage:
+                await self._stop_sent_path(client)
+            if verdict is PLANNING:
+                self._recall_first_stage = "compare"
+                await self._hold_for_recall_home(client, farm)
+                return True
+            self._recall_first_stage = "recall"
+            self._recall_first_since = time.monotonic()
+        why = await farm.start_recall_home(
+            client, getattr(self.navigation.graph, "nodes", {}).get(here),
+            action=RECALL_ERRAND)
+        if not why:
+            self._recall_first_stage = "busy"
+            await self._hold_for_recall_home(client, farm)
+            return True
+        if time.monotonic() - self._recall_first_since > RECALL_FIRST_WAIT_SECONDS:
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder(RECALL_ERRAND_DROPPED,
+                         f"to {self.navigation.destination}: {why}")
+            self._settle_recall_first()
+            return False
+        await self._hold_for_recall_home(client, farm)
+        return True
+
+    async def _stop_sent_path(self, client: AtrinikClient) -> None:
+        """The trip's first tick may have sent her a path (a trip planned
+        on the loop): she holds for its recall first, so it is stopped."""
+        navigation = self.navigation
+        if navigation._issued_goal is not None or navigation._issued_click is not None:
+            await client.clear_actions()
+            navigation._issued_goal = None
+            navigation._issued_click = None
+
+    def _settle_recall_first(self) -> None:
+        """No recall first any more: the trip walks from wherever she now
+        stands. A comparison still under way is dropped. After a hold, her
+        progress counts from now (the hold was no stall, as NavigateTask's
+        own wait for a plan). After a recall (landed, refused or never
+        landed), whatever plan, route or step the trip had is dropped too,
+        so it plans from where she now stands; after a comparison or a
+        wait for the rod, its plan and route from here are kept."""
+        if self._recall_first_plans is not None:
+            self._recall_first_plans.forget("recall-first")
+        stage = self._recall_first_stage
+        self.recall_first = None
+        self._recall_first_stage = ""
+        self._recall_first_plans = None
+        navigation = self.navigation
+        if stage:
+            # Holding was no stall: her progress counts from now.
+            navigation._last_progress = time.monotonic()
+        if stage == "busy":
+            navigation._drop_plan()
+            navigation.route = []
+            navigation._issued_goal = None
+            navigation._issued_click = None
+
+    def _recall_first_verdict(self, client: AtrinikClient,
+                              origin: tuple[str, tuple[int, int]]
+                              ) -> "bool | _Planning":
+        """Whether this trip goes home first: the walk from her savebed
+        plus the recall's own time (RECALL_FIRST_SECONDS, in her steps,
+        route_costs.seconds_per_tile) is shorter than the walk from where
+        she stands, or only her savebed has a route at all. Both are
+        planned and priced on the worker (_recall_first_costs), PLANNING
+        until done; the trip from her savebed from ``origin``, where she
+        stands once she is out of it (_recall_first_origin). A verdict is
+        kept RECALL_FIRST_VERDICT_SECONDS for the same start (her map and
+        the part of it), trip and savebed: her circuit goes to the same
+        services from the same farm. A recall first is recorded as
+        recall-first, with both walks."""
+        navigation = self.navigation
+        key = (navigation._plan_key(client), navigation.destination,
+               navigation.destination_xy, origin, navigation.strict_safety,
+               navigation.allow_ranged_hazard_fallback,
+               pack_fragile(client.state))
+        verdicts = recall_first_verdicts(client)
+        now = time.time()
+        kept = verdicts.get(key)
+        if kept is not None and now - kept[1] < RECALL_FIRST_VERDICT_SECONDS:
+            return kept[0]
+        if self._recall_first_plans is None:
+            plans = self._recall_first_plans = BackgroundPlans()
+            # A trip dropped with its comparison under way cancels it.
+            weakref.finalize(self, plans.forget, "recall-first")
+        build = functools.partial(
+            _recall_first_costs, navigation._planning_copy(),
+            navigation._planning_copy(), home=origin)
+        result = self._recall_first_plans.get(
+            "recall-first", navigation._graph, client, build, key=key)
+        if result is PLANNING:
+            return PLANNING
+        if result is None:
+            # The planner gave no answer: walk, as before.
+            return False
+        here_steps, home_steps = result
+        recall_steps = RECALL_FIRST_SECONDS / route_costs.seconds_per_tile(
+            client.state.stats)
+        verdict = (math.isfinite(home_steps) and
+                   home_steps + recall_steps < here_steps)
+        if len(verdicts) > 256:
+            verdicts.clear()
+        verdicts[key] = (verdict, now)
+        if verdict:
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder("recall-first", (
+                    f"to {navigation.destination}: from here "
+                    f"{_steps_text(here_steps)}, from home {_steps_text(home_steps)} "
+                    f"+ {recall_steps:.0f} for the recall"))
+        log.info("trip to %s: %s steps from here, %s from her savebed: %s",
+                 navigation.destination, _steps_text(here_steps),
+                 _steps_text(home_steps), "recall first" if verdict else "walk")
+        return verdict
+
     async def tick(self, client: AtrinikClient) -> None:
         await self._tick_walk(client)
         if self._home_trip is not None and self.status == TaskStatus.COMPLETE:
@@ -8078,6 +8256,8 @@ class NavigateThenTask(BotTask):
         if client.state.phase != "playing":
             return
         if self.recall_home is not None and await self._tick_recall_home(client):
+            return
+        if self.recall_first is not None and await self._tick_recall_first(client):
             return
         if self._no_step_stall(client):
             await client.clear_actions()
@@ -10024,6 +10204,110 @@ def recall_home_walk(walk: "NavigateThenTask",
     walk._recall_home_busy = False
     walk._recall_home_next_try = 0.0
     return walk
+
+
+# A farm circuit's town trip goes home first by rod (recall_first_walk)
+# only when the walk from her savebed plus this long, the recall's own
+# time (readying the rod, her action timer, the answer, the force's
+# flight), is shorter than the walk from where she stands.
+RECALL_FIRST_SECONDS = 15.0
+# A verdict whether a trip from a farm goes home first is kept this long.
+RECALL_FIRST_VERDICT_SECONDS = 30 * 60.0
+# A recall first chosen waits this long for her rod (a fight just ended,
+# a threat near her); then she walks the trip.
+RECALL_FIRST_WAIT_SECONDS = 15.0
+# Both walks of the comparison are priced within this long, on the worker.
+RECALL_FIRST_PRICE_SECONDS = 60.0
+
+
+def recall_first_walk(walk: "NavigateThenTask",
+                      farm: FarmTask | None = None) -> "NavigateThenTask":
+    """``walk``, a farm circuit's town trip, going home first by a ready
+    rod of word of recall when the trip from her savebed is the shorter
+    (NavigateThenTask._tick_recall_first), with ``farm``'s recall
+    bookkeeping (a fresh farm task's without one). The owner's decision
+    of 2026-12-11: "Recall first when shorter"."""
+    walk.recall_first = farm if farm is not None else FarmTask()
+    walk._recall_first_stage = ""
+    walk._recall_first_map = ""
+    return walk
+
+
+def recall_first_verdicts(client: AtrinikClient) -> dict:
+    """Her kept recall-first verdicts (NavigateThenTask._recall_first_verdict):
+    by start, destination and savebed, (verdict, wall time)."""
+    verdicts = getattr(client, "recall_first_verdicts", None)
+    if verdicts is None:
+        verdicts = {}
+        try:
+            client.recall_first_verdicts = verdicts
+        except AttributeError:
+            pass
+    return verdicts
+
+
+def _steps_text(steps: float) -> str:
+    return f"{steps:.0f} steps" if math.isfinite(steps) else "no route"
+
+
+def _savebed_of(client: AtrinikClient, graph: "WorldGraph"
+                ) -> tuple[str, tuple[int, int]] | None:
+    """Her savebed, if known and mapped."""
+    path = getattr(client.state, "savebed_map", "") or ""
+    xy = getattr(client.state, "savebed_xy", None)
+    if not path or xy is None or path not in getattr(graph, "nodes", {}):
+        return None
+    return path, (int(xy[0]), int(xy[1]))
+
+
+def _recall_first_origin(client: AtrinikClient,
+                         home: tuple[str, tuple[int, int]] | None
+                         ) -> tuple[str, tuple[int, int]] | None:
+    """Where a trip from her savebed ``home`` really starts: the bed
+    itself, or for an apartment bed her recorded return from it
+    (apartment_returns), as route_death_origin judges. The graph gives an
+    apartment a static exit to every entrance in its region, so a plan
+    from inside one starts from an entrance she never arrives at. None
+    while no return is recorded: the trip is not compared."""
+    if home is None or "/apartments/" not in home[0]:
+        return home
+    back = (getattr(client.state, "apartment_returns", {}) or {}).get(home[0])
+    if not back:
+        return None
+    return back[0], (int(back[1][0]), int(back[1][1]))
+
+
+def _recall_first_costs(here: "NavigateTask", there: "NavigateTask",
+                        proxy: Any, *, home: tuple[str, tuple[int, int]]
+                        ) -> tuple[float, float]:
+    """On the planner worker: a town trip's walk, in steps
+    (NavigateTask._walk_cost), from where she stands and from ``home``,
+    where a trip from her savebed starts (_recall_first_origin); math.inf
+    where it has no route. Each is planned on its own
+    copy of the trip and of her planning client, whose recorded actions
+    are never replayed: neither is the trip's own plan. From her savebed
+    she is planned as standing there with nothing in view."""
+    deadline = time.monotonic() + RECALL_FIRST_PRICE_SECONDS
+
+    def copy_of(client: Any) -> planner.PlanningClient:
+        twin = planner.PlanningClient(client)
+        # Dropping the comparison stops both plans (PlanCancelled).
+        object.__setattr__(twin, "cancelled", client.cancelled)
+        return twin
+
+    def price(trip: "NavigateTask", client: Any) -> float:
+        try:
+            route = trip._plan(client)
+            return trip._walk_cost(client, route, deadline, {})[0]
+        except (ValueError, _VarietySlow):
+            return math.inf
+
+    from_here = price(here, copy_of(proxy))
+    away = copy_of(proxy)
+    away.state.map = dataclasses.replace(
+        away.state.map, path=home[0], world_x=home[1][0], world_y=home[1][1],
+        tiles={}, level_tiles={}, ignored_targets={}, animations=[])
+    return from_here, price(there, away)
 
 
 def farm_home_walk(graph: "WorldGraph", client: AtrinikClient,
@@ -17078,12 +17362,35 @@ class FarmCircuitTask(BotTask):
             await farm.check_recall_wand(client)
         return farm._wand_examine is not None
 
+    # The maintenance trips that may go home first by rod
+    # (_arm_recall_first): all but the walk to bind a bed nearer the farm,
+    # which a recall to her old bed would only lengthen.
+    RECALL_FIRST_SERVICES = tuple(name for name in SERVICE_ATTRIBUTES
+                                  if name != "_bed_binding")
+
+    def _arm_recall_first(self) -> None:
+        """Let the town trip under way go home first by a ready rod of word
+        of recall when the trip from her savebed is the shorter
+        (recall_first_walk; owner decision, 2026-12-11), with the farm's
+        own recall bookkeeping. Each trip is considered once, on its first
+        tick here (the one that started it may have begun its plan:
+        nothing is walked before the comparison). Recovery's trips start
+        at her savebed, where it does nothing."""
+        farm = self.child.task if self.child is not None else None
+        for name in self.RECALL_FIRST_SERVICES:
+            trip = getattr(self, name)
+            if (isinstance(trip, NavigateThenTask) and
+                    not trip._recall_first_armed):
+                trip._recall_first_armed = True
+                recall_first_walk(trip, farm if isinstance(farm, FarmTask) else None)
+
     async def _tick_running_service(self, client: AtrinikClient) -> bool:
         """Tick the maintenance trip under way, if any, and settle its end.
 
         True when one ran this tick. Autoplay's recovery phase
         (RecoveryTask) runs the same trips through this.
         """
+        self._arm_recall_first()
         for slot in ("_identification", "_cure_funding", "_uncurse"):
             trip = getattr(self, slot)
             if (trip is not None and getattr(trip, "apartment_path", None) not in

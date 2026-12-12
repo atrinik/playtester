@@ -272,7 +272,7 @@ Counters:
 | `potions_used_total` | `potion` | potions applied |
 | `deaths_total` | `cause` | deaths, by the post-mortem cause |
 | `rests_total` | | rests started to regain spell points |
-| `home_trips_total` | `how` | trips home to her savebed: `recall`, landed by a rod of word of recall (`recall-home`), and `walk`, a walk that arrived (`home-walk`) |
+| `home_trips_total` | `how` | trips home to her savebed: `recall`, landed by a rod of word of recall (`recall-home`), `walk`, a walk that arrived (`home-walk`), and `errand`, a rod recall that took a farm circuit's town trip home first because it is shorter from there (`errand-recall`) |
 | `actions_total` | `kind` | every recorded action and decision, such as `retreat`, `melee-kite` or `farm-pack-split` |
 | `purchases_total`, `sales_total` | | shop purchases and sales |
 | `money_spent_copper_total` | `reason` | money paid in shops (`purchase`) |

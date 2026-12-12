@@ -1553,9 +1553,63 @@ substantially". The decision was: "Rod only, wands for emergencies".
   owner can see the saving.
 - **Not covered.** The care-crossing staging walk to her savebed, a short
   redirect inside an essential trip that waits there for full HP and SP
-  (`NavigateTask._begin_care_staging`), still walks. So do the farm
-  circuit's direct trips to town services, which are planned from where
-  she stands and never go via her savebed.
+  (`NavigateTask._begin_care_staging`), still walks.
+
+### Town trips home first when shorter (owner decision, 2026-12-11)
+
+The farm circuit's town trips (the bank, junk sale, shops, smiths, the
+temple, her apartment chest, and the like) are planned from where she
+stands, so they never went via her savebed. The owner chose "Recall first
+when shorter": before such a trip, if a rod is ready and the trip from her
+savebed is the shorter, she recalls home first and walks from there.
+
+- **Which trips.** Each maintenance trip the circuit starts as a walk
+  (`RECALL_FIRST_SERVICES`, the walk to bind a bed nearer the farm
+  excepted; the upgrade shopping sweep, capability uses and the ship key
+  task are no walks)
+  is considered once, on its first tick under way (`_arm_recall_first`,
+  `recall_first_walk`). Recovery's trips run through the same path, but
+  they start at her savebed, so there is nothing to compare.
+- **When.** She must have a ready rod (`home_recall_rod`) and stand on the
+  map the trip was armed on, off her savebed's map and off the trip's
+  destination map. An essential or critical trip (food, the cure) is
+  never compared: it never waits behind the worker. Wands and the spell
+  are never used.
+- **The comparison.** The trip is planned and priced twice on the planner
+  worker (`_recall_first_costs`): from where she stands, and from her
+  savebed as if she stood there with nothing in view. Each plan uses its
+  own copy of the trip and of her planning client, and each route is
+  priced in steps by the walk cost route variety uses (`_walk_cost`). For
+  an apartment bed the trip from home starts at her recorded return from
+  it (`_recall_first_origin`, as `route_death_origin` judges): the graph
+  gives an apartment an exit to every entrance in its region. Without a
+  recorded return there is no comparison. She holds while it runs, as for
+  a trip's own first plan, and a path the trip had already sent is
+  stopped. A trip dropped meanwhile cancels it.
+
+  She recalls first when the walk from home plus the recall's own time
+  (`RECALL_FIRST_SECONDS`, 15 s, in her steps by
+  `route_costs.seconds_per_tile`) is shorter than the walk from where she
+  stands. She also recalls first when only her savebed has a route: a
+  strict trip refused from the farm (ROUTING 1.13) may plan from town.
+  The verdict is recorded as `recall-first` with both walks, and kept
+  `RECALL_FIRST_VERDICT_SECONDS` (30 min) for the same start, trip
+  (destination, strictness, hazard fallback), depletion state and
+  savebed: her circuit goes to the same services from the same farm.
+- **The recall.** It is the trip home's own (above): out of combat, held
+  where she stands, the emergency recall's machinery. When the rod can't
+  fire yet (a fight just ended, a threat near her), the trip waits up to
+  `RECALL_FIRST_WAIT_SECONDS` (15 s), then walks. Once it lands, recorded
+  as `errand-recall`, the trip plans again from her savebed. A recall that
+  is refused or doesn't land leaves the trip to walk from where she
+  stands. Each of these is recorded as `errand-recall-dropped`, apart from
+  a walk home's `recall-home-dropped`. A trip fires at most one recall.
+- **Counted.** `home_trips_total{how="errand"}` counts these recalls.
+- **The cost.** A compared trip plans twice more on the worker: from
+  where she stands (repeating the trip's own plan) and from home. When
+  she recalls, the trip's plan from the farm is dropped and it plans once
+  more from home: four whole-world searches in place of one. A kept
+  verdict saves the comparison for 30 min.
 
 ## An unaffordable cure is never a blocker (owner decision, 2026-11-23)
 

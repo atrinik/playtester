@@ -62,11 +62,13 @@ FIGHTING_ACTIONS = frozenset({
 RESTING_ACTIONS = frozenset({"training-rest", "navigation-recovery-hold"})
 TRAVELLING_ACTIONS = frozenset({
     "step", "retreat", "pathfind", "approach-step", "savebed-move",
-    "emergency-recall", "recall-home", "home-walk",
+    "emergency-recall", "recall-home", "home-walk", "errand-recall",
 })
-# Her trips home to her savebed (tasks.RECALL_HOME, tasks.HOME_WALK): one
-# that a rod of word of recall landed, and one walked, so the saving shows.
-HOME_TRIP_ACTIONS = {"recall-home": "recall", "home-walk": "walk"}
+# Her trips home to her savebed (tasks.RECALL_HOME, tasks.HOME_WALK,
+# tasks.RECALL_ERRAND): one that a rod of word of recall landed, one walked,
+# and one a rod landed for a town trip that is shorter from home.
+HOME_TRIP_ACTIONS = {"recall-home": "recall", "home-walk": "walk",
+                     "errand-recall": "errand"}
 SHOPPING_ACTIONS = frozenset({
     "talk", "dialogue-stock-buy", "temple-service", "temple-food",
     "mass-identify",
@@ -301,7 +303,7 @@ class BotMetrics:
         self.home_trips = counter(
             "home_trips_total",
             "Trips home to her savebed, by how: a recall that landed her there, "
-            "or a walk that arrived.",
+            "a walk that arrived, or a recall for a town trip shorter from home.",
             "how")
         self.purchases = counter("purchases_total", "Purchases paid for.")
         self.sales = counter("sales_total", "Items sold.")
