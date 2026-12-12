@@ -958,7 +958,9 @@ source keeps its strength (`types/light_apply.c`
 follows this rule only once her live server says so: after each login
 she asks the ordinary `/version` ("This is Atrinik vX.Y.Z") and keeps
 the release on her state (`server_release` on `/api/state`, the
-`server_release_info` metric). An unknown or unparsed release, or a
+`server_release_info` metric). After a reconnect her gear keeps her
+last answer until the new one arrives, while the "+N with no effect"
+draft waits for it (4.8.3). An unknown or unparsed release, or a
 development build (v5.1.0), keeps the old rule. Issue versions and
 recurrence still use the lock (`feedback_producers.versions`; owner
 decision, 2026-12-11).
@@ -2064,7 +2066,8 @@ differs from the text above:
   locked content and Classic server releases (read from the lock as JSON)
   and this playtester's build. Her `/version` learns the live server's
   release, but "Where" and recurrence stay on the lock (owner decision,
-  2026-12-11); the live release decides only her "+N" rule (4.8.1). A map is named only when its path is an authored one (starting
+  2026-12-11); the live release decides only her "+N" rule (4.8.1). A
+  map is named only when its path is an authored one (starting
   with "/", and not a player's unique map under `/players/`); otherwise the
   draft names none, and a typo on such a map is not drafted. No rendered
   paragraph starts with a code span (the renderer refuses one).
