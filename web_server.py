@@ -834,6 +834,10 @@ class DashboardState:
         return {
             "server_time": time.time(), "uptime": time.time() - self.started_at,
             "build": build_info(),
+            # The live server's release from her "/version"; None until known.
+            "server_release": ("{}.{}.{}".format(*release)
+                               if (release := getattr(state, "server_release", None))
+                               else None),
             "phase": state.phase, "connected": state.phase != "disconnected",
             "inventory_ready": state.inventory_replay_complete,
             "character": state.player_name, "account": state.account,

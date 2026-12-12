@@ -507,6 +507,10 @@ class GameState:
     tile_animations: list[TileAnimation] = field(default_factory=list)
     tile_animation_offset: int = 0
     server_version: int = 0
+    # The live server's release (major, minor, patch), from her "/version"
+    # once a session (AtrinikClient.request_server_release); None until it
+    # answers. Kept across reconnects until a new answer replaces it.
+    server_release: tuple[int, int, int] | None = None
     last_packet_at: float = 0.0
 
     def add_message(self, msg_type: int, color: str, text: str) -> None:

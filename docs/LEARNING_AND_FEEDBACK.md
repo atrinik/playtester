@@ -945,13 +945,34 @@ chausses, which have AC), plain gloves, and every light source
 (`arch/items/armour/...`, `arch/items/light/...`). Artifacts can add base
 stats to such an item; then "+N" works again.
 
+**From Classic v5.128.0** (https://github.com/atrinik/classic/pull/673,
+an accepted balance change for https://github.com/atrinik/classic/issues/672)
+every worn armour piece (body armour, shield, helmet, legwear, cloak,
+boots, gloves, bracers and girdle) adds its "+N" to AC even with no base
+AC, players and monsters alike, so the cape's "+2" is AC 2 and a curse
+lowers it. Block, absorb, WC and damage keep the rows above. A light's
+"+N" raises the strength it glows with when lit: its authored `last_sp`
+plus N, at most 13, and a curse dims it to no less than 1; a darkness
+source keeps its strength (`types/light_apply.c`
+`light_apply_lit_glow`). A light still adds no stats. The playtester
+follows this rule only once her live server says so: after each login
+she asks the ordinary `/version` ("This is Atrinik vX.Y.Z") and keeps
+the release on her state (`server_release` on `/api/state`, the
+`server_release_info` metric). After a reconnect her gear keeps her
+last answer until the new one arrives, while the "+N with no effect"
+draft waits for it (4.8.3). An unknown or unparsed release, or a
+development build (v5.1.0), keeps the old rule. Issue versions and
+recurrence still use the lock (`feedback_producers.versions`; owner
+decision, 2026-12-11).
+
 The examine text shows base `(wc+N)(dam+N)(ac+N)(block+N)(absorb+N%)`
 values (`item.c:1003-1011`, `item.c:1102-1107`), **without** the magic,
 while the name shows the "+N" separately. A `forged silksteel ball and
 chain +2` (a shield: base AC 2, WC 1, block 2, absorb 5,
 `ball_and_chain.arc`) examines as `(wc+1)(ac+2)(block+2)(absorb+5%)` and
 actually gives AC 4, WC 3, block 4 and absorb 7%. A `silk cape +2` examines
-with no stats at all and gives only protections and a lighter weight.
+with no stats at all and gives only protections and a lighter weight
+(before v5.128.0; from it, AC 2 as well).
 Item condition scales weapon damage (`living.c:1173`) and every protection
 (`living.c:596`); the client shows it only as `Con: c/q` with no meaning
 attached (`inventory.c:302`).
@@ -974,7 +995,8 @@ attached (`inventory.c:302`).
   caster value while Wizardry trains. `gear_score` is replaced by this model
   only after a shadow phase in which both scores are logged (F4).
 - **Dashboard.** An Equipment panel lists each slot: worn item, best
-  candidate, per-stat deltas, and why ("+2 on a cape adds no AC").
+  candidate, per-stat deltas, and why ("+2 on a cape adds no AC" before
+  v5.128.0).
 
 #### 4.8.3 Feedback from examination
 
@@ -984,7 +1006,9 @@ Two kinds of item finding are drafted, both aimed at `atrinik/classic`
 - **"+N with no effect"**: an item she carries or sees in a shop whose name
   shows "+N" and whose type and base stats give it no combat effect. One
   item per archetype family, aggregated into a single draft listing the
-  families she has met.
+  families she has met. It judges by her live server's rule (4.8.1): after
+  each login it waits for her `/version` answer (at most 30 s), and from
+  v5.128.0 armour and lights no longer qualify.
 - **"Examine omits magic"**: an examined item whose base `(ac/wc/…)` differ
   from what wearing it changed on her player doll. The measurement reads
   the stats packet's AC, WC and damage before and after she applies it. It
@@ -2040,8 +2064,10 @@ differs from the text above:
   excerpt. Server formulas go in their own "What the server source says"
   section, beside the "What the content says" of 4.10.3. "Where" names the
   locked content and Classic server releases (read from the lock as JSON)
-  and this playtester's build: her client cannot read the live server's
-  build. A map is named only when its path is an authored one (starting
+  and this playtester's build. Her `/version` learns the live server's
+  release, but "Where" and recurrence stay on the lock (owner decision,
+  2026-12-11); the live release decides only her "+N" rule (4.8.1). A
+  map is named only when its path is an authored one (starting
   with "/", and not a player's unique map under `/players/`); otherwise the
   draft names none, and a typo on such a map is not drafted. No rendered
   paragraph starts with a code span (the renderer refuses one).

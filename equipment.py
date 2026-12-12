@@ -10,9 +10,17 @@ item descriptions (``server/item.c``), magic bonuses
   that the item has a base value for, and, unless the item is a launcher,
   to WC and damage likewise. A base of zero gets nothing, so "+2" on a
   cape, which has no AC, adds no AC.
+- From Classic v5.128.0 (``PLUS_N_EFFECT_RELEASE``, atrinik/classic
+  pull 673) every worn armour piece (``ARMOUR_TYPES``) adds its "+N" to
+  AC even with no base AC, so that "+2" cape adds AC 2 (a curse lowers
+  it), and a light's "+N" makes it glow stronger when lit
+  (``lit_glow``). Block, absorb, WC and damage keep the rule above. The
+  new rule applies only once her live server's "/version" says so
+  (``live_plus_n_effect``); an unknown release keeps the old one.
 - A launcher's "+N" goes to each arrow it fires instead, as does an
   arrow's own. A launcher adds no protections, attacks, speed, hit points
-  or mana; worn ammunition and a light source add nothing at all.
+  or mana; worn ammunition adds nothing at all, and a light source adds
+  no stats.
 - Protections and attacks scale with the item's condition, as does a
   wielded weapon's damage.
 - Examine text shows the base ``(wc+N)(dam+N)(ac+N)...`` without the
@@ -92,6 +100,13 @@ WEAPON_TYPES = frozenset((c.TYPE_ARROW, c.TYPE_BOW, c.TYPE_WEAPON))
 # Rings, amulets and trinkets show their description, never "+N", in the
 # name (item.c object_get_title).
 MAGIC_HIDDEN_TYPES = frozenset((c.TYPE_RING, c.TYPE_AMULET, c.TYPE_TRINKET))
+# The first Classic release whose "+N" adds AC on every worn armour piece
+# and brightens a lit light (atrinik/classic pull 673, fixing issue 672;
+# v5.127.0 lacks it). Her live server's release decides, never the lock.
+PLUS_N_EFFECT_RELEASE = (5, 128, 0)
+# The strongest light profile (toolkit/light_profile.h
+# LIGHT_PROFILE_SOURCE_MAX): a "+N" never lights a light beyond it.
+LIGHT_MAX_GLOW = 13
 STAT_NAMES = ("Str", "Dex", "Con", "Int", "Pow")
 SPECIALS = ("see invisible", "makes ethereal", "ethereal", "makes invisible",
             "invisible", "xray-vision", "infravision", "lifesaving",
@@ -129,6 +144,9 @@ class BaseStats:
     source: str = "examine"          # examine | archetype
     # The item's "(speed+N)" (its stats.exp, item.c).
     speed: int = 0
+    # A light's authored strength when lit (its archetype's last_sp; a
+    # negative one is a darkness source). Examine never shows it.
+    glow: int = 0
 
 
 def base_to_json(base: BaseStats) -> dict[str, Any]:
@@ -244,6 +262,7 @@ def archetype_base(attrs: dict[str, Any]) -> BaseStats:
         regen_hp=_number(attrs, "hp") if wearable else 0,
         source="archetype",
         speed=_number(attrs, "exp"),
+        glow=_number(attrs, "last_sp") if item_type == c.TYPE_LIGHT_APPLY else 0,
     )
 
 
@@ -352,6 +371,38 @@ class EffectiveStats:
     notes: tuple[str, ...] = ()
     # "(speed+N)": counts unless the item is a launcher (living.c).
     speed: int = 0
+    # A light's strength when lit, its "+N" counted where the server does.
+    glow: int = 0
+
+
+def plus_n_effect_release(release: Any) -> bool:
+    """Whether a server ``release`` (major, minor, patch) gives every
+    armour piece's and light's "+N" an effect: at or after
+    PLUS_N_EFFECT_RELEASE. An unknown or malformed release does not."""
+    if not isinstance(release, tuple) or len(release) != 3 or not all(
+            isinstance(part, int) and not isinstance(part, bool) for part in release):
+        return False
+    return release >= PLUS_N_EFFECT_RELEASE
+
+
+def live_plus_n_effect(client: Any) -> bool:
+    """Whether her live server (``state.server_release``, from "/version")
+    has the new "+N" rule; False until it answers."""
+    return plus_n_effect_release(
+        getattr(getattr(client, "state", None), "server_release", None))
+
+
+def lit_glow(glow: int, magic: int) -> int:
+    """The strength a light glows with when lit on a server with the new
+    "+N" rule (types/light_apply.c ``light_apply_lit_glow``): its authored
+    strength plus its "+N", never past LIGHT_MAX_GLOW (a light already
+    there keeps its strength), and a curse dims it to no less than 1. A
+    darkness source keeps its authored strength."""
+    if glow > 0 and magic > 0 and glow < LIGHT_MAX_GLOW:
+        return min(glow + magic, LIGHT_MAX_GLOW)
+    if glow > 1 and magic < 0:
+        return max(glow + magic, 1)
+    return glow
 
 
 def _plus(value: int) -> str:
@@ -366,8 +417,13 @@ def _on(family: str) -> tuple[str, str]:
 
 
 def effective_stats(item_type: int, base: BaseStats, magic: int = 0,
-                    condition: int = 100, family: str = "") -> EffectiveStats:
-    """Apply the server's rules for "+N" and condition to an item's base."""
+                    condition: int = 100, family: str = "", *,
+                    plus_n_effect: bool = False) -> EffectiveStats:
+    """Apply the server's rules for "+N" and condition to an item's base.
+
+    ``plus_n_effect``: the server has the new "+N" rule (her live release
+    is at least PLUS_N_EFFECT_RELEASE): armour adds it to AC without base
+    AC, and a light glows stronger for it."""
     family = family or FAMILY_NAMES.get(item_type, "item")
     # 255 is the protocol's "not sent" (an unidentified item).
     condition = 100 if condition == 255 else condition
@@ -375,12 +431,20 @@ def effective_stats(item_type: int, base: BaseStats, magic: int = 0,
     notes: list[str] = []
     if item_type == c.TYPE_LIGHT_APPLY:
         # The light slot is skipped (living_update_player): a light adds
-        # nothing to her, whatever it is.
-        if magic:
+        # no stats to her, whatever it is. Only its light can gain.
+        glow = lit_glow(base.glow, magic) if plus_n_effect else base.glow
+        if magic and not plus_n_effect:
             notes.append(f"{_plus(magic)} on {_on(family)[0]} adds nothing: "
                          "a light gives no stats when worn")
+        elif magic and glow != base.glow:
+            notes.append(f"{_plus(magic)} makes it glow at strength {glow} "
+                         f"instead of {base.glow} when lit")
+        elif magic:
+            # Darkness, a light at the bounds, or an unknown strength.
+            notes.append(f"{_plus(magic)} leaves its light unchanged"
+                         + (f" at strength {glow}" if base.glow else ""))
         return EffectiveStats(item_type, magic, condition, source=base.source,
-                              notes=tuple(notes))
+                              notes=tuple(notes), glow=glow)
     if item_type == c.TYPE_ARROW:
         # The ammunition slot is skipped too; its magic counts when fired.
         if magic:
@@ -390,7 +454,9 @@ def effective_stats(item_type: int, base: BaseStats, magic: int = 0,
                               missile_wc=base.wc + magic, missile_dam=base.dam + magic,
                               source=base.source, notes=tuple(notes))
     ranged = item_type == c.TYPE_BOW
-    ac = base.ac + magic if base.ac else 0
+    # The new rule: worn armour turns its "+N" into AC with no base AC too.
+    armour_ac = plus_n_effect and item_type in ARMOUR_TYPES
+    ac = base.ac + magic if base.ac or armour_ac else 0
     block = base.block + magic if base.block else 0
     absorb = base.absorb + magic if base.absorb else 0
     wc = base.wc + magic if base.wc and not ranged else 0
@@ -411,7 +477,7 @@ def effective_stats(item_type: int, base: BaseStats, magic: int = 0,
         if base.protections:
             notes.append("a launcher's protections do not count")
     elif magic and item_type not in MAGIC_HIDDEN_TYPES:
-        added = [label for label, value in (("AC", base.ac), ("WC", base.wc),
+        added = [label for label, value in (("AC", base.ac or armour_ac), ("WC", base.wc),
                                             ("damage", base.dam), ("block", base.block),
                                             ("absorb", base.absorb)) if value]
         if not added:
@@ -472,7 +538,8 @@ def item_effective_stats(client: Any, item: Item) -> EffectiveStats | None:
         return None
     family, base = known
     return effective_stats(item.item_type, base, magic_from_name(item.name, item.item_type),
-                           item.condition, family)
+                           item.condition, family,
+                           plus_n_effect=live_plus_n_effect(client))
 
 
 def stat_lines(stats: EffectiveStats) -> list[tuple[str, str]]:

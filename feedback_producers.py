@@ -7,7 +7,8 @@ reads chat, the network or another player's text. They return ``Finding``s
 for ``feedback.note``:
 
 - **"+N with no effect"** (4.8.3): an examined item of hers whose name shows
-  "+N" on a type and base that gain nothing from it. One aggregate
+  "+N" on a type and base that gain nothing from it (by the rule of her
+  live server's release, learned with "/version"). One aggregate
   ``clarity`` draft for ``atrinik/classic`` lists the families she met.
 - **Book experience at low Int** (4.11.2): an authored book she read at Int
   10 or lower, where ``book_exp_mod`` is negative. One ``bug`` draft for
@@ -50,9 +51,11 @@ LOCK_PATH = Path(__file__).with_name("dependencies.lock.json")
 
 def versions() -> dict[str, str]:
     """Locked content and Classic server releases and this playtester's
-    build. The server's is the locked source release: her client cannot
-    read the live server's build. The lock is read as JSON, not through
-    the downloader module."""
+    build. The server's is the locked source release, which issue versions
+    and recurrence keep using (owner decision, 2026-12-11); the live
+    release her "/version" learns (state.server_release) decides only her
+    "+N" gear rule. The lock is read as JSON, not through the downloader
+    module."""
     global _VERSIONS
     if _VERSIONS is None:
         found: dict[str, str] = {}
@@ -123,8 +126,11 @@ def plus_n_no_effect(entries: Iterable[tuple[str, int, int, Any]], *,
     entry counts when its effective stats come from her examine (an
     artifact can add base stats the archetype lacks; a light needs none,
     since it adds nothing at all) and a note says the "+N" adds nothing.
-    The family is the authored archetype name (or the generic family), never
-    the shown name, which a player could have set."""
+    On a live server with the new "+N" rule (equipment.PLUS_N_EFFECT_RELEASE)
+    armour adds it to AC and a light glows stronger for it, so their notes
+    say so and they no longer count. The family is the authored archetype
+    name (or the generic family), never the shown name, which a player
+    could have set."""
     items = []
     for family, item_type, magic, effective in entries:
         if not magic or effective is None or not family:

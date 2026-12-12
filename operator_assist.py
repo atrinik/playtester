@@ -179,6 +179,10 @@ class OperatorSession(AtrinikClient):
     async def _respond_to_player_chat(self, msg_type: int, text: str) -> None:
         return None
 
+    async def request_server_release(self) -> None:
+        # Only "/tp" and "/create": the played character asks "/version".
+        return None
+
     async def close(self) -> None:
         try:
             await super().close()

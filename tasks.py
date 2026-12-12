@@ -31,7 +31,7 @@ from .client import (COIN_VALUES, MAGIC_CAST_TYPES, AtrinikClient,
 from .equipment import (MAGIC_HIDDEN_TYPES, WEIGHT_NONE, WEIGHT_UNOWNED, BaseStats,
                         GearScorer, base_to_json,
                         examine_answers, gear_examine_pending, gear_examiner,
-                        gear_style, parse_description)
+                        gear_style, live_plus_n_effect, parse_description)
 from . import route_shadow, terrain
 from . import owner_watch
 from . import storage
@@ -3123,6 +3123,8 @@ class InventoryPolicy:
     caster_profile: CasterProfile | None = None
     # GearScorer's profile (equipment.GEAR_STYLES): melee, caster or bow.
     gear_style: str = "melee"
+    # Her live server has the new "+N" rule (equipment.live_plus_n_effect).
+    plus_n_effect: bool = False
 
     reserve_words: tuple[str, ...] = (
         "quest", "key", "talisman", "artifact", "unique", "exceptional",
@@ -3178,18 +3180,22 @@ class InventoryPolicy:
         # same sentinel while parsing an inventory item.
         return not self.needs_identification(item) or item.quality != 255
 
-    # Item types whose + (magic) raises nothing: they have no AC, WC or
-    # damage for it to add to. A bare "+N" ends the identified name; any
-    # real bonus follows it as a title ("of strength").
+    # Item types whose + (magic) raises nothing on a server with the old
+    # "+N" rule: they have no AC, WC or damage for it to add to. A bare
+    # "+N" ends the identified name; any real bonus follows it as a title
+    # ("of strength"). From PLUS_N_EFFECT_RELEASE (``plus_n_effect``) a
+    # light's + brightens it, and only a cursed one ("-N", dimmed) stays.
     WORTHLESS_PLUS_TYPES: tuple[int, ...] = (c.TYPE_LIGHT_APPLY,)
 
     def worthless_plus(self, item: Item) -> bool:
-        """An identified +N item whose + does nothing, such as a +1 torch:
-        junk, though shops still pay for it."""
+        """An identified +N item whose + does nothing, such as a +1 torch
+        on a server with the old rule: junk, though shops still pay for it.
+        On the new rule only a cursed light, which glows dimmer, is."""
+        bonus = r"\s-\d+$" if self.plus_n_effect else r"\s[+-]\d+$"
         return (
             item.item_type in self.WORTHLESS_PLUS_TYPES and
             self.identified(item) and
-            re.search(r"\s[+-]\d+$", item.name) is not None
+            re.search(bonus, item.name) is not None
         )
 
     def sellable_junk(self, item: Item) -> bool:
@@ -13040,6 +13046,9 @@ class JunkPolicy:
     # Never sold, whatever else matches: the best item of some build
     # (storage.best_sets).
     keep_tags: frozenset[int] = frozenset()
+    # Her live server has the new "+N" rule: a +N light (not a cursed
+    # one) is no junk then (InventoryPolicy.worthless_plus).
+    plus_n_effect: bool = False
 
     def junk(self, item: Item) -> bool:
         name = item.name.casefold()
@@ -13056,9 +13065,10 @@ class JunkPolicy:
             return False
         if item.tag in self.sell_tags:
             return True
-        if self.sell_identified_junk and InventoryPolicy().sellable_junk(item):
+        policy = InventoryPolicy(plus_n_effect=self.plus_n_effect)
+        if self.sell_identified_junk and policy.sellable_junk(item):
             return True
-        if InventoryPolicy().preserve(item):
+        if policy.preserve(item):
             return False
         return (item.tag in self.tags or
                 bool(self.patterns) and any(re.search(pattern, name)
@@ -13565,7 +13575,7 @@ class DepositItemsTask(BotTask):
             if len(entry) > 3 and any(text in entry[3] for text in self.GODGIVEN):
                 self._godgiven_seen = True
         self._feedback_start = client.state.message_count
-        policy = InventoryPolicy()
+        policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         items = [
             item for item in client.state.inventory
             if (self.unidentified_only and
