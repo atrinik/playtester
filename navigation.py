@@ -10417,13 +10417,22 @@ ROUTE_DEATH_CHOKEPOINT_SHARE = 0.5
 # contact, or kept finishing fights) is searched anyway, still rate limited:
 # neither selection nor the circuit's hold waits for a search for good.
 ROUTE_DEATH_VERDICT_WAIT_SECONDS = 30.0
-# At most one whole-world reachability search (most of a second on the
-# event loop) per this many seconds, shared by every caller.
+# At most one whole-world reachability search per this many seconds,
+# shared by every caller. Each runs on the planner worker (docs/ROUTING.md
+# 1.12): 0.4 to 0.7 s on a desktop, about 1 s on CT 130, where on the
+# event loop it raised the loop-stall alert while she farmed.
 ROUTE_DEATH_SEARCH_INTERVAL_SECONDS = 2.0
+# A search that has run this long on the worker is given up, and the worker
+# replaced if it still holds it (planner.unstick), as for a ranking
+# (BackgroundPlans.MAX_PENDING_SECONDS); time queued does not count.
+ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS = 300.0
 # Maps reachable from a respawn component: per (graph, map, component,
 # avoided maps, access items).
 _reach_cache: dict[tuple, frozenset[str]] = {}
 _reach_search_after = [0.0]
+# The search under way on the worker, one at a time for every caller:
+# [key, future, when it was first seen running or None], or None.
+_reach_job: list = [None]
 
 
 def route_death_origin(client: AtrinikClient, graph: "WorldGraph"
@@ -10473,7 +10482,12 @@ def _reachable_from(client: AtrinikClient, graph: "WorldGraph", origin,
     """Cached reachable_maps from ``origin``; None while not yet searched.
 
     A search runs only with ``search``, without hostile contact, and at most
-    once per ROUTE_DEATH_SEARCH_INTERVAL_SECONDS across all callers. Contact
+    once per ROUTE_DEATH_SEARCH_INTERVAL_SECONDS across all callers. It runs
+    on the planner worker, one at a time, on the graph's planner view
+    (_search_reach): until it answers, this is None, as for any undecided
+    verdict, and a later tick collects it. Called on the worker itself (a
+    planner there), it searches there and then, leaving the loop's search
+    alone. Contact
     is read from the hits on her, not the combat-mode flag: the server turns
     combat mode on with every hit and keeps it through a death, so live the
     flag held a verdict undecided after a route death for as long as she
@@ -10488,20 +10502,99 @@ def _reachable_from(client: AtrinikClient, graph: "WorldGraph", origin,
            None if offer is None else (offer.edges, offer.closed_exits))
     if key in _reach_cache:
         return _reach_cache[key]
+    on_worker = planner.on_worker()
+    if not on_worker and _reach_job[0] is not None:
+        collected = _collect_reach(client)
+        if collected is not None and collected[0] == key:
+            return collected[1]
+        if _reach_job[0] is not None:
+            return None
     if (not search or (not overdue and _contact_this_life(client)) or
             time.monotonic() < _reach_search_after[0]):
         return None
-    if len(_reach_cache) > 256:
-        _reach_cache.clear()
-    try:
-        reach = graph.reachable_maps(path, xy, allow_locked=access,
-                                     avoided_maps=set(avoided), offer=offer)
-    except ValueError:
-        reach = frozenset()
-    _reach_cache[key] = reach
     _reach_search_after[0] = (time.monotonic() +
                               ROUTE_DEATH_SEARCH_INTERVAL_SECONDS)
-    return reach
+    if on_worker:
+        # Never queued behind the job that asks (a planner on the worker),
+        # and never collecting the loop's search under way.
+        reach = _search_reach(graph, path, xy, access, avoided, offer)
+        _store_reach(key, reach)
+        return reach
+    # The view is made here, warm for the worker (_BackgroundPlan).
+    graph.planner_view()
+    future = planner.submit(_search_reach, graph, path, xy, access, avoided,
+                            offer, brief=True)
+    _reach_job[0] = [key, future, None]
+    collected = _collect_reach(client)
+    return collected[1] if collected is not None else None
+
+
+def _search_reach(graph: "WorldGraph", path: str, xy: tuple[int, int], access,
+                  avoided: frozenset[str],
+                  offer: dialogue_edges.DialogueOffer | None) -> frozenset[str]:
+    """One route-death reach search (_reachable_from), on the planner
+    worker's view of ``graph``; empty when ``xy`` is not walkable."""
+    view = graph.planner_view(planner.worker_generation())
+    try:
+        return view.reachable_maps(path, xy, allow_locked=access,
+                                   avoided_maps=set(avoided), offer=offer)
+    except ValueError:
+        return frozenset()
+
+
+def _store_reach(key: tuple, reach: frozenset[str]) -> None:
+    if len(_reach_cache) > 256:
+        _reach_cache.clear()
+    _reach_cache[key] = reach
+
+
+def _collect_reach(client: Any = None) -> tuple[tuple, frozenset[str]] | None:
+    """The search under way (_reach_job) once it has answered, cached, as
+    (its key, the maps); None while it runs. While it is not done, a worker
+    held by any one job past ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS is
+    replaced (planner.unstick), as BackgroundPlans does, so a hung job
+    ahead of it never leaves the verdict undecided for good; the search
+    itself is given up once it has run that long, so the next one can
+    start. Its error is logged and recorded on ``client``
+    (``route-death-reach-failed``) and dropped: the verdict stays undecided
+    and is searched again, whichever caller (a ``search=False`` read too)
+    collects it. A worker it replaces is recorded as ``planner-replaced``,
+    as BackgroundPlans records it. A dashboard read never waits SQLite's
+    usual 10 s for a record."""
+    recorder = getattr(client, "record_action", None)
+    if recorder is not None and isinstance(client, AtrinikClient):
+        recorder = functools.partial(recorder, save_timeout=route_events.WRITE_TIMEOUT)
+    job = _reach_job[0]
+    if job is None:
+        return None
+    key, future, running_since = job
+    if not future.done():
+        stuck = planner.unstick(ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS)
+        if stuck and recorder is not None:
+            recorder("planner-replaced", f"{stuck}; a fresh planner worker took over")
+        now = time.monotonic()
+        if running_since is None and future.running():
+            job[2] = running_since = now
+        if (running_since is not None and
+                now - running_since > ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS):
+            _reach_job[0] = None
+            future.cancel()
+            log.warning("route-death reach search gave no answer in %.0f s; "
+                        "giving up", now - running_since)
+        return None
+    _reach_job[0] = None
+    if future.cancelled():
+        return None
+    try:
+        reach = future.result()
+    except Exception as exc:
+        log.exception("route-death reach search failed")
+        if recorder is not None:
+            recorder("route-death-reach-failed",
+                     f"{type(exc).__name__}: {exc}"[:200])
+        return None
+    _store_reach(key, reach)
+    return key, reach
 
 
 def route_death_blocked_maps(client: AtrinikClient, graph: "WorldGraph", *,
@@ -13760,7 +13853,11 @@ class FarmCircuitTask(BotTask):
         count as busy (_upgrade_progression), and from
         ROUTE_DEATH_VERDICT_WAIT_SECONDS after the death the verdict is
         searched despite contact or a fight (route_death_overdue), so the
-        hold lasts at most that plus a few rate-limited searches.
+        hold lasts at most that plus a few rate-limited searches, each on
+        the planner worker (_reachable_from): queued behind any plan it
+        runs, typically a ranking of up to a minute. A search that keeps
+        failing leaves it undecided, each failure recorded
+        (route-death-reach-failed).
         """
         if not self.analyzer_driven or self.child is None:
             self._verdict_hold = False
