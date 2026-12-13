@@ -749,22 +749,25 @@ starvations.
     `_component_states`: her journal loading changed the dialogue offer's
     inputs, and the dashboard's read (`dialogue_summary`) checked every
     voyage's route back on the loop (14 to 134 ms each on a desktop).
-    On the loop those checks (`dialogue_edges._routable`) are now one
-    `brief` job on the worker's planner view, given only values read
-    from her state there and then (`_candidates`). Until it answers she
-    is offered no voyage and the closed gated exits stay closed
-    (`_pending`), so nothing planned meanwhile takes a voyage not yet
-    proven safe; the dashboard shows "checking a route back". A planner
-    on the worker that asks still checks there and then. A check for
-    older inputs is dropped, one that has run
-    `EVALUATE_MAX_PENDING_SECONDS` (300 s) is given up, and a failed one
-    is logged and asked again after `EVALUATE_RETRY_SECONDS` (60 s).
+    The dashboard now never checks on the loop: it asks the worker
+    (`dialogue_edges._check_on_worker`, a `brief` job of `_routable` on
+    the worker's own planner view, given only values read from her state
+    there and then, `_candidates`) and shows "checking a route back"
+    until it answers. A plan still gets the offer for her state now: on a
+    cache miss it checks there and then, as it always did, unless the
+    worker has just answered for these inputs. Asked by the dashboard
+    first, the worker usually has. A job for older inputs is dropped, and
+    a failed one is logged and asked again after `EVALUATE_RETRY_SECONDS`
+    (60 s). A plan's first offer after her keys or journal change can
+    still be checked on the loop when no dashboard read came first.
 
 Still on the loop, each measured offline from `world_7_79` and visible to
 the watchdog when it runs long: a care crossing's walk to her savebed
 (`_begin_care_staging`); an essential or critical trip's plan while the
 worker is busy; the other direct `_plan` probes outside a trip's start
-and replan; `town_safely_reachable`, which
+and replan; a plan's first dialogue offer after her keys or journal
+change when the worker has not checked them yet (0.7 s cold, cached on
+her client after); `town_safely_reachable`, which
 caps its new strict plans per call; and `graph_route_open` in
 `_wait_for_exclusions` (cooperative only in `graph_route_open_async`).
 

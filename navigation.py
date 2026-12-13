@@ -11761,6 +11761,18 @@ def _bed_walk(graph: WorldGraph, bed_map: str, point: tuple[int, int],
     return options
 
 
+def _step_savebed_on_worker(search: SavebedSearch, generation: int) -> None:
+    """One SavebedSearch step, on the planner worker of ``generation``,
+    whose planner view the search plans on. A job a replaced worker handed
+    to its successor (planner.unstick) does not step: that view may still
+    be in use by the abandoned thread, and the circuit starts the search
+    again on the successor's view (FarmCircuitTask._savebed_search)."""
+    running = planner.worker_generation()
+    if running is not None and running != generation:
+        return
+    search.step()
+
+
 def savebed_walk(graph: WorldGraph, bed_map: str, bed_xy: tuple[int, int],
                  spot_maps: Iterable[str], *,
                  returns: ApartmentReturns | None = None,
@@ -15541,7 +15553,9 @@ class FarmCircuitTask(BotTask):
                 return False
         if search.done:
             return True
-        self._bed_step = [search, planner.submit(search.step, brief=True), None]
+        self._bed_step = [search, planner.submit(
+            _step_savebed_on_worker, search, self._bed_search[0][-1],
+            brief=True), None]
         # Inline (a test's planner), or already answered: take it now.
         if self._bed_step[1].done():
             future = self._bed_step[1]
