@@ -10559,8 +10559,11 @@ def _collect_reach(client: Any = None) -> tuple[tuple, frozenset[str]] | None:
     (``route-death-reach-failed``) and dropped: the verdict stays undecided
     and is searched again, whichever caller (a ``search=False`` read too)
     collects it. A worker it replaces is recorded as ``planner-replaced``,
-    as BackgroundPlans records it."""
+    as BackgroundPlans records it. A dashboard read never waits SQLite's
+    usual 10 s for a record."""
     recorder = getattr(client, "record_action", None)
+    if recorder is not None and isinstance(client, AtrinikClient):
+        recorder = functools.partial(recorder, save_timeout=route_events.WRITE_TIMEOUT)
     job = _reach_job[0]
     if job is None:
         return None
