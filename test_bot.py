@@ -181,8 +181,8 @@ class RouteDeathReachIsolation:
     """Mixin for tests that record route deaths.
 
     Route-death reach (navigation._reach_cache) is cached per process and
-    rate limited (navigation._reach_search_after): every test starts and
-    ends with neither, whatever ran before it, and searches are not rate
+    rate limited (navigation._reach_search_after), one search at a time
+    (navigation._reach_job): every test starts and ends with none of them, whatever ran before it, and searches are not rate
     limited unless a test patches the interval back.
     """
 
@@ -194,6 +194,7 @@ class RouteDeathReachIsolation:
         def reset():
             navigation._reach_cache.clear()
             navigation._reach_search_after[0] = 0.0
+            navigation._reach_job[0] = None
 
         reset()
         self.addCleanup(reset)
@@ -47499,6 +47500,168 @@ class PlanningOffLoopTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertIsNot(seen[0][0], threading.main_thread())
         self.assertIsInstance(seen[0][1], PlanningClient)
+
+    def reach_isolated(self):
+        """No route-death reach cached, rate limited or under way, before
+        or after the test (RouteDeathReachIsolation)."""
+        from . import navigation
+
+        def reset():
+            navigation._reach_cache.clear()
+            navigation._reach_search_after[0] = 0.0
+            navigation._reach_job[0] = None
+
+        reset()
+        self.addCleanup(reset)
+        self.enterContext(patch.object(
+            navigation, "ROUTE_DEATH_SEARCH_INTERVAL_SECONDS", 0.0))
+
+    def held_reach(self):
+        """WorldGraph.reachable_maps held until the returned event is set;
+        each call's thread and graph are kept in the returned list."""
+        release, seen = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def reachable(graph, path, xy, **kwargs):
+            seen.append((threading.current_thread(), graph, kwargs))
+            release.wait(5)
+            return frozenset({path, "/shattered_islands/world_8_79"})
+
+        self.enterContext(patch.object(WorldGraph, "reachable_maps", reachable))
+        return release, seen
+
+    def test_route_death_reach_never_searches_on_the_tick(self):
+        # Live on v1.156.0 (2026-12-13), farming world_17_73 with three
+        # route recalls in six hours: "Event loop stalled: 1.0s late ...
+        # blocked in grid_search < local_path < _transition <
+        # _expand_component_states < drain < _component_states". Each
+        # whole-world reach search for the route-death verdict took 0.4 to
+        # 0.7 s on a desktop (805 maps from her savebed), more on CT 130.
+        from . import navigation
+
+        self.reach_isolated()
+        release, seen = self.held_reach()
+        graph = WorldGraph()
+        client = self.client()
+        origin = (self.BED, (16, 3), (16, 3), True)
+        access = frozenset({"key"})
+        started = time.monotonic()
+        self.assertIsNone(navigation._reachable_from(
+            client, graph, origin, frozenset(), access, True))
+        # The tick never waited for the search.
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.wait_for(lambda: seen)
+        # While it runs, every verdict is undecided and no other search
+        # starts: one at a time, shared by every caller.
+        self.assertIsNone(navigation._reachable_from(
+            client, graph, origin, frozenset(), access, True))
+        self.assertIsNone(navigation._reachable_from(
+            client, graph, origin, frozenset({"/a"}), access, True))
+        release.set()
+        self.wait_for(lambda: navigation._reach_job[0][1].done())
+        # A later tick collects it, and later calls read the cache.
+        reach = frozenset({self.BED, "/shattered_islands/world_8_79"})
+        self.assertEqual(navigation._reachable_from(
+            client, graph, origin, frozenset(), access, False), reach)
+        self.assertEqual(navigation._reachable_from(
+            client, graph, origin, frozenset(), access, False), reach)
+        self.assertEqual(len(seen), 1)
+        thread, searched, kwargs = seen[0]
+        self.assertIsNot(thread, threading.main_thread())
+        # On the worker's own view, with the caller's inputs.
+        self.assertIs(searched, graph.planner_view())
+        self.assertIsNot(searched, graph)
+        self.assertEqual(kwargs, {"allow_locked": access, "avoided_maps": set(),
+                                  "offer": None})
+
+    def test_route_death_blocked_maps_holds_while_the_worker_searches(self):
+        from . import navigation
+        from .navigation import route_death_blocked_maps
+
+        self.reach_isolated()
+        release, seen = self.held_reach()
+        graph = WorldGraph()
+        graph.nodes[self.BED] = MapNode(self.BED, width=24, height=24)
+        graph.nodes["/shattered_islands/world_8_79"] = MapNode(
+            "/shattered_islands/world_8_79", width=24, height=24)
+        client = self.client()
+        client.state.savebed_map, client.state.savebed_xy = self.BED, (16, 3)
+        client.state.farm_adaptations["spot"] = {"kit_failures": [{
+            "time": time.time(), "cause": "route", "kind": "death",
+            "map": "/shattered_islands/world_8_79", "map_damage": 120,
+            "kit": {}}]}
+        with patch.object(WorldGraph, "_component",
+                          lambda self, path, xy, **kwargs: {(16, 3)}):
+            started = time.monotonic()
+            self.assertIsNone(route_death_blocked_maps(client, graph))
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.wait_for(lambda: seen)
+            self.assertIsNone(route_death_blocked_maps(client, graph))
+            release.set()
+            # Everywhere, then without the death map: two searches, each
+            # collected on a later call.
+            deadline = time.monotonic() + 5
+            blocked = None
+            while blocked is None and time.monotonic() < deadline:
+                blocked = route_death_blocked_maps(client, graph)
+                time.sleep(0.01)
+        self.assertEqual(blocked, frozenset())
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all(thread is not threading.main_thread()
+                            for thread, _, _ in seen))
+        self.assertEqual([kwargs["avoided_maps"] for _, _, kwargs in seen],
+                         [set(), {"/shattered_islands/world_8_79"}])
+        self.assertIsNone(navigation._reach_job[0])
+
+    def test_a_reach_search_that_never_answers_is_given_up(self):
+        from . import navigation
+        from . import planner as planner_module
+
+        self.reach_isolated()
+        release, seen = self.held_reach()
+        graph = WorldGraph()
+        client = self.client()
+        origin = (self.BED, (16, 3), (16, 3), True)
+        unstick = self.enterContext(patch.object(
+            planner_module, "unstick", return_value=""))
+        self.assertIsNone(navigation._reachable_from(
+            client, graph, origin, frozenset(), False, True))
+        self.wait_for(lambda: seen)
+        job = navigation._reach_job[0]
+        self.wait_for(lambda: job[1].running())
+        # Time queued does not count; once seen running, it does.
+        self.assertIsNone(navigation._reachable_from(
+            client, graph, origin, frozenset(), False, False))
+        self.assertIsNotNone(job[2])
+        with patch.object(navigation, "ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS", 0.0), \
+                self.assertLogs("atrinik_bot.navigation", "WARNING"):
+            self.assertIsNone(navigation._reachable_from(
+                client, graph, origin, frozenset(), False, False))
+        self.assertIsNone(navigation._reach_job[0])
+        unstick.assert_called_once_with(0.0)
+        # Its answer, if it ever comes, is never read.
+        release.set()
+        self.wait_for(job[1].done)
+        self.assertNotIn(origin[0], {key[1] for key in navigation._reach_cache})
+
+    def test_on_the_worker_a_reach_search_answers_at_once(self):
+        # A planner already on the worker searches there and then: it
+        # never waits for a job queued behind itself.
+        from . import navigation
+        from . import planner as planner_module
+
+        self.reach_isolated()
+        release, seen = self.held_reach()
+        release.set()
+        graph = WorldGraph()
+        client = self.client()
+        origin = (self.BED, (16, 3), (16, 3), True)
+        reach = planner_module.submit(
+            navigation._reachable_from, client, graph, origin, frozenset(),
+            False, True).result(5)
+        self.assertEqual(reach, frozenset({self.BED, "/shattered_islands/world_8_79"}))
+        self.assertIsNone(navigation._reach_job[0])
+        self.assertIsNot(seen[0][0], threading.main_thread())
 
     def test_on_the_worker_a_route_plans_on_the_planner_view(self):
         from . import planner as planner_module

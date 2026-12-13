@@ -703,6 +703,26 @@ starvations.
   `allow_ranged_hazard_fallback` (`_retry_unavoidable_return_route`) then
   searches only the fallback tier, the tier the full search would reach
   anyway; any change of input searches every tier again.
+- **Route-death reach searches here (2026-12-13).** Live on v1.156.0,
+  farming `world_17_73` with three route recalls in six hours, she
+  stalled 1.0 s late "blocked in `grid_search` < `local_path` <
+  `_transition` < `_expand_component_states` < `drain` <
+  `_component_states`": #94's farm-choice verdict
+  (`route_death_blocked_maps`, `_reachable_from`) ran each whole-world
+  `reachable_maps` on the loop, one per
+  `ROUTE_DEATH_SEARCH_INTERVAL_SECONDS` (2 s), from her savebed and then
+  without each death map. Offline from `world_7_79` (805 maps) one took
+  0.4 to 0.7 s on a desktop, so about 1 s on CT 130. Each now runs on
+  the worker, on its planner view (`_search_reach`), one at a time for
+  every caller; until it answers the verdict is undecided (None), which
+  the farm choice, the circuit's hold and the dashboard already treat as
+  not yet searched, and a later tick collects it. The contact and
+  overdue rules, the rate limit and the cache are unchanged. A search
+  that has run `ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS` (300 s) is given
+  up and the worker unstuck, as for a ranking; one called on the worker
+  searches there and then. The same three-recall verdict offline: the
+  longest call on the loop 694 ms before, 1 ms now; the worst loop lag
+  413 ms before, 6 ms now; decided after 10.4 s before, 8.7 s now.
 
 Still on the loop, each measured offline from `world_7_79` and visible to
 the watchdog when it runs long: a care crossing's walk to her savebed
@@ -710,9 +730,8 @@ the watchdog when it runs long: a care crossing's walk to her savebed
 worker is busy; the other direct `_plan` probes outside a trip's start
 and replan; the first dialogue offer after her keys or journal change
 (0.7 s cold, cached on her client after); `town_safely_reachable`, which
-caps its new strict plans per call; `graph_route_open` in
-`_wait_for_exclusions` (cooperative only in `graph_route_open_async`);
-and the farm choice's reach checks.
+caps its new strict plans per call; and `graph_route_open` in
+`_wait_for_exclusions` (cooperative only in `graph_route_open_async`).
 
 ### 1.13 Strict errands from a farm (2026-12-11)
 
