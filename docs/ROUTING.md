@@ -755,11 +755,12 @@ starvations.
     there and then, `_candidates`) and shows "checking a route back"
     until it answers. A plan still gets the offer for her state now: on a
     cache miss it checks there and then, as it always did, unless the
-    worker has just answered for these inputs. Asked by the dashboard
-    first, the worker usually has. A job for older inputs is dropped, and
+    worker has just answered for these inputs; when the dashboard asked
+    first and the worker was free, it has. A job for older inputs is dropped, and
     a failed one is logged and asked again after `EVALUATE_RETRY_SECONDS`
-    (60 s). A plan's first offer after her keys or journal change can
-    still be checked on the loop when no dashboard read came first.
+    (60 s). A plan's first offer after her keys or journal change is
+    still checked on the loop when no dashboard read came first, or
+    before the worker has answered one (queued behind a ranking).
 
 Still on the loop, each measured offline from `world_7_79` and visible to
 the watchdog when it runs long: a care crossing's walk to her savebed

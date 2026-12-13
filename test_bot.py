@@ -45004,12 +45004,12 @@ class DialogueEdgeTests(unittest.IsolatedAsyncioTestCase):
             future, _, _ = jobs[2]
             future.set_running_or_notify_cancel()
             future.set_exception(RuntimeError("boom"))
-            self.client.state.savebed_map = ""
             with self.assertLogs("atrinik_bot.dialogue_edges", "ERROR"):
-                self.client.state.savebed_map = "/dock"
                 self.assertEqual(summary(self.client, self.graph)["voyages"][0]["status"],
                                  "checking a route back")
-            self.client.state.savebed_map = "/isle"
+            # Inputs not yet asked about (her savebed on the far shore): no
+            # new job until the retry time has passed.
+            self.client.state.savebed_map = "/far"
             summary(self.client, self.graph)
             self.assertEqual(len(jobs), 3)
 
