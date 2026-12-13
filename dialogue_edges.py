@@ -595,8 +595,11 @@ def refuse(client: Any, graph: Any, voyage: Voyage, reason: str, *,
         pass
 
 
-def _evaluate(client: Any, graph: Any) -> tuple[DialogueOffer, list[dict]]:
-    """The offer for her state now, and each voyage's status."""
+def _candidates(client: Any, graph: Any) -> tuple[list, dict[int, str], list,
+                                                frozenset, str, Any]:
+    """What can be read cheaply from her state: every voyage, the status of
+    those not offered for her journal, keys or refusals, the candidates
+    left, the closed gated exits, her savebed and her access set."""
     from .unlocks import unlock_state
     state = unlock_state(client, graph)
     now = time.time()
@@ -620,6 +623,15 @@ def _evaluate(client: Any, graph: Any) -> tuple[DialogueOffer, list[dict]]:
     closed = frozenset(key for key, requirement in
                        getattr(graph, "gated_exits", {}).items()
                        if not state.met(requirement))
+    return voyages, status, candidates, closed, savebed, state.access
+
+
+def _routable(graph: Any, candidates: list, closed: frozenset, savebed: str,
+              access: Any) -> tuple[DialogueOffer, list, dict[int, str]]:
+    """The candidates with a known route back, as an offer, the voyages
+    kept, and why each other one was dropped. It reads no state of hers,
+    only these values, so it can run on the planner worker (_cached)."""
+    status: dict[int, str] = {}
     # No voyage may strand her: from its arrival there must be a route,
     # over the static graph and the other voyages offered, back to where
     # she boarded or to her savebed. Dropping one can strand another, so
@@ -636,7 +648,7 @@ def _evaluate(client: Any, graph: Any) -> tuple[DialogueOffer, list[dict]]:
             try:
                 reached = graph.reachable_maps(
                     edge.destination, (edge.destination_x, edge.destination_y),
-                    allow_locked=state.access, offer=offer, stop_maps=homes)
+                    allow_locked=access, offer=offer, stop_maps=homes)
             except ValueError:
                 reached = frozenset()
             if reached & homes:
@@ -646,14 +658,33 @@ def _evaluate(client: Any, graph: Any) -> tuple[DialogueOffer, list[dict]]:
         if len(kept) == len(candidates):
             break
         candidates = kept
-    for voyage in candidates:
-        status[id(voyage)] = "offered"
-    rows = [{**voyage.summary(), "status": status.get(id(voyage), "")}
+    return offer, candidates, status
+
+
+def _rows(voyages: list, status: dict[int, str]) -> list[dict]:
+    return [{**voyage.summary(), "status": status.get(id(voyage), "")}
             for voyage in voyages]
-    return offer, rows
+
+
+def _evaluate(client: Any, graph: Any) -> tuple[DialogueOffer, list[dict]]:
+    voyages, status, candidates, closed, savebed, access = _candidates(client, graph)
+    offer, kept, dropped = _routable(graph, candidates, closed, savebed, access)
+    status.update(dropped)
+    for voyage in kept:
+        status[id(voyage)] = "offered"
+    return offer, _rows(voyages, status)
+
+
+# A route-back check still under way stands in this long at most, from when
+# it started running on the planner worker; then it is given up and asked
+# again (_cached).
+EVALUATE_MAX_PENDING_SECONDS = 300.0
+# A check that failed is asked again after this long.
+EVALUATE_RETRY_SECONDS = 60.0
 
 
 def _cached(client: Any, graph: Any) -> tuple[DialogueOffer, list[dict]]:
+    from . import planner
     from .unlocks import unlock_state
     state = unlock_state(client, graph)
     refusals = getattr(client, "_dialogue_refusals", None) or {}
@@ -664,12 +695,98 @@ def _cached(client: Any, graph: Any) -> tuple[DialogueOffer, list[dict]]:
     if (isinstance(cache, tuple) and cache[0] == key and cache[1] is graph and
             all(row.get("until", 0) > time.time() for row in refusals.values())):
         return cache[2]
-    result = _evaluate(client, graph)
+    if planner.on_worker() or getattr(graph, "_is_planner_view", False):
+        result = _evaluate(client, graph)
+    else:
+        result = _evaluate_off_loop(client, graph, key)
+        if result is None:
+            return _pending(client, graph)
     try:
         client._dialogue_offer_cache = (key, graph, result)
     except AttributeError:
         pass
     return result
+
+
+def _evaluate_off_loop(client: Any, graph: Any,
+                       key: tuple) -> tuple[DialogueOffer, list[dict]] | None:
+    """On the event loop: the route-back checks (_routable) for ``key`` on
+    the planner worker, as a brief job; the result once it has answered,
+    None while it runs.
+
+    Each voyage's check is a map search: 14 to 134 ms on a desktop, about
+    1.5 times that in CT 130, all seven about 0.6 s there. Live on
+    2026-12-13 (v1.157.0) her journal loading at login changed the key
+    and the dashboard's read (dialogue_summary) ran them on the loop: a
+    1.7 s stall in ``_component_states``. One check runs at a time; one
+    for an older key is dropped. One that has run past
+    EVALUATE_MAX_PENDING_SECONDS is given up and asked again."""
+    from . import planner
+    job = getattr(client, "_dialogue_offer_job", None)
+    if job is not None:
+        job_key, future, parts, running_since = job
+        if job_key != key:
+            future.cancel()
+            job = None
+        elif not future.done():
+            now = time.monotonic()
+            if running_since is None and future.running():
+                job[3] = running_since = now
+            if (running_since is not None and
+                    now - running_since > EVALUATE_MAX_PENDING_SECONDS):
+                future.cancel()
+                job = None
+            else:
+                return None
+    if job is None:
+        if time.monotonic() < getattr(client, "_dialogue_offer_retry_at", 0.0):
+            return None
+        parts = _candidates(client, graph)
+        voyages, status, candidates, closed, savebed, access = parts
+        view = graph.planner_view() if hasattr(graph, "planner_view") else graph
+        future = planner.submit(_routable, view, candidates, closed, savebed,
+                                access, brief=True)
+        job = [key, future, parts, None]
+        try:
+            client._dialogue_offer_job = job
+        except AttributeError:
+            pass
+        if not future.done():
+            return None
+    try:
+        client._dialogue_offer_job = None
+    except AttributeError:
+        pass
+    _, future, parts, _ = job
+    if future.cancelled():
+        return None
+    voyages, status, _, _, _, _ = parts
+    status = dict(status)
+    try:
+        offer, kept, dropped = future.result()
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception("dialogue route-back check failed")
+        try:
+            client._dialogue_offer_retry_at = time.monotonic() + EVALUATE_RETRY_SECONDS
+        except AttributeError:
+            pass
+        return None
+    status.update(dropped)
+    for voyage in kept:
+        status[id(voyage)] = "offered"
+    return offer, _rows(voyages, status)
+
+
+def _pending(client: Any, graph: Any) -> tuple[DialogueOffer, list[dict]]:
+    """While the route-back checks run: no voyage, and the closed gated
+    exits still closed, so a plan made meanwhile takes no voyage that is
+    not yet proven safe; candidates show as being checked."""
+    voyages, status, candidates, closed, _, _ = _candidates(client, graph)
+    status = dict(status)
+    for voyage in candidates:
+        status[id(voyage)] = "checking a route back"
+    return make_offer((), closed), _rows(voyages, status)
 
 
 def dialogue_offer(client: Any, graph: Any) -> DialogueOffer | None:

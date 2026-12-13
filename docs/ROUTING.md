@@ -728,13 +728,43 @@ starvations.
   and the circuit's hold on it, can take a minute longer. The same three-recall verdict offline: the
   longest call on the loop 694 ms before, 1 ms now; the worst loop lag
   413 ms before, 6 ms now; decided after 10.4 s before, 8.7 s now.
+- **Savebed walks and voyage checks here too (2026-12-13).** Two more
+  stalls, live:
+  - On v1.156.0, farming `underground_city_2_0`, she stalled four times
+    in a row, 1.3 to 1.4 s each, "blocked in `grid_search` < ... <
+    `route_points_iter` < `drain`". The farm circuit's nearest-savebed
+    search (`_needs_savebed`, `SavebedSearch`) prices each bed with a
+    whole-world tile route (`_bed_walk`), one per tick, on the loop. Each
+    step is now a `brief` job on the worker
+    (`FarmCircuitTask._step_savebed_search`), on the worker's planner
+    view; the loop collects it on a later tick and asks for the next.
+    One step runs at a time. A search whose inputs change (or whose
+    worker is replaced) starts again and drops the step under way; a
+    step that has run `SAVEBED_STEP_MAX_PENDING_SECONDS` (300 s) is
+    given up, and a failed one is logged and recorded
+    (`savebed-search-failed`), and the search waits
+    `SAVEBED_SEARCH_RETRY_SECONDS` (300 s). Until it is done the circuit
+    keeps her bed, as it did while the search spread over ticks.
+  - On v1.157.0, at login, she stalled 1.7 s "in idle" in
+    `_component_states`: her journal loading changed the dialogue offer's
+    inputs, and the dashboard's read (`dialogue_summary`) checked every
+    voyage's route back on the loop (14 to 134 ms each on a desktop).
+    On the loop those checks (`dialogue_edges._routable`) are now one
+    `brief` job on the worker's planner view, given only values read
+    from her state there and then (`_candidates`). Until it answers she
+    is offered no voyage and the closed gated exits stay closed
+    (`_pending`), so nothing planned meanwhile takes a voyage not yet
+    proven safe; the dashboard shows "checking a route back". A planner
+    on the worker that asks still checks there and then. A check for
+    older inputs is dropped, one that has run
+    `EVALUATE_MAX_PENDING_SECONDS` (300 s) is given up, and a failed one
+    is logged and asked again after `EVALUATE_RETRY_SECONDS` (60 s).
 
 Still on the loop, each measured offline from `world_7_79` and visible to
 the watchdog when it runs long: a care crossing's walk to her savebed
 (`_begin_care_staging`); an essential or critical trip's plan while the
 worker is busy; the other direct `_plan` probes outside a trip's start
-and replan; the first dialogue offer after her keys or journal change
-(0.7 s cold, cached on her client after); `town_safely_reachable`, which
+and replan; `town_safely_reachable`, which
 caps its new strict plans per call; and `graph_route_open` in
 `_wait_for_exclusions` (cooperative only in `graph_route_open_async`).
 
