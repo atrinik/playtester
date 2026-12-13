@@ -47675,26 +47675,66 @@ class PlanningOffLoopTests(unittest.TestCase):
         self.reach_isolated()
         graph = WorldGraph()
         client = self.client()
+        recorded = []
+        client.record_action = lambda action, detail="", **_: recorded.append(
+            (action, detail))
         origin = (self.BED, (16, 3), (16, 3), True)
-        with patch.object(WorldGraph, "reachable_maps",
-                          side_effect=RuntimeError("broken")):
+        release, failing = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def broken(graph, path, xy, **kwargs):
+            failing.append(True)
+            release.wait(5)
+            raise RuntimeError("broken")
+
+        with patch.object(WorldGraph, "reachable_maps", broken):
             self.assertIsNone(navigation._reachable_from(
                 client, graph, origin, frozenset(), False, True))
-            self.wait_for(navigation._reach_job[0][1].done)
-            # A dashboard read collects it: logged, not raised there.
+            job = navigation._reach_job[0]
+            self.wait_for(lambda: failing)
+            release.set()
+            self.wait_for(job[1].done)
+            # A dashboard read collects it: logged and recorded, not raised.
             with self.assertLogs("atrinik_bot.navigation", "ERROR"):
                 self.assertIsNone(navigation._reachable_from(
                     client, graph, origin, frozenset(), False, False))
+        self.assertEqual(recorded, [("route-death-reach-failed",
+                                     "RuntimeError: broken")])
         self.assertIsNone(navigation._reach_job[0])
         self.assertEqual(navigation._reach_cache, {})
+        # Searched again on the next asking tick.
         release, _ = self.held_reach()
-        release.set()
         self.assertIsNone(navigation._reachable_from(
             client, graph, origin, frozenset(), False, True))
-        self.wait_for(navigation._reach_job[0][1].done)
+        job = navigation._reach_job[0]
+        release.set()
+        self.wait_for(job[1].done)
         self.assertEqual(navigation._reachable_from(
             client, graph, origin, frozenset(), False, False),
             frozenset({self.BED, "/shattered_islands/world_8_79"}))
+
+    def test_a_worker_replaced_by_a_reach_poll_is_recorded(self):
+        from . import navigation
+        from . import planner as planner_module
+
+        self.reach_isolated()
+        release, seen = self.held_reach()
+        client = self.client()
+        recorded = []
+        client.record_action = lambda action, detail="", **_: recorded.append(
+            (action, detail))
+        origin = (self.BED, (16, 3), (16, 3), True)
+        self.assertIsNone(navigation._reachable_from(
+            client, WorldGraph(), origin, frozenset(), False, True))
+        self.wait_for(lambda: seen)
+        with patch.object(planner_module, "unstick",
+                          return_value="planner worker 1 ran one job"):
+            self.assertIsNone(navigation._reachable_from(
+                client, WorldGraph(), origin, frozenset(), False, False))
+        self.assertEqual(recorded, [(
+            "planner-replaced",
+            "planner worker 1 ran one job; a fresh planner worker took over")])
+        release.set()
 
     def test_on_the_worker_a_reach_search_answers_at_once(self):
         # A planner already on the worker searches there and then: it

@@ -10504,7 +10504,7 @@ def _reachable_from(client: AtrinikClient, graph: "WorldGraph", origin,
         return _reach_cache[key]
     on_worker = planner.on_worker()
     if not on_worker and _reach_job[0] is not None:
-        collected = _collect_reach()
+        collected = _collect_reach(client)
         if collected is not None and collected[0] == key:
             return collected[1]
         if _reach_job[0] is not None:
@@ -10525,7 +10525,7 @@ def _reachable_from(client: AtrinikClient, graph: "WorldGraph", origin,
     future = planner.submit(_search_reach, graph, path, xy, access, avoided,
                             offer, brief=True)
     _reach_job[0] = [key, future, None]
-    collected = _collect_reach()
+    collected = _collect_reach(client)
     return collected[1] if collected is not None else None
 
 
@@ -10548,22 +10548,27 @@ def _store_reach(key: tuple, reach: frozenset[str]) -> None:
     _reach_cache[key] = reach
 
 
-def _collect_reach() -> tuple[tuple, frozenset[str]] | None:
+def _collect_reach(client: Any = None) -> tuple[tuple, frozenset[str]] | None:
     """The search under way (_reach_job) once it has answered, cached, as
     (its key, the maps); None while it runs. While it is not done, a worker
     held by any one job past ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS is
     replaced (planner.unstick), as BackgroundPlans does, so a hung job
     ahead of it never leaves the verdict undecided for good; the search
     itself is given up once it has run that long, so the next one can
-    start. Its error is logged and dropped: the verdict stays undecided and
-    is searched again, whichever caller (a ``search=False`` read too)
-    collects it."""
+    start. Its error is logged and recorded on ``client``
+    (``route-death-reach-failed``) and dropped: the verdict stays undecided
+    and is searched again, whichever caller (a ``search=False`` read too)
+    collects it. A worker it replaces is recorded as ``planner-replaced``,
+    as BackgroundPlans records it."""
+    recorder = getattr(client, "record_action", None)
     job = _reach_job[0]
     if job is None:
         return None
     key, future, running_since = job
     if not future.done():
-        planner.unstick(ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS)
+        stuck = planner.unstick(ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS)
+        if stuck and recorder is not None:
+            recorder("planner-replaced", f"{stuck}; a fresh planner worker took over")
         now = time.monotonic()
         if running_since is None and future.running():
             job[2] = running_since = now
@@ -10579,8 +10584,11 @@ def _collect_reach() -> tuple[tuple, frozenset[str]] | None:
         return None
     try:
         reach = future.result()
-    except Exception:
+    except Exception as exc:
         log.exception("route-death reach search failed")
+        if recorder is not None:
+            recorder("route-death-reach-failed",
+                     f"{type(exc).__name__}: {exc}"[:200])
         return None
     _store_reach(key, reach)
     return key, reach
@@ -13844,7 +13852,9 @@ class FarmCircuitTask(BotTask):
         searched despite contact or a fight (route_death_overdue), so the
         hold lasts at most that plus a few rate-limited searches, each on
         the planner worker (_reachable_from): queued behind any plan it
-        runs, a ranking up to a minute.
+        runs, typically a ranking of up to a minute. A search that keeps
+        failing leaves it undecided, each failure recorded
+        (route-death-reach-failed).
         """
         if not self.analyzer_driven or self.child is None:
             self._verdict_hold = False
