@@ -10426,6 +10426,11 @@ ROUTE_DEATH_SEARCH_INTERVAL_SECONDS = 2.0
 # replaced if it still holds it (planner.unstick), as for a ranking
 # (BackgroundPlans.MAX_PENDING_SECONDS); time queued does not count.
 ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS = 300.0
+# One savebed search step on the planner worker (FarmCircuitTask.
+# _step_savebed_search): a route that takes longer is given up, and a
+# failed search waits this long to start again.
+SAVEBED_STEP_MAX_PENDING_SECONDS = 300.0
+SAVEBED_SEARCH_RETRY_SECONDS = 300.0
 # Maps reachable from a respawn component: per (graph, map, component,
 # avoided maps, access items).
 _reach_cache: dict[tuple, frozenset[str]] = {}
@@ -11756,6 +11761,18 @@ def _bed_walk(graph: WorldGraph, bed_map: str, point: tuple[int, int],
     return options
 
 
+def _step_savebed_on_worker(search: SavebedSearch, generation: int) -> None:
+    """One SavebedSearch step, on the planner worker of ``generation``,
+    whose planner view the search plans on. A job a replaced worker handed
+    to its successor (planner.unstick) does not step: that view may still
+    be in use by the abandoned thread, and the circuit starts the search
+    again on the successor's view (FarmCircuitTask._savebed_search)."""
+    running = planner.worker_generation()
+    if running is not None and running != generation:
+        return
+    search.step()
+
+
 def savebed_walk(graph: WorldGraph, bed_map: str, bed_xy: tuple[int, int],
                  spot_maps: Iterable[str], *,
                  returns: ApartmentReturns | None = None,
@@ -12485,6 +12502,9 @@ class FarmCircuitTask(BotTask):
         # Bed tiles that could not be reached or applied, as (map, tile).
         self._bed_failed: set[tuple[str, tuple[int, int]]] = set()
         self._bed_search: tuple[tuple, SavebedSearch] | None = None
+        # The search's step on the planner worker (_step_savebed_search):
+        # [its search, the future, when it started running or None].
+        self._bed_step: list | None = None
         self._selling: NavigateThenTask | None = None
         self._selling_retry_at = 0.0
         # Raising money for the depletion cure from apartment stock: the
@@ -15474,13 +15494,93 @@ class FarmCircuitTask(BotTask):
         access = unlocks.unlock_state(client, self.graph).access
         # Only her own apartment's bed is hers.
         owned = self._apartment(client)
+        # Its routes run on the planner worker (_step_savebed_search), on
+        # that worker's view of the graph: a replaced worker starts it again
+        # on its successor's view.
+        generation = planner.generation()
         key = (self._spot_maps(), frozenset(self._bed_failed), current,
-               frozenset(returns.items()), access, owned)
+               frozenset(returns.items()), access, owned, generation)
         if self._bed_search is None or self._bed_search[0] != key:
             self._bed_search = (key, SavebedSearch(
-                self.graph, key[0], owned=(owned,), excluded_tiles=self._bed_failed,
+                self.graph.planner_view(generation), key[0], owned=(owned,),
+                excluded_tiles=self._bed_failed,
                 current=current, returns=returns, access=access))
         return self._bed_search[1]
+
+    def _step_savebed_search(self, client: AtrinikClient,
+                             search: SavebedSearch) -> bool:
+        """Advance ``search`` by one exact route on the planner worker;
+        True once it is done.
+
+        Each step is a whole-world tile route (_bed_walk): about a second
+        in CT 130. Live on 2026-12-13 (v1.156.0) four steps in a row held
+        the event loop 1.3-1.4 s each while she farmed
+        ``underground_city_2_0`` (route_points_iter < drain). A step is a
+        brief job, like a route-death reach search (planner.submit), so an
+        urgent trip still plans behind it rather than on the loop. One
+        step runs at a time; a step of a search since replaced is dropped,
+        and one that runs longer than SAVEBED_STEP_MAX_PENDING_SECONDS is
+        given up (the worker replaced, planner.unstick), which restarts
+        the search. Its error is logged and recorded
+        (``savebed-search-failed``), and the search is tried again after
+        SAVEBED_SEARCH_RETRY_SECONDS."""
+        job = self._bed_step
+        if job is not None:
+            stepping, future, running_since = job
+            if stepping is not search:
+                future.cancel()
+                self._bed_step = job = None
+            elif not future.done():
+                recorder = getattr(client, "record_action", None)
+                stuck = planner.unstick(SAVEBED_STEP_MAX_PENDING_SECONDS)
+                if stuck and recorder is not None:
+                    recorder("planner-replaced",
+                             f"{stuck}; a fresh planner worker took over")
+                now = time.monotonic()
+                if running_since is None and future.running():
+                    job[2] = running_since = now
+                if (running_since is not None and
+                        now - running_since > SAVEBED_STEP_MAX_PENDING_SECONDS):
+                    self._bed_step = None
+                    self._bed_search = None
+                    future.cancel()
+                    log.warning("savebed search step gave no answer in %.0f s; "
+                                "starting again", now - running_since)
+                return False
+        if job is not None:
+            self._bed_step = None
+            if not self._settle_savebed_step(client, job[1]):
+                return False
+        if search.done:
+            return True
+        self._bed_step = [search, planner.submit(
+            _step_savebed_on_worker, search, self._bed_search[0][-1],
+            brief=True), None]
+        # Inline (a test's planner), or already answered: take it now.
+        if self._bed_step[1].done():
+            future = self._bed_step[1]
+            self._bed_step = None
+            if not self._settle_savebed_step(client, future):
+                return False
+        return search.done
+
+    def _settle_savebed_step(self, client: AtrinikClient, future) -> bool:
+        """Whether a finished savebed search step succeeded; a failure is
+        logged and recorded, and the search waits to start again."""
+        if future.cancelled():
+            return False
+        try:
+            future.result()
+        except Exception as exc:
+            log.exception("savebed search step failed")
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder("savebed-search-failed",
+                         f"{type(exc).__name__}: {exc}"[:200])
+            self._bed_search = None
+            self._bed_retry_at = self.clock() + SAVEBED_SEARCH_RETRY_SECONDS
+            return False
+        return True
 
     def _needs_savebed(self, client: AtrinikClient) -> bool:
         """Whether a usable bed nearer this circuit beats the current respawn.
@@ -15493,7 +15593,7 @@ class FarmCircuitTask(BotTask):
                 self.clock() < self._bed_retry_at):
             return False
         search = self._savebed_search(client)
-        if not search.step():
+        if not self._step_savebed_search(client, search):
             return False
         target = search.result
         if target is None:

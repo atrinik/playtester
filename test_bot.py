@@ -20011,6 +20011,104 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(nearest_savebed(graph, ["/farm"], returns=returns)[0],
                          STARTER_APARTMENT)
 
+    def test_savebed_routes_run_on_the_planner_worker(self):
+        """Live on 2026-12-13 (v1.156.0) four savebed search steps in a row
+        held the event loop 1.3-1.4 s each while she farmed. Each step is
+        now a brief planner job: the loop only collects it."""
+        import concurrent.futures
+        jobs = []
+
+        def submit(fn, /, *args, priority=None, brief=False, **kwargs):
+            self.assertTrue(brief)
+            jobs.append((concurrent.futures.Future(), fn, args))
+            return jobs[-1][0]
+
+        def run(job):
+            future, fn, args = job
+            future.set_running_or_notify_cancel()
+            try:
+                future.set_result(fn(*args))
+            except Exception as exc:
+                future.set_exception(exc)
+
+        client = type("Client", (), {})()
+        client.state = GameState(phase="playing", player_tag=7)
+        client.state.stats["level"] = 8
+        client.state.savebed_map, client.state.savebed_xy = STARTER_APARTMENT, (1, 0)
+        client.state.apartment_returns = {STARTER_APARTMENT: ("/far", (0, 0))}
+        recorded = []
+        client.record_action = lambda action, detail="", **kwargs: recorded.append(action)
+        circuit = FarmCircuitTask(self.savebed_graph(), [("/farm", "rat")])
+        # Routes found while the loop asks (inside _needs_savebed), and
+        # while a job runs.
+        routed = {"loop": 0, "job": 0}
+        asking = [False]
+        route_points = WorldGraph.route_points
+
+        def watched(graph, *args, **kwargs):
+            routed["loop" if asking[0] else "job"] += 1
+            return route_points(graph, *args, **kwargs)
+
+        needs_savebed = circuit._needs_savebed
+
+        def ask(client):
+            asking[0] = True
+            try:
+                return needs_savebed(client)
+            finally:
+                asking[0] = False
+
+        circuit._needs_savebed = ask
+
+        with patch("atrinik_bot.planner.submit", submit), \
+                patch.object(WorldGraph, "route_points", watched):
+            steps = 0
+            while not circuit._needs_savebed(client):
+                # One step at a time, however often the loop asks.
+                self.assertFalse(circuit._needs_savebed(client))
+                self.assertEqual(len(jobs), steps + 1)
+                run(jobs[-1])
+                steps += 1
+                self.assertLess(steps, 20)
+            self.assertGreater(steps, 1)
+            self.assertGreater(routed["job"], 0)
+            self.assertEqual(routed["loop"], 0, "a savebed route ran on the loop")
+            self.assertEqual(circuit._new_savebed(client).navigation.destination, "/inn")
+            # A failed step is recorded, and the search waits to start again.
+            circuit._bed_failed.add(("/inn", (2, 0)))
+            self.assertFalse(circuit._needs_savebed(client))
+            future, _, _ = jobs[-1]
+            future.set_running_or_notify_cancel()
+            future.set_exception(RuntimeError("boom"))
+            with self.assertLogs("atrinik_bot.navigation", "ERROR"):
+                self.assertFalse(circuit._needs_savebed(client))
+            self.assertIn("savebed-search-failed", recorded)
+            count = len(jobs)
+            self.assertFalse(circuit._needs_savebed(client))
+            self.assertEqual(len(jobs), count)
+            # A search replaced before its step answers drops that step.
+            circuit._bed_retry_at = 0.0
+            self.assertFalse(circuit._needs_savebed(client))
+            stale = jobs[-1][0]
+            circuit._bed_failed.add(("/inn", (1, 0)))
+            self.assertFalse(circuit._needs_savebed(client))
+            self.assertTrue(stale.cancelled())
+
+    def test_a_savebed_step_handed_to_a_new_worker_does_not_step(self):
+        """A job a replaced worker handed on (planner.unstick) runs on its
+        successor, whose planner view the search does not plan on."""
+        from .navigation import SavebedSearch, _step_savebed_on_worker
+        search = SavebedSearch(self.savebed_graph(), ["/farm"])
+        with patch("atrinik_bot.planner.worker_generation", lambda: 5):
+            for _ in range(20):
+                _step_savebed_on_worker(search, 4)
+            self.assertFalse(search.done)
+            self.assertIsNone(search.result)
+            for _ in range(20):
+                _step_savebed_on_worker(search, 5)
+            self.assertTrue(search.done)
+        self.assertEqual(search.result[0], "/inn")
+
     def test_farm_circuit_moves_its_savebed_next_to_the_spot_before_farming(self):
         client = type("Client", (), {})()
         client.state = GameState(phase="playing", player_tag=7)
@@ -44846,6 +44944,74 @@ class DialogueEdgeTests(unittest.IsolatedAsyncioTestCase):
         # Her savebed on the island is a way home too.
         self.client.state.savebed_map = "/isle"
         self.assertEqual(len(self.dialogue_edges.dialogue_offer(self.client, self.graph).edges), 1)
+
+    def test_the_dashboard_checks_routes_back_on_the_planner_worker(self):
+        """Live on 2026-12-13 (v1.157.0) her journal loading at login made
+        the dashboard's read check every voyage's route back on the event
+        loop: a 1.7 s stall in _component_states. The dashboard asks the
+        worker and shows the check under way; a plan still gets the offer
+        for her state now, and the worker's answer once it is in."""
+        import concurrent.futures
+        jobs = []
+
+        def submit(fn, /, *args, priority=None, brief=False, **kwargs):
+            self.assertTrue(brief)
+            jobs.append((concurrent.futures.Future(), fn, args))
+            return jobs[-1][0]
+
+        def run(job):
+            future, fn, args = job
+            future.set_running_or_notify_cancel()
+            future.set_result(fn(*args))
+
+        searched_on = []
+        reachable = WorldGraph.reachable_maps
+
+        def watched(graph, *args, **kwargs):
+            searched_on.append(getattr(graph, "_is_planner_view", False))
+            return reachable(graph, *args, **kwargs)
+
+        summary = self.dialogue_edges.dialogue_summary
+        offer = self.dialogue_edges.dialogue_offer
+        with patch("atrinik_bot.planner.submit", submit), \
+                patch.object(WorldGraph, "reachable_maps", watched):
+            self.assertEqual(summary(self.client, self.graph)["voyages"][0]["status"],
+                             "checking a route back")
+            summary(self.client, self.graph)
+            # Nothing searched on the loop, and one job however often it asks.
+            self.assertEqual((searched_on, len(jobs)), ([], 1))
+            run(jobs[0])
+            self.assertEqual(searched_on, [True])
+            # A plan takes the worker's answer: no search of its own.
+            self.assertEqual(len(offer(self.client, self.graph).edges), 1)
+            self.assertEqual(searched_on, [True])
+            self.assertEqual(summary(self.client, self.graph)["voyages"][0]["status"],
+                             "offered")
+            # New inputs (her savebed): the dashboard asks again; a plan
+            # meanwhile checks there and then, as it always did, and gets
+            # the offer for her state now.
+            self.client.state.savebed_map = "/isle"
+            summary(self.client, self.graph)
+            self.assertEqual(len(jobs), 2)
+            self.assertEqual(len(offer(self.client, self.graph).edges), 1)
+            self.assertEqual(searched_on, [True, False])
+            # Inputs changed again before the job ran: it is dropped.
+            self.client.state.savebed_map = "/dock"
+            summary(self.client, self.graph)
+            self.assertTrue(jobs[1][0].cancelled())
+            self.assertEqual(len(jobs), 3)
+            # A failed check is logged and asked again only after a while.
+            future, _, _ = jobs[2]
+            future.set_running_or_notify_cancel()
+            future.set_exception(RuntimeError("boom"))
+            with self.assertLogs("atrinik_bot.dialogue_edges", "ERROR"):
+                self.assertEqual(summary(self.client, self.graph)["voyages"][0]["status"],
+                                 "checking a route back")
+            # Inputs not yet asked about (her savebed on the far shore): no
+            # new job until the retry time has passed.
+            self.client.state.savebed_map = "/far"
+            summary(self.client, self.graph)
+            self.assertEqual(len(jobs), 3)
 
     def test_savebed_and_unmet_voyages_are_never_offered(self):
         for graph, expected in (
