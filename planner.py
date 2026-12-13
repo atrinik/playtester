@@ -128,11 +128,12 @@ class _Worker:
         return self._thread
 
     def submit(self, fn: Callable[..., Any], /, *args: Any,
-               priority: int = PRIORITY_OTHER,
+               priority: int = PRIORITY_OTHER, brief: bool = False,
                **kwargs: Any) -> concurrent.futures.Future:
         future: concurrent.futures.Future = concurrent.futures.Future()
-        with _outstanding_lock:
-            _outstanding.add(future)
+        if not brief:
+            with _outstanding_lock:
+                _outstanding.add(future)
         _jobs.put((priority, next(_order), (future, fn, args, kwargs)))
         return future
 
@@ -226,16 +227,20 @@ def busy() -> bool:
     """Whether a job is running or queued that a plan submitted now would
     wait for: a dropped (cancelled) job still queued does not count. A job
     counts from its submission until it ends, with no gap while the
-    worker takes it from the queue."""
+    worker takes it from the queue. A ``brief`` job (submit) never counts:
+    waiting about a second behind one beats planning on the loop."""
     with _outstanding_lock:
         return any(not future.cancelled() for future in _outstanding)
 
 
 def submit(fn: Callable[..., Any], /, *args: Any,
-           priority: int = PRIORITY_OTHER,
+           priority: int = PRIORITY_OTHER, brief: bool = False,
            **kwargs: Any) -> concurrent.futures.Future:
-    """Run ``fn(*args, **kwargs)`` on the planner worker."""
-    return worker().submit(fn, *args, priority=priority, **kwargs)
+    """Run ``fn(*args, **kwargs)`` on the planner worker. A ``brief`` job,
+    about a second at most (a route-death reach search), does not make the
+    worker ``busy``, so an urgent trip still plans here behind it rather
+    than on the loop."""
+    return worker().submit(fn, *args, priority=priority, brief=brief, **kwargs)
 
 
 def _copy_container(value: Any) -> Any:

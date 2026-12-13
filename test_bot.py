@@ -109,7 +109,7 @@ def built_graph():
     return WorldGraph().build()
 
 
-def _submit_inline(fn, /, *args, priority=None, **kwargs):
+def _submit_inline(fn, /, *args, priority=None, brief=False, **kwargs):
     """planner.submit, run at once on the calling thread."""
     import concurrent.futures
 
@@ -180,10 +180,11 @@ def analyzer_spot(name, paths, monsters, *, aggressive=0):
 class RouteDeathReachIsolation:
     """Mixin for tests that record route deaths.
 
-    Route-death reach (navigation._reach_cache) is cached per process and
-    rate limited (navigation._reach_search_after), one search at a time
-    (navigation._reach_job): every test starts and ends with none of them, whatever ran before it, and searches are not rate
-    limited unless a test patches the interval back.
+    Route-death reach (navigation._reach_cache) is cached per process,
+    rate limited (navigation._reach_search_after) and searched one at a
+    time (navigation._reach_job): every test starts and ends with none,
+    whatever ran before it, and searches are not rate limited unless a
+    test patches the interval back.
     """
 
     def setUp(self):
@@ -47638,11 +47639,62 @@ class PlanningOffLoopTests(unittest.TestCase):
             self.assertIsNone(navigation._reachable_from(
                 client, graph, origin, frozenset(), False, False))
         self.assertIsNone(navigation._reach_job[0])
-        unstick.assert_called_once_with(0.0)
+        # Every poll of a search not done unsticks a worker held too long
+        # by any job, its own or one ahead of it, as BackgroundPlans does.
+        limits = [call.args for call in unstick.call_args_list]
+        self.assertEqual(limits[-1], (0.0,))
+        self.assertGreaterEqual(len(limits), 2)
+        self.assertEqual(set(limits[:-1]),
+                         {(navigation.ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS,)})
         # Its answer, if it ever comes, is never read.
         release.set()
         self.wait_for(job[1].done)
         self.assertNotIn(origin[0], {key[1] for key in navigation._reach_cache})
+
+    def test_a_reach_search_never_sends_an_urgent_trip_to_the_loop(self):
+        # An essential or critical trip plans on the loop while the worker
+        # is busy (NavigateTask._plan_route); a reach search of about a
+        # second is brief and never counts.
+        from . import navigation
+        from . import planner as planner_module
+
+        self.reach_isolated()
+        release, seen = self.held_reach()
+        self.wait_for(lambda: not planner_module.busy())
+        self.assertIsNone(navigation._reachable_from(
+            self.client(), WorldGraph(), (self.BED, (16, 3), (16, 3), True),
+            frozenset(), False, True))
+        self.wait_for(lambda: seen)
+        self.assertFalse(planner_module.busy())
+        release.set()
+        self.wait_for(navigation._reach_job[0][1].done)
+
+    def test_a_failed_reach_search_is_logged_and_searched_again(self):
+        from . import navigation
+
+        self.reach_isolated()
+        graph = WorldGraph()
+        client = self.client()
+        origin = (self.BED, (16, 3), (16, 3), True)
+        with patch.object(WorldGraph, "reachable_maps",
+                          side_effect=RuntimeError("broken")):
+            self.assertIsNone(navigation._reachable_from(
+                client, graph, origin, frozenset(), False, True))
+            self.wait_for(navigation._reach_job[0][1].done)
+            # A dashboard read collects it: logged, not raised there.
+            with self.assertLogs("atrinik_bot.navigation", "ERROR"):
+                self.assertIsNone(navigation._reachable_from(
+                    client, graph, origin, frozenset(), False, False))
+        self.assertIsNone(navigation._reach_job[0])
+        self.assertEqual(navigation._reach_cache, {})
+        release, _ = self.held_reach()
+        release.set()
+        self.assertIsNone(navigation._reachable_from(
+            client, graph, origin, frozenset(), False, True))
+        self.wait_for(navigation._reach_job[0][1].done)
+        self.assertEqual(navigation._reachable_from(
+            client, graph, origin, frozenset(), False, False),
+            frozenset({self.BED, "/shattered_islands/world_8_79"}))
 
     def test_on_the_worker_a_reach_search_answers_at_once(self):
         # A planner already on the worker searches there and then: it

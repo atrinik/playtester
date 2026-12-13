@@ -717,10 +717,15 @@ starvations.
   every caller; until it answers the verdict is undecided (None), which
   the farm choice, the circuit's hold and the dashboard already treat as
   not yet searched, and a later tick collects it. The contact and
-  overdue rules, the rate limit and the cache are unchanged. A search
-  that has run `ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS` (300 s) is given
-  up and the worker unstuck, as for a ranking; one called on the worker
-  searches there and then. The same three-recall verdict offline: the
+  overdue rules, the rate limit and the cache are unchanged. Each poll
+  of a search not done unsticks a worker held too long by any job, as a
+  ranking's does; a search that has itself run
+  `ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS` (300 s) is given up, and a
+  failed one is logged and searched again. The search is a `brief` job
+  (`planner.submit`): it never makes the worker `busy`, so an urgent trip
+  still plans there behind it, not on the loop. A planner on the worker
+  that asks searches there and then. Queued behind a ranking, a verdict,
+  and the circuit's hold on it, can take a minute longer. The same three-recall verdict offline: the
   longest call on the loop 694 ms before, 1 ms now; the worst loop lag
   413 ms before, 6 ms now; decided after 10.4 s before, 8.7 s now.
 
