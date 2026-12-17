@@ -3,7 +3,8 @@
 Status: design proposal. Phases F1 (the observation ledger), F2 (fact
 parsers and tile facts), F3 (effective item stats), F4 (scoring gear by
 effective stats), F5 (the draft feedback queue), F6 (GitHub filing, automatic since 2026-12-11), F9's
-key-door part (lock hint clarity, owner request 2026-12-17), F10 (fights by
+key-door part (key doors that print only a default lock message, owner
+request 2026-12-17), F10 (fights by
 terrain) and W1 (watching the owner, recording only, behind a flag) are
 implemented; "F1 as built", "F2 as built", "F3 as built", "F4 as built", "F5 as built",
 "F6 as built", "F9 as built", "F10 as built" and "W1 as built" in section 6 record where
@@ -1059,12 +1060,12 @@ Quests get the same treatment at the part level: a part whose journal text
 and dialogue gave her no fact that led to the place, item or NPC that
 completed it (as recorded by the quest executor) is `unexplained`.
 
-**Implemented for key doors** (`lock_clarity.py`, owner request
-2026-12-17): `clear`, `misleading`, `generic` and `unexplained` for doors
-whose own slaying a real key matches; checker-only locks, force fields,
-marker-only and shut locks, and quest parts are not judged, so
-`no-source` and `false-promise` are not built. The fair-chance rule lacks
-its NPC part (F13), `clear` needs no confirming outcome, and the door's
+**Implemented for key doors, `generic` only** (`lock_clarity.py`, owner
+request 2026-12-17, narrowed after review of #197): key doors whose key
+she can obtain and whose message is only the default lock text are listed
+in one draft a region. `clear`, `misleading`, `unexplained`, `no-source`
+and `false-promise` need a judgement of what a text means and are not
+built. The fair-chance rule lacks its NPC part (F13), and the door's
 message is taken from the content because she never tries a locked door
 (F7). "F9 as built" in section 6 has the details and the gaps.
 
@@ -1354,8 +1355,8 @@ reported.
 From the above, the producers and the phase that ships each: "+N with no
 effect", the book experience formula and typos in lock and sign text,
 using a small dictionary of common slips such as "a the" (F5); "examine
-omits magic" (F11b); key-door clarity (F9, built) and other lock and
-quest-part clarity (F9, not built); magic-blocking
+omits magic" (F11b); default key-door messages (F9, built) and other lock
+and quest-part clarity (F9, not built); magic-blocking
 savebeds (F14); path-blocking NPCs (F15); balance evidence (F16). Built
 since, outside those phases: the friction drafts (a strict errand with no
 route, unanswered heals) and, on 2026-12-17, the pattern producers for
@@ -2564,102 +2565,97 @@ clarity. *Depends on* F13 for the NPC part of the fair-chance rule.
 (`misleading`) and 5.4 (`clear`) produce those verdicts; default-text locks
 aggregate to one draft per region; rejected aggregates are not redrafted.
 
-*F9 as built* (lock part only, key doors only: `lock_clarity.py`,
-`feedback_producers.lock_hint` and `region_hint`,
-`client.note_lock_encounters`, `WorldGraph.key_doors` and `key_sources`;
-owner request, 2026-12-17, narrowed after review). Quest-part clarity is
-not built. Where the code differs from 4.9:
+*F9 as built* (lock part only, key doors only, `generic` only:
+`lock_clarity.py`, `feedback_producers.region_hint`,
+`client.note_lock_encounters`, `WorldGraph.key_doors` and `loose_keys`,
+`WorldGraph.key_carriers`; owner request, 2026-12-17, narrowed twice after
+review of #197). Quest-part clarity is not built. Where the code differs
+from 4.9:
 
-- **Only key doors are judged.** A key door is a door or gate square
-  whose own `slaying` is its lock id (`WorldGraph.key_doors`), that the
-  graph routes as locked by keys alone, and whose lock id a real key
-  provides: a map-placed key (with the creature carrying it, if any), or
-  a key archetype or artifact (quest rewards are these). The server
-  prints such a door's authored message to anyone trying it without the
-  key (classic `types/door.c`). Touching squares with the same lock id
-  are one door, named `lock:/map:x,y` by its first square (the
-  Underground City's double doors). **Out of scope, no verdict and no
-  draft:** checker-only squares and force fields (a checker stops her
-  without a word, `map.c` `blocked_tile`), doors without a slaying (they
-  open for anyone, such as the drow gate on `world_4_67_-1` (10,15),
-  whose lock id the graph takes from a magic mouth), locks only a
+- **One claim, a fact.** A draft says only what the game prints: these
+  key doors print a default lock message ("You need a special key ...",
+  "The ... is locked.") or none to anyone who tries them without their
+  key. `clear`, `misleading`, `unexplained`, `no-source` and
+  `false-promise` would need a judgement of what a text means (the
+  Brynknot maze door's "symbol of Brynknot" matches its key's
+  description, so calling it `unexplained` was false) and are not built.
+- **Only key doors whose key she can get.** A key door is a door or gate
+  square whose own `slaying` is its lock id (`WorldGraph.key_doors`) and
+  that the graph routes as locked by keys alone. It is in scope only when
+  a key for it can be had: a hostile monster drops it from a one-drop
+  quest container (`WorldGraph.key_carriers`), or it lies loose on a map
+  (`WorldGraph.loose_keys`: neither it nor any container holding it is
+  `startequip`, no creature or spawn point holds it, no container holding
+  it is locked), and the square the monster or key stands on reaches an
+  exit of its map, or the edge of a tiled map, over walkable squares
+  without passing a lock (`lock_clarity.connected_out`; other maps are not
+  followed). When unsure, out of scope. Touching squares with the same
+  lock id are one door, named `lock:/map:x,y` by its first square.
+  **Out of scope:** checker-only squares and force fields, doors without a
+  slaying (the drow gate on `world_4_67_-1` (10,15)), locks only a
   marker's force or a script opens, squares a quest or a type-matching
-  checker decides, `no_entry` and `locked` doors no key opens, and doors
-  the graph does not route as locked (5.2's Aris bar door). The
-  `no-source` and `false-promise` verdicts concerned only such locks and
-  are not built; 5.3's force field is out of scope too.
+  checker decides, `no_entry` and `locked` doors, and keys that only an
+  archetype or artifact (a quest may give it; nothing says which), a
+  peaceful NPC (Bordok's Underground City Key 2), a monster's own
+  inventory (destroyed with it), a `startequip` key ring (Incuna's bank
+  key, behind the docks' lock) or a room behind a lock holds.
+- **No spoilers.** No draft names a key, its lock id, who drops it or
+  where it lies; the key names and droppers are used only inside the
+  verdict. A draft says only that a key can be had (a monster drops it
+  or it lies on a map). The door's own location is shown.
 - **The door's message is content truth.** She never tries a locked door
-  (F7), so the door's own authored message is taken from the content and
-  marked so in every draft ("From the content maps, not something she
-  saw: the metal door's authored message is ..."). No message is ever
-  borrowed from another square. Signs and magic mouths stay her own
-  readings.
+  (F7), so the door's own message is taken from the content and marked
+  so in every draft. No message is ever borrowed from another square.
+  Signs and magic mouths stay her own readings.
 - **Meeting a door.** She meets a door when she stops for 2 seconds or
   more on a walkable square of its map beside one of its squares, not
-  diagonally (a door sits in a wall, so a diagonal neighbour is past the
-  wall's corner), and nothing she carries opens it; carrying a name that
-  is an alias of more than one lock id holds the door (whether it opens
-  is unknown). Walking past is no meeting. The UTC days she met each
-  door are kept in her memory (`memory` kind `lock_encounters`: valid
-  `YYYY-MM-DD` days only, the newest 10 a door, 2,000 doors), written at
-  most once a door a day; a failed write is not counted, and meetings
-  wait 60 seconds before trying again.
+  diagonally, and nothing she carries opens it; carrying a name that is
+  an alias of more than one lock id holds the door. Walking past is no
+  meeting. The UTC days she met each door are kept in her memory
+  (`memory` kind `lock_encounters`: valid `YYYY-MM-DD` days only, the
+  newest 10 a door, 2,000 doors), written at most once a door a day. A
+  failed read or write of it is not counted, and meetings wait 60 seconds
+  before trying again.
 - **Fair chance.** Met on 2 different UTC days, and an observation kept
   for every authored sign and magic mouth with a message within 8
-  squares on the door's map (neighbouring tiled maps are not searched).
-  She never applies plain signs, so a door with one near stays unjudged:
-  stricter than 4.9, on purpose. **Gap:** the NPC part needs F13's
-  dialogue sweep; until then no dialogue is stored, and every draft says
-  an NPC who names the key is not counted.
-- **Verdicts** (`lock_clarity.verdict`), judged on a new day's meeting
-  once the rule holds, from the door's message and her readings of signs
-  and magic mouths on or next to it (facts from facts.py): a `unopenable`
-  fact gives no draft; an own `lock-colour` that no opening key's name
-  has gives `misleading`; an own `key-name` or `key-holder` fact, or one
-  from anywhere (near signs, books) that names this door's key exactly or
-  the creature carrying it, gives `clear`; a key or holder named near that
-  is not this door's gives no draft; only `generic-lock` sentences, or no
-  text, give `generic`; anything else (lore) gives `unexplained`. `clear`
-  needs no confirming outcome yet (F7). Facts from elsewhere are her
-  newest 1,000 `key-name` and 1,000 `key-holder` facts: an older one past
-  that cap no longer clears a door (a risk only once she has read that
-  many).
-- **One place a door.** Every text a verdict reads is fixed content or a
-  sign or magic mouth she must read before any verdict, so a door never
-  moves between its region's draft and a draft of its own. Only a key or
-  holder named elsewhere (a book) can later make it `clear`.
-- **Drafts** (`atrinik/content`, kind `hint`): `generic` doors are items
-  of one draft a region (map header `region`; the map's folder without
-  one), subject `region-generic:<region>`. When a door of the region that
-  is `generic` now, or that the draft lists, is judged, the draft is
-  rebuilt from every door of the region met on 2 days that is `generic`
-  now: its items and their content truth (`content_items`) replace the
-  stored ones (`replace_items`). Which doors it lists depends only on
-  their verdicts, never on the keys she carries. When none is left, the
-  draft lists none and says that every door it listed has since had its
-  key named (the issue is updated, not closed). At most 50 are listed and
-  the rest counted; a door whose item would name a private term (a holder
-  named like a player) is left out, not the whole draft. One occurrence a
-  door a day. `unexplained` and `misleading` are one draft a door,
-  subject `lock:/map:x,y`, one occurrence a day. Each door's observations
-  are read with their own query, so no cap drops one. Evidence: the days
-  she stopped in front of it, her readings as excerpts, how many near
-  signs she read, and the content truth (the door's message, its lock id,
-  its keys and who carries each where). A rejected aggregate stays
-  rejected for its region (4.10.2).
+  squares on the door's map. She never applies plain signs, so a door
+  with one near stays unjudged: stricter than 4.9, on purpose. **Gap:**
+  the NPC part needs F13's dialogue sweep; every draft says an NPC who
+  names the key is not counted.
+- **`generic`** (`lock_clarity.generic`), judged on a new day's meeting
+  once the rule holds: every message of the door and every sign and
+  magic mouth on or next to it is only `generic-lock` sentences (or there
+  is none); no sign or magic mouth within 8 squares states a `key-name`,
+  `key-holder`, `lock-colour` or `unopenable` fact (any key, not only
+  this door's); and none of her newest 1,000 `key-name` and 1,000
+  `key-holder` facts names this door's key exactly or a monster that
+  drops it.
+- **Drafts** (`atrinik/content`, kind `hint`): one a region (map header
+  `region`; the map's folder without one), subject
+  `region-generic:<region>`. When she meets a door that is `generic` now,
+  the draft is rebuilt from every door of the region met on 2 days that
+  is `generic` now: its items and their content truth (`content_items`)
+  replace the stored ones (`replace_items`). Which doors it lists depends
+  only on that, never on the keys she carries. When she meets a door the
+  stored item lists that is no longer `generic`, the draft is rebuilt
+  only if the item is a draft or an open issue (`FEEDBACK_RENDER_STATUSES`);
+  a closed, fixed or rejected item is never reopened that way. A rebuild
+  that leaves no door says neutrally that no door from the list currently
+  qualifies, under a matching title; a new item is never made without a
+  door. At most 50 doors are listed and the rest counted; a door whose
+  item would name a private term is left out, and with every door left
+  out there is no draft. One occurrence a door a day. A rejected
+  aggregate stays rejected for its region (4.10.2).
 - **Against the locked content** (every key door met on 2 days and every
-  near source read): 67 key doors; 39 `generic` (18 regional drafts), 4
-  `unexplained` drafts of their own, 24 `clear`. Of these, 16 have a plain
-  sign near and are never judged live.
-- **Live examples** (owner, 2026-12-17): the Key 1 doors on
-  `underground_city_4_4_-1` (11,5)-(12,5) have the default message, so
-  they are `generic` items of the `underground_city_a` draft, naming
-  Vlassa on `underground_city_4_0`. The drow gate on `world_4_67_-1`
-  (10,15) has no slaying of its own (it opens for anyone; the drow-key
-  checker and magic mouth hold her), so it is out of scope. Asteria's
-  gates name their keys and are `clear`; `world_2_68_-1` (0,7), "The lock
-  bears the symbol of Brynknot.", is `unexplained`. All need two days'
-  meetings from when this ships.
+  near source read): 55 lock ids on key doors, 13 with a key she can get;
+  20 doors in scope, 14 `generic` in 10 regional drafts, none with a plain
+  sign near. The home-area drafts: `underground_city_a` 1 door (the Key 1
+  doors on `underground_city_4_4_-1` (11,5)-(12,5)),
+  `underground_city_b` 1, `brynknot` 1, `forgotten_tunnels` 1, `greyton`
+  1, `old_outpost` 1, `strakewood_abandoned_mine` 1, `zechna_temple` 1,
+  `zechna_temple_b` 2, `zechna_temple_d` 4. Asteria's key doors name
+  their keys and are not `generic`. All need two days' meetings from
+  when this ships.
 
 **F10. `feat(combat)`: record fights by terrain.** Terrain features and
 `fight_positions`, the Terrain panel. No behaviour change.

@@ -1,30 +1,36 @@
-"""Lock hint clarity: when a key door never says which key opens it.
+"""Lock hint clarity: key doors that print only a default lock message.
 
 docs/LEARNING_AND_FEEDBACK.md 4.9 (phase F9, the lock part; "F9 as built"
 there records how this differs from the design). The owner (2026-12-17):
 a locked door whose texts never tell her which key opens it, or who holds
-it, is feedback she can file.
+it, is feedback she can file. Review of #197 narrowed that to the one
+claim that is a fact about what the game prints, not a judgement of what
+a text means: **these key doors print only a default lock message**
+("You need a special key ...", "The ... is locked.") **or none** to anyone
+who tries them without the key.
 
 **Only key doors are judged.** A key door is a door or gate square whose
-own ``slaying`` is its lock id, that the world graph routes as locked, and
-whose lock id at least one real key provides (a map-placed key, one a
-creature carries, or a key archetype or artifact, quest rewards included).
-The server prints such a door's authored message to anyone who tries it
-without the key (classic ``types/door.c``). Everything else is out of
-scope and gets no verdict: checker-only squares and force fields (a
-checker stops her without a word, ``map.c`` ``blocked_tile``), doors
-without a slaying (they open for anyone), locks only a marker's force or a
-script opens, lock ids the graph takes from a magic mouth, and ``no_entry``
-or ``locked`` doors no key opens.
+own ``slaying`` is its lock id, that the world graph routes as locked by
+keys alone, and whose key she can obtain: a hostile monster drops it
+(WorldGraph.key_carriers), or it lies loose on a map (WorldGraph.loose_keys:
+not ``startequip``, not in a creature or a locked container), and the
+square the monster or key stands on connects to an exit of its map
+without passing a lock (``connected_out``). Everything else is out of
+scope: checker-only squares and force fields, doors without a slaying
+(they open for anyone), locks only a marker's force or a script opens,
+lock ids the graph takes from a magic mouth, ``no_entry`` and ``locked``
+doors, and keys that are only archetypes or artifacts (a quest may give
+them; nothing tells which), carried by peaceful NPCs or behind a lock.
 
 Three inputs, kept apart (4.1 principle 2):
 
 - **Content truth** (``LockIndex``, from the world graph and the
-  authored-text index): the key doors, their lock ids and authored
-  messages, the key names, and where each map-placed key lies and who
-  carries it. She never tries a locked door (F7 does not exist), so the
-  door's message is taken from the content and marked so in every draft;
-  it is what any player trying the door is told.
+  authored-text index): the key doors, their lock ids, their authored
+  messages and whether an obtainable key exists. She never tries a locked
+  door (F7 does not exist), so the door's message is taken from the
+  content and marked so in every draft; it is what any player trying the
+  door is told. Key names and holders stay internal: no draft names them
+  (they would spoil the puzzle).
 - **What she read**: her stored observations of the signs and magic mouths
   near the door, and the facts (facts.py) they and her other readings state.
 - **Her meetings**: the UTC days she stopped in front of the door without
@@ -35,30 +41,19 @@ every authored sign and magic mouth with a message within ``NEAR`` squares
 read. 4.9's NPC part needs the dialogue sweep (F13), which does not exist
 yet; each draft says so.
 
-Verdicts (``verdict``):
-
-- ``clear``: a text names the key or its holder: no draft;
-- ``unopenable``: a text says it does not open: no draft;
-- ``other-key-nearby``: a key or holder named near is not this door's: no
-  draft (she might take it for this one);
-- ``misleading``: a colour on or next to the door that no opening key has:
-  one draft a door;
-- ``generic``: only the default message ("You need a special key ...",
-  "The ... is locked.") or none: an item of its region's draft;
-- ``unexplained``: other text (lore) that names no key or holder: one
-  draft a door.
-
-Every text a verdict reads is fixed content (the door's message) or a sign
-or magic mouth she must read first, so a door's verdict does not change as
-she reads: it stays in one draft. Only a key or holder named elsewhere (a
-book) can later make it ``clear``. Nothing here touches the network.
+``generic`` (the only verdict) holds when every message of the door and
+every sign and magic mouth on or next to it is a default lock sentence (or
+there is none), nothing she read within ``NEAR`` squares states any key
+name, key holder, lock colour or that it does not open, and no stored fact
+names this door's key or one of its carriers. Such doors are items of
+their region's draft. Nothing here touches the network.
 """
 
 from __future__ import annotations
 
 import re
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any, Collection, Iterable, Mapping, Sequence
 
@@ -78,33 +73,17 @@ FAIR_DAYS = 2
 DAYS_KEPT = 10
 LEDGER_LIMIT = 2000
 LEDGER_KIND = "lock_encounters"
-# After a failed ledger write, meetings wait this long before trying again.
-SAVE_RETRY_SECONDS = 60.0
+# After a failed ledger read or write, meetings wait this long.
+RETRY_SECONDS = 60.0
 
 # Lock ids no key opens: ``no_entry`` (section 5.1) and ``locked``, the
 # slaying of key rings, which the server never matches as a key.
 SHUT_IDS = frozenset({"no_entry", "locked"})
 READ_KINDS = frozenset({"sign", "magic_mouth"})
-
-VERDICTS = ("clear", "unopenable", "other-key-nearby", "misleading", "generic",
-            "unexplained")
-# Verdicts that become a draft: per door, or as items of a region's draft.
-PER_LOCK = frozenset({"misleading", "unexplained"})
-AGGREGATED = frozenset({"generic"})
-
-_COLOUR_WORD = re.compile(rf"\b({'|'.join(fact_parsers.COLOURS)})\b", re.I)
-_COLOUR_SAME = {"gray": "grey", "golden": "gold"}
+# Facts that make a door anything but generic: a text that names a key,
+# who holds one, a colour, or says the door does not open.
+NAMING = frozenset({"key-name", "key-holder", "lock-colour", "unopenable"})
 _DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
-@dataclass(slots=True, frozen=True)
-class KeySource:
-    """A map-placed key (content truth): where it lies and who carries it."""
-    map: str
-    x: int
-    y: int
-    holder: str = ""     # the carrying creature's authored name, or ""
-    name: str = ""       # the key's authored name
 
 
 @dataclass(slots=True, frozen=True)
@@ -114,9 +93,10 @@ class LockSite:
     squares: tuple[tuple[int, int], ...]
     lock_id: str
     region: str = ""
-    # Content truth: the key names that open it and its map-placed keys.
+    # Content truth, internal only (never in a draft): the key names that
+    # open it and the names of the monsters that drop its key.
     key_names: tuple[str, ...] = ()
-    sources: tuple[KeySource, ...] = ()
+    holders: tuple[str, ...] = ()
     # The signs and magic mouths with a message on or next to the door,
     # and within NEAR squares (source keys).
     own_keys: tuple[str, ...] = ()
@@ -130,13 +110,6 @@ class LockSite:
     def subject(self) -> str:
         x, y = self.squares[0]
         return f"lock:{self.map}:{x},{y}"
-
-    def all_key_names(self) -> set[str]:
-        return ({name.casefold() for name in self.key_names} |
-                {source.name.casefold() for source in self.sources if source.name})
-
-    def holders(self) -> set[str]:
-        return {source.holder.casefold() for source in self.sources if source.holder}
 
     def near(self, x: int, y: int, radius: int) -> bool:
         return any(max(abs(x - sx), abs(y - sy)) <= radius for sx, sy in self.squares)
@@ -153,8 +126,57 @@ def _key_only(requirement: Any) -> bool:
                for atom in getattr(requirement, "atoms", ()))
 
 
+def connected_out(node: Any, x: int, y: int) -> bool:
+    """Whether a square of a map node reaches one of its map's ways out
+    (an exit, or the edge of a map tiled to another) over walkable
+    squares without passing a lock: a key or monster behind a lock (its
+    own, say) is not one she can get to. Unknown (no walkability, no
+    size) is False."""
+    walkable = getattr(node, "walkable", None)
+    width, height = getattr(node, "width", 0), getattr(node, "height", 0)
+    if walkable is None or not width or not height:
+        return False
+    edges = list(getattr(node, "edges", ()) or ())
+    exits = {(edge.x, edge.y) for edge in edges if edge.kind != "tile"}
+    tiled = any(edge.kind == "tile" for edge in edges)
+    seen, pending = {(x, y)}, deque([(x, y)])
+    while pending:
+        px, py = pending.popleft()
+        if (px, py) in exits or (tiled and (px in (0, width - 1) or py in (0, height - 1))
+                                 and walkable(px, py)):
+            return True
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                point = (px + dx, py + dy)
+                if point not in seen and walkable(*point):
+                    seen.add(point)
+                    pending.append(point)
+    return False
+
+
+def obtainable(graph: Any, lock_id: str) -> tuple[bool, tuple[str, ...]]:
+    """Whether she can obtain a key of ``lock_id`` (a monster drops it, or
+    it lies loose, on a square connected out), and the names of the
+    monsters that drop one."""
+    nodes = getattr(graph, "nodes", {}) or {}
+    cache: dict[tuple[str, int, int], bool] = {}
+
+    def reachable(map_path: str, x: int, y: int) -> bool:
+        if (map_path, x, y) not in cache:
+            node = nodes.get(map_path)
+            cache[(map_path, x, y)] = node is not None and connected_out(node, x, y)
+        return cache[(map_path, x, y)]
+
+    carriers = [carrier for carrier in (getattr(graph, "key_carriers", {}) or {}).get(
+        lock_id, ()) if reachable(carrier.map_path, carrier.x, carrier.y)]
+    loose = [point for point in (getattr(graph, "loose_keys", {}) or {}).get(lock_id, ())
+             if reachable(*point)]
+    return bool(carriers or loose), tuple(sorted({carrier.monster_name
+                                                  for carrier in carriers}))
+
+
 class LockIndex:
-    """Every key door of the world graph, by map, with its content truth."""
+    """Every key door of the world graph in scope, by map."""
 
     def __init__(self, sites: Iterable[LockSite], ambiguous: Collection[str] = (),
                  walkable: Mapping[str, Any] | None = None):
@@ -172,16 +194,16 @@ class LockIndex:
     @classmethod
     def build(cls, graph: Any, content: Any = None) -> "LockIndex":
         """From a world graph (``key_doors``, ``node.locks``,
-        ``access_item_names``, ``key_sources``) and the authored-text index
-        (``AuthoredContent``), or none."""
+        ``access_item_names``, ``key_carriers``, ``loose_keys``) and the
+        authored-text index (``AuthoredContent``), or none."""
         from .unlocks import ambiguous_aliases
         aliases = getattr(graph, "access_item_names", {}) or {}
-        key_sources = getattr(graph, "key_sources", {}) or {}
         nodes = getattr(graph, "nodes", {}) or {}
         at = getattr(content, "at", None) or (lambda *_: ())
         sources_by_map: dict[str, list[Any]] = defaultdict(list)
         for (map_path, _x, _y), found in (getattr(content, "sources", {}) or {}).items():
             sources_by_map[map_path].extend(found)
+        keys: dict[str, tuple[bool, tuple[str, ...]]] = {}
         doors_by_map: dict[str, dict[tuple[int, int], str]] = defaultdict(dict)
         for (map_path, x, y), lock_id in (getattr(graph, "key_doors", {}) or {}).items():
             node = nodes.get(map_path)
@@ -191,7 +213,10 @@ class LockIndex:
                     lock_id not in (requirement.lock_ids(Item) |
                                     requirement.lock_ids(Consumes))):
                 continue
-            doors_by_map[map_path][(x, y)] = lock_id
+            if lock_id not in keys:
+                keys[lock_id] = obtainable(graph, lock_id)
+            if keys[lock_id][0]:
+                doors_by_map[map_path][(x, y)] = lock_id
         sites: list[LockSite] = []
         walkable: dict[str, Any] = {}
         for map_path, squares in sorted(doors_by_map.items()):
@@ -207,8 +232,7 @@ class LockIndex:
                 probe = LockSite(map_path, tuple(group), lock_id)
                 sites.append(LockSite(
                     map_path, tuple(group), lock_id, str(getattr(node, "region", "") or ""),
-                    tuple(sorted(aliases.get(lock_id, ()))),
-                    tuple(key_sources.get(lock_id, ())),
+                    tuple(sorted(aliases.get(lock_id, ()))), keys[lock_id][1],
                     tuple(sorted({source.key for source in readable
                                   if probe.near(source.x, source.y, OWN_RADIUS)})),
                     tuple(sorted({source.key for source in readable
@@ -240,8 +264,8 @@ class LockIndex:
 
 
 def region_of(site: LockSite) -> str:
-    """The region a door's aggregate draft is for: its map's ``region``,
-    else its map's folder."""
+    """The region a door's draft is for: its map's ``region``, else its
+    map's folder."""
     return site.region or site.map.rsplit("/", 1)[0] or "/"
 
 
@@ -319,16 +343,6 @@ def fair_chance(site: LockSite, days: Collection[str], read_keys: Collection[str
     return len(set(days)) >= FAIR_DAYS and set(site.near_keys) <= set(read_keys)
 
 
-@dataclass(slots=True, frozen=True)
-class Verdict:
-    kind: str
-    # Her own observations of the signs and magic mouths on or next to the
-    # door, oldest first (the door's message is ``site.door_texts``).
-    own_rows: tuple[dict[str, Any], ...] = ()
-    # The colour she was told, for ``misleading``.
-    colour: str = ""
-
-
 def _parse(rows: Iterable[dict[str, Any]], names: Collection[str] | None
            ) -> list[fact_parsers.Fact]:
     return [fact for row in rows for fact in fact_parsers.parse(row, names)]
@@ -344,15 +358,11 @@ def _generic_text(row: dict[str, Any], names: Collection[str] | None) -> bool:
         for sentence in sentences)
 
 
-def _colours(text: str) -> set[str]:
-    return {_COLOUR_SAME.get(word.casefold(), word.casefold())
-            for word in _COLOUR_WORD.findall(text)}
-
-
-def _matches_key(value: str, key_names: set[str]) -> bool:
+def _matches_key(value: str, key_names: Collection[str]) -> bool:
     """A key-name fact names one of these keys exactly (articles aside)."""
     folded = " ".join(fact_parsers._bare(value).casefold().split())
-    return bool(folded) and folded in {" ".join(name.split()) for name in key_names}
+    return bool(folded) and folded in {" ".join(name.casefold().split())
+                                       for name in key_names}
 
 
 def door_rows(site: LockSite) -> list[dict[str, Any]]:
@@ -361,47 +371,32 @@ def door_rows(site: LockSite) -> list[dict[str, Any]]:
              "authored": 1, "text": text} for text in site.door_texts]
 
 
-def verdict(site: LockSite, *, days: Collection[str], rows: Iterable[dict[str, Any]],
+def generic(site: LockSite, *, days: Collection[str], rows: Iterable[dict[str, Any]],
             facts: Iterable[dict[str, Any]] = (), names: Collection[str] | None = None
-            ) -> Verdict | None:
-    """The clarity verdict of one key door, or None while the fair-chance
-    rule does not hold. ``rows`` are her stored observations of its signs
-    and magic mouths (``site.near_keys``, which hold ``site.own_keys``);
-    ``facts`` her stored ``key-name`` and ``key-holder`` facts from
-    anywhere. The door's own message comes from the content."""
+            ) -> bool | None:
+    """Whether a key door is ``generic`` (module docstring), or None while
+    the fair-chance rule does not hold. ``rows`` are her stored
+    observations of its signs and magic mouths (``site.near_keys``, which
+    hold ``site.own_keys``); ``facts`` her stored ``key-name`` and
+    ``key-holder`` facts from anywhere. The door's own message comes from
+    the content."""
     rows = [row for row in rows if row.get("authored") and
             row.get("source_key") in site.near_keys]
-    read = {str(row.get("source_key")) for row in rows}
-    if not fair_chance(site, days, read):
+    if not fair_chance(site, days, {str(row.get("source_key")) for row in rows}):
         return None
-    own_rows = tuple(sorted((row for row in rows if row.get("source_key") in site.own_keys),
-                            key=lambda row: (float(row.get("first_at") or row.get("at") or 0),
-                                             str(row.get("source_key")))))
-    near_rows = [row for row in rows if row.get("source_key") not in site.own_keys]
-    lock_rows = [*door_rows(site), *own_rows]
-    own = _parse(lock_rows, names)
-    near = _parse(near_rows, names)
-    if any(fact.kind == "unopenable" for fact in own):
-        return Verdict("unopenable", own_rows)
-    key_names, holders = site.all_key_names(), site.holders()
-    key_colours = set().union(*(_colours(name) for name in key_names)) if key_names else set()
-    for fact in own:
-        if fact.kind == "lock-colour" and key_colours and fact.value not in key_colours:
-            return Verdict("misleading", own_rows, fact.value)
-    if any(fact.kind in ("key-name", "key-holder") for fact in own):
-        return Verdict("clear", own_rows)
-    for fact in [*near, *(fact_parsers.Fact(str(row.get("kind")), str(row.get("subject")),
-                                            str(row.get("value") or ""), 0.0, "")
-                          for row in facts)]:
-        if fact.kind == "key-name" and _matches_key(fact.value, key_names):
-            return Verdict("clear", own_rows)
-        if fact.kind == "key-holder" and fact.value.casefold() in holders:
-            return Verdict("clear", own_rows)
-    if any(fact.kind in ("key-name", "key-holder") for fact in near):
-        return Verdict("other-key-nearby", own_rows)
-    if all(_generic_text(row, names) for row in lock_rows):
-        return Verdict("generic", own_rows)
-    return Verdict("unexplained", own_rows)
+    own = [*door_rows(site), *(row for row in rows if row.get("source_key") in site.own_keys)]
+    if not all(_generic_text(row, names) for row in own):
+        return False
+    if any(fact.kind in NAMING for fact in _parse([*own, *rows], names)):
+        return False
+    holders = {holder.casefold() for holder in site.holders}
+    for row in facts:
+        value = str(row.get("value") or "")
+        if row.get("kind") == "key-name" and _matches_key(value, site.key_names):
+            return False
+        if row.get("kind") == "key-holder" and value.casefold().strip() in holders:
+            return False
+    return True
 
 
 def utc_day(at: float) -> str:
