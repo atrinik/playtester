@@ -42793,6 +42793,48 @@ class FeedbackPatternTests(unittest.TestCase):
         self.assertEqual(list(client._feedback_patterns[fp.refusal_key("unanswered")]["days"]),
                          [f"{time.strftime('%Y-%m-%d', time.gmtime())}@{version}"])
 
+    def test_a_draft_back_after_its_fix_keeps_only_newer_evidence(self):
+        # Review: once a fixed issue's problem comes back as a new draft,
+        # its evidence is still only events newer than the fix.
+        from . import feedback_producers as fp
+        client, _ = self.client()
+        memory = client._memory_store()
+        current = client._pattern_version("refusal")
+
+        def refusals(backs, version):
+            for back in backs:
+                day = time.strftime("%Y-%m-%d", time.gmtime(time.time() - back * 86400))
+                for _ in range(fp.REFUSAL_DAY_COUNT):
+                    fp.tally(client._feedback_patterns, fp.refusal_key("timer"), "refusal",
+                             day, version=version)
+
+        refusals((4, 5, 6), "v1.0.0")
+        client.note_pattern_feedback(force=True)
+        item = memory.feedback_items("Sera")[0]
+        memory.update_feedback("Sera", item["id"], expect_status=("draft",), fields={
+            "status": "fixed", "fixed_version": "v1.0.0",
+            "issue_url": "https://github.com/atrinik/classic/issues/9"})
+        refusals((1, 2, 3), current)
+        client.note_pattern_feedback(force=True)
+        client.note_pattern_feedback(force=True)
+        item = memory.feedback_items("Sera")[0]
+        self.assertEqual((item["status"], item["recur_since"]), ("draft", "v1.0.0"))
+        self.assertEqual(item["previous_issue_url"],
+                         "https://github.com/atrinik/classic/issues/9")
+        self.assertIn(f"{fp.REFUSAL_DAY_COUNT * 3} times on 3 days", item["body_md"])
+        self.assertNotIn("on 6 days", item["body_md"])
+
+    def test_a_corrupt_stored_level_counts_the_window_anyway(self):
+        from . import feedback_producers as fp
+        client, _ = self.client()
+        key = fp.farm_key("spot", "melee")
+        client._feedback_patterns[key] = {"pattern": "farm", "days": {}, "info": {
+            "level_min": "abc", "level_max": [3]}}
+        client.note_farm_window("spot", "Spot", "melee", 1000.0, 1800.0, 1_000_000.0)
+        entry = client._feedback_patterns[key]
+        self.assertEqual(sum(amounts["windows"] for amounts in entry["days"].values()), 1)
+        self.assertEqual((entry["info"]["level_min"], entry["info"]["level_max"]), (30, 30))
+
     def test_a_malformed_stored_day_blocks_nothing(self):
         # Review: "2026-13-45" looks like a date and must not disable the
         # feature (or log every pass).
@@ -43389,6 +43431,51 @@ class FeedbackFilingTests(unittest.TestCase):
         self.assertEqual(self.filer(FakeGitHub()).run(), 0)
         self.assertEqual([self.item(item_id)["status"] for item_id in ids],
                          ["filed", "filed"])
+
+    def tools_note(self, subject, occurrence="2026-12-17"):
+        from . import feedback
+        from .feedback import Finding, prose
+        found = Finding(kind="balance", repo="atrinik/tools", subject=subject,
+                        claim="her farm XP differs", title=f"Farm XP {subject}",
+                        evidence={"what": prose("Evidence."),
+                                  "versions": {"analyzer": "v3.11.0"}},
+                        occurrence=occurrence)
+        item_id, _ = feedback.note(self.game._memory_store(), "Sera", found,
+                                   private=self.game.feedback_private_terms())
+        return item_id
+
+    def test_held_tools_items_take_no_filing_slot(self):
+        # Review: held items stay first in the queue; they must not use up
+        # the run's filings, or nothing else would ever file.
+        held = [self.tools_note(f"balance:{index}") for index in range(7)]
+        other = self.note()
+        self.game.screen_feedback_queue()
+        github = FakeGitHub()
+        github.queue("GET", "/repos/atrinik/tools/installation", 404,
+                     body={"message": "Not Found"})
+        self.assertEqual(self.filer(github).run(), 0)
+        self.assertEqual(self.item(other)["status"], "filed")
+        self.assertEqual({self.item(item_id)["status"] for item_id in held}, {"approved"})
+
+    def test_a_filed_tools_issue_without_the_app_is_held_not_failed(self):
+        # Review: the App removed from atrinik/tools after filing: its
+        # updates wait, with no failure and a clean exit.
+        item_id = self.tools_note("balance:one")
+        self.game.screen_feedback_queue()
+        github = FakeGitHub()
+        self.assertEqual(self.filer(github).run(), 0)
+        self.assertEqual(self.item(item_id)["status"], "filed")
+        self.tools_note("balance:one", occurrence="2026-12-18")
+        self.age(item_id)
+        github.queue("GET", "/repos/atrinik/tools/installation", 404,
+                     body={"message": "Not Found"})
+        filer = self.filer(github)
+        self.assertEqual(filer.run(), 0)
+        self.assertEqual(filer.failures, 0)
+        item = self.item(item_id)
+        self.assertEqual((item["status"], item["error"]),
+                         ("filed", "held: the feedback App is not installed on atrinik/tools"))
+        self.assertEqual(github.paths("PATCH"), [])
 
     def test_cli_approves_only_what_the_running_bot_screened(self):
         item_id = self.note()

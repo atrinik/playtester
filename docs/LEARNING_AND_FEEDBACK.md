@@ -1272,8 +1272,8 @@ dashboard shows the queue and never changes it.
   creating it. If labels or type are missing, it marks the item
   `filed-unlabelled` and the dashboard shows an alert; it does not retry. A
   Every issue also gets the `playtester` label, which the owner creates by
-  hand in all of its repositories, `atrinik/tools` included (owner
-  decision, 2026-11-19, question 3);
+  hand in all of its repositories (owner decision, 2026-11-19, question 3;
+  created in `atrinik/tools` on 2026-12-17);
   the App has no right to create labels. Issue types are the
   organization's `Bug`, `Feature` and `Task`.
 - **Rate limits.** At most 5 filings an hour and 20 a day (an update
@@ -2501,14 +2501,18 @@ there.
   decision ledger resolves. Maps are checked again when a draft is made,
   so a stored player map is never named.
 - **atrinik/tools.** `feedback.REPOS` includes it, with the analyzer
-  release as its relevant version. Until the feedback App is installed
-  there (an owner step: add the repository to the App's installation with
-  Issues read and write and Metadata read, and create the `playtester`
-  label in it), GitHub answers 404 for its installation: the filer holds
-  each of its items (`approved` again, `error` "held: the feedback App is
-  not installed on atrinik/tools"), counts no failure, makes no other
+  release as its relevant version. The feedback App has access to every
+  `atrinik` repository and the `playtester` label exists there (owner,
+  2026-12-17). As a safety net, should GitHub answer 404 for a
+  repository's installation, the filer holds each of its queued items
+  (`approved` again, `error` "held: the feedback App is not installed on
+  …"), which takes no filing slot and counts no failure, makes no other
   request for the repository in that run and checks again, with one
-  request, on its next run.
+  request, on its next run; a filed issue's update waits a day the same
+  way, also without a failure.
+- **A draft back after a fix.** When a fixed issue's problem comes back
+  (4.10.6), the new draft keeps the version it was fixed in
+  (`recur_since`), so its evidence stays events of newer versions only.
 
 **F7. `feat(exploration)`: safe lock and lever trials.** `locks`,
 `interactions`, `LockTrialTask` with connection resolution (4.4.1), the

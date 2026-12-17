@@ -597,9 +597,20 @@ class Filer:
             return 2
         previous = self._on_sigterm()
         try:
-            for item in ready[:max(0, limit)]:
+            filed = 0
+            for item in ready:
+                if filed >= max(0, limit):
+                    break
+                if item["repo"] in self._not_installed:
+                    # Held with no request: it takes no filing slot.
+                    text = f"held: the feedback App is not installed on {item['repo']}"
+                    self._set(int(item["id"]), ("approved",), error=text[:ERROR_CHARS])
+                    self.out(f"#{item['id']} {text}")
+                    continue
                 try:
                     self.file(item)
+                    if item["repo"] not in self._not_installed:
+                        filed += 1
                 except CapReached as error:
                     # Only filing stops: issues are still updated below.
                     self._stopped(error, "filing ")
@@ -1038,6 +1049,12 @@ class Filer:
                 self.out(f"#{item['id']} not updated now: {error}")
             except Throttled:
                 raise
+            except NotInstalled as error:
+                # An owner step, not a failure: kept, tried again after a day.
+                text = f"held: {error}"[:ERROR_CHARS]
+                self._set(int(item["id"]), (str(item["status"]),), error=text,
+                          synced_at=self.clock())
+                self.out(f"#{item['id']} {text}")
             except FilingError as error:
                 # Kept in its status and tried again after a day.
                 self.failures += 1

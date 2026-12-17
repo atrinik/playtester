@@ -2888,8 +2888,11 @@ class AtrinikClient:
             info: dict[str, Any] = {"name": spot_name or spot, "build": build}
             if level:
                 known = entry.get("info", {})
-                info["level_min"] = min(level, int(known.get("level_min") or level))
-                info["level_max"] = max(level, int(known.get("level_max") or level))
+                low, high = known.get("level_min"), known.get("level_max")
+                # A stored value that is no number (a corrupt store) starts over.
+                low = int(low) if isinstance(low, (int, float)) and low >= 1 else level
+                high = int(high) if isinstance(high, (int, float)) and high >= 1 else level
+                info["level_min"], info["level_max"] = min(level, low), max(level, high)
             self._tally(key, "farm", "farm", info=info, seconds=float(seconds),
                         exp=float(max(0.0, exp)),
                         predicted_seconds=float(predicted) * float(seconds), windows=1)
@@ -2899,14 +2902,18 @@ class AtrinikClient:
     def _fixed_since(self, character: str, kind: str, repo: str, subject: str,
                      claim: str) -> str:
         """The version the draft's issue was closed as fixed in, or "": only
-        newer events count towards it again (memory.record_feedback)."""
+        newer events count towards it again (memory.record_feedback), also
+        once it came back as a new draft (its ``recur_since``), so events
+        from before the fix are never its evidence."""
         digest = feedback.fingerprint(kind, repo, subject, claim)
         item = self._memory_store().feedback_item(character, digest,
                                                   timeout=FEEDBACK_READ_TIMEOUT)
-        if item is None or item.get("status") != "fixed":
+        if item is None:
             return ""
-        # A fixed item without a version is never filed again (version_newer).
-        return str(item.get("fixed_version") or "v999999.0.0")
+        if item.get("status") == "fixed":
+            # A fixed item without a version is never filed again (version_newer).
+            return str(item.get("fixed_version") or "v999999.0.0")
+        return str(item.get("recur_since") or "")
 
     def note_pattern_feedback(self, *, force: bool = False) -> None:
         """Save her pattern counts when they changed (pruned, and no larger
