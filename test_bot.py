@@ -19358,11 +19358,14 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             "/shattered_islands/world_8_79", width=24, height=24)
         circuit = FarmCircuitTask(graph, [("/farm", "rat")])
         self.assertFalse(circuit._needs_mass_identification(client))
-        # Any unknown gear is identified (owner decision, 2026-11-26): a
-        # likely valuable piece at once.
+        # An unknown ring waits for the batch, a trip or the cadence (owner
+        # decision, 2026-12-17) ...
         client.state.place_item(Item(
             999, item_type=c.TYPE_RING, quality=255,
             name="unknown ring", weight=0.1), 7)
+        self.assertFalse(circuit._needs_mass_identification(client))
+        # ... three hours after her last trip to town.
+        client.identify_cadence_from -= circuit.IDENTIFY_CADENCE_SECONDS
         self.assertTrue(circuit._needs_mass_identification(client))
         service = circuit._new_mass_identification(client)
         self.assertEqual(service.navigation.destination,
@@ -19390,7 +19393,10 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.place_item(Item(
             91, item_type=c.TYPE_WAND, quality=80, condition=80,
             name="wand of word of recall (lvl 12)"), 7)
-        # Any unknown gear is identified once she can pay for it.
+        # With recall owned the unknown wand is routine: it waits ...
+        self.assertFalse(circuit._needs_mass_identification(client))
+        # ... for the cadence, once she can pay for it.
+        client.identify_cadence_from -= circuit.IDENTIFY_CADENCE_SECONDS
         self.assertTrue(circuit._needs_mass_identification(client))
         client.state.bank_balance = 2_449
         self.assertFalse(circuit._needs_mass_identification(client))
@@ -19849,9 +19855,12 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(storage_trip.navigation.destination_xy, (1, 3))
         self.assertTrue(storage_trip.task.predicate(client.state.items[799]))
         self.assertFalse(storage_trip.task.predicate(client.state.items[680]))
-        # Once identify-all is affordable it stays carried for the smith.
+        # Once identify-all is affordable it stays carried for the smith,
+        # who waits for a batch of twenty, a trip or the cadence.
         client.state.bank_balance = 2_450
         self.assertFalse(circuit._needs_apartment_storage(client))
+        self.assertFalse(circuit._needs_mass_identification(client))
+        client.identify_cadence_from -= circuit.IDENTIFY_CADENCE_SECONDS
         self.assertTrue(circuit._needs_mass_identification(client))
         client.state.bank_balance = 0
         # A few items wait, unless she carries much.
@@ -27539,7 +27548,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         import inspect
         import re as regex
 
-        source = inspect.getsource(FarmCircuitTask._tick_running_service)
+        source = inspect.getsource(FarmCircuitTask._tick_running_service_now)
         ticked = set(regex.findall(r"if self\.(_[a-z_]+) is not None", source))
         self.assertEqual(ticked, set(FarmCircuitTask.SERVICE_ATTRIBUTES))
 
@@ -49423,21 +49432,13 @@ class InventoryStorageTests(unittest.TestCase):
         client.unknown_gear_since -= circuit.IDENTIFY_WAIT_SECONDS
         self.assertTrue(circuit._needs_mass_identification(client))
         client.unknown_gear_since = time.time()
-        # A gold coin dropped at her feet sends her at once.
+        # Neither a gold coin at her feet nor an unknown ring sends her any
+        # more (owner decision, 2026-12-17) ...
         client.state.place_item(Item(25, item_type=c.TYPE_MONEY, quality=100,
                                      name="gold coin"), 7)
-        self.assertTrue(circuit._needs_mass_identification(client))
-        client.identify_gift_at = 0.0
-        self.assertFalse(circuit._needs_mass_identification(client))
-        # So does an unknown ring, amulet or wand, or a batch of three.
         client.state.place_item(Item(26, item_type=c.TYPE_RING, quality=255, name="ring"), 7)
-        self.assertTrue(circuit._needs_mass_identification(client))
-        client.state.remove_item(26)
-        for tag in (27, 28):
-            client.state.place_item(Item(tag, item_type=c.TYPE_BOOTS, quality=255,
-                                         name="boots"), 7)
-        self.assertTrue(circuit._needs_mass_identification(client))
-        for tag in (25, 27, 28):
+        self.assertFalse(circuit._needs_mass_identification(client))
+        for tag in (25, 26):
             client.state.remove_item(tag)
         client.unknown_gear_since -= circuit.IDENTIFY_WAIT_SECONDS
         self.assertTrue(circuit._needs_mass_identification(client))
@@ -49458,6 +49459,8 @@ class InventoryStorageTests(unittest.TestCase):
         self.assertFalse(circuit._needs_mass_identification(client))
         client.state.apartment_storage = [storage.entry(
             Item(21, item_type=c.TYPE_WAND, quality=255, name="wand"), identified=False)]
+        self.assertFalse(circuit._needs_mass_identification(client))
+        client.identify_cadence_from -= circuit.IDENTIFY_CADENCE_SECONDS
         self.assertTrue(circuit._needs_mass_identification(client))
         fetch = circuit._new_mass_identification(client)
         self.assertTrue(fetch.identify_fetch)
@@ -49477,6 +49480,207 @@ class InventoryStorageTests(unittest.TestCase):
         client.state.place_item(Item(24, item_type=c.TYPE_BOOTS, quality=255, name="boots"), 7)
         self.assertEqual(circuit._storable_items(client, keep_unknown=circuit._keep_unknown(client)),
                          [])
+
+    # Routine identify-all (owner decision, 2026-12-17): a batch of
+    # twenty, unknown valuables worth the fee and the trip, a ride along on
+    # another trip to town, or three hours after her last trip.
+
+    def _unknown_boots(self, client, count, first=600):
+        for tag in range(first, first + count):
+            client.state.place_item(Item(tag, item_type=c.TYPE_BOOTS, quality=255,
+                                         name="boots"), 7)
+
+    def test_routine_identify_waits_for_a_batch_of_twenty(self):
+        from . import storage
+        client = self._client(bank=2_450)
+        circuit = self._circuit()
+        self._unknown_boots(client, circuit.MASS_IDENTIFY_BATCH_MINIMUM - 1)
+        self.assertFalse(circuit._needs_mass_identification(client))
+        # Stored unknown gear counts towards the batch.
+        client.state.apartment_storage = [storage.entry(
+            Item(700, item_type=c.TYPE_HELMET, quality=255, name="helmet"),
+            identified=False)]
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "batch")
+        client.state.apartment_storage = []
+        self._unknown_boots(client, 1, first=699)
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "batch")
+        # The trip's smith records why she came.
+        trip = circuit._new_mass_identification(client)
+        self.assertEqual(trip.task.reason, "batch")
+        self.assertEqual(trip.identify_reason, "batch")
+
+    def test_unknown_gear_kept_for_the_smith_goes_once_it_weighs_her_down(self):
+        client = self._client(bank=2_450)
+        circuit = self._circuit()
+        client.state.place_item(Item(600, item_type=c.TYPE_ARMOUR, quality=255,
+                                     weight=50.0, name="plate mail"), 7)
+        self.assertFalse(circuit._needs_mass_identification(client))
+        client.state.items[600].weight = 100.0 * circuit.STORE_WEIGHT
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "weight")
+
+    def test_routine_identify_goes_three_hours_after_her_last_town_trip(self):
+        client = self._client(bank=2_450)
+        circuit = self._circuit()
+        client.state.map.path = "/farm"
+        self._unknown_boots(client, 1)
+        # Before any trip is seen the cadence counts from her first look.
+        self.assertFalse(circuit._needs_mass_identification(client))
+        client.identify_cadence_from -= circuit.IDENTIFY_CADENCE_SECONDS - 60
+        self.assertFalse(circuit._needs_mass_identification(client))
+        client.identify_cadence_from -= 61
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "cadence")
+        # A trip to town starts it again: the last one counts.
+        client.town_trip_at = time.time() - circuit.IDENTIFY_CADENCE_SECONDS + 60
+        self.assertFalse(circuit._needs_mass_identification(client))
+        client.town_trip_at -= 61
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "cadence")
+        # The six-hour wait for the first unknown piece still holds.
+        client.town_trip_at = time.time()
+        self.assertFalse(circuit._needs_mass_identification(client))
+        client.unknown_gear_since -= circuit.IDENTIFY_WAIT_SECONDS
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "wait")
+
+    def test_pending_identify_rides_along_a_completed_town_trip(self):
+        class Done:
+            status = TaskStatus.COMPLETE
+            error = ""
+            navigation = types.SimpleNamespace(essential="")
+
+            async def tick(self, client):
+                return None
+
+        client = self._client(bank=2_450)
+        circuit = self._circuit()
+        self._unknown_boots(client, 1)
+        client.state.map.path = "/shattered_islands/world_8_79"
+        self.assertFalse(circuit._needs_mass_identification(client))
+        # A failed trip is no trip to town.
+        failed = Done()
+        failed.status = TaskStatus.FAILED
+        circuit._selling = failed
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(getattr(client, "town_trip_at", None))
+        self.assertFalse(circuit._needs_mass_identification(client))
+        # A sale just done in town: what waits rides along.
+        circuit._selling = Done()
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(circuit._selling)
+        self.assertAlmostEqual(client.town_trip_at, time.time(), delta=5)
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "ride-along")
+        # Never from her farm's maps, and only right after the trip.
+        client.state.map.path = "/farm"
+        self.assertFalse(circuit._needs_mass_identification(client))
+        client.state.map.path = "/shattered_islands/world_8_79"
+        client.town_trip_at -= circuit.IDENTIFY_RIDE_ALONG_SECONDS + 1
+        self.assertFalse(circuit._needs_mass_identification(client))
+        # Nothing unknown: nothing rides along.
+        client.town_trip_at = time.time()
+        client.state.remove_item(600)
+        self.assertFalse(circuit._needs_mass_identification(client))
+
+    def test_unknown_valuables_must_pay_the_fee_and_the_trip(self):
+        from .tasks import identify_payoff
+        client = self._client(bank=2_450)
+        circuit = self._circuit()
+        # One unknown jewel at level 42 adds 6,975 identified.
+        client.state.stats["level"] = 42
+        client.state.place_item(Item(31, item_type=c.TYPE_JEWEL, quality=255,
+                                     name="jewel"), 7)
+        self.assertEqual(identify_payoff(42, c.TYPE_JEWEL), 6_975)
+        # Unrated spot: the fee alone, as before.
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "payoff")
+        # A spot paying 20,000 copper an hour: the 1,300 s trip forgoes
+        # 7,222, so 6,975 does not pay Kulgar's 1,450 and the trip.
+        circuit.spot = {"path": "/farm", "xp_hour": 900_000.0, "money_hour": 20_000.0}
+        self.assertEqual(circuit._trip_income(client), (325_000, 7_222))
+        self.assertFalse(circuit._needs_mass_identification(client))
+        # She earns a third of the prediction there: the trip forgoes less.
+        client.state.farm_xp_yield["/farm"] = {"ratio": 0.3}
+        self.assertEqual(circuit._trip_income(client), (97_500, 2_166))
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "payoff")
+        # Her own timed trips replace the estimate.
+        client.state.farm_xp_yield.clear()
+        circuit._note_town_trip_seconds(client, 600.0)
+        self.assertEqual(circuit._town_trip_seconds(client), 600.0)
+        self.assertEqual(circuit._trip_income(client), (150_000, 3_333))
+        self.assertTrue(circuit._needs_mass_identification(client))
+
+    def test_identify_trips_from_the_farm_are_timed(self):
+        client = self._client(bank=2_450)
+        circuit = self._circuit()
+        now = [1_000.0]
+        circuit.clock = lambda: now[0]
+        client.state.map.path = "/farm"
+        circuit._identify_left_at = 1_000.0
+        circuit._identification = object()
+        now[0] = 2_000.0
+        # Still on the trip: nothing yet.
+        circuit._time_identify_trip(client)
+        self.assertIsNone(getattr(client, "identify_trip_seconds", None))
+        circuit._identification = None
+        client.state.map.path = "/shattered_islands/world_8_79"
+        circuit._time_identify_trip(client)
+        self.assertIsNone(getattr(client, "identify_trip_seconds", None))
+        client.state.map.path = "/farm"
+        circuit._time_identify_trip(client)
+        self.assertEqual(client.identify_trip_seconds, 1_000.0)
+        self.assertIsNone(circuit._identify_left_at)
+        # Later trips weigh in at TOWN_TRIP_SMOOTHING.
+        circuit._identify_left_at = 2_000.0
+        now[0] = 4_000.0
+        circuit._time_identify_trip(client)
+        self.assertEqual(client.identify_trip_seconds, 1_300.0)
+
+    def test_urgent_identify_for_a_missing_recall_is_unchanged_and_recorded(self):
+        client = self._client(bank=2_450)
+        client.state.stats["level"] = 19
+        circuit = self._circuit()
+        client.state.place_item(Item(90, item_type=c.TYPE_WAND, quality=255,
+                                     name="wand"), 7)
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "urgent")
+
+    def test_mass_identify_record_names_its_reason(self):
+        class FakeClient:
+            def __init__(self):
+                self.state = GameState(phase="playing", player_tag=7)
+                self.state.bank_balance = 3_000
+                self.state.bank_balance_known = True
+                self.state.place_item(Item(22, item_type=c.TYPE_WEAPON, quality=255,
+                                           name="unknown sword"), 7)
+                self.actions = []
+
+            async def talk(self, message, npc):
+                return None
+
+            def record_action(self, action, detail):
+                self.actions.append((action, detail))
+
+        client = FakeClient()
+        asyncio.run(MassIdentifyTask("Kulgar", 1_450, reason="cadence").tick(client))
+        [(action, detail)] = [entry for entry in client.actions
+                              if entry[0] == "mass-identify"]
+        self.assertTrue(detail.endswith(" reason=cadence"), detail)
+        # A fetch first carries the reason on to the smith.
+        storage_client = self._client(bank=2_450)
+        circuit = self._circuit()
+        fetch = types.SimpleNamespace(
+            status=TaskStatus.COMPLETE, error="", identify_fetch=True,
+            identify_reason="batch", navigation=types.SimpleNamespace(essential=""),
+            tick=AsyncMock())
+        self._unknown_boots(storage_client, 1)
+        circuit._identification = fetch
+        asyncio.run(circuit._tick_running_service(storage_client))
+        self.assertEqual(circuit._identification.task.reason, "batch")
 
     def test_the_fetch_leads_on_to_the_smith(self):
         class Done:
@@ -49824,9 +50028,11 @@ class InventoryStorageTests(unittest.TestCase):
         client.state.apartment_storage = [storage.entry(
             Item(35, item_type=c.TYPE_PEARL, quality=255, name="pearl"), identified=False)]
         client.state.place_item(Item(36, item_type=c.TYPE_RING, quality=255, name="ring"), 7)
+        client.identify_cadence_from = time.time() - circuit.IDENTIFY_CADENCE_SECONDS
         self.assertTrue(circuit._needs_mass_identification(client))
         self.assertFalse(getattr(circuit._new_mass_identification(client),
                                  "identify_fetch", False))
+        client.identify_cadence_from = time.time()
         client.state.remove_item(36)
         # Pack and chest are weighed apart: 20 carried pearls (1,180) and
         # 20 stored (1,180) buy no fee neither half is worth.

@@ -660,14 +660,30 @@ consumables. The rest goes to her apartment chests, and some is sold:
   hold charges goes home.
 - **Identify-all.** Unknown gear, carried or stored, sends her to the
   cheapest smith she can reach once her wallet pays him plus a 1,000
-  copper reserve. The fee is flat, so she goes for three or more unknown
-  pieces, any unknown ring, amulet or wand, within an hour of any rise of
-  at least one gold coin in her carried wallet (loot, a sale, a
-  withdrawal, or the owner dropping gold, which she picks up like loot:
-  they cannot be told apart), or once
-  the first unknown piece has waited 6 hours. Unknown gems, jewels, pearls
+  copper reserve. Each trip from the farm costs her about 20 minutes
+  (live on 2026-12-17: 33 trips a day, about half her farm time, and more
+  in fees than identifying returned), so she leaves the farm for it only
+  for a batch of 20 unknown pieces (`MASS_IDENTIFY_BATCH_MINIMUM`), for
+  unknown valuables worth the fee and the trip (below), or 3 hours after
+  her last trip to town (`IDENTIFY_CADENCE_SECONDS`), once the unknown
+  gear she keeps for the smith helps her past the storage weight line
+  (it never goes home while she can pay him), and at the latest
+  once the first unknown piece has waited 6 hours (owner decision,
+  2026-12-17, replacing the batch of three, the instant trip for an
+  unknown ring, amulet or wand and the trip after a gold coin of
+  2026-11-26). Whatever waits rides along, without a trip of its own,
+  when another trip (a sale, a deposit, storage, a restock) has just
+  taken her to town: within 3 minutes of its end, while she is off her
+  farm's maps. An unknown wand or rod while she has no recall still goes
+  at once. Each `mass-identify` record names why she came
+  (`reason=batch`, `payoff`, `weight`, `cadence`, `wait`, `ride-along`,
+  `urgent` or `cure`). Unknown gems, jewels, pearls
   and nuggets go once identified they are expected to pay more than the
-  fee (`tasks.identify_payoff`, `identify-valuables`): unknown, a shop pays
+  fee and what the trip forgoes on her spot: its predicted money rate,
+  scaled by her last live/predicted XP ratio there, over her own timed
+  trip from the farm and back (1,300 s until she has timed one; recorded
+  in `identify-valuables` with the trip's XP)
+  (`tasks.identify_payoff`, `identify-valuables`): unknown, a shop pays
   1 copper for any of them; identified, the expected price of how the
   server makes one (`tasks.VALUABLE_PAYOUTS`: a 90.5% artifact try, two
   draws by chance and a fallback, a fifth of the artifact value plus

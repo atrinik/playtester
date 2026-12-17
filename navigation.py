@@ -12492,6 +12492,10 @@ class FarmCircuitTask(BotTask):
         self._inventory_cache: tuple[tuple | None, dict] = (None, {})
         self._identification: NavigateThenTask | None = None
         self._identification_retry_at = 0.0
+        # Why the identify-all she is due for goes (_needs_mass_identification),
+        # and when (circuit clock) one left the farm, to time the trip.
+        self._identify_reason = ""
+        self._identify_left_at: float | None = None
         self._capability: InventoryCapabilityTask | None = None
         # Purposes whose last use succeeded (their cooldown is a short pause).
         self._capability_succeeded: set[str] = set()
@@ -12771,7 +12775,8 @@ class FarmCircuitTask(BotTask):
     # seam neighbour or a map of the same bounded area, this soon.
     FARM_SEAM_FAILURE_SECONDS = 30.0
     FARM_AREA_FAILURE_SECONDS = 120.0
-    # The maintenance trips _tick_running_service runs: while one is under
+    # The maintenance trips _tick_running_service runs
+    # (_tick_running_service_now): while one is under
     # way, the farm child is not ticked, and a failure is not the spot's.
     SERVICE_ATTRIBUTES = (
         "_bank_sync", "_capability", "_storage", "_identification",
@@ -14348,54 +14353,156 @@ class FarmCircuitTask(BotTask):
 
     def _needs_mass_identification(self, client: AtrinikClient) -> bool:
         """Identify-all at the cheapest smith she can reach, once her wallet
-        pays it plus IDENTIFY_RESERVE: for any unknown gear, carried or
-        stored at home (owner decision, 2026-11-26), and for an unknown
-        device while recall is missing. Short of the cure, only the cure's
-        batch (_cure_identify_due) spends on it."""
+        pays it plus IDENTIFY_RESERVE (_identify_due_reason says why; the
+        reason is kept for the trip's mass-identify record). Short of the
+        cure, only the cure's batch (_cure_identify_due) spends on it."""
+        self._identify_reason = ""
         if self.clock() < self._identification_retry_at:
             return False
+        reason = self._identify_due_reason(client)
+        cost = identify_smith(client)[3]
+        if not reason or BuyShopUpgradeTask.wallet_value(client) < cost + IDENTIFY_RESERVE:
+            return False
+        self._identify_reason = reason
+        return True
+
+    def _identify_due_reason(self, client: AtrinikClient) -> str:
+        """Why identify-all is due now, or "": ``urgent`` (an unknown wand
+        or rod while recall is missing), ``cure`` (the cure's batch), else
+        the routine rule (_identify_routine_reason)."""
         unknown = self._unidentified_items(client)
         # An unknown wand/rod may be the emergency recall capability which a
         # hands-off character otherwise cannot discover. Pay for one
         # immediate reveal while recall is still missing.
-        urgent_recall_candidate = bool(
-            int(client.state.stats.get("level", 0) or 0) >= 18 and
-            not self._known_recall_spell(client) and
-            not self._owned_recall_device(client) and
-            any(item.item_type in (c.TYPE_ROD, c.TYPE_WAND)
-                for item in unknown))
+        if (int(client.state.stats.get("level", 0) or 0) >= 18 and
+                not self._known_recall_spell(client) and
+                not self._owned_recall_device(client) and
+                any(item.item_type in (c.TYPE_ROD, c.TYPE_WAND)
+                    for item in unknown)):
+            return "urgent"
         if self._cure_shortfall(client):
-            due = urgent_recall_candidate or self._cure_identify_due(client)
-        else:
-            due = urgent_recall_candidate or self._identify_batch_due(client)
-        cost = identify_smith(client)[3]
-        return due and BuyShopUpgradeTask.wallet_value(client) >= cost + IDENTIFY_RESERVE
+            return "cure" if self._cure_identify_due(client) else ""
+        return self._identify_routine_reason(client)
 
-    # Identify-all waits for this many unknown pieces of gear (carried and
-    # stored) ...
-    IDENTIFY_BATCH = 3
-    # ... unless one is likely valuable ...
-    IDENTIFY_VALUABLE_TYPES = (c.TYPE_RING, c.TYPE_AMULET, c.TYPE_WAND)
-    # ... or her carried wallet rose by at least a gold coin at once within
-    # the last hour: any such rise (loot, a sale, a withdrawal, the owner
-    # dropping gold at her feet, which she picks up like loot; they cannot
-    # be told apart) ...
-    GIFT_COPPER = 10_000
-    GIFT_SECONDS = 3600.0
-    # ... or the first unknown piece has waited this long (wall clock).
+    # Routine identify-all (owner decision, 2026-12-17, replacing the
+    # 2026-11-26 batch of three): each trip from an XP farm cost her about
+    # 20 minutes (live, 33 trips a day, half her farm time) and more in
+    # fees than identifying returned. She leaves the farm for it only for
+    # a batch of MASS_IDENTIFY_BATCH_MINIMUM unknown pieces of gear
+    # (carried and stored), for unknown valuables worth more than the fee
+    # and the farm income the trip forgoes (_valuables_worth_identifying),
+    # or IDENTIFY_CADENCE_SECONDS after her last trip to town ...
+    IDENTIFY_CADENCE_SECONDS = 3 * 3600.0
+    # ... and at the latest once the first unknown piece has waited this
+    # long (wall clock).
     IDENTIFY_WAIT_SECONDS = 6 * 3600.0
+    # Whatever waits rides along, without a trip of its own, when another
+    # trip (a sale, a deposit, storage, a restock) just took her to town:
+    # within this long of its end, while she is off her farm's maps.
+    IDENTIFY_RIDE_ALONG_SECONDS = 180.0
+    # A town trip from the farm and back, until she has timed her own
+    # (identify_trip_seconds): live, 2026-12-17, 800 to 1,800 s from the
+    # Underground City by recall to Kulgar and the walk back.
+    TOWN_TRIP_SECONDS = 1_300.0
+    # Her own trips weigh in at this share each, within these bounds.
+    TOWN_TRIP_SMOOTHING = 0.3
+    TOWN_TRIP_BOUNDS = (300.0, 5_400.0)
+
+    def _identify_routine_reason(self, client: AtrinikClient) -> str:
+        """Why a routine identify-all is due (IDENTIFY_CADENCE_SECONDS and
+        the constants before it), or "": ``payoff``, ``batch``, ``weight``
+        (she carries STORE_WEIGHT of her limit with unknown gear),
+        ``ride-along``, ``cadence`` or ``wait``."""
+        now = time.time()
+        if self._valuables_worth_identifying(client):
+            return "payoff"
+        carried = unidentified_gear(client)
+        stored = (storage.stored_unidentified(client.state, identify_gear_types())
+                  if self.clock() >= self._identify_fetch_retry_at else [])
+        if not carried and not stored:
+            _set_attr(client, "unknown_gear_since", None)
+            return ""
+        since = getattr(client, "unknown_gear_since", None)
+        if since is None:
+            since = now
+            _set_attr(client, "unknown_gear_since", now)
+        if len(carried) + len(stored) >= self.MASS_IDENTIFY_BATCH_MINIMUM:
+            return "batch"
+        if carried and InventoryPolicy().weight_ratio(client) >= self.STORE_WEIGHT:
+            # The unknown gear she keeps for the smith (_keep_unknown) never
+            # goes home, so past STORE_WEIGHT only the smith lightens her.
+            return "weight"
+        town = getattr(client, "town_trip_at", None)
+        legs = {path for path, _ in self.legs}
+        if (town is not None and now - town <= self.IDENTIFY_RIDE_ALONG_SECONDS and
+                client.state.map.path not in legs):
+            return "ride-along"
+        if town is None:
+            # No trip to town seen since she started: the cadence counts
+            # from her first look.
+            town = getattr(client, "identify_cadence_from", None)
+            if town is None:
+                town = now
+                _set_attr(client, "identify_cadence_from", now)
+        if now - town >= self.IDENTIFY_CADENCE_SECONDS:
+            return "cadence"
+        if now - since >= self.IDENTIFY_WAIT_SECONDS:
+            return "wait"
+        return ""
+
+    def _town_trip_seconds(self, client: AtrinikClient) -> float:
+        """Her timed town trip from the farm and back (identify_trip_seconds),
+        else TOWN_TRIP_SECONDS."""
+        seconds = getattr(client, "identify_trip_seconds", None)
+        if (isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and
+                math.isfinite(seconds) and seconds > 0):
+            return float(seconds)
+        return self.TOWN_TRIP_SECONDS
+
+    def _note_town_trip_seconds(self, client: AtrinikClient, seconds: float) -> None:
+        low, high = self.TOWN_TRIP_BOUNDS
+        seconds = min(high, max(low, float(seconds)))
+        known = getattr(client, "identify_trip_seconds", None)
+        if isinstance(known, (int, float)) and not isinstance(known, bool) and known > 0:
+            seconds = known + self.TOWN_TRIP_SMOOTHING * (seconds - known)
+        _set_attr(client, "identify_trip_seconds", round(seconds, 1))
+
+    def _trip_income(self, client: AtrinikClient) -> tuple[int, int]:
+        """What a town trip forgoes on her spot, as (XP, copper): the
+        trip's seconds (_town_trip_seconds) at the spot's predicted XP and
+        money rates, scaled by her last live/predicted XP ratio there
+        (_observe_underperforming_spot). The copper is what the XP is
+        worth at the spot's own rates, which is how it weighs against
+        identifying for money. (0, 0) without the spot's rates."""
+        spot = self._ranked_spot(client) or self.spot or {}
+        predicted = self._predicted_xp_hour(client, spot)
+        money = spot.get("money_hour")
+        if (not predicted or predicted <= 0 or isinstance(money, bool) or
+                not isinstance(money, (int, float)) or not math.isfinite(money) or
+                money <= 0):
+            return 0, 0
+        ratio = (client.state.farm_xp_yield.get(self._yield_key(), {}) or {}).get("ratio")
+        if (isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or
+                not math.isfinite(ratio) or ratio <= 0):
+            ratio = 1.0
+        hours = self._town_trip_seconds(client) / 3600.0
+        return int(hours * predicted * ratio), int(hours * money * ratio)
 
     def _valuables_worth_identifying(self, client: AtrinikClient) -> bool:
         """Whether her unknown gems, jewels, pearls and nuggets, carried
         and stored (as far as a fetch may take them now), are expected to
         sell for more identified than the identify-all fee
-        (valuables_worth_identifying; owner request, 2026-12-06): one
-        unknown jewel is, a stray pearl is not. The decision is recorded
-        (identify-valuables) once she can pay the fee and its reserve, and
-        again only when the batch or the fee changes."""
+        (valuables_worth_identifying; owner request, 2026-12-06) and what
+        the trip forgoes on her farm (_trip_income; owner decision,
+        2026-12-17): one unknown jewel is, a stray pearl is not. The
+        decision is recorded (identify-valuables) once she can pay the fee
+        and its reserve, and again only when the batch or the fee
+        changes."""
         stored = self.clock() >= self._identify_fetch_retry_at
         fee = identify_smith(client)[3]
-        payoff, carried, at_home = valuables_worth_identifying(client, fee, stored=stored)
+        trip_xp, trip_copper = self._trip_income(client)
+        payoff, carried, at_home = valuables_worth_identifying(
+            client, fee + trip_copper, stored=stored)
         if not carried + at_home:
             return False
         noted = (carried, at_home, fee)
@@ -14407,39 +14514,9 @@ class FarmCircuitTask(BotTask):
                 recorder("identify-valuables",
                          f"{carried} carried and {at_home} stored unknown "
                          f"valuable(s) expected to add {format_money(payoff)}, "
-                         f"identify-all costs {format_money(fee)}")
+                         f"identify-all costs {format_money(fee)}, the trip "
+                         f"{trip_xp:,} XP ({format_money(trip_copper)})")
         return True
-
-    def _identify_batch_due(self, client: AtrinikClient) -> bool:
-        """Whether unknown gear is worth an identify-all now: the fee is
-        flat (1,450c or more), so one stray piece waits (owner decision,
-        2026-11-26: any unknown gear, without paying the full fee for one
-        common item). Unknown valuables go once identified they are
-        expected to pay more than the fee (_valuables_worth_identifying)."""
-        now = time.time()
-        wallet = BuyShopUpgradeTask.carried_wallet_value(client)
-        seen = getattr(client, "identify_wallet_seen", None)
-        if seen is not None and wallet - seen >= self.GIFT_COPPER:
-            _set_attr(client, "identify_gift_at", now)
-        _set_attr(client, "identify_wallet_seen", wallet)
-        if self._valuables_worth_identifying(client):
-            return True
-        carried = unidentified_gear(client)
-        stored = (storage.stored_unidentified(client.state, identify_gear_types())
-                  if self.clock() >= self._identify_fetch_retry_at else [])
-        if not carried and not stored:
-            _set_attr(client, "unknown_gear_since", None)
-            return False
-        since = getattr(client, "unknown_gear_since", None)
-        if since is None:
-            since = now
-            _set_attr(client, "unknown_gear_since", now)
-        gift = float(getattr(client, "identify_gift_at", 0.0) or 0.0)
-        return (len(carried) + len(stored) >= self.IDENTIFY_BATCH or
-                any(item.item_type in self.IDENTIFY_VALUABLE_TYPES for item in carried) or
-                any(row["type"] in self.IDENTIFY_VALUABLE_TYPES for row in stored) or
-                now - gift <= self.GIFT_SECONDS or
-                now - since >= self.IDENTIFY_WAIT_SECONDS)
 
     def _needs_inventory_capability(
             self, client: AtrinikClient, purpose: str) -> bool:
@@ -14805,11 +14882,16 @@ class FarmCircuitTask(BotTask):
         self._storage_retry_at = self.clock() + self.STORAGE_VISIT_SECONDS
 
     def _new_mass_identification(self, client: AtrinikClient | None = None, *,
-                                 fetch: bool = True) -> NavigateThenTask:
+                                 fetch: bool = True,
+                                 reason: str | None = None) -> NavigateThenTask:
         """Identify-all at the cheapest smith she can reach. With unknown
         gear stored at home, the trip first takes it out of the chest
         (``identify_fetch``); the smith follows (_tick_running_service),
-        and the next storage trip puts it back."""
+        and the next storage trip puts it back. ``reason`` (default: the
+        one _needs_mass_identification found) goes into the smith's
+        mass-identify record."""
+        if reason is None:
+            reason = self._identify_reason
         smith = identify_smith(client) if client is not None else IDENTIFY_SMITHS[0]
         types = identify_gear_types()
         if client is not None:
@@ -14834,15 +14916,18 @@ class FarmCircuitTask(BotTask):
                 destination_xy=spot, combat_approach=True)
             task.navigation.strict_safety = True
             task.identify_fetch = True
+            task.identify_reason = reason
             task.apartment_path = self._apartment(client)
             return optional_trip(task)
         name, path, xy, cost = smith
         task = NavigateThenTask(
-            self.graph, path, MassIdentifyTask(name, cost, cash_reserve=IDENTIFY_RESERVE),
+            self.graph, path, MassIdentifyTask(name, cost, cash_reserve=IDENTIFY_RESERVE,
+                                               reason=reason),
             destination_xy=xy, combat_approach=True)
         task.navigation.tolerance = 1
         task.navigation.strict_safety = True
         task.identify_smith = name
+        task.identify_reason = reason
         return optional_trip(task)
 
     def _chest_indexer(self, spot: tuple[int, int] | None = None
@@ -17592,12 +17677,42 @@ class FarmCircuitTask(BotTask):
                 trip._recall_first_armed = True
                 recall_first_walk(trip, farm if isinstance(farm, FarmTask) else None)
 
+    # The maintenance trips that take her to town (or her apartment): one
+    # that completes sets town_trip_at (identify-all's cadence and
+    # ride-along, _identify_routine_reason).
+    TOWN_TRIP_ATTRIBUTES = tuple(
+        name for name in SERVICE_ATTRIBUTES if name not in ("_capability", "_bed_binding"))
+
     async def _tick_running_service(self, client: AtrinikClient) -> bool:
         """Tick the maintenance trip under way, if any, and settle its end.
 
         True when one ran this tick. Autoplay's recovery phase
-        (RecoveryTask) runs the same trips through this.
+        (RecoveryTask) runs the same trips through this. A town trip that
+        completes is noted (town_trip_at).
         """
+        trips = [getattr(self, name, None) for name in self.TOWN_TRIP_ATTRIBUTES]
+        ran = await self._tick_running_service_now(client)
+        identify = trips[self.TOWN_TRIP_ATTRIBUTES.index("_identification")]
+        if identify is not None and getattr(identify, "status", None) == TaskStatus.FAILED:
+            # A failed identify trip is no sample of the trip's length.
+            self._identify_left_at = None
+        if any(trip is not None and getattr(trip, "status", None) == TaskStatus.COMPLETE
+               for trip in trips):
+            _set_attr(client, "town_trip_at", time.time())
+        return ran
+
+    def _time_identify_trip(self, client: AtrinikClient) -> None:
+        """Back on her farm's maps with no trip running after an
+        identify-all she left the farm for: time it (identify_trip_seconds)."""
+        if (self._identify_left_at is None or self._identification is not None or
+                client.state.map.path not in {path for path, _ in self.legs}):
+            return
+        self._note_town_trip_seconds(client, self.clock() - self._identify_left_at)
+        self._identify_left_at = None
+
+    async def _tick_running_service_now(self, client: AtrinikClient) -> bool:
+        """_tick_running_service's trips, one branch per SERVICE_ATTRIBUTES
+        slot."""
         self._arm_recall_first()
         for slot in ("_identification", "_cure_funding", "_uncurse"):
             trip = getattr(self, slot)
@@ -17976,7 +18091,8 @@ class FarmCircuitTask(BotTask):
                                           "_identify_fetch_retry_at")
                 if (unidentified_gear(client) or valuables_worth_identifying(
                         client, identify_smith(client)[3], stored=False)[1]):
-                    smith = self._new_mass_identification(client, fetch=False)
+                    smith = self._new_mass_identification(
+                        client, fetch=False, reason=getattr(trip, "identify_reason", ""))
                     smith.navigation.essential = trip.navigation.essential
                     self._identification = smith
                 else:
@@ -18004,7 +18120,8 @@ class FarmCircuitTask(BotTask):
                 # Stored unknown gear is out of the chest: now the smith,
                 # if she carries anything unknown.
                 if unidentified_gear(client) or self._unidentified_items(client):
-                    smith = self._new_mass_identification(client, fetch=False)
+                    smith = self._new_mass_identification(
+                        client, fetch=False, reason=getattr(trip, "identify_reason", ""))
                     smith.navigation.essential = trip.navigation.essential
                     self._identification = smith
                 else:
@@ -18187,6 +18304,7 @@ class FarmCircuitTask(BotTask):
             return
         if await self._tick_running_service(client):
             return
+        self._time_identify_trip(client)
         farm = self.child.task
         # All active maintenance branches returned above. Checkpoint only at
         # this boundary so reconnect cannot split a bank, shop, storage, or
@@ -18288,6 +18406,8 @@ class FarmCircuitTask(BotTask):
             await client.clear_actions()
             await client.set_combat(False)
             self._identification = self._new_mass_identification(client)
+            if client.state.map.path in {path for path, _ in self.legs}:
+                self._identify_left_at = self.clock()
             await self._identification.tick(client)
             return
         # Cursed or damned gear worth freeing goes to a temple before a
