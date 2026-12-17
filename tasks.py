@@ -3275,7 +3275,15 @@ class InventoryPolicy:
         return bool(
             not self.identified(item) or
             item.item_type in self.LOCK_TYPES or
-            any(word in name for word in self.LOCK_WORDS))
+            any(word in name for word in self.LOCK_WORDS
+                if word != "key" or self.key_named(item)))
+
+    @staticmethod
+    def key_named(item: Item) -> bool:
+        """Whether "key" in an item's name marks a key: not on a key ring,
+        a container that only holds keys (storage.key_ring)."""
+        from .storage import key_ring
+        return "key" in item.name.casefold() and not key_ring(item)
 
     def apartment_valuable(self, item: Item) -> bool:
         """Return a safely storable identified trophy or rare item."""
@@ -3287,8 +3295,9 @@ class InventoryPolicy:
                 # Power crystals are renewable combat-mana reserves, not
                 # inert trophies. Keep them carried even when magical/rare.
                 item.item_type == c.TYPE_POWER_CRYSTAL or
+                self.key_named(item) or
                 any(word in name for word in
-                    ("key", "quest", "talisman", "spellbook"))):
+                    ("quest", "talisman", "spellbook"))):
             return False
         valuable_types = (*self.equipment_types, c.TYPE_GEM, c.TYPE_JEWEL,
                           c.TYPE_PEARL, c.TYPE_POWER_CRYSTAL,
@@ -13061,7 +13070,11 @@ class JunkPolicy:
             return False
         if item.tag in self.keep_tags or item.item_type in (c.TYPE_RING, c.TYPE_AMULET):
             return False
-        if any(re.search(pattern, name) for pattern in self.keep_patterns):
+        # A key ring is no key and no jewellery ring: neither keep pattern
+        # is about it (storage.key_ring).
+        from .storage import key_ring
+        if not key_ring(item) and any(re.search(pattern, name)
+                                      for pattern in self.keep_patterns):
             return False
         if item.tag in self.sell_tags:
             return True
