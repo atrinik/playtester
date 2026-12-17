@@ -112,24 +112,39 @@ def key_ring(item: Item) -> bool:
     return item.item_type == c.TYPE_CONTAINER and bag_race(item) == "keys"
 
 
+# An empty key ring's weight as the client shows it (key_ring.arc: 50 g).
+# A container's weight includes what it holds, and a key adds 5 g, so a
+# ring above this may hold a key.
+EMPTY_KEY_RING_WEIGHT = 0.05
+
+
 def spare_key_rings(items: Iterable[Item]) -> list[Item]:
-    """Key rings she does not need: every empty one but the best.
+    """Key rings she does not need: every empty plain one but the best.
 
     Keys she carries stay in her own inventory, and a closed ring's
     contents count for nothing (unlocks.py), so one ring is plenty. Live
     on 2026-12-17 she carried ten, all empty (0.05 each): "key" in their
-    names had kept each one from every sale and store. Only rings at the
-    lowest weight among them go, so one that may hold a key is kept; of
-    those the best quality stays.
+    names had kept each one from every sale and store. Only plain rings at
+    an empty ring's weight (EMPTY_KEY_RING_WEIGHT) go: one that may hold a
+    key, a magical one and a key ring of holding (a bag, best_bag) never
+    do, as the duplicate-container rule keeps them. Of the empty ones the
+    best identified quality stays.
     """
     rings = [item for item in items if key_ring(item) and
-             not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID)]
-    if len(rings) < 2:
+             bag_factor(item) is None and
+             not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID | c.ITEM_MAGICAL)]
+    empty = [item for item in rings
+             if float(item.weight or 0) <= EMPTY_KEY_RING_WEIGHT + 1e-6]
+    if len(empty) < 2:
         return []
-    lightest = min(float(item.weight or 0) for item in rings)
-    empty = sorted((item for item in rings
-                    if float(item.weight or 0) <= lightest + 1e-6),
-                   key=lambda item: (-int(getattr(item, "quality", 0) or 0), item.tag))
+    from .tasks import InventoryPolicy
+    policy = InventoryPolicy()
+
+    def known_quality(item: Item) -> int:
+        # The protocol sends 255 for an unidentified item: that ranks last.
+        return int(item.quality or 0) if policy.identified(item) else -1
+
+    empty.sort(key=lambda item: (-known_quality(item), item.tag))
     return empty[1:]
 
 

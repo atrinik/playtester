@@ -15165,7 +15165,8 @@ class FarmCircuitTask(BotTask):
         spare recall wands known empty (one recall wand is kept, and
         recharged: recharge_recall_wand), duplicate plain containers
         (one of each name is kept; only an empty-weight duplicate goes),
-        consumables she never uses (tasks.dead_weight_consumables), and,
+        consumables she never uses (tasks.dead_weight_consumables), spare
+        empty key rings (storage.spare_key_rings), and,
         while her wallet is below her cash buffer, her ordinary gems,
         jewels, pearls and nuggets (_valuable_sale_tags)."""
         policy = InventoryPolicy()
