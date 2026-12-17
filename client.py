@@ -258,6 +258,12 @@ SERVER_RELEASE_WAIT_SECONDS = 30.0
 # private terms and queues the clean items for the filer (phase F6;
 # automatic filing, owner decision 2026-12-11).
 FEEDBACK_SCREEN_SECONDS = 60.0
+# How often the pattern producers (note_pattern_feedback) run.
+PATTERN_FEEDBACK_SECONDS = 15 * 60.0
+# Her records that a self-bug pattern counts (feedback_producers.self_pattern).
+PATTERN_ACTIONS = frozenset((
+    "event-loop-stall", "autoplay-farm-stall", "navigation-route-failure-escape",
+    "farm-zone-quarantine", "shop-upgrade-buy", "obsolete-food-drop"))
 
 
 def _locked_content_inputs() -> str:
@@ -433,6 +439,13 @@ class AtrinikClient:
         # The maps each strict errand was refused from, per UTC day,
         # errand and destination (note_strict_unroutable), newest last.
         self._strict_sources: dict[tuple[str, ...], list[str]] = {}
+        # Her pattern counts across days (feedback_producers.tally): silent
+        # server refusals, farm windows and self-bug records, loaded with
+        # her memory and saved by note_pattern_feedback when changed.
+        self._feedback_patterns: dict[str, dict] = {}
+        self._feedback_patterns_dirty = False
+        # When note_pattern_feedback last ran its producers (monotonic).
+        self._pattern_feedback_at = float("-inf")
         self.feedback_private_names: set[str] = set()
         # Chat senders her memory keeps, read once a login and extended by
         # each new sender (_log_chat); None until first needed.
@@ -515,6 +528,10 @@ class AtrinikClient:
             value for value in records if isinstance(value, dict)
         ][-2000:] if isinstance(records, list) else []
         self._load_tile_facts(character)
+        self._feedback_patterns = feedback_producers.load_patterns(memory.load(
+            character, feedback_producers.PATTERN_KIND, {},
+            max_bytes=feedback_producers.PATTERN_MAX_BYTES))
+        self._feedback_patterns_dirty = False
         self._feedback_senders = None
         self._feedback_sweep(character)
         # The life boundary in this (possibly reloaded) ledger: the previous
@@ -1658,6 +1675,8 @@ class AtrinikClient:
             "task": self.action_context, "map": m.path,
             "x": m.world_x, "y": m.world_y,
         }
+        if action in PATTERN_ACTIONS:
+            self._tally_action(record)
         self.action_history.append(record)
         del self.action_history[:-500]
         fights = getattr(self, "fight_recorder", None)
@@ -2784,6 +2803,107 @@ class AtrinikClient:
         if found is not None:
             self._note_feedback([found], str(count))
 
+    def _tally(self, key: str, pattern: str, *, info: dict | None = None,
+               **amounts: float) -> None:
+        feedback_producers.tally(self._feedback_patterns, key, pattern,
+                                 time.strftime("%Y-%m-%d", time.gmtime()), info=info,
+                                 **amounts)
+        self._feedback_patterns_dirty = True
+
+    def _tally_action(self, record: dict) -> None:
+        """Count one of her records towards its self-bug pattern
+        (feedback_producers.self_pattern). Never fails play."""
+        try:
+            found = feedback_producers.self_pattern(
+                str(record["action"]), str(record.get("detail") or ""),
+                map_path=str(record.get("map") or ""), x=int(record.get("x") or 0),
+                y=int(record.get("y") or 0))
+            if found is not None:
+                key, pattern, info = found
+                self._tally(key, pattern, info=info)
+        except Exception:
+            log.exception("self-bug pattern not counted")
+
+    def note_silent_refusal(self, cause: str, via: str) -> None:
+        """A FIRE the server dropped without a word (SafetyPolicy._settle_heal,
+        FarmTask._cone_cast_dropped): ``cause`` is "timer" (her swing's
+        timer answered instead: her action timer still ran) or "unanswered"
+        (no timer, no text); ``via`` an authored spell name or a generic
+        family, never a shown name. Counted towards the server-silence
+        draft (feedback_producers.silent_refusals). Never fails play."""
+        if cause not in feedback_producers.REFUSAL_CAUSES:
+            return
+        try:
+            entry = self._feedback_patterns.get(feedback_producers.refusal_key(cause)) or {}
+            names = [part for part in entry.get("info", {}).get("via", []) if part != via]
+            self._tally(feedback_producers.refusal_key(cause), "refusal",
+                        info={"via": [*names, via][-feedback_producers.REFUSAL_VIA:]})
+        except Exception:
+            log.exception("silent refusal not counted")
+
+    def note_farm_window(self, spot: str, spot_name: str, build: str, exp: float,
+                         seconds: float, predicted: float) -> None:
+        """One farm window on an analyzer spot (FarmCircuitTask.
+        _observe_underperforming_spot): her XP and seconds on the spot's
+        map and the analyzer's predicted XP per hour for ``build``. Counted
+        towards the farm balance draft (feedback_producers.farm_balance).
+        Never fails play."""
+        try:
+            if not spot or seconds <= 0 or predicted <= 0:
+                return
+            key = feedback_producers.farm_key(spot, build)
+            entry = self._feedback_patterns.get(key) or {}
+            level = int(self.state.stats.get("level", 0) or 0)
+            info: dict[str, Any] = {"name": spot_name or spot, "build": build}
+            if level:
+                known = entry.get("info", {})
+                info["level_min"] = min(level, int(known.get("level_min") or level))
+                info["level_max"] = max(level, int(known.get("level_max") or level))
+            self._tally(key, "farm", info=info, seconds=float(seconds),
+                        exp=float(max(0.0, exp)),
+                        predicted_seconds=float(predicted) * float(seconds), windows=1)
+        except Exception:
+            log.exception("farm window not counted")
+
+    def note_pattern_feedback(self, *, force: bool = False) -> None:
+        """Save her pattern counts when they changed, and at most every
+        PATTERN_FEEDBACK_SECONDS (or with ``force``) run the producers over
+        them: silent server refusals, farm balance and her own bugs. Runs
+        on the queue's screen loop; never fails play."""
+        character = getattr(self, "_memory_character", "")
+        if not character or character != self.state.player_name:
+            return
+        if self._feedback_patterns_dirty:
+            try:
+                feedback_producers.prune_patterns(
+                    self._feedback_patterns, time.strftime("%Y-%m-%d", time.gmtime()))
+                self._memory_store().save(character, feedback_producers.PATTERN_KIND,
+                                          self._feedback_patterns,
+                                          timeout=FEEDBACK_READ_TIMEOUT)
+                self._feedback_patterns_dirty = False
+            except Exception as error:
+                log.warning("feedback pattern counts not saved: %s", error)
+        now = time.monotonic()
+        if not force and now - self._pattern_feedback_at < PATTERN_FEEDBACK_SECONDS:
+            return
+        self._pattern_feedback_at = now
+        try:
+            at = time.time()
+            stats = self.state.stats
+            findings = [found for found in (
+                feedback_producers.silent_refusals(self._feedback_patterns, stats=stats, at=at),
+                feedback_producers.farm_balance(self._feedback_patterns, stats=stats, at=at),
+                *feedback_producers.self_bugs(self._feedback_patterns, stats=stats, at=at))
+                if found is not None]
+        except Exception:
+            log.exception("pattern feedback producers failed")
+            return
+        for found in findings:
+            # A changed count renders the draft again; the same counts cost nothing.
+            detail = json.dumps([item.get("text") for item in found.evidence.get("items", [])],
+                                sort_keys=True)
+            self._note_feedback([found], detail)
+
     def _players_present(self) -> int:
         try:
             return len(self.observations.players_in_view(self.state))
@@ -2936,6 +3056,7 @@ class AtrinikClient:
         """``screen_feedback_queue`` every ``interval`` seconds, for good."""
         while True:
             await asyncio.sleep(interval)
+            self.note_pattern_feedback()
             self.screen_feedback_queue()
 
     def note_equipment_feedback(self) -> None:

@@ -28116,6 +28116,23 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         return [entry["detail"] for entry in client.decision_history
                 if entry["action"] == "farm-underperforming"]
 
+    def test_each_farm_window_is_balance_evidence(self):
+        # Owner choice, 2026-12-17: every window, kept or left, counts
+        # towards the farm balance draft (feedback_producers.farm_balance).
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        windows = []
+        client.note_farm_window = lambda *args: windows.append(args)
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        self.assertFalse(farm_for(30, 10_000))
+        self.assertEqual(len(windows), 1)
+        spot, name, build, exp, seconds, predicted = windows[0]
+        self.assertEqual((spot, name, build, predicted),
+                         (circuit._yield_key(), "Trees", circuit._build_name, 1_000_000.0))
+        self.assertAlmostEqual(exp, 300_000.0)
+        self.assertAlmostEqual(seconds, 1800.0)
+        self.assertTrue(farm_for(30, 5_000))
+        self.assertEqual(len(windows), 2)
+
     def test_a_spot_far_below_its_predicted_xp_rate_is_left(self):
         # Live, on 2026-12-06: a one-leg circuit farmed underground_city_0_0
         # at 0.30M XP/h against its 1.45M rating, for hours.
@@ -42614,6 +42631,273 @@ class FeedbackClientTests(unittest.TestCase):
         self.assertFalse((Path(self.directory.name) / "none.sqlite3").exists())
 
 
+class FeedbackPatternTests(unittest.TestCase):
+    """Producers over days (owner choices, 2026-12-17): silent server
+    refusals, farm balance evidence and her own bugs."""
+
+    AT = 1_766_000_000.0  # 2025-12-17 19:33 UTC
+    PRIVATE = ("seraacct", "hunter2", "127.0.0.1", "sera", "zoey")
+
+    @classmethod
+    def day(cls, back: int) -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime(cls.AT - back * 86400))
+
+    def private_free(self, finding):
+        from . import feedback
+        body = feedback.render(finding.evidence, digest=finding.fingerprint,
+                               occurrences=1, days=1, first_seen=self.AT,
+                               last_seen=self.AT)
+        text = (finding.title + finding.subject + body).casefold()
+        for private in self.PRIVATE:
+            self.assertNotRegex(text, rf"(?<!\w){private}(?!\w)")
+        self.assertNotIn("/players/", text)
+        return body
+
+    def refusals(self, per_day, days, cause="timer", via="minor healing"):
+        from . import feedback_producers as fp
+        patterns = {}
+        for back in range(days):
+            for _ in range(per_day):
+                fp.tally(patterns, fp.refusal_key(cause), "refusal", self.day(back),
+                         info={"via": [via]})
+        return patterns
+
+    def test_silent_refusals_need_several_days_of_them(self):
+        from . import feedback_producers as fp
+        stats = {"level": 30, "hp": 100, "maxhp": 120}
+        # Below the day count, on too few days, or a one-off: nothing.
+        for per_day, days in ((fp.REFUSAL_DAY_COUNT - 1, 5),
+                              (fp.REFUSAL_DAY_COUNT * 10, fp.REFUSAL_DAYS - 1),
+                              (1, 1)):
+            self.assertIsNone(fp.silent_refusals(
+                self.refusals(per_day, days), stats=stats, at=self.AT))
+        # Days older than PATTERN_DAYS never count.
+        old = {}
+        for back in range(fp.PATTERN_DAYS, fp.PATTERN_DAYS + 5):
+            for _ in range(fp.REFUSAL_DAY_COUNT):
+                fp.tally(old, fp.refusal_key("timer"), "refusal", self.day(back))
+        self.assertIsNone(fp.silent_refusals(old, stats=stats, at=self.AT))
+        patterns = self.refusals(fp.REFUSAL_DAY_COUNT, fp.REFUSAL_DAYS)
+        found = fp.silent_refusals(patterns, stats=stats, at=self.AT)
+        self.assertEqual((found.kind, found.repo, found.subject),
+                         ("clarity", "atrinik/classic", "server-silence:fire"))
+        body = self.private_free(found)
+        self.assertIn("A FIRE while her action timer still ran", body)
+        self.assertIn(f"{fp.REFUSAL_DAY_COUNT * fp.REFUSAL_DAYS} times on 3 days", body)
+        self.assertIn("`minor healing`", body)
+        self.assertIn("`socket_command_fire`", body)
+        self.assertEqual([item["key"] for item in found.evidence["items"]], ["timer"])
+        # More refusals, and the other cause, keep the one fingerprint (an
+        # item per cause), distinct from the playtester's own heal draft.
+        for back in range(fp.REFUSAL_DAYS):
+            for _ in range(fp.REFUSAL_DAY_COUNT + 3):
+                fp.tally(patterns, fp.refusal_key("unanswered"), "refusal", self.day(back),
+                         info={"via": ["a cone spell"]})
+        again = fp.silent_refusals(patterns, stats=stats, at=self.AT)
+        self.assertEqual(again.fingerprint, found.fingerprint)
+        self.assertEqual([item["key"] for item in again.evidence["items"]],
+                         ["timer", "unanswered"])
+        heal = fp.heal_unanswered("minor healing", fp.HEAL_REPEATS, stats=stats, at=self.AT)
+        self.assertNotEqual(heal.fingerprint, found.fingerprint)
+        self.assertEqual((heal.repo, heal.kind), ("atrinik/playtester", "bug"))
+
+    def farm(self, hours_per_day, days, live=200_000.0, predicted=1_600_000.0,
+             spot="circuit[/underground_city/level1]", build="melee"):
+        from . import feedback_producers as fp
+        patterns = {}
+        for back in range(days):
+            for _ in range(int(hours_per_day * 2)):
+                seconds = 1800.0
+                fp.tally(patterns, fp.farm_key(spot, build), "farm", self.day(back),
+                         info={"name": "Underground City level 1", "build": build,
+                               "level_min": 36, "level_max": 37},
+                         seconds=seconds, exp=live * seconds / 3600,
+                         predicted_seconds=predicted * seconds, windows=1)
+        return patterns
+
+    def test_farm_balance_needs_hours_on_several_days_and_a_real_gap(self):
+        from . import feedback_producers as fp
+        stats = {"level": 37}
+        for patterns in (self.farm(1.5, 2),            # 3 h: too few hours
+                         self.farm(6, 1),              # one day only
+                         self.farm(3, 2, live=1_000_000.0)):  # 62%: close enough
+            self.assertIsNone(fp.farm_balance(patterns, stats=stats, at=self.AT))
+        found = fp.farm_balance(self.farm(2.5, 2), stats=stats, at=self.AT)
+        self.assertEqual((found.kind, found.repo, found.subject),
+                         ("balance", "atrinik/playtester", "balance:farm-analyzer-xp-rate"))
+        body = self.private_free(found)
+        self.assertIn("`Underground City level 1` with build `melee`: 200,000 XP/h "
+                      "measured against 1,600,000 XP/h predicted (12%), over 5.0 h "
+                      "in 10 windows on 2 days", body)
+        self.assertIn("at levels 36-37", body)
+        self.assertIn("`atrinik/tools` farming analyzer `v", body)
+        # Over-prediction both ways: three times the prediction counts too.
+        high = fp.farm_balance(self.farm(3, 2, live=3_000_000.0, predicted=1_000_000.0),
+                               stats=stats, at=self.AT)
+        self.assertEqual(high.fingerprint, found.fingerprint)
+        self.assertIn("(300%)", self.private_free(high))
+
+    def stall(self, line=101):
+        return (f"1.4s late in autoplay: farm-circuit; gc 0.2s; blocked in "
+                f"encoder.py:{line} iterencode < storage.py:{line + 7} save < "
+                f"client.py:{line + 50} record_action (4/5 samples)")
+
+    def test_self_bug_patterns_are_stable_and_private(self):
+        from . import feedback_producers as fp
+        # A stall's signature ignores line numbers and lag.
+        first = fp.self_pattern("event-loop-stall", self.stall(101))
+        self.assertEqual(first[0], fp.self_pattern("event-loop-stall", self.stall(240))[0])
+        self.assertNotEqual(first[0], fp.self_pattern(
+            "event-loop-stall", self.stall().replace("save", "load"))[0])
+        self.assertEqual(first[2]["frames"], ["encoder.py iterencode", "storage.py save",
+                                              "client.py record_action"])
+        # Only authored maps; a player's own map is no farm stall or quarantine.
+        self.assertIsNone(fp.self_pattern("autoplay-farm-stall", "x",
+                                          map_path="/players/sera/home", x=1, y=2))
+        self.assertIsNone(fp.self_pattern(
+            "farm-zone-quarantine", "/players/sera/home until=1 after no character XP for 600s"))
+        quarantine = fp.self_pattern(
+            "farm-zone-quarantine",
+            "/underground_city/level1 until=1766000000 after no character XP for 600s")
+        self.assertEqual(quarantine[0], "self|farm-quarantine|/underground_city/level1|"
+                                        "no character XP for #s")
+        escape = fp.self_pattern("navigation-route-failure-escape",
+                                 "no route to /players/sera/home from (3, 4)",
+                                 map_path="/players/sera/home")
+        self.assertEqual(escape[2], {"map": "", "error": "no route to (a player map) "
+                                                       "from (#, #)"})
+        # An item is never named: a shown name may not be authored.
+        item = fp.self_pattern("shop-upgrade-buy", "Sera's Blade cost=10g budget=20g")
+        self.assertEqual(item[0], fp.self_pattern(
+            "shop-upgrade-buy", "sera's  blade cost=12g budget=30g")[0])
+        self.assertEqual(item[2], {"action": "shop-upgrade-buy"})
+        self.assertIsNone(fp.self_pattern("heal-unconfirmed", "via minor healing"))
+
+    def self_patterns(self, action, detail, counts, **where):
+        from . import feedback_producers as fp
+        patterns = {}
+        key, pattern, info = fp.self_pattern(action, detail, **where)
+        for back, count in enumerate(counts):
+            for _ in range(count):
+                fp.tally(patterns, key, pattern, self.day(back), info=info)
+        return patterns
+
+    def test_self_bugs_need_a_pattern_on_two_days(self):
+        from . import feedback_producers as fp
+        stats = {"level": 30}
+        cases = (
+            ("event-loop-stall", self.stall(), {}, 10),
+            ("autoplay-farm-stall", "farm stalled", {"map_path": "/underground_city/level1",
+                                                     "x": 4, "y": 9}, 3),
+            ("navigation-route-failure-escape", "no route to /a/b", {"map_path": "/a/c"}, 10),
+            ("farm-zone-quarantine",
+             "/underground_city/level1 until=1 after no character XP for 600s", {}, 3),
+            ("shop-upgrade-buy", "Sera's Blade cost=10g budget=20g", {}, 4),
+            ("obsolete-food-drop", "3 Sera's bread", {}, 4),
+        )
+        subjects = set()
+        for action, detail, where, threshold in cases:
+            with self.subTest(action=action):
+                pattern = fp.self_pattern(action, detail, **where)[1]
+                self.assertEqual(fp.SELF_PATTERNS[pattern]["threshold"], threshold)
+                # A blip, a burst on one day, or one short of the threshold:
+                # nothing.
+                for counts in ((1,), (threshold * 5,), (threshold - 2, 1)):
+                    self.assertEqual(fp.self_bugs(self.self_patterns(
+                        action, detail, counts, **where), stats=stats, at=self.AT), [])
+                found = fp.self_bugs(self.self_patterns(
+                    action, detail, (threshold - 1, 1), **where), stats=stats, at=self.AT)
+                self.assertEqual(len(found), 1)
+                finding = found[0]
+                self.assertEqual((finding.kind, finding.repo),
+                                 ("bug", "atrinik/playtester"))
+                body = self.private_free(finding)
+                self.assertIn(f"{threshold} times on 2 days", body)
+                # The same signature on more days keeps its fingerprint.
+                more = fp.self_bugs(self.self_patterns(
+                    action, detail, (threshold, 2, 1), **where), stats=stats, at=self.AT)
+                self.assertEqual(more[0].fingerprint, finding.fingerprint)
+                subjects.add(finding.subject)
+                if action in ("shop-upgrade-buy", "obsolete-food-drop"):
+                    self.assertNotIn("blade", body.casefold())
+                    self.assertNotIn("bread", body.casefold())
+        self.assertEqual(len(subjects), len(cases))
+        stall = fp.self_bugs(self.self_patterns("event-loop-stall", self.stall(), (5, 5)),
+                             stats=stats, at=self.AT)[0]
+        self.assertEqual(stall.title, "Her event loop stalls repeatedly in save")
+
+    def test_patterns_load_bounded_and_validated(self):
+        from . import feedback_producers as fp
+        stored = {"bad": "x", "": {}, "k": {"pattern": "farm", "days": {
+            "2025-12-17": {"n": 2, "x": float("nan"), "y": -1, "z": True},
+            "not a day": {"n": 1}}, "info": {"name": "a" * 1000, "via": ["a", 3]}}}
+        loaded = fp.load_patterns(stored)
+        self.assertEqual(loaded, {"k": {"pattern": "farm", "days": {"2025-12-17": {"n": 2.0}},
+                                        "info": {"name": "a" * 240, "via": ["a"]}}})
+        patterns = {}
+        for index in range(fp.PATTERN_LIMIT + 5):
+            fp.tally(patterns, f"k{index}", "farm", self.day(0))
+        self.assertEqual(len(patterns), fp.PATTERN_LIMIT)
+        self.assertNotIn("k0", patterns)
+
+    def client(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        client = AtrinikClient(ClientConfig(
+            account="seraacct", password="hunter2", character="Sera",
+            runtime_state_path=str(Path(directory.name) / "memory.sqlite3")))
+        client.state.player_name = "Sera"
+        client.state.stats.update({"level": 30, "hp": 100, "maxhp": 120})
+        client.load_character_memory("Sera")
+        return client, Path(directory.name)
+
+    def test_the_client_counts_saves_and_drafts_patterns(self):
+        from . import feedback_producers as fp
+        client, directory = self.client()
+        client.state.map.path = "/underground_city/level1"
+        # Yesterday's records, as an earlier process kept them.
+        yesterday = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+        key = fp.self_pattern("event-loop-stall", self.stall())[0]
+        for _ in range(9):
+            fp.tally(client._feedback_patterns, key, "loop-stall", yesterday,
+                     info={"frames": ["encoder.py iterencode", "storage.py save"]})
+        for back in (1, 2):
+            day = time.strftime("%Y-%m-%d", time.gmtime(time.time() - back * 86400))
+            for _ in range(fp.REFUSAL_DAY_COUNT):
+                fp.tally(client._feedback_patterns, fp.refusal_key("timer"), "refusal", day)
+            fp.tally(client._feedback_patterns, fp.farm_key("spot", "melee"), "farm", day,
+                     info={"name": "spot"}, seconds=3 * 3600.0, exp=300_000.0,
+                     predicted_seconds=1_600_000.0 * 3 * 3600, windows=6)
+        client.note_pattern_feedback(force=True)
+        self.assertEqual(client._memory_store().feedback_items("Sera"),
+                         [item for item in client._memory_store().feedback_items("Sera")
+                          if item["kind"] == "balance"])
+        # Today: the tenth stall (from her record) and the third day of refusals.
+        client.record_action("event-loop-stall", self.stall(300))
+        for _ in range(fp.REFUSAL_DAY_COUNT):
+            client.note_silent_refusal("timer", "minor healing")
+        client.note_silent_refusal("other", "ignored")
+        client.note_pattern_feedback(force=True)
+        items = {item["subject"]: item for item in client._memory_store().feedback_items("Sera")}
+        self.assertEqual({(item["repo"], item["kind"]) for item in items.values()},
+                         {("atrinik/classic", "clarity"), ("atrinik/playtester", "bug"),
+                          ("atrinik/playtester", "balance")})
+        self.assertIn("server-silence:fire", items)
+        # The counts are saved, and a restart reloads them.
+        again = AtrinikClient(ClientConfig(
+            account="seraacct", password="hunter2", character="Sera",
+            runtime_state_path=str(directory / "memory.sqlite3")))
+        again.state.player_name = "Sera"
+        again.load_character_memory("Sera")
+        self.assertEqual(again._feedback_patterns, client._feedback_patterns)
+        self.assertNotIn(fp.refusal_key("other"), again._feedback_patterns)
+        # The same counts again cost no occurrence.
+        before = {item["subject"]: item["occurrences"] for item in items.values()}
+        client.note_pattern_feedback(force=True)
+        self.assertEqual({item["subject"]: item["occurrences"] for item in
+                          client._memory_store().feedback_items("Sera")}, before)
+
+
 class FeedbackRouteTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = WebTests.asyncSetUp
     asyncTearDown = WebTests.asyncTearDown
@@ -46604,6 +46888,8 @@ class HealsLandInMeleeTests(unittest.TestCase):
         client.add_handler = client.handlers.append
         client.noted = []
         client.note_heal_unanswered = client.noted.append
+        client.refusals = []
+        client.note_silent_refusal = lambda cause, via: client.refusals.append((cause, via))
         return client
 
     def cast_the_server_drops(self, weapon_speed=WEAPON_SPEED, heal=None):
@@ -46646,6 +46932,9 @@ class HealsLandInMeleeTests(unittest.TestCase):
         self.assertEqual(self.heal_records(client),
                          [("heal-lost-to-swing", "via minor healing")])
         self.assertEqual(client.noted, [])
+        # The server's side: a FIRE dropped without a word while her timer
+        # ran (the server-silence draft for atrinik/classic).
+        self.assertEqual(client.refusals, [("timer", "minor healing")])
         self.assertEqual(policy._last_heal, 0.0)
         # Sent again once the swing's timer has run out, with no cooldown.
         self.assertLessEqual(policy._heal_retry_at, self.clock.now)
@@ -46669,6 +46958,7 @@ class HealsLandInMeleeTests(unittest.TestCase):
         self.assertEqual(self.heal_records(client),
                          [("heal-failed", "via minor healing")])
         self.assertEqual(client.noted, [])
+        self.assertEqual(client.refusals, [])
         self.assertEqual(policy._last_heal, 0.0)
         self.assertGreater(policy._heal_retry_at, self.clock.now)
 
@@ -46683,6 +46973,7 @@ class HealsLandInMeleeTests(unittest.TestCase):
         self.assertEqual(policy._last_heal, sent)
         self.assertEqual(self.heal_records(client), [])
         self.assertEqual(client.noted, [])
+        self.assertEqual(client.refusals, [])
 
     def test_only_a_true_drop_counts_towards_heal_feedback(self):
         # No answer and no timer for heal_confirm_seconds, no swing in the
@@ -46696,6 +46987,7 @@ class HealsLandInMeleeTests(unittest.TestCase):
         self.assertIn(("heal-unconfirmed", "via minor healing"),
                       client.decisions)
         self.assertEqual(client.noted, ["minor healing"])
+        self.assertEqual(client.refusals, [("unanswered", "minor healing")])
 
     def test_without_her_weapon_speed_a_timer_waits_for_the_word(self):
         # A swing cannot be told from the cast's own timer: the heal waits
@@ -53351,6 +53643,8 @@ class FirestormPackTacticsTests(unittest.TestCase):
                 extra={"cost": 4}))
         client.fired, client.dropped, client.aimed = [], [], []
         client.swings, client.pending_acks = [], []
+        client.refusals = []
+        client.note_silent_refusal = lambda cause, via: client.refusals.append((cause, via))
         client.server_ready_at = 0.0
         client.server_combat = False
         client.late_ack = False
@@ -53913,6 +54207,8 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.assertIn("cast-dropped", self.actions(client))
         self.assertEqual(len(self.casts(client)), 2)
         self.assertEqual(client.aimed, [100, 100])
+        # No timer and no word: one of the server's silent drops.
+        self.assertEqual(client.refusals, [("unanswered", "a cone spell")])
         self.assertEqual(task._spell_budget_sp, 86 - 2 * 13)
         self.assertEqual(task._futile_counts, {})
 
@@ -54168,6 +54464,21 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.assertEqual((len(self.casts(client)), len(client.dropped)), (1, 1))
         self.assertEqual(task._sync_offensive_spell_budget(client), 86 - 13)
 
+    def test_a_cone_her_swing_answered_counts_as_a_silent_drop(self):
+        # Her weapon speed known, her swing's timer answering the cone says
+        # the server dropped the FIRE while her action timer ran, without
+        # a word (socket_command_fire): counted for the server-silence draft.
+        client, task = self.farm((10, 8))
+        client.state.stats["weapon_speed"] = self.SWING_TIME
+        client.late_ack = True
+        self.tick(client, task)
+        self.assertEqual(len(self.casts(client)), 1)
+        client.pending_acks.clear()
+        self.answer(client, self.SWING_TIME)
+        self.assertFalse(task.cast_timer_ready(client))
+        self.assertIn("cast-dropped", self.actions(client))
+        self.assertEqual(client.refusals, [("timer", "a cone spell")])
+
     def test_cone_and_heal_answers_are_never_confused(self):
         client, task = self.farm((10, 8))
         client.late_ack = True
@@ -54185,6 +54496,9 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.answer(client, self.SWING_TIME)
         self.assertFalse(task.cast_timer_ready(client))
         self.assertIn("cast-dropped", self.actions(client))
+        # Her weapon speed unknown, the timer could be a cast refused with
+        # a word: never counted as a silent drop.
+        self.assertEqual(client.refusals, [])
         self.assertEqual(task._sync_offensive_spell_budget(client), 86)
         self.assertFalse(getattr(client, "offensive_cast_pending_until", 0.0))
         # A heal in flight holds the cone the same way, until its answer.

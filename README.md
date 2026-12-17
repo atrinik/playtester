@@ -810,7 +810,17 @@ see "Automatic filing" below.
   keeps one line (for the strict draft, one a day, errand and map). The
   per-map strict drafts of earlier versions are merged into the aggregate
   the first time the bot screens its queue, and marked rejected
-  (`decided_via` `merged`); one already filed is left alone.
+  (`decided_via` `merged`); one already filed is left alone. Three pattern producers read
+  her counts over the last 14 days, kept in her memory: FIREs the server
+  dropped without a word (her swing's timer answered instead, or nothing
+  did), 5 or more a day on 3 days, one `clarity` draft for
+  `atrinik/classic`; her measured farm XP per hour against the farming
+  analyzer's prediction, 4 hours or more on 2 days and outside 50% to
+  200%, one `balance` draft for `atrinik/playtester`; and her own
+  repeated stalls and loops (the same event-loop stall stack, farm stall
+  square, route-failure escape, farm quarantine, or item bought or dropped
+  again), each on 2 days or more, one `bug` draft per pattern for
+  `atrinik/playtester`.
 - **Deduplication.** Each draft has a fingerprint, the sha256 of its kind,
   repository, subject and claim, shown as `pt-` and 12 hex digits. The same
   fingerprint never makes a second draft, across restarts too; a new

@@ -1342,7 +1342,11 @@ From the above, the producers and the phase that ships each: "+N with no
 effect", the book experience formula and typos in lock and sign text,
 using a small dictionary of common slips such as "a the" (F5); "examine
 omits magic" (F11b); lock and quest-part clarity (F9); magic-blocking
-savebeds (F14); path-blocking NPCs (F15); balance evidence (F16).
+savebeds (F14); path-blocking NPCs (F15); balance evidence (F16). Built
+since, outside those phases: the friction drafts (a strict errand with no
+route, unanswered heals) and, on 2026-12-17, the pattern producers for
+silent server refusals, farm balance evidence and her own bugs (see
+*Pattern producers* under F6).
 
 ### 4.12 Metrics and dashboard
 
@@ -2412,6 +2416,66 @@ As built:
 - **The CLI** shows `fixed` and `closed`, the issue it came back after,
   when its issue was last updated and the related issues. The dashboard
   drops the `needs-review` alert.
+
+*Pattern producers* (owner choices, 2026-12-17; `feedback_producers.py`,
+`client.py`, `tasks.py`, `navigation.py`). Three producers need several
+days of evidence, so their counts are kept in her memory (kind
+`feedback_patterns`: per pattern key, amounts per UTC day and the few
+fields a draft may show; days older than 14 and keys past 300, the
+oldest, are dropped). Every count is a record of hers; none reads
+Prometheus, chat or another player. The bot saves changed counts on its
+60 s screen pass and runs the producers at most every 15 minutes there;
+each draft's occurrence key is the UTC day, so a pass with unchanged
+counts costs nothing and a day counts once.
+
+- **Silent server refusals** (`silent_refusals`, subject
+  `server-silence:fire`, `clarity` for `atrinik/classic`, labels
+  `enhancement`, `component: server`, type `Feature`). The server's FIRE
+  handler (`socket_command_fire`) returns with no message and no new
+  action timer when no object matches, the skill check fails or her action
+  timer still runs; a FIRE it takes always gets a new timer. Two causes are
+  counted: `timer`, a heal or cone cast her automatic swing's timer
+  answered instead (`heal-lost-to-swing`, and a `cast-dropped` cone whose
+  answering timer is her swing's), and `unanswered`, a heal spell, rod or
+  wand or a cone cast that no timer and no recognised text answered
+  (`heal-unconfirmed` for a FIRE, `cast-dropped` with no update). A cone
+  answered by another timer may be a cast refused with a word and never
+  counts, nor does a potion or scroll. A cause is drafted once it counted
+  5 or more on 3 or more days of the last 14: one aggregate draft, an item
+  per cause with its total, days and the authored spell names (an item
+  only as "a heal item"). It differs from `heal_unanswered`
+  (`safety:heal-unanswered`, a `bug` for `atrinik/playtester`), which asks
+  whether her own heal handling is right; this one asks the server to say
+  when it drops a command, and its draft says so.
+- **Farm balance evidence** (`farm_balance`, subject
+  `balance:farm-analyzer-xp-rate`, `balance` for `atrinik/playtester`,
+  type `Task`, no labels). Each 30-minute farm window of
+  `FarmCircuitTask._observe_underperforming_spot` (time on the spot's map
+  only; service trips and reconnects excluded) adds her XP, its seconds and
+  the analyzer's predicted XP per hour for the build she fielded, by spot
+  and build. A spot and build is an item once it holds 4 or more hours on
+  2 or more days of the last 14 and its measured rate is below 50% or above
+  200% of the time-weighted prediction; the item names the spot, build,
+  both rates, hours, windows, days and her level range. The analyzer
+  belongs to `atrinik/tools`, but the filer files only to the three
+  repositories of 4.10.1, and the playtester owns how the analyzer is fed
+  and used (AGENTS.md), so the draft goes to `atrinik/playtester` and
+  names the locked analyzer release; it is evidence, not a request to
+  change the game (4.10.1).
+- **Her own bugs** (`self_bugs`, subject `self:<pattern>:<hash>`, `bug`
+  for `atrinik/playtester`). One draft per pattern signature, from her own
+  records (`client.record_action`, `self_pattern`): `event-loop-stall` by
+  its stack without line numbers (else what ran), 10 or more;
+  `autoplay-farm-stall` by authored map and square, 3 or more;
+  `navigation-route-failure-escape` by authored map and error (numbers and
+  a player's map path generalised), 10 or more; `farm-zone-quarantine` by
+  authored map and reason (the text before any colon), 3 or more; and the
+  same item bought (`shop-upgrade-buy`) or dropped as obsolete
+  (`obsolete-food-drop`), by a hash of its folded name, 4 or more. Each
+  needs those records on 2 or more days of the last 14, so a burst on one
+  day never files. A player's own map never makes a farm-stall or
+  quarantine pattern, and an item is never named (a shown name may not be
+  authored); the item's draft points to her local decision ledger.
 
 **F7. `feat(exploration)`: safe lock and lever trials.** `locks`,
 `interactions`, `LockTrialTask` with connection resolution (4.4.1), the

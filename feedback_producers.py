@@ -29,11 +29,24 @@ Friction producers (owner request, 2026-12-07) report her own trouble to
   answer from the server and were sent again: true drops only, with no
   new action timer and no swing of hers in the way. A heal lost to her own
   swing is the known melee race and never counts. One ``bug`` draft.
+
+Pattern producers (owner choices, 2026-12-17) read her counts over the
+last ``PATTERN_DAYS`` days, kept in her memory (``tally``):
+
+- **Silent server refusals**: FIREs the server dropped without a word,
+  for ``atrinik/classic`` (``silent_refusals``).
+- **Farm balance evidence**: her measured XP per hour on a spot against
+  the farming analyzer's prediction (``farm_balance``).
+- **Her own bugs**: the same stall, loop or futile action on several days,
+  one draft per signature (``self_bugs``).
 """
 
 from __future__ import annotations
 
+import calendar
+import hashlib
 import json
+import math
 import re
 import time
 from pathlib import Path
@@ -447,3 +460,491 @@ def heal_unanswered(heal: str, count: int, *, stats: dict[str, Any],
         },
         labels=("bug",), issue_type="Bug", occurrence=f"{day}",
     )
+
+
+# Patterns kept across days (owner choices, 2026-12-17): silent server
+# refusals, farm balance evidence and her own bugs. Unlike the friction
+# counts above (one process, one UTC day), these need several days, so
+# their counts are kept in her memory (kind ``PATTERN_KIND``): a bounded
+# dict of pattern key to per-day amounts and display info, the newest key
+# last. The producers below read it and return findings only past their
+# thresholds; client.AtrinikClient.note_pattern_feedback runs them.
+PATTERN_KIND = "feedback_patterns"
+# Days kept, counted back from the newest day noted, and keys kept.
+PATTERN_DAYS = 14
+PATTERN_LIMIT = 300
+PATTERN_MAX_BYTES = 512 * 1024
+_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_INFO_TEXT = 240
+
+
+def _day_number(day: str) -> int:
+    return calendar.timegm(time.strptime(day, "%Y-%m-%d")) // 86400
+
+
+def _finite(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _info_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return value[:_INFO_TEXT]
+    if isinstance(value, list):
+        return [str(part)[:_INFO_TEXT] for part in value[:8] if isinstance(part, str)]
+    return _finite(value)
+
+
+def load_patterns(value: Any) -> dict[str, dict]:
+    """Her stored pattern counts, validated: string keys, days as UTC dates
+    with finite non-negative amounts, info of short strings, string lists
+    and numbers; at most ``PATTERN_LIMIT`` keys, the newest kept."""
+    if not isinstance(value, dict):
+        return {}
+    patterns: dict[str, dict] = {}
+    for key, entry in list(value.items())[-PATTERN_LIMIT:]:
+        if not isinstance(key, str) or not key or not isinstance(entry, dict):
+            continue
+        days: dict[str, dict[str, float]] = {}
+        for day, amounts in (entry.get("days") or {}).items() if isinstance(
+                entry.get("days"), dict) else ():
+            if not isinstance(day, str) or not _DAY.match(day) or not isinstance(amounts, dict):
+                continue
+            kept = {str(name)[:32]: number for name, amount in amounts.items()
+                    if (number := _finite(amount)) is not None}
+            if kept:
+                days[day] = kept
+        if not days:
+            continue
+        info = entry.get("info") if isinstance(entry.get("info"), dict) else {}
+        patterns[key[:400]] = {
+            "pattern": str(entry.get("pattern") or "")[:40],
+            "days": dict(sorted(days.items())[-PATTERN_DAYS:]),
+            "info": {str(name)[:32]: kept for name, item in info.items()
+                     if (kept := _info_value(item)) is not None}}
+    return patterns
+
+
+def tally(patterns: dict[str, dict], key: str, pattern: str, day: str, *,
+          info: dict[str, Any] | None = None, **amounts: float) -> None:
+    """Add ``amounts`` (default one ``n``) to ``key`` on ``day``; ``info``
+    replaces the display fields it names. The key's days older than
+    ``PATTERN_DAYS`` before its newest, and keys past ``PATTERN_LIMIT``
+    (the oldest), go."""
+    entry = patterns.pop(key, None)
+    if not isinstance(entry, dict):
+        entry = {"pattern": pattern, "days": {}, "info": {}}
+    patterns[key] = entry
+    bucket = entry["days"].setdefault(day, {})
+    for name, amount in (amounts or {"n": 1}).items():
+        bucket[name] = bucket.get(name, 0) + amount
+    for name, value in (info or {}).items():
+        kept = _info_value(value)
+        if kept is not None:
+            entry["info"][name] = kept
+    newest = _day_number(max(entry["days"]))
+    for old in [old for old in entry["days"] if newest - _day_number(old) >= PATTERN_DAYS]:
+        del entry["days"][old]
+    while len(patterns) > PATTERN_LIMIT:
+        del patterns[next(iter(patterns))]
+
+
+def prune_patterns(patterns: dict[str, dict], today: str) -> None:
+    """Drop days older than ``PATTERN_DAYS`` before ``today``, then keys
+    with no day left."""
+    now = _day_number(today)
+    for key in list(patterns):
+        days = patterns[key]["days"]
+        for day in list(days):
+            if now - _day_number(day) >= PATTERN_DAYS:
+                del days[day]
+        if not days:
+            del patterns[key]
+
+
+def window(entry: dict, at: float) -> list[tuple[str, dict[str, float]]]:
+    """A pattern's (day, amounts) within ``PATTERN_DAYS`` up to ``at``'s day,
+    oldest first."""
+    now = _day_number(utc_day(at))
+    return [(day, amounts) for day, amounts in sorted(entry.get("days", {}).items())
+            if 0 <= now - _day_number(day) < PATTERN_DAYS]
+
+
+def _span(days: Sequence[str]) -> str:
+    count = len(days)
+    plural = "s" if count != 1 else ""
+    if count == 1:
+        return f"on 1 day, {days[0]}"
+    return f"on {count} day{plural}, {days[0]} to {days[-1]}"
+
+
+def _signature(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+# Silent server refusals -> atrinik/classic, clarity. The server's FIRE
+# handler (socket_command_fire) returns without a word, and without a new
+# action timer, when it finds no such spell, skill or ranged weapon, when
+# the skill check fails, and while her action timer still runs; a FIRE it
+# takes always gets a new timer. Her own records say which: a heal or cone
+# cast that her automatic swing's timer answered instead (the action timer
+# still ran), or one no timer and no server text answered at all. This is
+# about the server's silence, for the server's repository; whether her own
+# retries are right is the playtester's heal draft (``heal_unanswered``,
+# ``safety:heal-unanswered``), a different issue in another repository.
+REFUSAL_SUBJECT = "server-silence:fire"
+REFUSAL_CLAIM = "the server drops a FIRE command without a message or a new action timer"
+REFUSAL_CAUSES = {
+    "timer": ("while her action timer still ran (her automatic swing's timer "
+              "answered instead)", "dropped while her action timer ran"),
+    "unanswered": ("with no answer at all: no message and no new action timer",
+                   "got no answer at all"),
+}
+# A day counts for a cause with this many of its refusals; a cause is
+# drafted once it counted on this many days within PATTERN_DAYS.
+REFUSAL_DAY_COUNT = 5
+REFUSAL_DAYS = 3
+REFUSAL_VIA = 5
+
+
+def refusal_key(cause: str) -> str:
+    return f"refusal|{cause}"
+
+
+def silent_refusals(patterns: dict[str, dict], *, stats: dict[str, Any],
+                    at: float) -> Finding | None:
+    """One aggregate ``clarity`` finding for ``atrinik/classic`` once a
+    refusal cause (``REFUSAL_CAUSES``) counted ``REFUSAL_DAY_COUNT`` or more
+    on ``REFUSAL_DAYS`` or more days of the last ``PATTERN_DAYS``; an item
+    per such cause."""
+    items, tried = [], []
+    for cause, (long, short) in REFUSAL_CAUSES.items():
+        entry = patterns.get(refusal_key(cause))
+        if not entry:
+            continue
+        days = [(day, int(amounts.get("n", 0))) for day, amounts in window(entry, at)
+                if amounts.get("n", 0) >= REFUSAL_DAY_COUNT]
+        if len(days) < REFUSAL_DAYS:
+            continue
+        total = sum(count for _, count in days)
+        via = [str(part) for part in entry.get("info", {}).get("via", [])][-REFUSAL_VIA:]
+        named: list[Any] = []
+        for index, part in enumerate(via):
+            named.extend((" (" if not index else ", ", name(part)))
+        if named:
+            named.append(")")
+        items.append({"key": cause, "text": prose(
+            f"A FIRE {long}: {total} times {_span([day for day, _ in days])}", *named, ".")})
+        tried.extend(prose(f"{day}: {REFUSAL_DAY_COUNT} or more heals or casts "
+                           f"{short}.") for day, _ in days)
+    if not items:
+        return None
+    return Finding(
+        kind="clarity", repo="atrinik/classic", subject=REFUSAL_SUBJECT, claim=REFUSAL_CLAIM,
+        title="The server drops FIRE commands without telling the player",
+        evidence={
+            "what": prose(
+                "Heals and spells she fired were dropped by the server without any "
+                "message, so her client had to infer the refusal from action-timer "
+                "updates (or their absence). A FIRE the server takes always gets a "
+                "new action timer; one it drops gets nothing, whatever the reason: no "
+                "such spell or skill, a failed skill check, or an action timer still "
+                "running. A player sees the spell simply not happen."),
+            "where": prose("The server's FIRE handler (", name("socket_command_fire"),
+                           "); her heal and cone casts."),
+            "versions": versions(),
+            "tried": tried,
+            "items": items,
+            "notes": [prose(
+                "Only refusals with no server text at all count: a heal refused with "
+                "a word, or a cast whose own timer answered, is not counted. Whether "
+                "the playtester retries such heals well is tracked apart, in her own "
+                "repository.")],
+            "expected": prose(
+                "A short message (\"You are still recovering.\", \"You cannot cast "
+                "that.\") or a refusal the client can read, so a player knows the "
+                "command was dropped and why."),
+            "server": [
+                prose(name("server/src/socket/request.c"), " lines 2785-2795 (",
+                      name("socket_command_fire"), "): return with no message when no "
+                      "object matches, when ", name("check_skill_to_fire"), " fails, and "
+                      "while ", name("pl->action_attack > global_round_tag"), "."),
+                prose(name("server/src/socket/request.c"), " lines 2818-2820: a FIRE "
+                      "that is taken sets a new action timer."),
+            ],
+            "state": state_parts(stats),
+        },
+        labels=("enhancement", "component: server"), issue_type="Feature",
+        occurrence=utc_day(at),
+    )
+
+
+# Farm balance evidence -> atrinik/playtester, balance. Her measured XP per
+# hour on an analyzer spot (each FARM window of
+# FarmCircuitTask._observe_underperforming_spot: time on the leg's map
+# only) against the farming analyzer's prediction for the build she
+# fielded. The analyzer is the locked atrinik/tools release, which the
+# playtester's filer cannot file to; the playtester owns its use and the
+# model's inputs (AGENTS.md), so the draft goes there as evidence.
+BALANCE_SUBJECT = "balance:farm-analyzer-xp-rate"
+BALANCE_CLAIM = "her measured farm XP per hour differs from the farming analyzer's prediction"
+# Hours measured on a spot and build, on distinct days, within PATTERN_DAYS;
+# and the measured/predicted ratio outside [LOW, HIGH].
+BALANCE_HOURS = 4.0
+BALANCE_DAYS = 2
+BALANCE_LOW = 0.5
+BALANCE_HIGH = 2.0
+
+
+def farm_key(spot: str, build: str) -> str:
+    return f"farm|{spot}|{build}"
+
+
+def analyzer_release() -> str:
+    """The locked farming analyzer's release, or ""."""
+    try:
+        inputs = json.loads(LOCK_PATH.read_text(encoding="utf-8"))["inputs"]
+        release = inputs.get("farming_analyzer", {}).get("release")
+        return release if isinstance(release, str) else ""
+    except Exception:
+        return ""
+
+
+def farm_balance(patterns: dict[str, dict], *, stats: dict[str, Any],
+                 at: float) -> Finding | None:
+    """One aggregate ``balance`` finding with an item per spot and build
+    whose measured rate, over ``BALANCE_HOURS`` or more on ``BALANCE_DAYS``
+    or more days, is below ``BALANCE_LOW`` or above ``BALANCE_HIGH`` times
+    the time-weighted prediction."""
+    items, tried = [], []
+    for key, entry in patterns.items():
+        if entry.get("pattern") != "farm":
+            continue
+        days = window(entry, at)
+        seconds = sum(amounts.get("seconds", 0.0) for _, amounts in days)
+        exp = sum(amounts.get("exp", 0.0) for _, amounts in days)
+        weighted = sum(amounts.get("predicted_seconds", 0.0) for _, amounts in days)
+        if len(days) < BALANCE_DAYS or seconds < BALANCE_HOURS * 3600 or weighted <= 0:
+            continue
+        measured = exp * 3600.0 / seconds
+        predicted = weighted / seconds
+        ratio = measured / predicted
+        if BALANCE_LOW <= ratio <= BALANCE_HIGH:
+            continue
+        info = entry.get("info", {})
+        spot = str(info.get("name") or key.split("|")[1])
+        build = str(info.get("build") or "")
+        low, high = info.get("level_min"), info.get("level_max")
+        level = (f"level {int(low)}" if low == high else f"levels {int(low)}-{int(high)}"
+                 ) if low and high else ""
+        windows = int(sum(amounts.get("windows", 0) for _, amounts in days))
+        items.append({"key": key[len("farm|"):], "text": prose(
+            name(spot), *((" with build ", name(build)) if build else ()),
+            f": {measured:,.0f} XP/h measured against {predicted:,.0f} XP/h predicted "
+            f"({ratio:.0%}), over {seconds / 3600:.1f} h in {windows} windows "
+            f"{_span([day for day, _ in days])}" + (f", at {level}" if level else "") + ".")})
+        tried.extend(prose(f"{day}: farmed ", name(spot), " for experience.")
+                     for day, _ in days)
+    if not items:
+        return None
+    analyzer = analyzer_release()
+    return Finding(
+        kind="balance", repo="atrinik/playtester", subject=BALANCE_SUBJECT,
+        claim=BALANCE_CLAIM,
+        title="Measured farm XP per hour differs from the farming analyzer's prediction",
+        evidence={
+            "what": prose(
+                "On the farm spots below her measured experience per hour, over hours "
+                "of farming on several days, is far from what the farming analyzer "
+                "predicts for the build she fielded. This is evidence for the "
+                "analyzer's model (its kill experience, kill time or spawn "
+                "assumptions), not a request to change the game."),
+            "where": prose("Her farm windows (navigation.py ",
+                           name("FarmCircuitTask._observe_underperforming_spot"),
+                           "): time on the spot's map only, service trips and "
+                           "reconnects excluded; the prediction is the analyzer's ",
+                           name("xp_hour"), " for the build she fielded."),
+            "versions": versions(),
+            "tried": tried,
+            "items": items,
+            "notes": [prose("The analyzer is the locked ", name("atrinik/tools"),
+                            " farming analyzer", *((" ", name(analyzer)) if analyzer else ()),
+                            "; a model fix belongs there, its use here.")],
+            "expected": prose(
+                f"Predictions within {BALANCE_LOW:.0%} to {BALANCE_HIGH:.0%} of what "
+                "she measures, so the spot ranking picks spots that pay."),
+            "state": state_parts(stats),
+        },
+        labels=(), issue_type="Task", occurrence=utc_day(at),
+    )
+
+
+# Her own bugs -> atrinik/playtester, bug: stalls, loops and futile
+# actions she records herself (client.record_action), one draft per
+# pattern signature. Each needs ``threshold`` records of one signature on
+# ``SELF_DAYS`` or more days within PATTERN_DAYS, so a blip never files.
+SELF_DAYS = 2
+SELF_PATTERNS: dict[str, dict[str, Any]] = {
+    "loop-stall": {
+        "threshold": 10, "claim": "her event loop stalls repeatedly in the same code",
+        "what": ("Her event loop, which runs her connection, safety and combat, "
+                 "stalled over a second again and again, each time held in the "
+                 "same code (the watchdog's event-loop-stall record). While it "
+                 "stalls she neither moves nor heals."),
+        "expected": "That work off the event loop (the planner worker), or made cheap."},
+    "farm-stall": {
+        "threshold": 3, "claim": "autoplay's farm stalls repeatedly on the same square",
+        "what": ("Autoplay found her farm stalled (no XP, HP or SP change and no "
+                 "real step for minutes) on the same square again and again "
+                 "(autoplay-farm-stall)."),
+        "expected": "A farm that never stalls there, or one that stops returning to it."},
+    "route-escape": {
+        "threshold": 10, "claim": "a route failure sends her into the same escape again and again",
+        "what": ("A route she could not walk put her into the route-failure escape "
+                 "again and again, on the same map with the same error "
+                 "(navigation-route-failure-escape)."),
+        "expected": "A route that works, or a plan that stops trying it."},
+    "farm-quarantine": {
+        "threshold": 3, "claim": "a farm map is quarantined again and again for the same reason",
+        "what": ("She kept choosing a farm map and quarantining it again for the "
+                 "same reason (farm-zone-quarantine): the spot choice does not learn "
+                 "from it."),
+        "expected": "A spot choice that remembers why the map failed."},
+    "repeated-item": {
+        "threshold": 4, "claim": "she buys or drops the same item again and again",
+        "what": ("She bought, or dropped as obsolete, the same item again and again "
+                 "on several days: work that undoes itself. The item is not named "
+                 "here (a shown name may not be authored); her local decision "
+                 "ledger has it."),
+        "expected": "Each item bought or dropped once, unless it was really used up."},
+}
+_STALL_STACK = re.compile(r"blocked in (.+?) \(\d+/\d+ samples\)")
+_STALL_RUNNING = re.compile(r"^[\d.]+s late in (.+?)(?:; gc [\d.]+s|; blocked in |$)")
+_FRAME_LINE = re.compile(r":\d+ ")
+_QUARANTINE = re.compile(r"^(\S+) until=\d+ after (.+)$")
+_PLAYER_PATH = re.compile(r"/players/\S*")
+_DIGITS = re.compile(r"\d+")
+_ITEM_ACTIONS = {"shop-upgrade-buy": "bought", "obsolete-food-drop": "dropped as obsolete"}
+
+
+def _general(text: str, limit: int) -> str:
+    """Text as a signature compares it: a player's map path replaced,
+    numbers as "#", white space collapsed."""
+    text = _PLAYER_PATH.sub("(a player map)", str(text))
+    return " ".join(_DIGITS.sub("#", text).split())[:limit]
+
+
+def self_pattern(action: str, detail: str, *, map_path: str = "", x: int = 0,
+                 y: int = 0) -> tuple[str, str, dict[str, Any]] | None:
+    """(key, pattern, info) for one of her records that a self-bug
+    pattern counts, else None. Info holds only what a draft may show."""
+    detail = str(detail or "")
+    if action == "event-loop-stall":
+        stack = _STALL_STACK.search(detail)
+        if stack:
+            frames = [_FRAME_LINE.sub(" ", frame.strip())
+                      for frame in stack.group(1).split(" < ")][:6]
+            signature, info = " < ".join(frames), {"frames": frames}
+        else:
+            running = _STALL_RUNNING.match(detail)
+            where = _general(running.group(1), 160) if running else ""
+            signature = "running:" + (where or ("gc" if "; gc " in detail else "unknown"))
+            info = {"running": where or ("garbage collection" if "; gc " in detail
+                                         else "unknown")}
+        return f"self|loop-stall|{_signature(signature)}", "loop-stall", info
+    if action == "autoplay-farm-stall":
+        where = public_map(map_path)
+        if where is None:
+            return None
+        return (f"self|farm-stall|{where}:{int(x)},{int(y)}", "farm-stall",
+                {"map": where, "x": int(x), "y": int(y)})
+    if action == "navigation-route-failure-escape":
+        where = public_map(map_path) or ""
+        error = _general(detail, 160)
+        return (f"self|route-escape|{_signature(where + '|' + error)}", "route-escape",
+                {"map": where, "error": error})
+    if action == "farm-zone-quarantine":
+        match = _QUARANTINE.match(detail)
+        where = public_map(match.group(1)) if match else None
+        if where is None:
+            return None
+        reason = _general(match.group(2).split(":")[0], 80)
+        return (f"self|farm-quarantine|{where}|{reason}", "farm-quarantine",
+                {"map": where, "reason": reason})
+    if action in _ITEM_ACTIONS:
+        item = detail.split(" cost=")[0] if action == "shop-upgrade-buy" else \
+            re.sub(r"^\d+\s+", "", detail)
+        item = " ".join(item.split()).casefold()
+        if not item:
+            return None
+        return (f"self|repeated-item|{_signature(action + '|' + item)}", "repeated-item",
+                {"action": action})
+    return None
+
+
+def self_bugs(patterns: dict[str, dict], *, stats: dict[str, Any],
+              at: float) -> list[Finding]:
+    """A ``bug`` finding for ``atrinik/playtester`` per pattern signature
+    with its pattern's threshold of records on ``SELF_DAYS`` or more days
+    within ``PATTERN_DAYS``."""
+    findings = []
+    for key, entry in patterns.items():
+        pattern = entry.get("pattern")
+        spec = SELF_PATTERNS.get(str(pattern))
+        if spec is None:
+            continue
+        days = window(entry, at)
+        total = int(sum(amounts.get("n", 0) for _, amounts in days))
+        if len(days) < SELF_DAYS or total < spec["threshold"]:
+            continue
+        info = entry.get("info", {})
+        where: list[Any]
+        if pattern == "loop-stall":
+            frames = info.get("frames") or []
+            if frames:
+                # The innermost frame of her own code says whose call it was.
+                own = frames[min(1, len(frames) - 1)]
+                title = f"Her event loop stalls repeatedly in {own.split(' ')[-1]}"
+                where = prose("Held in (innermost first) ",
+                              *[part for index, frame in enumerate(frames)
+                                for part in ((" < " if index else ""), name(frame))], ".")
+            else:
+                title = "Her event loop stalls repeatedly"
+                where = prose("While running ", name(info.get("running") or "unknown"), ".")
+        elif pattern in ("farm-stall",):
+            title = f"Autoplay's farm stalls repeatedly at {info.get('map')} " \
+                    f"({info.get('x')}, {info.get('y')})"
+            where = prose("Map ", name(info.get("map")),
+                          f" ({info.get('x')}, {info.get('y')}).")
+        elif pattern == "route-escape":
+            title = ("Route-failure escapes repeat" +
+                     (f" on {info['map']}" if info.get("map") else ""))
+            where = prose(*(("Map ", name(info["map"]), "; ") if info.get("map") else ()),
+                          "the error: ", name(info.get("error") or "unknown"), ".")
+        elif pattern == "farm-quarantine":
+            title = f"Farm map {info.get('map')} is quarantined again and again"
+            where = prose("Map ", name(info.get("map")), "; the reason: ",
+                          name(info.get("reason") or "unknown"), ".")
+        else:
+            verb = _ITEM_ACTIONS.get(str(info.get("action")), "handled")
+            title = f"She repeatedly {verb} the same item"
+            where = prose("Her ", name(info.get("action") or "item"), " records.")
+        dates = [day for day, _ in days]
+        signature = key.split("|", 2)[-1]
+        findings.append(Finding(
+            kind="bug", repo="atrinik/playtester",
+            subject=f"self:{pattern}:{_signature(key)}", claim=spec["claim"], title=title,
+            evidence={
+                "what": prose(spec["what"]),
+                "where": where,
+                "versions": versions(),
+                "tried": [prose(f"{day}: it happened again.") for day in dates],
+                "items": [{"key": signature, "text": prose(
+                    f"{total} times {_span(dates)}.")}],
+                "expected": prose(spec["expected"]),
+                "state": state_parts(stats),
+            },
+            labels=("bug",), issue_type="Bug", occurrence=utc_day(at)))
+    return findings

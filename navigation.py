@@ -13343,6 +13343,11 @@ class FarmCircuitTask(BotTask):
         if predicted is None or predicted <= 0:
             self._save_xp_yield(client, force=True)
             return False
+        noter = getattr(client, "note_farm_window", None)
+        if callable(noter):
+            # The window as farm balance evidence (feedback_producers.farm_balance).
+            noter(self._yield_key(), str(spot.get("name") or ""), self._build_name,
+                  live * minutes / 60.0, minutes * 60.0, predicted)
         ratio = live / predicted
         entry["ratio"] = round(ratio, 4)
         if ratio >= self.UNDERPERFORMING_SHARE:
