@@ -43783,10 +43783,12 @@ ENGRAVED_DOOR = ("The orange force field prevents you from reaching the door. "
 DEFAULT_DOOR = "You need a special key to open this door."
 ONE_WAY = "It seems like the door is not possible to open from this side..."
 # What no region draft may ever show: a key's name, its lock id, who
-# drops it and where it lies.
+# drops it, where it lies, or that it can be had.
 LOCK_SPOILERS = ("vlassa", "underground city key 1", "underground_city_key1",
                  "/uc/vlassa", "(18,3)", "side key", "uc_side", "storeroom key",
-                 "uc_storeroom", "(2,2)", "(2,3)")
+                 "uc_storeroom", "(2,2)", "(2,3)",
+                 # nor that a key can be had: a best-effort filter, never a claim
+                 "can be had", "drops", "lies on")
 
 
 def _lock_map(objects):
@@ -43854,13 +43856,21 @@ def lock_content(directory: Path):
     return AuthoredContent.scan(root)
 
 
-def lock_room(x0, y0, x1, y1, exits=((1, 1),)):
-    """A 24x24 map node whose floor is the rectangle (x0,y0)-(x1,y1), with
-    exits on these squares."""
-    return types.SimpleNamespace(
-        width=24, height=24, locks={},
-        walkable=lambda x, y: x0 <= x <= x1 and y0 <= y <= y1,
-        edges=[types.SimpleNamespace(kind="exit", x=x, y=y) for x, y in exits])
+def lock_search(pockets):
+    """A world graph's ``_expand_component_states`` for lock_graph: from a
+    square in ``pockets`` (square to the lock id that shuts it in) the
+    search ends after 3 components unless that lock is counted open; from
+    an unwalkable one it raises; from anywhere else it goes on."""
+    from .lock_clarity import OPEN_STATES
+
+    def search(map_path, xy, destination, *, allow_locked=False):
+        if (map_path, *xy) == ("/uc/store", 23, 23):
+            raise ValueError("not walkable")
+        shut = pockets.get((map_path, *xy))
+        steps = 3 if shut is not None and shut not in allow_locked else OPEN_STATES + 5
+        yield from range(steps)
+
+    return search
 
 
 def lock_graph(drop=()):
@@ -43880,11 +43890,6 @@ def lock_graph(drop=()):
     def carrier(map_path, x, y, monster, key):
         return KeyCarrier(map_path, x, y, monster, 0, key)
 
-    vault = lock_room(0, 0, 23, 23, exits=((20, 20),))
-    # The vault's key lies in a room (1,1)-(4,4) shut by its own door (6,6).
-    vault.walkable = lambda x, y: (1 <= x <= 4 and 1 <= y <= 4) or (x >= 7 or y >= 7)
-    vault.locks = {(6, 6): req.requires(req.Item("uc_vault"))}
-    vault.region = "underground_city_a"
     key_doors = {
         ("/uc/door_hall", 11, 5): "underground_city_key1",
         ("/uc/door_hall", 12, 5): "underground_city_key1",
@@ -43913,7 +43918,7 @@ def lock_graph(drop=()):
             "/uc/side": node("underground_city_a", {(3, 3): ["uc_side"]}),
             "/uc/one_way": node("underground_city_a", {(7, 3): ["uc_drow"],
                                                        (8, 3): ["uc_one_way"]}),
-            "/uc/vault": vault,
+            "/uc/vault": node("underground_city_a", {(6, 6): ["uc_vault"]}),
             "/uc/reward": node("underground_city_a", {(3, 3): ["uc_reward"]}),
             "/uc/den": node("underground_city_a", {(4, 4): ["uc_den"]}),
             "/world/stairs": node("strakewood_island_underground", {
@@ -43926,8 +43931,6 @@ def lock_graph(drop=()):
             "/asteria/gates": node("asteria", {
                 (4, 4): ["asteria_key2"], (9, 9): [req.Item("asteria_key3"),
                                                    req.Quest("Asteria")]}),
-            "/uc/vlassa": lock_room(0, 0, 23, 23),
-            "/uc/store": lock_room(0, 0, 23, 23),
         },
         key_doors={key: value for key, value in key_doors.items() if key[0] not in drop},
         access_item_names={
@@ -43960,9 +43963,13 @@ def lock_graph(drop=()):
             "outpost_key": [carrier("/uc/vlassa", 3, 3, "Xuhrexal", "orange stone giant key")],
             "asteria_key3": [carrier("/uc/vlassa", 8, 8, "guard", "asteria dungeon key 3")],
             "no_entry": [carrier("/uc/vlassa", 9, 9, "warden", "rusty key")],
-            "uc_den": [carrier("/uc/vault", 3, 3, "den keeper", "den key")],
+            "uc_den": [carrier("/uc/vlassa", 3, 13, "den keeper", "den key")],
             "locked": [carrier("/uc/vlassa", 9, 9, "warden", "rusty key")],
         },
+        # The vault's key lies behind the vault door; the den keeper is
+        # shut in behind the den door.
+        _expand_component_states=lock_search({("/uc/vault", 2, 2): "uc_vault",
+                                              ("/uc/vlassa", 3, 13): "uc_den"}),
         loose_keys={
             "uc_storeroom": [("/uc/store", 2, 2)],
             "uc_side": [("/uc/store", 2, 3)],
@@ -44006,40 +44013,44 @@ class LockClarityTests(unittest.TestCase):
         self.assertEqual(self.site("lock:/uc/sign_room:5,5").near_keys,
                          ("sign:/uc/sign_room:5,10",))
         self.assertEqual(sorted(self.index.by_subject), [
-            "lock:/asteria/gates:4,4", "lock:/outpost/hall:22,10", "lock:/uc/door_hall:11,5",
-            "lock:/uc/one_way:8,3", "lock:/uc/side:3,3", "lock:/uc/sign_room:5,5",
-            "lock:/world/sewer:0,7", "lock:/world/well:14,14"])
+            "lock:/asteria/gates:4,4", "lock:/outpost/hall:22,10", "lock:/uc/den:4,4",
+            "lock:/uc/door_hall:11,5", "lock:/uc/one_way:8,3", "lock:/uc/side:3,3",
+            "lock:/uc/sign_room:5,5", "lock:/uc/vault:6,6", "lock:/world/sewer:0,7",
+            "lock:/world/well:14,14"])
         # Out of scope, no verdict at all: a gate without a slaying (the
         # drow gate), a checker beside another lock's door, a no_entry
         # door, a door only a marker's force opens, a key ring's "locked"
         # with a monster dropping a "key" for it, a quest square, a door
-        # whose only key lies behind it, a door whose key no map places,
-        # and a door whose only key a monster behind a lock drops.
+        # whose key no map places.
         for subject in ("lock:/world/stairs:10,15", "lock:/uc/one_way:7,3",
                         "lock:/town/prison:3,3", "lock:/town/prison:8,3",
                         "lock:/town/prison:13,3", "lock:/asteria/gates:9,9",
-                        "lock:/uc/vault:6,6", "lock:/uc/reward:3,3", "lock:/uc/den:4,4"):
+                        "lock:/uc/reward:3,3"):
             self.assertNotIn(subject, self.index.by_subject)
 
-    def test_a_key_counts_only_where_it_connects_to_a_way_out(self):
-        from .lock_clarity import connected_out
-        room = lock_room(1, 1, 4, 4, exits=((20, 20),))
-        self.assertFalse(connected_out(room, 2, 2))
-        self.assertTrue(connected_out(lock_room(1, 1, 4, 4, exits=((4, 4),)), 2, 2))
-        # A tiled map's edge is a way out; an untiled one's is not.
-        edge = lock_room(0, 2, 4, 2, exits=())
-        self.assertFalse(connected_out(edge, 2, 2))
-        edge.edges = [types.SimpleNamespace(kind="tile", x=-1, y=12)]
-        self.assertTrue(connected_out(edge, 2, 2))
-        # A monster's spawn square need not be walkable itself.
-        self.assertTrue(connected_out(lock_room(3, 2, 4, 4, exits=((4, 4),)), 2, 2))
-        self.assertFalse(connected_out(types.SimpleNamespace(width=24, height=24), 2, 2))
+    def test_a_key_counts_only_where_it_reaches_the_open_world(self):
+        from .lock_clarity import reaches_world
+        graph = lock_graph()
+        # A key behind its own door: only that lock shuts it in.
+        self.assertFalse(self.index.obtainable(self.site("lock:/uc/vault:6,6")))
+        self.assertFalse(self.index.obtainable(self.site("lock:/uc/den:4,4")))
+        self.assertTrue(self.index.obtainable(self.site("lock:/uc/door_hall:11,5")))
+        self.assertTrue(self.index.obtainable(self.site("lock:/uc/side:3,3")))
+        # Every other lock counts open, only the door's own is shut.
+        self.assertTrue(reaches_world(graph, "/uc/vault", 2, 2, "uc_den"))
+        self.assertFalse(reaches_world(graph, "/uc/vault", 2, 2, "uc_vault"))
+        # An unwalkable square, or no search at all: unknown, so no.
+        self.assertFalse(reaches_world(graph, "/uc/store", 23, 23, "uc_side"))
+        self.assertFalse(reaches_world(types.SimpleNamespace(), "/uc/store", 2, 2, "uc_side"))
 
     def test_a_loose_key_is_one_nobody_holds_or_destroys(self):
         from .navigation import _loose_key
-        archetypes = {"key_ring": {"attrs": {"slaying": "locked"}},
-                      "kobold": {"attrs": {"monster": "1"}},
-                      "guard": {"attrs": {"type": "83"}}}
+        archetypes = {"key_ring": {"attrs": {"type": "122", "slaying": "locked"}},
+                      "chest": {"attrs": {"type": "122"}},
+                      "kobold": {"attrs": {"type": "80", "monster": "1"}},
+                      "guard": {"attrs": {"type": "83"}},
+                      "creator": {"attrs": {"type": "42"}},
+                      "spawn_point": {"attrs": {"type": "81"}}}
 
         def chain(*links):
             """A key (first) inside each later object in turn."""
@@ -44055,7 +44066,9 @@ class LockClarityTests(unittest.TestCase):
                       [key, ("chest", {"startequip": "1"})],
                       [key, ("key_ring", {})],          # a locked container
                       [key, ("kobold", {})], [key, ("guard", {})],
-                      [key, ("chest", {}), ("spawn_point", {})]):
+                      [key, ("chest", {}), ("spawn_point", {})],
+                      [key, ("creator", {})],           # made when triggered
+                      [key, ("chest", {}), ("creator", {})]):
             self.assertFalse(chain(*links), links)
 
     def test_she_meets_a_door_only_in_front_of_it(self):
@@ -44105,6 +44118,23 @@ class LockClarityTests(unittest.TestCase):
         for text in ("You need Asteria Dungeon Key 2.", "The red door is locked."):
             self.assertIs(self.judge("lock:/uc/sign_room:5,5", [lock_row(
                 "sign:/uc/sign_room:5,10", text)]), False, text)
+
+    def test_only_the_contents_default_sentences_are_default(self):
+        from .lock_clarity import _generic_text
+
+        def row(text):
+            return {"source_kind": "door", "source_key": "door:/a:1,1", "authored": 1,
+                    "text": text}
+
+        for text in ("You need a special key to open this door.",
+                     "You need a special key to open this gate.",
+                     "The prison cell is locked.", "The door is locked tight.",
+                     "The door is locked shut.", "The entry way is locked."):
+            self.assertTrue(_generic_text(row(text), None), text)
+        for text in ("The dragon's hoard is locked.",
+                     "The western gate out of the town is locked.",
+                     "The vault of King Rhun is locked.", "The yellow door is locked."):
+            self.assertFalse(_generic_text(row(text), None), text)
 
     def test_a_regions_draft_states_what_the_doors_print_and_spoils_nothing(self):
         from .feedback_producers import region_hint
@@ -44226,10 +44256,10 @@ class LockClarityContentTests(unittest.TestCase):
                          "underground_city_key1")
         # The drow gate has no slaying of its own.
         self.assertNotIn(("/shattered_islands/world_4_67_-1", 10, 15), graph.key_doors)
-        self.assertEqual(graph.loose_keys["jail_key"], [
-            ("/shattered_islands/strakewood_island/greyton/jail/jail_a", 5, 1)])
+        # Greyton's jail key is made by a creator (behind the jail door);
         # Incuna's only bank key is in a startequip key ring (behind the
-        # docks' lock): never loose.
+        # docks' lock): neither is loose.
+        self.assertNotIn("jail_key", graph.loose_keys)
         self.assertNotIn("incuna_bank", graph.loose_keys)
         self.assertNotIn("no_entry", graph.loose_keys)
 
@@ -44246,7 +44276,19 @@ class LockClarityContentTests(unittest.TestCase):
             return generic(site, days=DAYS, rows=rows, names=content.names)
 
         self.assertIs(judge(f"lock:{uc}underground_city_4_4_-1:11,5"), True)
+        self.assertTrue(index.obtainable(index.by_subject[
+            f"lock:{uc}underground_city_4_4_-1:11,5"]))
         self.assertIs(judge("lock:/shattered_islands/world_6_44_-2:17,5"), False)
+        # The jail key's square reaches the world only through the jail
+        # door, whatever holds it.
+        from .lock_clarity import reaches_world
+        graph = built_graph()
+        self.assertFalse(reaches_world(
+            graph, "/shattered_islands/strakewood_island/greyton/jail/jail_a", 5, 1,
+            "jail_key"))
+        self.assertTrue(reaches_world(
+            graph, "/shattered_islands/strakewood_island/greyton/jail/jail_a", 5, 1,
+            "no_such_lock"))
         # Out of scope: no slaying of its own, a checker before another
         # lock's door, marker-only and one-way locks (review, 2026-12-17);
         # keys only a startequip ring, a peaceful NPC or an archetype holds
@@ -44262,7 +44304,8 @@ class LockClarityContentTests(unittest.TestCase):
                         "hierro_lair:10,4",
                         "lock:/shattered_islands/world_3_83:21,9",
                         f"lock:{uc}underground_city_2_4_-1:5,4",
-                        "lock:/shattered_islands/world_2_68_-1:0,7"):
+                        "lock:/shattered_islands/world_2_68_-1:0,7",
+                        "lock:/shattered_islands/strakewood_island/greyton/jail/jail:9,20"):
             self.assertNotIn(subject, index.by_subject)
 
 
@@ -44356,11 +44399,12 @@ class LockClarityClientTests(unittest.TestCase):
             self.meet(client, 7, 4, at, "/uc/one_way")       # checker, not the door
             self.meet(client, 8, 4, at, "/town/prison")      # a marker's force
             self.meet(client, 6, 7, at, "/uc/vault")         # its key lies behind it
+            self.meet(client, 4, 5, at, "/uc/den")           # its dropper is behind it
             self.meet(client, 3, 4, at, "/uc/reward")        # no key on any map
         self.assertEqual(self.drafts(client), [])
         self.assertEqual(sorted(client._lock_ledger_now("Sera").value()),
-                         ["lock:/uc/one_way:8,3", "lock:/world/sewer:0,7",
-                          "lock:/world/well:14,14"])
+                         ["lock:/uc/den:4,4", "lock:/uc/one_way:8,3", "lock:/uc/vault:6,6",
+                          "lock:/world/sewer:0,7", "lock:/world/well:14,14"])
 
     def test_walking_past_or_a_diagonal_is_no_meeting(self):
         client = self.client()
@@ -44404,14 +44448,72 @@ class LockClarityClientTests(unittest.TestCase):
         draft, = self.drafts(client)
         self.assertEqual(self.items(draft), ["lock:/uc/side:3,3", "lock:/uc/sign_room:5,5"])
         self.book(client, "side key")
-        self.book(client, "storeroom key")
         self.meet(client, 3, 4, DAY2 + 3 * 86_400, "/uc/side")
         draft, = self.drafts(client)
-        self.assertEqual(self.items(draft), [])
-        self.assertIn("none listed qualifies now", draft["title"])
-        self.assertIn("No door from this list currently qualifies", draft["body_md"])
-        for spoiler in LOCK_SPOILERS:
-            self.assertNotIn(spoiler, (draft["title"] + draft["body_md"]).casefold())
+        self.assertEqual(self.items(draft), ["lock:/uc/sign_room:5,5"])
+        self.book(client, "storeroom key")
+        client.state.remove_item(91)
+        # The last door drops out: a draft never filed is withdrawn, never
+        # rendered empty (the screen would approve and file it).
+        self.meet(client, 5, 6, DAY2 + 3 * 86_400, "/uc/sign_room")
+        self.assertEqual(self.drafts(client), [])
+
+    def test_an_unfiled_item_with_no_door_left_is_withdrawn(self):
+        for status in ("draft", "approved", "needs-review", "failed"):
+            with self.subTest(status=status):
+                self.setUp()
+                client = self.client()
+                memory = client._memory_store()
+                for at in (DAY1, DAY2):
+                    self.meet(client, 3, 4, at, "/uc/side")
+                draft, = self.drafts(client)
+                if status != "draft":
+                    self.assertTrue(memory.update_feedback(
+                        "Sera", draft["id"], expect_status=("draft",),
+                        fields={"status": status}))
+                self.book(client, "side key")
+                self.meet(client, 3, 4, DAY2 + 86_400, "/uc/side")
+                self.assertEqual(self.drafts(client), [])
+
+    def test_withdrawing_spares_an_item_with_an_issue_or_claimed_by_the_filer(self):
+        client = self.client()
+        memory = client._memory_store()
+        for at in (DAY1, DAY2):
+            self.meet(client, 3, 4, at, "/uc/side")
+        draft, = self.drafts(client)
+        self.assertTrue(memory.update_feedback(
+            "Sera", draft["id"], expect_status=("draft",),
+            fields={"status": "failed", "issue_url": "https://example.invalid/2"}))
+        self.assertFalse(memory.withdraw_feedback("Sera", draft["id"]))
+        self.assertTrue(memory.update_feedback(
+            "Sera", draft["id"], expect_status=("failed",),
+            fields={"status": "checking", "issue_url": ""}))
+        self.assertFalse(memory.withdraw_feedback("Sera", draft["id"]))
+        self.assertTrue(memory.update_feedback(
+            "Sera", draft["id"], expect_status=("checking",), fields={"status": "failed"}))
+        self.assertTrue(memory.withdraw_feedback("Sera", draft["id"]))
+        self.assertEqual(self.drafts(client), [])
+
+    def test_a_filed_issue_with_no_door_left_says_so_neutrally(self):
+        for status in ("filed", "filed-unlabelled"):
+            with self.subTest(status=status):
+                self.setUp()
+                client = self.client()
+                memory = client._memory_store()
+                for at in (DAY1, DAY2):
+                    self.meet(client, 3, 4, at, "/uc/side")
+                draft, = self.drafts(client)
+                self.assertTrue(memory.update_feedback(
+                    "Sera", draft["id"], expect_status=("draft",),
+                    fields={"status": status, "issue_url": "https://example.invalid/1"}))
+                self.book(client, "side key")
+                self.meet(client, 3, 4, DAY2 + 86_400, "/uc/side")
+                item, = self.drafts(client)
+                self.assertEqual((item["status"], self.items(item)), (status, []))
+                self.assertEqual(item["title"], "Key doors in the underground_city_a region: "
+                                                "none listed qualifies now")
+                self.assertIn("No door from this list currently qualifies.", item["body_md"])
+                self.assertNotIn("she read", item["body_md"].split("## ")[1])
 
     def test_a_door_that_is_not_generic_never_starts_a_draft(self):
         client = self.client()
@@ -44426,7 +44528,7 @@ class LockClarityClientTests(unittest.TestCase):
         self.assertEqual((again["evidence_json"], again["occurrences"]),
                          (draft["evidence_json"], draft["occurrences"]))
 
-    def test_a_closed_or_fixed_item_is_never_reopened_by_a_door_dropping_out(self):
+    def test_a_closed_or_fixed_item_is_never_reopened(self):
         for status in ("fixed", "closed", "rejected"):
             with self.subTest(status=status):
                 self.setUp()
@@ -44438,8 +44540,15 @@ class LockClarityClientTests(unittest.TestCase):
                 self.assertTrue(memory.update_feedback(
                     "Sera", draft["id"], expect_status=("draft",),
                     fields={"status": status, "fixed_version": "0.0.0"}))
-                self.book(client, "side key")
+                # Still generic on a newer day: a fixed item never restarts
+                # (the owner may have fixed the hint where she cannot see).
                 self.meet(client, 3, 4, DAY2 + 86_400, "/uc/side")
+                item, = self.drafts(client)
+                self.assertEqual((item["status"], item["evidence_json"], item["occurrences"]),
+                                 (status, draft["evidence_json"], draft["occurrences"]))
+                # Its door drops out: still nothing.
+                self.book(client, "side key")
+                self.meet(client, 3, 4, DAY2 + 2 * 86_400, "/uc/side")
                 item, = self.drafts(client)
                 self.assertEqual((item["status"], item["evidence_json"], item["occurrences"]),
                                  (status, draft["evidence_json"], draft["occurrences"]))
@@ -44472,6 +44581,14 @@ class LockClarityClientTests(unittest.TestCase):
             self.meet(client, 11, 6, DAY1, "/uc/door_hall")
             self.meet(client, 11, 6, DAY1 + 60, "/uc/door_hall")
         self.assertEqual(carried.call_count, 1)
+        # A door her key opens is not looked at again that day either.
+        client.state.place_item(Item(90, item_type=c.TYPE_KEY, name="side key"),
+                                client.state.player_tag)
+        with patch.object(unlocks, "carried_objects", wraps=unlocks.carried_objects) as carried:
+            self.meet(client, 3, 4, DAY1, "/uc/side")
+            self.meet(client, 3, 4, DAY1 + 60, "/uc/side")
+        self.assertEqual(carried.call_count, 1)
+        self.assertEqual(self.days(client, "lock:/uc/side:3,3"), [])
 
     def test_a_failed_ledger_save_waits_then_is_tried_again(self):
         from . import lock_clarity
@@ -44508,10 +44625,24 @@ class LockClarityClientTests(unittest.TestCase):
             tries = [call for call in loads.call_args_list
                      if lock_clarity.LEDGER_KIND in call.args]
         self.assertEqual(len(tries), 1)
+        from .client import FEEDBACK_READ_TIMEOUT
+        self.assertEqual(tries[0].kwargs.get("timeout"), FEEDBACK_READ_TIMEOUT)
         self.assertIsNone(client._lock_ledger)
         self.clock += lock_clarity.RETRY_SECONDS
         self.meet(client, 11, 6, DAY1 + 200, "/uc/door_hall")
         self.assertEqual(self.days(client, "lock:/uc/door_hall:11,5"), ["2026-11-18"])
+
+    def test_a_failed_judgement_read_waits(self):
+        from . import lock_clarity
+        client = self.client()
+        memory = client._memory_store()
+        self.meet(client, 11, 6, DAY1, "/uc/door_hall")
+        with patch.object(type(memory), "facts",
+                          side_effect=sqlite3.OperationalError("locked")):
+            self.meet(client, 11, 6, DAY2, "/uc/door_hall")
+        self.assertEqual(self.drafts(client), [])
+        self.assertGreater(client._lock_retry_at, self.clock)
+        self.assertLessEqual(client._lock_retry_at, self.clock + lock_clarity.RETRY_SECONDS)
 
 
 class FeedbackPatternTests(unittest.TestCase):

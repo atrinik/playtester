@@ -28,7 +28,7 @@ from .model import (APARTMENT_LAYOUTS, STARTER_APARTMENT, STARTER_APARTMENT_BED,
                     InterfaceState, Item, MapObject, MapState, PartyVitals,
                     TileAnimation)
 from .alerts import ProgressWatch
-from .memory import FEEDBACK_RENDER_STATUSES, BotMemory
+from .memory import FEEDBACK_RENDER_STATUSES, FEEDBACK_SYNC_STATUSES, BotMemory
 from .metrics import BotMetrics
 from . import facts as fact_parsers
 from . import feedback
@@ -2867,6 +2867,8 @@ class AtrinikClient:
         if not sites or time.monotonic() < self._lock_retry_at:
             return
         day = lock_clarity.utc_day(time.time())
+        if len(self._lock_met) > 10_000:
+            self._lock_met.clear()
         sites = [site for site in sites if (site.subject, day) not in self._lock_met]
         if not sites:
             return
@@ -2874,8 +2876,10 @@ class AtrinikClient:
         carried = carried_objects(self.state)
         for site in sites:
             # A key she carries opens it, or whether one does is unknown
-            # (an ambiguous key name): not a meeting without a key.
+            # (an ambiguous key name): not a meeting without a key, and not
+            # looked at again today.
             if index.opens(site, carried) is not False:
+                self._lock_met.add((site.subject, day))
                 continue
             self._lock_encounter(character, index, site, day)
 
@@ -2889,7 +2893,8 @@ class AtrinikClient:
         if self._lock_ledger is None:
             try:
                 stored = self._memory_store().load(
-                    character, lock_clarity.LEDGER_KIND, {}, max_bytes=1_000_000)
+                    character, lock_clarity.LEDGER_KIND, {}, max_bytes=1_000_000,
+                    timeout=FEEDBACK_READ_TIMEOUT)
             except sqlite3.Error as error:
                 self._lock_failed("read", error)
                 return None
@@ -2913,8 +2918,6 @@ class AtrinikClient:
                 return
             self._lock_ledger = ledger = updated
         self._lock_met.add((site.subject, day))
-        if len(self._lock_met) > 10_000:
-            self._lock_met.clear()
         if len(ledger.get(site.subject)) < lock_clarity.FAIR_DAYS:
             return
         self._judge_locks(character, index, ledger, site, day)
@@ -2923,45 +2926,63 @@ class AtrinikClient:
                      ledger: "lock_clarity.EncounterLedger",
                      site: "lock_clarity.LockSite", day: str) -> None:
         """Judge the door she met and every door of its region she met on
-        enough days, and rebuild the region's draft: when the door is
-        generic now (a new draft, or more of the stored item), or when the
-        stored item lists it and is a draft or an open issue (an update
-        only: a closed or fixed item is never reopened by a door dropping
-        out of it). Which doors a region lists depends only on what is
-        generic now, never on the keys she carries."""
+        enough days, and rebuild the region's draft from the doors that are
+        generic now (and whose key she can likely get): when the door she
+        met is one of them, or when the stored item lists it. Which doors a
+        region lists never depends on the keys she carries.
+
+        A stored item the filer is working on, or that is fixed, closed,
+        rejected, a duplicate or snoozed, is left alone: never reopened, so
+        a hint the owner fixed in a way she cannot see (an NPC, a distant
+        sign, a book) is never filed again. With no door left, an unfiled
+        item is withdrawn (memory.withdraw_feedback) so it is never filed,
+        and a filed one is updated to say no door qualifies now."""
         memory = self._memory_store()
         region = lock_clarity.region_of(site)
         subject = feedback_producers.LOCK_GENERIC_PREFIX + region
-        status, listed = self._lock_region_item(character, subject)
-        known = [row for kind in ("key-name", "key-holder")
-                 for row in memory.facts(character, kind=kind, limit=1000,
-                                         timeout=FEEDBACK_READ_TIMEOUT)]
-        content = self.authored_content
-        names = content.names if content is not None else None
-        entries, met_generic = [], False
-        for other in index.by_region.get(region, [site]):
-            days = ledger.get(other.subject)
-            if len(days) < lock_clarity.FAIR_DAYS:
-                continue
-            rows = memory.observations_from(character, other.near_keys,
-                                            timeout=FEEDBACK_READ_TIMEOUT)
-            if lock_clarity.generic(other, days=days, rows=rows, facts=known, names=names):
-                entries.append((other, days))
-                met_generic = met_generic or other.subject == site.subject
-        open_item = status in FEEDBACK_RENDER_STATUSES
-        if not met_generic and not (open_item and site.subject in listed):
+        try:
+            item_id, status, listed = self._lock_region_item(character, subject)
+            if status and status not in FEEDBACK_RENDER_STATUSES:
+                return
+            known = [row for kind in ("key-name", "key-holder")
+                     for row in memory.facts(character, kind=kind, limit=1000,
+                                             timeout=FEEDBACK_READ_TIMEOUT)]
+            content = self.authored_content
+            names = content.names if content is not None else None
+            entries, met_generic = [], False
+            for other in index.by_region.get(region, [site]):
+                days = ledger.get(other.subject)
+                if len(days) < lock_clarity.FAIR_DAYS:
+                    continue
+                rows = memory.observations_from(character, other.near_keys,
+                                                timeout=FEEDBACK_READ_TIMEOUT)
+                if lock_clarity.generic(other, days=days, rows=rows, facts=known,
+                                        names=names) and index.obtainable(other):
+                    entries.append((other, days))
+                    met_generic = met_generic or other.subject == site.subject
+        except sqlite3.Error as error:
+            self._lock_failed("judgement read", error)
+            return
+        if not met_generic and site.subject not in listed:
             return
         others = self._feedback_other_names()
         found = feedback_producers.region_hint(
             region, entries, trigger=site.subject, day=day,
-            private=self._feedback_private(others), update_only=open_item,
+            private=self._feedback_private(others),
+            update_only=status in FEEDBACK_SYNC_STATUSES,
             stats=self.state.stats, players_present=self._players_present())
         if found is not None:
             self._note_feedback([found], others=others)
+        elif item_id is not None and status not in FEEDBACK_SYNC_STATUSES:
+            try:
+                memory.withdraw_feedback(character, item_id, timeout=FEEDBACK_READ_TIMEOUT)
+            except sqlite3.Error as error:
+                self._lock_failed("withdrawal", error)
 
-    def _lock_region_item(self, character: str, subject: str) -> tuple[str, set[str]]:
-        """The status of a region's stored item ("" without one) and the
-        doors it lists now."""
+    def _lock_region_item(self, character: str, subject: str
+                          ) -> tuple[int | None, str, set[str]]:
+        """The id and status of a region's stored item (None and "" without
+        one) and the doors it lists now."""
         for item in self._memory_store().feedback_items(
                 character, subject_prefix=subject, limit=10,
                 timeout=FEEDBACK_READ_TIMEOUT):
@@ -2971,10 +2992,10 @@ class AtrinikClient:
                 evidence = json.loads(item.get("evidence_json") or "{}")
             except ValueError:
                 evidence = {}
-            return str(item.get("status") or ""), {
+            return int(item["id"]), str(item.get("status") or ""), {
                 str(entry.get("key")) for entry in evidence.get("items", [])
                 if isinstance(entry, dict)}
-        return "", set()
+        return None, "", set()
 
     def _pattern_version(self, group: str) -> str:
         """The version a pattern group's counts are kept under: the one its

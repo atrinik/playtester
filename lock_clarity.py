@@ -11,22 +11,23 @@ who tries them without the key.
 
 **Only key doors are judged.** A key door is a door or gate square whose
 own ``slaying`` is its lock id, that the world graph routes as locked by
-keys alone, and whose key she can obtain: a hostile monster drops it
-(WorldGraph.key_carriers), or it lies loose on a map (WorldGraph.loose_keys:
-not ``startequip``, not in a creature or a locked container), and the
-square the monster or key stands on connects to an exit of its map
-without passing a lock (``connected_out``). Everything else is out of
-scope: checker-only squares and force fields, doors without a slaying
-(they open for anyone), locks only a marker's force or a script opens,
-lock ids the graph takes from a magic mouth, ``no_entry`` and ``locked``
-doors, and keys that are only archetypes or artifacts (a quest may give
-them; nothing tells which), carried by peaceful NPCs or behind a lock.
+keys alone, and whose key she can most likely get (a best-effort filter
+for the verdict; no draft claims it): a hostile monster drops it
+(WorldGraph.key_carriers), or it lies loose on a map or in an unlocked
+container (WorldGraph.loose_keys), on a square that reaches the open world
+without passing this door's lock (``reaches_world``). Everything else is
+out of scope: checker-only squares and force fields, doors without a
+slaying (they open for anyone), locks only a marker's force or a script
+opens, lock ids the graph takes from a magic mouth, ``no_entry`` and
+``locked`` doors, and keys that are only archetypes or artifacts (a quest
+may give them; nothing tells which), held by peaceful NPCs, creators or
+spawn points, or behind their own lock.
 
 Three inputs, kept apart (4.1 principle 2):
 
 - **Content truth** (``LockIndex``, from the world graph and the
   authored-text index): the key doors, their lock ids, their authored
-  messages and whether an obtainable key exists. She never tries a locked
+  messages and whether a key can likely be had. She never tries a locked
   door (F7 does not exist), so the door's message is taken from the
   content and marked so in every draft; it is what any player trying the
   door is told. Key names and holders stay internal: no draft names them
@@ -53,7 +54,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections import defaultdict, deque
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Collection, Iterable, Mapping, Sequence
 
@@ -73,8 +74,11 @@ FAIR_DAYS = 2
 DAYS_KEPT = 10
 LEDGER_LIMIT = 2000
 LEDGER_KIND = "lock_encounters"
-# After a failed ledger read or write, meetings wait this long.
+# After a failed read or write of her memory, meetings wait this long.
 RETRY_SECONDS = 60.0
+# A key's square must reach this many walkable components without its own
+# lock to count as one she can get (reaches_world).
+OPEN_STATES = 300
 
 # Lock ids no key opens: ``no_entry`` (section 5.1) and ``locked``, the
 # slaying of key rings, which the server never matches as a key.
@@ -126,60 +130,34 @@ def _key_only(requirement: Any) -> bool:
                for atom in getattr(requirement, "atoms", ()))
 
 
-def connected_out(node: Any, x: int, y: int) -> bool:
-    """Whether a square of a map node reaches one of its map's ways out
-    (an exit, or the edge of a map tiled to another) over walkable
-    squares without passing a lock: a key or monster behind a lock (its
-    own, say) is not one she can get to. Unknown (no walkability, no
-    size) is False."""
-    walkable = getattr(node, "walkable", None)
-    width, height = getattr(node, "width", 0), getattr(node, "height", 0)
-    if walkable is None or not width or not height:
+def reaches_world(graph: Any, map_path: str, x: int, y: int, lock_id: str) -> bool:
+    """Whether a square reaches the open world without passing ``lock_id``
+    (every other lock counted open): the world graph's search from it
+    (``_expand_component_states``, walkable components across maps) goes on
+    past ``OPEN_STATES`` components. The open world has about 1,440 of
+    them; a pocket shut by one lock has few (the Greyton jail's key room 2,
+    the Forgotten Tunnels 110), so a key behind its own door is not one
+    she can get. Unknown (no search, an unwalkable square) is False. At
+    most ``OPEN_STATES`` steps."""
+    expand = getattr(graph, "_expand_component_states", None)
+    if expand is None:
         return False
-    edges = list(getattr(node, "edges", ()) or ())
-    exits = {(edge.x, edge.y) for edge in edges if edge.kind != "tile"}
-    tiled = any(edge.kind == "tile" for edge in edges)
-    seen, pending = {(x, y)}, deque([(x, y)])
-    while pending:
-        px, py = pending.popleft()
-        if (px, py) in exits or (tiled and (px in (0, width - 1) or py in (0, height - 1))
-                                 and walkable(px, py)):
-            return True
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                point = (px + dx, py + dy)
-                if point not in seen and walkable(*point):
-                    seen.add(point)
-                    pending.append(point)
+    access = frozenset({*(getattr(graph, "key_doors", {}) or {}).values(),
+                        *(getattr(graph, "access_item_names", {}) or {})} - {lock_id})
+    try:
+        for steps, _ in enumerate(expand(map_path, (x, y), None, allow_locked=access), 1):
+            if steps >= OPEN_STATES:
+                return True
+    except ValueError:
+        return False
     return False
-
-
-def obtainable(graph: Any, lock_id: str) -> tuple[bool, tuple[str, ...]]:
-    """Whether she can obtain a key of ``lock_id`` (a monster drops it, or
-    it lies loose, on a square connected out), and the names of the
-    monsters that drop one."""
-    nodes = getattr(graph, "nodes", {}) or {}
-    cache: dict[tuple[str, int, int], bool] = {}
-
-    def reachable(map_path: str, x: int, y: int) -> bool:
-        if (map_path, x, y) not in cache:
-            node = nodes.get(map_path)
-            cache[(map_path, x, y)] = node is not None and connected_out(node, x, y)
-        return cache[(map_path, x, y)]
-
-    carriers = [carrier for carrier in (getattr(graph, "key_carriers", {}) or {}).get(
-        lock_id, ()) if reachable(carrier.map_path, carrier.x, carrier.y)]
-    loose = [point for point in (getattr(graph, "loose_keys", {}) or {}).get(lock_id, ())
-             if reachable(*point)]
-    return bool(carriers or loose), tuple(sorted({carrier.monster_name
-                                                  for carrier in carriers}))
 
 
 class LockIndex:
     """Every key door of the world graph in scope, by map."""
 
     def __init__(self, sites: Iterable[LockSite], ambiguous: Collection[str] = (),
-                 walkable: Mapping[str, Any] | None = None):
+                 walkable: Mapping[str, Any] | None = None, graph: Any = None):
         self.by_map: dict[str, list[LockSite]] = defaultdict(list)
         for site in sites:
             self.by_map[site.map].append(site)
@@ -190,6 +168,8 @@ class LockIndex:
             self.by_region[region_of(site)].append(site)
         self.ambiguous = frozenset(ambiguous)
         self.walkable = dict(walkable or {})
+        self.graph = graph
+        self._obtainable: dict[str, bool] = {}
 
     @classmethod
     def build(cls, graph: Any, content: Any = None) -> "LockIndex":
@@ -203,7 +183,8 @@ class LockIndex:
         sources_by_map: dict[str, list[Any]] = defaultdict(list)
         for (map_path, _x, _y), found in (getattr(content, "sources", {}) or {}).items():
             sources_by_map[map_path].extend(found)
-        keys: dict[str, tuple[bool, tuple[str, ...]]] = {}
+        carriers = getattr(graph, "key_carriers", {}) or {}
+        loose = getattr(graph, "loose_keys", {}) or {}
         doors_by_map: dict[str, dict[tuple[int, int], str]] = defaultdict(dict)
         for (map_path, x, y), lock_id in (getattr(graph, "key_doors", {}) or {}).items():
             node = nodes.get(map_path)
@@ -213,9 +194,7 @@ class LockIndex:
                     lock_id not in (requirement.lock_ids(Item) |
                                     requirement.lock_ids(Consumes))):
                 continue
-            if lock_id not in keys:
-                keys[lock_id] = obtainable(graph, lock_id)
-            if keys[lock_id][0]:
+            if carriers.get(lock_id) or loose.get(lock_id):
                 doors_by_map[map_path][(x, y)] = lock_id
         sites: list[LockSite] = []
         walkable: dict[str, Any] = {}
@@ -232,7 +211,9 @@ class LockIndex:
                 probe = LockSite(map_path, tuple(group), lock_id)
                 sites.append(LockSite(
                     map_path, tuple(group), lock_id, str(getattr(node, "region", "") or ""),
-                    tuple(sorted(aliases.get(lock_id, ()))), keys[lock_id][1],
+                    tuple(sorted(aliases.get(lock_id, ()))),
+                    tuple(sorted({carrier.monster_name
+                                  for carrier in carriers.get(lock_id, ())})),
                     tuple(sorted({source.key for source in readable
                                   if probe.near(source.x, source.y, OWN_RADIUS)})),
                     tuple(sorted({source.key for source in readable
@@ -240,7 +221,7 @@ class LockIndex:
                     next((source.name for source in doors if source.name), ""),
                     tuple(dict.fromkeys(source.text for source in doors
                                         if source.text.strip()))))
-        return cls(sites, ambiguous_aliases(aliases), walkable)
+        return cls(sites, ambiguous_aliases(aliases), walkable, graph)
 
     def beside(self, map_path: str, x: int, y: int) -> list[LockSite]:
         """The doors she stands in front of: on a walkable square of their
@@ -251,6 +232,22 @@ class LockIndex:
         if sites and walkable is not None and not walkable(x, y):
             return []
         return sites
+
+    def obtainable(self, site: LockSite) -> bool:
+        """Whether she can get a key of the door, best effort, for the
+        verdict only (no draft says so): a hostile monster drops one, or
+        one lies loose, on a square that reaches the open world without
+        this door's lock (reaches_world). Searched once a lock id, when a
+        door of it is first judged, not when the index is built (about a
+        second a lock)."""
+        if site.lock_id not in self._obtainable:
+            graph = self.graph
+            points = [*((carrier.map_path, carrier.x, carrier.y) for carrier in
+                        (getattr(graph, "key_carriers", {}) or {}).get(site.lock_id, ())),
+                      *(getattr(graph, "loose_keys", {}) or {}).get(site.lock_id, ())]
+            self._obtainable[site.lock_id] = any(
+                reaches_world(graph, *point, site.lock_id) for point in dict.fromkeys(points))
+        return self._obtainable[site.lock_id]
 
     def opens(self, site: LockSite, carried: Sequence[Any]) -> bool | None:
         """Whether something she carries opens it; None when that is

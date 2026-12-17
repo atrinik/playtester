@@ -79,8 +79,12 @@ KEY_NEED = re.compile(
     r"\bYou need (?P<key>(?!to\b)[^.!?;]+?)"
     r"(?:\s+to\s+(?:open|pass|enter|unlock|get|go)\b[^.!?;]*)?\s*[.!?]*$", re.I)
 GENERIC_KEYS = {"key": "unnamed-key", "special key": "special-key"}
-# A lock text that names nothing: "The prison cell is locked."
-LOCKED = re.compile(r"^The (?P<what>.+?) is locked(?: tight| shut)?\s*[.!]*$", re.I)
+# A lock text that names nothing, as the content writes it ("The prison
+# cell is locked.", "The door is locked tight.", "The entry way is locked.")
+# and as the server answers a locked lever ("The big lever is locked.",
+# handle.c); not any noun phrase ("The western gate out of the town ...").
+LOCKED = re.compile(r"^The (?P<what>door|gate|prison cell|entry ?way|(?:big )?lever) is locked"
+                    r"(?: tight| shut)?\s*[.!]*$", re.I)
 # unopenable: text that says it does not open (from here, or now).
 UNOPENABLE = (
     (re.compile(r"\bnot possible to open from this side|"

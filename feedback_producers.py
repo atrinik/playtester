@@ -507,9 +507,9 @@ def region_hint(region: str, entries: Sequence[tuple[Any, Sequence[str]]], *,
     met)). Its items replace the stored ones (``replace_items``), so a door
     no longer generic drops out. A door whose item would name a private
     term is left out, not the whole draft. With no door left, there is no
-    claim to make: None, unless ``update_only`` (the stored item is a draft
-    or an open issue, client._lock_region_item), which then says neutrally
-    that no door of its list qualifies now. ``trigger`` is the door whose
+    claim to make: None, unless ``update_only`` (the stored item is a filed,
+    open issue: client._judge_locks), which then says only that no door of
+    its list qualifies now. ``trigger`` is the door whose
     meeting today made this occurrence; it counts once a day."""
     terms = feedback.private_terms(private)
     items, content_items = [], []
@@ -544,13 +544,10 @@ def region_hint(region: str, entries: Sequence[tuple[Any, Sequence[str]]], *,
             "in the content (below). She stopped in front of each on two days or more "
             "without its key and read every sign and magic mouth within 8 squares; "
             "her text parsers found no key, key holder, colour or \"does not open\" "
-            "in them. A key for each can be had in the game: a monster drops it or "
-            "it lies on a map.")
+            "in them.")
     else:
         title = f"Key doors in the {region} region: none listed qualifies now"
-        what = prose("No door from this list currently qualifies: each door it listed "
-                     "has since been ruled out (a text she read names its key, or the "
-                     "door is no longer in the content as a key door).")
+        what = prose("No door from this list currently qualifies.")
     return Finding(
         kind="hint", repo="atrinik/content", subject=LOCK_GENERIC_PREFIX + region,
         claim=LOCK_CLAIM, title=title,

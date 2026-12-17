@@ -397,11 +397,12 @@ def _placed_at(obj: dict, parent_of: dict[int, dict | None]) -> tuple[int, int]:
 
 def _loose_key(obj: dict, parent_of: dict[int, dict | None],
                archetypes: dict[str, dict]) -> bool:
-    """Whether a map-placed key lies loose for her to pick up: neither it
-    nor anything holding it is ``startequip`` (destroyed with its holder,
-    never dropped), no creature carries it (a monster's own inventory is
-    destroyed with it; a quest drop is a KeyCarrier), and no container
-    holding it is locked (has a ``slaying``). When unsure, not loose."""
+    """Whether a map-placed key lies loose for her to pick up: on the map
+    itself or in unlocked containers (type 122) only, and neither it nor
+    any of them ``startequip`` (destroyed with its holder, never dropped).
+    A key held by anything else (a creature, a spawn point's template, a
+    creator that makes it when triggered) is not loose; a monster's quest
+    drop is a KeyCarrier. When unsure, not loose."""
     node: dict | None = obj
     while node is not None:
         base = archetypes.get(node["arch"], {}).get("attrs", {})
@@ -409,9 +410,7 @@ def _loose_key(obj: dict, parent_of: dict[int, dict | None],
         if one(attrs, "startequip", base.get("startequip")) == "1":
             return False
         if node is not obj and (
-                node["arch"] == "spawn_point" or
-                one(attrs, "type", base.get("type")) == "83" or
-                one(attrs, "monster", base.get("monster")) == "1" or
+                str(one(attrs, "type", base.get("type")) or "") != str(c.TYPE_CONTAINER) or
                 one(attrs, "slaying", base.get("slaying"))):
             return False
         node = parent_of.get(id(node))

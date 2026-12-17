@@ -99,6 +99,9 @@ FEEDBACK_RENDER_STATUSES = ("draft", "approved", "needs-review", "failed", "file
                             "filed-unlabelled")
 FEEDBACK_QUEUE_STATUSES = ("draft", "needs-review", "failed")
 FEEDBACK_SYNC_STATUSES = ("filed", "filed-unlabelled")
+# Items never filed that the filer has not claimed: what withdraw_feedback
+# may delete.
+FEEDBACK_UNFILED_STATUSES = ("draft", "approved", "needs-review", "failed")
 FEEDBACK_RETRY_SECONDS = 86400.0
 # An issue's body is updated at most once a day, and only with text the
 # running bot screened in the last 15 minutes.
@@ -562,10 +565,10 @@ class BotMemory:
             db.close()
 
     def load(self, character: str, kind: str, default: Any, *,
-             max_bytes: int | None = None) -> Any:
+             max_bytes: int | None = None, timeout: float = 10.0) -> Any:
         """The stored value, or ``default``. With ``max_bytes``, a larger
         stored value is never fetched or decoded (SQLite checks its length)."""
-        with self._connect() as db:
+        with self._connect(timeout) as db:
             row = db.execute(
                 """SELECT CASE WHEN ? IS NULL OR length(CAST(value_json AS BLOB)) <= ?
                                THEN value_json END,
@@ -1191,6 +1194,24 @@ class BotMemory:
                          AND status = 'draft'
                        ORDER BY occurrences, last_seen, id LIMIT ?)""",
                 (*scope, excess))
+
+    def withdraw_feedback(self, character: str, item_id: int, *,
+                          expect_status: Iterable[str] = FEEDBACK_UNFILED_STATUSES,
+                          timeout: float = 10.0) -> bool:
+        """Delete one item that was never filed, in one statement, only while
+        it is still in one of ``expect_status`` and has no issue: a producer
+        whose claim no longer holds withdraws it (the filer claims an
+        approved item by moving it to ``checking``, so a claimed one stays).
+        Returns whether it was deleted."""
+        statuses = list(expect_status)
+        with self._connect(timeout) as db:
+            return db.execute(
+                f"""DELETE FROM feedback_items
+                    WHERE server = ? AND account = ? AND character = ? AND id = ?
+                      AND status IN ({', '.join('?' * len(statuses))})
+                      AND coalesce(issue_url, '') = ''""",
+                (self.server, self.account, character.casefold(), int(item_id),
+                 *statuses)).rowcount == 1
 
     def withhold_feedback(self, character: str, ids: Iterable[int], *,
                           timeout: float = FEEDBACK_SAVE_TIMEOUT) -> None:
