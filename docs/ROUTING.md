@@ -279,6 +279,65 @@ G9.
   component (`_tile_transitions`, `navigation.py:1228-1283`); exits must be
   reachable by `local_path` (`_transition`, `navigation.py:1285-1340`). The
   graph is then searched with native `graph_search`.
+- **Diagonal seam crossings (2026-12-17).** The server moves a player one
+  square in any of eight directions and checks only the square stepped onto
+  (`move.c` `move_ob()`, no corner-cutting rule), across map edges too
+  (`get_map_from_coord()`). `_tile_transitions` therefore also crosses a
+  side seam diagonally, from the border square beside the straight
+  departure. The crossing square past the border is still the edge's `x, y`
+  and alone decides the arrival; a straight crossing into a component is
+  kept over a diagonal one. `local_path` ends a walk to a crossing square
+  beside it when the clamped border square is a wall or out of reach, and
+  the walker's last step goes onto the crossing square, so it is diagonal
+  there. Corner seams (`coordinate 1,-1,0` and the like) stay unused: each
+  transition costs 1, so corner hops cut the transition count of open
+  country routes and pulled them onto single corner squares (Sera's curse
+  removal ranked a farther priest first). Before this the graph had no way
+  into the Brynknot deep sewers: the hole on `world_2_69` lands in a pocket
+  of `world_2_69_-1` ((0,5)-(0,7)) that meets `world_1_69_-1`'s corridor
+  ((23,0)-(23,4)) only diagonally, the path the farming analyzer's
+  8-neighbour seams model.
+  - A diagonal departure lands on the same arrival square as the straight
+    one, so it is offered only for a crossing square whose straight
+    departure is not in her component or not walkable (her own live square
+    can be statically blocked yet in her component, and is no departure):
+    no crossing the straight model had changes.
+  - A seam's departure is decided by one of two rules. Walks take the
+    crossing square itself as their goal and let `local_path` choose: the
+    clamped border square if she can reach it, else the nearest reachable
+    square beside it. `_click_path`, `_segment_steps`, `_walk_cost` (route
+    variety and `_recall_first_costs`), route events' planned path and the
+    alternatives of `_retry_stalled_tile_crossing` do this. Where no walk is
+    planned, `WorldGraph.crossing_departures` lists the static departures:
+    the clamped border square first, then those beside it, never a walk-on
+    exit (stepping onto it teleports her). `route_events.departure`
+    (`route_costs` priors) takes the first. `_retry_stalled_tile_crossing`
+    takes the one her rejected step went to (`_issued_click`) when it is
+    among them, so with both sides of a wall open the two rules agree on
+    the square she actually stepped onto. Because the retry walks to each
+    alternative crossing square, it can pick one whose straight departure
+    is a wall and cross it diagonally: in the guarded-departure tests
+    (modelled on Greyton's lower west seam) she now lands one row from the
+    guarded crossing, not two. `local_path` never ends a walk on a walk-on
+    exit clamped from a crossing square, only on one that is itself the
+    goal; `_step_along_boundary` passes it the crossing itself for that
+    reason (one seam has such an exit: `world_3_66_-2`'s east edge at
+    (24,12)). `_step_to_open_boundary` steps diagonally off the
+    border when the straight arrival on the neighbour is a wall or
+    occupied (`_seam_step`), and `_bump_boundary_door` opens a door on the
+    arrival square from a diagonal departure too.
+  - Existing routes change where a diagonal crossing saves a transition.
+    Of the reviewer's 158 route plans from her savebed (`world_7_64_1`,
+    every 40th world map, her keys and all locks), 5 changed:
+    `world_3_51_-2` (23 to 22 transitions) and `world_2_52_-3` (26 to 25)
+    now cross `world_5_53_-2` (0,20) to `world_4_53_-2` (23,19)
+    diagonally, under both access sets, and `world_4_67_-2` became
+    reachable with every lock open.
+  - Planning cost: the same 158 plans took 69.6 s on main and 78.9 s with
+    this change (first version: 92 s), on a loaded host. The remainder is
+    the search reaching more components (about 3 % more states expanded,
+    each with its exits' `local_path` checks), not the crossing generation
+    (`_tile_transitions` 5.0 s against 5.3 s in a 20-plan profile).
 - **Cost.** Every transition costs 1. With `penalized_maps`, entering one of
   them costs `1 + (states + 1)`, so the route enters as few as possible, then
   takes the fewest transitions (`navigation.py:1428-1435`). Walking distance
@@ -2766,9 +2825,14 @@ tactics, a feedback queue). It will feed unlock knowledge into P2 and P4.
 - The static model reaches the Asteria-side gangway without passing
   Morg'eean's gate. This was not checked live.
 - The static graph finds no route from Brynknot to the `world_2_69` (0,6)
-  islet or to `world_3_66_-2`, the only way into the sewers `lab`. The live
-  sewers might connect through something the graph does not model, which
-  would open the Brynknot pocket and the `1_x` column as a way in.
+  islet. `world_3_66_-2`, the only way into the sewers `lab`, and the other
+  `world_*_-2` deep sewers were unreachable because diagonal seam crossings
+  were not modelled (1.6). Since that fix they are reached, but only through
+  the locked door on `world_2_68_-1` (0,7) (`celestial_gate1_locked`,
+  `slaying brynknot_maze_key`): the hole down at `world_1_68_-1` (23,5) lies
+  behind it. The oty spawned at `world_2_68_-1` (0,9) and the oty captain
+  at `world_1_68_-1` (23,8), both on the near side, carry the key; without
+  it the deep sewers stay closed to her.
 - Whether the client receives the contents of closed containers, such as the
   key ring, was not verified.
 - Why her deaths cluster in `underground_city_0_0`'s north-east was not
