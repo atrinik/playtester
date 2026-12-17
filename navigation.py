@@ -13176,6 +13176,10 @@ class FarmCircuitTask(BotTask):
         # (time and XP; None before the first or after time away). The
         # objective the analyzer choice last farmed for.
         self._yield_at: float | None = None
+        # The spot and build of the open farm window, from its start in this
+        # process; "" once the build changed in it (the window is then no
+        # balance evidence: note_farm_window).
+        self._window_build: tuple[str, str] | None = None
         self._yield_last_exp = 0
         # Her message position at the last observation: kills ("You
         # killed ...") since then count to the spot's measured yield.
@@ -13979,6 +13983,11 @@ class FarmCircuitTask(BotTask):
             self._yield_messages = messages
             return False
         entry = self._xp_yield(client, self._yield_key())
+        held = (self._yield_key(), self._build_name)
+        if not float(entry.get("seconds", 0.0) or 0.0):
+            self._window_build = held
+        elif self._window_build is not None and self._window_build != held:
+            self._window_build = (held[0], "")
         entry["seconds"] = float(entry.get("seconds", 0.0)) + elapsed
         entry["exp"] = int(entry.get("exp", 0)) + gained
         self._add_measured_yield(client, entry, elapsed, gained,
@@ -13998,6 +14007,14 @@ class FarmCircuitTask(BotTask):
         if predicted is None or predicted <= 0:
             self._save_xp_yield(client, force=True)
             return False
+        noter = getattr(client, "note_farm_window", None)
+        whole, self._window_build = (self._window_build == (self._yield_key(), self._build_name),
+                                     None)
+        if callable(noter) and whole:
+            # The window as farm balance evidence (feedback_producers.farm_balance),
+            # only when one build was fielded from its start in this process.
+            noter(self._yield_key(), str(spot.get("name") or ""), self._build_name,
+                  live * minutes / 60.0, minutes * 60.0, predicted)
         ratio = live / predicted
         entry["ratio"] = round(ratio, 4)
         if ratio >= self.UNDERPERFORMING_SHARE:

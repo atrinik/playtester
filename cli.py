@@ -244,8 +244,7 @@ def parser() -> argparse.ArgumentParser:
     feedback_edit.add_argument("--labels", help="comma-separated; empty for none")
     feedback_edit.add_argument("--type", dest="issue_type",
                                choices=("Bug", "Feature", "Task", "default"))
-    feedback_edit.add_argument("--repo", choices=("atrinik/content", "atrinik/classic",
-                                                  "atrinik/playtester"))
+    feedback_edit.add_argument("--repo", choices=FEEDBACK_REPOS)
     feedback_edit.add_argument("--target", metavar="new-issue|ISSUE_URL",
                                help="a new issue, or a comment on this existing issue")
     feedback_file = feedback_sub.add_parser(
@@ -286,6 +285,8 @@ def memory_path(runtime_state: str) -> Path:
 
 FEEDBACK_WRITES = ("approve", "reject", "edit", "file")
 NOT_SCREENED = "(not yet screened by the running bot)"
+# The repositories the playtester files to (feedback.REPOS).
+FEEDBACK_REPOS = ("atrinik/content", "atrinik/classic", "atrinik/playtester", "atrinik/tools")
 # What each decision takes (automatic filing, owner decision 2026-12-11):
 # a filed or fixed item can still be rejected, which stops its updates.
 FEEDBACK_UNFILED = ("draft", "approved", "needs-review", "failed", "snoozed")
@@ -494,10 +495,10 @@ def _feedback_decide(args: argparse.Namespace, memory, private: list) -> int:
             if filed:
                 print(f"feedback: {label} is already filed; reject it without --duplicate")
                 return 2
-            if re.fullmatch(r"https://github\.com/(atrinik/(content|classic|playtester))"
+            if re.fullmatch(r"https://github\.com/(atrinik/(content|classic|playtester|tools))"
                             r"/issues/\d+", args.duplicate) is None:
                 print("feedback: --duplicate must be an issue URL in atrinik/content, "
-                      "atrinik/classic or atrinik/playtester")
+                      "atrinik/classic, atrinik/playtester or atrinik/tools")
                 return 2
             fields.update(status="duplicate", issue_url=args.duplicate)
         if not memory.update_feedback(args.character, item_id, fields=fields, **scope):
