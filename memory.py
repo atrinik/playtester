@@ -80,11 +80,12 @@ FEEDBACK_COLUMNS = ("id", "fingerprint", "repo", "kind", "subject", "target", "t
                     "decided_via", "issue_url", "error", "withheld", "updated_at",
                     "screened_at", "remote_candidates_json", "edited", "file_anyway",
                     "synced_at", "synced_updated_at", "synced_version", "issue_body_sha",
-                    "previous_issue_url", "fixed_version")
+                    "previous_issue_url", "fixed_version", "recur_since")
 # The columns automatic filing added (owner decision, 2026-12-11): the CLI's
 # writes and the filer need them.
 FEEDBACK_SYNC_COLUMNS = ("synced_at", "synced_updated_at", "synced_version",
-                         "issue_body_sha", "previous_issue_url", "fixed_version")
+                         "issue_body_sha", "previous_issue_url", "fixed_version",
+                         "recur_since")
 # The filer's append-only audit (4.10.6, phase F6, feedback_filer.py): one row
 # a request it made to GitHub. Never a key, a JWT or a token.
 FEEDBACK_FILING_COLUMNS = ("id", "item_id", "at", "request", "repo", "http_status",
@@ -459,6 +460,10 @@ class BotMemory:
             _add_column(db, "feedback_items", "issue_body_sha TEXT")
             _add_column(db, "feedback_items", "previous_issue_url TEXT")
             _add_column(db, "feedback_items", "fixed_version TEXT")
+            # A draft that came back after its issue was fixed: the version it
+            # was fixed in, so pattern producers count only newer events as
+            # its evidence (client.AtrinikClient._fixed_since).
+            _add_column(db, "feedback_items", "recur_since TEXT")
             # Issues filed before automatic filing: the old filer sent the
             # stored title and body exactly, and nothing past draft was
             # rendered again, so they are what the issue showed. Recorded
@@ -1089,7 +1094,8 @@ class BotMemory:
                            body_md = ?, labels_json = ?, issue_type = ?, evidence_json = ?,
                            updated_at = ?, screened_at = ?, synced_at = NULL,
                            synced_updated_at = NULL, synced_version = NULL,
-                           issue_body_sha = NULL, fixed_version = NULL, decided_at = NULL,
+                           issue_body_sha = NULL, recur_since = fixed_version,
+                           fixed_version = NULL, decided_at = NULL,
                            decided_via = NULL, error = NULL, remote_candidates_json = NULL,
                            edited = 0, file_anyway = 0
                        WHERE id = ?""",

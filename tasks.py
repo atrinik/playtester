@@ -2280,11 +2280,19 @@ class SafetyPolicy:
         item = items.get(pending[2])
         name = item.name if item is not None else str(pending[2])
         recorder = getattr(client, "record_action", None)
+        # A spell's name is authored; an item's shown name may not be.
+        via = (name if item is not None and pending[3] == c.TYPE_SPELL
+               else "a heal item")
+        refusal = getattr(client, "note_silent_refusal", None)
         if timer == "swing":
             log.info("heal via %s lost to her swing (the melee race); "
                      "retrying", name)
             if recorder is not None:
                 recorder("heal-lost-to-swing", f"via {name}")
+            if callable(refusal):
+                # The server dropped the FIRE without a word while her
+                # action timer ran (the server-silence draft).
+                refusal("timer", via)
             return
         if answer is True or timer == "taken":
             self._last_heal = pending[0]
@@ -2318,9 +2326,11 @@ class SafetyPolicy:
             recorder("heal-unconfirmed", f"via {name}")
         noter = getattr(client, "note_heal_unanswered", None)
         if callable(noter):
-            # A spell's name is authored; an item's shown name may not be.
-            spell = item is not None and pending[3] == c.TYPE_SPELL
-            noter(name if spell else "a heal item")
+            noter(via)
+        if callable(refusal) and pending[3] in TIMED_HEAL_TYPES:
+            # A FIRE (not a potion or scroll applied) with no timer and no
+            # word: one of the server's silent drops.
+            refusal("unanswered", via)
 
     async def _restore_heal_combat(self, client: AtrinikClient) -> None:
         """Turn combat back on if a heal turned it off for her action timer.
@@ -6458,7 +6468,7 @@ class FarmTask(BotTask):
             if observed < sent[0]:
                 if now - sent[0] < self.CAST_ACK_SECONDS:
                     return False
-                self._cone_cast_dropped(client, sent)
+                self._cone_cast_dropped(client, sent, "unanswered")
             else:
                 timer = float(client.state.stats.get("action_time", 0) or 0)
                 tick = SERVER_TICK_SECONDS
@@ -6470,7 +6480,14 @@ class FarmTask(BotTask):
                     self._ack_latency = min(self.CAST_ACK_SECONDS,
                                             max(0.0, observed - sent[0]))
                 else:
-                    self._cone_cast_dropped(client, sent)
+                    # Her swing's timer: the FIRE was dropped while her
+                    # action timer ran. Any other timer may be a cast the
+                    # server took and refused with a word: not counted as
+                    # silent.
+                    swing = swing_timer(client)
+                    self._cone_cast_dropped(
+                        client, sent,
+                        "timer" if swing and abs(timer - swing) <= tick / 2 else "")
             self._cone_cast_sent = None
             _set_client(client, "offensive_cast_pending_until", 0.0)
         heal = getattr(self.safety, "_heal_pending", None)
@@ -6490,10 +6507,12 @@ class FarmTask(BotTask):
             self._spell_budget_sp += sent[1]
 
     def _cone_cast_dropped(self, client: AtrinikClient,
-                           sent: tuple[float, int, int]) -> None:
+                           sent: tuple[float, int, int], silent: str = "") -> None:
         """Undo a dropped cast's bookkeeping: the SP it reserved, and its
         feedback and line, so it neither holds the finisher nor counts as a
-        cast that did nothing."""
+        cast that did nothing. ``silent`` ("timer" or "unanswered") counts
+        it as a FIRE the server dropped without a word
+        (client.note_silent_refusal)."""
         sent_at, _, target_id = sent
         self._refund_cone_cast(sent)
         effect = self._cone_effect
@@ -6510,6 +6529,9 @@ class FarmTask(BotTask):
             recorder("cast-dropped",
                      f"target={target_id}: no answer of its own timer "
                      f"within {self.CAST_ACK_SECONDS:g} s; casting again")
+        refusal = getattr(client, "note_silent_refusal", None)
+        if silent and callable(refusal):
+            refusal(silent, "a cone spell")
 
     def cone_cast_due(self, client: AtrinikClient, now: float) -> bool:
         """Whether a fielded cone caster mid-fight (a cone cast within
