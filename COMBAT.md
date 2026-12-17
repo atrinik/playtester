@@ -3136,6 +3136,58 @@ not. A spot that pays very little still counts as paying. The
 dashboard's objective override reads "depletion" whenever the farmed
 objective differs from the chosen one, this fallback included.
 
+## Measured farm yield (2026-12-17)
+
+Live, on 2026-12-17, at level 60 (Wizardry 50 AoE caster, slash weapons
+45), the analyzer expected about 1.5 to 1.7M XP/h from the Underground City
+level-1 circuits (40 to 50k XP a kill, about 35 kills an hour); she made
+80k to 220k XP/h (580k at level 59), about 17 to 20k XP on a full kill and
+15 to 48 kills an hour. The analyzer credits every kill's XP to the one
+skill level it is passed, while the server splits it between the skills
+that damaged the monster by their damage share (`attack.c`), and it models
+no walking, resting or errands. So the xp ranking ordered spots by
+inflated, uncalibrated numbers. The analyzer stays as it is; the
+playtester calibrates its ranking with what she measured.
+
+- **Measured.** The live-XP window of the underperforming check
+  (`FarmCircuitTask._observe_underperforming_spot`) also adds each
+  observation (time on the spot's leg maps, XP gained and her kills, the
+  "You killed ..." lines) to the spot's measured yield for her current
+  level band of five character levels (`navigation.yield_level_band`).
+  Unlike the 30-minute window it is never reset. The same rules apply:
+  only on analyzer spots farmed for an XP objective (`xp`, `balanced`),
+  and time away (service trips, walks between legs, reconnects) does not
+  count.
+- **Persisted.** In `GameState.farm_xp_yield[spot]["bands"][band]`
+  (`seconds`, `exp`, `kills`), saved in her memory with the rest of the
+  record, at most four bands per spot, the newest kept
+  (`client.load_xp_yield`).
+- **Used.** Once a ranked spot holds at least an hour
+  (`MEASURED_YIELD_MIN_SECONDS`) at her current band, `seam_ranking` orders
+  the xp ranking by calibrated rates (`calibrated_xp_ranking`): a measured
+  spot's rate replaces its `xp_hour`, and every other spot's `xp_hour` is
+  scaled by the calibration factor, the median measured/expected ratio of
+  the measured spots (bounded to 0.01 to 10). Measured spots are merged
+  into the unmeasured ones, which keep the analyzer's order. The
+  comparable-spot rule (nearest first among spots measuring at least 80%
+  of the tier's first) reads the calibrated rate too. Without a measured
+  spot at her band the ranking is the analyzer's, unchanged.
+- **Unchanged.** The analyzer's `xp_hour` stays on each spot
+  (`xp_hour_expected` repeats it), so the encounter verdict, `pays_no_xp`,
+  the kit hazard, quarantines and the underperforming check judge as
+  before; only the order among spots the choice already allows changes.
+  The money, loot, balanced and safety rankings are not calibrated.
+- **Shown.** `/api/state` `farming_analysis.measured_yield` lists her
+  level band, the threshold, the factor and, per measured spot, expected
+  and measured XP/h, XP per kill, kills per hour, hours and whether it is
+  used; the ranking rows carry the calibrated fields.
+
+Accepted limits: a new level band starts without data, so the ranking is
+the analyzer's again until she has farmed a spot an hour in it. Spots she
+never farms are only scaled, so a spot the analyzer over-rates less than
+the median still looks worse than it is. The `balanced` objective's score
+mixes XP and money inside the analyzer and is not calibrated.
+
 ## Packs on a walk: cornered and outclassed (2026-11-24)
 
 Live (v1.101.0, the Old Outpost on the mana-crystal errand) Sera at level

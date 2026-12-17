@@ -10007,13 +10007,14 @@ def current_combat_kit(client: AtrinikClient):
 
 
 def seam_ranking(client: AtrinikClient, graph: "WorldGraph",
-                 objective: str) -> list[dict]:
+                 objective: str, *, calibrate: bool = True) -> list[dict]:
     """The analyzer's ranking for an objective, each spot with its seam
     exposure folded in (farm_analyzer.seam_adjusted), in the analyzer's
     order. A spot whose exposed pack exceeds the ranked profile's
     max_aggro_pack is left out, as the analyzer leaves out its own; a spot
     with a map the graph lacks is kept as ranked (analyzer_spot_legs skips
-    it anyway)."""
+    it anyway). The xp ranking is then ordered by her measured yield
+    (calibrated_xp_ranking) unless ``calibrate`` is False."""
     analyzer = getattr(client, "farm_analyzer", None)
     if analyzer is None:
         return []
@@ -10026,7 +10027,181 @@ def seam_ranking(client: AtrinikClient, graph: "WorldGraph",
             spot, graph.seam_exposure(paths), profile)
         if adjusted is not None:
             ranked.append(adjusted)
+    if objective == "xp" and calibrate:
+        ranked = calibrated_xp_ranking(getattr(client, "state", None), ranked)
     return ranked
+
+
+# Measured farm yield (COMBAT.md, "Measured farm yield"). The analyzer
+# credits every kill's XP to the one skill level it is passed and models
+# no walking, resting or errands; live, on 2026-12-17, at level 60 it
+# expected 1.5 to 1.7M XP/h from the Underground City circuits where she
+# made 80k to 220k. Her own XP on a spot (FarmCircuitTask.
+# _observe_underperforming_spot) is kept per level band of
+# MEASURED_YIELD_LEVEL_BAND character levels; once a spot holds
+# MEASURED_YIELD_MIN_SECONDS at her current band, its measured rate
+# replaces the analyzer's xp_hour in the xp ranking's order, and every
+# spot not yet measured is scaled by the median measured/expected ratio
+# (the calibration factor, bounded by MEASURED_YIELD_FACTOR_BOUNDS).
+# Only the order among the spots the choice already allows changes.
+MEASURED_YIELD_LEVEL_BAND = 5
+MEASURED_YIELD_MIN_SECONDS = 60 * 60.0
+MEASURED_YIELD_FACTOR_BOUNDS = (0.01, 10.0)
+
+
+def yield_level_band(state) -> str:
+    """Her level band for measured yield: the band's first level."""
+    stats = getattr(state, "stats", None) or {}
+    try:
+        level = max(0, int(stats.get("level", 0) or 0))
+    except (TypeError, ValueError):
+        level = 0
+    return str(level // MEASURED_YIELD_LEVEL_BAND * MEASURED_YIELD_LEVEL_BAND)
+
+
+def measured_spot_yield(state, path: str, band: str | None = None) -> dict | None:
+    """Her measured yield on spot ``path`` at her current level band (or
+    ``band``): hours, XP/h, kills, kills/h and XP per kill, and whether it
+    holds enough time to be used (MEASURED_YIELD_MIN_SECONDS). None
+    without a record."""
+    store = getattr(state, "farm_xp_yield", None) or {}
+    entry = store.get(str(path))
+    bands = entry.get("bands") if isinstance(entry, dict) else None
+    record = (bands or {}).get(band or yield_level_band(state))
+    if not isinstance(record, dict):
+        return None
+    seconds = float(record.get("seconds", 0.0) or 0.0)
+    if seconds <= 0:
+        return None
+    exp = float(record.get("exp", 0) or 0)
+    kills = int(record.get("kills", 0) or 0)
+    return {"hours": round(seconds / 3600.0, 3),
+            "xp_hour": exp * 3600.0 / seconds,
+            "kills": kills, "kills_hour": kills * 3600.0 / seconds,
+            "xp_kill": exp / kills if kills else None,
+            "used": seconds >= MEASURED_YIELD_MIN_SECONDS}
+
+
+def _expected_xp_hour(spot: dict) -> float | None:
+    value = spot.get("xp_hour")
+    if (isinstance(value, (int, float)) and not isinstance(value, bool) and
+            math.isfinite(value)):
+        return float(value)
+    return None
+
+
+def xp_calibration_factor(state, ranked: Iterable[dict]) -> float | None:
+    """The median measured/expected XP ratio over the ranked spots she has
+    measured long enough at her current band (measured_spot_yield), within
+    MEASURED_YIELD_FACTOR_BOUNDS; None without one."""
+    band = yield_level_band(state)
+    ratios = []
+    for spot in ranked:
+        expected = _expected_xp_hour(spot)
+        measured = measured_spot_yield(state, str(spot.get("path")), band)
+        if measured is not None and measured["used"] and expected and expected > 0:
+            ratios.append(measured["xp_hour"] / expected)
+    if not ratios:
+        return None
+    ratios.sort()
+    middle = len(ratios) // 2
+    median = (ratios[middle] if len(ratios) % 2
+              else (ratios[middle - 1] + ratios[middle]) / 2.0)
+    low, high = MEASURED_YIELD_FACTOR_BOUNDS
+    return min(high, max(low, median))
+
+
+def calibrated_xp_ranking(state, ranked: list[dict]) -> list[dict]:
+    """The xp ranking ordered by calibrated XP rates (MEASURED_YIELD_*).
+
+    Unchanged (the same list) unless a ranked spot holds enough measured
+    time at her current level band. Otherwise each spot is a copy with
+    ``xp_hour_expected`` (the analyzer's xp_hour, which stays as it is),
+    ``xp_hour_calibrated`` and ``xp_calibration``: "measured" (her
+    measured rate), else "scaled" (expected times the calibration factor,
+    xp_calibration_factor), plus the measured numbers where she has any.
+    Measured spots, by measured rate, are merged into the unmeasured ones,
+    which keep the analyzer's order: a measured spot goes before the
+    first unmeasured one it out-yields."""
+    if state is None or not ranked:
+        return ranked
+    band = yield_level_band(state)
+    measured = {id(spot): measured_spot_yield(state, str(spot.get("path")), band)
+                for spot in ranked}
+    if not any(record is not None and record["used"] for record in measured.values()):
+        return ranked
+    factor = xp_calibration_factor(state, ranked)
+    scale = 1.0 if factor is None else factor
+    used, unmeasured = [], []
+    for index, spot in enumerate(ranked):
+        record = measured[id(spot)]
+        expected = _expected_xp_hour(spot)
+        annotated = dict(spot, xp_hour_expected=expected,
+                         xp_calibration_factor=factor)
+        if record is not None:
+            annotated.update(
+                xp_hour_measured=round(record["xp_hour"], 1),
+                xp_kill_measured=(round(record["xp_kill"], 1)
+                                  if record["xp_kill"] is not None else None),
+                kills_hour_measured=round(record["kills_hour"], 2),
+                measured_hours=record["hours"])
+        if record is not None and record["used"]:
+            annotated.update(xp_hour_calibrated=round(record["xp_hour"], 1),
+                             xp_calibration="measured")
+            used.append((index, annotated))
+        else:
+            annotated.update(
+                xp_hour_calibrated=(round(expected * scale, 1)
+                                    if expected is not None else None),
+                xp_calibration="scaled")
+            unmeasured.append(annotated)
+    used.sort(key=lambda item: (-item[1]["xp_hour_calibrated"], item[0]))
+
+    def rate(spot: dict) -> float:
+        value = spot.get("xp_hour_calibrated")
+        return float(value) if value is not None else 0.0
+
+    merged: list[dict] = []
+    queue = deque(spot for _, spot in used)
+    for spot in unmeasured:
+        while queue and rate(queue[0]) > rate(spot):
+            merged.append(queue.popleft())
+        merged.append(spot)
+    merged.extend(queue)
+    return merged
+
+
+def measured_yield_summary(client: AtrinikClient, graph: "WorldGraph") -> dict:
+    """The dashboard's measured-yield view (/api/state farming_analysis):
+    her level band, the threshold, the calibration factor, and each
+    ranked spot she has measured at this band with its expected
+    (analyzer) and measured numbers."""
+    state = getattr(client, "state", None)
+    band = yield_level_band(state)
+    raw = seam_ranking(client, graph, "xp", calibrate=False)
+    factor = xp_calibration_factor(state, raw)
+    spots = []
+    for spot in raw:
+        record = measured_spot_yield(state, str(spot.get("path")), band)
+        if record is None:
+            continue
+        expected = _expected_xp_hour(spot)
+        spots.append({
+            "path": spot.get("path"), "name": spot.get("name"),
+            "expected_xp_hour": expected,
+            "measured_xp_hour": round(record["xp_hour"], 1),
+            "measured_xp_kill": (round(record["xp_kill"], 1)
+                                 if record["xp_kill"] is not None else None),
+            "measured_kills_hour": round(record["kills_hour"], 2),
+            "measured_hours": record["hours"], "used": record["used"],
+            "ratio": (round(record["xp_hour"] / expected, 4)
+                      if expected else None)})
+    spots.sort(key=lambda item: -item["measured_hours"])
+    return {"level_band": int(band),
+            "band_levels": MEASURED_YIELD_LEVEL_BAND,
+            "min_hours": MEASURED_YIELD_MIN_SECONDS / 3600.0,
+            "calibration_factor": (round(factor, 4) if factor is not None else None),
+            "spots": spots}
 
 
 # An area (each map header's region and name, MapNode.region and .name, as
@@ -10153,7 +10328,11 @@ FARM_HOME_FIRST_HOPS = 3
 
 
 def _farm_measure(objective: str, spot: dict) -> float | None:
-    value = spot.get(FARM_OBJECTIVE_MEASURES.get(objective, ""))
+    # The xp ranking's calibrated rate, once she has measured yield
+    # (calibrated_xp_ranking), else the analyzer's own measure.
+    value = (spot.get("xp_hour_calibrated") if objective == "xp" else None)
+    if value is None:
+        value = spot.get(FARM_OBJECTIVE_MEASURES.get(objective, ""))
     if (isinstance(value, (int, float)) and not isinstance(value, bool) and
             value == value):
         return float(value)
@@ -12602,6 +12781,9 @@ class FarmCircuitTask(BotTask):
         # objective the analyzer choice last farmed for.
         self._yield_at: float | None = None
         self._yield_last_exp = 0
+        # Her message position at the last observation: kills ("You
+        # killed ...") since then count to the spot's measured yield.
+        self._yield_messages = 0
         self._yield_saved_at = float("-inf")
         self._objective = ""
         # Priests to pass over for temple food (autoplay's failed trips).
@@ -13286,6 +13468,38 @@ class FarmCircuitTask(BotTask):
             return None, "no other spot is safe for her kit"
         return other, ""
 
+    @staticmethod
+    def _kills_since(client: AtrinikClient, position: int) -> int:
+        """Her kills ("You killed ...", server attack.c) from message
+        ``position`` on."""
+        since = getattr(client.state, "messages_since", None)
+        if since is None:
+            return 0
+        return sum(1 for entry in since(position)
+                   if entry[3].casefold().startswith("you killed "))
+
+    @staticmethod
+    def _add_measured_yield(client: AtrinikClient, entry: dict, seconds: float,
+                            exp: int, kills: int) -> None:
+        """Add an observation to the spot's measured yield at her current
+        level band (entry["bands"], navigation.yield_level_band): unlike
+        the 30-minute window it is never reset, and it orders the xp
+        ranking once long enough (calibrated_xp_ranking). The band last
+        added to goes last, so the bounded store (client.load_xp_yield)
+        keeps the newest. New dicts replace the old ones: a planning
+        snapshot (planner.snapshot_state) copies the record one level deep
+        and shares the bands."""
+        bands = entry.get("bands")
+        bands = dict(bands) if isinstance(bands, dict) else {}
+        band = yield_level_band(client.state)
+        record = bands.pop(band, None)
+        record = record if isinstance(record, dict) else {}
+        bands[band] = {
+            "seconds": float(record.get("seconds", 0.0) or 0.0) + seconds,
+            "exp": int(record.get("exp", 0) or 0) + exp,
+            "kills": int(record.get("kills", 0) or 0) + kills}
+        entry["bands"] = bands
+
     def _yield_key(self) -> str:
         return str((self.spot or {}).get("path") or self._spot_key())
 
@@ -13313,7 +13527,9 @@ class FarmCircuitTask(BotTask):
         stays and the record says why. Only spots farmed for an XP
         objective (UNDERPERFORMING_OBJECTIVES) are judged, never one held to
         fund a cure or for money. A window that ends mid-fight or mid-loot
-        waits until that is finished.
+        waits until that is finished. Every observation also adds to the
+        spot's measured yield at her level band (_add_measured_yield),
+        which orders the xp ranking (calibrated_xp_ranking).
         """
         if (not self.analyzer_driven or self.child is None or
                 self._objective not in self.UNDERPERFORMING_OBJECTIVES or
@@ -13322,14 +13538,20 @@ class FarmCircuitTask(BotTask):
             return False
         now = self.clock()
         exp = self._current_exp
+        messages = int(getattr(client.state, "message_count", 0) or 0)
         if (self._yield_at is None or
                 now - self._yield_at > self.FARM_OBSERVATION_GAP_SECONDS):
             self._yield_at, self._yield_last_exp = now, exp
+            self._yield_messages = messages
             return False
         entry = self._xp_yield(client, self._yield_key())
-        entry["seconds"] = float(entry.get("seconds", 0.0)) + now - self._yield_at
-        entry["exp"] = int(entry.get("exp", 0)) + max(0, exp - self._yield_last_exp)
+        elapsed, gained = now - self._yield_at, max(0, exp - self._yield_last_exp)
+        entry["seconds"] = float(entry.get("seconds", 0.0)) + elapsed
+        entry["exp"] = int(entry.get("exp", 0)) + gained
+        self._add_measured_yield(client, entry, elapsed, gained,
+                                 self._kills_since(client, self._yield_messages))
         self._yield_at, self._yield_last_exp = now, exp
+        self._yield_messages = messages
         if (entry["seconds"] < self.UNDERPERFORMING_WINDOW_SECONDS or
                 self._busy_finishing_fight_or_loot(client, farm)):
             self._save_xp_yield(client)

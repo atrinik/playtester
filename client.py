@@ -4012,11 +4012,15 @@ class AtrinikClient:
 
 # Live-XP records kept per analyzer spot (GameState.farm_xp_yield).
 MAX_XP_YIELD_SPOTS = 50
+# Measured-yield level bands kept per spot (navigation.yield_level_band),
+# the newest last.
+MAX_XP_YIELD_BANDS = 4
 
 
 def load_xp_yield(value) -> dict[str, dict]:
     """Her spots' live-XP records, validated: finite non-negative numbers,
-    at most MAX_XP_YIELD_SPOTS spots, the newest kept."""
+    at most MAX_XP_YIELD_SPOTS spots and MAX_XP_YIELD_BANDS measured-yield
+    level bands per spot, the newest kept."""
     if not isinstance(value, dict):
         return {}
 
@@ -4039,5 +4043,15 @@ def load_xp_yield(value) -> dict[str, dict]:
         maps = entry.get("maps")
         if isinstance(maps, list):
             record["maps"] = [str(path)[:512] for path in maps[:16] if isinstance(path, str)]
+        bands = entry.get("bands")
+        if isinstance(bands, dict):
+            # Measured yield per level band (navigation.yield_level_band).
+            record["bands"] = {
+                band: {"seconds": number(item, "seconds"),
+                       "exp": int(number(item, "exp")),
+                       "kills": int(number(item, "kills"))}
+                for band, item in list(bands.items())[-MAX_XP_YIELD_BANDS:]
+                if isinstance(band, str) and band.isdigit() and len(band) <= 4 and
+                isinstance(item, dict)}
         records[key[:512]] = record
     return records

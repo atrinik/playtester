@@ -59,7 +59,10 @@
   engine, and feed it measured character statistics. Fix ranking gaps in the
   analyzer rather than by adding bot-side spot tables or level bands. Pass a
   flag newer than the locked analyzer release only when the locked parser
-  has it (`analyzer_has_spell_model`), so a lock bump turns it on.
+  has it (`analyzer_has_spell_model`), so a lock bump turns it on. Her own
+  measured XP per spot and level band (COMBAT.md, "Measured farm yield")
+  is live learning like the quarantines, not a spot table: it may reorder
+  the xp ranking among the spots the choice allows, never its verdicts.
 - Keep credentials, certificates, databases, logs, collected content, caches,
   downloaded dependencies, and all mutable state outside the source tree.
 - Validate changes with the strict-warning native build, CTest, the complete

@@ -28205,6 +28205,195 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
             rebuilt._observe_underperforming_spot(client, farm)
         self.assertEqual(client.state.farm_xp_yield[self.TREES]["strikes"], 0)
 
+    # Measured farm yield (COMBAT.md, "Measured farm yield").
+
+    def measured(self, client, path, seconds, exp, kills=0, band="20"):
+        """A spot's measured yield record at a level band."""
+        entry = client.state.farm_xp_yield.setdefault(
+            path, {"seconds": 0.0, "exp": 0, "strikes": 0, "until": 0.0})
+        entry.setdefault("bands", {})[band] = {
+            "seconds": float(seconds), "exp": int(exp), "kills": int(kills)}
+
+    def yield_spots(self):
+        """Three one-leg spots ranked for XP by the analyzer: A 3M, B 2M,
+        C 1M XP/h."""
+        spots = []
+        for name, path, rate in (("A", self.TREES, 3_000_000.0),
+                                 ("B", self.POCKET, 2_000_000.0),
+                                 ("C", self.UPPER, 1_000_000.0)):
+            spot = analyzer_spot(name, [path], ["evil treant L13"])
+            spot["xp_hour"] = rate
+            spots.append(spot)
+        client = self.client({"xp": spots})
+        client.state.map.path = self.POCKET
+        return client
+
+    def test_measured_yield_accumulates_per_level_band_with_kills(self):
+        from .navigation import measured_spot_yield
+
+        client, circuit, farm, _farm_for, now = self.underperforming_circuit()
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        for minute in range(40):
+            now[0] += 60
+            circuit._current_exp += 10_000
+            if minute % 2 == 0:
+                client.state.add_message(0, "", "You killed evil treant.")
+            # Another player's kill in chat is not hers.
+            client.state.add_message(4, "", "You killed evil treant.")
+            circuit._observe_underperforming_spot(client, farm)
+        entry = client.state.farm_xp_yield[self.TREES]
+        # The 30-minute window started over; the measured yield did not.
+        self.assertEqual(entry["seconds"], 10 * 60)
+        self.assertEqual(entry["bands"], {"20": {"seconds": 2400.0, "exp": 400_000,
+                                                 "kills": 20}})
+        # Time away (a gap over FARM_OBSERVATION_GAP_SECONDS) does not count.
+        now[0] += 600
+        circuit._current_exp += 999_999
+        circuit._observe_underperforming_spot(client, farm)
+        self.assertEqual(entry["bands"]["20"]["seconds"], 2400.0)
+        # A new level band starts its own record.
+        client.state.stats["level"] = 25
+        now[0] += 60
+        circuit._current_exp += 5_000
+        client.state.add_message(0, "", "You killed evil treant.")
+        circuit._observe_underperforming_spot(client, farm)
+        self.assertEqual(entry["bands"]["25"], {"seconds": 60.0, "exp": 5_000, "kills": 1})
+        self.assertEqual(entry["bands"]["20"]["exp"], 400_000)
+        record = measured_spot_yield(client.state, self.TREES, "20")
+        self.assertEqual((record["xp_hour"], record["xp_kill"], record["kills_hour"],
+                          record["used"]), (600_000.0, 20_000.0, 30.0, False))
+
+    def test_measured_yield_orders_the_xp_ranking_only_after_an_hour(self):
+        from .navigation import _analyzer_farm_choice, seam_ranking
+
+        client = self.yield_spots()
+        graph = built_graph()
+        # 59 minutes on A (0.3M/h) and C (0.9M/h): not yet used.
+        self.measured(client, self.TREES, 3540, 295_000)
+        self.measured(client, self.UPPER, 3540, 885_000)
+        self.assertEqual([spot["name"] for spot in seam_ranking(client, graph, "xp")],
+                         ["A", "B", "C"])
+        self.assertEqual(_analyzer_farm_choice(client, graph)[2]["name"], "A")
+        # An hour each: A measures 0.3M (10% of 3M), C 0.9M (90% of 1M); the
+        # median, 50%, scales B to 1M, which out-yields both.
+        self.measured(client, self.TREES, 3600, 300_000, kills=20)
+        self.measured(client, self.UPPER, 3600, 900_000, kills=45)
+        ranked = seam_ranking(client, graph, "xp")
+        self.assertEqual([(spot["name"], spot["xp_calibration"], spot["xp_hour_calibrated"])
+                          for spot in ranked],
+                         [("B", "scaled", 1_000_000.0), ("C", "measured", 900_000.0),
+                          ("A", "measured", 300_000.0)])
+        # The analyzer's numbers stay as they were.
+        self.assertEqual([spot["xp_hour"] for spot in ranked],
+                         [2_000_000.0, 1_000_000.0, 3_000_000.0])
+        self.assertEqual(ranked[1]["xp_kill_measured"], 20_000.0)
+        self.assertEqual(ranked[0]["xp_calibration_factor"], 0.5)
+        self.assertEqual(_analyzer_farm_choice(client, graph)[2]["name"], "B")
+        # Standing on A, the nearest comparable spot is not A either: its
+        # measured rate, not its rating, decides what is comparable.
+        client.state.map.path = self.TREES
+        self.assertEqual(_analyzer_farm_choice(client, graph)[2]["name"], "B")
+        client.state.map.path = self.POCKET
+        # Other objectives keep the analyzer's order.
+        client.farm_analyzer.rankings["money"] = list(client.farm_analyzer.rankings["xp"])
+        self.assertEqual([spot["name"] for spot in seam_ranking(client, graph, "money")],
+                         ["A", "B", "C"])
+        # The encounter verdict still decides what is allowed: with B warned,
+        # the choice goes on to C, not back to A.
+        client.farm_analyzer.ratings_known = True
+        for spot in client.farm_analyzer.rankings["xp"]:
+            spot.update(analyzer_schema_version=2, encounter_applied=True,
+                        encounter_style="aoe-kite", worst_pack=3.0,
+                        encounter_safety=0.95)
+        client.farm_analyzer.rankings["xp"][1]["encounter_safety"] = 0.6
+        self.assertEqual(_analyzer_farm_choice(client, graph)[2]["name"], "C")
+
+    def test_the_calibration_factor_is_the_median_of_measured_spots(self):
+        from .navigation import xp_calibration_factor
+
+        client = self.yield_spots()
+        ranked = client.farm_analyzer.rankings["xp"]
+        self.assertIsNone(xp_calibration_factor(client.state, ranked))
+        self.measured(client, self.TREES, 3600, 300_000)      # 10%
+        self.assertEqual(xp_calibration_factor(client.state, ranked), 0.1)
+        self.measured(client, self.POCKET, 7200, 1_200_000)   # 30%
+        self.assertAlmostEqual(xp_calibration_factor(client.state, ranked), 0.2)
+        self.measured(client, self.UPPER, 3600, 900_000)      # 90%
+        self.assertAlmostEqual(xp_calibration_factor(client.state, ranked), 0.3)
+        # Short records and other level bands do not count.
+        self.measured(client, self.UPPER, 3599, 900_000)
+        self.measured(client, self.UPPER, 3600, 9_000_000, band="15")
+        self.assertAlmostEqual(xp_calibration_factor(client.state, ranked), 0.2)
+        # Bounded: a spot rated next to nothing cannot scale the rest by 1000.
+        client.state.farm_xp_yield.clear()
+        ranked[0]["xp_hour"] = 1.0
+        self.measured(client, self.TREES, 3600, 1_000)
+        self.assertEqual(xp_calibration_factor(client.state, ranked), 10.0)
+
+    def test_without_measured_yield_the_xp_ranking_is_the_analyzers(self):
+        from .navigation import calibrated_xp_ranking, seam_ranking
+
+        client = self.yield_spots()
+        graph = built_graph()
+        analyzer = client.farm_analyzer.rankings["xp"]
+        ranked = seam_ranking(client, graph, "xp")
+        self.assertEqual(ranked, analyzer)
+        self.assertNotIn("xp_hour_calibrated", ranked[0])
+        # An hour at another level band is not hers now.
+        self.measured(client, self.UPPER, 7200, 9_000_000, band="15")
+        self.assertIs(calibrated_xp_ranking(client.state, analyzer), analyzer)
+        self.assertEqual(seam_ranking(client, graph, "xp"), analyzer)
+
+    def test_measured_yield_persists_bounded_and_validated(self):
+        from .client import MAX_XP_YIELD_BANDS, load_xp_yield
+
+        client, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        saved = {}
+        client.set_farm_xp_yield = lambda entries: saved.update(
+            json.loads(json.dumps(entries)))
+        self.assertFalse(circuit._observe_underperforming_spot(client, farm))
+        farm_for(2, 1_000)
+        circuit._save_xp_yield(client, force=True)
+        self.assertEqual(load_xp_yield(saved)[self.TREES]["bands"],
+                         {"20": {"seconds": 120.0, "exp": 2_000, "kills": 0}})
+        bands = {str(level): {"seconds": 60.0, "exp": level, "kills": 1}
+                 for level in range(0, 5 * (MAX_XP_YIELD_BANDS + 2), 5)}
+        bands["x"] = {"seconds": 1.0}
+        bands["30"] = {"seconds": float("inf"), "exp": -5, "kills": "3"}
+        kept = load_xp_yield({"/a": {"bands": bands}})["/a"]["bands"]
+        # The newest MAX_XP_YIELD_BANDS entries, the invalid key dropped.
+        self.assertEqual(list(kept), ["20", "25", "30"])
+        self.assertEqual(kept["30"], {"seconds": 0.0, "exp": 0, "kills": 0})
+        # A client restart reads it back from her memory.
+        restarted = AtrinikClient(ClientConfig())
+        restarted.state.farm_xp_yield = load_xp_yield(saved)
+        self.assertEqual(restarted.state.farm_xp_yield[self.TREES]["bands"]["20"]["exp"],
+                         2_000)
+
+    def test_dashboard_shows_measured_against_expected_yield(self):
+        from .web_server import DashboardState
+
+        client = self.yield_spots()
+        self.measured(client, self.TREES, 3600, 300_000, kills=20)
+        self.measured(client, self.UPPER, 1800, 450_000, kills=15)
+        dashboard = DashboardState(client, TaskEngine(client), built_graph(), {})
+        analysis = dashboard.farming_analysis()
+        measured = analysis["measured_yield"]
+        self.assertEqual((measured["level_band"], measured["min_hours"],
+                          measured["calibration_factor"]), (20, 1.0, 0.1))
+        self.assertEqual(
+            [(spot["name"], spot["expected_xp_hour"], spot["measured_xp_hour"],
+              spot["measured_xp_kill"], spot["measured_hours"], spot["used"], spot["ratio"])
+             for spot in measured["spots"]],
+            [("A", 3_000_000.0, 300_000.0, 15_000.0, 1.0, True, 0.1),
+             ("C", 1_000_000.0, 900_000.0, 30_000.0, 0.5, False, 0.9)])
+        # The ranking shows both numbers: A measured first, then B scaled.
+        self.assertEqual(
+            [(spot["name"], spot["xp_hour_expected"], spot["xp_hour_calibrated"],
+              spot["xp_calibration"]) for spot in analysis["ranking"][:2]],
+            [("A", 3_000_000.0, 300_000.0, "measured"),
+             ("B", 2_000_000.0, 200_000.0, "scaled")])
+
     def test_she_stays_on_an_underperforming_spot_when_nothing_else_is_usable(self):
         client, circuit, farm, farm_for, _now = self.underperforming_circuit()
         client.farm_analyzer = StubAnalyzer({"xp": [circuit.spot]})
