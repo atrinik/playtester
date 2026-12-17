@@ -1085,7 +1085,8 @@ findings go to `atrinik/content`; item presentation, client display and
 server formulas go to `atrinik/classic`; findings about the playtester
 itself (section 2's starvation loop, futile casts) go to
 `atrinik/playtester` through the same queue (owner decision,
-2026-11-18). The owner can change the repo before an item is filed.
+2026-11-18); evidence for the farming analyzer's model goes to
+`atrinik/tools` (owner decision, 2026-12-17). The owner can change the repo before an item is filed.
 
 #### 4.10.2 Deduplication
 
@@ -1240,8 +1241,9 @@ dashboard shows the queue and never changes it.
   only process that can read the credential: the game process never has it
   in its environment, files or memory.
 - **Credential.** A small GitHub App (owner decision, 2026-11-18) installed
-  on `atrinik/content`, `atrinik/classic` and `atrinik/playtester` with
-  Issues read and write and Metadata read, nothing else. Its private key is
+  on `atrinik/content`, `atrinik/classic`, `atrinik/playtester` and
+  `atrinik/tools` (farm balance evidence only; see *Pattern producers*)
+  with Issues read and write and Metadata read, nothing else. Its private key is
   a systemd credential of the filer unit only (`LoadCredential=`), or a file
   such as `/etc/atrinik-playtester/feedback-app.pem` (mode 0400, owned by
   the filer's user). At start the filer signs a short-lived JWT with it,
@@ -1280,7 +1282,8 @@ dashboard shows the queue and never changes it.
   creating it. If labels or type are missing, it marks the item
   `filed-unlabelled` and the dashboard shows an alert; it does not retry. A
   Every issue also gets the `playtester` label, which the owner creates by
-  hand in all three repositories (owner decision, 2026-11-19, question 3);
+  hand in all of its repositories (owner decision, 2026-11-19, question 3;
+  created in `atrinik/tools` on 2026-12-17);
   the App has no right to create labels. Issue types are the
   organization's `Bug`, `Feature` and `Task`.
 - **Rate limits.** At most 5 filings an hour and 20 a day (an update
@@ -1353,7 +1356,11 @@ effect", the book experience formula and typos in lock and sign text,
 using a small dictionary of common slips such as "a the" (F5); "examine
 omits magic" (F11b); key-door clarity (F9, built) and other lock and
 quest-part clarity (F9, not built); magic-blocking
-savebeds (F14); path-blocking NPCs (F15); balance evidence (F16).
+savebeds (F14); path-blocking NPCs (F15); balance evidence (F16). Built
+since, outside those phases: the friction drafts (a strict errand with no
+route, unanswered heals) and, on 2026-12-17, the pattern producers for
+silent server refusals, farm balance evidence and her own bugs (see
+*Pattern producers* under F6).
 
 ### 4.12 Metrics and dashboard
 
@@ -2423,6 +2430,100 @@ As built:
 - **The CLI** shows `fixed` and `closed`, the issue it came back after,
   when its issue was last updated and the related issues. The dashboard
   drops the `needs-review` alert.
+
+*Pattern producers* (owner choices and decisions, 2026-12-17;
+`feedback_producers.py`, `client.py`, `tasks.py`, `navigation.py`,
+`feedback.py`, `feedback_filer.py`). Three producers need several days of
+evidence, so their counts are kept in her memory (kind
+`feedback_patterns`): per pattern key, amounts per bucket `DAY@VERSION`
+and the few fields a draft may show. A bucket's version is the one its
+draft's repository is about (`feedback.relevant_version`: the locked
+Classic server release for refusals, the locked farming analyzer for farm
+balance, this playtester's build for her own bugs). Buckets older than 14
+days and keys past 300, the oldest, are dropped; a malformed bucket (a date
+that is no date, such as `2026-13-45`) is dropped on load and on every
+prune, never raised on; the saved JSON is cut, oldest keys first, to fit
+the 512 KiB that loading reads back. Every count is a record of hers; none
+reads Prometheus, chat or another player. The bot saves changed counts on
+its 60 s screen pass and runs the producers at most every 15 minutes
+there.
+
+- **Dating.** A draft's occurrence key and time are its newest qualifying
+  day (noon UTC, never later than now), so a pattern that stopped does
+  not show "last" today for two weeks, and a pass with unchanged counts
+  costs nothing.
+- **Fixed issues.** When a draft's issue was closed as completed (item
+  `fixed`, with its `fixed_version`), only buckets of a newer version
+  count towards it, so counts from before the fix never refile it; a
+  pattern that recurs in a newer version files a new issue as 4.10.6
+  says.
+- **Silent server refusals** (`silent_refusals`, subject
+  `server-silence:fire`, `clarity` for `atrinik/classic`, labels
+  `enhancement`, `component: server`, type `Feature`). The server's FIRE
+  handler (`socket_command_fire`) returns with no message and no new
+  action timer when no object matches, the skill check fails or her action
+  timer still runs; a FIRE it takes always gets a new timer. Both readings
+  she records are filed (owner decision): `timer`, a heal or cone cast
+  followed by her automatic swing's action timer and no message
+  (`heal-lost-to-swing`, and a `cast-dropped` cone whose answering timer
+  is her swing's), worded as what she saw: it reads as dropped while her
+  action timer ran, but in melee a FIRE dropped for no such spell or a
+  failed skill check reads the same; and `unanswered`, a heal spell, rod or
+  wand or a cone cast that no timer and no recognised text answered
+  (`heal-unconfirmed` for a FIRE, `cast-dropped` with no update). A cone
+  answered by another timer may be a cast refused with a word and never
+  counts, nor does a potion or scroll. A cause is drafted once it counted
+  5 or more on 3 or more days of the last 14: one aggregate draft, an item
+  per cause with its total, days and the authored spell names (an item
+  only as "a heal item"). It differs from `heal_unanswered`
+  (`safety:heal-unanswered`, a `bug` for `atrinik/playtester`), which asks
+  whether her own heal handling is right; this one asks the server to say
+  when it drops a command, and its draft says so.
+- **Farm balance evidence** (`farm_balance`, subject
+  `balance:farm-analyzer-xp-rate`, `balance` for `atrinik/tools`, the
+  analyzer's repository (owner decision), type `Task`, no labels). Each
+  30-minute farm window of `FarmCircuitTask._observe_underperforming_spot`
+  (time on the spot's map only; service trips and reconnects excluded)
+  adds her XP, its seconds and the analyzer's predicted XP per hour for
+  the build she fielded, by spot and build; a window whose build changed,
+  or that began before this process, is skipped. A spot and build is an
+  item once it holds 4 or more hours on 2 or more days of the last 14 and
+  its measured rate is below 50% or above 200% of the time-weighted
+  prediction; the item names the spot, build, both rates, hours, windows,
+  days and her level range, and "Where" names the locked analyzer release.
+  It is evidence, not a request to change the game (4.10.1).
+- **Her own bugs** (`self_bugs`, subject `self:<pattern>`, `bug` for
+  `atrinik/playtester`). One aggregate draft per pattern, an item per
+  signature (the 20 most frequent), so at most five drafts exist: from her
+  own records (`client.record_action`, `self_pattern`):
+  `event-loop-stall` by its innermost three sampled frames without line
+  numbers (a record cut at the watchdog's 480 characters still parses; its
+  cut last frame is dropped; a stall with no stack samples, garbage
+  collection alone or a suspended process, is not counted), 10 or more;
+  `autoplay-farm-stall` by authored map (the last square shown), 3 or
+  more; `navigation-route-failure-escape` by authored map and error
+  (numbers and a player's map path generalised), 10 or more;
+  `farm-zone-quarantine` by authored map and reason (the text before any
+  colon), 3 or more; all on 2 or more days of the last 14. The same item
+  bought (`shop-upgrade-buy`) or dropped as obsolete
+  (`obsolete-food-drop`) needs 6 or more on 3 or more days (owner
+  decision); it is named by its authored archetype when her face index
+  knows it, else only by a signature of its folded shown name, which her
+  decision ledger resolves. Maps are checked again when a draft is made,
+  so a stored player map is never named.
+- **atrinik/tools.** `feedback.REPOS` includes it, with the analyzer
+  release as its relevant version. The feedback App has access to every
+  `atrinik` repository and the `playtester` label exists there (owner,
+  2026-12-17). As a safety net, should GitHub answer 404 for a
+  repository's installation, the filer holds each of its queued items
+  (`approved` again, `error` "held: the feedback App is not installed on
+  …"), which takes no filing slot and counts no failure, makes no other
+  request for the repository in that run and checks again, with one
+  request, on its next run; a filed issue's update waits a day the same
+  way, also without a failure.
+- **A draft back after a fix.** When a fixed issue's problem comes back
+  (4.10.6), the new draft keeps the version it was fixed in
+  (`recur_since`), so its evidence stays events of newer versions only.
 
 **F7. `feat(exploration)`: safe lock and lever trials.** `locks`,
 `interactions`, `LockTrialTask` with connection resolution (4.4.1), the

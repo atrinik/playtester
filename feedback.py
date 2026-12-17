@@ -43,7 +43,10 @@ from typing import Any, Collection, Iterable
 log = logging.getLogger(__name__)
 
 KINDS = ("bug", "hint", "balance", "qol", "clarity")
-REPOS = ("atrinik/content", "atrinik/classic", "atrinik/playtester")
+# atrinik/tools takes only the farm balance evidence for its farming
+# analyzer (owner decision, 2026-12-17); the feedback App must be installed
+# there, or its items are held (feedback_filer.NotInstalled).
+REPOS = ("atrinik/content", "atrinik/classic", "atrinik/playtester", "atrinik/tools")
 STATUSES = ("draft", "approved", "checking", "needs-review", "filing", "filed",
             "filed-unlabelled", "fixed", "closed", "rejected", "duplicate", "snoozed",
             "failed")
@@ -85,7 +88,7 @@ STRICT_LEGACY_PREFIX = "routing:strict-unroutable:/"
 # a draft's ``versions`` evidence: a closed issue's problem counts as back
 # only in a newer one (owner decision, 2026-12-11).
 RELEVANT_VERSION = {"atrinik/content": "content", "atrinik/classic": "server",
-                    "atrinik/playtester": "playtester"}
+                    "atrinik/playtester": "playtester", "atrinik/tools": "analyzer"}
 _VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 
 # Removed from anything rendered: HTML comment delimiters (a comment would
@@ -314,7 +317,7 @@ def render(evidence: dict[str, Any], *, digest: str, occurrences: int, days: int
     versions = evidence.get("versions") or {}
     shown = [f"{label} {code(versions[key])}" for key, label in (
         ("content", "Content"), ("server", "Classic server"),
-        ("playtester", "playtester")) if versions.get(key)]
+        ("playtester", "playtester"), ("analyzer", "farming analyzer")) if versions.get(key)]
     if shown:
         where.append(", ".join(shown) + ".")
     section("Where", [" ".join(where)] if where else [])
