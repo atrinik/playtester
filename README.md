@@ -672,14 +672,6 @@ consumables. The rest goes to her apartment chests, and some is sold:
     what the trip forgoes (below);
   - `batch`: 20 unknown pieces of gear, carried and stored
     (`MASS_IDENTIFY_BATCH_MINIMUM`);
-  - `weight`: the unknown gear she keeps for the smith (it never goes
-    home while she can pay him) is what holds her at or past the storage
-    weight line: her load less what a storage trip or a junk sale could
-    shed now still reaches it, and would not without the unknown gear.
-    Neither trip takes the unknown gear. Weight whose trip is held back
-    (storage waiting out its retry or her apartment full, a sale waiting
-    out its retry or holding only cure-funding gems) counts as hers to
-    carry, so the smith goes instead;
   - `ride-along`: within 3 minutes of the end of another completed town
     trip, while she is off her farm's maps, only when that trip ended on
     the smith's map or on a map of his region (`MapNode.region`, so it is
@@ -695,6 +687,14 @@ consumables. The rest goes to her apartment chests, and some is sold:
   - `cadence`: any unknown gear 3 hours after her last completed trip to
     town (`IDENTIFY_CADENCE_SECONDS`);
   - `wait`: any unknown gear once the first piece has waited 6 hours.
+
+  Her weight is storage's and the sale's alone: unknown gear she can pay
+  to identify stays carried for the smith until she carries the storage
+  weight line (65% of her limit); from there the storage trip takes it
+  home like any other spare gear. Stored, it counts toward the batch of
+  20, and the identify trip first fetches it from her chest (up to 80% of
+  her limit, from the one container holding it). An unknown wand or rod
+  never goes home while she has no recall (the `urgent` rule).
 
   The cadence, the ride-along window and her timed trips live in memory:
   a restart starts the 3 hours again. Unknown potions, scrolls and food
@@ -725,8 +725,8 @@ consumables. The rest goes to her apartment chests, and some is sold:
   gear is taken out of
   the chest first, and the next storage trip puts it back; if that fetch
   fails, she identifies what she carries and the fetch waits. Unknown gear
-  stays carried while identify-all is affordable, and goes home while it
-  is not. She never wears an unidentified item. While she cannot pay, the
+  stays carried while identify-all is affordable and she is under the
+  storage weight line, and goes home otherwise (above). She never wears an unidentified item. While she cannot pay, the
   dashboard shows `identify-unfunded` ("Identify needs N copper ...; drop
   gold to help"): the owner may drop gold at her feet (operator assist).
   While depleted for the temple the note is not shown: the cure comes

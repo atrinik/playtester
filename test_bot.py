@@ -50907,89 +50907,57 @@ class InventoryStorageTests(unittest.TestCase):
         self.assertEqual(trip.task.reason, "batch")
         self.assertEqual(trip.identify_reason, "batch")
 
-    def test_unknown_gear_kept_for_the_smith_goes_once_it_weighs_her_down(self):
+    def test_heavy_with_unknown_gear_storage_takes_it_home_not_the_smith(self):
+        from . import storage
+        client = self._client(bank=2_450)
+        circuit = self._circuit()
+        # Light: the unknown plate mail stays carried for the smith.
+        client.state.place_item(Item(600, item_type=c.TYPE_ARMOUR, quality=255,
+                                     weight=10.0, name="plate mail"), 7)
+        self.assertTrue(circuit._keep_unknown(client))
+        self.assertFalse(circuit._needs_apartment_storage(client))
+        self.assertFalse(circuit._needs_mass_identification(client))
+        # At the storage line, storage takes it home; the smith waits.
+        client.state.items[600].weight = 100.0 * circuit.STORE_WEIGHT
+        self.assertFalse(circuit._keep_unknown(client))
+        self.assertTrue(circuit._needs_apartment_storage(client))
+        trip = circuit._new_apartment_storage(
+            client, keep_unknown=circuit._keep_unknown(client))
+        self.assertTrue(trip.task.predicate(client.state.items[600]))
+        self.assertFalse(circuit._needs_mass_identification(client))
+        # Just after a storage visit (its retry): no identify trip either.
+        circuit._storage_retry_at = circuit.clock() + 1800.0
+        self.assertFalse(circuit._needs_apartment_storage(client))
+        self.assertFalse(circuit._needs_mass_identification(client))
+        # Stored, unknown gear counts toward the batch, and the identify
+        # trip fetches it from her chest first.
+        client.state.remove_item(600)
+        client.state.apartment_storage = [storage.entry(
+            Item(tag, item_type=c.TYPE_ARMOUR, quality=255, weight=3.0, name="plate mail"),
+            identified=False) for tag in range(700, 700 + circuit.MASS_IDENTIFY_BATCH_MINIMUM)]
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "batch")
+        fetch = circuit._new_mass_identification(client)
+        self.assertTrue(getattr(fetch, "identify_fetch", False))
+
+    def test_unknown_wand_stays_carried_while_recall_is_missing(self):
         client = self._client(bank=2_450)
         circuit = self._circuit()
         client.state.place_item(Item(600, item_type=c.TYPE_ARMOUR, quality=255,
-                                     weight=50.0, name="plate mail"), 7)
-        self.assertFalse(circuit._needs_mass_identification(client))
-        client.state.items[600].weight = 100.0 * circuit.STORE_WEIGHT
+                                     weight=70.0, name="plate mail"), 7)
+        client.state.place_item(Item(601, item_type=c.TYPE_WAND, quality=255,
+                                     weight=1.0, name="wand"), 7)
+        self.assertTrue(circuit._recall_missing(client))
+        stored = {item.tag for item in circuit._storable_items(
+            client, keep_unknown=circuit._keep_unknown(client))}
+        self.assertEqual(stored, {600})
         self.assertTrue(circuit._needs_mass_identification(client))
-        self.assertEqual(circuit._identify_reason, "weight")
-
-    def test_weight_a_sale_or_storage_can_shed_sends_no_identify(self):
-        client = self._client(bank=2_450)
-        circuit = self._circuit()
-        # Seventy identified rubies make her heavy; one small unknown ring
-        # is not what holds her down: the junk sale sheds the weight.
-        client.state.place_item(Item(500, item_type=c.TYPE_GEM, quality=80, quantity=70,
-                                     weight=1.0, name="ruby"), 7)
-        client.state.place_item(Item(501, item_type=c.TYPE_RING, quality=255,
-                                     weight=0.1, name="ring"), 7)
-        self.assertFalse(circuit._needs_mass_identification(client))
-        self.assertTrue(circuit._needs_junk_sale(client))
-        # Over the line only with the unknown gear, but the sale alone
-        # brings her back under it: still no identify of its own.
-        client.state.items[500].quantity = 60
-        client.state.items[501].weight = 10.0
-        self.assertFalse(circuit._needs_mass_identification(client))
-        client.state.items[501].weight = 0.1
-        # Heavy with unknown gear she cannot shed, but light without it.
-        client.state.remove_item(500)
-        client.state.place_item(Item(502, item_type=c.TYPE_ARMOUR, quality=255,
-                                     weight=30.0, name="plate mail"), 7)
-        client.state.place_item(Item(503, item_type=c.TYPE_FOOD, quality=80,
-                                     weight=40.0, name="anvil cake"), 7)
-        self.assertTrue(circuit._needs_mass_identification(client))
-        self.assertEqual(circuit._identify_reason, "weight")
-        # Heavy even without the unknown gear: identifying would not help.
-        client.state.items[503].weight = 70.0
-        self.assertFalse(circuit._needs_mass_identification(client))
-
-    def test_weight_whose_trip_is_held_back_sends_the_unknown_gear(self):
-        def heavy():
-            client = self._client(bank=2_450)
-            limit = float(client.state.stats["weight_limit"])
-            client.state.place_item(Item(701, item_type=c.TYPE_RING, quality=255,
-                                         weight=limit * 0.4, name="ring"), 7)
-            return client, limit
-
-        # Spare arrows storage would shed, and an unknown ring.
-        client, limit = heavy()
-        circuit = self._circuit()
-        client.state.place_item(Item(700, item_type=c.TYPE_ARROW, quality=80,
-                                     weight=limit * 0.5, name="arrow"), 7)
-        self.assertTrue(circuit._needs_apartment_storage(client))
-        self.assertFalse(circuit._needs_mass_identification(client))
-        # Storage backed off: the arrows stay, and the ring is what she
-        # can shed.
-        circuit._storage_retry_at = circuit.clock() + 1800.0
-        self.assertFalse(circuit._needs_apartment_storage(client))
-        self.assertTrue(circuit._needs_mass_identification(client))
-        self.assertEqual(circuit._identify_reason, "weight")
-        # Or her apartment is full.
-        circuit._storage_retry_at = 0.0
-        client.state.apartment_full = True
-        self.assertTrue(circuit._needs_mass_identification(client))
-        self.assertEqual(circuit._identify_reason, "weight")
-        # Rubies a sale would shed, and the ring.
-        client, limit = heavy()
-        circuit = self._circuit()
-        client.state.place_item(Item(702, item_type=c.TYPE_GEM, quality=80, quantity=50,
-                                     weight=limit * 0.01, name="ruby"), 7)
-        self.assertTrue(circuit._needs_junk_sale(client))
-        self.assertFalse(circuit._needs_mass_identification(client))
-        # The sale backed off.
-        circuit._selling_retry_at = circuit.clock() + 1800.0
-        self.assertTrue(circuit._needs_mass_identification(client))
-        self.assertEqual(circuit._identify_reason, "weight")
-        # Or only cure-funding gems, short of STORE_BATCH stacks.
-        circuit._selling_retry_at = 0.0
-        with patch("atrinik_bot.navigation.cure_funding_farm", return_value=True), \
-                patch.object(circuit, "_valuable_sale_tags", return_value={702}):
-            self.assertFalse(circuit._needs_junk_sale(client))
-            self.assertTrue(circuit._needs_mass_identification(client))
-            self.assertEqual(circuit._identify_reason, "weight")
+        self.assertEqual(circuit._identify_reason, "urgent")
+        # With a recall, it goes home with the rest.
+        client.state.place_item(Item(602, item_type=c.TYPE_SPELL, name="word of recall"), 7)
+        stored = {item.tag for item in circuit._storable_items(
+            client, keep_unknown=circuit._keep_unknown(client))}
+        self.assertEqual(stored, {600, 601})
 
     def test_only_town_trips_set_the_identify_cadence(self):
         class Done:

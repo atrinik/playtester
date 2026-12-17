@@ -15056,9 +15056,18 @@ class FarmCircuitTask(BotTask):
 
     def _keep_unknown(self, client: AtrinikClient) -> bool:
         """Whether unknown items stay carried for an identify-all she can
-        pay now (or the cure's batch), rather than going home."""
+        pay now (or the cure's batch), rather than going home. Not once she
+        carries STORE_WEIGHT of her limit: the storage trip takes them home
+        like any other spare gear, so her weight is storage's and the
+        sale's alone. They count toward the batch from her chest
+        (MASS_IDENTIFY_BATCH_MINIMUM), and the identify trip fetches them
+        first (identify_fetch). An unknown wand or rod stays while her
+        recall is missing (_recall_missing: the urgent identify)."""
         if self._cure_shortfall(client):
             return self._cure_identify_due(client)
+        policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
+        if policy.weight_ratio(client) >= self.STORE_WEIGHT:
+            return False
         cost = identify_smith(client)[3]
         return BuyShopUpgradeTask.wallet_value(client) >= cost + IDENTIFY_RESERVE
 
@@ -15103,6 +15112,14 @@ class FarmCircuitTask(BotTask):
         self._identify_reason = reason
         return True
 
+    def _recall_missing(self, client: AtrinikClient) -> bool:
+        """From level 18 with no recall spell or device: an unknown wand or
+        rod is identified at once (urgent) and never goes home
+        (_find_storable)."""
+        return (int(client.state.stats.get("level", 0) or 0) >= 18 and
+                not self._known_recall_spell(client) and
+                not self._owned_recall_device(client))
+
     def _identify_due_reason(self, client: AtrinikClient) -> str:
         """Why identify-all is due now, or "": ``urgent`` (an unknown wand
         or rod while recall is missing), ``cure`` (the cure's batch), else
@@ -15111,9 +15128,7 @@ class FarmCircuitTask(BotTask):
         # An unknown wand/rod may be the emergency recall capability which a
         # hands-off character otherwise cannot discover. Pay for one
         # immediate reveal while recall is still missing.
-        if (int(client.state.stats.get("level", 0) or 0) >= 18 and
-                not self._known_recall_spell(client) and
-                not self._owned_recall_device(client) and
+        if (self._recall_missing(client) and
                 any(item.item_type in (c.TYPE_ROD, c.TYPE_WAND)
                     for item in unknown)):
             return "urgent"
@@ -15153,8 +15168,7 @@ class FarmCircuitTask(BotTask):
 
     def _identify_routine_reason(self, client: AtrinikClient) -> str:
         """Why a routine identify-all is due (IDENTIFY_CADENCE_SECONDS and
-        the constants before it), or "": ``payoff``, ``batch``, ``weight``
-        (she carries STORE_WEIGHT of her limit with unknown gear),
+        the constants before it), or "": ``payoff``, ``batch``,
         ``ride-along``, ``cadence`` or ``wait``."""
         now = time.time()
         if self._valuables_worth_identifying(client):
@@ -15171,8 +15185,6 @@ class FarmCircuitTask(BotTask):
             _set_attr(client, "unknown_gear_since", now)
         if len(carried) + len(stored) >= self.MASS_IDENTIFY_BATCH_MINIMUM:
             return "batch"
-        if carried and self._unknown_gear_holds_her_down(client, carried):
-            return "weight"
         town = getattr(client, "town_trip_at", None)
         legs = {path for path, _ in self.legs}
         if (town is not None and now - town <= self.IDENTIFY_RIDE_ALONG_SECONDS and
@@ -15191,37 +15203,6 @@ class FarmCircuitTask(BotTask):
         if now - since >= self.IDENTIFY_WAIT_SECONDS:
             return "wait"
         return ""
-
-    def _unknown_gear_holds_her_down(self, client: AtrinikClient,
-                                     carried: list[Item]) -> bool:
-        """Whether the unknown gear she keeps for the smith (_keep_unknown:
-        it never goes home while she can pay him) is what keeps her at or
-        past STORE_WEIGHT: what she carries less what a storage trip or a
-        junk sale could shed now still reaches it, and would not without
-        the unknown gear. Weight such a trip can shed is theirs to shed
-        (_needs_apartment_storage, _needs_junk_sale); neither takes the
-        unknown gear (_storable_items keeps it for the smith), which goes
-        on its own trip or rides along one near the smith. Weight whose
-        trip is held back (storage waiting out its retry or her apartment
-        full, a sale waiting out its retry or holding only cure-funding
-        gems) is not sheddable: she would stay slowed for hours otherwise."""
-        limit = float(client.state.stats.get("weight_limit", 0) or 0)
-        if limit <= 0:
-            return False
-        sheddable: dict[int, Item] = {}
-        if (self.clock() >= self._storage_retry_at and
-                not getattr(client.state, "apartment_full", False)):
-            sheddable.update((item.tag, item) for item in self._storable_items(
-                client, keep_unknown=True))
-        junk = self._identified_junk(client)
-        if self._junk_sale_can_run(client, junk):
-            sheddable.update((item.tag, item) for item in junk)
-        kept = sum(item.weight * item.quantity for item in client.state.inventory
-                   if item.tag not in sheddable)
-        unknown = sum(item.weight * item.quantity for item in carried
-                      if item.tag not in sheddable)
-        return (kept / limit >= self.STORE_WEIGHT and
-                (kept - unknown) / limit < self.STORE_WEIGHT)
 
     def _ride_along_worth_it(self, client: AtrinikClient) -> bool:
         """Whether the unknown gear waiting rides along the town trip that
@@ -16150,7 +16131,9 @@ class FarmCircuitTask(BotTask):
                                        c.TYPE_LIGHT_APPLY) or
                     InventoryPolicy.key_named(item) or storage.key_ring(item) or
                     any(word in name for word in ("quest", "talisman")) or
-                    (unknown and keep_unknown)):
+                    (unknown and (keep_unknown or (
+                        item.item_type in (c.TYPE_WAND, c.TYPE_ROD) and
+                        self._recall_missing(client))))):
                 continue
             if (item.item_type in policy.equipment_types or
                     item.item_type == c.TYPE_CONTAINER):
@@ -17237,9 +17220,14 @@ class FarmCircuitTask(BotTask):
         to the shop, past the farm's own spacing of trips home
         (CURE_FUNDING_FARM_HOME_SECONDS). They ride along with any other
         junk, and sell at her next break home (cure_funding_farm_home)."""
-        junk = self._identified_junk(client)
-        if not self._junk_sale_can_run(client, junk):
+        if self.clock() < self._selling_retry_at:
             return False
+        junk = self._identified_junk(client)
+        if junk and cure_funding_farm(client):
+            funding = self._valuable_sale_tags(client)
+            if (all(item.tag in funding for item in junk) and
+                    len(junk) < self.STORE_BATCH):
+                return False
         # Past STORE_WEIGHT she walks slower (the server's encumbrance):
         # what she would sell goes, when it brings her back under the line
         # or sheds SALE_MIN_SHED of her limit. Weight she cannot sell (worn
@@ -17247,19 +17235,6 @@ class FarmCircuitTask(BotTask):
         return bool(junk) and (
             self._cure_shortfall(client) or len(junk) >= self.STORE_BATCH or
             self._sale_sheds_load(client, junk))
-
-    def _junk_sale_can_run(self, client: AtrinikClient, junk: list[Item]) -> bool:
-        """Whether a sale of ``junk`` is not held back: past its retry
-        (_selling_retry_at), and not only cure-funding gems short of
-        STORE_BATCH stacks (_needs_junk_sale)."""
-        if self.clock() < self._selling_retry_at:
-            return False
-        if junk and cure_funding_farm(client):
-            funding = self._valuable_sale_tags(client)
-            if (all(item.tag in funding for item in junk) and
-                    len(junk) < self.STORE_BATCH):
-                return False
-        return True
 
     # A weight-triggered sale sheds at least this share of her limit,
     # unless it brings her back under STORE_WEIGHT.
