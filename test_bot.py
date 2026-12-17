@@ -19375,13 +19375,13 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             "/shattered_islands/world_8_79", width=24, height=24)
         circuit = FarmCircuitTask(graph, [("/farm", "rat")])
         self.assertFalse(circuit._needs_mass_identification(client))
-        # An unknown ring waits for the batch, a trip or the cadence (owner
-        # decision, 2026-12-17) ...
+        # An unknown ring waits for the batch, a ride-along or the cadence
+        # (owner decision, 2026-12-17) ...
         client.state.place_item(Item(
             999, item_type=c.TYPE_RING, quality=255,
             name="unknown ring", weight=0.1), 7)
         self.assertFalse(circuit._needs_mass_identification(client))
-        # ... three hours after her last trip to town.
+        # ... three hours after her last identify-all (or first look).
         client.identify_cadence_from -= circuit.IDENTIFY_CADENCE_SECONDS
         self.assertTrue(circuit._needs_mass_identification(client))
         service = circuit._new_mass_identification(client)
