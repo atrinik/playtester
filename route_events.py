@@ -171,6 +171,12 @@ def departure(graph: Any, edge: Any) -> tuple[int, int]:
     node = getattr(graph, "nodes", {}).get(edge.source)
     if node is None:
         return edge.x, edge.y
+    # The clamped border square, or beside it for a diagonal crossing
+    # (WorldGraph.crossing_departures).
+    squares = getattr(graph, "crossing_departures", None)
+    squares = squares(edge.source, (edge.x, edge.y), allow_locked=True) if squares else ()
+    if squares:
+        return squares[0]
     return (max(0, min(node.width - 1, edge.x)), max(0, min(node.height - 1, edge.y)))
 
 
@@ -436,7 +442,11 @@ class RouteRecorder:
         task = transit.task
         graph = getattr(task, "graph", None)
         if transit.edge is not None:
-            goal = departure(graph, transit.edge)
+            # A seam's crossing square: local_path ends on the departure she
+            # walks to (the straight one, or beside it when that is a wall).
+            goal = (departure(graph, transit.edge)
+                    if getattr(transit.edge, "kind", "exit") != "tile"
+                    else (transit.edge.x, transit.edge.y))
         elif transit.map == getattr(task, "destination", None) and \
                 getattr(task, "destination_xy", None) is not None:
             goal = tuple(task.destination_xy)
