@@ -748,6 +748,24 @@ class BotMemory:
             rows = db.execute(query, params).fetchall()
         return [dict(zip(columns, row)) for row in rows]
 
+    def observations_from(self, character: str, source_keys: Iterable[str], *,
+                          timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Her stored observations of these sources (every text each sent),
+        oldest first; at most 500 keys are asked for."""
+        keys = sorted({str(key) for key in source_keys if key})[:500]
+        if not keys:
+            return []
+        columns = ("id", "first_at", "last_at", "seen", "map", "x", "y", "source_kind",
+                   "source_key", "source_name", "attribution", "authored", "text")
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                f"""SELECT {", ".join(columns)} FROM observations
+                    WHERE server = ? AND account = ? AND character = ?
+                      AND source_key IN ({", ".join("?" for _ in keys)})
+                    ORDER BY first_at, id""",
+                (self.server, self.account, character.casefold(), *keys)).fetchall()
+        return [dict(zip(columns, row)) for row in rows]
+
     def observation_counts(self, character: str, *,
                            timeout: float = 10.0) -> dict[str, int]:
         """Stored observations by source kind."""

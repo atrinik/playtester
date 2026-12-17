@@ -2,10 +2,11 @@
 
 Status: design proposal. Phases F1 (the observation ledger), F2 (fact
 parsers and tile facts), F3 (effective item stats), F4 (scoring gear by
-effective stats), F5 (the draft feedback queue), F6 (GitHub filing, automatic since 2026-12-11), F10 (fights by
+effective stats), F5 (the draft feedback queue), F6 (GitHub filing, automatic since 2026-12-11), F9's
+lock part (lock hint clarity, owner request 2026-12-17), F10 (fights by
 terrain) and W1 (watching the owner, recording only, behind a flag) are
 implemented; "F1 as built", "F2 as built", "F3 as built", "F4 as built", "F5 as built",
-"F6 as built", "F10 as built" and "W1 as built" in section 6 record where
+"F6 as built", "F9 as built", "F10 as built" and "W1 as built" in section 6 record where
 they differ from this text. Nothing else here is
 implemented, and nothing here changes behaviour until the phased pull
 requests at the end land.
@@ -1058,6 +1059,12 @@ Quests get the same treatment at the part level: a part whose journal text
 and dialogue gave her no fact that led to the place, item or NPC that
 completed it (as recorded by the quest executor) is `unexplained`.
 
+**Implemented for locks** (`lock_clarity.py`, owner request 2026-12-17):
+every verdict above except quest parts, with the fair-chance rule minus
+its NPC part (F13 does not exist yet) and `clear` without a confirming
+outcome (F7 does not exist yet). "F9 as built" in section 6 has the
+details and the gaps.
+
 ### 4.10 The feedback queue
 
 #### 4.10.1 Kinds
@@ -1341,7 +1348,8 @@ reported.
 From the above, the producers and the phase that ships each: "+N with no
 effect", the book experience formula and typos in lock and sign text,
 using a small dictionary of common slips such as "a the" (F5); "examine
-omits magic" (F11b); lock and quest-part clarity (F9); magic-blocking
+omits magic" (F11b); lock clarity (F9, built) and quest-part clarity
+(F9, not built); magic-blocking
 savebeds (F14); path-blocking NPCs (F15); balance evidence (F16).
 
 ### 4.12 Metrics and dashboard
@@ -2451,6 +2459,72 @@ clarity. *Depends on* F13 for the NPC part of the fair-chance rule.
 *Accept:* fixtures for 5.1 (`false-promise`), 5.2 (`no-source`), 5.3
 (`misleading`) and 5.4 (`clear`) produce those verdicts; default-text locks
 aggregate to one draft per region; rejected aggregates are not redrafted.
+
+*F9 as built* (lock part only: `lock_clarity.py`, `feedback_producers.lock_hint`,
+`client.note_lock_encounters`, `WorldGraph.key_sources` and
+`scripted_lock_ids`; owner request, 2026-12-17). Quest-part clarity is not
+built. Where the code differs from 4.9:
+
+- **Locks** are the locked squares of the world graph (`node.locks`) with
+  a key slaying or a checker's `name:` id; touching squares with the same
+  ids are one lock (the Underground City's double doors), named
+  `lock:/map:x,y` by its first square. Doors the graph does not model as
+  locked are not judged: 5.2's Aris bar door (`celestial_door_bar1`,
+  `slaying bar_key_aris`, no `locked` archetype) is one.
+- **Meeting a lock.** She meets a lock when a map update puts her within
+  one square of it and nothing she carries opens it (`unlocks.lock_matches`,
+  so an ambiguous key name opens nothing). F7's trials do not exist, so she
+  never bumps one on purpose; standing next to it is the strictest sighting
+  available, and a lock whose checker stops her before the door speaks (the
+  Key 1 doors) is met the same way. The UTC days she met each lock are kept
+  in her memory (`memory` kind `lock_encounters`, the newest 10 days a lock,
+  2,000 locks), written at most once a lock a day.
+- **Fair chance.** Met on 2 different UTC days, and an observation kept for
+  every authored sign and magic mouth with a message within 8 squares on
+  the lock's map (neighbouring tiled maps are not searched). She never
+  applies plain signs, and some magic mouths speak only on a trigger, so a
+  lock with such a source near stays unjudged: stricter than 4.9, on
+  purpose. **Gap:** the NPC part needs F13's dialogue sweep; until then no
+  dialogue is stored, so an NPC who names the key cannot count, and every
+  draft says so ("She does not read NPC dialogue yet ...").
+- **Verdicts** (`lock_clarity.verdict`), judged on a new day's meeting once
+  the rule holds. "Own" texts are her observations of authored sources on
+  or next to the lock (its door text, a magic mouth beside a force field);
+  facts come from facts.py. In order: a `unopenable` fact gives no draft;
+  `no_entry` gives `false-promise` when an own text asks for a key
+  (`key-name`, or `generic-lock` `special-key` or `unnamed-key`), else no
+  draft; a lock id no key, key archetype, artifact (quest rewards are
+  these), map script or interface (`*.py`, `*.xml` naming it) provides
+  gives `no-source` when an own text asks for a key, else no draft (staff
+  and vault doors); an own `lock-colour` that no opening key's name has
+  gives `misleading`; an own `key-name` or `key-holder` fact, or one from
+  anywhere (near signs, books) that matches this lock's key names or the
+  creature carrying its key, gives `clear`; a key or holder named near that
+  is not this lock's gives no draft (she might take it for this one); only
+  `generic-lock` sentences, or no text at all, give `generic`; anything
+  else (lore) gives `unexplained`. `clear` needs no confirming outcome yet
+  (F7), and only content truth decides whether a key exists, which one
+  matches, and the "What the content says" section.
+- **Drafts** (`atrinik/content`): `generic` and `false-promise` are one
+  `hint` draft a region (map header `region`; the map's folder without
+  one), subjects `region-generic:<region>` and
+  `region-false-promise:<region>`, each lock an item with its content
+  truth (`content_items`, merged like `items`), one occurrence a lock a
+  day. `unexplained` and `misleading` are one `hint` draft a lock, and
+  `no-source` one `bug` draft a lock (4.10.1's table), subject
+  `lock:/map:x,y`, one occurrence a day. Evidence: the days she stood next
+  to it, the own texts as excerpts, whether she saw no message at all, how
+  many near signs she read, and, marked "From the content maps, not
+  something she saw", the lock ids, the keys that open them and who
+  carries each where. A rejected aggregate stays rejected for its region
+  (4.10.2).
+- **Live examples** (owner, 2026-12-17): the Key 1 doors on
+  `underground_city_4_4_-1` (11,5)-(12,5) say nothing, so they are
+  `generic` items of the `underground_city_a` draft, naming Vlassa on
+  `underground_city_4_0`; the drow gate on `world_4_67_-1` (10,15) shows
+  only lore, so it is its own `unexplained` draft, naming the drow
+  annihilator on `underground_city_5_2_-1`. Both need two days' meetings
+  from when this ships; her history before has no meetings.
 
 **F10. `feat(combat)`: record fights by terrain.** Terrain features and
 `fight_positions`, the Terrain panel. No behaviour change.

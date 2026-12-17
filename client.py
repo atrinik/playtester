@@ -33,6 +33,7 @@ from .metrics import BotMetrics
 from . import facts as fact_parsers
 from . import feedback
 from . import feedback_producers
+from . import lock_clarity
 from .observations import AuthoredContent, Observation, ObservationRecorder, text_hash
 from . import post_mortem
 from .owner_watch import OwnerWatchRecorder, name_digest
@@ -433,6 +434,14 @@ class AtrinikClient:
         # The maps each strict errand was refused from, per UTC day,
         # errand and destination (note_strict_unroutable), newest last.
         self._strict_sources: dict[tuple[str, ...], list[str]] = {}
+        # Lock hint clarity (lock_clarity.py): the lock index of the world
+        # graph (built on first use), the days she met each lock (loaded
+        # with her memory), the (lock, day) pairs already counted in this
+        # process and the square last checked.
+        self._lock_index: tuple[Any, Any, lock_clarity.LockIndex] | None = None
+        self._lock_ledger: lock_clarity.EncounterLedger | None = None
+        self._lock_met: set[tuple[str, str]] = set()
+        self._lock_square: tuple[str, int, int] | None = None
         self.feedback_private_names: set[str] = set()
         # Chat senders her memory keeps, read once a login and extended by
         # each new sender (_log_chat); None until first needed.
@@ -517,6 +526,8 @@ class AtrinikClient:
         self._load_tile_facts(character)
         self._feedback_senders = None
         self._feedback_sweep(character)
+        self._lock_ledger = None
+        self._lock_met.clear()
         # The life boundary in this (possibly reloaded) ledger: the previous
         # report's mark, found by value, or, in a fresh process with no mark,
         # the restored ledger's last death.
@@ -2784,6 +2795,91 @@ class AtrinikClient:
         if found is not None:
             self._note_feedback([found], str(count))
 
+    def _observe_square(self) -> None:
+        """What a map update tells her ledgers about her square: the
+        observation recorder's position, and the locks she stands next to."""
+        self._observe(lambda recorder: recorder.note_position(self.state))
+        self.note_lock_encounters()
+
+    def lock_index(self) -> "lock_clarity.LockIndex | None":
+        """The locks of her world graph (lock_clarity.LockIndex), built once
+        for the graph and authored-text index she has; None without a graph."""
+        graph = getattr(self, "world_graph", None)
+        if graph is None:
+            return None
+        content = self.authored_content
+        cached = self._lock_index
+        if cached is None or cached[0] is not graph or cached[1] is not content:
+            self._lock_index = cached = (graph, content,
+                                         lock_clarity.LockIndex.build(graph, content))
+        return cached[2]
+
+    def note_lock_encounters(self) -> None:
+        """Count a day she stands next to a lock without a key that opens it
+        (lock_clarity.py, docs/LEARNING_AND_FEEDBACK.md 4.9); once the
+        fair-chance rule holds, each new day's meeting judges the lock's
+        hints and notes a draft when they fail her. One write a lock a day
+        at most; never fails play."""
+        character = getattr(self, "_memory_character", "")
+        if not character or character != self.state.player_name:
+            return
+        m = self.state.map
+        square = (m.path, m.world_x, m.world_y)
+        if square == self._lock_square:
+            return
+        self._lock_square = square
+        try:
+            index = self.lock_index()
+            sites = index.met(*square) if index is not None else []
+            if not sites:
+                return
+            from .unlocks import carried_objects
+            carried = carried_objects(self.state)
+            day = lock_clarity.utc_day(time.time())
+            for site in sites:
+                if (site.subject, day) in self._lock_met or index.opens(site, carried):
+                    continue
+                self._lock_encounter(character, site, day)
+        except Exception:
+            log.exception("lock clarity failed")
+
+    def _lock_encounter(self, character: str, site: "lock_clarity.LockSite",
+                        day: str) -> None:
+        memory = self._memory_store()
+        if self._lock_ledger is None:
+            self._lock_ledger = lock_clarity.EncounterLedger(memory.load(
+                character, lock_clarity.LEDGER_KIND, {}, max_bytes=1_000_000))
+        ledger = self._lock_ledger
+        if ledger.add(site.subject, day):
+            try:
+                memory.save(character, lock_clarity.LEDGER_KIND, ledger.value(),
+                            timeout=FEEDBACK_READ_TIMEOUT)
+            except sqlite3.Error as error:
+                log.warning("lock encounter not kept: %s", error)
+                return
+        self._lock_met.add((site.subject, day))
+        if len(self._lock_met) > 10_000:
+            self._lock_met.clear()
+        days = ledger.get(site.subject)
+        if len(days) < lock_clarity.FAIR_DAYS:
+            return
+        rows = memory.observations_from(character, (*site.own_keys, *site.near_keys),
+                                        timeout=FEEDBACK_READ_TIMEOUT)
+        known = [row for kind in ("key-name", "key-holder")
+                 for row in memory.facts(character, kind=kind, limit=1000,
+                                         timeout=FEEDBACK_READ_TIMEOUT)]
+        content = self.authored_content
+        found = lock_clarity.verdict(site, days=days, rows=rows, facts=known,
+                                     names=content.names if content is not None else None)
+        if found is None:
+            return
+        others = self._feedback_other_names()
+        finding = feedback_producers.lock_hint(
+            site, found, days=days, names=others, stats=self.state.stats,
+            players_present=self._players_present())
+        if finding is not None:
+            self._note_feedback([finding], others=others)
+
     def _players_present(self) -> int:
         try:
             return len(self.observations.players_in_view(self.state))
@@ -3711,7 +3807,7 @@ class AtrinikClient:
         owner_watch_capture(self, m)
         self._note_position(m)
         self._observe_map_change(old_path, m)
-        self._observe(lambda recorder: recorder.note_position(self.state))
+        self._observe_square()
         # Movement arrives in map packets, between stats packets and polls.
         self.progress_watch.observe(self.state)
         self.state.food_watch.observe(self.state)

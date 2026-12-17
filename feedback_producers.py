@@ -34,6 +34,7 @@ Friction producers (owner request, 2026-12-07) report her own trouble to
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import time
 from pathlib import Path
@@ -43,6 +44,7 @@ from . import constants as c
 from . import feedback
 from .feedback import Finding, excerpt, name, prose, utc_day
 from .observations import MARKUP
+from .requirements import NAME_LOCK_PREFIX
 
 # The locked inputs and this build, for each draft's "Where".
 _VERSIONS: dict[str, str] | None = None
@@ -447,3 +449,174 @@ def heal_unanswered(heal: str, count: int, *, stats: dict[str, Any],
         },
         labels=("bug",), issue_type="Bug", occurrence=f"{day}",
     )
+
+
+# Lock hint clarity (4.9, F9): lock_clarity.py decides the verdict; these
+# are its drafts. All go to atrinik/content.
+LOCK_GENERIC_PREFIX = "region-generic:"
+LOCK_FALSE_PROMISE_PREFIX = "region-false-promise:"
+LOCK_CLAIMS = {
+    "generic": "its locks show only the default lock text or none, and nothing "
+               "names the key that opens them or who holds it",
+    "false-promise": "its locks ask for a key, but no key opens them",
+    "unexplained": "its texts never name the key that opens it or who holds it",
+    "no-source": "its text asks for a key that nothing in the content provides",
+    "misleading": "its text names a colour that the key opening it does not have",
+}
+LOCK_DIALOGUE_GAP = ("She does not read NPC dialogue yet, so an NPC who names "
+                     "the key is not counted here.")
+_CONTENT_NOTE = "From the content maps, not something she saw: "
+
+
+def _squares(site: Any) -> str:
+    shown = [f"({x},{y})" for x, y in site.squares]
+    return shown[0] if len(shown) == 1 else ", ".join(shown[:-1]) + " and " + shown[-1]
+
+
+def _lock_label(site: Any) -> str:
+    return site.label or "lock"
+
+
+def lock_content(site: Any) -> list[Any]:
+    """What the content says about a lock's key (content truth, marked)."""
+    parts: list[Any] = [_CONTENT_NOTE]
+    for index, lock_id in enumerate(site.lock_ids):
+        if index:
+            parts.append("; ")
+        parts.extend(("lock id ", name(lock_id)))
+        if lock_id == "no_entry":
+            parts.append(", which no key opens")
+            continue
+        if lock_id.startswith(NAME_LOCK_PREFIX):
+            parts.extend((": it opens for whoever carries an object named ",
+                          name(lock_id[len(NAME_LOCK_PREFIX):])))
+            continue
+        names = site.key_names.get(lock_id, ())
+        sources = site.sources.get(lock_id, ())
+        if not site.provided(lock_id):
+            parts.append(": no map, archetype, artifact, quest reward, script or "
+                         "interface provides it")
+            continue
+        shown = sorted({source.name for source in sources if source.name}) or list(names)
+        if shown:
+            parts.append(", opened by ")
+            for position, key in enumerate(shown[:3]):
+                parts.extend((", " if position else "", name(key)))
+        for source in sources[:3]:
+            where = public_map(source.map)
+            if where is None:
+                continue
+            if source.holder:
+                parts.extend((", carried by ", name(source.holder), " on ", name(where),
+                              f" ({source.x},{source.y})"))
+            else:
+                parts.extend((", lying on ", name(where), f" ({source.x},{source.y})"))
+        if names and not sources:
+            parts.append(", a key archetype or artifact (a quest reward or gift)")
+        if lock_id in site.scripted and not sources and not names:
+            parts.append(": a map script or interface names it")
+    parts.append(".")
+    return prose(*parts)
+
+
+def lock_hint(site: Any, found: Any, *, days: Sequence[str], names: Collection[str] = (),
+              stats: dict[str, Any] | None = None, players_present: int = 0
+              ) -> Finding | None:
+    """The draft for one lock's verdict (lock_clarity.verdict), or None for
+    a verdict that is no feedback. ``generic`` and ``false-promise`` are
+    occurrences of one draft a region; the rest one draft a lock."""
+    kind = getattr(found, "kind", "")
+    where = public_map(site.map)
+    if where is None or not days or kind not in LOCK_CLAIMS:
+        return None
+    label, squares = _lock_label(site), _squares(site)
+    day = sorted(days)[-1]
+    texts = [str(row.get("text") or "") for row in found.own_rows]
+    lines = excerpt(texts, names)
+    saw = "no message at all" if not found.own_rows else (
+        "only the default lock text" if kind in ("generic", "false-promise") else "")
+    tried = [prose(f"{met}: stood next to the {label} at ", name(where),
+                   f" {squares} without a key that opens it.") for met in sorted(days)]
+    notes = []
+    if not found.own_rows:
+        notes.append(prose("She saw no message at all at the lock."))
+    if site.near_keys:
+        notes.append(prose(f"She had read every sign and magic mouth within "
+                           f"8 squares ({len(site.near_keys)})."))
+    notes.append(prose(LOCK_DIALOGUE_GAP))
+    common = {
+        "versions": versions(),
+        "state": state_parts(stats or {}),
+        "players_present": players_present,
+    }
+    if kind in ("generic", "false-promise"):
+        region = site.region or posixpath.dirname(where)
+        prefix = LOCK_GENERIC_PREFIX if kind == "generic" else LOCK_FALSE_PROMISE_PREFIX
+        item = {"key": site.subject,
+                "text": prose(name(where), f" {squares}, {label}: {saw}; met on "
+                              f"{len(set(days))} days, last {day}.")}
+        if kind == "generic":
+            what = prose(
+                "Locked doors, gates and fields in the region ", name(region),
+                " show only the default lock text (“You need a special key ...”, "
+                "“The ... is locked.”) or no message at all. She met each one on "
+                "two days or more without its key, read every sign and magic mouth "
+                "near it, and nothing she read named the key that opens it or who "
+                "holds it. A key exists for each (below).")
+            expected = prose("A text at each lock, or near it, that names the key or "
+                             "who holds it; or none for doors that are meant to stay shut.")
+            title = f"Locks in the {region} region never say which key opens them"
+        else:
+            what = prose(
+                "Locks in the region ", name(region), " ask her to find a key, but "
+                "their lock id is ", name("no_entry"), ", which no key opens.")
+            expected = prose("A text that does not promise a key, such as one that "
+                             "says the way is shut.")
+            title = f"Locks in the {region} region ask for a key that no key opens"
+        return Finding(
+            kind="hint", repo="atrinik/content", subject=prefix + region,
+            claim=LOCK_CLAIMS[kind], title=title,
+            evidence={"what": what,
+                      "where": prose("Region ", name(region), "; each lock is listed "
+                                     "under What she saw."),
+                      "tried": [prose(f"{day}: stood next to the {label} at ", name(where),
+                                      f" {squares} without a key that opens it.")],
+                      "items": [item],
+                      "content_items": [{"key": site.subject, "text": prose(
+                          "At ", name(where), f" {squares}: ", *lock_content(site))}],
+                      "notes": [prose(LOCK_DIALOGUE_GAP)],
+                      "expected": expected, **common},
+            labels=("maps",), issue_type="Task", occurrence=f"{site.subject}|{day}")
+    if kind == "unexplained":
+        what = prose(
+            f"She met the {label} on {len(set(days))} days without a key that opens "
+            "it. What she read at it, and every sign and magic mouth near it, never "
+            "says which key opens it or who holds it.")
+        expected = prose("A text at the lock, or near it, that names the key or who "
+                         "holds it.")
+        title = f"Nothing says which key opens the {label} at {where} {squares}"
+    elif kind == "no-source":
+        what = prose(
+            f"The {label}'s text asks her to find a key, but nothing in the content "
+            "provides one: no map-placed key, key archetype or artifact (quest "
+            "rewards included), and no map script or interface names its lock id. "
+            "No player can open it.")
+        expected = prose("A key that opens it, or a text that does not ask for one.")
+        title = f"The {label} at {where} {squares} asks for a key that does not exist"
+    else:
+        keys = sorted(site.all_key_names())
+        what = prose(f"The text at the {label} says ", name(found.colour),
+                     ", but the key that opens it is ",
+                     *[part for index, key in enumerate(keys[:3])
+                       for part in ((" or " if index else ""), name(key))], ".")
+        expected = prose("A hint, and a lock, of the colour of the key that opens it.")
+        title = f"The {label} at {where} {squares} names the wrong key colour"
+    bug = kind == "no-source"
+    return Finding(
+        kind="bug" if bug else "hint", repo="atrinik/content", subject=site.subject,
+        claim=LOCK_CLAIMS[kind], title=title,
+        evidence={"what": what, "where": prose("Map ", name(where), f" {squares}."),
+                  "tried": tried, "excerpts": lines, "notes": notes,
+                  "expected": expected, "content": [lock_content(site)], **common},
+        labels=("bug", "maps") if bug else ("maps",), issue_type="Bug" if bug else "Task",
+        occurrence=day)

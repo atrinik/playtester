@@ -40,6 +40,7 @@ except ModuleNotFoundError:
 
 from . import constants as c
 from . import dialogue_edges
+from . import lock_clarity
 from . import requirements as req
 from . import route_blocks
 from . import route_costs
@@ -367,6 +368,35 @@ def _coord(node: dict, parent: dict | None, name: str) -> int:
     return int(value or 0)
 
 
+def _placed_at(obj: dict, parent_of: dict[int, dict | None]) -> tuple[int, int]:
+    """The square of an object: its own, or its nearest ancestor's (an
+    object in a creature's inventory stands where the creature does)."""
+    point: list[int | None] = [None, None]
+    node: dict | None = obj
+    while node is not None and None in point:
+        for index, axis in enumerate(("x", "y")):
+            if point[index] is None and one(node["attrs"], axis) is not None:
+                point[index] = int(one(node["attrs"], axis) or 0)
+        node = parent_of.get(id(node))
+    return int(point[0] or 0), int(point[1] or 0)
+
+
+def _key_holder(parent: dict | None, parent_of: dict[int, dict | None],
+                archetypes: dict[str, dict]) -> str:
+    """The authored name of the creature carrying a map-placed key (its
+    nearest monster ancestor, through quest containers), or "" for a key
+    lying on the map or in a container."""
+    while parent is not None:
+        base = archetypes.get(parent["arch"], {}).get("attrs", {})
+        attrs = parent["attrs"]
+        if (one(attrs, "type", base.get("type")) == "83" or
+                one(attrs, "monster", base.get("monster")) == "1"):
+            return str(one(attrs, "name", base.get("name")) or
+                       parent["arch"].replace("_", " "))
+        parent = parent_of.get(id(parent))
+    return ""
+
+
 def _clear_components(graph) -> None:
     """Drop a graph's cached components, and their access-set order."""
     graph._component_cache.clear()
@@ -567,6 +597,11 @@ class WorldGraph:
         # The authored name of each savebed, such as "hammock to reality".
         self.savebed_names: dict[tuple[str, int, int], str] = {}
         self.access_item_names: dict[str, set[str]] = defaultdict(set)
+        # Content truth for hint clarity (lock_clarity.py): where each
+        # gating lock id's map-placed key lies and who carries it, and the
+        # lock ids a map script or interface names (a possible provider).
+        self.key_sources: dict[str, list[lock_clarity.KeySource]] = defaultdict(list)
+        self.scripted_lock_ids: frozenset[str] = frozenset()
         self.monster_levels: dict[str, int] = {}
         # Archetype-level passive identities remain valid when the protocol
         # viewport shows a creature across a tiled-map seam. The object then
@@ -734,6 +769,7 @@ class WorldGraph:
             self._add_declared_tiles(node, header_attrs)
             self._add_coordinate_tiles(node)
             objects = list(flatten(parsed["objects"]))
+            parent_of = {id(child): holder for child, holder in objects}
             conditional_access: dict[tuple[int, int], str] = {}
             for hint, hint_parent in objects:
                 hint_attrs = hint["attrs"]
@@ -970,6 +1006,9 @@ class WorldGraph:
                     # the server's key_match(); a key ring container with
                     # slaying "locked" is not a key.
                     self.access_item_names[lock_id].add(name.casefold())
+                    self.key_sources[lock_id].append(lock_clarity.KeySource(
+                        source, *_placed_at(obj, parent_of),
+                        _key_holder(parent, parent_of, archetypes), name))
                 if name:
                     point = Waypoint(source, x, y, name, obj["arch"])
                     self.landmarks.append(point)
@@ -1233,6 +1272,10 @@ class WorldGraph:
         for lock_id in [lock_id for lock_id in self.access_item_names
                         if lock_id not in gated]:
             del self.access_item_names[lock_id]
+        for lock_id in [lock_id for lock_id in self.key_sources
+                        if lock_id not in gated]:
+            del self.key_sources[lock_id]
+        self.scripted_lock_ids = lock_clarity.scripted_lock_ids(gated, self.map_root)
         dialogue_edges.compile_graph(
             self, npc_interfaces, quest_gates,
             lambda source, destination, x, y, dx, dy, npc: MapEdge(
