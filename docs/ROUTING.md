@@ -1690,7 +1690,11 @@ category as the quarantines and `kit_hazard` filters that
   the playtester side, never fed to the analyzer; it changes only the
   order among spots `analyzer_farm_choice` already allows. The farm
   score's shadow (`route_costs.spot_rate`) takes the calibrated rate for
-  the xp objective as `r`, so it ranks and scores the same numbers.
+  the xp objective as `r` once a calibration factor exists (without one
+  it keeps the analyzer's rate for every spot), so it ranks and scores the
+  same numbers. At a new level band, a spot measured only at an earlier
+  band carries in effect the rate measured there (its earlier ratio times
+  the current prediction), not rescaled for her new level.
 - Savebed selection ranks beds by route cost, not tiles. The ship then counts
   for a Brynknot bed serving Asteria spots.
 - `_observe_farm_death` already blames the destination for a transit death

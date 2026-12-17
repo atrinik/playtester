@@ -28314,6 +28314,15 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
                           for spot in calibrated_xp_ranking(client.state, ranked)],
                          [("A", "measured"), ("B", "unscaled"), ("C", "unscaled"),
                           ("D", "unscaled")])
+        # Without a factor, the route shadow and the comparable-spot rule
+        # read the analyzer's rate for every spot, A's measured one too.
+        from . import route_costs
+        from .navigation import _farm_measure
+        unscaled = calibrated_xp_ranking(client.state, ranked)
+        self.assertEqual([route_costs.spot_rate(spot, "xp") for spot in unscaled],
+                         [3_000_000.0, 2_000_000.0, 1_000_000.0, 800_000.0])
+        self.assertEqual([_farm_measure("xp", spot) for spot in unscaled],
+                         [3_000_000.0, 2_000_000.0, 1_000_000.0, 800_000.0])
 
     def test_measured_yield_orders_the_xp_ranking_only_after_an_hour(self):
         from .navigation import _analyzer_farm_choice, seam_ranking

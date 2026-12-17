@@ -10032,11 +10032,11 @@ def seam_ranking(client: AtrinikClient, graph: "WorldGraph",
     return ranked
 
 
-# Measured farm yield (COMBAT.md, "Measured farm yield"). The analyzer
-# credits every kill's XP to the one skill level it is passed and models
-# no walking, resting or errands; live, on 2026-12-17, at level 60 it
-# expected 1.5 to 1.7M XP/h from the Underground City circuits where she
-# made 80k to 220k. Her own XP on a spot (FarmCircuitTask.
+# Measured farm yield (COMBAT.md, "Measured farm yield"). The analyzer's
+# XP per kill is right, but its kill rate assumes no travel, rests,
+# recalls or quarantines; live, on 2026-12-17, at level 60 it expected
+# 1.5 to 1.7M XP/h from the Underground City circuits where she made 80k
+# to 220k. Her own XP on a spot (FarmCircuitTask.
 # _observe_underperforming_spot) is kept per level band of
 # MEASURED_YIELD_LEVEL_BAND character levels. A record counts once it
 # holds MEASURED_YIELD_MIN_SECONDS and is plausible (at most
@@ -10407,9 +10407,12 @@ FARM_HOME_FIRST_HOPS = 3
 
 
 def _farm_measure(objective: str, spot: dict) -> float | None:
-    # The xp ranking's calibrated rate, once she has measured yield
-    # (calibrated_xp_ranking), else the analyzer's own measure.
-    value = (spot.get("xp_hour_calibrated") if objective == "xp" else None)
+    # The xp ranking's calibrated rate, once it has a calibration factor
+    # (calibrated_xp_ranking), else the analyzer's own measure: without a
+    # factor, real and unscaled rates never compare.
+    value = (spot.get("xp_hour_calibrated")
+             if objective == "xp" and spot.get("xp_calibration_factor") is not None
+             else None)
     if value is None:
         value = spot.get(FARM_OBJECTIVE_MEASURES.get(objective, ""))
     if (isinstance(value, (int, float)) and not isinstance(value, bool) and

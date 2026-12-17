@@ -527,9 +527,12 @@ class FarmScore:
 
 def spot_rate(spot: dict, objective: str) -> float:
     """The analyzer's predicted rate for ``objective``, clamped at 0; for
-    xp, her calibrated rate when the ranking carries one
-    (navigation.calibrated_xp_ranking)."""
-    value = spot.get("xp_hour_calibrated") if objective == "xp" else None
+    xp, her calibrated rate when the ranking has a calibration factor
+    (navigation.calibrated_xp_ranking); without one a measured spot's
+    real rate would be scored against the others' unscaled ratings."""
+    value = (spot.get("xp_hour_calibrated")
+             if objective == "xp" and spot.get("xp_calibration_factor") is not None
+             else None)
     if value is None:
         value = spot.get(OBJECTIVE_RATES.get(objective, "score"))
     try:

@@ -3140,15 +3140,20 @@ objective differs from the chosen one, this fallback included.
 
 Live, on 2026-12-17, at level 60 (Wizardry 50 AoE caster, slash weapons
 45), the analyzer expected about 1.5 to 1.7M XP/h from the Underground City
-level-1 circuits (40 to 50k XP a kill, about 35 kills an hour); she made
-80k to 220k XP/h (580k at level 59), about 17 to 20k XP on a full kill and
-15 to 48 kills an hour. The analyzer credits every kill's XP to the one
-skill level it is passed, while the server splits it between the skills
-that damaged the monster by their damage share (`attack.c`), and it models
-no walking, resting or errands. So the xp ranking ordered spots by
-inflated, uncalibrated numbers. The playtester calibrates its ranking
-with what she measured; the analyzer's rating itself is fixed separately
-in `atrinik/tools`.
+level-1 circuits; she made 80k to 220k XP/h (580k at level 59). A
+monster-mix investigation the same day found the analyzer's XP per kill
+right for her maps: orcs of level 36 to 40 pay about 9 to 11k a kill,
+exactly what the server pays, and single-skill awards dominate. The gap
+is the kill rate, about 87 to 90 kills an hour assumed against about 21
+real ones once travel, rests, recalls and quarantines count, and about
+40% of her kills paying no XP on the approach (the overworld ogres, the
+entrance orcs of level 30 to 35). So the xp ranking ordered spots by
+inflated, uncalibrated rates. The playtester calibrates its ranking with
+what she measured; the analyzer's rating itself is fixed separately in
+`atrinik/tools`. Her measured rate captures her real kill rate and rests
+on the spot's maps; the walks to and between them, with their zero-XP
+approach kills, are outside it (below), so it still reads somewhat high
+for a spot with a long approach.
 
 - **Measured.** The live-XP window of the underperforming check
   (`FarmCircuitTask._observe_underperforming_spot`) also adds each
@@ -3185,7 +3190,9 @@ in `atrinik/tools`.
   factor. Spots with their own rate are merged into the scaled ones, which
   keep the analyzer's order. The comparable-spot rule (nearest first among
   spots measuring at least 80% of the tier's first) and the route shadow's
-  farm score (`route_costs.spot_rate`) read the calibrated rate too.
+  farm score (`route_costs.spot_rate`) read the calibrated rate too, but
+  only when a factor exists: without one, measured rates and the
+  analyzer's unscaled ones are never compared.
   Without a factor (fewer than three measured spots at any band) the
   order is the analyzer's: one or two real rates against inflated ones
   would not compare fairly. Without any record it is the analyzer's
@@ -3204,8 +3211,11 @@ in `atrinik/tools`.
   "earlier", "scaled" or "unscaled"). Every number is finite.
 
 Accepted limits: until three spots are measured for an hour the order is
-the analyzer's. An earlier band's ratios are taken against the analyzer's
-current `xp_hour`, which a new level re-rates. Spots she never farms are
+the analyzer's. An earlier band's per-spot rate is an approximation: its
+ratio divides the old measurement by the analyzer's current `xp_hour`, so
+times that `xp_hour` it is in effect the rate she measured at the earlier
+band, not rescaled for her new level (the band's factor, for unmeasured
+spots, is computed the same way). Spots she never farms are
 only scaled, so a spot the analyzer over-rates less than the median still
 looks worse than it is. The `balanced` objective's score mixes XP and
 money inside the analyzer and is not calibrated.
