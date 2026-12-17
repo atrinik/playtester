@@ -206,7 +206,8 @@ for routing: `client.state.quests` (parsed by `quests.parse_quest_book`,
 `quests.py:143-182`) drives quest executors, not edges. Nothing remembers a
 route that worked. The ship key has a dedicated acquisition task,
 `MorgeeanShipKeyTask` (`navigation.py:3848-3920`), queued from level 8 when
-she lacks it (`navigation.py:6402-6406`).
+she lacks it (`navigation.py:6402-6406`). Keys that monsters carry are fetched by a key
+hunt (4.12).
 
 ### 1.4 Ships and NPC transport
 
@@ -1907,6 +1908,101 @@ alternate between routes about as good as the best (`route_variety.py`).
   wait at most 0.25 s, as the tick's other records do.
   These are decision records (the decision list and `actions_total`), not
   the observation ledger, which keeps only her authored readings.
+
+### 4.12 Key hunts (2026-12-17)
+
+Some keys are not quest rewards: a monster carries them, and killing it
+gives the key. Sera (level 60) farmed the Underground City's first level,
+and nearly every map of its second level (`underground_city_*_-1`) is
+reachable from her savebed only with `underground_city_key1`. That key is
+the quest item of a `quest_container` of sub_type 3
+(`QUEST_TYPE_ITEM_DROP`) inside Vlassa, a level-40 skeleton mage on
+`underground_city_4_0` (18,3). When Vlassa dies the server copies it into
+the killer's inventory unless she already carries one
+(`quest_check_item_drop`; only an item flagged `one_drop` is limited to
+once per character, and this key is not). Nothing went to get it, so the
+farm choice only ever found no route there.
+
+- **Carriers.** `WorldGraph.build` records `key_carriers`: lock id to
+  `KeyCarrier` (map, spawn square, monster name, authored level, key name)
+  (`_monster_key_carriers`). Only one kind of carrier counts: a hostile
+  monster with a sub_type 3 quest container in its inventory whose quest
+  item (the first object of its inventory that is not a `sys_object`: the
+  last in file order for a monster placed on the map, as the loader
+  inserts each at the head, and the first for a spawn point's monster,
+  whose inventory the spawn copies, head first, again) is a KEY (type 21,
+  with a slaying and a name). A key in the monster's own inventory is
+  usually `startequip` or `no_drop`, or on a `startequip` monster, and is
+  destroyed with it (the King Rhun vault lords Relurgh and Chrordir); a
+  key in a quest container of another sub_type needs a quest under way.
+  An authored peaceful monster (`_authored_peaceful`, the rule the graph
+  uses for peaceful identities: unaggressive, or an NPC that is friendly,
+  `no_attack`, invulnerable or of a faction other than "monsters") is
+  never a carrier. Only lock ids that gate a tile are kept, and only
+  carriers whose key name is an alias of that lock
+  (`access_item_names`), so the key shows in her access. A rerolled level
+  counts as unknown (0). On content v1.14.0 the carriers are:
+
+  | Lock | Carrier (level) | Map |
+  | --- | --- | --- |
+  | `asteria_dungeon_key2` | stair guardian golem (30) | `world_6_44_-1` |
+  | `asteria_dungeon_key3` | Orgloroth, the Key Guardian (35) | `world_6_43_-2` |
+  | `brynknot_sewers2` | green jelly (rerolled) | `world_1_70_-3` |
+  | `drow_daorosio_portal` | Daorosio the sorcerer (78) | `underground_city_0_1_-2` |
+  | `forgotten_tunnels_kobold_key` | kobold clan chief (rerolled) | `world_3_81_-1` |
+  | `king_rhun_vault` | stone giant king Rhun (30) | `old_outpost_a_0203` |
+  | `underground_city_key1` | Vlassa (40) | `underground_city_4_0` |
+  | `underground_city_key_drow` | drow annihilator (56) | `underground_city_5_2_-1` |
+  | `zechna_temple_key1` | demilich master researcher (58) | `zechna_temple_0_1` |
+  | `zechna_temple_key2` | skeleton mage master (79) | `zechna_temple_0_0_-1` |
+  | `zechna_temple_key3` | dread gazer master (101) | `zechna_temple_1_1_-3` |
+  | `zechna_temple_key4` | raas master (105) | `zechna_temple_1_1_-3` |
+  | `zechna_temple_key5` | lom lobon master (104) | `zechna_temple_1_0_-3` |
+
+  Bordok (Underground City Key 2) is unaggressive, and Warden Argoth
+  (Asteria Dungeon Key 1) is of the `asteria_guards` faction: neither is
+  hunted.
+- **Decision.** `key_hunt_verdict` is pure apart from the reach searches.
+  A hunt is due when a spot the farm choice could pick (from the effective
+  and chosen objectives' rankings after seam exposure, as the choice reads
+  them first; never an `encounter_deadly` spot, which it never farms)
+  cannot be reached from her savebed (`route_death_origin`) with her
+  access, but can with exactly one more lock, and a carrier of that lock
+  qualifies: she lacks the lock; no hunt for it failed in the last 6
+  hours, or started or was dropped in the last hour (`key-hunt-failed`,
+  `key-hunt-start`, `key-hunt-dropped`, from her persisted decision ledger,
+  or the client's in-memory note); its level is known and at least
+  `KEY_HUNT_LEVEL_GAP` (10, `NavigateThenTask.OUTCLASSED_LEVEL_GAP`) under
+  hers; its key name opens that lock alone (an ambiguous name never shows
+  in her access); and its map is reachable now, not quarantined, not
+  behind a route death and not all out of her league. Spots go in rank
+  order, each lock's carriers by level. Every reach search goes through
+  `_reachable_from` (1.12): cached, rate limited, one at a time on the
+  planner worker. It needs one search for her access and one per
+  candidate lock, and answers `PLANNING` until they have run. Whether she
+  then farms the opened spot stays with the farm choice and its encounter
+  verdict.
+- **Errand.** The farm circuit asks at most every 10 minutes (every 2 s
+  while undecided), only when analyzer driven, after its other optional
+  trips, and never while held, on the cure-funding farm or mid-fight. A due
+  hunt becomes `_key_hunt`, a `KeyHuntTask`: a `NavigateThenTask` to the
+  carrier's map with an errand's route budget (not a farm's), fighting
+  the carrier by name with the circuit's own farm (`_farm_trip`: build,
+  spawn plan, margins). It completes once the lock is in her access. It
+  fails on a death after it started, when its walk fails, when its fight
+  ends without the key, or after 15 minutes without the key: the walk from
+  a nearby farm plus a respawn wait, well under autoplay's 20-minute stall
+  watch, which would quarantine the carrier's map. At the cap a fight or
+  loot under way is finished first, for at most 3 minutes more. A failure
+  backs that lock off for 6 hours. Its end clears her actions and combat.
+  It is a maintenance trip (`SERVICE_ATTRIBUTES`), dropped at a handover
+  like other discretionary trips (`key-hunt-dropped`); a hunt lost with its
+  circuit or a restart waits an hour from its start. A death or emergency
+  recall on the hunt, or the first one after it (before her farm walk is
+  on its leg again), is never the farm spot's (`_observe_farm_death`);
+  any later one counts as on any approach, route deaths included. Decisions:
+  `key-hunt-start`, `key-hunt-done`, `key-hunt-failed`,
+  `key-hunt-dropped`.
 
 ## 5. Phased plan
 
