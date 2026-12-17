@@ -298,6 +298,11 @@ TYPE_LIGHT_APPLY = 74
 TYPE_MONSTER = 80
 TYPE_LIGHT_REFILL = 82
 TYPE_SPELLBOOK = 85
+# A quest container (server define.h QUEST_CONTAINER); sub_type 3 is
+# QUEST_TYPE_ITEM_DROP: a one-drop item, such as a key, given once per
+# character when the monster carrying it dies.
+TYPE_QUEST_CONTAINER = 120
+QUEST_TYPE_ITEM_DROP = 3
 TYPE_CLOAK = 87
 TYPE_BOOTS = 99
 TYPE_GLOVES = 100
