@@ -206,7 +206,8 @@ for routing: `client.state.quests` (parsed by `quests.parse_quest_book`,
 `quests.py:143-182`) drives quest executors, not edges. Nothing remembers a
 route that worked. The ship key has a dedicated acquisition task,
 `MorgeeanShipKeyTask` (`navigation.py:3848-3920`), queued from level 8 when
-she lacks it (`navigation.py:6402-6406`).
+she lacks it (`navigation.py:6402-6406`). Keys that monsters carry are fetched by a key
+hunt (4.12).
 
 ### 1.4 Ships and NPC transport
 
@@ -1895,6 +1896,58 @@ alternate between routes about as good as the best (`route_variety.py`).
   wait at most 0.25 s, as the tick's other records do.
   These are decision records (the decision list and `actions_total`), not
   the observation ledger, which keeps only her authored readings.
+
+### 4.12 Key hunts (2026-12-17)
+
+Some keys are not quest rewards: a monster carries them, and killing it
+gives the key. Sera (level 60) farmed the Underground City's first level,
+and nearly every map of its second level (`underground_city_*_-1`) is
+reachable from her savebed only with `underground_city_key1`. That key is a
+one-drop `quest_container` (sub_type 3, `QUEST_TYPE_ITEM_DROP`) inside
+Vlassa, a level-40 skeleton mage on `underground_city_4_0` (18,3); the
+server puts it straight into the killer's inventory once per character.
+Nothing went to get it, so the farm choice only ever found no route there.
+
+- **Carriers.** `WorldGraph.build` records `key_carriers`: lock id to
+  `KeyCarrier` (map, spawn square, monster name, authored level, key name,
+  and whether the key is in a one-drop quest container), for every KEY
+  object (type 21, with a slaying and a name) a monster carries in its own
+  inventory or in a sub_type 3 quest container (`_monster_key_carriers`).
+  A key in any other quest container needs a quest under way, and a
+  `sys_object` key is never dropped (the Zechna temple's guards keep theirs
+  to open their doors): both are left out. Only lock ids that gate a tile
+  are kept, as for `access_item_names`. A rerolled level counts as unknown
+  (0).
+- **Decision.** `key_hunt_verdict` (and `key_hunt_target`, its carrier) is
+  pure apart from the reach searches. A hunt is due when a spot of the
+  analyzer views the farm choice reads (the effective and chosen objectives
+  and safety, after seam exposure) cannot be reached from her savebed
+  (`route_death_origin`) with her access, but can with exactly one more
+  lock, and a carrier of that lock qualifies: she lacks the lock; no hunt
+  for it failed in the last 6 hours (`key-hunt-failed`, from her persisted
+  decision ledger or the client's in-memory note); its level is known and
+  at least `KEY_HUNT_LEVEL_GAP` (10, `NavigateThenTask.OUTCLASSED_LEVEL_GAP`)
+  under hers; its key name opens that lock alone (an ambiguous name such as
+  "strange key" never shows in her access); and its map is reachable now,
+  not quarantined, not behind a route death and not all out of her league.
+  Spots go in rank order, each lock's carriers by level. Every reach search
+  goes through `_reachable_from` (1.12): cached, rate limited, one at a time
+  on the planner worker. It needs one search for her access and one per
+  candidate lock, and answers `PLANNING` until they have run.
+  Whether she then farms the opened spot stays with the farm choice and its
+  encounter verdict.
+- **Errand.** The farm circuit asks at most every 10 minutes (every 2 s
+  while undecided), only when analyzer driven, after its other optional
+  trips, and never while held, on the cure-funding farm or mid-fight. A due
+  hunt becomes `_key_hunt`, a `KeyHuntTask`: a `NavigateThenTask` to the
+  carrier's map with an errand's route budget (not a farm's), fighting
+  the carrier by name with the circuit's own farm (`_farm_trip`: build, spawn plan,
+  margins). It completes once the lock is in her access, and fails after 15
+  minutes without the key (under autoplay's 20-minute stall watch), on a
+  death after it started, or when its walk or fight fails. A failure backs
+  that lock off for 6 hours. It is a maintenance trip
+  (`SERVICE_ATTRIBUTES`), dropped at a handover like other discretionary
+  trips. Decisions: `key-hunt-start`, `key-hunt-done`, `key-hunt-failed`.
 
 ## 5. Phased plan
 
