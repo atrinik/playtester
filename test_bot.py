@@ -49844,6 +49844,84 @@ class InventoryStorageTests(unittest.TestCase):
         self.assertTrue(circuit._needs_mass_identification(client))
         self.assertEqual(circuit._identify_reason, "weight")
 
+    def test_weight_a_sale_or_storage_can_shed_sends_no_identify(self):
+        client = self._client(bank=2_450)
+        circuit = self._circuit()
+        # Seventy identified rubies make her heavy; one small unknown ring
+        # is not what holds her down: the junk sale sheds the weight.
+        client.state.place_item(Item(500, item_type=c.TYPE_GEM, quality=80, quantity=70,
+                                     weight=1.0, name="ruby"), 7)
+        client.state.place_item(Item(501, item_type=c.TYPE_RING, quality=255,
+                                     weight=0.1, name="ring"), 7)
+        self.assertFalse(circuit._needs_mass_identification(client))
+        self.assertTrue(circuit._needs_junk_sale(client))
+        # Over the line only with the unknown gear, but the sale alone
+        # brings her back under it: still no identify of its own.
+        client.state.items[500].quantity = 60
+        client.state.items[501].weight = 10.0
+        self.assertFalse(circuit._needs_mass_identification(client))
+        client.state.items[501].weight = 0.1
+        # Heavy with unknown gear she cannot shed, but light without it.
+        client.state.remove_item(500)
+        client.state.place_item(Item(502, item_type=c.TYPE_ARMOUR, quality=255,
+                                     weight=30.0, name="plate mail"), 7)
+        client.state.place_item(Item(503, item_type=c.TYPE_FOOD, quality=80,
+                                     weight=40.0, name="anvil cake"), 7)
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "weight")
+        # Heavy even without the unknown gear: identifying would not help.
+        client.state.items[503].weight = 70.0
+        self.assertFalse(circuit._needs_mass_identification(client))
+
+    def test_ride_along_only_near_the_smith_and_not_every_trip(self):
+        graph = WorldGraph()
+        for path, region in (("/shattered_islands/world_8_79", "clearhaven"),
+                             ("/shattered_islands/world_8_78", "clearhaven"),
+                             ("/shattered_islands/world_2_69", "brynknot")):
+            graph.nodes[path] = MapNode(path, region=region, width=24, height=24)
+        client = self._client(bank=2_450)
+        circuit = FarmCircuitTask(graph, [("/farm", "rat")])
+        self._unknown_boots(client, 1)
+        client.state.map.path = "/shattered_islands/world_2_69"
+        client.town_trip_at = time.time()
+        # A trip that ended in another town: no ride along to Kulgar.
+        client.town_trip_map = "/shattered_islands/world_2_69"
+        self.assertFalse(circuit._needs_mass_identification(client))
+        # One that ended in Kulgar's town does.
+        client.town_trip_map = "/shattered_islands/world_8_78"
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "ride-along")
+        # Within the hour after her last identify-all, only a batch rides.
+        client.identify_done_at = time.time() - 600
+        self.assertFalse(circuit._needs_mass_identification(client))
+        self._unknown_boots(client, circuit.IDENTIFY_RIDE_ALONG_BATCH - 1, first=610)
+        self.assertTrue(circuit._needs_mass_identification(client))
+        for tag in range(610, 610 + circuit.IDENTIFY_RIDE_ALONG_BATCH - 1):
+            client.state.remove_item(tag)
+        client.identify_done_at = time.time() - circuit.IDENTIFY_RIDE_ALONG_GAP
+        self.assertTrue(circuit._needs_mass_identification(client))
+
+    def test_identify_trip_timer_starts_on_the_farm_and_drops_a_failed_trip(self):
+        client = self._client(bank=2_450)
+        circuit = self._circuit()
+        circuit.clock = lambda: 500.0
+        self._unknown_boots(client, 1)
+        # Started off her farm's maps: not timed.
+        client.state.map.path = "/shattered_islands/world_8_79"
+        circuit._start_identification(client)
+        self.assertIsNotNone(circuit._identification)
+        self.assertIsNone(circuit._identify_left_at)
+        client.state.map.path = "/farm"
+        circuit._start_identification(client)
+        self.assertEqual(circuit._identify_left_at, 500.0)
+        # The trip fails: it is no sample of a trip's length.
+        circuit._identification = types.SimpleNamespace(
+            status=TaskStatus.FAILED, error="no route", identify_smith="",
+            identify_fetch=False, task=types.SimpleNamespace(status=TaskStatus.RUNNING),
+            navigation=types.SimpleNamespace(essential=""), tick=AsyncMock())
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(circuit._identify_left_at)
+
     def test_routine_identify_goes_three_hours_after_her_last_town_trip(self):
         client = self._client(bank=2_450)
         circuit = self._circuit()
@@ -49930,6 +50008,12 @@ class InventoryStorageTests(unittest.TestCase):
         self.assertEqual(circuit._trip_income(client), (97_500, 2_166))
         self.assertTrue(circuit._needs_mass_identification(client))
         self.assertEqual(circuit._identify_reason, "payoff")
+        # Her measured yield there (two hours at 450,000 XP/h, half the
+        # prediction) comes first.
+        from .navigation import yield_level_band
+        client.state.farm_xp_yield["/farm"]["bands"] = {yield_level_band(client.state): {
+            "seconds": 7_200.0, "exp": 900_000, "kills": 100}}
+        self.assertEqual(circuit._trip_income(client), (162_500, 3_611))
         # Her own timed trips replace the estimate.
         client.state.farm_xp_yield.clear()
         circuit._note_town_trip_seconds(client, 600.0)

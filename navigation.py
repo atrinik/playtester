@@ -14732,6 +14732,13 @@ class FarmCircuitTask(BotTask):
     # trip (a sale, a deposit, storage, a restock) just took her to town:
     # within this long of its end, while she is off her farm's maps.
     IDENTIFY_RIDE_ALONG_SECONDS = 180.0
+    # ... when that trip ended near the smith, and for this many unknown
+    # pieces or this long after her last identify-all
+    # (_ride_along_worth_it).
+    IDENTIFY_RIDE_ALONG_BATCH = 5
+    IDENTIFY_RIDE_ALONG_GAP = 3600.0
+    # Cadence, ride-along and trip timing live in memory (client
+    # attributes): a restart starts the cadence's three hours again.
     # A town trip from the farm and back, until she has timed her own
     # (identify_trip_seconds): live, 2026-12-17, 800 to 1,800 s from the
     # Underground City by recall to Kulgar and the walk back.
@@ -14760,14 +14767,13 @@ class FarmCircuitTask(BotTask):
             _set_attr(client, "unknown_gear_since", now)
         if len(carried) + len(stored) >= self.MASS_IDENTIFY_BATCH_MINIMUM:
             return "batch"
-        if carried and InventoryPolicy().weight_ratio(client) >= self.STORE_WEIGHT:
-            # The unknown gear she keeps for the smith (_keep_unknown) never
-            # goes home, so past STORE_WEIGHT only the smith lightens her.
+        if carried and self._unknown_gear_holds_her_down(client, carried):
             return "weight"
         town = getattr(client, "town_trip_at", None)
         legs = {path for path, _ in self.legs}
         if (town is not None and now - town <= self.IDENTIFY_RIDE_ALONG_SECONDS and
-                client.state.map.path not in legs):
+                client.state.map.path not in legs and
+                self._ride_along_worth_it(client, len(carried) + len(stored), now)):
             return "ride-along"
         if town is None:
             # No trip to town seen since she started: the cadence counts
@@ -14781,6 +14787,48 @@ class FarmCircuitTask(BotTask):
         if now - since >= self.IDENTIFY_WAIT_SECONDS:
             return "wait"
         return ""
+
+    def _unknown_gear_holds_her_down(self, client: AtrinikClient,
+                                     carried: list[Item]) -> bool:
+        """Whether the unknown gear she keeps for the smith (_keep_unknown:
+        it never goes home while she can pay him) is what keeps her at or
+        past STORE_WEIGHT: what she carries less what a storage trip or a
+        junk sale would shed still reaches it, and would not without the
+        unknown gear. Weight a storage trip or sale can shed is theirs to
+        shed (_needs_apartment_storage, _needs_junk_sale), and such a trip
+        takes the unknown gear along (ride-along)."""
+        limit = float(client.state.stats.get("weight_limit", 0) or 0)
+        if limit <= 0:
+            return False
+        sheddable = {item.tag: item for item in self._storable_items(
+            client, keep_unknown=True)}
+        sheddable.update((item.tag, item) for item in self._identified_junk(client))
+        kept = sum(item.weight * item.quantity for item in client.state.inventory
+                   if item.tag not in sheddable)
+        unknown = sum(item.weight * item.quantity for item in carried
+                      if item.tag not in sheddable)
+        return (kept / limit >= self.STORE_WEIGHT and
+                (kept - unknown) / limit < self.STORE_WEIGHT)
+
+    def _ride_along_worth_it(self, client: AtrinikClient, pending: int,
+                             now: float) -> bool:
+        """Whether the unknown gear waiting (``pending`` pieces) rides along
+        the town trip that just ended: only near the smith (the trip ended
+        on a map of his town's region, MapNode.region, or on his own map,
+        so riding along is a short walk, not a trip of its own) and only
+        for IDENTIFY_RIDE_ALONG_BATCH pieces or IDENTIFY_RIDE_ALONG_GAP
+        since her last identify-all, so other trips (food, heals, a
+        deposit) do not pay the fee each time."""
+        smith_path = identify_smith(client)[1]
+        ended = str(getattr(client, "town_trip_map", "") or "")
+        if ended != smith_path:
+            nodes = getattr(self.graph, "nodes", {}) or {}
+            region = getattr(nodes.get(smith_path), "region", "")
+            if not region or getattr(nodes.get(ended), "region", "") != region:
+                return False
+        done = getattr(client, "identify_done_at", None)
+        return (pending >= self.IDENTIFY_RIDE_ALONG_BATCH or done is None or
+                now - float(done) >= self.IDENTIFY_RIDE_ALONG_GAP)
 
     def _town_trip_seconds(self, client: AtrinikClient) -> float:
         """Her timed town trip from the farm and back (identify_trip_seconds),
@@ -14801,11 +14849,12 @@ class FarmCircuitTask(BotTask):
 
     def _trip_income(self, client: AtrinikClient) -> tuple[int, int]:
         """What a town trip forgoes on her spot, as (XP, copper): the
-        trip's seconds (_town_trip_seconds) at the spot's predicted XP and
-        money rates, scaled by her last live/predicted XP ratio there
-        (_observe_underperforming_spot). The copper is what the XP is
-        worth at the spot's own rates, which is how it weighs against
-        identifying for money. (0, 0) without the spot's rates."""
+        trip's hours (_town_trip_seconds) times the spot's predicted
+        xp_hour and money_hour, each times her live/predicted ratio there:
+        her measured yield's (measured_spot_yield, when used), else the
+        last underperformance window's (_observe_underperforming_spot),
+        else 1. The copper is the one weighed against identifying for
+        money. (0, 0) without both of the spot's rates."""
         spot = self._ranked_spot(client) or self.spot or {}
         predicted = self._predicted_xp_hour(client, spot)
         money = spot.get("money_hour")
@@ -14813,7 +14862,10 @@ class FarmCircuitTask(BotTask):
                 not isinstance(money, (int, float)) or not math.isfinite(money) or
                 money <= 0):
             return 0, 0
-        ratio = (client.state.farm_xp_yield.get(self._yield_key(), {}) or {}).get("ratio")
+        measured = measured_spot_yield(client.state, self._yield_key(), expected=predicted)
+        ratio = (measured or {}).get("ratio") if (measured or {}).get("used") else None
+        if ratio is None:
+            ratio = (client.state.farm_xp_yield.get(self._yield_key(), {}) or {}).get("ratio")
         if (isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or
                 not math.isfinite(ratio) or ratio <= 0):
             ratio = 1.0
@@ -14832,6 +14884,9 @@ class FarmCircuitTask(BotTask):
         changes."""
         stored = self.clock() >= self._identify_fetch_retry_at
         fee = identify_smith(client)[3]
+        # Nothing unknown worth the fee alone: no trip to price.
+        if not sum(valuables_worth_identifying(client, fee, stored=stored)[1:]):
+            return False
         trip_xp, trip_copper = self._trip_income(client)
         payoff, carried, at_home = valuables_worth_identifying(
             client, fee + trip_copper, stored=stored)
@@ -18031,11 +18086,20 @@ class FarmCircuitTask(BotTask):
         if any(trip is not None and getattr(trip, "status", None) == TaskStatus.COMPLETE
                for trip in trips):
             _set_attr(client, "town_trip_at", time.time())
+            _set_attr(client, "town_trip_map", client.state.map.path)
         return ran
+
+    def _start_identification(self, client: AtrinikClient) -> None:
+        """Start the identify-all trip she is due for; from her farm's maps
+        its time counts (_time_identify_trip)."""
+        self._identification = self._new_mass_identification(client)
+        if client.state.map.path in {path for path, _ in self.legs}:
+            self._identify_left_at = self.clock()
 
     def _time_identify_trip(self, client: AtrinikClient) -> None:
         """Back on her farm's maps with no trip running after an
-        identify-all she left the farm for: time it (identify_trip_seconds)."""
+        identify-all she left the farm for: time it (identify_trip_seconds).
+        A trip that follows it from town before she is back counts in."""
         if (self._identify_left_at is None or self._identification is not None or
                 client.state.map.path not in {path for path, _ in self.legs}):
             return
@@ -18468,6 +18532,7 @@ class FarmCircuitTask(BotTask):
                         await farm.maintain_inventory(client)):
                     return True
                 log.info("mass identification complete; returning to farm")
+                _set_attr(client, "identify_done_at", time.time())
                 note_cure_funding_errand(client)
                 self._identification_retry_at = self.clock() + 3600.0
                 self._identification = None
@@ -18737,9 +18802,7 @@ class FarmCircuitTask(BotTask):
                 not self._busy_finishing_fight_or_loot(client, farm)):
             await client.clear_actions()
             await client.set_combat(False)
-            self._identification = self._new_mass_identification(client)
-            if client.state.map.path in {path for path, _ in self.legs}:
-                self._identify_left_at = self.clock()
+            self._start_identification(client)
             await self._identification.tick(client)
             return
         # Cursed or damned gear worth freeing goes to a temple before a
