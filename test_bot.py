@@ -28475,13 +28475,19 @@ class KeyHuntTests(RouteDeathReachIsolation, unittest.TestCase):
         text = "\n".join([
             "arch map", "name Test", "width 6", "height 6", "end",
             # A one-drop quest container on a spawn point's monster: the
-            # only kind of carrier. Its quest item is the last object in
-            # file order: the loader inserts each at the inventory's head.
+            # only kind of carrier. Its quest item is the first object in
+            # file order: the loader inserts each at the template's
+            # inventory head, and the spawn's copy reverses that again.
             "arch spawn_point", "x 2", "y 3",
             *monster(["arch skel_mage", "name Vlassa", "level 40", "type 83"],
-                     *container(3, key("Decoy Key", "decoy_key"),
-                                key("Vault Key", "vault_key"))),
+                     *container(3, key("Vault Key", "vault_key"),
+                                key("Decoy Key", "decoy_key"))),
             "end",
+            # A monster placed on the map: its quest item is the last
+            # object in file order (the loader's head inserts).
+            *monster(["arch skel_mage", "x 5", "y 5", "name Keeper", "level 30"],
+                     *container(3, key("Other Decoy", "other_decoy"),
+                                key("Gate Key", "gate_key"))),
             # A key in a multi-part quest container needs a quest.
             *monster(["arch skel_mage", "x 1", "y 1", "name Warden", "level 20"],
                      *container(0, key("Quest Key", "quest_key"))),
@@ -28505,7 +28511,8 @@ class KeyHuntTests(RouteDeathReachIsolation, unittest.TestCase):
             parsed = parse_blocks(path)
         found = _monster_key_carriers("/den", parsed["objects"], load_archetypes())
         self.assertEqual(found, [
-            ("vault_key", KeyCarrier("/den", 2, 3, "Vlassa", 40, "Vault Key"))])
+            ("vault_key", KeyCarrier("/den", 2, 3, "Vlassa", 40, "Vault Key")),
+            ("gate_key", KeyCarrier("/den", 5, 5, "Keeper", 30, "Gate Key"))])
 
     def test_vlassa_carries_the_underground_city_key_1(self):
         graph = built_graph()
@@ -31109,6 +31116,19 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertFalse(die())
         self.assertIsNone(circuit._key_hunt_since)
         self.assertTrue(die())
+        self.assertEqual(learned, [self.UC_4_0, self.UC_4_0])
+        # An emergency recall on a hunt keeps the mark: once the hunt ends,
+        # a death on her walk back from the carrier's map is still its.
+        circuit._key_hunt = object()
+        circuit._key_hunt_since = time.time()
+        client.decision_history.append({
+            "time": time.time() + 1, "action": "emergency-recall",
+            "map": self.UC_4_0})
+        self.assertFalse(circuit._observe_farm_death(client))
+        self.assertIsNotNone(circuit._key_hunt_since)
+        circuit._key_hunt = None
+        self.assertFalse(die())
+        self.assertIsNone(circuit._key_hunt_since)
         self.assertEqual(learned, [self.UC_4_0, self.UC_4_0])
 
     def test_the_circuit_starts_no_optional_trip_without_heals_or_recall(self):

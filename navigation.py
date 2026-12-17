@@ -419,12 +419,16 @@ def _monster_key_carriers(source: str, roots: list[dict],
         base = archetypes.get(obj["arch"], {}).get("attrs", {})
         return one(obj["attrs"], key, base.get(key))
 
-    def quest_key(container: dict) -> tuple[str, str] | None:
+    def quest_key(container: dict, spawned: bool) -> tuple[str, str] | None:
         # The server's quest item: the first object of its inventory that
         # is not a system object (quest_object_handle). The map loader
-        # inserts each child at the head of the inventory, so that is the
-        # last such child in file order.
-        item = next((child for child in reversed(container["children"])
+        # inserts each child at the head of the inventory, so for a monster
+        # placed on the map that is the last such child in file order. A
+        # spawn point copies its template monster's inventory
+        # (object_copy_full), which inserts at the head again: for a
+        # spawned monster it is the first.
+        children = container["children"]
+        item = next((child for child in (children if spawned else reversed(children))
                      if attr(child, "sys_object") != "1"), None)
         if item is None or str(attr(item, "type") or "") != str(c.TYPE_KEY):
             return None
@@ -452,7 +456,8 @@ def _monster_key_carriers(source: str, roots: list[dict],
                             str(attr(child, "sub_type") or "0") !=
                             str(c.QUEST_TYPE_ITEM_DROP)):
                         continue
-                    key = quest_key(child)
+                    key = quest_key(child, bool(
+                        parent is not None and parent["arch"] == "spawn_point"))
                     if key is not None:
                         found.append((key[0], KeyCarrier(
                             source, _coord(obj, parent, "x"),
@@ -13008,8 +13013,11 @@ class FarmCircuitTask(BotTask):
             # On a key hunt (which fails on a death itself), or the first
             # failure after one: never the spot's. Only that first one: a
             # later walk from her savebed is an ordinary approach, whose
-            # route deaths must count (_hold_for_route_death_verdict).
-            self._key_hunt_since = None
+            # route deaths must count (_hold_for_route_death_verdict). An
+            # emergency recall on the hunt ends nothing: the hunt goes on
+            # and the mark stays for its walk back.
+            if self._key_hunt is None or failure.get("action") == "death":
+                self._key_hunt_since = None
             return False
         failure_map = str(failure.get("map", ""))
         path = failure_map if failure_map in active_paths else ""

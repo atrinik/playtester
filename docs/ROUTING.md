@@ -1916,8 +1916,9 @@ farm choice only ever found no route there.
   (`_monster_key_carriers`). Only one kind of carrier counts: a hostile
   monster with a sub_type 3 quest container in its inventory whose quest
   item (the first object of its inventory that is not a `sys_object`: the
-  last in file order, as the map loader inserts each at the head) is a
-  KEY (type 21,
+  last in file order for a monster placed on the map, as the loader
+  inserts each at the head, and the first for a spawn point's monster,
+  whose inventory the spawn copies, head first, again) is a KEY (type 21,
   with a slaying and a name). A key in the monster's own inventory is
   usually `startequip` or `no_drop`, or on a `startequip` monster, and is
   destroyed with it (the King Rhun vault lords Relurgh and Chrordir); a
