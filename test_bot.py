@@ -13009,6 +13009,23 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIsNotNone(task._issued_click)
         self.assertNotEqual(task._issued_click[1:], (2, 4))
 
+    def test_navigation_steps_diagonally_across_a_seam_beside_a_wall(self):
+        client = self._combat_client()
+        client.state.map.tiles.clear()
+        client.state.map.path = "/test"
+        client.state.map.world_x = 4
+        client.state.map.world_y = 2
+        node = MapNode(path="/test", width=5, height=5)
+        node.terrain = {(4, y): 1 for y in range(3)}
+        graph = WorldGraph()
+        graph.nodes = {"/test": node}
+        task = NavigateTask(graph, "/destination")
+
+        # The crossing square (5,3) is beside her; (4,3) is a wall.
+        self.assertTrue(asyncio.run(task._click_path(client, 5, 3)))
+        self.assertEqual([move[0] for move in client.direct_moves], [4])
+        self.assertEqual(task._issued_click, ("/test", 5, 3))
+
     def test_maintenance_navigation_ignores_authored_peaceful_npc(self):
         client = self._combat_client()
         client.state.map.tiles.clear()
@@ -21306,6 +21323,95 @@ class NavigationTests(unittest.TestCase):
             "/shattered_islands/world_3_84", (23, 11), (24, 16))
         self.assertTrue(path)
         self.assertEqual(path[-1], (23, 16))
+
+    @staticmethod
+    def _diagonal_seam_graph():
+        """Two 6x6 tiled maps whose corridors meet only diagonally.
+
+        /w_0_0 has an open column x=5 for y<=2; /w_1_0 has x=0 for y>=3.
+        No row is open on both sides, so the only seam crossing is the
+        diagonal step (5,2) -> (0,3), which the server allows (move_ob()
+        checks only the square stepped onto). A third map /w_1_-1 sits
+        north-east of /w_0_0 and would be reached only across the corner.
+        """
+        graph = WorldGraph()
+        west = MapNode("/w_0_0", width=6, height=6)
+        east = MapNode("/w_1_0", width=6, height=6)
+        corner = MapNode("/w_1_-1", width=6, height=6)
+        west.terrain = {(5, y): 1 for y in range(3)}
+        east.terrain = {(0, y): 1 for y in range(3, 6)}
+        corner.terrain = {(0, 5): 1, (1, 5): 1}
+        west.edges = [
+            MapEdge("/w_0_0", "/w_1_0", 6, 3, kind="tile", label="east"),
+            MapEdge("/w_0_0", "/w_1_-1", 6, -1, kind="tile", label="ne")]
+        graph.nodes = {node.path: node for node in (west, east, corner)}
+        return graph
+
+    def test_tiled_seam_is_crossed_diagonally_beside_a_wall(self):
+        from . import navigation as navigation_module
+        graph = self._diagonal_seam_graph()
+        route = graph.route_points("/w_0_0", (5, 0), "/w_1_0", [(0, 5)])
+        self.assertEqual(len(route), 1)
+        # The crossing square past the border decides the arrival: (6,3)
+        # is (0,3) on /w_1_0, entered diagonally from (5,2).
+        self.assertEqual((route[0].x, route[0].y), (6, 3))
+        self.assertEqual(navigation_module._edge_arrival(graph, route[0]),
+                         (0, 3))
+        # The clamped square (5,3) is a wall: the walk ends beside it.
+        self.assertEqual(graph.local_path("/w_0_0", (5, 0), (6, 3)),
+                         [(5, 0), (5, 1), (5, 2)])
+        self.assertEqual(navigation_module._segment_steps(
+            graph, "/w_0_0", (5, 0), route[0]), 3)
+        self.assertIn(((5, 2), (0, 3)), graph._edge_endpoints(route[0]))
+
+    def test_a_map_corner_seam_is_not_crossed(self):
+        # Corner hops would cost one transition like any other and pull
+        # open-country routes onto map corners (ROUTING 1.6).
+        graph = self._diagonal_seam_graph()
+        self.assertEqual(graph._tile_transitions(
+            graph.nodes["/w_0_0"].edges[1], (5, 0)), [])
+        with self.assertRaises(ValueError):
+            graph.route_points("/w_0_0", (5, 0), "/w_1_-1", [(1, 5)])
+
+    def test_a_straight_seam_crossing_is_preferred_to_a_diagonal_one(self):
+        # From (5,0) the diagonal (5,2) -> (6,3) is nearer than the straight
+        # (5,5) -> (6,5); both enter the same column of /w_1_0, so the
+        # straight one is kept.
+        graph = self._diagonal_seam_graph()
+        graph.nodes["/w_0_0"].terrain.update(
+            {(4, 2): 1, (4, 3): 1, (4, 4): 1, (4, 5): 1, (5, 5): 1})
+        transitions = graph._tile_transitions(
+            graph.nodes["/w_0_0"].edges[0], (5, 0))
+        self.assertEqual([(edge.x, edge.y) for edge, _ in transitions],
+                         [(6, 5)])
+
+    def test_sera_reaches_the_brynknot_deep_sewers_past_the_maze_door(self):
+        # Analyzer approach to world_3_68_-2 from her savebed: the hole on
+        # world_2_69 lands in a pocket of world_2_69_-1 whose corridor
+        # meets world_1_69_-1 only diagonally ((0,5) -> (23,4)). Beyond it
+        # the hole on world_1_68_-1 (23,5) leads down, behind the
+        # brynknot_maze_key door on world_2_68_-1 (0,7).
+        source, start = "/shattered_islands/world_7_64_1", (22, 7)
+        destination = "/shattered_islands/world_3_68_-2"
+        route = self.graph.route_points(
+            source, start, destination, [], allow_locked=True)
+        self.assertEqual(route[-1].destination, destination)
+        self.assertIn(
+            ("/shattered_islands/world_2_69_-1", -1, 4),
+            [(edge.source, edge.x, edge.y) for edge in route])
+        keys = frozenset({"forgotten_tunnels_kobold_key",
+                          "incuna_tavern_barn", "incuna_western_gate_key",
+                          "morgeean_ship_key"})
+        with self.assertRaises(ValueError):
+            self.graph.route_points(
+                source, start, destination, [], allow_locked=keys)
+        self.assertTrue(self.graph.route_points(
+            source, start, destination, [],
+            allow_locked=keys | {"brynknot_maze_key"}))
+        # The oty spawned beside the door, on her side, carries its key.
+        self.assertTrue(self.graph.route_points(
+            source, start, "/shattered_islands/world_2_68_-1", [(0, 9)],
+            allow_locked=keys))
 
     def test_incuna_border_preserves_separate_street_and_church_crossings(self):
         edge = next(edge for edge in self.graph.nodes[

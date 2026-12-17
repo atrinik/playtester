@@ -1576,9 +1576,26 @@ class WorldGraph:
         # cross immediately from the wrong row and enter another component.
         candidates = [target]
         candidates = [point for point in candidates if traversable(point)]
-        if not candidates:
+        if outside_x or outside_y:
+            # A diagonal seam crossing (_tile_transitions) departs from a
+            # border square beside the clamped one, which may be a wall or
+            # out of her reach: any square next to the crossing square lands
+            # her on the same arrival square. Used only when the clamped
+            # square cannot be reached.
+            beside = sorted(
+                ((x, y) for x in range(gx - 1, gx + 2)
+                 for y in range(gy - 1, gy + 2)
+                 if (x, y) != target and
+                 max(abs(x - goal[0]), abs(y - goal[1])) == 1 and
+                 0 <= x < node.width and 0 <= y < node.height and
+                 traversable((x, y))),
+                key=lambda point: (abs(point[0] - gx) + abs(point[1] - gy),
+                                   point))
+        else:
+            beside = []
+        if not candidates and not beside:
             return []
-        if start in candidates:
+        if start in candidates or (not candidates and start in beside):
             return [start]
         walkability = bytes(
             traversable((x, y))
@@ -1596,13 +1613,22 @@ class WorldGraph:
                 if 0 <= x < node.width and 0 <= y < node.height:
                     cells[y * node.width + x] = max(1, min(255, 1 + int(extra)))
             costs = bytes(cells)
-        result = grid_search(
-            node.width, node.height, walkability,
-            start[1] * node.width + start[0],
-            (point[1] * node.width + point[0] for point in candidates),
-            excluded=excluded_states, costs=costs,
-        )
-        if result.status != "found":
+        excluded_states = tuple(excluded_states)
+        result = None
+        for goals in (candidates, beside):
+            if not goals:
+                continue
+            if start in goals:
+                return [start]
+            result = grid_search(
+                node.width, node.height, walkability,
+                start[1] * node.width + start[0],
+                (point[1] * node.width + point[0] for point in goals),
+                excluded=excluded_states, costs=costs,
+            )
+            if result.status == "found":
+                break
+        if result is None or result.status != "found":
             return []
         return [(state % node.width, state // node.width)
                 for state in result.path]
@@ -1690,26 +1716,38 @@ class WorldGraph:
         # A cardinal tile link is a whole shared border, not one fixed
         # midpoint. Preserve crossings into every distinct component on the
         # adjacent map; a building may straddle a map boundary beside a street.
+        # The server moves her one square in any of eight directions and
+        # checks only the square she steps onto (move.c move_ob()), so a
+        # side seam is also crossed diagonally, from the border square beside
+        # the straight departure. The crossing square past the border alone
+        # decides the arrival.
         component = self._component(
             edge.source, start, allow_locked=allow_locked)
         crossings: list[tuple[tuple[int, int], tuple[int, int],
                               tuple[int, int]]] = []
-        if edge.x < 0 and 0 <= edge.y < source.height:
+        west, east = edge.x < 0, edge.x >= source.width
+        north, south = edge.y < 0, edge.y >= source.height
+        if (west or east) and (north or south):
+            # A corner seam stays unused: every transition costs the same,
+            # so corner hops would pull open-country routes onto map
+            # corners (ROUTING 1.6).
+            return []
+        if west or east:
             for y in range(min(source.height, destination.height)):
-                crossings.append(((-1, y), (0, y),
-                                  (destination.width - 1, y)))
-        elif edge.x >= source.width and 0 <= edge.y < source.height:
-            for y in range(min(source.height, destination.height)):
-                crossings.append(((source.width, y),
-                                  (source.width - 1, y), (0, y)))
-        elif edge.y < 0 and 0 <= edge.x < source.width:
+                for departure in (y, y - 1, y + 1):
+                    if 0 <= departure < source.height:
+                        crossings.append((
+                            (-1 if west else source.width, y),
+                            (0 if west else source.width - 1, departure),
+                            (destination.width - 1 if west else 0, y)))
+        elif north or south:
             for x in range(min(source.width, destination.width)):
-                crossings.append(((x, -1), (x, 0),
-                                  (x, destination.height - 1)))
-        elif edge.y >= source.height and 0 <= edge.x < source.width:
-            for x in range(min(source.width, destination.width)):
-                crossings.append(((x, source.height),
-                                  (x, source.height - 1), (x, 0)))
+                for departure in (x, x - 1, x + 1):
+                    if 0 <= departure < source.width:
+                        crossings.append((
+                            (x, -1 if north else source.height),
+                            (departure, 0 if north else source.height - 1),
+                            (x, destination.height - 1 if north else 0)))
         if not crossings:
             return []
         viable = [item for item in crossings
@@ -1721,7 +1759,11 @@ class WorldGraph:
         best: dict[frozenset[tuple[int, int]],
                    tuple[tuple[int, int], tuple[int, int], tuple[int, int]]] = {}
         def rank(item):
+            # A straight crossing into a component wins over a diagonal
+            # one; a diagonal step is used only where no straight one is.
             return (
+                (west or east) and item[1][1] != item[0][1] or
+                (north or south) and item[1][0] != item[0][0],
                 max(abs(item[1][0] - start[0]),
                     abs(item[1][1] - start[1])),
                 abs(item[1][0] - edge.x) + abs(item[1][1] - edge.y),
@@ -2269,14 +2311,19 @@ class WorldGraph:
                       0 if north else source.height - 1),
                      (destination.width - 1 if west else 0,
                       destination.height - 1 if north else 0))]
+        # Diagonal crossings, as _tile_transitions has them.
         if west or east:
-            return [((0 if west else source.width - 1, y),
+            return [((0 if west else source.width - 1, departure),
                      (destination.width - 1 if west else 0, y))
-                    for y in range(min(source.height, destination.height))]
+                    for y in range(min(source.height, destination.height))
+                    for departure in (y, y - 1, y + 1)
+                    if 0 <= departure < source.height]
         if north or south:
-            return [((x, 0 if north else source.height - 1),
+            return [((departure, 0 if north else source.height - 1),
                      (x, destination.height - 1 if north else 0))
-                    for x in range(min(source.width, destination.width))]
+                    for x in range(min(source.width, destination.width))
+                    for departure in (x, x - 1, x + 1)
+                    if 0 <= departure < source.width]
         return []
 
     def _gated_route_snapshot(self, access):
@@ -4885,9 +4932,13 @@ class NavigateTask(BotTask):
                 return False
             # The local path clamps an out-of-bounds tiled-map goal to its
             # border square. Once standing there, take the final direct step
-            # across the seam instead of invoking another pathfinder.
-            dx = -1 if world_x < 0 else 1 if world_x >= node.width else 0
-            dy = -1 if world_y < 0 else 1 if world_y >= node.height else 0
+            # across the seam instead of invoking another pathfinder. From a
+            # diagonal crossing's departure (beside the clamped square) that
+            # step is diagonal, onto the crossing square itself.
+            dx, dy = world_x - start[0], world_y - start[1]
+            if max(abs(dx), abs(dy)) != 1:
+                dx = -1 if world_x < 0 else 1 if world_x >= node.width else 0
+                dy = -1 if world_y < 0 else 1 if world_y >= node.height else 0
             if not dx and not dy:
                 return True
             next_point = start[0] + dx, start[1] + dy
@@ -11668,7 +11719,10 @@ def _segment_steps(graph: WorldGraph, map_path: str, here: tuple[int, int],
     if node is not None:
         target = (max(0, min(node.width - 1, edge.x)),
                   max(0, min(node.height - 1, edge.y)))
-    path = (graph.local_path(map_path, here, target, allow_locked=access)
+    # local_path clamps a crossing square itself, and finds the departure
+    # beside it when the crossing is diagonal.
+    path = (graph.local_path(map_path, here, (edge.x, edge.y),
+                             allow_locked=access)
             if node is not None else [])
     steps = (len(path) - 1 if path else
              max(abs(target[0] - here[0]), abs(target[1] - here[1])))

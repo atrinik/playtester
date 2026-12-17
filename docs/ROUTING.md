@@ -278,6 +278,24 @@ G9.
   component (`_tile_transitions`, `navigation.py:1228-1283`); exits must be
   reachable by `local_path` (`_transition`, `navigation.py:1285-1340`). The
   graph is then searched with native `graph_search`.
+- **Diagonal seam crossings (2026-12-17).** The server moves a player one
+  square in any of eight directions and checks only the square stepped onto
+  (`move.c` `move_ob()`, no corner-cutting rule), across map edges too
+  (`get_map_from_coord()`). `_tile_transitions` therefore also crosses a
+  side seam diagonally, from the border square beside the straight
+  departure. The crossing square past the border is still the edge's `x, y`
+  and alone decides the arrival; a straight crossing into a component is
+  kept over a diagonal one. `local_path` ends a walk to a crossing square
+  beside it when the clamped border square is a wall or out of reach, and
+  the walker's last step goes onto the crossing square, so it is diagonal
+  there. Corner seams (`coordinate 1,-1,0` and the like) stay unused: each
+  transition costs 1, so corner hops cut the transition count of open
+  country routes and pulled them onto single corner squares (Sera's curse
+  removal ranked a farther priest first). Before this the graph had no way
+  into the Brynknot deep sewers: the hole on `world_2_69` lands in a pocket
+  of `world_2_69_-1` ((0,5)-(0,7)) that meets `world_1_69_-1`'s corridor
+  ((23,0)-(23,4)) only diagonally, the path the farming analyzer's
+  8-neighbour seams model.
 - **Cost.** Every transition costs 1. With `penalized_maps`, entering one of
   them costs `1 + (states + 1)`, so the route enters as few as possible, then
   takes the fewest transitions (`navigation.py:1428-1435`). Walking distance
@@ -2658,9 +2676,14 @@ tactics, a feedback queue). It will feed unlock knowledge into P2 and P4.
 - The static model reaches the Asteria-side gangway without passing
   Morg'eean's gate. This was not checked live.
 - The static graph finds no route from Brynknot to the `world_2_69` (0,6)
-  islet or to `world_3_66_-2`, the only way into the sewers `lab`. The live
-  sewers might connect through something the graph does not model, which
-  would open the Brynknot pocket and the `1_x` column as a way in.
+  islet. `world_3_66_-2`, the only way into the sewers `lab`, and the other
+  `world_*_-2` deep sewers were unreachable because diagonal seam crossings
+  were not modelled (1.6). Since that fix they are reached, but only through
+  the locked door on `world_2_68_-1` (0,7) (`celestial_gate1_locked`,
+  `slaying brynknot_maze_key`): the hole down at `world_1_68_-1` (23,5) lies
+  behind it. The oty spawned at `world_2_68_-1` (0,9) and the oty captain
+  at `world_1_68_-1` (23,8), both on the near side, carry the key; without
+  it the deep sewers stay closed to her.
 - Whether the client receives the contents of closed containers, such as the
   key ring, was not verified.
 - Why her deaths cluster in `underground_city_0_0`'s north-east was not
