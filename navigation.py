@@ -599,12 +599,10 @@ class WorldGraph:
         self.access_item_names: dict[str, set[str]] = defaultdict(set)
         # Content truth for hint clarity (lock_clarity.py): where each
         # gating lock id's map-placed key lies and who carries it, and the
-        # lock ids a map script or interface names (a possible provider).
+        # key doors: each door or gate square with its own slaying, which
+        # the server names (door.c) when her key does not match.
         self.key_sources: dict[str, list[lock_clarity.KeySource]] = defaultdict(list)
-        self.scripted_lock_ids: frozenset[str] = frozenset()
-        # Lock ids a marker gives as a force (type 55: its slaying or race),
-        # which opens a lock like a key.
-        self.marker_lock_ids: set[str] = set()
+        self.key_doors: dict[tuple[str, int, int], str] = {}
         self.monster_levels: dict[str, int] = {}
         # Archetype-level passive identities remain valid when the protocol
         # viewport shows a creature across a tiled-map seam. The object then
@@ -985,10 +983,8 @@ class WorldGraph:
                         (x, y), req.NONE) & req.requires(
                             req.Item(door_lock_id) if door_lock_id else
                             req.Unknown("locked door without a key id"))
-                if obj_type == "55":
-                    for value in (lock_id, one(attrs, "race", base.get("race"))):
-                        if value:
-                            self.marker_lock_ids.add(str(value))
+                if obj_type == "20" and lock_id:
+                    self.key_doors[(source, x, y)] = str(lock_id)
                 if obj_type == "64":
                     checker = _checker_requirement(attrs, base)
                     if checker is not None:
@@ -1282,8 +1278,6 @@ class WorldGraph:
         for lock_id in [lock_id for lock_id in self.key_sources
                         if lock_id not in gated]:
             del self.key_sources[lock_id]
-        self.scripted_lock_ids = lock_clarity.scripted_lock_ids(gated, self.map_root)
-        self.marker_lock_ids &= set(gated)
         dialogue_edges.compile_graph(
             self, npc_interfaces, quest_gates,
             lambda source, destination, x, y, dx, dy, npc: MapEdge(

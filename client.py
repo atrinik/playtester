@@ -443,6 +443,7 @@ class AtrinikClient:
         self._lock_met: set[tuple[str, str]] = set()
         self._lock_square: tuple[str, int, int] | None = None
         self._lock_since = 0.0
+        self._lock_save_retry_at = 0.0
         self.feedback_private_names: set[str] = set()
         # Chat senders her memory keeps, read once a login and extended by
         # each new sender (_log_chat); None until first needed.
@@ -2843,7 +2844,7 @@ class AtrinikClient:
     def _lock_meet(self, character: str, square: tuple[str, int, int]) -> None:
         index = self.lock_index()
         sites = index.beside(*square) if index is not None else []
-        if not sites:
+        if not sites or time.monotonic() < self._lock_save_retry_at:
             return
         from .unlocks import carried_objects
         carried = carried_objects(self.state)
@@ -2853,7 +2854,7 @@ class AtrinikClient:
             # (an ambiguous key name): not a meeting without a key.
             if (site.subject, day) in self._lock_met or index.opens(site, carried) is not False:
                 continue
-            self._lock_encounter(character, index, site, day, carried)
+            self._lock_encounter(character, index, site, day)
 
     def _lock_ledger_now(self, character: str) -> "lock_clarity.EncounterLedger":
         if self._lock_ledger is None:
@@ -2862,8 +2863,7 @@ class AtrinikClient:
         return self._lock_ledger
 
     def _lock_encounter(self, character: str, index: "lock_clarity.LockIndex",
-                        site: "lock_clarity.LockSite", day: str,
-                        carried: Any = ()) -> None:
+                        site: "lock_clarity.LockSite", day: str) -> None:
         memory = self._memory_store()
         ledger = self._lock_ledger_now(character)
         updated = ledger.with_day(site.subject, day)
@@ -2872,8 +2872,10 @@ class AtrinikClient:
                 memory.save(character, lock_clarity.LEDGER_KIND, updated.value(),
                             timeout=FEEDBACK_READ_TIMEOUT)
             except sqlite3.Error as error:
-                # Not counted: the next meeting tries again.
+                # Not counted; meetings wait a while before trying again.
                 log.warning("lock encounter not kept: %s", error)
+                self._lock_save_retry_at = (time.monotonic() +
+                                            lock_clarity.SAVE_RETRY_SECONDS)
                 return
             self._lock_ledger = ledger = updated
         self._lock_met.add((site.subject, day))
@@ -2881,30 +2883,33 @@ class AtrinikClient:
             self._lock_met.clear()
         if len(ledger.get(site.subject)) < lock_clarity.FAIR_DAYS:
             return
-        self._judge_locks(character, index, site, day, carried)
+        self._judge_locks(character, index, site, day)
 
     def _judge_locks(self, character: str, index: "lock_clarity.LockIndex",
-                     site: "lock_clarity.LockSite", day: str, carried: Any) -> None:
-        """Judge the lock she met and every lock of its region she met on
-        enough days; note the lock's own draft, and rebuild the region's
-        aggregate draft of each kind the lock is now or was in."""
+                     site: "lock_clarity.LockSite", day: str) -> None:
+        """Judge the door she met and every door of its region she met on
+        enough days; note the door's own draft, and rebuild the region's
+        draft when the door is generic now or was listed in it. Which doors
+        a region lists depends only on their verdicts, never on the keys
+        she carries."""
         memory = self._memory_store()
         ledger = self._lock_ledger_now(character)
         region = lock_clarity.region_of(site)
-        sites = [other for other in index.by_region.get(region, [site])
-                 if len(ledger.get(other.subject)) >= lock_clarity.FAIR_DAYS]
-        rows = memory.observations_from(
-            character, {key for other in sites for key in other.near_keys},
-            timeout=FEEDBACK_READ_TIMEOUT)
         known = [row for kind in ("key-name", "key-holder")
                  for row in memory.facts(character, kind=kind, limit=1000,
                                          timeout=FEEDBACK_READ_TIMEOUT)]
         content = self.authored_content
         names = content.names if content is not None else None
-        verdicts = {other.subject: lock_clarity.verdict(
-            other, days=ledger.get(other.subject), rows=rows, facts=known, names=names)
-            for other in sites}
-        found = verdicts.get(site.subject)
+        verdicts = {}
+        for other in index.by_region.get(region, [site]):
+            days = ledger.get(other.subject)
+            if len(days) < lock_clarity.FAIR_DAYS:
+                continue
+            rows = memory.observations_from(character, other.near_keys,
+                                            timeout=FEEDBACK_READ_TIMEOUT)
+            verdicts[other.subject] = (other, days, lock_clarity.verdict(
+                other, days=days, rows=rows, facts=known, names=names))
+        found = verdicts.get(site.subject, (site, [], None))[2]
         others = self._feedback_other_names()
         common = {"stats": self.state.stats, "players_present": self._players_present()}
         findings = []
@@ -2913,19 +2918,14 @@ class AtrinikClient:
                 site, found, days=ledger.get(site.subject), names=others, **common)
             if finding is not None:
                 findings.append(finding)
-        for kind, prefix in (("generic", feedback_producers.LOCK_GENERIC_PREFIX),
-                             ("false-promise", feedback_producers.LOCK_FALSE_PROMISE_PREFIX)):
-            listed = self._lock_region_listed(character, prefix + region)
-            if (found is None or found.kind != kind) and site.subject not in listed:
-                continue
-            entries = [(other, ledger.get(other.subject)) for other in sites
-                       if (verdict := verdicts.get(other.subject)) is not None and
-                       verdict.kind == kind and index.opens(other, carried) is False]
-            finding = feedback_producers.region_hint(
-                kind, region, entries, trigger=site.subject, day=day,
-                private=self._feedback_private(others), **common)
-            if finding is not None:
-                findings.append(finding)
+        subject = feedback_producers.LOCK_GENERIC_PREFIX + region
+        if (found is not None and found.kind == "generic") or \
+                site.subject in self._lock_region_listed(character, subject):
+            entries = [(other, days) for other, days, verdict in verdicts.values()
+                       if verdict is not None and verdict.kind == "generic"]
+            findings.append(feedback_producers.region_hint(
+                region, entries, trigger=site.subject, day=day,
+                private=self._feedback_private(others), **common))
         if findings:
             self._note_feedback(findings, others=others)
 
