@@ -50907,58 +50907,6 @@ class InventoryStorageTests(unittest.TestCase):
         self.assertEqual(trip.task.reason, "batch")
         self.assertEqual(trip.identify_reason, "batch")
 
-    def test_heavy_with_unknown_gear_storage_takes_it_home_not_the_smith(self):
-        from . import storage
-        client = self._client(bank=2_450)
-        circuit = self._circuit()
-        # Light: the unknown plate mail stays carried for the smith.
-        client.state.place_item(Item(600, item_type=c.TYPE_ARMOUR, quality=255,
-                                     weight=10.0, name="plate mail"), 7)
-        self.assertTrue(circuit._keep_unknown(client))
-        self.assertFalse(circuit._needs_apartment_storage(client))
-        self.assertFalse(circuit._needs_mass_identification(client))
-        # At the storage line, storage takes it home; the smith waits.
-        client.state.items[600].weight = 100.0 * circuit.STORE_WEIGHT
-        self.assertFalse(circuit._keep_unknown(client))
-        self.assertTrue(circuit._needs_apartment_storage(client))
-        trip = circuit._new_apartment_storage(
-            client, keep_unknown=circuit._keep_unknown(client))
-        self.assertTrue(trip.task.predicate(client.state.items[600]))
-        self.assertFalse(circuit._needs_mass_identification(client))
-        # Just after a storage visit (its retry): no identify trip either.
-        circuit._storage_retry_at = circuit.clock() + 1800.0
-        self.assertFalse(circuit._needs_apartment_storage(client))
-        self.assertFalse(circuit._needs_mass_identification(client))
-        # Stored, unknown gear counts toward the batch, and the identify
-        # trip fetches it from her chest first.
-        client.state.remove_item(600)
-        client.state.apartment_storage = [storage.entry(
-            Item(tag, item_type=c.TYPE_ARMOUR, quality=255, weight=3.0, name="plate mail"),
-            identified=False) for tag in range(700, 700 + circuit.MASS_IDENTIFY_BATCH_MINIMUM)]
-        self.assertTrue(circuit._needs_mass_identification(client))
-        self.assertEqual(circuit._identify_reason, "batch")
-        fetch = circuit._new_mass_identification(client)
-        self.assertTrue(getattr(fetch, "identify_fetch", False))
-
-    def test_unknown_wand_stays_carried_while_recall_is_missing(self):
-        client = self._client(bank=2_450)
-        circuit = self._circuit()
-        client.state.place_item(Item(600, item_type=c.TYPE_ARMOUR, quality=255,
-                                     weight=70.0, name="plate mail"), 7)
-        client.state.place_item(Item(601, item_type=c.TYPE_WAND, quality=255,
-                                     weight=1.0, name="wand"), 7)
-        self.assertTrue(circuit._recall_missing(client))
-        stored = {item.tag for item in circuit._storable_items(
-            client, keep_unknown=circuit._keep_unknown(client))}
-        self.assertEqual(stored, {600})
-        self.assertTrue(circuit._needs_mass_identification(client))
-        self.assertEqual(circuit._identify_reason, "urgent")
-        # With a recall, it goes home with the rest.
-        client.state.place_item(Item(602, item_type=c.TYPE_SPELL, name="word of recall"), 7)
-        stored = {item.tag for item in circuit._storable_items(
-            client, keep_unknown=circuit._keep_unknown(client))}
-        self.assertEqual(stored, {600, 601})
-
     def test_only_town_trips_set_the_identify_cadence(self):
         class Done:
             status = TaskStatus.COMPLETE

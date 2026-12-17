@@ -15056,18 +15056,9 @@ class FarmCircuitTask(BotTask):
 
     def _keep_unknown(self, client: AtrinikClient) -> bool:
         """Whether unknown items stay carried for an identify-all she can
-        pay now (or the cure's batch), rather than going home. Not once she
-        carries STORE_WEIGHT of her limit: the storage trip takes them home
-        like any other spare gear, so her weight is storage's and the
-        sale's alone. They count toward the batch from her chest
-        (MASS_IDENTIFY_BATCH_MINIMUM), and the identify trip fetches them
-        first (identify_fetch). An unknown wand or rod stays while her
-        recall is missing (_recall_missing: the urgent identify)."""
+        pay now (or the cure's batch), rather than going home."""
         if self._cure_shortfall(client):
             return self._cure_identify_due(client)
-        policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
-        if policy.weight_ratio(client) >= self.STORE_WEIGHT:
-            return False
         cost = identify_smith(client)[3]
         return BuyShopUpgradeTask.wallet_value(client) >= cost + IDENTIFY_RESERVE
 
@@ -15112,14 +15103,6 @@ class FarmCircuitTask(BotTask):
         self._identify_reason = reason
         return True
 
-    def _recall_missing(self, client: AtrinikClient) -> bool:
-        """From level 18 with no recall spell or device: an unknown wand or
-        rod is identified at once (urgent) and never goes home
-        (_find_storable)."""
-        return (int(client.state.stats.get("level", 0) or 0) >= 18 and
-                not self._known_recall_spell(client) and
-                not self._owned_recall_device(client))
-
     def _identify_due_reason(self, client: AtrinikClient) -> str:
         """Why identify-all is due now, or "": ``urgent`` (an unknown wand
         or rod while recall is missing), ``cure`` (the cure's batch), else
@@ -15128,7 +15111,9 @@ class FarmCircuitTask(BotTask):
         # An unknown wand/rod may be the emergency recall capability which a
         # hands-off character otherwise cannot discover. Pay for one
         # immediate reveal while recall is still missing.
-        if (self._recall_missing(client) and
+        if (int(client.state.stats.get("level", 0) or 0) >= 18 and
+                not self._known_recall_spell(client) and
+                not self._owned_recall_device(client) and
                 any(item.item_type in (c.TYPE_ROD, c.TYPE_WAND)
                     for item in unknown)):
             return "urgent"
@@ -16131,9 +16116,7 @@ class FarmCircuitTask(BotTask):
                                        c.TYPE_LIGHT_APPLY) or
                     InventoryPolicy.key_named(item) or storage.key_ring(item) or
                     any(word in name for word in ("quest", "talisman")) or
-                    (unknown and (keep_unknown or (
-                        item.item_type in (c.TYPE_WAND, c.TYPE_ROD) and
-                        self._recall_missing(client))))):
+                    (unknown and keep_unknown)):
                 continue
             if (item.item_type in policy.equipment_types or
                     item.item_type == c.TYPE_CONTAINER):

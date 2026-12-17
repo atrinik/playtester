@@ -688,49 +688,43 @@ consumables. The rest goes to her apartment chests, and some is sold:
     town (`IDENTIFY_CADENCE_SECONDS`);
   - `wait`: any unknown gear once the first piece has waited 6 hours.
 
-  Her weight is storage's and the sale's alone: unknown gear she can pay
-  to identify stays carried for the smith until she carries the storage
-  weight line (65% of her limit); from there the storage trip takes it
-  home like any other spare gear. Stored, it counts toward the batch of
-  20, and the identify trip first fetches it from her chest (up to 80% of
-  her limit, from the one container holding it). An unknown wand or rod
-  never goes home while she has no recall (the `urgent` rule).
+  With no trip for weight, unknown gear she can pay to identify stays
+  carried for the smith (as before), so a heavy load of it waits at most
+  for the 3-hour cadence, or less for a batch or valuables that pay (an
+  accepted trade-off: her storage and sale trips are unchanged).
 
-  The cadence, the ride-along window and her timed trips live in memory:
-  a restart starts the 3 hours again. Unknown potions, scrolls and food
-  send her nowhere and are identified only when she goes; their weight
-  is no reason for a trip (a known limit). Unknown gems, jewels, pearls
-  and nuggets go once identified they are expected to pay more than the
-  fee and the copper the trip forgoes on her spot: its predicted
-  `money_hour` times her live/predicted XP ratio there (her measured
-  yield's, else her last underperformance window's, else 1) over her
-  own timed trip from the farm and back (1,300 s until she has timed
-  one; a trip that follows it from town counts in). `identify-valuables`
-  records the fee and the trip's XP and copper
-  (`tasks.identify_payoff`, `identify-valuables`): unknown, a shop pays
-  1 copper for any of them; identified, the expected price of how the
-  server makes one (`tasks.VALUABLE_PAYOUTS`: a 90.5% artifact try, two
-  draws by chance and a fallback, a fifth of the artifact value plus
-  base), at a treasure difficulty, the killed monster's level, taken as
-  10 below hers (at 30-49: gem 92, jewel 6,976, pearl 68, nugget 79
-  copper). A pearl or jewel "of exceptional beauty" sells like any other
-  (that title is no reserve word). So
-  one unknown jewel is worth Kulgar's fee, a stray pearl is not. Those
-  she carries and those stored at home are weighed apart: stored ones
-  count only when they alone are worth the fee, and are then fetched
-  first. The smiths: Kulgar (world_8_79, 1,450), John Markor (world_5_58,
-  2,200) or Conbran Strongfist (world_0_69, 3,200); a smith she cannot
-  reach is passed over for 6 hours, or until an errand trip home
-  (docs/ROUTING.md 1.13) brings her back to her savebed. Stored unknown
-  gear is taken out of
-  the chest first, and the next storage trip puts it back; if that fetch
-  fails, she identifies what she carries and the fetch waits. Unknown gear
-  stays carried while identify-all is affordable and she is under the
-  storage weight line, and goes home otherwise (above). She never wears an unidentified item. While she cannot pay, the
-  dashboard shows `identify-unfunded` ("Identify needs N copper ...; drop
-  gold to help"): the owner may drop gold at her feet (operator assist).
-  While depleted for the temple the note is not shown: the cure comes
-  first, and only the cure's batch rule buys an identify-all.
+  The cadence, the ride-along window and her timed trips live in memory: a
+  restart starts the 3 hours again. Unknown potions, scrolls and food send
+  her nowhere and are identified only when she goes; their weight is no
+  reason for a trip (a known limit). Unknown gems, jewels, pearls and
+  nuggets go once identified they are expected to pay more than the fee and
+  the copper the trip forgoes on her spot: its predicted `money_hour` times
+  her live/predicted XP ratio there (her measured yield's, else her last
+  underperformance window's, else 1) over her own timed trip from the farm
+  and back (1,300 s until she has timed one; a trip that follows it from
+  town counts in). `identify-valuables` records the fee and the trip's XP
+  and copper (`tasks.identify_payoff`, `identify-valuables`): unknown, a
+  shop pays 1 copper for any of them; identified, the expected price of how
+  the server makes one (`tasks.VALUABLE_PAYOUTS`: a 90.5% artifact try, two
+  draws by chance and a fallback, a fifth of the artifact value plus base),
+  at a treasure difficulty, the killed monster's level, taken as 10 below
+  hers (at 30-49: gem 92, jewel 6,976, pearl 68, nugget 79 copper). A pearl
+  or jewel "of exceptional beauty" sells like any other (that title is no
+  reserve word). So one unknown jewel is worth Kulgar's fee, a stray pearl
+  is not. Those she carries and those stored at home are weighed apart:
+  stored ones count only when they alone are worth the fee, and are then
+  fetched first. The smiths: Kulgar (world_8_79, 1,450), John Markor
+  (world_5_58, 2,200) or Conbran Strongfist (world_0_69, 3,200); a smith she
+  cannot reach is passed over for 6 hours, or until an errand trip home
+  (docs/ROUTING.md 1.13) brings her back to her savebed. Stored unknown gear
+  is taken out of the chest first, and the next storage trip puts it back;
+  if that fetch fails, she identifies what she carries and the fetch waits.
+  Unknown gear stays carried while identify-all is affordable, and goes home
+  while it is not. She never wears an unidentified item. While she cannot
+  pay, the dashboard shows `identify-unfunded` ("Identify needs N copper
+  ...; drop gold to help"): the owner may drop gold at her feet (operator
+  assist). While depleted for the temple the note is not shown: the cure
+  comes first, and only the cure's batch rule buys an identify-all.
 - **Cursed and damned gear** (owner request, 2026-12-08). Every temple
   priest sells "remove curse" (3,000 copper: every cursed item in her
   own inventory, not in a bag) and "remove damnation" (5,000: damned and
