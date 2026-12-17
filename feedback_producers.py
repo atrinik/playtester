@@ -465,6 +465,8 @@ LOCK_CLAIMS = {
 }
 LOCK_DIALOGUE_GAP = ("She does not read NPC dialogue yet, so an NPC who names "
                      "the key is not counted here.")
+LOCK_DOOR_NOTE = ("She never tries a locked door, so a door's message is taken "
+                  "from the content: it is what anyone trying the door is told.")
 _CONTENT_NOTE = "From the content maps, not something she saw: "
 
 
@@ -477,6 +479,22 @@ def _lock_label(site: Any) -> str:
     return site.label or "lock"
 
 
+def _door_message(site: Any) -> list[Any]:
+    if not site.has_door:
+        return ["it has no door or gate, only a checker, so trying it prints nothing"]
+    if not site.door_texts:
+        return [f"the {_lock_label(site)}'s authored message is none"]
+    parts: list[Any] = [f"the {_lock_label(site)}'s authored message is "]
+    for index, text in enumerate(site.door_texts):
+        parts.extend((" and " if index else "", name(" ".join(text.split()))))
+    return parts
+
+
+def lock_door_message(site: Any) -> list[Any]:
+    """The door's authored message, as content truth."""
+    return prose(_CONTENT_NOTE, *_door_message(site), ".")
+
+
 def lock_content(site: Any) -> list[Any]:
     """What the content says about a lock's key (content truth, marked)."""
     parts: list[Any] = [_CONTENT_NOTE]
@@ -484,7 +502,7 @@ def lock_content(site: Any) -> list[Any]:
         if index:
             parts.append("; ")
         parts.extend(("lock id ", name(lock_id)))
-        if lock_id == "no_entry":
+        if lock_id in ("no_entry", "locked"):
             parts.append(", which no key opens")
             continue
         if lock_id.startswith(NAME_LOCK_PREFIX):
@@ -494,8 +512,8 @@ def lock_content(site: Any) -> list[Any]:
         names = site.key_names.get(lock_id, ())
         sources = site.sources.get(lock_id, ())
         if not site.provided(lock_id):
-            parts.append(": no map, archetype, artifact, quest reward, script or "
-                         "interface provides it")
+            parts.append(": no map, archetype, artifact, quest reward, script, "
+                         "interface or marker provides it")
             continue
         shown = sorted({source.name for source in sources if source.name}) or list(names)
         if shown:
@@ -514,92 +532,46 @@ def lock_content(site: Any) -> list[Any]:
         if names and not sources:
             parts.append(", a key archetype or artifact (a quest reward or gift)")
         if lock_id in site.scripted and not sources and not names:
-            parts.append(": a map script or interface names it")
+            parts.append(": a map script, interface or marker names it")
     parts.append(".")
     return prose(*parts)
+
+
+def _private(parts: Any, terms: Collection[str]) -> bool:
+    text = feedback._parts(parts) if not isinstance(parts, str) else parts
+    return feedback.names_private(text, terms) is not None
 
 
 def lock_hint(site: Any, found: Any, *, days: Sequence[str], names: Collection[str] = (),
               stats: dict[str, Any] | None = None, players_present: int = 0
               ) -> Finding | None:
-    """The draft for one lock's verdict (lock_clarity.verdict), or None for
-    a verdict that is no feedback. ``generic`` and ``false-promise`` are
-    occurrences of one draft a region; the rest one draft a lock."""
+    """The draft of one lock's ``misleading``, ``unexplained`` or
+    ``no-source`` verdict (lock_clarity.verdict), or None for any other
+    (``region_hint`` drafts ``generic`` and ``false-promise``)."""
     kind = getattr(found, "kind", "")
     where = public_map(site.map)
-    if where is None or not days or kind not in LOCK_CLAIMS:
+    if where is None or not days or kind not in ("misleading", "unexplained", "no-source"):
         return None
     label, squares = _lock_label(site), _squares(site)
     day = sorted(days)[-1]
-    texts = [str(row.get("text") or "") for row in found.own_rows]
-    lines = excerpt(texts, names)
-    saw = "no message at all" if not found.own_rows else (
-        "only the default lock text" if kind in ("generic", "false-promise") else "")
-    tried = [prose(f"{met}: stood next to the {label} at ", name(where),
+    tried = [prose(f"{met}: stopped in front of the {label} at ", name(where),
                    f" {squares} without a key that opens it.") for met in sorted(days)]
-    notes = []
-    if not found.own_rows:
-        notes.append(prose("She saw no message at all at the lock."))
-    if site.near_keys:
-        notes.append(prose(f"She had read every sign and magic mouth within "
-                           f"8 squares ({len(site.near_keys)})."))
-    notes.append(prose(LOCK_DIALOGUE_GAP))
-    common = {
-        "versions": versions(),
-        "state": state_parts(stats or {}),
-        "players_present": players_present,
-    }
-    if kind in ("generic", "false-promise"):
-        region = site.region or posixpath.dirname(where)
-        prefix = LOCK_GENERIC_PREFIX if kind == "generic" else LOCK_FALSE_PROMISE_PREFIX
-        item = {"key": site.subject,
-                "text": prose(name(where), f" {squares}, {label}: {saw}; met on "
-                              f"{len(set(days))} days, last {day}.")}
-        if kind == "generic":
-            what = prose(
-                "Locked doors, gates and fields in the region ", name(region),
-                " show only the default lock text (“You need a special key ...”, "
-                "“The ... is locked.”) or no message at all. She met each one on "
-                "two days or more without its key, read every sign and magic mouth "
-                "near it, and nothing she read named the key that opens it or who "
-                "holds it. A key exists for each (below).")
-            expected = prose("A text at each lock, or near it, that names the key or "
-                             "who holds it; or none for doors that are meant to stay shut.")
-            title = f"Locks in the {region} region never say which key opens them"
-        else:
-            what = prose(
-                "Locks in the region ", name(region), " ask her to find a key, but "
-                "their lock id is ", name("no_entry"), ", which no key opens.")
-            expected = prose("A text that does not promise a key, such as one that "
-                             "says the way is shut.")
-            title = f"Locks in the {region} region ask for a key that no key opens"
-        return Finding(
-            kind="hint", repo="atrinik/content", subject=prefix + region,
-            claim=LOCK_CLAIMS[kind], title=title,
-            evidence={"what": what,
-                      "where": prose("Region ", name(region), "; each lock is listed "
-                                     "under What she saw."),
-                      "tried": [prose(f"{day}: stood next to the {label} at ", name(where),
-                                      f" {squares} without a key that opens it.")],
-                      "items": [item],
-                      "content_items": [{"key": site.subject, "text": prose(
-                          "At ", name(where), f" {squares}: ", *lock_content(site))}],
-                      "notes": [prose(LOCK_DIALOGUE_GAP)],
-                      "expected": expected, **common},
-            labels=("maps",), issue_type="Task", occurrence=f"{site.subject}|{day}")
+    notes = [prose(f"She had read every sign and magic mouth within 8 squares "
+                   f"({len(site.near_keys)}).")] if site.near_keys else []
+    notes += [prose(LOCK_DOOR_NOTE), prose(LOCK_DIALOGUE_GAP)]
     if kind == "unexplained":
         what = prose(
             f"She met the {label} on {len(set(days))} days without a key that opens "
-            "it. What she read at it, and every sign and magic mouth near it, never "
-            "says which key opens it or who holds it.")
+            "it. Its message, and every sign and magic mouth near it, never say "
+            "which key opens it or who holds it.")
         expected = prose("A text at the lock, or near it, that names the key or who "
                          "holds it.")
         title = f"Nothing says which key opens the {label} at {where} {squares}"
     elif kind == "no-source":
         what = prose(
-            f"The {label}'s text asks her to find a key, but nothing in the content "
-            "provides one: no map-placed key, key archetype or artifact (quest "
-            "rewards included), and no map script or interface names its lock id. "
+            f"The {label} asks for a key, but nothing in the content provides one: "
+            "no map-placed key, key archetype or artifact (quest rewards "
+            "included), and no map script, interface or marker names its lock id. "
             "No player can open it.")
         expected = prose("A key that opens it, or a text that does not ask for one.")
         title = f"The {label} at {where} {squares} asks for a key that does not exist"
@@ -616,7 +588,87 @@ def lock_hint(site: Any, found: Any, *, days: Sequence[str], names: Collection[s
         kind="bug" if bug else "hint", repo="atrinik/content", subject=site.subject,
         claim=LOCK_CLAIMS[kind], title=title,
         evidence={"what": what, "where": prose("Map ", name(where), f" {squares}."),
-                  "tried": tried, "excerpts": lines, "notes": notes,
-                  "expected": expected, "content": [lock_content(site)], **common},
+                  "versions": versions(), "tried": tried,
+                  "excerpts": excerpt([str(row.get("text") or "") for row in found.own_rows],
+                                      names),
+                  "notes": notes, "expected": expected,
+                  "content": [lock_door_message(site), lock_content(site)],
+                  "state": state_parts(stats or {}), "players_present": players_present},
         labels=("bug", "maps") if bug else ("maps",), issue_type="Bug" if bug else "Task",
         occurrence=day)
+
+
+def region_hint(kind: str, region: str, entries: Sequence[tuple[Any, Sequence[str]]], *,
+                trigger: str, day: str, private: Collection[str] = (),
+                stats: dict[str, Any] | None = None, players_present: int = 0
+                ) -> Finding | None:
+    """The one draft of a region's ``generic`` or ``false-promise`` locks,
+    rebuilt from every lock of the region with that verdict now
+    (``entries``: (site, days met)). Its items replace the stored ones
+    (``replace_items``), so a lock now clear, opened with a key she
+    carries, or judged otherwise drops out. A lock whose item would name a
+    private term (a holder named like a player) is left out, not the whole
+    draft. ``trigger`` is the lock whose meeting today made this
+    occurrence; it counts once a day."""
+    if kind not in ("generic", "false-promise"):
+        return None
+    terms = feedback.private_terms(private)
+    items, content_items = [], []
+    for site, days in sorted(entries, key=lambda entry: entry[0].subject):
+        where = public_map(site.map)
+        if where is None or not days:
+            continue
+        squares, label = _squares(site), _lock_label(site)
+        item = {"key": site.subject,
+                "text": prose(name(where), f" {squares}, {label}: met on "
+                              f"{len(set(days))} days, last {sorted(days)[-1]}.")}
+        truth = {"key": site.subject, "text": prose(
+            "At ", name(where), f" {squares}: ", *_door_message(site), "; ",
+            *lock_content(site)[1:])}
+        if _private(item["text"], terms) or _private(truth["text"], terms):
+            continue
+        items.append(item)
+        content_items.append(truth)
+    if not items:
+        return None
+    hidden = max(0, len(items) - feedback.ITEMS_LIMIT)
+    items, content_items = items[:feedback.ITEMS_LIMIT], content_items[:feedback.ITEMS_LIMIT]
+    notes = [prose(LOCK_DOOR_NOTE), prose(LOCK_DIALOGUE_GAP)]
+    if hidden:
+        notes.insert(0, prose(f"{hidden} more locks of this region are not listed."))
+    if kind == "generic":
+        what = prose(
+            "Locked doors, gates and fields in the region ", name(region), " say "
+            "only the default lock text (“You need a special key ...”, “The ... is "
+            "locked.”) or nothing when tried. She stopped in front of each on two "
+            "days or more without its key, read every sign and magic mouth near "
+            "it, and nothing she read named the key that opens it or who holds it. "
+            "A key exists for each (below).")
+        expected = prose("A text at each lock, or near it, that names the key or "
+                         "who holds it; or none for doors that are meant to stay shut.")
+        title = f"Locks in the {region} region never say which key opens them"
+        prefix = LOCK_GENERIC_PREFIX
+    else:
+        what = prose(
+            "Locks in the region ", name(region), " ask for a key when tried, but "
+            "no key opens them: their lock id is one no key matches, or nothing in "
+            "the content (key, quest reward, script or marker) provides it. Many may "
+            "be staff, bank or vault doors meant to stay shut; their text still "
+            "sends a player looking for a key.")
+        expected = prose("A text that does not promise a key, such as one that "
+                         "says the way is shut.")
+        title = f"Locks in the {region} region ask for a key that no key opens"
+        prefix = LOCK_FALSE_PROMISE_PREFIX
+    return Finding(
+        kind="hint", repo="atrinik/content", subject=prefix + region,
+        claim=LOCK_CLAIMS[kind], title=title,
+        evidence={"what": what,
+                  "where": prose("Region ", name(region), "; each lock is listed under "
+                                 "What she saw."),
+                  "versions": versions(),
+                  "tried": [prose(f"{day}: stopped in front of a lock of the region "
+                                  "without a key that opens it.")],
+                  "items": items, "content_items": content_items, "replace_items": True,
+                  "notes": notes, "expected": expected,
+                  "state": state_parts(stats or {}), "players_present": players_present},
+        labels=("maps",), issue_type="Task", occurrence=f"{trigger}|{day}")

@@ -42623,6 +42623,9 @@ LOCK_ARCH = {
 DROW_LORE = ("It is said that most heroes who ventured down the stairs have never "
              "returned, but those who did came back with glorious treasures...")
 YELLOW_FIELD = "The yellow force field is preventing you from reaching the well bucket..."
+ENGRAVED_DOOR = ("The orange force field prevents you from reaching the door. "
+                 "[i]Xuhrexal, the stone giant[/i] is engraved on the door.")
+DEFAULT_DOOR = "You need a special key to open this door."
 
 
 def _lock_map(objects):
@@ -42635,30 +42638,46 @@ def _lock_map(objects):
 
 
 LOCK_MAPS = {
-    # The Underground City Key 1 doors (11,5)-(12,5): a double door with no
-    # text she ever sees (a checker stops her first).
+    # The Underground City Key 1 doors (11,5)-(12,5): a double door with
+    # the archetype's default message.
     "uc/door_hall": [("locked_door", "metal door", "", 11, 5),
                      ("locked_door", "metal door", "", 12, 5)],
+    # A third default-text door of the region.
+    "uc/side": [("locked_door", "metal door", "", 3, 3)],
     # Another default-text door of the same region, with a sign 5 squares off.
     "uc/sign_room": [("locked_door", "metal door", "", 5, 5),
                      ("sign", "sign", "Mind the step.", 5, 10)],
-    # The drow gate on world_4_67_-1 (10,15): lore only.
+    # The drow gate on world_4_67_-1 (10,15): the default gate text and a
+    # magic mouth's lore.
     "world/stairs": [("locked_gate", "metal gate", "", 10, 15),
                      ("magic_mouth", "", DROW_LORE, 10, 15)],
     # Section 5.3: a yellow field the orange stone giant key opens.
     "world/well": [("magic_mouth", "", YELLOW_FIELD, 13, 14)],
     # Section 5.2: a door whose key exists nowhere.
     "town/bar": [("locked_door", "bar", "You need a the key to open this door.", 19, 12)],
-    # Section 5.1: a no_entry door with the default text, and an honest one.
+    # Section 5.1: a no_entry door with the default text, an honest one,
+    # and a gate whose lock id is a key ring's ("locked").
     "town/prison": [("locked_door", "metal door", "", 3, 3),
-                    ("locked_door", "cell door", "The prison cell is locked.", 9, 3)],
+                    ("locked_door", "cell door", "The prison cell is locked.", 9, 3),
+                    ("locked_gate", "metal gate", "", 15, 3)],
+    # A bank vault no key opens, with the default text, and a door a
+    # marker's force opens.
+    "town/bank": [("locked_door", "vault door", "", 2, 2),
+                  ("locked_door", "metal door", "", 8, 2)],
     # Section 5.4: an engraved holder.
-    "outpost/hall": [("locked_door", "metal door",
-                      "The orange force field prevents you from reaching the door. "
-                      "[i]Xuhrexal, the stone giant[/i] is engraved on the door.", 22, 10)],
+    "outpost/hall": [("locked_door", "metal door", ENGRAVED_DOOR, 22, 10)],
+    # Asteria: the door names its key.
+    "asteria/gates": [("locked_gate", "gate", "You need Asteria Dungeon Key 2 to pass.", 4, 4)],
+    # underground_city_5_2_-1 (7,3): a drow-key checker in front of a
+    # one-way door (8,3), and a magic mouth's vague warning.
+    "uc/one_way": [("locked_door", "metal door",
+                    "It seems like the door is not possible to open from this side...", 8, 3),
+                   ("magic_mouth", "", "It seems that you are prevented from reaching "
+                    "the door for some reason...", 6, 3)],
 }
 DAY1 = 1_795_000_000.0   # 2026-11-18 UTC
 DAY2 = DAY1 + 86_400.0
+DAYS = ("2026-11-18", "2026-11-19")
 
 
 def lock_content(directory: Path):
@@ -42678,30 +42697,49 @@ def lock_graph():
     """A world graph's lock data for LOCK_MAPS, as WorldGraph.build makes it."""
     from .lock_clarity import KeySource
 
-    def node(region, locks):
-        return types.SimpleNamespace(region=region, locks={
-            point: req.requires(*(req.Item(lock_id) for lock_id in ids))
+    def node(region, locks, walkable=None):
+        found = types.SimpleNamespace(region=region, locks={
+            point: req.requires(*(atom if not isinstance(atom, str) else req.Item(atom)
+                                  for atom in ids))
             for point, ids in locks.items()})
+        if walkable is not None:
+            found.walkable = walkable
+        return found
 
     return types.SimpleNamespace(
         nodes={
+            # A wall north of the double door: only its south side is a floor.
             "/uc/door_hall": node("underground_city_a", {
-                (11, 5): ["underground_city_key1"], (12, 5): ["underground_city_key1"]}),
+                (11, 5): ["underground_city_key1"], (12, 5): ["underground_city_key1"]},
+                walkable=lambda x, y: y > 5),
             "/uc/sign_room": node("underground_city_a", {(5, 5): ["uc_storeroom"]}),
+            "/uc/side": node("underground_city_a", {(3, 3): ["uc_side"]}),
+            "/uc/one_way": node("underground_city_a", {(7, 3): ["uc_one_way"],
+                                                       (8, 3): ["uc_force"]}),
             "/world/stairs": node("strakewood_island_underground", {
                 (10, 15): ["underground_city_key_drow"]}),
             "/world/well": node("shattered_islands", {
                 (14, 14): ["name:orange stone giant key"]}),
             "/town/bar": node("aris", {(19, 12): ["bar_key_aris"]}),
-            "/town/prison": node("aris", {(3, 3): ["no_entry"], (9, 3): ["no_entry"]}),
+            "/town/prison": node("aris", {(3, 3): ["no_entry"], (9, 3): ["no_entry"],
+                                          (15, 3): ["locked"]}),
             "/outpost/hall": node("old_outpost", {(22, 10): ["outpost_key"]}),
+            "/town/bank": node("aris", {(2, 2): ["bank_vault"], (8, 2): ["guild_force"]}),
+            "/asteria/gates": node("asteria", {
+                (4, 4): ["asteria_key2"], (9, 9): [req.Item("asteria_key3"), req.Quest("Asteria")]}),
         },
         access_item_names={
             "underground_city_key1": {"underground city key 1"},
-            "uc_storeroom": {"storeroom key"},
-            "underground_city_key_drow": {"underground city drow key"},
+            "uc_storeroom": {"storeroom key", "strange key"},
+            "uc_side": {"side key"},
+            # A key ring's slaying: an alias never makes it a key lock.
+            "locked": {"rusty key"},
+            "uc_one_way": {"one way key"},
+            "uc_force": {"one way force"},
+            "underground_city_key_drow": {"underground city drow key", "strange key"},
             "name:orange stone giant key": {"orange stone giant key"},
             "outpost_key": {"orange stone giant key"},
+            "asteria_key2": {"asteria dungeon key 2"},
         },
         key_sources={
             "underground_city_key1": [KeySource(
@@ -42710,7 +42748,7 @@ def lock_graph():
                 "/uc/drow_hall", 4, 17, "drow annihilator", "Underground City Drow Key")],
             "outpost_key": [KeySource("/outpost/hall", 3, 3, "Xuhrexal")],
         },
-        scripted_lock_ids=frozenset())
+        scripted_lock_ids=frozenset(), marker_lock_ids={"guild_force"})
 
 
 def lock_row(key, text, at=DAY1, kind=None):
@@ -42725,34 +42763,53 @@ class LockClarityTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.content = lock_content(Path(self.directory.name))
         self.index = LockIndex.build(lock_graph(), self.content)
-        self.days = ("2026-11-18", "2026-11-19")
 
     def site(self, subject):
         return self.index.by_subject[subject]
 
-    def judge(self, subject, rows=(), days=None, facts=()):
+    def judge(self, subject, rows=(), days=DAYS, facts=()):
         from .lock_clarity import verdict
-        return verdict(self.site(subject), days=self.days if days is None else days,
-                       rows=rows, facts=facts, names=self.content.names)
+        return verdict(self.site(subject), days=days, rows=rows, facts=facts,
+                       names=self.content.names)
 
     def test_the_index_groups_double_doors_and_keeps_content_truth(self):
         door = self.site("lock:/uc/door_hall:11,5")
         self.assertEqual(door.squares, ((11, 5), (12, 5)))
-        self.assertEqual((door.label, door.region), ("metal door", "underground_city_a"))
-        self.assertEqual(door.own_keys, ("door:/uc/door_hall:11,5", "door:/uc/door_hall:12,5"))
+        self.assertEqual((door.label, door.region, door.has_door, door.door_texts),
+                         ("metal door", "underground_city_a", True, (DEFAULT_DOOR,)))
+        self.assertEqual(door.own_keys, ())
         self.assertEqual(door.holders(), {"vlassa"})
-        self.assertEqual(self.index.met("/uc/door_hall", 13, 6), [door])
-        self.assertEqual(self.index.met("/uc/door_hall", 14, 6), [])
         gate = self.site("lock:/world/stairs:10,15")
-        self.assertEqual((gate.label, gate.near_keys), ("metal gate", ("mouth:/world/stairs:10,15",)))
-        room = self.site("lock:/uc/sign_room:5,5")
-        self.assertEqual(room.near_keys, ("sign:/uc/sign_room:5,10",))
-        # A key she carries opens it; an ambiguous name would not.
+        self.assertEqual((gate.label, gate.door_texts, gate.own_keys, gate.near_keys), (
+            "metal gate", ("You need a special key to open this gate.",),
+            ("mouth:/world/stairs:10,15",), ("mouth:/world/stairs:10,15",)))
+        self.assertEqual(self.site("lock:/uc/sign_room:5,5").near_keys,
+                         ("sign:/uc/sign_room:5,10",))
+        field = self.site("lock:/world/well:14,14")
+        self.assertEqual((field.has_door, field.own_keys),
+                         (False, ("mouth:/world/well:13,14",)))
+        # A square a quest decides is never a lock she can judge.
+        self.assertEqual([site.squares for site in self.index.by_map["/asteria/gates"]],
+                         [((4, 4),)])
+
+    def test_she_meets_a_lock_only_in_front_of_it(self):
+        door = self.site("lock:/uc/door_hall:11,5")
+        self.assertEqual(self.index.beside("/uc/door_hall", 11, 6), [door])
+        self.assertEqual(self.index.beside("/uc/door_hall", 13, 5), [])   # in the wall
+        self.assertEqual(self.index.beside("/uc/door_hall", 11, 4), [])   # a wall square
+        self.assertEqual(self.index.beside("/uc/door_hall", 13, 6), [])   # diagonal
+        self.assertEqual(self.index.beside("/uc/door_hall", 12, 6), [door])
+
+    def test_a_key_she_carries_or_may_carry_holds_the_meeting(self):
         from .unlocks import CarriedObject
+        door = self.site("lock:/uc/door_hall:11,5")
         self.assertTrue(self.index.opens(door, [CarriedObject("Underground City Key 1")]))
-        self.assertFalse(self.index.opens(door, [CarriedObject("brass key")]))
-        self.assertFalse(self.index.opens(self.site("lock:/town/prison:3,3"),
-                                          [CarriedObject("Underground City Key 1")]))
+        self.assertIs(self.index.opens(door, [CarriedObject("brass key")]), False)
+        # "strange key" is an alias of two lock ids: whether it opens is unknown.
+        self.assertIsNone(self.index.opens(self.site("lock:/uc/sign_room:5,5"),
+                                           [CarriedObject("strange key")]))
+        self.assertIs(self.index.opens(self.site("lock:/town/prison:3,3"),
+                                       [CarriedObject("Underground City Key 1")]), False)
 
     def test_nothing_is_judged_before_the_fair_chance_rule_holds(self):
         door = "lock:/uc/door_hall:11,5"
@@ -42768,169 +42825,203 @@ class LockClarityTests(unittest.TestCase):
         self.assertIsNone(self.judge("lock:/world/stairs:10,15"))
 
     def test_verdicts_by_kind(self):
-        default = "You need a special key to open this door."
-        # generic: only the default text, or none at all.
+        # generic: the door's message is the default one.
         self.assertEqual(self.judge("lock:/uc/door_hall:11,5").kind, "generic")
-        self.assertEqual(self.judge("lock:/uc/door_hall:11,5", [
-            lock_row("door:/uc/door_hall:11,5", default)]).kind, "generic")
         # unexplained: lore that names no key or holder.
         found = self.judge("lock:/world/stairs:10,15",
                            [lock_row("mouth:/world/stairs:10,15", DROW_LORE)])
         self.assertEqual((found.kind, [row["text"] for row in found.own_rows]),
                          ("unexplained", [DROW_LORE]))
-        # no-source: the text asks for a key nothing provides.
-        self.assertEqual(self.judge("lock:/town/bar:19,12", [lock_row(
-            "door:/town/bar:19,12", "You need a the key to open this door.")]).kind,
-            "no-source")
-        # Unprovided and silent (a staff door markers open): no feedback.
-        self.assertEqual(self.judge("lock:/town/bar:19,12").kind, "unprovided")
-        # false-promise: no_entry, and the default text asks for a key.
-        self.assertEqual(self.judge("lock:/town/prison:3,3", [
-            lock_row("door:/town/prison:3,3", default)]).kind, "false-promise")
+        # no-source: the door asks for a key nothing provides.
+        self.assertEqual(self.judge("lock:/town/bar:19,12").kind, "no-source")
+        # false-promise: no_entry, and the default text asks for a key; the
+        # same for a key ring's "locked".
+        self.assertEqual(self.judge("lock:/town/prison:3,3").kind, "false-promise")
+        self.assertEqual(self.judge("lock:/town/prison:15,3").kind, "false-promise")
+        # The default text on a lock nothing provides (a bank vault) is a
+        # false promise too, not a bug of its own; a marker's force is a
+        # provider.
+        self.assertEqual(self.judge("lock:/town/bank:2,2").kind, "false-promise")
+        self.assertEqual(self.judge("lock:/town/bank:8,2").kind, "generic")
         # An honest no_entry text promises nothing.
-        self.assertEqual(self.judge("lock:/town/prison:9,3", [
-            lock_row("door:/town/prison:9,3", "The prison cell is locked.")]).kind,
-            "unopenable")
+        self.assertEqual(self.judge("lock:/town/prison:9,3").kind, "unopenable")
+        # A one-way door says so, also for the checker in front of it: no draft.
+        mouth = [lock_row("mouth:/uc/one_way:6,3", LOCK_MAPS["uc/one_way"][1][2])]
+        self.assertEqual(self.judge("lock:/uc/one_way:7,3", mouth).kind, "unopenable")
+        self.assertEqual(self.judge("lock:/uc/one_way:8,3", mouth).kind, "unopenable")
         # misleading: a yellow field the orange key opens (section 5.3).
         found = self.judge("lock:/world/well:14,14",
                            [lock_row("mouth:/world/well:13,14", YELLOW_FIELD)])
         self.assertEqual((found.kind, found.colour), ("misleading", "yellow"))
-        # clear: the engraved holder (section 5.4), even with a colour that
-        # matches its key.
-        self.assertEqual(self.judge("lock:/outpost/hall:22,10", [lock_row(
-            "door:/outpost/hall:22,10", LOCK_MAPS["outpost/hall"][0][2])]).kind, "clear")
-        # clear: a key named in a book she read elsewhere that matches.
-        self.assertEqual(self.judge("lock:/uc/door_hall:11,5", facts=[
-            {"kind": "key-name", "subject": "book:x", "value": "Underground City Key 1"}]).kind,
-            "clear")
-        self.assertEqual(self.judge("lock:/uc/door_hall:11,5", facts=[
-            {"kind": "key-holder", "subject": "book:x", "value": "Vlassa"}]).kind, "clear")
-        # A fact about another key does not explain this one.
-        self.assertEqual(self.judge("lock:/uc/door_hall:11,5", facts=[
-            {"kind": "key-name", "subject": "book:x", "value": "Asteria Dungeon Key 2"}]).kind,
-            "generic")
+        # clear: the door names its key, or its holder (section 5.4).
+        self.assertEqual(self.judge("lock:/asteria/gates:4,4").kind, "clear")
+        self.assertEqual(self.judge("lock:/outpost/hall:22,10").kind, "clear")
+        # clear: a key or holder named in a book she read elsewhere.
+        for fact in ({"kind": "key-name", "value": "the Underground City Key 1"},
+                     {"kind": "key-holder", "value": "Vlassa"}):
+            self.assertEqual(self.judge("lock:/uc/door_hall:11,5", facts=[fact]).kind,
+                             "clear", fact)
+        # Only an exact key name: a part of one, or another key, is not.
+        for value in ("Key 1", "City Key", "Asteria Dungeon Key 2"):
+            self.assertEqual(self.judge("lock:/uc/door_hall:11,5", facts=[
+                {"kind": "key-name", "value": value}]).kind, "generic", value)
         # A key named near that is not this lock's: no draft.
         self.assertEqual(self.judge("lock:/uc/sign_room:5,5", [lock_row(
             "sign:/uc/sign_room:5,10", "You need Asteria Dungeon Key 2.")]).kind,
             "other-key-nearby")
-        # A text that says the way is shut: no draft.
-        self.assertEqual(self.judge("lock:/uc/door_hall:11,5", [lock_row(
-            "door:/uc/door_hall:11,5", "The door appears to be blocked by something...")]).kind,
-            "unopenable")
-        # Text that is not authored (never stored, but never trusted either).
-        self.assertEqual(self.judge("lock:/world/stairs:10,15", [
+        # A text that is not authored is never trusted.
+        self.assertIsNone(self.judge("lock:/world/stairs:10,15", [
             {**lock_row("mouth:/world/stairs:10,15", "You need the Vlassa key."),
-             "authored": 0}]), None)
+             "authored": 0}]))
+
+    def test_the_verdict_does_not_depend_on_reading_order(self):
+        # Every text it reads is the door's (content) or a near source she
+        # must read first, so a lock never moves between drafts as she reads.
+        gate = "lock:/world/stairs:10,15"
+        early = lock_row("mouth:/world/stairs:10,15", DROW_LORE, at=DAY1)
+        late = lock_row("mouth:/world/stairs:10,15", DROW_LORE, at=DAY2)
+        self.assertEqual(self.judge(gate, [early]).kind, self.judge(gate, [late]).kind)
 
     def test_the_live_examples(self):
-        from .feedback_producers import lock_hint
-        # Key 1 doors, silent: one generic occurrence of the region's draft.
+        from .feedback_producers import lock_hint, region_hint
         door = self.site("lock:/uc/door_hall:11,5")
-        found = lock_hint(door, self.judge(door.subject), days=self.days, stats={"level": 30})
+        self.assertIsNone(lock_hint(door, self.judge(door.subject), days=DAYS))
+        found = region_hint("generic", "underground_city_a", [(door, DAYS)],
+                            trigger=door.subject, day=DAYS[-1], stats={"level": 30})
         self.assertEqual((found.kind, found.repo, found.subject, found.labels, found.issue_type),
                          ("hint", "atrinik/content", "region-generic:underground_city_a",
                           ("maps",), "Task"))
-        item, = found.evidence["items"]
-        self.assertEqual(item["key"], "lock:/uc/door_hall:11,5")
-        rendered = feedback_queue.render(found.evidence, digest=found.fingerprint, occurrences=1,
-                                   days=2, first_seen=DAY1, last_seen=DAY2)
-        self.assertIn("- `/uc/door_hall` (11,5) and (12,5), metal door: no message at all; "
-                      "met on 2 days, last 2026-11-19.", rendered)
-        self.assertIn("### What the content says\n- At `/uc/door_hall` (11,5) and (12,5): "
-                      "From the content maps, not something she saw: lock id "
+        rendered = feedback_queue.render(found.evidence, digest=found.fingerprint,
+                                         occurrences=1, days=2, first_seen=DAY1,
+                                         last_seen=DAY2)
+        self.assertIn("- `/uc/door_hall` (11,5) and (12,5), metal door: met on 2 days, "
+                      "last 2026-11-19.", rendered)
+        self.assertIn("- At `/uc/door_hall` (11,5) and (12,5): the metal door's authored "
+                      "message is `You need a special key to open this door.`; lock id "
                       "`underground_city_key1`, opened by `Underground City Key 1`, carried "
                       "by `Vlassa` on `/uc/vlassa` (18,3).", rendered)
-        # The drow gate, lore only: its own draft, quoting what she read.
+        self.assertNotIn("no message", rendered)
+        self.assertIn("a door's message is taken from the content", rendered)
         gate = self.site("lock:/world/stairs:10,15")
         verdict = self.judge(gate.subject, [lock_row("mouth:/world/stairs:10,15", DROW_LORE)])
-        found = lock_hint(gate, verdict, days=self.days)
+        found = lock_hint(gate, verdict, days=DAYS)
         self.assertEqual((found.kind, found.subject, found.occurrence),
                          ("hint", "lock:/world/stairs:10,15", "2026-11-19"))
         self.assertEqual(found.title,
                          "Nothing says which key opens the metal gate at /world/stairs (10,15)")
         self.assertEqual(found.evidence["excerpts"], [DROW_LORE])
-        rendered = feedback_queue.render(found.evidence, digest=found.fingerprint, occurrences=1,
-                                   days=2, first_seen=DAY1, last_seen=DAY2)
+        rendered = feedback_queue.render(found.evidence, digest=found.fingerprint,
+                                         occurrences=1, days=2, first_seen=DAY1,
+                                         last_seen=DAY2)
+        self.assertIn("From the content maps, not something she saw: the metal gate's "
+                      "authored message is `You need a special key to open this gate.`.",
+                      rendered)
         self.assertIn("carried by `drow annihilator` on `/uc/drow_hall` (4,17)", rendered)
-        self.assertIn("- 2026-11-18: stood next to the metal gate", rendered)
+        self.assertIn("- 2026-11-18: stopped in front of the metal gate", rendered)
         self.assertIn("She does not read NPC dialogue yet", rendered)
 
     def test_other_verdicts_become_the_right_drafts(self):
-        from .feedback_producers import lock_hint
+        from .feedback_producers import lock_hint, region_hint
         from .lock_clarity import Verdict
         bar = self.site("lock:/town/bar:19,12")
-        found = lock_hint(bar, Verdict("no-source"), days=self.days)
+        found = lock_hint(bar, Verdict("no-source"), days=DAYS)
         self.assertEqual((found.kind, found.labels, found.issue_type, found.subject),
                          ("bug", ("bug", "maps"), "Bug", "lock:/town/bar:19,12"))
-        self.assertIn("no map, archetype, artifact, quest reward, script or interface",
-                      json.dumps(found.evidence["content"]))
+        flat = json.dumps(found.evidence["content"])
+        self.assertIn("no map, archetype, artifact, quest reward, script, interface or marker", flat)
+        self.assertIn("You need a the key to open this door.", flat)
         prison = self.site("lock:/town/prison:3,3")
-        found = lock_hint(prison, Verdict("false-promise"), days=self.days)
-        self.assertEqual((found.kind, found.subject),
-                         ("hint", "region-false-promise:aris"))
+        found = region_hint("false-promise", "aris", [(prison, DAYS)],
+                            trigger=prison.subject, day=DAYS[-1])
+        self.assertEqual((found.kind, found.subject), ("hint", "region-false-promise:aris"))
         well = self.site("lock:/world/well:14,14")
-        found = lock_hint(well, Verdict("misleading", colour="yellow"), days=self.days)
+        found = lock_hint(well, Verdict("misleading", colour="yellow"), days=DAYS)
         self.assertEqual(found.title, "The lock at /world/well (14,14) names the wrong key colour")
         self.assertIn({"code": "orange stone giant key"}, found.evidence["what"])
-        for kind in ("clear", "unopenable", "unprovided", "other-key-nearby"):
-            self.assertIsNone(lock_hint(bar, Verdict(kind), days=self.days), kind)
-        # A player's own map is never named.
+        self.assertIn("only a checker", json.dumps(found.evidence["content"]))
+        for kind in ("clear", "unopenable", "unprovided", "other-key-nearby", "generic"):
+            self.assertIsNone(lock_hint(bar, Verdict(kind), days=DAYS), kind)
+        self.assertIsNone(region_hint("unexplained", "aris", [(bar, DAYS)],
+                                      trigger=bar.subject, day=DAYS[-1]))
         import dataclasses as dc
         self.assertIsNone(lock_hint(dc.replace(bar, map="/players/sera/home"),
-                                    Verdict("no-source"), days=self.days))
+                                    Verdict("no-source"), days=DAYS))
 
-    def test_generic_and_false_promise_aggregate_per_region(self):
-        from .feedback_producers import lock_hint
-        from .lock_clarity import Verdict
-        hall = lock_hint(self.site("lock:/uc/door_hall:11,5"), Verdict("generic"),
-                         days=self.days)
-        room = lock_hint(self.site("lock:/uc/sign_room:5,5"), Verdict("generic"),
-                         days=self.days)
-        drow = lock_hint(self.site("lock:/world/stairs:10,15"), Verdict("generic"),
-                         days=self.days)
-        self.assertEqual(hall.fingerprint, room.fingerprint)
-        self.assertNotEqual(hall.fingerprint, drow.fingerprint)
-        self.assertNotEqual(hall.occurrence, room.occurrence)
-        merged = feedback_queue.merge_evidence(hall.evidence, room.evidence)
-        self.assertEqual([item["key"] for item in merged["items"]],
+    def test_a_regions_draft_lists_its_locks_now(self):
+        from .feedback_producers import region_hint
+        hall = self.site("lock:/uc/door_hall:11,5")
+        room = self.site("lock:/uc/sign_room:5,5")
+        both = region_hint("generic", "underground_city_a", [(room, DAYS), (hall, DAYS)],
+                           trigger=hall.subject, day=DAYS[-1])
+        alone = region_hint("generic", "underground_city_a", [(room, DAYS)],
+                            trigger=room.subject, day=DAYS[-1])
+        other = region_hint("generic", "strakewood_island_underground",
+                            [(self.site("lock:/world/stairs:10,15"), DAYS)],
+                            trigger="x", day=DAYS[-1])
+        self.assertEqual(both.fingerprint, alone.fingerprint)
+        self.assertNotEqual(both.fingerprint, other.fingerprint)
+        self.assertEqual([item["key"] for item in both.evidence["items"]],
                          ["lock:/uc/door_hall:11,5", "lock:/uc/sign_room:5,5"])
+        # Rebuilt, not merged: a lock no longer listed is gone.
+        merged = feedback_queue.merge_evidence(both.evidence, alone.evidence)
+        self.assertEqual([item["key"] for item in merged["items"]], ["lock:/uc/sign_room:5,5"])
         self.assertEqual([item["key"] for item in merged["content_items"]],
-                         ["lock:/uc/door_hall:11,5", "lock:/uc/sign_room:5,5"])
-        # Per-lock verdicts are one draft a lock.
-        one = lock_hint(self.site("lock:/uc/door_hall:11,5"), Verdict("unexplained"),
-                        days=self.days)
-        two = lock_hint(self.site("lock:/uc/sign_room:5,5"), Verdict("unexplained"),
-                        days=self.days)
-        self.assertNotEqual(one.fingerprint, two.fingerprint)
+                         ["lock:/uc/sign_room:5,5"])
+        # Other evidence still merges by key.
+        self.assertEqual(len(feedback_queue.merge_evidence(
+            {"items": [{"key": "a", "text": "A"}]},
+            {"items": [{"key": "b", "text": "B"}]})["items"]), 2)
+        # A holder named like a player drops that lock, not the draft.
+        private = region_hint("generic", "underground_city_a", [(room, DAYS), (hall, DAYS)],
+                              trigger=hall.subject, day=DAYS[-1], private=["Vlassa"])
+        self.assertEqual([item["key"] for item in private.evidence["items"]],
+                         ["lock:/uc/sign_room:5,5"])
+        self.assertIsNone(region_hint("generic", "underground_city_a", [(hall, DAYS)],
+                                      trigger=hall.subject, day=DAYS[-1], private=["vlassa"]))
+        # At most ITEMS_LIMIT items, the rest counted.
+        import dataclasses as dc
+        many = [(dc.replace(room, squares=((index, 50),)), DAYS)
+                for index in range(feedback_queue.ITEMS_LIMIT + 3)]
+        capped = region_hint("generic", "underground_city_a", many, trigger="x", day=DAYS[-1])
+        self.assertEqual(len(capped.evidence["items"]), feedback_queue.ITEMS_LIMIT)
+        self.assertIn("3 more locks", json.dumps(capped.evidence["notes"]))
 
     def test_dedup_keys_are_stable(self):
-        from .feedback_producers import lock_hint
+        from .feedback_producers import lock_hint, region_hint
         from .lock_clarity import Verdict
         hall = self.site("lock:/uc/door_hall:11,5")
-        generic = lock_hint(hall, Verdict("generic"), days=self.days)
-        later = lock_hint(hall, Verdict("generic"), days=(*self.days, "2026-12-01"))
+        generic = region_hint("generic", "underground_city_a", [(hall, DAYS)],
+                              trigger=hall.subject, day=DAYS[-1])
+        later = region_hint("generic", "underground_city_a", [(hall, (*DAYS, "2026-12-01"))],
+                            trigger=hall.subject, day="2026-12-01")
         self.assertEqual(generic.fingerprint, later.fingerprint)
-        unexplained = lock_hint(hall, Verdict("unexplained"), days=self.days)
+        self.assertNotEqual(generic.occurrence, later.occurrence)
+        unexplained = lock_hint(hall, Verdict("unexplained"), days=DAYS)
         # Pinned: a change to a subject or claim would orphan filed issues.
         self.assertEqual(
             (feedback_queue.short_fingerprint(generic.fingerprint),
              feedback_queue.short_fingerprint(unexplained.fingerprint)),
             ("pt-db25a08ce38e", "pt-9dd62cd3a3fc"))
 
-    def test_the_ledger_counts_days_and_stays_bounded(self):
+    def test_the_ledger_counts_valid_days_and_stays_bounded(self):
         from . import lock_clarity
-        ledger = lock_clarity.EncounterLedger({"lock:/a:1,1": ["2026-11-19", "2026-11-18", 3],
-                                               "bad": "x"})
+        ledger = lock_clarity.EncounterLedger({"lock:/a:1,1": [
+            "2026-11-19", "2026-11-18", 3, "2026-13-01", "2026-11-31", "yesterday",
+            "2026-11-18x", "2026-1-05"], "bad": "x"})
         self.assertEqual(ledger.get("lock:/a:1,1"), ["2026-11-18", "2026-11-19"])
-        self.assertFalse(ledger.add("lock:/a:1,1", "2026-11-19"))
-        self.assertTrue(ledger.add("lock:/a:1,1", "2026-11-20"))
+        self.assertIsNone(ledger.with_day("lock:/a:1,1", "2026-11-19"))
+        self.assertIsNone(ledger.with_day("lock:/a:1,1", "2026-02-30"))
+        added = ledger.with_day("lock:/a:1,1", "2026-11-20")
+        # The original is unchanged until the caller keeps the copy.
+        self.assertEqual(len(ledger.get("lock:/a:1,1")), 2)
+        self.assertEqual(len(added.get("lock:/a:1,1")), 3)
         for day in range(30):
-            ledger.add("lock:/a:1,1", f"2026-12-{day + 1:02d}")
-        self.assertEqual(len(ledger.get("lock:/a:1,1")), lock_clarity.DAYS_KEPT)
+            added = added.with_day("lock:/a:1,1", f"2026-12-{day + 1:02d}")
+        self.assertEqual(len(added.get("lock:/a:1,1")), lock_clarity.DAYS_KEPT)
         for index in range(lock_clarity.LEDGER_LIMIT + 5):
-            ledger.add(f"lock:/m:{index},0", "2026-12-01")
-        self.assertEqual(len(ledger.value()), lock_clarity.LEDGER_LIMIT)
-        self.assertNotIn("lock:/a:1,1", ledger.value())
+            added = added.with_day(f"lock:/m:{index},0", "2026-12-01")
+        self.assertEqual(len(added.value()), lock_clarity.LEDGER_LIMIT)
+        self.assertNotIn("lock:/a:1,1", added.value())
 
 
 class LockClarityContentTests(unittest.TestCase):
@@ -42956,9 +43047,32 @@ class LockClarityContentTests(unittest.TestCase):
             "drow annihilator",
             "/shattered_islands/strakewood_island/underground_city/underground_city_5_2_-1",
             (4, 17)))
-        # A no_entry lock is never provided; a scripted lock id always is.
         self.assertNotIn("no_entry", graph.key_sources)
         self.assertLessEqual(graph.scripted_lock_ids, set(unlocks.gate_counts(graph)))
+        self.assertIn("creation_house_connection_marker", graph.marker_lock_ids)
+
+    def test_real_door_messages_decide_the_verdicts(self):
+        from .lock_clarity import LockIndex, verdict
+        from .observations import load_authored_content
+        content = load_authored_content()
+        index = LockIndex.build(built_graph(), content)
+        uc = "/shattered_islands/strakewood_island/underground_city/"
+
+        def judge(subject, texts=()):
+            site = index.by_subject[subject]
+            rows = [lock_row(key, text) for key, text in zip(site.near_keys, texts)]
+            return verdict(site, days=DAYS, rows=rows, names=content.names).kind
+
+        self.assertEqual(judge(f"lock:{uc}underground_city_4_4_-1:11,5"), "generic")
+        self.assertEqual(judge("lock:/shattered_islands/world_4_67_-1:10,15", [DROW_LORE]),
+                         "unexplained")
+        # The drow-key checker in front of the one-way door: no draft.
+        self.assertEqual(judge(f"lock:{uc}underground_city_5_2_-1:7,3", [
+            "It seems that you are prevented from reaching the door for some reason..."]),
+            "unopenable")
+        # Asteria's gates name their keys: no draft.
+        self.assertEqual(judge("lock:/shattered_islands/world_6_44_-1:14,1"), "clear")
+        self.assertEqual(judge("lock:/shattered_islands/world_2_68_-1:0,7"), "unexplained")
 
 
 class LockClarityClientTests(unittest.TestCase):
@@ -42967,6 +43081,7 @@ class LockClarityClientTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.content = lock_content(Path(self.directory.name))
         self.graph = lock_graph()
+        self.clock = 1000.0
 
     def client(self):
         from unittest.mock import AsyncMock
@@ -42984,13 +43099,20 @@ class LockClarityClientTests(unittest.TestCase):
         ObservationTests.at("/world/elsewhere", 1, 1, client)
         return client
 
-    @staticmethod
-    def meet(client, x, y, at, path="/world/stairs"):
+    def step(self, client, path, x, y, at, dwell=0.0):
+        """A map update putting her on a square on day ``at``, and one
+        ``dwell`` seconds later while she still stands there."""
         ObservationTests.at(path, x, y, client)
-        # As a MAP2 update does, on the given day.
-        client._lock_square = None
-        with patch("time.time", return_value=at):
-            client._observe_square()
+        for _ in (0, 1) if dwell else (0,):
+            with patch("time.time", return_value=at), \
+                    patch("time.monotonic", return_value=self.clock):
+                client._observe_square()
+            self.clock += dwell
+
+    def meet(self, client, x, y, at, path="/world/stairs"):
+        self.step(client, "/world/elsewhere", 1, 1, at)
+        self.step(client, path, x, y, at, dwell=3.0)
+        self.step(client, "/world/elsewhere", 1, 1, at)
 
     def drafts(self, client):
         return client._memory_store().feedback_items("Sera")
@@ -42999,55 +43121,102 @@ class LockClarityClientTests(unittest.TestCase):
         client = self.client()
         self.meet(client, 10, 14, DAY1)
         # She reads the gate's magic mouth (its lore) beside it.
+        ObservationTests.at("/world/stairs", 10, 14, client)
         ObservationTests.say(client, DROW_LORE, color="00ffff")
-        self.meet(client, 9, 14, DAY1 + 60)
-        self.meet(client, 30, 30, DAY1 + 120)
+        self.meet(client, 9, 15, DAY1 + 60)
         self.assertEqual(self.drafts(client), [])
         # A restart keeps the day she met it.
         again = self.client()
-        self.meet(again, 11, 14, DAY2)
+        self.meet(again, 11, 15, DAY2)
         draft, = self.drafts(again)
         self.assertEqual((draft["subject"], draft["kind"], draft["repo"], draft["occurrences"]),
                          ("lock:/world/stairs:10,15", "hint", "atrinik/content", 1))
         self.assertIn(DROW_LORE, draft["body_md"])
-        self.assertIn("- 2026-11-18: stood next to the metal gate", draft["body_md"])
-        self.assertIn("- 2026-11-19: stood next to the metal gate", draft["body_md"])
+        self.assertIn("- 2026-11-18: stopped in front of the metal gate", draft["body_md"])
+        self.assertIn("- 2026-11-19: stopped in front of the metal gate", draft["body_md"])
         text = (draft["title"] + draft["body_md"]).casefold()
         for private in ("seraacct", "hunter2", "sera"):
             self.assertNotRegex(text, rf"(?<!\w){private}(?!\w)")
-        # The same day again adds nothing; a third day is one occurrence more.
         self.meet(again, 10, 14, DAY2 + 60)
         self.meet(again, 10, 16, DAY2 + 86_400)
         draft, = self.drafts(again)
         self.assertEqual((draft["occurrences"], draft["days"]), (2, 2))
 
-    def test_a_silent_double_door_joins_its_regions_draft(self):
+    def test_walking_past_or_a_diagonal_is_no_meeting(self):
         client = self.client()
         for at in (DAY1, DAY2):
-            self.meet(client, 30, 30, at, "/uc/door_hall")
-            self.meet(client, 11, 6, at, "/uc/door_hall")
-            self.meet(client, 12, 4, at, "/uc/door_hall")
-        draft, = self.drafts(client)
-        self.assertEqual((draft["subject"], draft["occurrences"]),
-                         ("region-generic:underground_city_a", 1))
-        self.assertIn("no message at all", draft["body_md"])
-        self.assertIn("carried by `Vlassa`", draft["body_md"])
+            self.step(client, "/uc/door_hall", 11, 6, at)        # passing by
+            self.step(client, "/uc/door_hall", 13, 6, at, dwell=3.0)   # diagonal
+            self.step(client, "/world/elsewhere", 1, 1, at)
+        self.assertEqual(client._lock_ledger_now("Sera").get("lock:/uc/door_hall:11,5"), [])
+        # Stopping in front counts, on leaving as well as while standing.
+        self.step(client, "/uc/door_hall", 12, 6, DAY1)
+        self.clock += 3.0
+        self.step(client, "/world/elsewhere", 1, 1, DAY1)
+        self.assertEqual(client._lock_ledger_now("Sera").get("lock:/uc/door_hall:11,5"),
+                         ["2026-11-18"])
 
-    def test_she_carrying_the_key_or_an_unread_sign_holds_the_draft(self):
+    def test_the_regions_draft_follows_the_current_verdicts(self):
+        client = self.client()
+        for at in (DAY1, DAY2):
+            self.meet(client, 5, 6, at, "/uc/sign_room")
+            self.meet(client, 11, 6, at, "/uc/door_hall")
+        # The storeroom's sign is unread: only the double door is listed.
+        draft, = self.drafts(client)
+        self.assertEqual(draft["subject"], "region-generic:underground_city_a")
+        self.assertEqual([item["key"] for item in json.loads(draft["evidence_json"])["items"]],
+                         ["lock:/uc/door_hall:11,5"])
+        self.assertIn("carried by `Vlassa`", draft["body_md"])
+        self.assertNotIn("no message", draft["body_md"])
+        # She reads the sign; the storeroom joins on its next meeting.
+        ObservationTests.at("/uc/sign_room", 5, 10, client)
+        client.state.place_item(Item(80, location=0, item_type=98, name="sign"), 0)
+        asyncio.run(client.apply(80))
+        ObservationTests.say(client, "Mind the step.", color="00ffff")
+        self.meet(client, 5, 6, DAY2 + 86_400, "/uc/sign_room")
+        draft, = self.drafts(client)
+        self.assertEqual([item["key"] for item in json.loads(draft["evidence_json"])["items"]],
+                         ["lock:/uc/door_hall:11,5", "lock:/uc/sign_room:5,5"])
+        # A book names Key 1: the double door drops out at its next meeting.
+        client._memory_store().record_fact("Sera", {
+            "kind": "key-name", "subject": "book:x", "value": "Underground City Key 1",
+            "confidence": 0.6, "status": "candidate", "parser": "key-name/1", "detail": "",
+            "observation_id": None, "inputs": "", "expires_at": None, "at": DAY2})
+        self.meet(client, 11, 6, DAY2 + 2 * 86_400, "/uc/door_hall")
+        draft, = self.drafts(client)
+        self.assertEqual([item["key"] for item in json.loads(draft["evidence_json"])["items"]],
+                         ["lock:/uc/sign_room:5,5"])
+        self.assertNotIn("Vlassa", draft["body_md"])
+        # She carries the storeroom key: it drops out when the region is
+        # judged again (here, for another door of it).
+        client.state.place_item(Item(91, item_type=c.TYPE_KEY, name="storeroom key"),
+                                client.state.player_tag)
+        for at in (DAY2 + 3 * 86_400, DAY2 + 4 * 86_400):
+            self.meet(client, 3, 4, at, "/uc/side")
+        draft, = self.drafts(client)
+        self.assertEqual([item["key"] for item in json.loads(draft["evidence_json"])["items"]],
+                         ["lock:/uc/side:3,3"])
+
+    def test_a_key_she_carries_holds_the_meeting(self):
         client = self.client()
         key = Item(90, item_type=c.TYPE_KEY, name="Underground City Key 1")
         client.state.place_item(key, client.state.player_tag)
         for at in (DAY1, DAY2):
-            self.meet(client, 30, 30, at, "/uc/door_hall")
             self.meet(client, 11, 6, at, "/uc/door_hall")
-        # The sign near the storeroom door is never read: no verdict.
-        for at in (DAY1, DAY2):
-            self.meet(client, 30, 30, at, "/uc/sign_room")
-            self.meet(client, 5, 6, at, "/uc/sign_room")
         self.assertEqual(self.drafts(client), [])
-        self.assertEqual(client._lock_ledger.get("lock:/uc/door_hall:11,5"), [])
-        self.assertEqual(client._lock_ledger.get("lock:/uc/sign_room:5,5"),
-                         ["2026-11-18", "2026-11-19"])
+        self.assertEqual(client._lock_ledger_now("Sera").get("lock:/uc/door_hall:11,5"), [])
+
+    def test_a_failed_ledger_save_is_tried_again(self):
+        client = self.client()
+        memory = client._memory_store()
+        with patch.object(type(memory), "save", side_effect=sqlite3.OperationalError("locked")):
+            self.meet(client, 11, 6, DAY1, "/uc/door_hall")
+        self.assertEqual(client._lock_ledger_now("Sera").get("lock:/uc/door_hall:11,5"), [])
+        self.meet(client, 11, 6, DAY1 + 60, "/uc/door_hall")
+        self.assertEqual(client._lock_ledger_now("Sera").get("lock:/uc/door_hall:11,5"),
+                         ["2026-11-18"])
+        self.assertEqual(self.client()._lock_ledger_now("Sera").get(
+            "lock:/uc/door_hall:11,5"), ["2026-11-18"])
 
 
 class FeedbackRouteTests(unittest.IsolatedAsyncioTestCase):

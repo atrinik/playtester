@@ -274,13 +274,17 @@ def merge_evidence(stored: dict[str, Any] | None, new: dict[str, Any]) -> dict[s
     """The new evidence, keeping what earlier occurrences added: ``tried``
     lines (newest ``TRIED_LIMIT``), and an aggregate's ``items`` and the
     ``content_items`` that say what the content says about each (by
-    ``key``, newest ``ITEMS_LIMIT``)."""
+    ``key``, newest ``ITEMS_LIMIT``), unless the new evidence has
+    ``replace_items``: then its lists replace the stored ones."""
     merged = dict(new)
     if not isinstance(stored, dict):
         return merged
     tried = [line for line in stored.get("tried", []) if line not in new.get("tried", [])]
     merged["tried"] = (tried + list(new.get("tried", [])))[-TRIED_LIMIT:]
     for name in ("items", "content_items"):
+        if new.get("replace_items"):
+            # The producer rebuilt the whole list: what it left out is gone.
+            break
         items: dict[str, Any] = {}
         for item in [*stored.get(name, []), *new.get(name, [])]:
             if isinstance(item, dict) and item.get("key"):

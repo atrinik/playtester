@@ -602,6 +602,9 @@ class WorldGraph:
         # lock ids a map script or interface names (a possible provider).
         self.key_sources: dict[str, list[lock_clarity.KeySource]] = defaultdict(list)
         self.scripted_lock_ids: frozenset[str] = frozenset()
+        # Lock ids a marker gives as a force (type 55: its slaying or race),
+        # which opens a lock like a key.
+        self.marker_lock_ids: set[str] = set()
         self.monster_levels: dict[str, int] = {}
         # Archetype-level passive identities remain valid when the protocol
         # viewport shows a creature across a tiled-map seam. The object then
@@ -982,6 +985,10 @@ class WorldGraph:
                         (x, y), req.NONE) & req.requires(
                             req.Item(door_lock_id) if door_lock_id else
                             req.Unknown("locked door without a key id"))
+                if obj_type == "55":
+                    for value in (lock_id, one(attrs, "race", base.get("race"))):
+                        if value:
+                            self.marker_lock_ids.add(str(value))
                 if obj_type == "64":
                     checker = _checker_requirement(attrs, base)
                     if checker is not None:
@@ -1276,6 +1283,7 @@ class WorldGraph:
                         if lock_id not in gated]:
             del self.key_sources[lock_id]
         self.scripted_lock_ids = lock_clarity.scripted_lock_ids(gated, self.map_root)
+        self.marker_lock_ids &= set(gated)
         dialogue_edges.compile_graph(
             self, npc_interfaces, quest_gates,
             lambda source, destination, x, y, dx, dy, npc: MapEdge(
