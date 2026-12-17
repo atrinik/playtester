@@ -382,6 +382,41 @@ def _coord(node: dict, parent: dict | None, name: str) -> int:
     return int(value or 0)
 
 
+def _placed_at(obj: dict, parent_of: dict[int, dict | None]) -> tuple[int, int]:
+    """The square of an object: its own, or its nearest ancestor's (an
+    object in a creature's inventory stands where the creature does)."""
+    point: list[int | None] = [None, None]
+    node: dict | None = obj
+    while node is not None and None in point:
+        for index, axis in enumerate(("x", "y")):
+            if point[index] is None and one(node["attrs"], axis) is not None:
+                point[index] = int(one(node["attrs"], axis) or 0)
+        node = parent_of.get(id(node))
+    return int(point[0] or 0), int(point[1] or 0)
+
+
+def _loose_key(obj: dict, parent_of: dict[int, dict | None],
+               archetypes: dict[str, dict]) -> bool:
+    """Whether a map-placed key lies loose for her to pick up: on the map
+    itself or in unlocked containers (type 122) only, and neither it nor
+    any of them ``startequip`` (destroyed with its holder, never dropped).
+    A key held by anything else (a creature, a spawn point's template, a
+    creator that makes it when triggered) is not loose; a monster's quest
+    drop is a KeyCarrier. When unsure, not loose."""
+    node: dict | None = obj
+    while node is not None:
+        base = archetypes.get(node["arch"], {}).get("attrs", {})
+        attrs = node["attrs"]
+        if one(attrs, "startequip", base.get("startequip")) == "1":
+            return False
+        if node is not obj and (
+                str(one(attrs, "type", base.get("type")) or "") != str(c.TYPE_CONTAINER) or
+                one(attrs, "slaying", base.get("slaying"))):
+            return False
+        node = parent_of.get(id(node))
+    return True
+
+
 def _authored_peaceful(attrs: dict, base: dict, obj_type) -> bool:
     """Whether a map object is authored peaceful: unaggressive, or an NPC
     (type 83) that is friendly, not attackable, invulnerable or of a
@@ -670,6 +705,12 @@ class WorldGraph:
         # The authored name of each savebed, such as "hammock to reality".
         self.savebed_names: dict[tuple[str, int, int], str] = {}
         self.access_item_names: dict[str, set[str]] = defaultdict(set)
+        # Content truth for hint clarity (lock_clarity.py): where each
+        # gating lock id's loose map-placed key lies (_loose_key), and the
+        # key doors: each door or gate square with its own slaying, whose
+        # message the server prints (door.c) when her key does not match.
+        self.loose_keys: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
+        self.key_doors: dict[tuple[str, int, int], str] = {}
         # Monsters that carry a key to a lock that gates a tile, by lock id
         # (_monster_key_carriers): what a key hunt (key_hunt_verdict) kills.
         self.key_carriers: dict[str, list[KeyCarrier]] = {}
@@ -840,6 +881,7 @@ class WorldGraph:
             self._add_declared_tiles(node, header_attrs)
             self._add_coordinate_tiles(node)
             objects = list(flatten(parsed["objects"]))
+            parent_of = {id(child): holder for child, holder in objects}
             for lock_id, carrier in _monster_key_carriers(
                     source, parsed["objects"], archetypes):
                 self.key_carriers.setdefault(lock_id, []).append(carrier)
@@ -1046,6 +1088,8 @@ class WorldGraph:
                         (x, y), req.NONE) & req.requires(
                             req.Item(door_lock_id) if door_lock_id else
                             req.Unknown("locked door without a key id"))
+                if obj_type == "20" and lock_id:
+                    self.key_doors[(source, x, y)] = str(lock_id)
                 if obj_type == "64":
                     checker = _checker_requirement(attrs, base)
                     if checker is not None:
@@ -1070,6 +1114,9 @@ class WorldGraph:
                     # the server's key_match(); a key ring container with
                     # slaying "locked" is not a key.
                     self.access_item_names[lock_id].add(name.casefold())
+                    if _loose_key(obj, parent_of, archetypes):
+                        self.loose_keys[lock_id].append(
+                            (source, *_placed_at(obj, parent_of)))
                 if name:
                     point = Waypoint(source, x, y, name, obj["arch"])
                     self.landmarks.append(point)
@@ -1333,6 +1380,9 @@ class WorldGraph:
         for lock_id in [lock_id for lock_id in self.access_item_names
                         if lock_id not in gated]:
             del self.access_item_names[lock_id]
+        for lock_id in [lock_id for lock_id in self.loose_keys
+                        if lock_id not in gated]:
+            del self.loose_keys[lock_id]
         # A carrier counts only when its key's name is an alias of that
         # lock: otherwise her access would never show the key she got.
         self.key_carriers = {

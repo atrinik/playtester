@@ -28,11 +28,12 @@ from .model import (APARTMENT_LAYOUTS, STARTER_APARTMENT, STARTER_APARTMENT_BED,
                     InterfaceState, Item, MapObject, MapState, PartyVitals,
                     TileAnimation)
 from .alerts import ProgressWatch
-from .memory import BotMemory
+from .memory import FEEDBACK_RENDER_STATUSES, FEEDBACK_SYNC_STATUSES, BotMemory
 from .metrics import BotMetrics
 from . import facts as fact_parsers
 from . import feedback
 from . import feedback_producers
+from . import lock_clarity
 from .observations import AuthoredContent, Observation, ObservationRecorder, text_hash
 from . import post_mortem
 from .owner_watch import OwnerWatchRecorder, name_digest
@@ -288,6 +289,16 @@ def _after(records: list, mark: Any) -> list:
     return records
 
 
+def _lock_reach_on_worker(graph: Any, lock_ids: list[str]) -> dict[str, bool]:
+    """lock_clarity.obtainable_locks on this planner worker's view of
+    ``graph`` (its own caches); on the calling thread when run inline."""
+    from . import planner
+    generation = planner.worker_generation()
+    if generation is not None and hasattr(graph, "planner_view"):
+        graph = graph.planner_view(generation)
+    return lock_clarity.obtainable_locks(graph, lock_ids)
+
+
 class AtrinikClient:
     BANK_BALANCE_CACHE_SECONDS = 6 * 60 * 60
     # Prometheus activity metrics; None on a client built without __init__.
@@ -439,6 +450,27 @@ class AtrinikClient:
         # The maps each strict errand was refused from, per UTC day,
         # errand and destination (note_strict_unroutable), newest last.
         self._strict_sources: dict[tuple[str, ...], list[str]] = {}
+        # Lock hint clarity (lock_clarity.py): the lock index of the world
+        # graph (built on first use), the days she met each lock (read on
+        # first use after her memory loads), the (lock, day) pairs already
+        # counted in this process, the square last checked and when
+        # meetings may try the ledger again after a failed read or write.
+        self._lock_index: tuple[Any, Any, lock_clarity.LockIndex] | None = None
+        self._lock_ledger: lock_clarity.EncounterLedger | None = None
+        self._lock_met: set[tuple[str, str]] = set()
+        self._lock_square: tuple[str, int, int] | None = None
+        self._lock_since = 0.0
+        self._lock_retry_at = 0.0
+        # The planner job finding whether one lock id's key she can likely
+        # get (lock_clarity.obtainable_locks): (index, future), one at a
+        # time; when to start the next after a failure and the back-off
+        # (doubling from RETRY_SECONDS to REACH_RETRY_MAX); and the
+        # meetings (character, door, day) waiting for the answers, by
+        # region.
+        self._lock_reach_job: tuple[Any, Any] | None = None
+        self._lock_reach_retry_at = 0.0
+        self._lock_reach_backoff = 0.0
+        self._lock_pending: dict[str, tuple[str, str, str]] = {}
         # Her pattern counts across days (feedback_producers.tally): silent
         # server refusals, farm windows and self-bug records, loaded with
         # her memory and saved by note_pattern_feedback when changed.
@@ -534,6 +566,8 @@ class AtrinikClient:
         self._feedback_patterns_dirty = False
         self._feedback_senders = None
         self._feedback_sweep(character)
+        self._lock_ledger = None
+        self._lock_met.clear()
         # The life boundary in this (possibly reloaded) ledger: the previous
         # report's mark, found by value, or, in a fresh process with no mark,
         # the restored ledger's last death.
@@ -2803,6 +2837,269 @@ class AtrinikClient:
         if found is not None:
             self._note_feedback([found], str(count))
 
+    def _observe_square(self) -> None:
+        """What a map update tells her ledgers about her square: the
+        observation recorder's position, and the locks she stands next to."""
+        self._observe(lambda recorder: recorder.note_position(self.state))
+        self.note_lock_encounters()
+
+    def lock_index(self) -> "lock_clarity.LockIndex | None":
+        """The locks of her world graph (lock_clarity.LockIndex), built once
+        for the graph and authored-text index she has; None without a graph."""
+        graph = getattr(self, "world_graph", None)
+        if graph is None:
+            return None
+        content = self.authored_content
+        cached = self._lock_index
+        if cached is None or cached[0] is not graph or cached[1] is not content:
+            self._lock_index = cached = (graph, content,
+                                         lock_clarity.LockIndex.build(graph, content))
+            # A job still running for the old index is let finish and its
+            # answer dropped (_lock_reach_poll); no more is started for it.
+            self._lock_pending = {}
+            self._lock_reach_backoff = self._lock_reach_retry_at = 0.0
+            self._lock_reach_start()
+        return cached[2]
+
+    def _lock_reach_start(self) -> None:
+        """Start the planner job for the next lock id of the index whose
+        key she may get, those of regions with a waiting meeting first:
+        one lock id a job (about 0.3 s, so never on the event loop: on the
+        worker's planner view, whose caches are its own), one job at a
+        time, ``brief`` so an urgent trip still plans on the worker."""
+        cached = self._lock_index
+        if (cached is None or self._lock_reach_job is not None or
+                time.monotonic() < self._lock_reach_retry_at):
+            return
+        graph, _, index = cached
+        waiting = {site.lock_id for region in self._lock_pending
+                   for site in index.by_region.get(region, [])}
+        lock_ids = [lock_id for lock_id in index.lock_ids()
+                    if not index.obtainable_known(lock_id)]
+        if not lock_ids:
+            return
+        lock_id = min(lock_ids, key=lambda lock_id: (lock_id not in waiting, lock_id))
+        from . import planner
+        self._lock_reach_job = (index, planner.submit(_lock_reach_on_worker, graph,
+                                                      [lock_id], brief=True))
+
+    def _lock_reach_poll(self, character: str) -> None:
+        """Take each answer the planner jobs have, start the next, and judge
+        every waiting meeting whose region's doors are all answered; after
+        a failure, start again after the back-off. An answer for an index
+        since rebuilt is dropped."""
+        while self._lock_reach_job is not None and self._lock_reach_job[1].done():
+            index, future = self._lock_reach_job
+            self._lock_reach_job = None
+            cached = self._lock_index
+            if cached is None or cached[2] is not index:
+                self._lock_reach_start()
+                continue
+            try:
+                index.learn(future.result())
+            except Exception as error:
+                self._lock_reach_backoff = min(
+                    lock_clarity.REACH_RETRY_MAX,
+                    self._lock_reach_backoff * 2 or lock_clarity.RETRY_SECONDS)
+                log.warning("lock key search failed: %s; trying again in %.0f s",
+                            error, self._lock_reach_backoff)
+                self._lock_reach_retry_at = time.monotonic() + self._lock_reach_backoff
+                return
+            self._lock_reach_backoff = 0.0
+            self._lock_judge_waiting(character, index)
+            self._lock_reach_start()
+        if self._lock_reach_job is None:
+            self._lock_reach_start()
+
+    def _lock_judge_waiting(self, character: str, index: "lock_clarity.LockIndex") -> None:
+        """Judge each waiting meeting of ``character`` whose region's doors
+        all have their answer."""
+        ready = [region for region, (who, _, _) in self._lock_pending.items()
+                 if who == character and all(
+                     index.obtainable_known(site.lock_id)
+                     for site in index.by_region.get(region, []))]
+        if not ready:
+            return
+        ledger = self._lock_ledger_now(character)
+        if ledger is None:
+            return
+        for region in ready:
+            _, subject, day = self._lock_pending.pop(region)
+            site = index.by_subject.get(subject)
+            if site is not None:
+                self._judge_locks(character, index, ledger, site, day)
+
+    def note_lock_encounters(self) -> None:
+        """Count a day she stopped in front of a lock without a key that
+        opens it (lock_clarity.py, docs/LEARNING_AND_FEEDBACK.md 4.9): on a
+        walkable square beside it, not diagonally, for DWELL_SECONDS or
+        more, so walking past or a lock behind a wall corner never counts.
+        Once the fair-chance rule holds, each new day's meeting judges the
+        lock and its region and notes the drafts. One ledger write a lock a
+        day at most; never fails play."""
+        character = getattr(self, "_memory_character", "")
+        if not character or character != self.state.player_name:
+            return
+        m = self.state.map
+        square = (m.path, m.world_x, m.world_y)
+        now = time.monotonic()
+        try:
+            self._lock_reach_poll(character)
+            if square != self._lock_square:
+                previous, since = self._lock_square, self._lock_since
+                self._lock_square, self._lock_since = square, now
+                if previous is not None and now - since >= lock_clarity.DWELL_SECONDS:
+                    self._lock_meet(character, previous)
+            elif now - self._lock_since >= lock_clarity.DWELL_SECONDS:
+                self._lock_meet(character, square)
+        except Exception:
+            log.exception("lock clarity failed")
+
+    def _lock_meet(self, character: str, square: tuple[str, int, int]) -> None:
+        index = self.lock_index()
+        sites = index.beside(*square) if index is not None else []
+        if not sites or time.monotonic() < self._lock_retry_at:
+            return
+        day = lock_clarity.utc_day(time.time())
+        if len(self._lock_met) > 10_000:
+            self._lock_met.clear()
+        sites = [site for site in sites if (site.subject, day) not in self._lock_met]
+        if not sites:
+            return
+        from .unlocks import carried_objects
+        carried = carried_objects(self.state)
+        for site in sites:
+            # A key she carries opens it, or whether one does is unknown
+            # (an ambiguous key name): not a meeting without a key, and not
+            # looked at again today.
+            if index.opens(site, carried) is not False:
+                self._lock_met.add((site.subject, day))
+                continue
+            self._lock_encounter(character, index, site, day)
+
+    def _lock_failed(self, what: str, error: Exception) -> None:
+        """A ledger read or write failed: meetings wait a while."""
+        log.warning("lock encounter %s failed: %s", what, error)
+        self._lock_retry_at = time.monotonic() + lock_clarity.RETRY_SECONDS
+
+    def _lock_ledger_now(self, character: str) -> "lock_clarity.EncounterLedger | None":
+        """Her ledger, loaded once; None when it cannot be read now."""
+        if self._lock_ledger is None:
+            try:
+                stored = self._memory_store().load(
+                    character, lock_clarity.LEDGER_KIND, {}, max_bytes=1_000_000,
+                    timeout=FEEDBACK_READ_TIMEOUT)
+            except sqlite3.Error as error:
+                self._lock_failed("read", error)
+                return None
+            self._lock_ledger = lock_clarity.EncounterLedger(stored)
+        return self._lock_ledger
+
+    def _lock_encounter(self, character: str, index: "lock_clarity.LockIndex",
+                        site: "lock_clarity.LockSite", day: str) -> None:
+        memory = self._memory_store()
+        ledger = self._lock_ledger_now(character)
+        if ledger is None:
+            return
+        updated = ledger.with_day(site.subject, day)
+        if updated is not None:
+            try:
+                memory.save(character, lock_clarity.LEDGER_KIND, updated.value(),
+                            timeout=FEEDBACK_READ_TIMEOUT)
+            except sqlite3.Error as error:
+                # Not counted; meetings wait a while before trying again.
+                self._lock_failed("write", error)
+                return
+            self._lock_ledger = ledger = updated
+        self._lock_met.add((site.subject, day))
+        if len(ledger.get(site.subject)) < lock_clarity.FAIR_DAYS:
+            return
+        self._judge_locks(character, index, ledger, site, day)
+
+    def _judge_locks(self, character: str, index: "lock_clarity.LockIndex",
+                     ledger: "lock_clarity.EncounterLedger",
+                     site: "lock_clarity.LockSite", day: str) -> None:
+        """Judge the door she met and every door of its region she met on
+        enough days, and rebuild the region's draft from the doors that are
+        generic now (and whose key she can likely get): when the door she
+        met is one of them, or when the stored item lists it. Which doors a
+        region lists never depends on the keys she carries.
+
+        A stored item the filer is working on, or that is fixed, closed,
+        rejected, a duplicate, snoozed or withdrawn, is left alone: never
+        reopened, so a hint the owner fixed in a way she cannot see (an NPC,
+        a distant sign, a book) is never filed again. With no door left, an
+        unfiled item is withdrawn (memory.withdraw_feedback: a status nothing
+        files or queues), and a filed one is updated to say no door
+        qualifies now."""
+        memory = self._memory_store()
+        region = lock_clarity.region_of(site)
+        subject = feedback_producers.LOCK_GENERIC_PREFIX + region
+        try:
+            item_id, status, listed = self._lock_region_item(character, subject)
+            if status and status not in FEEDBACK_RENDER_STATUSES:
+                return
+            known = [row for kind in ("key-name", "key-holder")
+                     for row in memory.facts(character, kind=kind, limit=1000,
+                                             timeout=FEEDBACK_READ_TIMEOUT)]
+            content = self.authored_content
+            names = content.names if content is not None else None
+            entries, met_generic = [], False
+            for other in index.by_region.get(region, [site]):
+                days = ledger.get(other.subject)
+                if len(days) < lock_clarity.FAIR_DAYS:
+                    continue
+                rows = memory.observations_from(character, other.near_keys,
+                                                timeout=FEEDBACK_READ_TIMEOUT)
+                if not lock_clarity.generic(other, days=days, rows=rows, facts=known,
+                                            names=names):
+                    continue
+                obtainable = index.obtainable(other)
+                if obtainable is None:
+                    # The planner jobs have not answered yet: judged when
+                    # they have (the region's latest meeting).
+                    self._lock_pending[region] = (character, site.subject, day)
+                    return
+                if obtainable:
+                    entries.append((other, days))
+                    met_generic = met_generic or other.subject == site.subject
+        except sqlite3.Error as error:
+            self._lock_failed("judgement read", error)
+            return
+        if not met_generic and site.subject not in listed:
+            return
+        others = self._feedback_other_names()
+        found = feedback_producers.region_hint(
+            region, entries, trigger=site.subject, day=day,
+            private=self._feedback_private(others),
+            update_only=status in FEEDBACK_SYNC_STATUSES,
+            stats=self.state.stats, players_present=self._players_present())
+        if found is not None:
+            self._note_feedback([found], others=others)
+        elif item_id is not None and status not in FEEDBACK_SYNC_STATUSES:
+            try:
+                memory.withdraw_feedback(character, item_id, timeout=FEEDBACK_READ_TIMEOUT)
+            except sqlite3.Error as error:
+                self._lock_failed("withdrawal", error)
+
+    def _lock_region_item(self, character: str, subject: str
+                          ) -> tuple[int | None, str, set[str]]:
+        """The id and status of a region's stored item (None and "" without
+        one) and the doors it lists now."""
+        for item in self._memory_store().feedback_items(
+                character, subject_prefix=subject, limit=10,
+                timeout=FEEDBACK_READ_TIMEOUT):
+            if item.get("subject") != subject:
+                continue
+            try:
+                evidence = json.loads(item.get("evidence_json") or "{}")
+            except ValueError:
+                evidence = {}
+            return int(item["id"]), str(item.get("status") or ""), {
+                str(entry.get("key")) for entry in evidence.get("items", [])
+                if isinstance(entry, dict)}
+        return None, "", set()
+
     def _pattern_version(self, group: str) -> str:
         """The version a pattern group's counts are kept under: the one its
         draft's repository is about (feedback.relevant_version), so an issue
@@ -3904,7 +4201,7 @@ class AtrinikClient:
         owner_watch_capture(self, m)
         self._note_position(m)
         self._observe_map_change(old_path, m)
-        self._observe(lambda recorder: recorder.note_position(self.state))
+        self._observe_square()
         # Movement arrives in map packets, between stats packets and polls.
         self.progress_watch.observe(self.state)
         self.state.food_watch.observe(self.state)

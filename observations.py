@@ -210,6 +210,9 @@ class AuthoredSource:
     x: int
     y: int
     msg_hash: str    # "" when it has no authored message
+    # A door's or gate's authored message itself (what the server prints
+    # to anyone who tries to open it, types/door.c), else "".
+    text: str = ""
 
     @property
     def key(self) -> str:
@@ -319,6 +322,7 @@ class AuthoredContent:
                         digest = self._add_text(body)
                         if current is not None and depth == 1 and digest:
                             current.setdefault("msg", digest)
+                            current.setdefault("msg_text", "\n".join(body))
                         body = None
                     else:
                         body.append(line)
@@ -360,6 +364,7 @@ class AuthoredContent:
                 if line == "endmsg":
                     if stack:
                         stack[-1]["msg"] = self._add_text(body)
+                        stack[-1]["msg_text"] = "\n".join(body)
                     body = None
                 else:
                     body.append(line)
@@ -414,9 +419,12 @@ class AuthoredContent:
             kind = "magic_mouth"
         else:
             kind = "sign"
-        msg = obj.get("msg", base.get("msg", ""))
+        own = "msg" in obj
+        msg = obj.get("msg") if own else base.get("msg", "")
+        text = (obj.get("msg_text") if own else base.get("msg_text")) or ""
         self.sources.setdefault((key, x, y), []).append(
-            AuthoredSource(kind, str(name), key, x, y, msg or ""))
+            AuthoredSource(kind, str(name), key, x, y, msg or "",
+                           text if kind in ("door", "gate") and msg else ""))
 
 
 def authored_item_name(content: AuthoredContent, shown: str) -> str | None:

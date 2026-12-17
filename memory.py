@@ -99,6 +99,10 @@ FEEDBACK_RENDER_STATUSES = ("draft", "approved", "needs-review", "failed", "file
                             "filed-unlabelled")
 FEEDBACK_QUEUE_STATUSES = ("draft", "needs-review", "failed")
 FEEDBACK_SYNC_STATUSES = ("filed", "filed-unlabelled")
+# Items never filed that the filer has not claimed: what withdraw_feedback
+# may move to ``withdrawn``, a status nothing files, queues or renders.
+FEEDBACK_UNFILED_STATUSES = ("draft", "approved", "needs-review", "failed")
+FEEDBACK_WITHDRAWN = "withdrawn"
 FEEDBACK_RETRY_SECONDS = 86400.0
 # An issue's body is updated at most once a day, and only with text the
 # running bot screened in the last 15 minutes.
@@ -562,10 +566,10 @@ class BotMemory:
             db.close()
 
     def load(self, character: str, kind: str, default: Any, *,
-             max_bytes: int | None = None) -> Any:
+             max_bytes: int | None = None, timeout: float = 10.0) -> Any:
         """The stored value, or ``default``. With ``max_bytes``, a larger
         stored value is never fetched or decoded (SQLite checks its length)."""
-        with self._connect() as db:
+        with self._connect(timeout) as db:
             row = db.execute(
                 """SELECT CASE WHEN ? IS NULL OR length(CAST(value_json AS BLOB)) <= ?
                                THEN value_json END,
@@ -751,6 +755,24 @@ class BotMemory:
                    "source_key", "source_name", "attribution", "authored", "text")
         with self._connect(timeout) as db:
             rows = db.execute(query, params).fetchall()
+        return [dict(zip(columns, row)) for row in rows]
+
+    def observations_from(self, character: str, source_keys: Iterable[str], *,
+                          timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Her stored observations of these sources (every text each sent),
+        oldest first; at most 500 keys are asked for."""
+        keys = sorted({str(key) for key in source_keys if key})[:500]
+        if not keys:
+            return []
+        columns = ("id", "first_at", "last_at", "seen", "map", "x", "y", "source_kind",
+                   "source_key", "source_name", "attribution", "authored", "text")
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                f"""SELECT {", ".join(columns)} FROM observations
+                    WHERE server = ? AND account = ? AND character = ?
+                      AND source_key IN ({", ".join("?" for _ in keys)})
+                    ORDER BY first_at, id""",
+                (self.server, self.account, character.casefold(), *keys)).fetchall()
         return [dict(zip(columns, row)) for row in rows]
 
     def observation_counts(self, character: str, *,
@@ -1173,6 +1195,26 @@ class BotMemory:
                          AND status = 'draft'
                        ORDER BY occurrences, last_seen, id LIMIT ?)""",
                 (*scope, excess))
+
+    def withdraw_feedback(self, character: str, item_id: int, *,
+                          timeout: float = 10.0) -> bool:
+        """Mark one item ``withdrawn`` when its producer's claim no longer
+        holds: one statement, only while it is in ``FEEDBACK_UNFILED_STATUSES``
+        and has no issue. Nothing files, queues or renders a withdrawn item
+        again (the filer claims an approved item by moving it to
+        ``checking``, so a claimed one stays). The row is kept: its
+        fingerprint and the filer's audit stay with it. An issue a lost
+        create made of it (``failed`` with no URL) stays as GitHub has it.
+        Returns whether it was withdrawn."""
+        statuses = FEEDBACK_UNFILED_STATUSES
+        with self._connect(timeout) as db:
+            return db.execute(
+                f"""UPDATE feedback_items SET status = ?
+                    WHERE server = ? AND account = ? AND character = ? AND id = ?
+                      AND status IN ({', '.join('?' * len(statuses))})
+                      AND coalesce(issue_url, '') = ''""",
+                (FEEDBACK_WITHDRAWN, self.server, self.account, character.casefold(),
+                 int(item_id), *statuses)).rowcount == 1
 
     def withhold_feedback(self, character: str, ids: Iterable[int], *,
                           timeout: float = FEEDBACK_SAVE_TIMEOUT) -> None:

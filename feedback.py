@@ -49,7 +49,7 @@ KINDS = ("bug", "hint", "balance", "qol", "clarity")
 REPOS = ("atrinik/content", "atrinik/classic", "atrinik/playtester", "atrinik/tools")
 STATUSES = ("draft", "approved", "checking", "needs-review", "filing", "filed",
             "filed-unlabelled", "fixed", "closed", "rejected", "duplicate", "snoozed",
-            "failed")
+            "failed", "withdrawn")
 
 # Excerpts: at most this many lines and characters in a draft (4.10.3).
 EXCERPT_LINES = 10
@@ -275,20 +275,26 @@ class Finding:
 
 def merge_evidence(stored: dict[str, Any] | None, new: dict[str, Any]) -> dict[str, Any]:
     """The new evidence, keeping what earlier occurrences added: ``tried``
-    lines (newest ``TRIED_LIMIT``) and aggregate ``items`` (by ``key``,
-    newest ``ITEMS_LIMIT``)."""
+    lines (newest ``TRIED_LIMIT``), and an aggregate's ``items`` and the
+    ``content_items`` that say what the content says about each (by
+    ``key``, newest ``ITEMS_LIMIT``), unless the new evidence has
+    ``replace_items``: then its lists replace the stored ones."""
     merged = dict(new)
     if not isinstance(stored, dict):
         return merged
     tried = [line for line in stored.get("tried", []) if line not in new.get("tried", [])]
     merged["tried"] = (tried + list(new.get("tried", [])))[-TRIED_LIMIT:]
-    items: dict[str, Any] = {}
-    for item in [*stored.get("items", []), *new.get("items", [])]:
-        if isinstance(item, dict) and item.get("key"):
-            items.pop(item["key"], None)
-            items[item["key"]] = item
-    if items:
-        merged["items"] = list(items.values())[-ITEMS_LIMIT:]
+    for name in ("items", "content_items"):
+        if new.get("replace_items"):
+            # The producer rebuilt the whole list: what it left out is gone.
+            break
+        items: dict[str, Any] = {}
+        for item in [*stored.get(name, []), *new.get(name, [])]:
+            if isinstance(item, dict) and item.get("key"):
+                items.pop(item["key"], None)
+                items[item["key"]] = item
+        if items:
+            merged[name] = list(items.values())[-ITEMS_LIMIT:]
     return merged
 
 
@@ -324,8 +330,10 @@ def render(evidence: dict[str, Any], *, digest: str, occurrences: int, days: int
     section("What she saw", saw, quote(excerpts) if excerpts else "")
     section("What she expected", [_parts(evidence["expected"])]
             if evidence.get("expected") else [])
-    section("What the content says", [f"- {_parts(line)}"
-                                      for line in evidence.get("content", [])])
+    section("What the content says", [f"- {_parts(line)}" for line in [
+        *evidence.get("content", []),
+        *(item["text"] for item in evidence.get("content_items", [])
+          if isinstance(item, dict) and item.get("text"))]])
     section("What the server source says", [f"- {_parts(line)}"
                                             for line in evidence.get("server", [])])
     state = _parts(evidence.get("state")) if evidence.get("state") else ""

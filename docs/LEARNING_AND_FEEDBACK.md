@@ -2,10 +2,12 @@
 
 Status: design proposal. Phases F1 (the observation ledger), F2 (fact
 parsers and tile facts), F3 (effective item stats), F4 (scoring gear by
-effective stats), F5 (the draft feedback queue), F6 (GitHub filing, automatic since 2026-12-11), F10 (fights by
+effective stats), F5 (the draft feedback queue), F6 (GitHub filing, automatic since 2026-12-11), F9's
+key-door part (key doors that print only a default lock message, owner
+request 2026-12-17), F10 (fights by
 terrain) and W1 (watching the owner, recording only, behind a flag) are
 implemented; "F1 as built", "F2 as built", "F3 as built", "F4 as built", "F5 as built",
-"F6 as built", "F10 as built" and "W1 as built" in section 6 record where
+"F6 as built", "F9 as built", "F10 as built" and "W1 as built" in section 6 record where
 they differ from this text. Nothing else here is
 implemented, and nothing here changes behaviour until the phased pull
 requests at the end land.
@@ -512,7 +514,8 @@ CREATE TABLE feedback_items (
   status TEXT NOT NULL,       -- draft | approved | checking | needs-review |
                               -- filing | filed | filed-unlabelled |
                               -- fixed | closed |
-                              -- rejected | duplicate | snoozed | failed
+                              -- rejected | duplicate | snoozed | failed |
+                              -- withdrawn
   occurrences INTEGER NOT NULL,
   first_seen REAL, last_seen REAL,
   remote_candidates_json TEXT,-- related existing issues, once queued
@@ -1058,6 +1061,17 @@ Quests get the same treatment at the part level: a part whose journal text
 and dialogue gave her no fact that led to the place, item or NPC that
 completed it (as recorded by the quest executor) is `unexplained`.
 
+**Implemented for key doors, `generic` only** (`lock_clarity.py`, owner
+request 2026-12-17, narrowed after review of #197): key doors whose
+message is only the default lock text, and whose key she can most likely
+get (an internal filter only), are listed in one draft a region. `clear`, `misleading`, `unexplained`, `no-source`
+and `false-promise` need a judgement of what a text means and are not
+built. The fair-chance rule lacks its NPC part (F13) and reads signs and
+magic mouths on the door's own map only (not the maps tiled to it), and
+the door's message is taken from the content because she never tries a
+locked door (F7). "F9 as built" in section 6 has the details and the
+gaps.
+
 ### 4.10 The feedback queue
 
 #### 4.10.1 Kinds
@@ -1344,7 +1358,8 @@ reported.
 From the above, the producers and the phase that ships each: "+N with no
 effect", the book experience formula and typos in lock and sign text,
 using a small dictionary of common slips such as "a the" (F5); "examine
-omits magic" (F11b); lock and quest-part clarity (F9); magic-blocking
+omits magic" (F11b); default key-door messages (F9, built) and other lock
+and quest-part clarity (F9, not built); magic-blocking
 savebeds (F14); path-blocking NPCs (F15); balance evidence (F16). Built
 since, outside those phases: the friction drafts (a strict errand with no
 route, unanswered heals) and, on 2026-12-17, the pattern producers for
@@ -2552,6 +2567,136 @@ clarity. *Depends on* F13 for the NPC part of the fair-chance rule.
 *Accept:* fixtures for 5.1 (`false-promise`), 5.2 (`no-source`), 5.3
 (`misleading`) and 5.4 (`clear`) produce those verdicts; default-text locks
 aggregate to one draft per region; rejected aggregates are not redrafted.
+
+*F9 as built* (lock part only, key doors only, `generic` only:
+`lock_clarity.py`, `feedback_producers.region_hint`,
+`client.note_lock_encounters`, `WorldGraph.key_doors`, `loose_keys` and
+`key_carriers`; owner request, 2026-12-17, narrowed after each review of
+#197). Quest-part clarity is not built. Where the code differs from 4.9:
+
+- **One claim, a fact.** A draft says only what the game prints: these
+  key doors print a default lock message ("You need a special key to open
+  this door.", "The door is locked.") or none to anyone who tries them
+  without their key. Its title is "Key doors in the `<region>` region
+  print only a default lock message". `clear`, `misleading`,
+  `unexplained`, `no-source` and `false-promise` would need a judgement
+  of what a text means (the Brynknot maze door's "symbol of Brynknot"
+  matches its key's description, so calling it `unexplained` was false)
+  and are not built. A default sentence is one the content or server
+  actually uses (facts.py `LOCKED`: the door, gate, prison cell, entry
+  way or big lever "is locked", "locked tight" or "locked shut"), not any
+  noun phrase.
+- **Only key doors, and only where a key can likely be had.** A key door
+  is a door or gate square whose own `slaying` is its lock id
+  (`WorldGraph.key_doors`) and that the graph routes as locked by keys
+  alone. It is a candidate when a hostile monster drops its key from a
+  one-drop quest container (`WorldGraph.key_carriers`) or the key lies
+  loose (`WorldGraph.loose_keys`: on the map or in unlocked containers
+  only, nothing `startequip`; a key in a creature, spawn point or
+  creator is not loose). When a door would be listed, its key's square
+  must also reach the open world without that door's lock, every other
+  lock counted open (`lock_clarity.reaches_world`: the graph's component
+  search goes past 300 components; the world has about 1,440, a pocket
+  behind one lock far fewer). This is a best-effort filter for the
+  verdict only; **no draft claims a key can be had.** It runs off the
+  event loop: once the lock index is built, planner jobs
+  (`planner.submit`, on the graph's planner view, whose caches the loop
+  never shares) search the candidate lock ids, one lock id a job (about
+  0.3 s), one job at a time and `brief`, so an urgent trip still plans
+  on the worker; the lock ids of a region with a waiting meeting go
+  first. A door judged before its region's doors are answered waits
+  (the region's latest meeting, one per region), and is judged once
+  they are. A rebuilt index drops the answer of a job still running for
+  the old one and starts none more for it; a failed job is tried again
+  after 60 s, the wait doubling to an hour. The search goes from the key outward, so a key room whose only
+  way out is a one-way exit still counts (noise only: nothing public
+  claims a key can be had). When unsure, out of scope. **Out of scope:** checker-only squares and force fields, doors
+  without a slaying (the drow gate on `world_4_67_-1` (10,15)), locks
+  only a marker's force or a script opens, squares a quest or a
+  type-matching checker decides, `no_entry` and `locked` doors, and keys
+  only an archetype or artifact (a quest may give it), a peaceful NPC
+  (Bordok's Underground City Key 2), a monster's own inventory, a
+  creator (Greyton's jail key, made behind the jail door) or a
+  `startequip` key ring (Incuna's bank key) holds, or that lie behind
+  their own lock.
+- **No spoilers.** No draft names a key, its lock id, who drops it or
+  where it lies; those are used only inside the verdict. The door's own
+  location and message are shown.
+- **The door's message is content truth.** She never tries a locked door
+  (F7), so the door's own message is taken from the content and marked
+  so in every draft. No message is ever borrowed from another square.
+  Signs and magic mouths stay her own readings.
+- **Meeting a door.** She meets a door when she stops for 2 seconds or
+  more on a walkable square of its map beside one of its squares, not
+  diagonally, and nothing she carries opens it; carrying a name that is
+  an alias of more than one lock id holds the door. A door is looked at
+  once a UTC day at most, whether met or held by her key. Walking past is
+  no meeting. The UTC days she met each door are kept in her memory
+  (`memory` kind `lock_encounters`: valid `YYYY-MM-DD` days only, the
+  newest 10 a door, 2,000 doors), written at most once a door a day. A
+  failed read or write of her memory (the ledger, her facts and
+  observations, the stored draft) is not counted, and meetings wait 60
+  seconds before trying again.
+- **Fair chance.** Met on 2 different UTC days, and an observation kept
+  for every authored sign and magic mouth with a message within 8
+  squares on the door's own map; a draft says so ("on the door's map
+  within 8 squares of it"). **Gap:** signs on maps tiled to the door's
+  map are not searched (`old_outpost_a_0204`'s magic mouth at (7,17) is
+  7 squares from the King Rhun vault door on `old_outpost_a_0203` (1,0),
+  across the seam). She never applies plain signs, so a door with one
+  near stays unjudged: stricter than 4.9, on purpose. **Gap:** the NPC
+  part needs F13's dialogue sweep; every draft says an NPC who names the
+  key is not counted.
+- **`generic`** (`lock_clarity.generic`), judged on a new day's meeting
+  once the rule holds: every message of the door and every sign and
+  magic mouth on or next to it is only default sentences (or there is
+  none); no sign or magic mouth on the door's map within 8 squares
+  states a `key-name`,
+  `key-holder`, `lock-colour` or `unopenable` fact (any key, not only
+  this door's); and none of her newest 1,000 `key-name` and 1,000
+  `key-holder` facts names this door's key exactly or a monster that
+  drops it.
+- **Drafts** (`atrinik/content`, kind `hint`): one a region (map header
+  `region`; the map's folder without one), subject
+  `region-generic:<region>`. When she meets a door that is `generic` now,
+  or one the stored item lists, the draft is rebuilt from every door of
+  the region met on 2 days that is `generic` now: its items and their
+  content truth (`content_items`) replace the stored ones
+  (`replace_items`). Which doors it lists never depends on the keys she
+  carries. At most 50 are listed and the rest counted; a door whose item
+  would name a private term is left out. One occurrence a door a day.
+- **When doors drop out.** With no door left there is no claim: an item
+  never filed (draft, approved, needs-review, failed, no issue) is
+  withdrawn: `BotMemory.withdraw_feedback` sets the status `withdrawn`
+  in one statement, only while the item is still unfiled with no issue
+  (a claimed one, `checking` or `filing`, stays). Nothing files, queues,
+  renders or reopens a `withdrawn` item, so it is never filed empty; the
+  row keeps its fingerprint and audit. Accepted limits: a create whose
+  answer was lost (`failed`, no URL, a `POST /repos/...` in the audit)
+  may have made an issue; it stays on GitHub as filed, since its claim
+  was true when filed, and is not updated. And a withdrawn region is not
+  reported again, even if another of its doors qualifies later. A filed, open
+  issue (`filed`, `filed-unlabelled`) is updated to "Key doors in the
+  `<region>` region: none listed qualifies now", whose text says only "No
+  door from this list currently qualifies." A new item is never made
+  without a door.
+- **Never reopened.** An item the filer is working on, or that is fixed,
+  closed, rejected, a duplicate, snoozed or withdrawn, is left alone: no rebuild, no
+  occurrence, and a fixed one never starts over on a newer content
+  version (the owner may fix a hint where she cannot see it: an NPC, a
+  distant sign, a book). A rejected aggregate stays rejected for its
+  region (4.10.2).
+- **Against the locked content** (every key door met on 2 days and every
+  near source read): 55 lock ids on key doors; 19 candidate doors, of
+  which 4 have their key's square in a pocket behind the door
+  (`underground_city_0_1_-2` (19,23), `world_6_67_-1` (5,9),
+  `world_0_71_-2` (21,22), `world_3_81_-1` (23,14)); 9 `generic` doors in
+  5 regional drafts, none with a plain sign near: `underground_city_a` 1
+  (the Key 1 doors on `underground_city_4_4_-1` (11,5)-(12,5)),
+  `old_outpost` 1 (`old_outpost_a_0203` (1,0)), `zechna_temple` 1,
+  `zechna_temple_b` 2, `zechna_temple_d` 4. Asteria's key doors name
+  their keys and are not `generic`. All need two days' meetings from
+  when this ships.
 
 **F10. `feat(combat)`: record fights by terrain.** Terrain features and
 `fight_positions`, the Terrain panel. No behaviour change.

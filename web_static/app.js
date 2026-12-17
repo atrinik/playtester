@@ -1095,8 +1095,8 @@ function renderOwnerWatch(w) {
 // edits with `atrinik-playtester feedback` on CT130.
 const FEEDBACK_KIND_LABELS = { bug: "Bug", hint: "Hint", balance: "Balance", qol: "Quality of life", clarity: "Clarity" };
 // Every status, in the order the summary counts them.
-const FEEDBACK_STATUSES = ["draft", "approved", "checking", "filing", "needs-review", "failed", "filed", "filed-unlabelled", "fixed", "closed", "rejected", "duplicate", "snoozed"];
-const FEEDBACK_STATUS_LABELS = { approved: "queued", "needs-review": "needs review (queued again)", "filed-unlabelled": "filed without labels", fixed: "fixed (closed as completed)", closed: "closed" };
+const FEEDBACK_STATUSES = ["draft", "approved", "checking", "filing", "needs-review", "failed", "filed", "filed-unlabelled", "fixed", "closed", "rejected", "duplicate", "snoozed", "withdrawn"];
+const FEEDBACK_STATUS_LABELS = { approved: "queued", "needs-review": "needs review (queued again)", "filed-unlabelled": "filed without labels", fixed: "fixed (closed as completed)", closed: "closed", withdrawn: "withdrawn (no longer true)" };
 const FEEDBACK_WARN = new Set(["failed", "filed-unlabelled", "needs-review"]);
 const feedbackOpen = new Set();
 let feedbackBusy = false, lastFeedbackSig = "";
