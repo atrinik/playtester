@@ -28132,6 +28132,21 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertAlmostEqual(seconds, 1800.0)
         self.assertTrue(farm_for(30, 5_000))
         self.assertEqual(len(windows), 2)
+        # A window with a build swap in it is evidence for neither build.
+        client2, circuit, farm, farm_for, _now = self.underperforming_circuit()
+        client2.note_farm_window = lambda *args: windows.append(args)
+        self.assertFalse(circuit._observe_underperforming_spot(client2, farm))
+        farm_for(10, 10_000)
+        fielded = circuit._build_name
+        circuit._build_name = "aoe" if fielded != "aoe" else "melee"
+        farm_for(10, 10_000)
+        # Swapped back before the window ends: still a mixed window.
+        circuit._build_name = fielded
+        farm_for(10, 10_000)
+        self.assertEqual(len(windows), 2)
+        # The next window, one build throughout, counts again.
+        farm_for(30, 10_000)
+        self.assertEqual(len(windows), 3)
 
     def test_a_spot_far_below_its_predicted_xp_rate_is_left(self):
         # Live, on 2026-12-06: a one-leg circuit farmed underground_city_0_0
@@ -42653,13 +42668,14 @@ class FeedbackPatternTests(unittest.TestCase):
         self.assertNotIn("/players/", text)
         return body
 
-    def refusals(self, per_day, days, cause="timer", via="minor healing"):
+    def refusals(self, per_day, days, cause="timer", via="minor healing", start=0,
+                 version="v5.99.0"):
         from . import feedback_producers as fp
         patterns = {}
-        for back in range(days):
+        for back in range(start, start + days):
             for _ in range(per_day):
                 fp.tally(patterns, fp.refusal_key(cause), "refusal", self.day(back),
-                         info={"via": [via]})
+                         version=version, info={"via": [via]})
         return patterns
 
     def test_silent_refusals_need_several_days_of_them(self):
@@ -42672,27 +42688,29 @@ class FeedbackPatternTests(unittest.TestCase):
             self.assertIsNone(fp.silent_refusals(
                 self.refusals(per_day, days), stats=stats, at=self.AT))
         # Days older than PATTERN_DAYS never count.
-        old = {}
-        for back in range(fp.PATTERN_DAYS, fp.PATTERN_DAYS + 5):
-            for _ in range(fp.REFUSAL_DAY_COUNT):
-                fp.tally(old, fp.refusal_key("timer"), "refusal", self.day(back))
-        self.assertIsNone(fp.silent_refusals(old, stats=stats, at=self.AT))
+        self.assertIsNone(fp.silent_refusals(
+            self.refusals(fp.REFUSAL_DAY_COUNT, 5, start=fp.PATTERN_DAYS),
+            stats=stats, at=self.AT))
         patterns = self.refusals(fp.REFUSAL_DAY_COUNT, fp.REFUSAL_DAYS)
         found = fp.silent_refusals(patterns, stats=stats, at=self.AT)
         self.assertEqual((found.kind, found.repo, found.subject),
                          ("clarity", "atrinik/classic", "server-silence:fire"))
         body = self.private_free(found)
-        self.assertIn("A FIRE while her action timer still ran", body)
+        # What she saw, not a cause taken as fact (owner decision, 2026-12-17).
+        self.assertIn("A FIRE that was followed by her automatic swing's action timer "
+                      "and no message, which reads as dropped while her action timer "
+                      "still ran (in melee a FIRE dropped for no such spell or a failed "
+                      "skill check reads the same)", body)
         self.assertIn(f"{fp.REFUSAL_DAY_COUNT * fp.REFUSAL_DAYS} times on 3 days", body)
         self.assertIn("`minor healing`", body)
         self.assertIn("`socket_command_fire`", body)
         self.assertEqual([item["key"] for item in found.evidence["items"]], ["timer"])
-        # More refusals, and the other cause, keep the one fingerprint (an
-        # item per cause), distinct from the playtester's own heal draft.
+        # Both causes are filed, as items of the one fingerprint, distinct
+        # from the playtester's own heal draft.
         for back in range(fp.REFUSAL_DAYS):
             for _ in range(fp.REFUSAL_DAY_COUNT + 3):
                 fp.tally(patterns, fp.refusal_key("unanswered"), "refusal", self.day(back),
-                         info={"via": ["a cone spell"]})
+                         version="v5.99.0", info={"via": ["a cone spell"]})
         again = fp.silent_refusals(patterns, stats=stats, at=self.AT)
         self.assertEqual(again.fingerprint, found.fingerprint)
         self.assertEqual([item["key"] for item in again.evidence["items"]],
@@ -42700,15 +42718,113 @@ class FeedbackPatternTests(unittest.TestCase):
         heal = fp.heal_unanswered("minor healing", fp.HEAL_REPEATS, stats=stats, at=self.AT)
         self.assertNotEqual(heal.fingerprint, found.fingerprint)
         self.assertEqual((heal.repo, heal.kind), ("atrinik/playtester", "bug"))
+        # A stored "via" that is no list names nothing (not letter by letter).
+        patterns[fp.refusal_key("timer")]["info"]["via"] = "heal"
+        text = self.private_free(fp.silent_refusals(patterns, stats=stats, at=self.AT))
+        self.assertNotIn("`h`", text)
+
+    def test_a_draft_is_dated_by_its_newest_qualifying_day(self):
+        # Review: events that stopped days ago must not re-date the draft
+        # "last today" for two weeks.
+        from . import feedback_producers as fp
+        patterns = self.refusals(fp.REFUSAL_DAY_COUNT, fp.REFUSAL_DAYS, start=4)
+        found = fp.silent_refusals(patterns, stats={}, at=self.AT)
+        self.assertEqual(found.occurrence, self.day(4))
+        later = fp.silent_refusals(patterns, stats={}, at=self.AT + 86400)
+        self.assertEqual(later.occurrence, self.day(4))
+        self.assertLess(fp.occurrence_at(found.occurrence), self.AT - 3 * 86400)
+        farm = fp.farm_balance(self.farm(3, 2, start=2), stats={}, at=self.AT)
+        self.assertEqual(farm.occurrence, self.day(2))
+        bug = fp.self_bugs(self.self_patterns(
+            "autoplay-farm-stall", "x", (0, 0, 0, 2, 1),
+            map_path="/underground_city/level1"), stats={}, at=self.AT)[0]
+        self.assertEqual(bug.occurrence, self.day(3))
+
+    def test_counts_from_before_a_fix_never_file_again(self):
+        # Review P1: an issue closed as fixed in a version only comes back
+        # from events of a newer version.
+        from . import feedback_producers as fp
+        old = self.refusals(fp.REFUSAL_DAY_COUNT, 5, start=1, version="v5.99.0")
+        self.assertIsNotNone(fp.silent_refusals(old, stats={}, at=self.AT))
+        self.assertIsNone(fp.silent_refusals(old, stats={}, at=self.AT, since="v5.99.0"))
+        # One newer day is not yet a pattern; three are.
+        for back in range(fp.REFUSAL_DAYS):
+            for _ in range(fp.REFUSAL_DAY_COUNT):
+                fp.tally(old, fp.refusal_key("timer"), "refusal", self.day(back),
+                         version="v5.100.0")
+            found = fp.silent_refusals(old, stats={}, at=self.AT, since="v5.99.0")
+            if back < fp.REFUSAL_DAYS - 1:
+                self.assertIsNone(found)
+        self.assertIn(f"{fp.REFUSAL_DAY_COUNT * fp.REFUSAL_DAYS} times",
+                      self.private_free(found))
+        stall = self.self_patterns("autoplay-farm-stall", "x", (2, 2),
+                                   map_path="/underground_city/level1")
+        self.assertEqual(len(fp.self_bugs(stall, stats={}, at=self.AT)), 1)
+        self.assertEqual(fp.self_bugs(stall, stats={}, at=self.AT,
+                                      since={"farm-stall": "v1.158.0 (abc)"}), [])
+        farm = self.farm(3, 2)
+        self.assertEqual(fp.farm_balance(farm, stats={}, at=self.AT, since="v3.11.0"), None)
+        self.assertIsNotNone(fp.farm_balance(farm, stats={}, at=self.AT, since="v3.10.0"))
+
+    def test_the_client_never_refiles_a_fixed_issue_from_old_counts(self):
+        from . import feedback, feedback_producers as fp
+        client, _ = self.client()
+        memory = client._memory_store()
+        version = client._pattern_version("refusal")
+        for back in (1, 2, 3):
+            day = time.strftime("%Y-%m-%d", time.gmtime(time.time() - back * 86400))
+            for _ in range(fp.REFUSAL_DAY_COUNT):
+                fp.tally(client._feedback_patterns, fp.refusal_key("timer"), "refusal",
+                         day, version=version)
+        client.note_pattern_feedback(force=True)
+        item = memory.feedback_items("Sera")[0]
+        memory.update_feedback("Sera", item["id"], expect_status=("draft",), fields={
+            "status": "fixed", "fixed_version": version,
+            "issue_url": "https://github.com/atrinik/classic/issues/9"})
+        # The deployed fix: her counts are all from the fixed version.
+        client.note_pattern_feedback(force=True)
+        item = memory.feedback_items("Sera")[0]
+        self.assertEqual((item["status"], item["occurrences"]), ("fixed", 1))
+        self.assertEqual(client._fixed_since("Sera", "clarity", "atrinik/classic",
+                                             fp.REFUSAL_SUBJECT, fp.REFUSAL_CLAIM), version)
+        self.assertEqual(feedback.relevant_version("atrinik/classic", fp.versions()), version)
+        # Live counts are kept under that version too.
+        client.note_silent_refusal("unanswered", "minor healing")
+        self.assertEqual(list(client._feedback_patterns[fp.refusal_key("unanswered")]["days"]),
+                         [f"{time.strftime('%Y-%m-%d', time.gmtime())}@{version}"])
+
+    def test_a_malformed_stored_day_blocks_nothing(self):
+        # Review: "2026-13-45" looks like a date and must not disable the
+        # feature (or log every pass).
+        from . import feedback_producers as fp
+        stored = {"refusal|timer": {"pattern": "refusal", "days": {
+            "2026-13-45": {"n": 5}, "2025-12-16@v5.99.0": {"n": 5},
+            "2025-12-17@" + "v" * 200: {"n": 5}, "not a day": {"n": 1}}}}
+        loaded = fp.load_patterns(stored)
+        self.assertEqual(list(loaded["refusal|timer"]["days"]), ["2025-12-16@v5.99.0"])
+        # Even one that slipped in is dropped, never raised on.
+        loaded["refusal|timer"]["days"]["2026-13-45"] = {"n": 5}
+        loaded["bad"] = {"pattern": "x", "days": "nope"}
+        fp.tally(loaded, "refusal|timer", "refusal", "2025-12-17")
+        fp.tally(loaded, "refusal|timer", "refusal", "2025-99-01")
+        fp.silent_refusals(loaded, stats={}, at=self.AT)
+        fp.self_bugs(loaded, stats={}, at=self.AT)
+        loaded["other"] = {"pattern": "refusal", "days": {"2026-13-45": {"n": 1}}}
+        fp.prune_patterns(loaded, "2025-12-17")
+        self.assertNotIn("other", loaded)
+        self.assertEqual(sorted(loaded["refusal|timer"]["days"]),
+                         ["2025-12-16@v5.99.0", "2025-12-17"])
+        self.assertNotIn("bad", loaded)
 
     def farm(self, hours_per_day, days, live=200_000.0, predicted=1_600_000.0,
-             spot="circuit[/underground_city/level1]", build="melee"):
+             spot="circuit[/underground_city/level1]", build="melee", start=0):
         from . import feedback_producers as fp
         patterns = {}
-        for back in range(days):
+        for back in range(start, start + days):
             for _ in range(int(hours_per_day * 2)):
                 seconds = 1800.0
                 fp.tally(patterns, fp.farm_key(spot, build), "farm", self.day(back),
+                         version="v3.11.0",
                          info={"name": "Underground City level 1", "build": build,
                                "level_min": 36, "level_max": 37},
                          seconds=seconds, exp=live * seconds / 3600,
@@ -42716,44 +42832,64 @@ class FeedbackPatternTests(unittest.TestCase):
         return patterns
 
     def test_farm_balance_needs_hours_on_several_days_and_a_real_gap(self):
-        from . import feedback_producers as fp
+        from . import feedback, feedback_producers as fp
         stats = {"level": 37}
         for patterns in (self.farm(1.5, 2),            # 3 h: too few hours
                          self.farm(6, 1),              # one day only
                          self.farm(3, 2, live=1_000_000.0)):  # 62%: close enough
             self.assertIsNone(fp.farm_balance(patterns, stats=stats, at=self.AT))
         found = fp.farm_balance(self.farm(2.5, 2), stats=stats, at=self.AT)
+        # The analyzer's repository (owner decision, 2026-12-17).
         self.assertEqual((found.kind, found.repo, found.subject),
-                         ("balance", "atrinik/playtester", "balance:farm-analyzer-xp-rate"))
+                         ("balance", "atrinik/tools", "balance:farm-analyzer-xp-rate"))
+        self.assertIn("atrinik/tools", feedback.REPOS)
+        self.assertEqual(feedback.relevant_version(found.repo, found.evidence["versions"]),
+                         fp.analyzer_release())
         body = self.private_free(found)
         self.assertIn("`Underground City level 1` with build `melee`: 200,000 XP/h "
                       "measured against 1,600,000 XP/h predicted (12%), over 5.0 h "
                       "in 10 windows on 2 days", body)
         self.assertIn("at levels 36-37", body)
-        self.assertIn("`atrinik/tools` farming analyzer `v", body)
+        self.assertIn(f"farming analyzer `{fp.analyzer_release()}`", body)
         # Over-prediction both ways: three times the prediction counts too.
         high = fp.farm_balance(self.farm(3, 2, live=3_000_000.0, predicted=1_000_000.0),
                                stats=stats, at=self.AT)
         self.assertEqual(high.fingerprint, found.fingerprint)
         self.assertIn("(300%)", self.private_free(high))
 
-    def stall(self, line=101):
-        return (f"1.4s late in autoplay: farm-circuit; gc 0.2s; blocked in "
+    def stall(self, line=101, lag="1.4s", gc="; gc 0.2s"):
+        return (f"{lag} late in autoplay: farm-circuit{gc}; blocked in "
                 f"encoder.py:{line} iterencode < storage.py:{line + 7} save < "
-                f"client.py:{line + 50} record_action (4/5 samples)")
+                f"client.py:{line + 50} record_action < tasks.py:{line} tick "
+                f"(4/5 samples)")
 
     def test_self_bug_patterns_are_stable_and_private(self):
         from . import feedback_producers as fp
-        # A stall's signature ignores line numbers and lag.
+        # A stall's signature ignores line numbers and lag and keeps the
+        # innermost frames.
         first = fp.self_pattern("event-loop-stall", self.stall(101))
-        self.assertEqual(first[0], fp.self_pattern("event-loop-stall", self.stall(240))[0])
+        self.assertEqual(first[0], fp.self_pattern(
+            "event-loop-stall", self.stall(240, lag="9.9s", gc=""))[0])
         self.assertNotEqual(first[0], fp.self_pattern(
             "event-loop-stall", self.stall().replace("save", "load"))[0])
         self.assertEqual(first[2]["frames"], ["encoder.py iterencode", "storage.py save",
                                               "client.py record_action"])
-        # Only authored maps; a player's own map is no farm stall or quarantine.
+        # A detail cut at DETAIL_LIMIT still parses; its cut frame is dropped.
+        cut = self.stall()[:self.stall().index("record_action") + 4]
+        self.assertEqual(fp.self_pattern("event-loop-stall", cut)[2]["frames"],
+                         ["encoder.py iterencode", "storage.py save"])
+        # A stall with no stack samples (garbage collection alone, a
+        # suspended process) is no playtester bug.
+        for detail in ("1.5s late in idle; gc 0.3s", "30.0s late in autoplay: farm",
+                       "1.5s late in x <Task pending coro=<f() at 0x7fabcdef12>>"):
+            self.assertIsNone(fp.self_pattern("event-loop-stall", detail))
+        # Only authored maps; a farm stall is keyed by map, not square.
         self.assertIsNone(fp.self_pattern("autoplay-farm-stall", "x",
                                           map_path="/players/sera/home", x=1, y=2))
+        self.assertEqual(fp.self_pattern("autoplay-farm-stall", "x",
+                                         map_path="/underground_city/level1", x=1, y=2)[0],
+                         fp.self_pattern("autoplay-farm-stall", "y",
+                                         map_path="/underground_city/level1", x=9, y=9)[0])
         self.assertIsNone(fp.self_pattern(
             "farm-zone-quarantine", "/players/sera/home until=1 after no character XP for 600s"))
         quarantine = fp.self_pattern(
@@ -42766,65 +42902,100 @@ class FeedbackPatternTests(unittest.TestCase):
                                  map_path="/players/sera/home")
         self.assertEqual(escape[2], {"map": "", "error": "no route to (a player map) "
                                                        "from (#, #)"})
-        # An item is never named: a shown name may not be authored.
+        # An item is named only by its authored archetype; else by a hash.
         item = fp.self_pattern("shop-upgrade-buy", "Sera's Blade cost=10g budget=20g")
         self.assertEqual(item[0], fp.self_pattern(
             "shop-upgrade-buy", "sera's  blade cost=12g budget=30g")[0])
         self.assertEqual(item[2], {"action": "shop-upgrade-buy"})
+        named = fp.self_pattern("shop-upgrade-buy", "Sera's Blade cost=10g",
+                                authored="long sword")
+        self.assertEqual(named[2], {"action": "shop-upgrade-buy", "item": "long sword"})
         self.assertIsNone(fp.self_pattern("heal-unconfirmed", "via minor healing"))
 
-    def self_patterns(self, action, detail, counts, **where):
+    def self_patterns(self, action, detail, counts, patterns=None, **where):
         from . import feedback_producers as fp
-        patterns = {}
+        patterns = {} if patterns is None else patterns
         key, pattern, info = fp.self_pattern(action, detail, **where)
         for back, count in enumerate(counts):
             for _ in range(count):
-                fp.tally(patterns, key, pattern, self.day(back), info=info)
+                fp.tally(patterns, key, pattern, self.day(back), version="v1.158.0",
+                         info=info)
         return patterns
 
-    def test_self_bugs_need_a_pattern_on_two_days(self):
+    CASES = (
+        ("event-loop-stall", None, {}, 10, 2),
+        ("autoplay-farm-stall", "farm stalled", {"map_path": "/underground_city/level1",
+                                                 "x": 4, "y": 9}, 3, 2),
+        ("navigation-route-failure-escape", "no route to /a/b", {"map_path": "/a/c"}, 10, 2),
+        ("farm-zone-quarantine",
+         "/underground_city/level1 until=1 after no character XP for 600s", {}, 3, 2),
+        ("shop-upgrade-buy", "Sera's Blade cost=10g budget=20g", {}, 6, 3),
+        ("obsolete-food-drop", "3 Sera's bread", {"authored": "bread"}, 6, 3),
+    )
+
+    def test_self_bugs_need_a_pattern_on_several_days(self):
         from . import feedback_producers as fp
         stats = {"level": 30}
-        cases = (
-            ("event-loop-stall", self.stall(), {}, 10),
-            ("autoplay-farm-stall", "farm stalled", {"map_path": "/underground_city/level1",
-                                                     "x": 4, "y": 9}, 3),
-            ("navigation-route-failure-escape", "no route to /a/b", {"map_path": "/a/c"}, 10),
-            ("farm-zone-quarantine",
-             "/underground_city/level1 until=1 after no character XP for 600s", {}, 3),
-            ("shop-upgrade-buy", "Sera's Blade cost=10g budget=20g", {}, 4),
-            ("obsolete-food-drop", "3 Sera's bread", {}, 4),
-        )
         subjects = set()
-        for action, detail, where, threshold in cases:
+        for action, detail, where, threshold, days in self.CASES:
+            detail = detail or self.stall()
             with self.subTest(action=action):
                 pattern = fp.self_pattern(action, detail, **where)[1]
-                self.assertEqual(fp.SELF_PATTERNS[pattern]["threshold"], threshold)
-                # A blip, a burst on one day, or one short of the threshold:
-                # nothing.
-                for counts in ((1,), (threshold * 5,), (threshold - 2, 1)):
+                spec = fp.SELF_PATTERNS[pattern]
+                self.assertEqual((spec["threshold"], spec["days"]), (threshold, days))
+                # A blip, a burst on fewer days, or one short of the
+                # threshold: nothing.
+                spread = (threshold - days + 1,) + (1,) * (days - 1)
+                for counts in ((1,), (threshold * 5,) * (days - 1),
+                               (threshold - days,) + (1,) * (days - 1)):
                     self.assertEqual(fp.self_bugs(self.self_patterns(
                         action, detail, counts, **where), stats=stats, at=self.AT), [])
-                found = fp.self_bugs(self.self_patterns(
-                    action, detail, (threshold - 1, 1), **where), stats=stats, at=self.AT)
+                found = fp.self_bugs(self.self_patterns(action, detail, spread, **where),
+                                     stats=stats, at=self.AT)
                 self.assertEqual(len(found), 1)
                 finding = found[0]
-                self.assertEqual((finding.kind, finding.repo),
-                                 ("bug", "atrinik/playtester"))
+                self.assertEqual((finding.kind, finding.repo, finding.subject),
+                                 ("bug", "atrinik/playtester", f"self:{pattern}"))
                 body = self.private_free(finding)
-                self.assertIn(f"{threshold} times on 2 days", body)
-                # The same signature on more days keeps its fingerprint.
+                self.assertIn(f"{threshold} times on {days} days", body)
                 more = fp.self_bugs(self.self_patterns(
-                    action, detail, (threshold, 2, 1), **where), stats=stats, at=self.AT)
+                    action, detail, spread + (5,), **where), stats=stats, at=self.AT)
                 self.assertEqual(more[0].fingerprint, finding.fingerprint)
                 subjects.add(finding.subject)
-                if action in ("shop-upgrade-buy", "obsolete-food-drop"):
+                if action == "shop-upgrade-buy":
                     self.assertNotIn("blade", body.casefold())
-                    self.assertNotIn("bread", body.casefold())
-        self.assertEqual(len(subjects), len(cases))
-        stall = fp.self_bugs(self.self_patterns("event-loop-stall", self.stall(), (5, 5)),
-                             stats=stats, at=self.AT)[0]
-        self.assertEqual(stall.title, "Her event loop stalls repeatedly in save")
+                    self.assertIn("an item (signature `", body)
+                if action == "obsolete-food-drop":
+                    self.assertIn("Dropped as obsolete `bread`", body)
+                    self.assertNotIn("sera's", body.casefold())
+        # Buying and dropping share the one repeated-item draft.
+        self.assertEqual(len(subjects), len(self.CASES) - 1)
+
+    def test_self_bug_drafts_are_bounded_by_pattern(self):
+        # Review: many signatures make one draft per pattern, with at most
+        # SELF_ITEMS items, never an issue each.
+        from . import feedback_producers as fp
+        patterns = {}
+        for index in range(40):
+            self.self_patterns("autoplay-farm-stall", "x", (2, 1 + index % 3), patterns,
+                               map_path=f"/underground_city/level{index}")
+            self.self_patterns("event-loop-stall", self.stall().replace(
+                "iterencode", f"f{index}"), (5, 5), patterns)
+        found = fp.self_bugs(patterns, stats={}, at=self.AT)
+        self.assertEqual(sorted(finding.subject for finding in found),
+                         ["self:farm-stall", "self:loop-stall"])
+        for finding in found:
+            self.assertEqual(len(finding.evidence["items"]), fp.SELF_ITEMS)
+        stalls = next(finding for finding in found if finding.subject == "self:farm-stall")
+        # The most frequent first.
+        self.assertIn("5 times", self.private_free(stalls).split("### What she saw")[1]
+                      .splitlines()[1])
+        # A stored map that is no longer an authored one is never named.
+        # (level2 is among the most frequent, so it is listed.)
+        patterns["self|farm-stall|/underground_city/level2"]["info"]["map"] = \
+            "/players/sera/home"
+        for finding in fp.self_bugs(patterns, stats={}, at=self.AT):
+            self.private_free(finding)
 
     def test_patterns_load_bounded_and_validated(self):
         from . import feedback_producers as fp
@@ -42839,6 +43010,13 @@ class FeedbackPatternTests(unittest.TestCase):
             fp.tally(patterns, f"k{index}", "farm", self.day(0))
         self.assertEqual(len(patterns), fp.PATTERN_LIMIT)
         self.assertNotIn("k0", patterns)
+        # The saved counts fit what loading reads back.
+        big = {f"k{index}": {"pattern": "farm", "days": {self.day(0): {"n": 1}},
+                             "info": {"via": ["x" * 240] * 8}} for index in range(400)}
+        encoded = fp.bounded_patterns(big)
+        self.assertLessEqual(len(encoded.encode()), fp.PATTERN_MAX_BYTES)
+        self.assertIn("k399", json.loads(encoded))
+        self.assertNotIn("k0", json.loads(encoded))
 
     def client(self):
         directory = tempfile.TemporaryDirectory()
@@ -42855,25 +43033,31 @@ class FeedbackPatternTests(unittest.TestCase):
         from . import feedback_producers as fp
         client, directory = self.client()
         client.state.map.path = "/underground_city/level1"
-        # Yesterday's records, as an earlier process kept them.
+        # Earlier days' records, as an earlier process kept them.
         yesterday = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
         key = fp.self_pattern("event-loop-stall", self.stall())[0]
+        own = client._pattern_version("self")
         for _ in range(9):
-            fp.tally(client._feedback_patterns, key, "loop-stall", yesterday,
+            fp.tally(client._feedback_patterns, key, "loop-stall", yesterday, version=own,
                      info={"frames": ["encoder.py iterencode", "storage.py save"]})
         for back in (1, 2):
             day = time.strftime("%Y-%m-%d", time.gmtime(time.time() - back * 86400))
             for _ in range(fp.REFUSAL_DAY_COUNT):
-                fp.tally(client._feedback_patterns, fp.refusal_key("timer"), "refusal", day)
+                fp.tally(client._feedback_patterns, fp.refusal_key("timer"), "refusal", day,
+                         version=client._pattern_version("refusal"))
             fp.tally(client._feedback_patterns, fp.farm_key("spot", "melee"), "farm", day,
+                     version=client._pattern_version("farm"),
                      info={"name": "spot"}, seconds=3 * 3600.0, exp=300_000.0,
                      predicted_seconds=1_600_000.0 * 3 * 3600, windows=6)
         client.note_pattern_feedback(force=True)
-        self.assertEqual(client._memory_store().feedback_items("Sera"),
-                         [item for item in client._memory_store().feedback_items("Sera")
-                          if item["kind"] == "balance"])
+        self.assertEqual([item["kind"] for item in client._memory_store().feedback_items("Sera")],
+                         ["balance"])
+        # Dated by its newest qualifying day (yesterday), not today.
+        balance = client._memory_store().feedback_items("Sera")[0]
+        self.assertLessEqual(balance["last_seen"], time.time() - 12 * 3600 + 1)
         # Today: the tenth stall (from her record) and the third day of refusals.
         client.record_action("event-loop-stall", self.stall(300))
+        client.record_action("event-loop-stall", "2.0s late in idle; gc 1.9s")
         for _ in range(fp.REFUSAL_DAY_COUNT):
             client.note_silent_refusal("timer", "minor healing")
         client.note_silent_refusal("other", "ignored")
@@ -42881,8 +43065,9 @@ class FeedbackPatternTests(unittest.TestCase):
         items = {item["subject"]: item for item in client._memory_store().feedback_items("Sera")}
         self.assertEqual({(item["repo"], item["kind"]) for item in items.values()},
                          {("atrinik/classic", "clarity"), ("atrinik/playtester", "bug"),
-                          ("atrinik/playtester", "balance")})
-        self.assertIn("server-silence:fire", items)
+                          ("atrinik/tools", "balance")})
+        self.assertEqual(set(items), {"server-silence:fire", "self:loop-stall",
+                                      "balance:farm-analyzer-xp-rate"})
         # The counts are saved, and a restart reloads them.
         again = AtrinikClient(ClientConfig(
             account="seraacct", password="hunter2", character="Sera",
@@ -42896,6 +43081,18 @@ class FeedbackPatternTests(unittest.TestCase):
         client.note_pattern_feedback(force=True)
         self.assertEqual({item["subject"]: item["occurrences"] for item in
                           client._memory_store().feedback_items("Sera")}, before)
+
+    def test_an_item_record_is_named_by_its_authored_archetype(self):
+        from unittest.mock import patch
+        client, _ = self.client()
+        food = Item(70, item_type=c.TYPE_FOOD, name="Sera's bread", face=5)
+        client.state.place_item(food, client.state.player_tag or 1)
+        client.state.inventory.append(food)
+        with patch("atrinik_bot.equipment.archetype_for",
+                   lambda face, item_type: ("bread", None)):
+            client.record_action("obsolete-food-drop", "3 Sera's bread")
+        key = next(iter(client._feedback_patterns))
+        self.assertEqual(key, "self|repeated-item|obsolete-food-drop|bread")
 
 
 class FeedbackRouteTests(unittest.IsolatedAsyncioTestCase):
@@ -43153,6 +43350,45 @@ class FeedbackFilingTests(unittest.TestCase):
                      app_id="12345", key=load_app_key(self.key_path) if key else None,
                      send=github, clock=clock, out=(out if out is not None else [].append),
                      sleep=(sleeps.append if sleeps is not None else (lambda _: None)))
+
+    def test_tools_items_are_held_until_the_app_is_installed_there(self):
+        # Owner decision, 2026-12-17: farm balance evidence goes to
+        # atrinik/tools. Until the owner installs the App there, its items
+        # wait queued: no failure, one request a run, nothing else sent.
+        from . import feedback
+        from .feedback import Finding, prose
+        ids = []
+        for subject in ("balance:one", "balance:two"):
+            found = Finding(kind="balance", repo="atrinik/tools", subject=subject,
+                            claim="her farm XP differs", title=f"Farm XP {subject}",
+                            evidence={"what": prose("Evidence."),
+                                      "versions": {"analyzer": "v3.11.0"}},
+                            occurrence="2026-12-17")
+            item_id, _ = feedback.note(self.game._memory_store(), "Sera", found,
+                                       private=self.game.feedback_private_terms())
+            ids.append(item_id)
+        self.game.screen_feedback_queue()
+        github = FakeGitHub()
+        github.queue("GET", "/repos/atrinik/tools/installation", 404,
+                     body={"message": "Not Found"})
+        out = []
+        self.assertEqual(self.filer(github, out=out.append).run(), 0)
+        for item_id in ids:
+            item = self.item(item_id)
+            self.assertEqual(item["status"], "approved")
+            self.assertEqual(item["error"], "held: the feedback App is not installed on "
+                                            "atrinik/tools")
+        self.assertEqual([call[1] for call in github.calls
+                          if call[1].endswith("/installation")],
+                         ["/repos/atrinik/tools/installation"])
+        self.assertFalse([call for call in github.calls if call[0] == "POST" and
+                          "/issues" in call[1]])
+        self.assertTrue(any("held" in line for line in out), out)
+        # Installed: the next run files them.
+        self.game.screen_feedback_queue()
+        self.assertEqual(self.filer(FakeGitHub()).run(), 0)
+        self.assertEqual([self.item(item_id)["status"] for item_id in ids],
+                         ["filed", "filed"])
 
     def test_cli_approves_only_what_the_running_bot_screened(self):
         item_id = self.note()

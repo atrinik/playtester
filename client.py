@@ -2714,7 +2714,7 @@ class AtrinikClient:
                 *self.feedback_private_names, *others]
 
     def _note_feedback(self, findings: list[feedback.Finding], detail: str = "",
-                       others: list[str] | None = None) -> None:
+                       others: list[str] | None = None, at: float | None = None) -> None:
         """Store findings as drafts; never fails play. A finding already noted
         in this process with the same occurrence and detail costs nothing."""
         character = getattr(self, "_memory_character", "")
@@ -2726,7 +2726,7 @@ class AtrinikClient:
                 continue
             try:
                 names = self._feedback_other_names() if others is None else others
-                stored = feedback.note(self._memory_store(), character, finding,
+                stored = feedback.note(self._memory_store(), character, finding, at=at,
                                        private=self._feedback_private(names))
             except Exception as error:
                 log.warning("feedback draft not kept: %s", error)
@@ -2803,51 +2803,82 @@ class AtrinikClient:
         if found is not None:
             self._note_feedback([found], str(count))
 
-    def _tally(self, key: str, pattern: str, *, info: dict | None = None,
+    def _pattern_version(self, group: str) -> str:
+        """The version a pattern group's counts are kept under: the one its
+        draft's repository is about (feedback.relevant_version), so an issue
+        closed as fixed is filed again only from newer events."""
+        versions = feedback_producers.versions()
+        if group == "refusal":
+            return feedback.relevant_version("atrinik/classic", versions)
+        if group == "farm":
+            return feedback_producers.analyzer_release()
+        return feedback.relevant_version("atrinik/playtester", versions)
+
+    def _tally(self, key: str, pattern: str, group: str, *, info: dict | None = None,
                **amounts: float) -> None:
         feedback_producers.tally(self._feedback_patterns, key, pattern,
-                                 time.strftime("%Y-%m-%d", time.gmtime()), info=info,
-                                 **amounts)
+                                 time.strftime("%Y-%m-%d", time.gmtime()),
+                                 version=self._pattern_version(group), info=info, **amounts)
         self._feedback_patterns_dirty = True
+
+    def _authored_item_name(self, shown: str) -> str:
+        """The authored archetype name of a carried or visible item shown as
+        ``shown`` (equipment.archetype_for, by its face), or ""."""
+        from .equipment import archetype_for
+        folded = " ".join(str(shown).split()).casefold()
+        faces = getattr(self, "faces", {}) or {}
+        for item in (*self.state.inventory, *self.state.items.values()):
+            if " ".join(str(item.name).split()).casefold() == folded:
+                known = archetype_for(str(faces.get(item.face, "") or ""), item.item_type)
+                if known is not None and known[0]:
+                    return str(known[0])
+        return ""
 
     def _tally_action(self, record: dict) -> None:
         """Count one of her records towards its self-bug pattern
         (feedback_producers.self_pattern). Never fails play."""
         try:
+            action, detail = str(record["action"]), str(record.get("detail") or "")
+            authored = ""
+            if action == "shop-upgrade-buy":
+                authored = self._authored_item_name(detail.split(" cost=")[0])
+            elif action == "obsolete-food-drop":
+                authored = self._authored_item_name(re.sub(r"^\d+\s+", "", detail))
             found = feedback_producers.self_pattern(
-                str(record["action"]), str(record.get("detail") or ""),
-                map_path=str(record.get("map") or ""), x=int(record.get("x") or 0),
-                y=int(record.get("y") or 0))
+                action, detail, map_path=str(record.get("map") or ""),
+                x=int(record.get("x") or 0), y=int(record.get("y") or 0), authored=authored)
             if found is not None:
                 key, pattern, info = found
-                self._tally(key, pattern, info=info)
+                self._tally(key, pattern, "self", info=info)
         except Exception:
             log.exception("self-bug pattern not counted")
 
     def note_silent_refusal(self, cause: str, via: str) -> None:
         """A FIRE the server dropped without a word (SafetyPolicy._settle_heal,
         FarmTask._cone_cast_dropped): ``cause`` is "timer" (her swing's
-        timer answered instead: her action timer still ran) or "unanswered"
-        (no timer, no text); ``via`` an authored spell name or a generic
-        family, never a shown name. Counted towards the server-silence
-        draft (feedback_producers.silent_refusals). Never fails play."""
+        action timer followed it, with no message) or "unanswered" (no
+        timer, no text); ``via`` an authored spell name or a generic family,
+        never a shown name. Counted towards the server-silence draft
+        (feedback_producers.silent_refusals). Never fails play."""
         if cause not in feedback_producers.REFUSAL_CAUSES:
             return
         try:
             entry = self._feedback_patterns.get(feedback_producers.refusal_key(cause)) or {}
-            names = [part for part in entry.get("info", {}).get("via", []) if part != via]
-            self._tally(feedback_producers.refusal_key(cause), "refusal",
+            known = entry.get("info", {}).get("via")
+            names = [part for part in (known if isinstance(known, list) else [])
+                     if part != via]
+            self._tally(feedback_producers.refusal_key(cause), "refusal", "refusal",
                         info={"via": [*names, via][-feedback_producers.REFUSAL_VIA:]})
         except Exception:
             log.exception("silent refusal not counted")
 
     def note_farm_window(self, spot: str, spot_name: str, build: str, exp: float,
                          seconds: float, predicted: float) -> None:
-        """One farm window on an analyzer spot (FarmCircuitTask.
-        _observe_underperforming_spot): her XP and seconds on the spot's
-        map and the analyzer's predicted XP per hour for ``build``. Counted
-        towards the farm balance draft (feedback_producers.farm_balance).
-        Never fails play."""
+        """One farm window on an analyzer spot, fielded with one build
+        throughout (FarmCircuitTask._observe_underperforming_spot): her XP
+        and seconds on the spot's map and the analyzer's predicted XP per
+        hour for ``build``. Counted towards the farm balance draft
+        (feedback_producers.farm_balance). Never fails play."""
         try:
             if not spot or seconds <= 0 or predicted <= 0:
                 return
@@ -2859,17 +2890,31 @@ class AtrinikClient:
                 known = entry.get("info", {})
                 info["level_min"] = min(level, int(known.get("level_min") or level))
                 info["level_max"] = max(level, int(known.get("level_max") or level))
-            self._tally(key, "farm", info=info, seconds=float(seconds),
+            self._tally(key, "farm", "farm", info=info, seconds=float(seconds),
                         exp=float(max(0.0, exp)),
                         predicted_seconds=float(predicted) * float(seconds), windows=1)
         except Exception:
             log.exception("farm window not counted")
 
+    def _fixed_since(self, character: str, kind: str, repo: str, subject: str,
+                     claim: str) -> str:
+        """The version the draft's issue was closed as fixed in, or "": only
+        newer events count towards it again (memory.record_feedback)."""
+        digest = feedback.fingerprint(kind, repo, subject, claim)
+        item = self._memory_store().feedback_item(character, digest,
+                                                  timeout=FEEDBACK_READ_TIMEOUT)
+        if item is None or item.get("status") != "fixed":
+            return ""
+        # A fixed item without a version is never filed again (version_newer).
+        return str(item.get("fixed_version") or "v999999.0.0")
+
     def note_pattern_feedback(self, *, force: bool = False) -> None:
-        """Save her pattern counts when they changed, and at most every
+        """Save her pattern counts when they changed (pruned, and no larger
+        than what loading reads back), and at most every
         PATTERN_FEEDBACK_SECONDS (or with ``force``) run the producers over
-        them: silent server refusals, farm balance and her own bugs. Runs
-        on the queue's screen loop; never fails play."""
+        them: silent server refusals, farm balance and her own bugs. Each
+        draft is dated by its newest qualifying day. Runs on the queue's
+        screen loop; never fails play."""
         character = getattr(self, "_memory_character", "")
         if not character or character != self.state.player_name:
             return
@@ -2877,8 +2922,9 @@ class AtrinikClient:
             try:
                 feedback_producers.prune_patterns(
                     self._feedback_patterns, time.strftime("%Y-%m-%d", time.gmtime()))
+                encoded = feedback_producers.bounded_patterns(self._feedback_patterns)
                 self._memory_store().save(character, feedback_producers.PATTERN_KIND,
-                                          self._feedback_patterns,
+                                          json.loads(encoded),
                                           timeout=FEEDBACK_READ_TIMEOUT)
                 self._feedback_patterns_dirty = False
             except Exception as error:
@@ -2889,20 +2935,29 @@ class AtrinikClient:
         self._pattern_feedback_at = now
         try:
             at = time.time()
-            stats = self.state.stats
-            findings = [found for found in (
-                feedback_producers.silent_refusals(self._feedback_patterns, stats=stats, at=at),
-                feedback_producers.farm_balance(self._feedback_patterns, stats=stats, at=at),
-                *feedback_producers.self_bugs(self._feedback_patterns, stats=stats, at=at))
-                if found is not None]
+            stats, patterns, fp = self.state.stats, self._feedback_patterns, feedback_producers
+            findings = [
+                fp.silent_refusals(patterns, stats=stats, at=at, since=self._fixed_since(
+                    character, "clarity", "atrinik/classic", fp.REFUSAL_SUBJECT,
+                    fp.REFUSAL_CLAIM)),
+                fp.farm_balance(patterns, stats=stats, at=at, since=self._fixed_since(
+                    character, "balance", fp.BALANCE_REPO, fp.BALANCE_SUBJECT,
+                    fp.BALANCE_CLAIM)),
+                *fp.self_bugs(patterns, stats=stats, at=at, since={
+                    pattern: self._fixed_since(character, "bug", "atrinik/playtester",
+                                               f"self:{pattern}", spec["claim"])
+                    for pattern, spec in fp.SELF_PATTERNS.items()})]
         except Exception:
             log.exception("pattern feedback producers failed")
             return
         for found in findings:
+            if found is None:
+                continue
             # A changed count renders the draft again; the same counts cost nothing.
             detail = json.dumps([item.get("text") for item in found.evidence.get("items", [])],
                                 sort_keys=True)
-            self._note_feedback([found], detail)
+            self._note_feedback([found], detail,
+                                at=feedback_producers.occurrence_at(found.occurrence))
 
     def _players_present(self) -> int:
         try:

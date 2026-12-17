@@ -811,15 +811,18 @@ see "Automatic filing" below.
   per-map strict drafts of earlier versions are merged into the aggregate
   the first time the bot screens its queue, and marked rejected
   (`decided_via` `merged`); one already filed is left alone. Three pattern producers read
-  her counts over the last 14 days, kept in her memory: FIREs the server
-  dropped without a word (her swing's timer answered instead, or nothing
-  did), 5 or more a day on 3 days, one `clarity` draft for
-  `atrinik/classic`; her measured farm XP per hour against the farming
+  her counts over the last 14 days, kept in her memory by relevant
+  version (so an issue closed as fixed is filed again only from newer
+  events) and dated by their newest qualifying day: FIREs the server
+  dropped without a word (followed by her swing's timer and no message,
+  or answered by nothing), 5 or more a day on 3 days, one `clarity` draft
+  for `atrinik/classic`; her measured farm XP per hour against the farming
   analyzer's prediction, 4 hours or more on 2 days and outside 50% to
-  200%, one `balance` draft for `atrinik/playtester`; and her own
-  repeated stalls and loops (the same event-loop stall stack, farm stall
-  square, route-failure escape, farm quarantine, or item bought or dropped
-  again), each on 2 days or more, one `bug` draft per pattern for
+  200%, one `balance` draft for `atrinik/tools` (held until the feedback
+  App is installed there); and her own repeated stalls and loops (the
+  same event-loop stall stack, farm stall map, route-failure escape or
+  farm quarantine on 2 days, the same item bought or dropped 6 times on 3
+  days), one aggregate `bug` draft per pattern for
   `atrinik/playtester`.
 - **Deduplication.** Each draft has a fingerprint, the sha256 of its kind,
   repository, subject and claim, shown as `pt-` and 12 hex digits. The same
@@ -985,12 +988,14 @@ the key, its path, the JWT or the token. One-time setup before live filing:
 
 1. Create a GitHub App owned by the `atrinik` organization with repository
    permissions Issues: read and write and Metadata: read-only, nothing
-   else, no webhook; install it on `atrinik/content`, `atrinik/classic` and
-   `atrinik/playtester` only. Note its App ID and generate a private key.
+   else, no webhook; install it on `atrinik/content`, `atrinik/classic`,
+   `atrinik/playtester` and `atrinik/tools` (farm balance evidence; until
+   it is installed there, those items are held queued) only. Note its App
+   ID and generate a private key.
 2. On CT130, place the key as `/etc/atrinik-playtester/feedback-app.pem`,
    `root:root`, mode `0400`, so that only systemd can read it and hand it
    to the filer's unit.
-3. Create the `playtester` label in each of the three repositories (the
+3. Create the `playtester` label in each of the four repositories (the
    filer never creates labels; without it items are filed
    `filed-unlabelled`).
 4. Add the filer's units next to the bot's service, with the bot's user

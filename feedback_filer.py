@@ -117,6 +117,14 @@ class Throttled(FilingError):
         self.retry_at = retry_at
 
 
+class NotInstalled(FilingError):
+    """The feedback App is not installed on the item's repository (GitHub
+    answered 404 for its installation): an owner step. The item is held
+    (``approved`` again, the reason in ``error``), not failed, and no other
+    request is made for that repository in the run; the next run checks
+    again with one request."""
+
+
 class CapReached(Throttled):
     """One of the filer's own caps (filings, issue edits) is reached: what
     it limits stops, the rest of the run goes on. GitHub asking to wait is
@@ -489,6 +497,8 @@ class Filer:
         self.clock = clock
         self.out = out
         self._sessions: dict[str, Session] = {}
+        # Repositories the App is not installed on, found in this run.
+        self._not_installed: set[str] = set()
         # The App's slug (``GET /app``), read once a run: its issues are
         # written by "<slug>[bot]". None until read, "" when unknown (then
         # nothing is adopted).
@@ -678,6 +688,12 @@ class Filer:
         except Throttled:
             self._set(item_id, ("checking",), status="approved")
             raise
+        except NotInstalled as error:
+            # An owner step, not a failure: held, checked again next run.
+            self._set(item_id, ("checking",), status="approved",
+                      error=f"held: {error}"[:ERROR_CHARS])
+            self.out(f"#{item_id} {short} held: {error}; the owner installs the App there")
+            return
         except FilingError as error:
             self._fail(item_id, ("checking",), str(error))
             return
@@ -751,6 +767,8 @@ class Filer:
         one repository) and labels, made once a run."""
         if repo in self._sessions:
             return self._sessions[repo]
+        if repo in self._not_installed:
+            raise NotInstalled(f"the feedback App is not installed on {repo}")
         owner, name = repo.split("/", 1)
         jwt = app_jwt(self._key, self.app_id, self.clock())
         try:
@@ -764,8 +782,17 @@ class Filer:
                 except FilingError:
                     # Unknown: nothing is adopted, fingerprint hits are related.
                     self._slug = ""
-            installation = self.github.request(
-                "GET", f"/repos/{owner}/{name}/installation", auth=f"Bearer {jwt}", repo=repo)
+            try:
+                installation = self.github.request(
+                    "GET", f"/repos/{owner}/{name}/installation", auth=f"Bearer {jwt}",
+                    repo=repo)
+            except Throttled:
+                raise
+            except FilingError as error:
+                if not str(error).startswith("GitHub answered 404"):
+                    raise
+                self._not_installed.add(repo)
+                raise NotInstalled(f"the feedback App is not installed on {repo}") from None
             installation_id = _dict(installation.data).get("id")
             if not isinstance(installation_id, int):
                 raise FilingError("the App is not installed on the repository")
