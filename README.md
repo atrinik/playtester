@@ -674,14 +674,24 @@ consumables. The rest goes to her apartment chests, and some is sold:
     (`MASS_IDENTIFY_BATCH_MINIMUM`);
   - `weight`: the unknown gear she keeps for the smith (it never goes
     home while she can pay him) is what holds her at or past the storage
-    weight line: her load less what a storage trip or a junk sale would
-    shed still reaches it, and would not without the unknown gear;
-  - `ride-along`: within 3 minutes of the end of another completed trip
-    to town (a sale, a deposit, storage, a restock), while she is off her
-    farm's maps, when that trip ended on the smith's map or in his town's
-    region (`MapNode.region`: so it is a short walk, not a trip of its
-    own), and for 5 unknown pieces or an hour after her last
-    identify-all;
+    weight line: her load less what a storage trip or a junk sale could
+    shed now still reaches it, and would not without the unknown gear.
+    Neither trip takes the unknown gear. Weight whose trip is held back
+    (storage waiting out its retry or her apartment full, a sale waiting
+    out its retry or holding only cure-funding gems) counts as hers to
+    carry, so the smith goes instead;
+  - `ride-along`: within 3 minutes of the end of another completed town
+    trip, while she is off her farm's maps, only when that trip ended on
+    the smith's map or on a map of his region (`MapNode.region`, so it is
+    a short walk, not a trip of its own). The region is wide or narrow by
+    smith: Kulgar's Clearhaven is 22 maps, John Markor's is all of
+    Strakewood Island. With Kulgar, the junk sale in Brynknot and the
+    starter apartment on Strakewood Island never qualify. The hour she
+    waits after each identify-all before the next one
+    (`_identification_retry_at`) spaces ride-alongs. The town trips are
+    listed by hand (`TOWN_TRIP_ATTRIBUTES`): a dungeon errand such as the
+    key hunt is not one, and neither is the identify trip's own
+    apartment-fetch leg;
   - `cadence`: any unknown gear 3 hours after her last completed trip to
     town (`IDENTIFY_CADENCE_SECONDS`);
   - `wait`: any unknown gear once the first piece has waited 6 hours.

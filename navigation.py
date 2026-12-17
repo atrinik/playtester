@@ -15120,11 +15120,10 @@ class FarmCircuitTask(BotTask):
     # trip (a sale, a deposit, storage, a restock) just took her to town:
     # within this long of its end, while she is off her farm's maps.
     IDENTIFY_RIDE_ALONG_SECONDS = 180.0
-    # ... when that trip ended near the smith, and for this many unknown
-    # pieces or this long after her last identify-all
-    # (_ride_along_worth_it).
-    IDENTIFY_RIDE_ALONG_BATCH = 5
-    IDENTIFY_RIDE_ALONG_GAP = 3600.0
+    # ... when that trip ended near the smith (_ride_along_worth_it). The
+    # hour's _identification_retry_at after each identify-all spaces ride
+    # alongs: food, heals or a deposit near him do not pay the fee each
+    # time.
     # Cadence, ride-along and trip timing live in memory (client
     # attributes): a restart starts the cadence's three hours again.
     # A town trip from the farm and back, until she has timed her own
@@ -15161,7 +15160,7 @@ class FarmCircuitTask(BotTask):
         legs = {path for path, _ in self.legs}
         if (town is not None and now - town <= self.IDENTIFY_RIDE_ALONG_SECONDS and
                 client.state.map.path not in legs and
-                self._ride_along_worth_it(client, len(carried) + len(stored), now)):
+                self._ride_along_worth_it(client)):
             return "ride-along"
         if town is None:
             # No trip to town seen since she started: the cadence counts
@@ -15181,16 +15180,25 @@ class FarmCircuitTask(BotTask):
         """Whether the unknown gear she keeps for the smith (_keep_unknown:
         it never goes home while she can pay him) is what keeps her at or
         past STORE_WEIGHT: what she carries less what a storage trip or a
-        junk sale would shed still reaches it, and would not without the
-        unknown gear. Weight a storage trip or sale can shed is theirs to
-        shed (_needs_apartment_storage, _needs_junk_sale), and such a trip
-        takes the unknown gear along (ride-along)."""
+        junk sale could shed now still reaches it, and would not without
+        the unknown gear. Weight such a trip can shed is theirs to shed
+        (_needs_apartment_storage, _needs_junk_sale); neither takes the
+        unknown gear (_storable_items keeps it for the smith), which goes
+        on its own trip or rides along one near the smith. Weight whose
+        trip is held back (storage waiting out its retry or her apartment
+        full, a sale waiting out its retry or holding only cure-funding
+        gems) is not sheddable: she would stay slowed for hours otherwise."""
         limit = float(client.state.stats.get("weight_limit", 0) or 0)
         if limit <= 0:
             return False
-        sheddable = {item.tag: item for item in self._storable_items(
-            client, keep_unknown=True)}
-        sheddable.update((item.tag, item) for item in self._identified_junk(client))
+        sheddable: dict[int, Item] = {}
+        if (self.clock() >= self._storage_retry_at and
+                not getattr(client.state, "apartment_full", False)):
+            sheddable.update((item.tag, item) for item in self._storable_items(
+                client, keep_unknown=True))
+        junk = self._identified_junk(client)
+        if self._junk_sale_can_run(client, junk):
+            sheddable.update((item.tag, item) for item in junk)
         kept = sum(item.weight * item.quantity for item in client.state.inventory
                    if item.tag not in sheddable)
         unknown = sum(item.weight * item.quantity for item in carried
@@ -15198,25 +15206,19 @@ class FarmCircuitTask(BotTask):
         return (kept / limit >= self.STORE_WEIGHT and
                 (kept - unknown) / limit < self.STORE_WEIGHT)
 
-    def _ride_along_worth_it(self, client: AtrinikClient, pending: int,
-                             now: float) -> bool:
-        """Whether the unknown gear waiting (``pending`` pieces) rides along
-        the town trip that just ended: only near the smith (the trip ended
-        on a map of his town's region, MapNode.region, or on his own map,
-        so riding along is a short walk, not a trip of its own) and only
-        for IDENTIFY_RIDE_ALONG_BATCH pieces or IDENTIFY_RIDE_ALONG_GAP
-        since her last identify-all, so other trips (food, heals, a
-        deposit) do not pay the fee each time."""
+    def _ride_along_worth_it(self, client: AtrinikClient) -> bool:
+        """Whether the unknown gear waiting rides along the town trip that
+        just ended: only near the smith (the trip ended on his own map or
+        on a map of his town's region, MapNode.region), so riding along is
+        a short walk, not a trip of its own. _identification_retry_at's
+        hour after each identify-all spaces them."""
         smith_path = identify_smith(client)[1]
         ended = str(getattr(client, "town_trip_map", "") or "")
-        if ended != smith_path:
-            nodes = getattr(self.graph, "nodes", {}) or {}
-            region = getattr(nodes.get(smith_path), "region", "")
-            if not region or getattr(nodes.get(ended), "region", "") != region:
-                return False
-        done = getattr(client, "identify_done_at", None)
-        return (pending >= self.IDENTIFY_RIDE_ALONG_BATCH or done is None or
-                now - float(done) >= self.IDENTIFY_RIDE_ALONG_GAP)
+        if ended == smith_path:
+            return True
+        nodes = getattr(self.graph, "nodes", {}) or {}
+        region = getattr(nodes.get(smith_path), "region", "")
+        return bool(region) and getattr(nodes.get(ended), "region", "") == region
 
     def _town_trip_seconds(self, client: AtrinikClient) -> float:
         """Her timed town trip from the farm and back (identify_trip_seconds),
@@ -17218,14 +17220,9 @@ class FarmCircuitTask(BotTask):
         to the shop, past the farm's own spacing of trips home
         (CURE_FUNDING_FARM_HOME_SECONDS). They ride along with any other
         junk, and sell at her next break home (cure_funding_farm_home)."""
-        if self.clock() < self._selling_retry_at:
-            return False
         junk = self._identified_junk(client)
-        if junk and cure_funding_farm(client):
-            funding = self._valuable_sale_tags(client)
-            if (all(item.tag in funding for item in junk) and
-                    len(junk) < self.STORE_BATCH):
-                return False
+        if not self._junk_sale_can_run(client, junk):
+            return False
         # Past STORE_WEIGHT she walks slower (the server's encumbrance):
         # what she would sell goes, when it brings her back under the line
         # or sheds SALE_MIN_SHED of her limit. Weight she cannot sell (worn
@@ -17233,6 +17230,19 @@ class FarmCircuitTask(BotTask):
         return bool(junk) and (
             self._cure_shortfall(client) or len(junk) >= self.STORE_BATCH or
             self._sale_sheds_load(client, junk))
+
+    def _junk_sale_can_run(self, client: AtrinikClient, junk: list[Item]) -> bool:
+        """Whether a sale of ``junk`` is not held back: past its retry
+        (_selling_retry_at), and not only cure-funding gems short of
+        STORE_BATCH stacks (_needs_junk_sale)."""
+        if self.clock() < self._selling_retry_at:
+            return False
+        if junk and cure_funding_farm(client):
+            funding = self._valuable_sale_tags(client)
+            if (all(item.tag in funding for item in junk) and
+                    len(junk) < self.STORE_BATCH):
+                return False
+        return True
 
     # A weight-triggered sale sheds at least this share of her limit,
     # unless it brings her back under STORE_WEIGHT.
@@ -18463,9 +18473,15 @@ class FarmCircuitTask(BotTask):
 
     # The maintenance trips that take her to town (or her apartment): one
     # that completes sets town_trip_at (identify-all's cadence and
-    # ride-along, _identify_routine_reason).
-    TOWN_TRIP_ATTRIBUTES = tuple(
-        name for name in SERVICE_ATTRIBUTES if name not in ("_capability", "_bed_binding"))
+    # ride-along, _identify_routine_reason). Listed by hand, not derived
+    # from SERVICE_ATTRIBUTES: a new service (a dungeon errand such as
+    # _key_hunt, the capability probe, a bed binding) is no town trip
+    # unless added here.
+    TOWN_TRIP_ATTRIBUTES = (
+        "_bank_sync", "_storage", "_identification", "_resupply", "_selling",
+        "_cure_funding", "_banking", "_shopping", "_recall_shopping",
+        "_utility_shopping", "_heal_restock", "_ship_key", "_spell_purchase",
+        "_cure", "_restoration", "_uncurse")
 
     async def _tick_running_service(self, client: AtrinikClient) -> bool:
         """Tick the maintenance trip under way, if any, and settle its end.
@@ -18480,8 +18496,10 @@ class FarmCircuitTask(BotTask):
         if identify is not None and getattr(identify, "status", None) == TaskStatus.FAILED:
             # A failed identify trip is no sample of the trip's length.
             self._identify_left_at = None
+        # The identify trip's apartment-fetch leg is not one: the smith
+        # follows at once (_new_mass_identification).
         if any(trip is not None and getattr(trip, "status", None) == TaskStatus.COMPLETE
-               for trip in trips):
+               and not getattr(trip, "identify_fetch", False) for trip in trips):
             _set_attr(client, "town_trip_at", time.time())
             _set_attr(client, "town_trip_map", client.state.map.path)
         return ran
@@ -18937,7 +18955,6 @@ class FarmCircuitTask(BotTask):
                         await farm.maintain_inventory(client)):
                     return True
                 log.info("mass identification complete; returning to farm")
-                _set_attr(client, "identify_done_at", time.time())
                 note_cure_funding_errand(client)
                 self._identification_retry_at = self.clock() + 3600.0
                 self._identification = None

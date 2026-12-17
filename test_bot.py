@@ -50316,7 +50316,89 @@ class InventoryStorageTests(unittest.TestCase):
         client.state.items[503].weight = 70.0
         self.assertFalse(circuit._needs_mass_identification(client))
 
-    def test_ride_along_only_near_the_smith_and_not_every_trip(self):
+    def test_weight_whose_trip_is_held_back_sends_the_unknown_gear(self):
+        def heavy():
+            client = self._client(bank=2_450)
+            limit = float(client.state.stats["weight_limit"])
+            client.state.place_item(Item(701, item_type=c.TYPE_RING, quality=255,
+                                         weight=limit * 0.4, name="ring"), 7)
+            return client, limit
+
+        # Spare arrows storage would shed, and an unknown ring.
+        client, limit = heavy()
+        circuit = self._circuit()
+        client.state.place_item(Item(700, item_type=c.TYPE_ARROW, quality=80,
+                                     weight=limit * 0.5, name="arrow"), 7)
+        self.assertTrue(circuit._needs_apartment_storage(client))
+        self.assertFalse(circuit._needs_mass_identification(client))
+        # Storage backed off: the arrows stay, and the ring is what she
+        # can shed.
+        circuit._storage_retry_at = circuit.clock() + 1800.0
+        self.assertFalse(circuit._needs_apartment_storage(client))
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "weight")
+        # Or her apartment is full.
+        circuit._storage_retry_at = 0.0
+        client.state.apartment_full = True
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "weight")
+        # Rubies a sale would shed, and the ring.
+        client, limit = heavy()
+        circuit = self._circuit()
+        client.state.place_item(Item(702, item_type=c.TYPE_GEM, quality=80, quantity=50,
+                                     weight=limit * 0.01, name="ruby"), 7)
+        self.assertTrue(circuit._needs_junk_sale(client))
+        self.assertFalse(circuit._needs_mass_identification(client))
+        # The sale backed off.
+        circuit._selling_retry_at = circuit.clock() + 1800.0
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "weight")
+        # Or only cure-funding gems, short of STORE_BATCH stacks.
+        circuit._selling_retry_at = 0.0
+        with patch("atrinik_bot.navigation.cure_funding_farm", return_value=True), \
+                patch.object(circuit, "_valuable_sale_tags", return_value={702}):
+            self.assertFalse(circuit._needs_junk_sale(client))
+            self.assertTrue(circuit._needs_mass_identification(client))
+            self.assertEqual(circuit._identify_reason, "weight")
+
+    def test_only_town_trips_set_the_identify_cadence(self):
+        class Done:
+            status = TaskStatus.COMPLETE
+            error = ""
+            navigation = types.SimpleNamespace(essential="")
+
+            async def tick(self, client):
+                return None
+
+        self.assertNotIn("_key_hunt", FarmCircuitTask.TOWN_TRIP_ATTRIBUTES)
+        # A service added later is no town trip unless listed.
+        self.assertFalse(set(FarmCircuitTask.TOWN_TRIP_ATTRIBUTES) -
+                         set(FarmCircuitTask.SERVICE_ATTRIBUTES))
+        client = self._client(bank=2_450)
+        client.clear_actions = AsyncMock()
+        client.set_combat = AsyncMock()
+        circuit = self._circuit()
+        client.state.map.path = "/dungeon"
+        # A key hunt done in a dungeon.
+        circuit._key_hunt = Done()
+        circuit._settle_key_hunt = lambda client, hunt: setattr(circuit, "_key_hunt", None)
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNone(circuit._key_hunt)
+        self.assertIsNone(getattr(client, "town_trip_at", None))
+        # The identify trip's apartment-fetch leg: the smith follows.
+        fetch = Done()
+        fetch.identify_fetch = True
+        circuit._identification = fetch
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertIsNot(circuit._identification, fetch)
+        self.assertIsNone(getattr(client, "town_trip_at", None))
+        # A trip to town does.
+        circuit._identification = None
+        circuit._selling = Done()
+        asyncio.run(circuit._tick_running_service(client))
+        self.assertAlmostEqual(client.town_trip_at, time.time(), delta=5)
+
+    def test_ride_along_only_near_the_smith_and_spaced_by_the_identify_retry(self):
         graph = WorldGraph()
         for path, region in (("/shattered_islands/world_8_79", "clearhaven"),
                              ("/shattered_islands/world_8_78", "clearhaven"),
@@ -50334,15 +50416,14 @@ class InventoryStorageTests(unittest.TestCase):
         client.town_trip_map = "/shattered_islands/world_8_78"
         self.assertTrue(circuit._needs_mass_identification(client))
         self.assertEqual(circuit._identify_reason, "ride-along")
-        # Within the hour after her last identify-all, only a batch rides.
-        client.identify_done_at = time.time() - 600
+        # The identify-all just done holds the next one for its hour, so
+        # food or a deposit near him does not pay the fee each time.
+        circuit._identification_retry_at = circuit.clock() + 3600.0
+        self._unknown_boots(client, 5, first=610)
         self.assertFalse(circuit._needs_mass_identification(client))
-        self._unknown_boots(client, circuit.IDENTIFY_RIDE_ALONG_BATCH - 1, first=610)
+        circuit._identification_retry_at = circuit.clock() - 1.0
         self.assertTrue(circuit._needs_mass_identification(client))
-        for tag in range(610, 610 + circuit.IDENTIFY_RIDE_ALONG_BATCH - 1):
-            client.state.remove_item(tag)
-        client.identify_done_at = time.time() - circuit.IDENTIFY_RIDE_ALONG_GAP
-        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(circuit._identify_reason, "ride-along")
 
     def test_identify_trip_timer_starts_on_the_farm_and_drops_a_failed_trip(self):
         client = self._client(bank=2_450)
