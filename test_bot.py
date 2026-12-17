@@ -42889,12 +42889,20 @@ class FeedbackPatternTests(unittest.TestCase):
         from . import feedback_producers as fp
         client, _ = self.client()
         key = fp.farm_key("spot", "melee")
-        client._feedback_patterns[key] = {"pattern": "farm", "days": {}, "info": {
-            "level_min": "abc", "level_max": [3]}}
-        client.note_farm_window("spot", "Spot", "melee", 1000.0, 1800.0, 1_000_000.0)
-        entry = client._feedback_patterns[key]
-        self.assertEqual(sum(amounts["windows"] for amounts in entry["days"].values()), 1)
-        self.assertEqual((entry["info"]["level_min"], entry["info"]["level_max"]), (30, 30))
+        for info in ({"level_min": "abc", "level_max": [3]},
+                     {"level_min": float("inf"), "level_max": 1e12},
+                     {"level_min": True, "level_max": float("nan")},
+                     ["not", "a", "dict"]):
+            with self.subTest(info=info):
+                client._feedback_patterns[key] = {"pattern": "farm", "days": {},
+                                                  "info": info}
+                client.note_farm_window("spot", "Spot", "melee", 1000.0, 1800.0,
+                                        1_000_000.0)
+                entry = client._feedback_patterns[key]
+                self.assertEqual(sum(amounts["windows"]
+                                     for amounts in entry["days"].values()), 1)
+                self.assertEqual((entry["info"]["level_min"], entry["info"]["level_max"]),
+                                 (30, 30))
 
     def test_a_malformed_stored_day_blocks_nothing(self):
         # Review: "2026-13-45" looks like a date and must not disable the
@@ -43537,6 +43545,13 @@ class FeedbackFilingTests(unittest.TestCase):
         self.assertEqual((item["status"], item["error"]),
                          ("filed", "held: the feedback App is not installed on atrinik/tools"))
         self.assertEqual(github.paths("PATCH"), [])
+        # The App back on the repo: the next update goes through and the
+        # hold's error is cleared.
+        self.age(item_id)
+        filer = self.filer(github)
+        self.assertEqual(filer.run(), 0)
+        item = self.item(item_id)
+        self.assertEqual((item["status"], item["error"]), ("filed", None))
 
     def test_cli_approves_only_what_the_running_bot_screened(self):
         item_id = self.note()

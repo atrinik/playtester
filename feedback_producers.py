@@ -562,6 +562,12 @@ def tally(patterns: dict[str, dict], key: str, pattern: str, day: str, *,
     if not isinstance(entry, dict):
         entry = {"pattern": pattern, "days": {}, "info": {}}
     patterns[key] = entry
+    # A stored entry whose parts are no mapping (a corrupt store) starts
+    # those parts over.
+    if not isinstance(entry.get("days"), dict):
+        entry["days"] = {}
+    if not isinstance(entry.get("info"), dict):
+        entry["info"] = {}
     bucket = entry["days"].setdefault(bucket_key, {})
     for name, amount in (amounts or {"n": 1}).items():
         bucket[name] = bucket.get(name, 0) + amount

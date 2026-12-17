@@ -84,6 +84,8 @@ FILING_SPACING = 60.0
 SYNCS_PER_RUN = 10
 DAILY_PATCHES = 100
 SYNC_ERROR = "update failed: "
+# The prefix of an item held because the App is not installed on its repo.
+HELD_ERROR = "held: "
 # The first line of a report posted as a comment because a person edited
 # the issue since the playtester last wrote it, or because she cannot tell
 # (an issue filed by a run that stopped before it recorded what it sent).
@@ -1159,7 +1161,8 @@ class Filer:
             how = "commented on"
         fields.update(synced_at=self.clock(), synced_updated_at=current["updated_at"],
                       synced_version=self._version(current))
-        if str(current.get("error") or "").startswith(SYNC_ERROR):
+        # A failed or held update that now went through leaves no error.
+        if str(current.get("error") or "").startswith((SYNC_ERROR, HELD_ERROR)):
             fields["error"] = None
         self._set(item_id, (status,), **fields)
         self.out(f"#{item_id} {short} {how} {item['issue_url']}")

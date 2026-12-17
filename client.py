@@ -2888,10 +2888,20 @@ class AtrinikClient:
             info: dict[str, Any] = {"name": spot_name or spot, "build": build}
             if level:
                 known = entry.get("info", {})
-                low, high = known.get("level_min"), known.get("level_max")
-                # A stored value that is no number (a corrupt store) starts over.
-                low = int(low) if isinstance(low, (int, float)) and low >= 1 else level
-                high = int(high) if isinstance(high, (int, float)) and high >= 1 else level
+                if not isinstance(known, dict):
+                    known = {}
+
+                def stored_level(value: Any) -> int:
+                    # A stored value that is no sane level (a corrupt
+                    # store: no number, not finite, beyond any level)
+                    # starts over from hers.
+                    if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                            and math.isfinite(value) and 1 <= value <= 1000):
+                        return int(value)
+                    return level
+
+                low = stored_level(known.get("level_min"))
+                high = stored_level(known.get("level_max"))
                 info["level_min"], info["level_max"] = min(level, low), max(level, high)
             self._tally(key, "farm", "farm", info=info, seconds=float(seconds),
                         exp=float(max(0.0, exp)),
