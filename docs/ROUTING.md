@@ -1915,7 +1915,9 @@ farm choice only ever found no route there.
   `KeyCarrier` (map, spawn square, monster name, authored level, key name)
   (`_monster_key_carriers`). Only one kind of carrier counts: a hostile
   monster with a sub_type 3 quest container in its inventory whose quest
-  item (its first object that is not a `sys_object`) is a KEY (type 21,
+  item (the first object of its inventory that is not a `sys_object`: the
+  last in file order, as the map loader inserts each at the head) is a
+  KEY (type 21,
   with a slaying and a name). A key in the monster's own inventory is
   usually `startequip` or `no_drop`, or on a `startequip` monster, and is
   destroyed with it (the King Rhun vault lords Relurgh and Chrordir); a
@@ -1983,8 +1985,9 @@ farm choice only ever found no route there.
   It is a maintenance trip (`SERVICE_ATTRIBUTES`), dropped at a handover
   like other discretionary trips (`key-hunt-dropped`); a hunt lost with its
   circuit or a restart waits an hour from its start. A death or emergency
-  recall on the hunt, or on the walk back until her farm walk is on its
-  leg again, is never the farm spot's (`_observe_farm_death`). Decisions:
+  recall on the hunt, or the first one after it (before her farm walk is
+  on its leg again), is never the farm spot's (`_observe_farm_death`);
+  any later one counts as on any approach, route deaths included. Decisions:
   `key-hunt-start`, `key-hunt-done`, `key-hunt-failed`,
   `key-hunt-dropped`.
 

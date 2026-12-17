@@ -420,9 +420,11 @@ def _monster_key_carriers(source: str, roots: list[dict],
         return one(obj["attrs"], key, base.get(key))
 
     def quest_key(container: dict) -> tuple[str, str] | None:
-        # The server's quest item: the container's first object that is
-        # not a system object (quest_object_handle).
-        item = next((child for child in container["children"]
+        # The server's quest item: the first object of its inventory that
+        # is not a system object (quest_object_handle). The map loader
+        # inserts each child at the head of the inventory, so that is the
+        # last such child in file order.
+        item = next((child for child in reversed(container["children"])
                      if attr(child, "sys_object") != "1"), None)
         if item is None or str(attr(item, "type") or "") != str(c.TYPE_KEY):
             return None
@@ -12834,8 +12836,8 @@ class FarmCircuitTask(BotTask):
         self._key_hunt: KeyHuntTask | None = None
         self._key_hunt_check_at = 0.0
         # When the last key hunt started (time.time()), until her farm walk
-        # is back on its leg: a death or recall meanwhile is the hunt's,
-        # never the spot's (_observe_farm_death).
+        # is back on its leg or the first death or recall since: that one
+        # is the hunt's, never the spot's (_observe_farm_death).
         self._key_hunt_since: float | None = None
         self._spell_purchase: NavigateThenTask | None = None
         self._spell_retry_at = 0.0
@@ -13003,7 +13005,11 @@ class FarmCircuitTask(BotTask):
         if self._key_hunt is not None or (
                 self._key_hunt_since is not None and
                 float(failure.get("time", 0.0) or 0.0) >= self._key_hunt_since):
-            # On a key hunt, or on the walk back from one: never the spot's.
+            # On a key hunt (which fails on a death itself), or the first
+            # failure after one: never the spot's. Only that first one: a
+            # later walk from her savebed is an ordinary approach, whose
+            # route deaths must count (_hold_for_route_death_verdict).
+            self._key_hunt_since = None
             return False
         failure_map = str(failure.get("map", ""))
         path = failure_map if failure_map in active_paths else ""

@@ -28475,10 +28475,12 @@ class KeyHuntTests(RouteDeathReachIsolation, unittest.TestCase):
         text = "\n".join([
             "arch map", "name Test", "width 6", "height 6", "end",
             # A one-drop quest container on a spawn point's monster: the
-            # only kind of carrier.
+            # only kind of carrier. Its quest item is the last object in
+            # file order: the loader inserts each at the inventory's head.
             "arch spawn_point", "x 2", "y 3",
             *monster(["arch skel_mage", "name Vlassa", "level 40", "type 83"],
-                     *container(3, key("Vault Key", "vault_key"))),
+                     *container(3, key("Decoy Key", "decoy_key"),
+                                key("Vault Key", "vault_key"))),
             "end",
             # A key in a multi-part quest container needs a quest.
             *monster(["arch skel_mage", "x 1", "y 1", "name Warden", "level 20"],
@@ -31047,6 +31049,38 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                 key_hunt_failed_recently(client, "underground_city_key1"),
                 kept is not None, kept)
 
+    def test_the_circuit_marks_a_key_hunt_until_she_is_back_on_her_leg(self):
+        from . import navigation
+
+        client, circuit, carrier, verdict = self.hunt_circuit()
+        self.assertIsNone(circuit._key_hunt_since)
+        before = time.time()
+        with patch.object(navigation, "key_hunt_verdict", verdict):
+            asyncio.run(circuit.tick(client))
+        hunt = circuit._key_hunt
+        self.assertIsNotNone(hunt)
+        self.assertGreaterEqual(circuit._key_hunt_since, before)
+        # The hunt's busy check is the circuit's fight-or-loot check.
+        circuit._busy_finishing_fight_or_loot = lambda *args, **kwargs: True
+        self.assertTrue(hunt.busy(client))
+        circuit._busy_finishing_fight_or_loot = lambda *args, **kwargs: False
+        self.assertFalse(hunt.busy(client))
+        # Done; still marked on the way back ...
+        client.state.place_item(Item(300, name="Underground City Key 1"),
+                                client.state.player_tag)
+        asyncio.run(circuit.tick(client))
+        self.assertIsNone(circuit._key_hunt)
+        self.assertIsNotNone(circuit._key_hunt_since)
+        # ... and cleared once her farm walk is on its leg.
+        self.place(client, (self.TREES, (12, 12)))
+        async def nothing_to_tidy(client, farm):
+            return False
+
+        # Her loot reconciliation (the new key) is not what this checks.
+        circuit._maintain_safe_inventory = nothing_to_tidy
+        asyncio.run(circuit.tick(client))
+        self.assertIsNone(circuit._key_hunt_since)
+
     def test_a_death_on_a_key_hunt_is_never_the_farm_spot_s(self):
         client, _ = self.client(level=60)
         circuit = FarmCircuitTask(built_graph(), [(self.UC_4_0, "skeleton")],
@@ -31063,15 +31097,19 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         # On her leg's map, with no hunt: the spot's.
         self.assertTrue(die())
         self.assertEqual(learned, [self.UC_4_0])
-        # During a hunt, or after one until she is back on her leg: not.
+        # During a hunt: not.
         circuit._key_hunt = object()
-        self.assertFalse(die())
-        circuit._key_hunt = None
         circuit._key_hunt_since = time.time()
         self.assertFalse(die())
         self.assertEqual(learned, [self.UC_4_0])
-        circuit._key_hunt_since = None
+        # After one, only the first failure is the hunt's; the next is an
+        # ordinary approach's again (route deaths must count).
+        circuit._key_hunt = None
+        circuit._key_hunt_since = time.time()
+        self.assertFalse(die())
+        self.assertIsNone(circuit._key_hunt_since)
         self.assertTrue(die())
+        self.assertEqual(learned, [self.UC_4_0, self.UC_4_0])
 
     def test_the_circuit_starts_no_optional_trip_without_heals_or_recall(self):
         from .tasks import UNPREPARED_REST_LIMIT_SECONDS, unprepared_for_trips
