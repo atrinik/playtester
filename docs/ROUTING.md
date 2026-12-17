@@ -296,6 +296,31 @@ G9.
   of `world_2_69_-1` ((0,5)-(0,7)) that meets `world_1_69_-1`'s corridor
   ((23,0)-(23,4)) only diagonally, the path the farming analyzer's
   8-neighbour seams model.
+  - A diagonal departure lands on the same arrival square as the straight
+    one, so it is offered only for a crossing square whose straight
+    departure is not in her component: no crossing the straight model had
+    changes.
+  - Every consumer of a seam's departure uses the same rule
+    (`WorldGraph.crossing_departures`: the clamped border square if
+    walkable, else the one beside it): `local_path`, `_segment_steps`,
+    `_walk_cost` (route variety and `_recall_first_costs`),
+    `route_events.departure` (planned paths and `route_costs` priors), and
+    `_retry_stalled_tile_crossing` (its rejected departure and its
+    alternative crossings). `_step_to_open_boundary` steps diagonally off
+    the border when the straight arrival on the neighbour is a wall
+    (`_seam_step`).
+  - Existing routes change where a diagonal crossing saves a transition.
+    Of the reviewer's 158 route plans from her savebed (`world_7_64_1`,
+    every 40th world map, her keys and all locks), 5 changed:
+    `world_3_51_-2` (23 to 22 transitions) and `world_2_52_-3` (26 to 25)
+    now cross `world_5_53_-2` (0,20) to `world_4_53_-2` (23,19)
+    diagonally, under both access sets, and `world_4_67_-2` became
+    reachable with every lock open.
+  - Planning cost: the same 158 plans took 69.6 s on main and 78.9 s with
+    this change (first version: 92 s), on a loaded host. The remainder is
+    the search reaching more components (about 3 % more states expanded,
+    each with its exits' `local_path` checks), not the crossing generation
+    (`_tile_transitions` 5.0 s against 5.3 s in a 20-plan profile).
 - **Cost.** Every transition costs 1. With `penalized_maps`, entering one of
   them costs `1 + (states + 1)`, so the route enters as few as possible, then
   takes the fewest transitions (`navigation.py:1428-1435`). Walking distance

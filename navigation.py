@@ -1528,6 +1528,29 @@ class WorldGraph:
         suffix = f"{prefix}_{x}_{y}" + (f"_{z}" if z else "")
         return posixpath.join(posixpath.dirname(source), suffix)
 
+    def crossing_departures(self, map_path: str, crossing: tuple[int, int],
+                            *, allow_locked=False) -> list[tuple[int, int]]:
+        """The walkable squares of ``map_path`` she can step onto the seam
+        crossing square ``crossing`` (past the border) from, the clamped
+        border square first (a straight step), then those beside it (a
+        diagonal step, _tile_transitions). Every one lands her on the same
+        arrival square. Empty when ``crossing`` is on the map."""
+        node = self.nodes.get(map_path)
+        if node is None:
+            return []
+        x, y = crossing
+        if 0 <= x < node.width and 0 <= y < node.height:
+            return []
+        gx = max(0, min(node.width - 1, x))
+        gy = max(0, min(node.height - 1, y))
+        squares = sorted(
+            ((px, py) for px in range(gx - 1, gx + 2)
+             for py in range(gy - 1, gy + 2)
+             if max(abs(px - x), abs(py - y)) == 1 and
+             node.walkable(px, py, allow_locked=allow_locked)),
+            key=lambda point: (abs(point[0] - gx) + abs(point[1] - gy), point))
+        return squares
+
     def local_path(self, map_path: str, start: tuple[int, int],
                    goal: tuple[int, int], *,
                    allow_locked: bool = False,
@@ -1732,22 +1755,33 @@ class WorldGraph:
             # so corner hops would pull open-country routes onto map
             # corners (ROUTING 1.6).
             return []
+        # A diagonal departure lands on the same arrival square as the
+        # straight one, so it is offered only where the straight one is not
+        # hers to take: no extra crossings, and little extra work.
         if west or east:
+            column = 0 if west else source.width - 1
+            outside_x = -1 if west else source.width
+            arrival_x = destination.width - 1 if west else 0
             for y in range(min(source.height, destination.height)):
-                for departure in (y, y - 1, y + 1):
-                    if 0 <= departure < source.height:
-                        crossings.append((
-                            (-1 if west else source.width, y),
-                            (0 if west else source.width - 1, departure),
-                            (destination.width - 1 if west else 0, y)))
+                if (column, y) in component:
+                    crossings.append(((outside_x, y), (column, y), (arrival_x, y)))
+                    continue
+                for row in (y - 1, y + 1):
+                    if (column, row) in component:
+                        crossings.append(
+                            ((outside_x, y), (column, row), (arrival_x, y)))
         elif north or south:
+            row = 0 if north else source.height - 1
+            outside_y = -1 if north else source.height
+            arrival_y = destination.height - 1 if north else 0
             for x in range(min(source.width, destination.width)):
-                for departure in (x, x - 1, x + 1):
-                    if 0 <= departure < source.width:
-                        crossings.append((
-                            (x, -1 if north else source.height),
-                            (departure, 0 if north else source.height - 1),
-                            (x, destination.height - 1 if north else 0)))
+                if (x, row) in component:
+                    crossings.append(((x, outside_y), (x, row), (x, arrival_y)))
+                    continue
+                for column in (x - 1, x + 1):
+                    if (column, row) in component:
+                        crossings.append(
+                            ((x, outside_y), (column, row), (x, arrival_y)))
         if not crossings:
             return []
         viable = [item for item in crossings
@@ -3826,11 +3860,9 @@ class NavigateTask(BotTask):
         cost = 0.0
         walks: dict[str, float] = defaultdict(float)
         for edge in edges:
-            node = self.graph.nodes.get(current)
+            # local_path clamps a seam's crossing square itself, and ends
+            # beside it when the crossing is diagonal (_segment_steps).
             target = (edge.x, edge.y)
-            if node is not None:
-                target = (max(0, min(node.width - 1, edge.x)),
-                          max(0, min(node.height - 1, edge.y)))
             if edge.kind == dialogue_edges.DIALOGUE:
                 # The walk beside the NPC, as _take_voyage walks it: none
                 # within a square of it, else to the nearest approach.
@@ -5072,8 +5104,8 @@ class NavigateTask(BotTask):
             next_point = path[1]
             delta = next_point[0] - start[0], next_point[1] - start[1]
         else:
-            next_point = start[0] + outward[0], start[1] + outward[1]
-            delta = outward
+            delta = self._seam_step(m.path, start, outward, access)
+            next_point = start[0] + delta[0], start[1] + delta[1]
         direction = next((
             direction for direction, value in c.DIRECTION_DELTAS.items()
             if value == delta), 0)
@@ -5091,6 +5123,42 @@ class NavigateTask(BotTask):
                 f"nominal={world_x},{world_y} "
                 f"open={path[-1][0]},{path[-1][1]}")
         return True
+
+    def _seam_step(self, map_path: str, start: tuple[int, int],
+                   outward: tuple[int, int], access) -> tuple[int, int]:
+        """The step from border square ``start`` across the seam that
+        ``outward`` points through: straight, or diagonal (as
+        _tile_transitions crosses) when the straight arrival on the tiled
+        neighbour is a wall and a diagonal one is not."""
+        node = self.graph.nodes.get(map_path)
+        if node is None:
+            return outward
+        # The tiled neighbour across the side ``outward`` points to.
+        edge = next((
+            edge for edge in node.edges if edge.kind == "tile" and
+            (edge.x < 0) == (outward[0] < 0) and
+            (edge.x >= node.width) == (outward[0] > 0) and
+            (edge.y < 0) == (outward[1] < 0) and
+            (edge.y >= node.height) == (outward[1] > 0)), None)
+        destination = (self.graph.nodes.get(edge.destination)
+                       if edge is not None else None)
+        if destination is None:
+            return outward
+        steps = [outward]
+        if outward[0]:
+            steps += [(outward[0], -1), (outward[0], 1)]
+        else:
+            steps += [(-1, outward[1]), (1, outward[1])]
+        for delta in steps:
+            x, y = start[0] + delta[0], start[1] + delta[1]
+            if not (0 <= x < node.width or 0 <= y < node.height):
+                continue  # a map corner: never crossed (_tile_transitions)
+            arrival = (
+                destination.width - 1 if x < 0 else 0 if x >= node.width else x,
+                destination.height - 1 if y < 0 else 0 if y >= node.height else y)
+            if destination.walkable(*arrival, allow_locked=access):
+                return delta
+        return outward
 
     async def _escape_closed_door(self, client: AtrinikClient, world_x: int,
                                   world_y: int, now: float) -> bool:
@@ -5213,8 +5281,13 @@ class NavigateTask(BotTask):
         acknowledgement = (
             movement_ack_timeout(client) if stats is not None else 1.5)
         now = time.monotonic()
-        stalled_departure = (max(0, min(source.width - 1, edge.x)),
-                             max(0, min(source.height - 1, edge.y)))
+        # The square she steps across from: the clamped border square, or
+        # the one beside it for a diagonal crossing.
+        stalled_departure = next(iter(self.graph.crossing_departures(
+            edge.source, (edge.x, edge.y),
+            allow_locked=self._allow_locked(client))), (
+                max(0, min(source.width - 1, edge.x)),
+                max(0, min(source.height - 1, edge.y))))
         # An unseen occupant (a guard on a fogged square sends no object)
         # can hold the departure square itself, so the step onto it is the
         # one rejected while she is still one tile inside the border. A
@@ -5282,6 +5355,9 @@ class NavigateTask(BotTask):
         access = self._allow_locked(client)
         for crossing, departure, arrival, orthogonal in crossings:
             key = (edge.source, edge.destination, *crossing)
+            # A wall on the straight departure leaves the diagonal one.
+            departure = next(iter(self.graph.crossing_departures(
+                edge.source, crossing, allow_locked=access)), departure)
             if (key in self._failed_tile_crossings or
                     not source.walkable(*departure, allow_locked=access) or
                     not destination.walkable(*arrival, allow_locked=access) or
