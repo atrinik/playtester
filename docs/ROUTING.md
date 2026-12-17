@@ -1688,7 +1688,9 @@ category as the quarantines and `kit_hazard` filters that
   the median measured/expected ratio (COMBAT.md, "Measured farm yield",
   2026-12-17). Like learned route cost it is live, personal experience on
   the playtester side, never fed to the analyzer; it changes only the
-  order among spots `analyzer_farm_choice` already allows.
+  order among spots `analyzer_farm_choice` already allows. The farm
+  score's shadow (`route_costs.spot_rate`) takes the calibrated rate for
+  the xp objective as `r`, so it ranks and scores the same numbers.
 - Savebed selection ranks beds by route cost, not tiles. The ship then counts
   for a Brynknot bed serving Asteria spots.
 - `_observe_farm_death` already blames the destination for a transit death

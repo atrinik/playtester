@@ -3146,47 +3146,69 @@ level-1 circuits (40 to 50k XP a kill, about 35 kills an hour); she made
 skill level it is passed, while the server splits it between the skills
 that damaged the monster by their damage share (`attack.c`), and it models
 no walking, resting or errands. So the xp ranking ordered spots by
-inflated, uncalibrated numbers. The analyzer stays as it is; the
-playtester calibrates its ranking with what she measured.
+inflated, uncalibrated numbers. The playtester calibrates its ranking
+with what she measured; the analyzer's rating itself is fixed separately
+in `atrinik/tools`.
 
 - **Measured.** The live-XP window of the underperforming check
   (`FarmCircuitTask._observe_underperforming_spot`) also adds each
-  observation (time on the spot's leg maps, XP gained and her kills, the
+  observation (time on the current leg's map, XP gained and her kills, the
   "You killed ..." lines) to the spot's measured yield for her current
   level band of five character levels (`navigation.yield_level_band`).
   Unlike the 30-minute window it is never reset. The same rules apply:
-  only on analyzer spots farmed for an XP objective (`xp`, `balanced`),
-  and time away (service trips, walks between legs, reconnects) does not
-  count.
+  only on analyzer spots farmed for an XP objective (`xp`, `balanced`).
+  Time off the leg's map (service trips, walks between legs) and any gap
+  over 60 s between observations (most reconnects) does not count; a
+  shorter gap on the same map, a quick reconnect included, counts as
+  farming time.
+- **Guarded.** No observation starts before her XP is known (her stats).
+  One observation that gains more than 250,000 XP and more than half an
+  hour of the spot's predicted rate (`_implausible_gain`) is dropped, from
+  the window too: a stats glitch can put her whole XP total into one
+  observation, and the measured yield is never reset. A record above
+  four times the analyzer's `xp_hour` (`MEASURED_YIELD_MAX_RATIO`; the
+  analyzer over-predicts) is implausible and never used.
 - **Persisted.** In `GameState.farm_xp_yield[spot]["bands"][band]`
   (`seconds`, `exp`, `kills`), saved in her memory with the rest of the
-  record, at most four bands per spot, the newest kept
+  record at most every 60 s (a restart can lose the last minute), at most
+  four valid bands per spot, the newest kept, each number capped
   (`client.load_xp_yield`).
-- **Used.** Once a ranked spot holds at least an hour
-  (`MEASURED_YIELD_MIN_SECONDS`) at her current band, `seam_ranking` orders
-  the xp ranking by calibrated rates (`calibrated_xp_ranking`): a measured
-  spot's rate replaces its `xp_hour`, and every other spot's `xp_hour` is
-  scaled by the calibration factor, the median measured/expected ratio of
-  the measured spots (bounded to 0.01 to 10). Measured spots are merged
-  into the unmeasured ones, which keep the analyzer's order. The
-  comparable-spot rule (nearest first among spots measuring at least 80%
-  of the tier's first) reads the calibrated rate too. Without a measured
-  spot at her band the ranking is the analyzer's, unchanged.
+- **Used.** A spot's record counts once it holds at least an hour
+  (`MEASURED_YIELD_MIN_SECONDS`) and is plausible. The calibration factor
+  is the median measured/expected ratio of at least three such spots
+  (`MEASURED_YIELD_MIN_FACTOR_SPOTS`) at her current band, else at the
+  newest earlier band that has three (bounded to 0.01 to 10). With a
+  factor, `seam_ranking` orders the xp ranking by calibrated rates
+  (`calibrated_xp_ranking`): a spot measured at her current band by its
+  measured rate; else one measured at an earlier band by its `xp_hour`
+  times its own ratio there; every other spot by its `xp_hour` times the
+  factor. Spots with their own rate are merged into the scaled ones, which
+  keep the analyzer's order. The comparable-spot rule (nearest first among
+  spots measuring at least 80% of the tier's first) and the route shadow's
+  farm score (`route_costs.spot_rate`) read the calibrated rate too.
+  Without a factor (fewer than three measured spots at any band) the
+  order is the analyzer's: one or two real rates against inflated ones
+  would not compare fairly. Without any record it is the analyzer's
+  ranking, unchanged.
 - **Unchanged.** The analyzer's `xp_hour` stays on each spot
   (`xp_hour_expected` repeats it), so the encounter verdict, `pays_no_xp`,
   the kit hazard, quarantines and the underperforming check judge as
   before; only the order among spots the choice already allows changes.
   The money, loot, balanced and safety rankings are not calibrated.
 - **Shown.** `/api/state` `farming_analysis.measured_yield` lists her
-  level band, the threshold, the factor and, per measured spot, expected
-  and measured XP/h, XP per kill, kills per hour, hours and whether it is
-  used; the ranking rows carry the calibrated fields.
+  level band, the thresholds, the factor and the band it comes from and,
+  per spot measured at her band, `xp_hour_expected`, `xp_hour_measured`,
+  `xp_kill_measured`, `kills_hour_measured`, `measured_hours`,
+  `measured_ratio` and `measured_used`; the ranking rows carry the same
+  fields plus `xp_hour_calibrated` and `xp_calibration` ("measured",
+  "earlier", "scaled" or "unscaled"). Every number is finite.
 
-Accepted limits: a new level band starts without data, so the ranking is
-the analyzer's again until she has farmed a spot an hour in it. Spots she
-never farms are only scaled, so a spot the analyzer over-rates less than
-the median still looks worse than it is. The `balanced` objective's score
-mixes XP and money inside the analyzer and is not calibrated.
+Accepted limits: until three spots are measured for an hour the order is
+the analyzer's. An earlier band's ratios are taken against the analyzer's
+current `xp_hour`, which a new level re-rates. Spots she never farms are
+only scaled, so a spot the analyzer over-rates less than the median still
+looks worse than it is. The `balanced` objective's score mixes XP and
+money inside the analyzer and is not calibrated.
 
 ## Packs on a walk: cornered and outclassed (2026-11-24)
 

@@ -526,8 +526,12 @@ class FarmScore:
 
 
 def spot_rate(spot: dict, objective: str) -> float:
-    """The analyzer's predicted rate for ``objective``, clamped at 0."""
-    value = spot.get(OBJECTIVE_RATES.get(objective, "score"))
+    """The analyzer's predicted rate for ``objective``, clamped at 0; for
+    xp, her calibrated rate when the ranking carries one
+    (navigation.calibrated_xp_ranking)."""
+    value = spot.get("xp_hour_calibrated") if objective == "xp" else None
+    if value is None:
+        value = spot.get(OBJECTIVE_RATES.get(objective, "score"))
     try:
         rate = float(value)
     except (TypeError, ValueError):

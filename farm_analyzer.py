@@ -244,8 +244,9 @@ SUMMARY_FIELDS = (
     # Her measured yield (navigation.calibrated_xp_ranking; xp ranking only,
     # once she has measured a spot long enough).
     "xp_hour_expected", "xp_hour_calibrated", "xp_calibration",
-    "xp_calibration_factor", "xp_hour_measured", "xp_kill_measured",
-    "kills_hour_measured", "measured_hours",
+    "xp_calibration_factor", "xp_calibration_band", "xp_hour_measured",
+    "xp_kill_measured", "kills_hour_measured", "measured_hours",
+    "measured_ratio", "measured_used",
 )
 # The approach safety an unreachable spot is capped at. The analyzer's walk
 # follows exits and tiled seams only (no ships, scripts or keys), so
