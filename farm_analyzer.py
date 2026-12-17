@@ -241,6 +241,12 @@ SUMMARY_FIELDS = (
     # The encounter model (analyzer v3.11.0, schema_version 2).
     "analyzer_schema_version", "encounter_applied", "encounter_style",
     "encounter_safety", "expected_pack", "worst_pack", "encounter_reasons",
+    # Her measured yield (navigation.calibrated_xp_ranking; xp ranking only,
+    # once she has measured a spot long enough).
+    "xp_hour_expected", "xp_hour_calibrated", "xp_calibration",
+    "xp_calibration_factor", "xp_calibration_band", "xp_hour_measured",
+    "xp_kill_measured", "kills_hour_measured", "measured_hours",
+    "measured_ratio", "measured_used",
 )
 # The approach safety an unreachable spot is capped at. The analyzer's walk
 # follows exits and tiled seams only (no ships, scripts or keys), so

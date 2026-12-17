@@ -31,7 +31,7 @@ from .face_images import FaceImages
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .alerts import active as active_alerts
 from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_farm_objective,
-                         seam_ranking,
+                         seam_ranking, measured_yield_summary,
                          CARE_OWNER_BLOCK, CARE_WAIT_SECONDS,
                          FarmCircuitTask, NavigateTask, NavigateThenTask,
                          ShopUpgradeSweepTask, WorldGraph)
@@ -1041,6 +1041,14 @@ class DashboardState:
                 "encounter_warning": encounter_warning(spot),
                 "rank": (ranked.index(spot.get("path")) + 1
                          if spot.get("path") in ranked else None)}
+        # Her measured XP against the analyzer's expectation, per spot at
+        # her level band, and the calibration factor (COMBAT.md,
+        # "Measured farm yield").
+        try:
+            snapshot["measured_yield"] = measured_yield_summary(self.client, self.graph)
+        except Exception as error:   # never let the panel break /api/state
+            log.warning("measured yield unavailable: %s", error)
+            snapshot["measured_yield"] = {"error": f"measured yield unavailable: {error}"}
         snapshot["objective_override"] = (
             {"reason": "depletion",
              "points": int(self.client.state.depletion_points)}
