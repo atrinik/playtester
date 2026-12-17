@@ -442,7 +442,11 @@ class RouteRecorder:
         task = transit.task
         graph = getattr(task, "graph", None)
         if transit.edge is not None:
-            goal = departure(graph, transit.edge)
+            # A seam's crossing square: local_path ends on the departure she
+            # walks to (the straight one, or beside it when that is a wall).
+            goal = (departure(graph, transit.edge)
+                    if getattr(transit.edge, "kind", "exit") != "tile"
+                    else (transit.edge.x, transit.edge.y))
         elif transit.map == getattr(task, "destination", None) and \
                 getattr(task, "destination_xy", None) is not None:
             goal = tuple(task.destination_xy)

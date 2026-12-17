@@ -298,17 +298,31 @@ G9.
   8-neighbour seams model.
   - A diagonal departure lands on the same arrival square as the straight
     one, so it is offered only for a crossing square whose straight
-    departure is not in her component: no crossing the straight model had
-    changes.
-  - Every consumer of a seam's departure uses the same rule
-    (`WorldGraph.crossing_departures`: the clamped border square if
-    walkable, else the one beside it): `local_path`, `_segment_steps`,
-    `_walk_cost` (route variety and `_recall_first_costs`),
-    `route_events.departure` (planned paths and `route_costs` priors), and
-    `_retry_stalled_tile_crossing` (its rejected departure and its
-    alternative crossings). `_step_to_open_boundary` steps diagonally off
-    the border when the straight arrival on the neighbour is a wall
-    (`_seam_step`).
+    departure is not in her component or not walkable (her own live square
+    can be statically blocked yet in her component, and is no departure):
+    no crossing the straight model had changes.
+  - A seam's departure is decided by one of two rules. Walks take the
+    crossing square itself as their goal and let `local_path` choose: the
+    clamped border square if she can reach it, else the nearest reachable
+    square beside it. `_click_path`, `_segment_steps`, `_walk_cost` (route
+    variety and `_recall_first_costs`), route events' planned path and the
+    alternatives of `_retry_stalled_tile_crossing` do this. Where no walk is
+    planned, `WorldGraph.crossing_departures` lists the static departures:
+    the clamped border square first, then those beside it, never a walk-on
+    exit (stepping onto it teleports her). `route_events.departure`
+    (`route_costs` priors) takes the first. `_retry_stalled_tile_crossing`
+    takes the one her rejected step went to (`_issued_click`) when it is
+    among them, so with both sides of a wall open the two rules agree on
+    the square she actually stepped onto. Because the retry walks to each
+    alternative crossing square, it can pick one whose straight departure
+    is a wall and cross it diagonally: in the guarded-departure tests
+    (modelled on Greyton's lower west seam) she now lands one row from the
+    guarded crossing, not two. `local_path` never ends a walk on a walk-on
+    exit clamped from a crossing square, only on one that is itself the
+    goal. `_step_to_open_boundary` steps diagonally off the
+    border when the straight arrival on the neighbour is a wall or
+    occupied (`_seam_step`), and `_bump_boundary_door` opens a door on the
+    arrival square from a diagonal departure too.
   - Existing routes change where a diagonal crossing saves a transition.
     Of the reviewer's 158 route plans from her savebed (`world_7_64_1`,
     every 40th world map, her keys and all locks), 5 changed:

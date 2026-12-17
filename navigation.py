@@ -1534,7 +1534,8 @@ class WorldGraph:
         crossing square ``crossing`` (past the border) from, the clamped
         border square first (a straight step), then those beside it (a
         diagonal step, _tile_transitions). Every one lands her on the same
-        arrival square. Empty when ``crossing`` is on the map."""
+        arrival square. A walk-on exit is never one: stepping onto it
+        teleports her. Empty when ``crossing`` is on the map."""
         node = self.nodes.get(map_path)
         if node is None:
             return []
@@ -1547,6 +1548,7 @@ class WorldGraph:
             ((px, py) for px in range(gx - 1, gx + 2)
              for py in range(gy - 1, gy + 2)
              if max(abs(px - x), abs(py - y)) == 1 and
+             (px, py) not in node.automatic_exits and
              node.walkable(px, py, allow_locked=allow_locked)),
             key=lambda point: (abs(point[0] - gx) + abs(point[1] - gy), point))
         return squares
@@ -1572,7 +1574,9 @@ class WorldGraph:
         def traversable(point: tuple[int, int]) -> bool:
             if (node.walkable(*point, allow_locked=allow_locked) and
                     (point not in node.automatic_exits or
-                     point == start or point == target)):
+                     point == start or point == goal)):
+                # A walk-on exit is entered only as the goal itself, never
+                # as the border square clamped from a seam crossing.
                 return True
             # A live position can arrive in a sparse authored-map margin whose
             # cells have no floor record. The server treats an otherwise empty
@@ -1763,7 +1767,10 @@ class WorldGraph:
             outside_x = -1 if west else source.width
             arrival_x = destination.width - 1 if west else 0
             for y in range(min(source.height, destination.height)):
-                if (column, y) in component:
+                # Her component can hold her own statically blocked live
+                # square, which is no departure (``viable``).
+                if (column, y) in component and source.walkable(
+                        column, y, allow_locked=allow_locked):
                     crossings.append(((outside_x, y), (column, y), (arrival_x, y)))
                     continue
                 for row in (y - 1, y + 1):
@@ -1775,7 +1782,8 @@ class WorldGraph:
             outside_y = -1 if north else source.height
             arrival_y = destination.height - 1 if north else 0
             for x in range(min(source.width, destination.width)):
-                if (x, row) in component:
+                if (x, row) in component and source.walkable(
+                        x, row, allow_locked=allow_locked):
                     crossings.append(((x, outside_y), (x, row), (x, arrival_y)))
                     continue
                 for column in (x - 1, x + 1):
@@ -5156,7 +5164,8 @@ class NavigateTask(BotTask):
             arrival = (
                 destination.width - 1 if x < 0 else 0 if x >= node.width else x,
                 destination.height - 1 if y < 0 else 0 if y >= node.height else y)
-            if destination.walkable(*arrival, allow_locked=access):
+            if (destination.walkable(*arrival, allow_locked=access) and
+                    arrival not in destination.occupied):
                 return delta
         return outward
 
@@ -5223,19 +5232,21 @@ class NavigateTask(BotTask):
         if source is None or destination is None:
             return False
         x, y = client.state.map.world_x, client.state.map.world_y
-        direction = 0
-        arrival: tuple[int, int] | None = None
-        if edge.x < 0 and x == 0 and y == edge.y:
-            direction, arrival = 7, (destination.width - 1, edge.y)
-        elif (edge.x >= source.width and x == source.width - 1 and
-              y == edge.y):
-            direction, arrival = 3, (0, edge.y)
-        elif edge.y < 0 and y == 0 and x == edge.x:
-            direction, arrival = 1, (edge.x, destination.height - 1)
-        elif (edge.y >= source.height and y == source.height - 1 and
-              x == edge.x):
-            direction, arrival = 5, (edge.x, 0)
-        if arrival is None or arrival not in destination.doors:
+        outside_x = edge.x < 0 or edge.x >= source.width
+        outside_y = edge.y < 0 or edge.y >= source.height
+        # From any square next to the crossing square: straight across, or
+        # diagonally for a diagonal crossing (_tile_transitions).
+        if (outside_x == outside_y or
+                not (0 <= x < source.width and 0 <= y < source.height) or
+                max(abs(edge.x - x), abs(edge.y - y)) != 1):
+            return False
+        direction = next((
+            value for value, delta in c.DIRECTION_DELTAS.items()
+            if delta == (edge.x - x, edge.y - y)), 0)
+        arrival = (
+            destination.width - 1 if edge.x < 0 else 0 if outside_x else edge.x,
+            destination.height - 1 if edge.y < 0 else 0 if outside_y else edge.y)
+        if not direction or arrival not in destination.doors:
             return False
         if time.monotonic() - self._last_action < 0.4:
             return True
@@ -5283,11 +5294,18 @@ class NavigateTask(BotTask):
         now = time.monotonic()
         # The square she steps across from: the clamped border square, or
         # the one beside it for a diagonal crossing.
-        stalled_departure = next(iter(self.graph.crossing_departures(
+        # With both sides of a wall open, it is the one she stepped onto.
+        departures = self.graph.crossing_departures(
             edge.source, (edge.x, edge.y),
-            allow_locked=self._allow_locked(client))), (
-                max(0, min(source.width - 1, edge.x)),
-                max(0, min(source.height - 1, edge.y))))
+            allow_locked=self._allow_locked(client))
+        clicked = (self._issued_click[1:]
+                   if self._issued_click is not None and
+                   self._issued_click[0] == edge.source else None)
+        stalled_departure = (
+            clicked if clicked in departures else
+            departures[0] if departures else
+            (max(0, min(source.width - 1, edge.x)),
+             max(0, min(source.height - 1, edge.y))))
         # An unseen occupant (a guard on a fogged square sends no object)
         # can hold the departure square itself, so the step onto it is the
         # one rejected while she is still one tile inside the border. A
@@ -5355,16 +5373,16 @@ class NavigateTask(BotTask):
         access = self._allow_locked(client)
         for crossing, departure, arrival, orthogonal in crossings:
             key = (edge.source, edge.destination, *crossing)
-            # A wall on the straight departure leaves the diagonal one.
-            departure = next(iter(self.graph.crossing_departures(
-                edge.source, crossing, allow_locked=access)), departure)
             if (key in self._failed_tile_crossings or
-                    not source.walkable(*departure, allow_locked=access) or
+                    not self.graph.crossing_departures(
+                        edge.source, crossing, allow_locked=access) or
                     not destination.walkable(*arrival, allow_locked=access) or
                     arrival in destination.occupied):
                 continue
+            # To the crossing square itself: local_path ends on the straight
+            # departure or, when that is a wall or rejected, beside it.
             path = self.graph.local_path(
-                edge.source, start, departure,
+                edge.source, start, crossing,
                 allow_locked=access,
                 excluded=(self._runtime_blocked | self._threat_blocked |
                           self._rejected_departures_on(edge.source, start)))

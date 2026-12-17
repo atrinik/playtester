@@ -21434,6 +21434,45 @@ class NavigationTests(unittest.TestCase):
         straight = MapEdge("/w_0_0", "/w_1_0", 6, 1, kind="tile")
         self.assertEqual(route_events.departure(graph, straight), (5, 1))
 
+    def test_her_blocked_live_square_leaves_the_diagonal_crossing(self):
+        # She stands on (2,2), statically blocked: no straight departure,
+        # yet (2,1) and (2,3) step onto the crossing (3,2).
+        graph = WorldGraph()
+        for path in ("/a", "/b"):
+            graph.nodes[path] = MapNode(path, width=3, height=5)
+        graph.nodes["/a"].terrain = {(x, y): 1 for x in range(3) for y in range(5)}
+        graph.nodes["/a"].blocked = {(2, 2)}
+        graph.nodes["/b"].terrain = {(0, 2): 1, (1, 2): 1, (2, 2): 1,
+                                     (0, 0): 1, (0, 4): 1}
+        edge = MapEdge("/a", "/b", 3, 2, kind="tile")
+        graph.nodes["/a"].edges.append(edge)
+        crossings = [(e.x, e.y) for e, _ in graph._tile_transitions(edge, (2, 2))]
+        self.assertIn((3, 2), crossings)
+
+    def test_a_walk_on_exit_is_never_a_seam_departure(self):
+        from . import route_events
+        graph = self._diagonal_seam_graph()
+        graph.nodes["/w_0_0"].automatic_exits = {(5, 1)}
+        self.assertEqual(graph.crossing_departures("/w_0_0", (6, 1)),
+                         [(5, 0), (5, 2)])
+        self.assertEqual(route_events.departure(
+            graph, MapEdge("/w_0_0", "/w_1_0", 6, 1, kind="tile")), (5, 0))
+        # Nor does a walk end on it: it ends beside it, on (5,0).
+        self.assertEqual(graph.local_path("/w_0_0", (5, 0), (6, 1)), [(5, 0)])
+
+    def test_planned_path_ends_where_she_walks_to_cross(self):
+        from . import route_events
+        graph = self._diagonal_seam_graph()
+        graph.nodes["/w_0_0"].terrain.update({(4, 4): 1, (5, 4): 1, (4, 3): 1})
+        graph.nodes["/w_0_0"].terrain[(4, 2)] = 1
+        edge = MapEdge("/w_0_0", "/w_1_0", 6, 3, kind="tile")
+        task = types.SimpleNamespace(graph=graph)
+        transit = route_events._Transit(task, "/w_0_0", (5, 4), 0.0, True, 0.0,
+                                        edge=edge)
+        path = route_events.RouteRecorder._planned_path(None, None, transit)
+        # From (5,4) she steps across from (5,4) itself, not from (5,2).
+        self.assertEqual(path, [(5, 4)])
+
     def test_a_map_corner_seam_is_not_crossed(self):
         # Corner hops would cost one transition like any other and pull
         # open-country routes onto map corners (ROUTING 1.6).
@@ -23324,6 +23363,61 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(client.moves, [6])
         self.assertEqual(task._issued_click, ("/start", 1, 5))
 
+    def test_a_stalled_step_closes_the_side_she_stepped_onto(self):
+        # Both (1,4) and (3,4) step diagonally onto the crossing (2,5); she
+        # came from (3,3), so (3,4) rejected her, not (1,4).
+        graph, client = self._diagonal_south_seam({(0, 4), (2, 4)})
+        client.state.map.world_x, client.state.map.world_y = 3, 3
+        task = NavigateTask(graph, "/goal")
+        edge = MapEdge("/start", "/goal", 2, 5, kind="tile",
+                       label="coordinate 0,1,0")
+        task.route = [edge]
+        task._issued_goal = ("/start", 2, 5)
+        task._issued_click = ("/start", 3, 4)
+        then = time.monotonic() - 10.0
+        task._last_progress = then
+        task._departure_attempt = (("/start", (3, 3), (3, 4)), then + 0.1,
+                                   task._last_action, then + 0.1)
+        asyncio.run(task._retry_stalled_tile_crossing(client, edge))
+        self.assertIn(("/start", 3, 4), task._rejected_departures)
+        self.assertNotIn(("/start", 1, 4), task._rejected_departures)
+
+    def test_a_seam_retry_walks_to_the_reachable_side_of_a_crossing(self):
+        # The crossing (2,5) departs from (1,4) or (3,4); (1,4) is walled
+        # in, so the retry walks to (3,4) and keeps the authored crossing.
+        graph, client = self._diagonal_south_seam(
+            {(0, 4), (2, 4), (0, 3), (1, 3), (2, 3)})
+        task = NavigateTask(graph, "/goal")
+        task.route = [MapEdge("/start", "/goal", 4, 5, kind="tile",
+                              label="coordinate 0,1,0")]
+        task._issued_goal = ("/start", 4, 5)
+        task._issued_click = ("/start", 4, 5)
+        task._last_progress = time.monotonic() - 3.0
+        self.assertTrue(asyncio.run(
+            task._retry_stalled_tile_crossing(client, task.route[0])))
+        self.assertEqual((task.route[0].x, task.route[0].y), (2, 5))
+
+    def test_open_boundary_step_avoids_an_occupied_arrival(self):
+        graph, client = self._diagonal_south_seam({(0, 4), (1, 4), (3, 4), (4, 4)})
+        graph.nodes["/goal"].occupied = {(2, 0), (3, 0)}
+        client.state.map.world_x, client.state.map.world_y = 2, 4
+        task = NavigateTask(graph, "/goal")
+        self.assertTrue(asyncio.run(task._step_to_open_boundary(
+            client, 2, 5, time.monotonic(), set())))
+        self.assertEqual(client.moves, [6])
+
+    def test_a_door_across_a_diagonal_crossing_is_bumped(self):
+        # She stands on (1,4); the crossing (2,5) lands on /goal (2,0),
+        # a closed door.
+        graph, client = self._diagonal_south_seam({(0, 4), (2, 4), (3, 4)})
+        graph.nodes["/goal"].doors = {(2, 0)}
+        client.state.map.world_x, client.state.map.world_y = 1, 4
+        task = NavigateTask(graph, "/goal")
+        edge = MapEdge("/start", "/goal", 2, 5, kind="tile",
+                       label="coordinate 0,1,0")
+        self.assertTrue(asyncio.run(task._bump_boundary_door(client, edge)))
+        self.assertEqual(client.moves, [4])
+
     def test_navigation_retargets_rejected_tile_seam(self):
         graph = WorldGraph()
         for path in ("/start", "/goal"):
@@ -23465,12 +23559,14 @@ class NavigationTests(unittest.TestCase):
                              [action for action, _ in client.decisions])
             self.assertEqual(task.status, TaskStatus.COMPLETE)
             self.assertEqual(client.state.map.path, "/goal")
-            self.assertEqual(client.state.map.world_y, 4)
+            # The nearest open crossing is (-1,3): (0,3) is a wall, so she
+            # steps onto it diagonally from (0,4) and lands on row 3.
+            self.assertEqual(client.state.map.world_y, 3)
             # Only the attempts within one movement acknowledgement.
             self.assertEqual(client.rejected, 3)
             self.assertEqual(set(task._rejected_departures),
                              {("/start", 0, 2)})
-            self.assertEqual(client.steps[-1], 7)
+            self.assertEqual(client.steps[-1], 8)
 
             # A learned-block reset never reopens the rejected departure:
             # with it closed there is no local route, so the seam fails over
@@ -23531,8 +23627,9 @@ class NavigationTests(unittest.TestCase):
         self.assertIn("navigation-seam-retry",
                       [action for action, _ in client.decisions])
         self.assertEqual(task.status, TaskStatus.COMPLETE)
+        # Retargeted to (-1,3), crossed diagonally from (0,4).
         self.assertEqual((client.state.map.path, client.state.map.world_y),
-                         ("/goal", 4))
+                         ("/goal", 3))
 
     def test_navigation_retargets_guarded_departure_with_tolerance(self):
         # Quest, priest and vendor trips keep learned blocks and re-send
