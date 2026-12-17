@@ -15195,6 +15195,10 @@ class FarmCircuitTask(BotTask):
             spare = members[1:]
             tags.update(item.tag for item in spare
                         if float(item.weight or 0) <= lightest + 1e-6)
+        # Spare empty key rings: "key" in their names kept them from the
+        # rule above (storage.spare_key_rings).
+        tags.update(item.tag for item in storage.spare_key_rings(client.state.inventory)
+                    if policy.identified(item))
         return tags | self._valuable_sale_tags(client)
 
     def _valuable_sale_tags(self, client: AtrinikClient) -> set[int]:
@@ -15264,7 +15268,8 @@ class FarmCircuitTask(BotTask):
                     item.item_type in (c.TYPE_SPELL, c.TYPE_SKILL, c.TYPE_MONEY,
                                        c.TYPE_POWER_CRYSTAL, c.TYPE_KEY, c.TYPE_FORCE,
                                        c.TYPE_LIGHT_APPLY) or
-                    any(word in name for word in ("quest", "key", "talisman")) or
+                    InventoryPolicy.key_named(item) or storage.key_ring(item) or
+                    any(word in name for word in ("quest", "talisman")) or
                     (unknown and keep_unknown)):
                 continue
             if (item.item_type in policy.equipment_types or

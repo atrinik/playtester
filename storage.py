@@ -106,6 +106,33 @@ def bag_race(item: Item) -> str:
     return next((race for word, race in NAMED_RACES if word in name), "")
 
 
+def key_ring(item: Item) -> bool:
+    """A container for keys (a key ring): never a key itself, so a "key" in
+    its name protects nothing (tasks.InventoryPolicy.key_named)."""
+    return item.item_type == c.TYPE_CONTAINER and bag_race(item) == "keys"
+
+
+def spare_key_rings(items: Iterable[Item]) -> list[Item]:
+    """Key rings she does not need: every empty one but the best.
+
+    Keys she carries stay in her own inventory, and a closed ring's
+    contents count for nothing (unlocks.py), so one ring is plenty. Live
+    on 2026-12-17 she carried ten, all empty (0.05 each): "key" in their
+    names had kept each one from every sale and store. Only rings at the
+    lowest weight among them go, so one that may hold a key is kept; of
+    those the best quality stays.
+    """
+    rings = [item for item in items if key_ring(item) and
+             not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID)]
+    if len(rings) < 2:
+        return []
+    lightest = min(float(item.weight or 0) for item in rings)
+    empty = sorted((item for item in rings
+                    if float(item.weight or 0) <= lightest + 1e-6),
+                   key=lambda item: (-int(getattr(item, "quality", 0) or 0), item.tag))
+    return empty[1:]
+
+
 def holds(bag: Item, item: Item) -> bool:
     """Whether the bag takes this item, as far as its race shows."""
     race = bag_race(bag)
