@@ -15275,7 +15275,9 @@ class FarmCircuitTask(BotTask):
     # a batch of MASS_IDENTIFY_BATCH_MINIMUM unknown pieces of gear
     # (carried and stored), for unknown valuables worth more than the fee
     # and the farm income the trip forgoes (_valuables_worth_identifying),
-    # or IDENTIFY_CADENCE_SECONDS after her last trip to town ...
+    # or IDENTIFY_CADENCE_SECONDS after her last identify-all
+    # (identify_cadence_from: other town trips do not restart it, or a
+    # storage trip every half hour would hold it off) ...
     IDENTIFY_CADENCE_SECONDS = 3 * 3600.0
     # ... and at the latest once the first unknown piece has waited this
     # long (wall clock).
@@ -15323,14 +15325,13 @@ class FarmCircuitTask(BotTask):
                 client.state.map.path not in legs and
                 self._ride_along_worth_it(client)):
             return "ride-along"
-        if town is None:
-            # No trip to town seen since she started: the cadence counts
-            # from her first look.
-            town = getattr(client, "identify_cadence_from", None)
-            if town is None:
-                town = now
-                _set_attr(client, "identify_cadence_from", now)
-        if now - town >= self.IDENTIFY_CADENCE_SECONDS:
+        # The cadence counts from her last completed identify-all, else
+        # (none since she started) from her first look.
+        last = getattr(client, "identify_cadence_from", None)
+        if last is None:
+            last = now
+            _set_attr(client, "identify_cadence_from", now)
+        if now - last >= self.IDENTIFY_CADENCE_SECONDS:
             return "cadence"
         if now - since >= self.IDENTIFY_WAIT_SECONDS:
             return "wait"
@@ -18594,8 +18595,8 @@ class FarmCircuitTask(BotTask):
                 recall_first_walk(trip, farm if isinstance(farm, FarmTask) else None)
 
     # The maintenance trips that take her to town (or her apartment): one
-    # that completes sets town_trip_at (identify-all's cadence and
-    # ride-along, _identify_routine_reason). Listed by hand, not derived
+    # that completes sets town_trip_at (identify-all's ride-along,
+    # _identify_routine_reason). Listed by hand, not derived
     # from SERVICE_ATTRIBUTES: a new service (a dungeon errand such as
     # _key_hunt, the capability probe, a bed binding) is no town trip
     # unless added here.
@@ -19078,6 +19079,9 @@ class FarmCircuitTask(BotTask):
                     return True
                 log.info("mass identification complete; returning to farm")
                 note_cure_funding_errand(client)
+                # Identify-all's cadence counts from here
+                # (_identify_routine_reason).
+                _set_attr(client, "identify_cadence_from", time.time())
                 self._identification_retry_at = self.clock() + 3600.0
                 self._identification = None
             return True

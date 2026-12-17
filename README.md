@@ -684,14 +684,17 @@ consumables. The rest goes to her apartment chests, and some is sold:
     listed by hand (`TOWN_TRIP_ATTRIBUTES`): a dungeon errand such as the
     key hunt is not one, and neither is the identify trip's own
     apartment-fetch leg;
-  - `cadence`: any unknown gear 3 hours after her last completed trip to
-    town (`IDENTIFY_CADENCE_SECONDS`);
+  - `cadence`: any unknown gear 3 hours since her last identify-all, or
+    with none since she started, since her first look
+    (`IDENTIFY_CADENCE_SECONDS`). Other town trips do not restart it: a
+    storage trip every half hour would hold it off;
   - `wait`: any unknown gear once the first piece has waited 6 hours.
 
   With no trip for weight, unknown gear she can pay to identify stays
   carried for the smith (as before), so a heavy load of it waits at most
-  for the 3-hour cadence, or less for a batch or valuables that pay (an
-  accepted trade-off: her storage and sale trips are unchanged).
+  3 hours since her last identify-all (the cadence), or less for a batch
+  or valuables that pay (an accepted trade-off: her storage and sale
+  trips are unchanged).
 
   The cadence, the ride-along window and her timed trips live in memory: a
   restart starts the 3 hours again. Unknown potions, scrolls and food send

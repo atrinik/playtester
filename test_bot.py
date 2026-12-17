@@ -51288,30 +51288,56 @@ class InventoryStorageTests(unittest.TestCase):
         asyncio.run(circuit._tick_running_service(client))
         self.assertIsNone(circuit._identify_left_at)
 
-    def test_routine_identify_goes_three_hours_after_her_last_town_trip(self):
+    def test_routine_identify_goes_three_hours_after_her_last_identify_all(self):
+        class Done:
+            status = TaskStatus.COMPLETE
+            error = ""
+            navigation = types.SimpleNamespace(essential="")
+
+            async def tick(self, client):
+                return None
+
+        now = [1_000_000.0]
         client = self._client(bank=2_450)
         circuit = self._circuit()
+        circuit.clock = lambda: now[0]
         client.state.map.path = "/farm"
         self._unknown_boots(client, 1)
-        # Before any trip is seen the cadence counts from her first look.
-        self.assertFalse(circuit._needs_mass_identification(client))
-        client.identify_cadence_from -= circuit.IDENTIFY_CADENCE_SECONDS - 60
-        self.assertFalse(circuit._needs_mass_identification(client))
-        client.identify_cadence_from -= 61
-        self.assertTrue(circuit._needs_mass_identification(client))
-        self.assertEqual(circuit._identify_reason, "cadence")
-        # A trip to town starts it again: the last one counts.
-        client.town_trip_at = time.time() - circuit.IDENTIFY_CADENCE_SECONDS + 60
-        self.assertFalse(circuit._needs_mass_identification(client))
-        client.town_trip_at -= 61
-        self.assertTrue(circuit._needs_mass_identification(client))
-        self.assertEqual(circuit._identify_reason, "cadence")
-        # The six-hour wait for the first unknown piece still holds.
-        client.town_trip_at = time.time()
-        self.assertFalse(circuit._needs_mass_identification(client))
-        client.unknown_gear_since -= circuit.IDENTIFY_WAIT_SECONDS
-        self.assertTrue(circuit._needs_mass_identification(client))
-        self.assertEqual(circuit._identify_reason, "wait")
+        with patch("atrinik_bot.navigation.time.time", lambda: now[0]):
+            # Before any identify-all the cadence counts from her first look.
+            self.assertFalse(circuit._needs_mass_identification(client))
+            now[0] += circuit.IDENTIFY_CADENCE_SECONDS - 60
+            self.assertFalse(circuit._needs_mass_identification(client))
+            now[0] += 61
+            self.assertTrue(circuit._needs_mass_identification(client))
+            self.assertEqual(circuit._identify_reason, "cadence")
+            # An identify-all completes: the three hours start again.
+            circuit._identification = Done()
+            asyncio.run(circuit._tick_running_service(client))
+            self.assertIsNone(circuit._identification)
+            done = now[0]
+            # What she carried is identified; new unknown gear comes.
+            client.state.remove_item(600)
+            client.unknown_gear_since = None
+            self._unknown_boots(client, 1, first=601)
+            # Storage trips every half hour, as when she is heavy with gear
+            # she keeps for the smith, do not hold the cadence off.
+            while now[0] - done < circuit.IDENTIFY_CADENCE_SECONDS - 1800:
+                now[0] += 1800
+                circuit._storage = Done()
+                circuit._storage.task = None
+                asyncio.run(circuit._tick_running_service(client))
+                self.assertEqual(client.town_trip_at, now[0])
+                self.assertFalse(circuit._needs_mass_identification(client))
+            now[0] = done + circuit.IDENTIFY_CADENCE_SECONDS
+            self.assertTrue(circuit._needs_mass_identification(client))
+            self.assertEqual(circuit._identify_reason, "cadence")
+            # The six-hour wait for the first unknown piece still holds.
+            client.identify_cadence_from = now[0]
+            self.assertFalse(circuit._needs_mass_identification(client))
+            client.unknown_gear_since -= circuit.IDENTIFY_WAIT_SECONDS
+            self.assertTrue(circuit._needs_mass_identification(client))
+            self.assertEqual(circuit._identify_reason, "wait")
 
     def test_pending_identify_rides_along_a_completed_town_trip(self):
         class Done:
