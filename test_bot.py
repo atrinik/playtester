@@ -17,7 +17,7 @@ import subprocess
 import sys
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from functools import lru_cache
 from pathlib import Path
 
@@ -28462,27 +28462,39 @@ class KeyHuntTests(RouteDeathReachIsolation, unittest.TestCase):
     def test_carriers_are_indexed_from_a_monster_inventory(self):
         from .navigation import _monster_key_carriers, load_archetypes, parse_blocks
 
+        def monster(header, *inventory):
+            return [*header, *inventory, "end"]
+
+        def container(sub_type, *keys):
+            return ["arch quest_container", f"sub_type {sub_type}",
+                    *[line for key in keys for line in key], "end"]
+
+        def key(name, lock, *extra):
+            return ["arch key2", f"name {name}", f"slaying {lock}", *extra, "end"]
+
         text = "\n".join([
-            "arch map", "name Test", "width 4", "height 4", "end",
-            # A one-drop quest container on a spawn point's monster.
+            "arch map", "name Test", "width 6", "height 6", "end",
+            # A one-drop quest container on a spawn point's monster: the
+            # only kind of carrier.
             "arch spawn_point", "x 2", "y 3",
-            "arch skel_mage", "name Vlassa", "level 40", "type 83",
-            "arch quest_container", "sub_type 3",
-            "arch key2", "name Vault Key", "slaying vault_key", "end",
-            "end", "end", "end",
-            # A key in a multi-part quest container needs a quest: left out;
-            # and a system-object key is never dropped: left out too.
-            "arch skel_mage", "x 1", "y 1", "name Warden", "level 20",
-            "arch quest_container",
-            "arch key2", "name Quest Key", "slaying quest_key", "end",
+            *monster(["arch skel_mage", "name Vlassa", "level 40", "type 83"],
+                     *container(3, key("Vault Key", "vault_key"))),
             "end",
-            "arch key2", "name Door Key", "slaying door_key", "sys_object 1", "end",
-            "end",
-            # A key in a monster's own inventory, its level rerolled.
-            "arch skel_mage", "x 0", "y 2", "name Jailer", "level 30",
-            "item_condition 1",
-            "arch key2", "name cell key", "slaying cell_key", "end",
-            "end", ""])
+            # A key in a multi-part quest container needs a quest.
+            *monster(["arch skel_mage", "x 1", "y 1", "name Warden", "level 20"],
+                     *container(0, key("Quest Key", "quest_key"))),
+            # A key in its own inventory, startequip: destroyed with it.
+            *monster(["arch skel_mage", "x 0", "y 2", "name Jailer", "level 30"],
+                     *key("cell key", "cell_key", "startequip 1")),
+            # A quest container whose first item is a system object key is
+            # skipped past it; this one holds only that.
+            *monster(["arch skel_mage", "x 3", "y 0", "name Guard", "level 30"],
+                     *container(3, key("Door Key", "door_key", "sys_object 1"))),
+            # A friendly barmaid with a one-drop key: she is never attacked.
+            *monster(["arch skel_mage", "x 4", "y 4", "name Barmaid", "level 10",
+                      "type 83", "friendly 1"],
+                     *container(3, key("bar key", "bar_key"))),
+            ""])
         audit = sys.modules[parse_blocks.__module__]
         with tempfile.TemporaryDirectory() as root, \
                 patch.object(audit, "ROOT", Path(root)):
@@ -28490,16 +28502,14 @@ class KeyHuntTests(RouteDeathReachIsolation, unittest.TestCase):
             path.write_text(text, encoding="utf-8")
             parsed = parse_blocks(path)
         found = _monster_key_carriers("/den", parsed["objects"], load_archetypes())
-        self.assertEqual(sorted(found), sorted([
-            ("vault_key", KeyCarrier("/den", 2, 3, "Vlassa", 40, "Vault Key", True)),
-            ("cell_key", KeyCarrier("/den", 0, 2, "Jailer", 0, "cell key", False)),
-        ]))
+        self.assertEqual(found, [
+            ("vault_key", KeyCarrier("/den", 2, 3, "Vlassa", 40, "Vault Key"))])
 
     def test_vlassa_carries_the_underground_city_key_1(self):
         graph = built_graph()
         self.assertIn(
             KeyCarrier(self.UC + "underground_city_4_0", 18, 3, "Vlassa", 40,
-                       "Underground City Key 1", True),
+                       "Underground City Key 1"),
             graph.key_carriers["underground_city_key1"])
         self.assertIn("underground city key 1",
                       graph.access_item_names["underground_city_key1"])
@@ -28527,15 +28537,15 @@ class KeyHuntTests(RouteDeathReachIsolation, unittest.TestCase):
         vault.edges.append(MapEdge("/vault", "/deep", 5, 0, 0, 0))
         lane("/deep", 3)
         graph.key_carriers = {
-            "vault_key": [KeyCarrier("/den", 2, 0, "Warden", 40, "vault key", True)],
-            "inner_key": [KeyCarrier("/den", 3, 0, "Jailer", 40, "inner key", True)],
+            "vault_key": [KeyCarrier("/den", 2, 0, "Warden", 40, "vault key")],
+            "inner_key": [KeyCarrier("/den", 3, 0, "Jailer", 40, "inner key")],
         }
         graph.access_item_names["vault_key"].add("vault key")
         graph.access_item_names["inner_key"].add("inner key")
         return graph
 
     @staticmethod
-    def hunter(*paths, level=60):
+    def hunter(*paths, level=60, safety_only=False):
         client = AtrinikClient(ClientConfig())
         client.state.phase = "playing"
         client.state.stats.update({"level": level, "hp": 500, "maxhp": 500})
@@ -28544,21 +28554,38 @@ class KeyHuntTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.map.path = "/home"
         client.state.map.world_x, client.state.map.world_y = 2, 0
         spots = [analyzer_spot(path.strip("/"), [path], ["rat L50"]) for path in paths]
-        client.farm_analyzer = StubAnalyzer({"xp": spots, "safety": spots})
+        client.farm_analyzer = StubAnalyzer(
+            {"safety": spots} if safety_only else {"xp": spots, "safety": spots})
         return client
 
+    def test_only_spots_the_farm_choice_could_pick_count(self):
+        from .farm_analyzer import ENCOUNTER_DEADLY_SAFETY, ENCOUNTER_SCHEMA
+        from .navigation import key_hunt_verdict
+
+        graph = self.key_graph()
+        self.assertIsNotNone(key_hunt_verdict(self.hunter("/vault"), graph))
+        # Only in the safety view's ranking: not a spot the objective's
+        # choice reads.
+        self.assertIsNone(key_hunt_verdict(
+            self.hunter("/vault", safety_only=True), graph))
+        # Rated deadly: never farmed, so never hunted for.
+        client = self.hunter("/vault")
+        for spot in client.farm_analyzer.rankings["xp"]:
+            spot.update(encounter_safety=ENCOUNTER_DEADLY_SAFETY / 2,
+                        analyzer_schema_version=ENCOUNTER_SCHEMA,
+                        encounter_applied=True)
+        self.assertIsNone(key_hunt_verdict(client, graph))
+
     def test_a_spot_one_lock_away_hunts_that_lock_carrier(self):
-        from .navigation import PLANNING, key_hunt_target, key_hunt_verdict
+        from .navigation import PLANNING, key_hunt_verdict
 
         graph = self.key_graph()
         client = self.hunter("/vault")
         # Nothing searched yet and no search allowed: undecided.
         self.assertIs(key_hunt_verdict(client, graph, search=False), PLANNING)
-        self.assertIsNone(key_hunt_target(client, graph, search=False))
         carrier, lock_id, spot = key_hunt_verdict(client, graph)
         self.assertEqual((carrier.monster_name, lock_id, spot["name"]),
                          ("Warden", "vault_key", "vault"))
-        self.assertEqual(key_hunt_target(client, graph), carrier)
 
     def test_no_hunt_when_she_has_the_key(self):
         from .navigation import key_hunt_verdict
@@ -30843,15 +30870,16 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             setattr(circuit, name, lambda *args, due=(name == needs): due)
         return circuit
 
-    def test_the_circuit_hunts_a_key_once_and_ends_when_it_shows(self):
-        from . import navigation
-        from .navigation import KeyHuntTask, key_hunt_failed_recently
+    UC_4_0 = ("/shattered_islands/strakewood_island/underground_city/"
+              "underground_city_4_0")
 
-        client, trees = self.client(level=60)
-        # On the carrier's map, a step from its spawn: the walk is done.
-        self.place(client, (
-            "/shattered_islands/strakewood_island/underground_city/"
-            "underground_city_4_0", (18, 5)))
+    def hunt_circuit(self, **client_kwargs):
+        """(client, circuit, carrier, verdict): she stands on Vlassa's map a
+        step from its spawn (the walk is done), at the point where the
+        circuit starts optional trips; ``verdict`` stands in for
+        key_hunt_verdict, always answering Vlassa."""
+        client, trees = self.client(level=60, **client_kwargs)
+        self.place(client, (self.UC_4_0, (18, 5)))
         circuit = self.unprepared_circuit(client, "")
         circuit.analyzer_driven = True
         circuit._busy_finishing_fight_or_loot = lambda *args, **kwargs: False
@@ -30865,6 +30893,22 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             verdicts.append(search)
             return carrier, "underground_city_key1", trees
 
+        verdict.calls = verdicts
+        return client, circuit, carrier, verdict
+
+    def test_the_circuit_hunts_a_key_once_and_ends_when_it_shows(self):
+        from . import navigation
+        from .navigation import KeyHuntTask, key_hunt_failed_recently
+
+        client, circuit, carrier, verdict = self.hunt_circuit()
+        cleared = []
+        clear = client.clear_actions
+
+        async def clear_actions():
+            cleared.append(True)
+            await clear()
+
+        client.clear_actions = clear_actions
         with patch.object(navigation, "key_hunt_verdict", verdict):
             asyncio.run(circuit.tick(client))
             hunt = circuit._key_hunt
@@ -30876,14 +30920,17 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             # Under way, it is ticked, and no second hunt is asked for.
             asyncio.run(circuit.tick(client))
             self.assertIs(circuit._key_hunt, hunt)
-            self.assertEqual(len(verdicts), 1)
-            # The key in her inventory opens the lock: the hunt is done.
+            self.assertEqual(len(verdict.calls), 1)
+            # The key in her inventory opens the lock: the hunt is done,
+            # and its fight's actions are cleared.
             client.state.place_item(Item(300, name="Underground City Key 1"),
                                     client.state.player_tag)
+            cleared.clear()
             asyncio.run(circuit.tick(client))
             self.assertIsNone(circuit._key_hunt)
             self.assertEqual(hunt.status, TaskStatus.COMPLETE)
             self.assertIn("key-hunt-done", self.actions(client))
+            self.assertTrue(cleared)
             # A hunt that finds no key in time fails and backs off.
             client.state.remove_item(300)
             circuit._key_hunt_check_at = 0.0
@@ -30896,6 +30943,135 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             self.assertEqual(hunt.status, TaskStatus.FAILED)
             self.assertIn("key-hunt-failed", self.actions(client))
             self.assertTrue(key_hunt_failed_recently(client, "underground_city_key1"))
+
+    def test_the_circuit_starts_no_key_hunt_when_held_funding_busy_or_not_analyzer(self):
+        from . import navigation
+
+        def no_recall_unprepared(client, circuit):
+            client.state.stats.update(hp=107, maxhp=134)
+
+        def funding(client, circuit):
+            return patch.object(navigation, "cure_funding_farm", lambda client: True)
+
+        def busy(client, circuit):
+            circuit._busy_finishing_fight_or_loot = lambda *args, **kwargs: True
+
+        def not_analyzer(client, circuit):
+            circuit.analyzer_driven = False
+
+        cases = (("control", {}, None), ("held", {"recall": False}, no_recall_unprepared),
+                 ("funding", {}, funding), ("busy", {}, busy),
+                 ("not analyzer driven", {}, not_analyzer))
+        for label, kwargs, gate in cases:
+            client, circuit, carrier, verdict = self.hunt_circuit(**kwargs)
+            context = gate(client, circuit) if gate is not None else None
+            with patch.object(navigation, "key_hunt_verdict", verdict), \
+                    (context or nullcontext()):
+                for _ in range(3):
+                    asyncio.run(circuit.tick(client))
+            started = "key-hunt-start" in self.actions(client)
+            self.assertEqual(started, label == "control", label)
+
+    def test_a_key_hunt_fails_on_a_death_and_on_a_fight_without_the_key(self):
+        from .navigation import KeyHuntTask
+
+        class Done(BotTask):
+            async def tick(self, client):
+                self.complete()
+
+        client, circuit, carrier, _ = self.hunt_circuit()
+        hunt = KeyHuntTask(circuit.graph, carrier, "underground_city_key1",
+                           FarmTask(zone=carrier.map_path, target="Vlassa"))
+        asyncio.run(hunt.tick(client))
+        self.assertEqual(hunt.status, TaskStatus.RUNNING)
+        client.decision_history.append({"time": time.time() + 1, "action": "death",
+                                        "map": carrier.map_path})
+        asyncio.run(hunt.tick(client))
+        self.assertEqual((hunt.status, hunt.error),
+                         (TaskStatus.FAILED, "she died on the hunt"))
+        # Its fight ends (its farm completes) and no key came.
+        client, circuit, carrier, _ = self.hunt_circuit()
+        hunt = KeyHuntTask(circuit.graph, carrier, "underground_city_key1", Done("done"))
+        for _ in range(3):
+            asyncio.run(hunt.tick(client))
+        self.assertEqual((hunt.status, hunt.error),
+                         (TaskStatus.FAILED, "the fight ended without the key"))
+
+    def test_a_key_hunt_at_its_cap_finishes_a_fight_first(self):
+        from .navigation import KeyHuntTask
+
+        client, circuit, carrier, _ = self.hunt_circuit()
+        fighting = [True]
+        hunt = KeyHuntTask(circuit.graph, carrier, "underground_city_key1",
+                           FarmTask(zone=carrier.map_path, target="Vlassa"),
+                           busy=lambda client: fighting[0])
+        asyncio.run(hunt.tick(client))
+        hunt._started_at -= KeyHuntTask.MAX_SECONDS + 1
+        asyncio.run(hunt.tick(client))
+        self.assertEqual(hunt.status, TaskStatus.RUNNING)
+        # Past the finishing time, it ends fight or not.
+        hunt._started_at -= KeyHuntTask.FINISH_SECONDS
+        asyncio.run(hunt.tick(client))
+        self.assertEqual(hunt.status, TaskStatus.FAILED)
+        # Out of the fight at the cap, it ends at once.
+        hunt = KeyHuntTask(circuit.graph, carrier, "underground_city_key1",
+                           FarmTask(zone=carrier.map_path, target="Vlassa"),
+                           busy=lambda client: fighting[0])
+        asyncio.run(hunt.tick(client))
+        hunt._started_at -= KeyHuntTask.MAX_SECONDS + 1
+        fighting[0] = False
+        asyncio.run(hunt.tick(client))
+        self.assertEqual(hunt.status, TaskStatus.FAILED)
+
+    def test_a_key_hunt_is_dropped_at_handover_and_not_hunted_again_at_once(self):
+        from . import navigation
+        from .navigation import key_hunt_failed_recently
+
+        client, circuit, carrier, verdict = self.hunt_circuit()
+        with patch.object(navigation, "key_hunt_verdict", verdict):
+            asyncio.run(circuit.tick(client))
+        hunt = circuit._key_hunt
+        self.assertIsNotNone(hunt)
+        self.assertIn(hunt.name, circuit.drop_discretionary_trips(client))
+        self.assertIsNone(circuit._key_hunt)
+        self.assertIn("key-hunt-dropped", self.actions(client))
+        # Its start record alone backs it off (a circuit rebuilt mid-hunt),
+        # and so does its dropped record alone.
+        history = list(client.decision_history)
+        for kept in ("key-hunt-start", "key-hunt-dropped", None):
+            client.decision_history[:] = [
+                record for record in history
+                if not str(record.get("action")).startswith("key-hunt-") or
+                record.get("action") == kept]
+            self.assertEqual(
+                key_hunt_failed_recently(client, "underground_city_key1"),
+                kept is not None, kept)
+
+    def test_a_death_on_a_key_hunt_is_never_the_farm_spot_s(self):
+        client, _ = self.client(level=60)
+        circuit = FarmCircuitTask(built_graph(), [(self.UC_4_0, "skeleton")],
+                                  analyzer_driven=True)
+        learned = []
+        circuit._learn_from_failure = (
+            lambda client, failure, path, what, seam=False: learned.append(path) or True)
+
+        def die():
+            client.decision_history.append({
+                "time": time.time() + 1, "action": "death", "map": self.UC_4_0})
+            return circuit._observe_farm_death(client)
+
+        # On her leg's map, with no hunt: the spot's.
+        self.assertTrue(die())
+        self.assertEqual(learned, [self.UC_4_0])
+        # During a hunt, or after one until she is back on her leg: not.
+        circuit._key_hunt = object()
+        self.assertFalse(die())
+        circuit._key_hunt = None
+        circuit._key_hunt_since = time.time()
+        self.assertFalse(die())
+        self.assertEqual(learned, [self.UC_4_0])
+        circuit._key_hunt_since = None
+        self.assertTrue(die())
 
     def test_the_circuit_starts_no_optional_trip_without_heals_or_recall(self):
         from .tasks import UNPREPARED_REST_LIMIT_SECONDS, unprepared_for_trips
