@@ -289,6 +289,16 @@ def _after(records: list, mark: Any) -> list:
     return records
 
 
+def _lock_reach_on_worker(graph: Any, lock_ids: list[str]) -> dict[str, bool]:
+    """lock_clarity.obtainable_locks on this planner worker's view of
+    ``graph`` (its own caches); on the calling thread when run inline."""
+    from . import planner
+    generation = planner.worker_generation()
+    if generation is not None and hasattr(graph, "planner_view"):
+        graph = graph.planner_view(generation)
+    return lock_clarity.obtainable_locks(graph, lock_ids)
+
+
 class AtrinikClient:
     BANK_BALANCE_CACHE_SECONDS = 6 * 60 * 60
     # Prometheus activity metrics; None on a client built without __init__.
@@ -451,6 +461,13 @@ class AtrinikClient:
         self._lock_square: tuple[str, int, int] | None = None
         self._lock_since = 0.0
         self._lock_retry_at = 0.0
+        # The planner job finding which lock ids' keys she can likely get
+        # (lock_clarity.obtainable_locks) for an index, when to start it
+        # again after a failure, and the meeting (character, door, day)
+        # waiting for its answer before it is judged.
+        self._lock_reach_job: tuple[Any, Any] | None = None
+        self._lock_reach_retry_at = 0.0
+        self._lock_pending: tuple[str, str, str] | None = None
         # Her pattern counts across days (feedback_producers.tally): silent
         # server refusals, farm windows and self-bug records, loaded with
         # her memory and saved by note_pattern_feedback when changed.
@@ -2834,7 +2851,54 @@ class AtrinikClient:
         if cached is None or cached[0] is not graph or cached[1] is not content:
             self._lock_index = cached = (graph, content,
                                          lock_clarity.LockIndex.build(graph, content))
+            self._lock_reach_job = None
+            self._lock_pending = None
+            self._lock_reach_start()
         return cached[2]
+
+    def _lock_reach_start(self) -> None:
+        """Start the planner job that finds which of the index's lock ids
+        have a key she can likely get (about 0.3 s each, so never on the
+        event loop: on the worker's planner view, whose caches are its
+        own)."""
+        cached = self._lock_index
+        if cached is None or self._lock_reach_job is not None:
+            return
+        graph, _, index = cached
+        lock_ids = [lock_id for lock_id in index.lock_ids()
+                    if not index.obtainable_known(lock_id)]
+        if not lock_ids:
+            return
+        from . import planner
+        self._lock_reach_job = (index, planner.submit(_lock_reach_on_worker, graph, lock_ids))
+
+    def _lock_reach_poll(self, character: str) -> None:
+        """Take the planner job's answer once it has one, then judge the
+        meeting that waited for it; after a failure, start it again later."""
+        job = self._lock_reach_job
+        if job is None:
+            if time.monotonic() >= self._lock_reach_retry_at:
+                self._lock_reach_start()
+            return
+        index, future = job
+        if not future.done():
+            return
+        self._lock_reach_job = None
+        try:
+            index.learn(future.result())
+        except Exception as error:
+            log.warning("lock key search failed: %s", error)
+            self._lock_reach_retry_at = time.monotonic() + lock_clarity.RETRY_SECONDS
+            return
+        pending, self._lock_pending = self._lock_pending, None
+        cached = self._lock_index
+        if pending is None or cached is None or cached[2] is not index or \
+                pending[0] != character:
+            return
+        site = index.by_subject.get(pending[1])
+        ledger = self._lock_ledger_now(character)
+        if site is not None and ledger is not None:
+            self._judge_locks(character, index, ledger, site, pending[2])
 
     def note_lock_encounters(self) -> None:
         """Count a day she stopped in front of a lock without a key that
@@ -2851,6 +2915,7 @@ class AtrinikClient:
         square = (m.path, m.world_x, m.world_y)
         now = time.monotonic()
         try:
+            self._lock_reach_poll(character)
             if square != self._lock_square:
                 previous, since = self._lock_square, self._lock_since
                 self._lock_square, self._lock_since = square, now
@@ -2956,8 +3021,15 @@ class AtrinikClient:
                     continue
                 rows = memory.observations_from(character, other.near_keys,
                                                 timeout=FEEDBACK_READ_TIMEOUT)
-                if lock_clarity.generic(other, days=days, rows=rows, facts=known,
-                                        names=names) and index.obtainable(other):
+                if not lock_clarity.generic(other, days=days, rows=rows, facts=known,
+                                            names=names):
+                    continue
+                obtainable = index.obtainable(other)
+                if obtainable is None:
+                    # The planner job has not answered yet: judged when it does.
+                    self._lock_pending = (character, site.subject, day)
+                    return
+                if obtainable:
                     entries.append((other, days))
                     met_generic = met_generic or other.subject == site.subject
         except sqlite3.Error as error:

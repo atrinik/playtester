@@ -44029,13 +44029,19 @@ class LockClarityTests(unittest.TestCase):
             self.assertNotIn(subject, self.index.by_subject)
 
     def test_a_key_counts_only_where_it_reaches_the_open_world(self):
-        from .lock_clarity import reaches_world
+        from .lock_clarity import obtainable_locks, reaches_world
         graph = lock_graph()
+        # Unknown until the planner job's answer is learnt.
+        self.assertIsNone(self.index.obtainable(self.site("lock:/uc/vault:6,6")))
+        self.assertFalse(self.index.obtainable_known("uc_vault"))
+        found = obtainable_locks(graph, self.index.lock_ids())
+        self.assertEqual(sorted(found), self.index.lock_ids())
+        self.index.learn(found)
         # A key behind its own door: only that lock shuts it in.
-        self.assertFalse(self.index.obtainable(self.site("lock:/uc/vault:6,6")))
-        self.assertFalse(self.index.obtainable(self.site("lock:/uc/den:4,4")))
-        self.assertTrue(self.index.obtainable(self.site("lock:/uc/door_hall:11,5")))
-        self.assertTrue(self.index.obtainable(self.site("lock:/uc/side:3,3")))
+        self.assertIs(self.index.obtainable(self.site("lock:/uc/vault:6,6")), False)
+        self.assertIs(self.index.obtainable(self.site("lock:/uc/den:4,4")), False)
+        self.assertIs(self.index.obtainable(self.site("lock:/uc/door_hall:11,5")), True)
+        self.assertIs(self.index.obtainable(self.site("lock:/uc/side:3,3")), True)
         # Every other lock counts open, only the door's own is shut.
         self.assertTrue(reaches_world(graph, "/uc/vault", 2, 2, "uc_den"))
         self.assertFalse(reaches_world(graph, "/uc/vault", 2, 2, "uc_vault"))
@@ -44155,6 +44161,9 @@ class LockClarityTests(unittest.TestCase):
                       "`You need a special key to open this door.`", rendered)
         self.assertIn("a door's message is taken from the content", rendered)
         self.assertIn("She does not read NPC dialogue yet", rendered)
+        # Only the door's own map is searched for signs: the draft says so.
+        self.assertIn("read every sign and magic mouth on the door's map within 8 "
+                      "squares of it", " ".join(rendered.split()))
         text = (found.title + rendered + json.dumps(found.evidence)).casefold()
         for spoiler in LOCK_SPOILERS:
             self.assertNotIn(spoiler, text)
@@ -44276,8 +44285,9 @@ class LockClarityContentTests(unittest.TestCase):
             return generic(site, days=DAYS, rows=rows, names=content.names)
 
         self.assertIs(judge(f"lock:{uc}underground_city_4_4_-1:11,5"), True)
-        self.assertTrue(index.obtainable(index.by_subject[
-            f"lock:{uc}underground_city_4_4_-1:11,5"]))
+        from .lock_clarity import obtainable_locks
+        self.assertEqual(obtainable_locks(built_graph(), ["underground_city_key1"]),
+                         {"underground_city_key1": True})
         self.assertIs(judge("lock:/shattered_islands/world_6_44_-2:17,5"), False)
         # The jail key's square reaches the world only through the jail
         # door, whatever holds it.
@@ -44491,6 +44501,24 @@ class LockClarityClientTests(unittest.TestCase):
         self.assertFalse(memory.withdraw_feedback("Sera", draft["id"]))
         self.assertTrue(memory.update_feedback(
             "Sera", draft["id"], expect_status=("checking",), fields={"status": "failed"}))
+        # A failed create may have made an issue whose URL was never stored:
+        # the retry adopts it by fingerprint, so the item stays.
+        memory.record_feedback_filing({
+            "item_id": draft["id"], "at": DAY2, "request": "POST /repos/atrinik/content/issues",
+            "repo": "atrinik/content", "http_status": None, "error": "timed out"})
+        self.assertFalse(memory.withdraw_feedback("Sera", draft["id"]))
+        # Any other request (a search) does not keep it.
+        self.setUp()
+        client = self.client()
+        memory = client._memory_store()
+        for at in (DAY1, DAY2):
+            self.meet(client, 3, 4, at, "/uc/side")
+        draft, = self.drafts(client)
+        self.assertTrue(memory.update_feedback(
+            "Sera", draft["id"], expect_status=("draft",), fields={"status": "failed"}))
+        memory.record_feedback_filing({
+            "item_id": draft["id"], "at": DAY2,
+            "request": "GET /search/issues?q=fingerprint", "repo": "atrinik/content"})
         self.assertTrue(memory.withdraw_feedback("Sera", draft["id"]))
         self.assertEqual(self.drafts(client), [])
 
@@ -44631,6 +44659,62 @@ class LockClarityClientTests(unittest.TestCase):
         self.clock += lock_clarity.RETRY_SECONDS
         self.meet(client, 11, 6, DAY1 + 200, "/uc/door_hall")
         self.assertEqual(self.days(client, "lock:/uc/door_hall:11,5"), ["2026-11-18"])
+
+    def test_the_key_search_runs_off_the_loop_and_the_meeting_waits_for_it(self):
+        import concurrent.futures
+        from . import lock_clarity, planner
+        jobs = []
+
+        def submit(fn, /, *args, **kwargs):
+            future = concurrent.futures.Future()
+            jobs.append((fn, args, future))
+            return future
+
+        client = self.client()
+        with patch.object(planner, "submit", submit), \
+                patch.object(lock_clarity, "reaches_world",
+                             side_effect=AssertionError("searched on the loop")):
+            for at in (DAY1, DAY2):
+                self.meet(client, 3, 4, at, "/uc/side")
+            self.assertEqual(self.drafts(client), [])
+            self.assertEqual(client._lock_pending,
+                             ("Sera", "lock:/uc/side:3,3", "2026-11-19"))
+            (fn, args, future), = jobs
+        # The worker answers; the next map update judges the waiting meeting.
+        future.set_result(fn(*args))
+        self.step(client, "/world/elsewhere", 2, 1, DAY2)
+        draft, = self.drafts(client)
+        self.assertEqual(self.items(draft), ["lock:/uc/side:3,3"])
+        self.assertIsNone(client._lock_pending)
+
+    def test_a_failed_key_search_is_started_again_later(self):
+        import concurrent.futures
+        from . import lock_clarity, planner
+        jobs = []
+
+        def submit(fn, /, *args, **kwargs):
+            future = concurrent.futures.Future()
+            jobs.append(future)
+            return future
+
+        client = self.client()
+        with patch.object(planner, "submit", submit):
+            self.meet(client, 3, 4, DAY1, "/uc/side")
+            jobs[0].set_exception(RuntimeError("worker died"))
+            self.step(client, "/world/elsewhere", 2, 1, DAY1)
+            self.step(client, "/world/elsewhere", 3, 1, DAY1)
+            self.assertEqual(len(jobs), 1)
+            self.clock += lock_clarity.RETRY_SECONDS
+            self.step(client, "/world/elsewhere", 2, 1, DAY1)
+            self.assertEqual(len(jobs), 2)
+
+    def test_the_key_search_uses_the_workers_own_graph_view(self):
+        from . import client as client_module, planner
+        graph, view = types.SimpleNamespace(), lock_graph()
+        graph.planner_view = lambda generation: view if generation == 7 else None
+        with patch.object(planner, "worker_generation", return_value=7):
+            self.assertEqual(client_module._lock_reach_on_worker(graph, ["uc_side", "uc_vault"]),
+                             {"uc_side": True, "uc_vault": False})
 
     def test_a_failed_judgement_read_waits(self):
         from . import lock_clarity

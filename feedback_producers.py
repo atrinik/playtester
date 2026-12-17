@@ -542,7 +542,8 @@ def region_hint(region: str, entries: Sequence[tuple[Any, Sequence[str]]], *,
             "lock message (“You need a special key ...”, “The ... is locked.”), or "
             "none, to anyone who tries them without their key: that is their message "
             "in the content (below). She stopped in front of each on two days or more "
-            "without its key and read every sign and magic mouth within 8 squares; "
+            "without its key and read every sign and magic mouth on the door's map "
+            "within 8 squares of it; "
             "her text parsers found no key, key holder, colour or \"does not open\" "
             "in them.")
     else:

@@ -1199,17 +1199,23 @@ class BotMemory:
                           expect_status: Iterable[str] = FEEDBACK_UNFILED_STATUSES,
                           timeout: float = 10.0) -> bool:
         """Delete one item that was never filed, in one statement, only while
-        it is still in one of ``expect_status`` and has no issue: a producer
-        whose claim no longer holds withdraws it (the filer claims an
-        approved item by moving it to ``checking``, so a claimed one stays).
-        Returns whether it was deleted."""
+        it is still in one of ``expect_status``, has no issue and the filer's
+        audit shows no request to create one for it (``POST /repos/...``: an
+        issue may exist without a stored URL, for the retry to adopt by
+        fingerprint). A producer whose claim no longer holds withdraws it;
+        the filer claims an approved item by moving it to ``checking``, so a
+        claimed one stays. Returns whether it was deleted."""
         statuses = list(expect_status)
         with self._connect(timeout) as db:
             return db.execute(
                 f"""DELETE FROM feedback_items
                     WHERE server = ? AND account = ? AND character = ? AND id = ?
                       AND status IN ({', '.join('?' * len(statuses))})
-                      AND coalesce(issue_url, '') = ''""",
+                      AND coalesce(issue_url, '') = ''
+                      AND NOT EXISTS (
+                          SELECT 1 FROM feedback_filings
+                          WHERE feedback_filings.item_id = feedback_items.id
+                            AND substr(request, 1, 12) = 'POST /repos/')""",
                 (self.server, self.account, character.casefold(), int(item_id),
                  *statuses)).rowcount == 1
 

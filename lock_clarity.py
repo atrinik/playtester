@@ -138,7 +138,9 @@ def reaches_world(graph: Any, map_path: str, x: int, y: int, lock_id: str) -> bo
     them; a pocket shut by one lock has few (the Greyton jail's key room 2,
     the Forgotten Tunnels 110), so a key behind its own door is not one
     she can get. Unknown (no search, an unwalkable square) is False. At
-    most ``OPEN_STATES`` steps."""
+    most ``OPEN_STATES`` steps, about 0.3 s, and a new access set each
+    lock id: run it off the event loop on a planner view
+    (obtainable_locks), whose component cache is not the loop's."""
     expand = getattr(graph, "_expand_component_states", None)
     if expand is None:
         return False
@@ -153,11 +155,28 @@ def reaches_world(graph: Any, map_path: str, x: int, y: int, lock_id: str) -> bo
     return False
 
 
+def obtainable_locks(graph: Any, lock_ids: Iterable[str]) -> dict[str, bool]:
+    """Whether she can likely get a key of each lock id: a hostile monster
+    drops one, or one lies loose, on a square that reaches the open world
+    without that lock (reaches_world). For a planner job
+    (client.AtrinikClient.lock_index): on a worker, ``graph`` is the
+    worker's planner view, with caches of its own."""
+    found: dict[str, bool] = {}
+    carriers = getattr(graph, "key_carriers", {}) or {}
+    loose = getattr(graph, "loose_keys", {}) or {}
+    for lock_id in lock_ids:
+        points = [*((carrier.map_path, carrier.x, carrier.y)
+                    for carrier in carriers.get(lock_id, ())), *loose.get(lock_id, ())]
+        found[lock_id] = any(reaches_world(graph, *point, lock_id)
+                             for point in dict.fromkeys(points))
+    return found
+
+
 class LockIndex:
     """Every key door of the world graph in scope, by map."""
 
     def __init__(self, sites: Iterable[LockSite], ambiguous: Collection[str] = (),
-                 walkable: Mapping[str, Any] | None = None, graph: Any = None):
+                 walkable: Mapping[str, Any] | None = None):
         self.by_map: dict[str, list[LockSite]] = defaultdict(list)
         for site in sites:
             self.by_map[site.map].append(site)
@@ -168,7 +187,6 @@ class LockIndex:
             self.by_region[region_of(site)].append(site)
         self.ambiguous = frozenset(ambiguous)
         self.walkable = dict(walkable or {})
-        self.graph = graph
         self._obtainable: dict[str, bool] = {}
 
     @classmethod
@@ -221,7 +239,7 @@ class LockIndex:
                     next((source.name for source in doors if source.name), ""),
                     tuple(dict.fromkeys(source.text for source in doors
                                         if source.text.strip()))))
-        return cls(sites, ambiguous_aliases(aliases), walkable, graph)
+        return cls(sites, ambiguous_aliases(aliases), walkable)
 
     def beside(self, map_path: str, x: int, y: int) -> list[LockSite]:
         """The doors she stands in front of: on a walkable square of their
@@ -233,21 +251,23 @@ class LockIndex:
             return []
         return sites
 
-    def obtainable(self, site: LockSite) -> bool:
-        """Whether she can get a key of the door, best effort, for the
-        verdict only (no draft says so): a hostile monster drops one, or
-        one lies loose, on a square that reaches the open world without
-        this door's lock (reaches_world). Searched once a lock id, when a
-        door of it is first judged, not when the index is built (about a
-        second a lock)."""
-        if site.lock_id not in self._obtainable:
-            graph = self.graph
-            points = [*((carrier.map_path, carrier.x, carrier.y) for carrier in
-                        (getattr(graph, "key_carriers", {}) or {}).get(site.lock_id, ())),
-                      *(getattr(graph, "loose_keys", {}) or {}).get(site.lock_id, ())]
-            self._obtainable[site.lock_id] = any(
-                reaches_world(graph, *point, site.lock_id) for point in dict.fromkeys(points))
-        return self._obtainable[site.lock_id]
+    def lock_ids(self) -> list[str]:
+        """The lock ids of its doors, sorted."""
+        return sorted({site.lock_id for site in self.by_subject.values()})
+
+    def obtainable(self, site: LockSite) -> bool | None:
+        """Whether she can likely get a key of the door (obtainable_locks),
+        for the verdict only (no draft says so); None until ``learn`` was
+        told."""
+        return self._obtainable.get(site.lock_id)
+
+    def obtainable_known(self, lock_id: str) -> bool:
+        """Whether ``learn`` was told about a lock id."""
+        return lock_id in self._obtainable
+
+    def learn(self, found: Mapping[str, bool]) -> None:
+        """What obtainable_locks found, run off the event loop."""
+        self._obtainable.update(found)
 
     def opens(self, site: LockSite, carried: Sequence[Any]) -> bool | None:
         """Whether something she carries opens it; None when that is

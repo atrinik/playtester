@@ -1065,9 +1065,11 @@ request 2026-12-17, narrowed after review of #197): key doors whose
 message is only the default lock text, and whose key she can most likely
 get (an internal filter only), are listed in one draft a region. `clear`, `misleading`, `unexplained`, `no-source`
 and `false-promise` need a judgement of what a text means and are not
-built. The fair-chance rule lacks its NPC part (F13), and the door's
-message is taken from the content because she never tries a locked door
-(F7). "F9 as built" in section 6 has the details and the gaps.
+built. The fair-chance rule lacks its NPC part (F13) and reads signs and
+magic mouths on the door's own map only (not the maps tiled to it), and
+the door's message is taken from the content because she never tries a
+locked door (F7). "F9 as built" in section 6 has the details and the
+gaps.
 
 ### 4.10 The feedback queue
 
@@ -2595,9 +2597,14 @@ aggregate to one draft per region; rejected aggregates are not redrafted.
   lock counted open (`lock_clarity.reaches_world`: the graph's component
   search goes past 300 components; the world has about 1,440, a pocket
   behind one lock far fewer). This is a best-effort filter for the
-  verdict only, searched once a lock id when a door of it is first
-  judged; **no draft claims a key can be had.** When unsure, out of
-  scope. **Out of scope:** checker-only squares and force fields, doors
+  verdict only; **no draft claims a key can be had.** It runs off the
+  event loop: when the lock index is built, one planner job
+  (`planner.submit`, on the graph's planner view, whose caches the loop
+  never shares) searches every candidate lock id, about 0.3 s each; a
+  door judged before that job ends waits for it, and is judged when it
+  does. The search goes from the key outward, so a key room whose only
+  way out is a one-way exit still counts (noise only: nothing public
+  claims a key can be had). When unsure, out of scope. **Out of scope:** checker-only squares and force fields, doors
   without a slaying (the drow gate on `world_4_67_-1` (10,15)), locks
   only a marker's force or a script opens, squares a quest or a
   type-matching checker decides, `no_entry` and `locked` doors, and keys
@@ -2626,14 +2633,19 @@ aggregate to one draft per region; rejected aggregates are not redrafted.
   seconds before trying again.
 - **Fair chance.** Met on 2 different UTC days, and an observation kept
   for every authored sign and magic mouth with a message within 8
-  squares on the door's map. She never applies plain signs, so a door
-  with one near stays unjudged: stricter than 4.9, on purpose. **Gap:**
-  the NPC part needs F13's dialogue sweep; every draft says an NPC who
-  names the key is not counted.
+  squares on the door's own map; a draft says so ("on the door's map
+  within 8 squares of it"). **Gap:** signs on maps tiled to the door's
+  map are not searched (`old_outpost_a_0204`'s magic mouth at (7,17) is
+  7 squares from the King Rhun vault door on `old_outpost_a_0203` (1,0),
+  across the seam). She never applies plain signs, so a door with one
+  near stays unjudged: stricter than 4.9, on purpose. **Gap:** the NPC
+  part needs F13's dialogue sweep; every draft says an NPC who names the
+  key is not counted.
 - **`generic`** (`lock_clarity.generic`), judged on a new day's meeting
   once the rule holds: every message of the door and every sign and
   magic mouth on or next to it is only default sentences (or there is
-  none); no sign or magic mouth within 8 squares states a `key-name`,
+  none); no sign or magic mouth on the door's map within 8 squares
+  states a `key-name`,
   `key-holder`, `lock-colour` or `unopenable` fact (any key, not only
   this door's); and none of her newest 1,000 `key-name` and 1,000
   `key-holder` facts names this door's key exactly or a monster that
@@ -2650,7 +2662,9 @@ aggregate to one draft per region; rejected aggregates are not redrafted.
 - **When doors drop out.** With no door left there is no claim: an item
   never filed (draft, approved, needs-review, failed, no issue) is
   withdrawn (`BotMemory.withdraw_feedback` deletes it, unless the filer
-  has claimed it meanwhile), so it is never filed empty; a filed, open
+  has claimed it meanwhile or its audit shows a `POST /repos/...` for it:
+  an issue may then exist without a stored URL, for the retry to adopt
+  by fingerprint), so it is never filed empty; a filed, open
   issue (`filed`, `filed-unlabelled`) is updated to "Key doors in the
   `<region>` region: none listed qualifies now", whose text says only "No
   door from this list currently qualifies." A new item is never made
