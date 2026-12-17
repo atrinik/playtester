@@ -152,6 +152,21 @@ class Waypoint:
 
 
 @dataclass(slots=True, frozen=True)
+class KeyCarrier:
+    """A hostile monster whose one-drop quest container (sub_type 3) holds
+    a key to a lock that gates a tile (WorldGraph.key_carriers,
+    _monster_key_carriers): killing it puts the key into her inventory.
+    ``level`` is 0 when unknown (not authored, or rerolled from the map's
+    difficulty). ``x``, ``y`` are its spawn point's square (or its own)."""
+    map_path: str
+    x: int
+    y: int
+    monster_name: str
+    level: int
+    key_name: str
+
+
+@dataclass(slots=True, frozen=True)
 class NamedSpawn:
     map_path: str
     x: int
@@ -367,6 +382,94 @@ def _coord(node: dict, parent: dict | None, name: str) -> int:
     return int(value or 0)
 
 
+def _authored_peaceful(attrs: dict, base: dict, obj_type) -> bool:
+    """Whether a map object is authored peaceful: unaggressive, or an NPC
+    (type 83) that is friendly, not attackable, invulnerable or of a
+    faction other than "monsters"."""
+    faction = one(attrs, "faction", base.get("faction"))
+    return one(attrs, "unaggressive", base.get("unaggressive")) == "1" or (
+        str(obj_type) == "83" and (
+            one(attrs, "friendly", base.get("friendly")) == "1" or
+            one(attrs, "no_attack", base.get("no_attack")) == "1" or
+            one(attrs, "invulnerable", base.get("invulnerable")) == "1" or
+            bool(faction) and faction != "monsters"))
+
+
+def _monster_key_carriers(source: str, roots: list[dict],
+                          archetypes: dict) -> list[tuple[str, "KeyCarrier"]]:
+    """(lock id, KeyCarrier) for every hostile monster on one parsed map
+    whose inventory holds a one-drop quest container (a quest_container
+    of sub_type 3, QUEST_TYPE_ITEM_DROP) whose quest item is a KEY (type
+    21, with a slaying lock id and a name). When the monster dies the
+    server copies that item into the killer's inventory
+    (quest_check_item_drop) unless she already carries it, or, for a
+    ``one_drop`` item, once had it.
+
+    Nothing else counts. A key in the monster's own inventory is usually
+    ``startequip`` or ``no_drop`` (or its monster is), and is destroyed
+    with it (the King Rhun vault lords' keys); a key in a quest container
+    of another sub_type is given only with a quest under way. An authored
+    peaceful monster (_authored_peaceful: a barmaid, Bordok the bound
+    librarian) is never a carrier: she does not attack it. A monster is
+    anything with the ``monster`` flag or of type 83, as for named spawns;
+    its square is its own, else its spawn point's."""
+    found: list[tuple[str, KeyCarrier]] = []
+
+    def attr(obj: dict, key: str):
+        base = archetypes.get(obj["arch"], {}).get("attrs", {})
+        return one(obj["attrs"], key, base.get(key))
+
+    def quest_key(container: dict, spawned: bool) -> tuple[str, str] | None:
+        # The server's quest item: the first object of its inventory that
+        # is not a system object (quest_object_handle). The map loader
+        # inserts each child at the head of the inventory, so for a monster
+        # placed on the map that is the last such child in file order. A
+        # spawn point copies its template monster's inventory
+        # (object_copy_full), which inserts at the head again: for a
+        # spawned monster it is the first.
+        children = container["children"]
+        item = next((child for child in (children if spawned else reversed(children))
+                     if attr(child, "sys_object") != "1"), None)
+        if item is None or str(attr(item, "type") or "") != str(c.TYPE_KEY):
+            return None
+        lock_id, name = attr(item, "slaying"), attr(item, "name")
+        return (str(lock_id), str(name)) if lock_id and name else None
+
+    def walk(objects: list[dict], parent: dict | None) -> None:
+        for obj in objects:
+            obj_type = attr(obj, "type")
+            if attr(obj, "monster") == "1" or str(obj_type) == "83":
+                base = archetypes.get(obj["arch"], {}).get("attrs", {})
+                if _authored_peaceful(obj["attrs"], base, obj_type):
+                    continue
+                rerolled = str(attr(obj, "item_condition") or "0").strip() \
+                    not in ("", "0")
+                try:
+                    level = 0 if rerolled else int(attr(obj, "level") or 0)
+                except (TypeError, ValueError):
+                    level = 0
+                monster = str(attr(obj, "name") or
+                              obj["arch"].replace("_", " "))
+                for child in obj["children"]:
+                    if (str(attr(child, "type") or "") !=
+                            str(c.TYPE_QUEST_CONTAINER) or
+                            str(attr(child, "sub_type") or "0") !=
+                            str(c.QUEST_TYPE_ITEM_DROP)):
+                        continue
+                    key = quest_key(child, bool(
+                        parent is not None and parent["arch"] == "spawn_point"))
+                    if key is not None:
+                        found.append((key[0], KeyCarrier(
+                            source, _coord(obj, parent, "x"),
+                            _coord(obj, parent, "y"), monster, level,
+                            key[1])))
+            else:
+                walk(obj["children"], obj)
+
+    walk(roots, None)
+    return found
+
+
 def _clear_components(graph) -> None:
     """Drop a graph's cached components, and their access-set order."""
     graph._component_cache.clear()
@@ -567,6 +670,9 @@ class WorldGraph:
         # The authored name of each savebed, such as "hammock to reality".
         self.savebed_names: dict[tuple[str, int, int], str] = {}
         self.access_item_names: dict[str, set[str]] = defaultdict(set)
+        # Monsters that carry a key to a lock that gates a tile, by lock id
+        # (_monster_key_carriers): what a key hunt (key_hunt_verdict) kills.
+        self.key_carriers: dict[str, list[KeyCarrier]] = {}
         self.monster_levels: dict[str, int] = {}
         # Archetype-level passive identities remain valid when the protocol
         # viewport shows a creature across a tiled-map seam. The object then
@@ -734,6 +840,9 @@ class WorldGraph:
             self._add_declared_tiles(node, header_attrs)
             self._add_coordinate_tiles(node)
             objects = list(flatten(parsed["objects"]))
+            for lock_id, carrier in _monster_key_carriers(
+                    source, parsed["objects"], archetypes):
+                self.key_carriers.setdefault(lock_id, []).append(carrier)
             conditional_access: dict[tuple[int, int], str] = {}
             for hint, hint_parent in objects:
                 hint_attrs = hint["attrs"]
@@ -907,16 +1016,7 @@ class WorldGraph:
                 unaggressive = one(
                     attrs, "unaggressive",
                     base.get("unaggressive")) == "1"
-                faction = one(attrs, "faction", base.get("faction"))
-                authored_peaceful = unaggressive or (
-                    obj_type == "83" and (
-                        one(attrs, "friendly",
-                            base.get("friendly")) == "1" or
-                        one(attrs, "no_attack",
-                            base.get("no_attack")) == "1" or
-                        one(attrs, "invulnerable",
-                            base.get("invulnerable")) == "1" or
-                        bool(faction) and faction != "monsters"))
+                authored_peaceful = _authored_peaceful(attrs, base, obj_type)
                 if obj_type == "83" and authored_peaceful:
                     for raw_name in (
                             obj["arch"].replace("_", " "), name,
@@ -1233,6 +1333,14 @@ class WorldGraph:
         for lock_id in [lock_id for lock_id in self.access_item_names
                         if lock_id not in gated]:
             del self.access_item_names[lock_id]
+        # A carrier counts only when its key's name is an alias of that
+        # lock: otherwise her access would never show the key she got.
+        self.key_carriers = {
+            lock_id: kept for lock_id, carriers in self.key_carriers.items()
+            if lock_id in gated and (kept := [
+                carrier for carrier in carriers
+                if carrier.key_name.casefold() in
+                self.access_item_names.get(lock_id, ())])}
         dialogue_edges.compile_graph(
             self, npc_interfaces, quest_gates,
             lambda source, destination, x, y, dx, dy, npc: MapEdge(
@@ -11074,6 +11182,137 @@ def route_death_blocked_maps(client: AtrinikClient, graph: "WorldGraph", *,
     return frozenset()
 
 
+# Key hunts (docs/ROUTING.md 4.12). A key carrier is hunted only when its
+# authored level is at least this far below hers: the gap at which a
+# hostile is outclassed (NavigateThenTask.OUTCLASSED_LEVEL_GAP).
+KEY_HUNT_LEVEL_GAP = NavigateThenTask.OUTCLASSED_LEVEL_GAP
+# A hunt that failed waits this long before the same lock is hunted again;
+# one that started (and was perhaps dropped at a handover, or lost with its
+# circuit or a restart) or was dropped waits KEY_HUNT_RESTART_SECONDS.
+KEY_HUNT_BACKOFF_SECONDS = 6 * 60 * 60
+KEY_HUNT_RESTART_SECONDS = 60 * 60
+_KEY_HUNT_BACKOFFS = {"key-hunt-failed": KEY_HUNT_BACKOFF_SECONDS,
+                      "key-hunt-start": KEY_HUNT_RESTART_SECONDS,
+                      "key-hunt-dropped": KEY_HUNT_RESTART_SECONDS}
+
+
+def key_hunt_failed_recently(client: AtrinikClient, lock_id: str) -> bool:
+    """Whether ``lock_id`` waits before another hunt: a ``key-hunt-failed``
+    decision within KEY_HUNT_BACKOFF_SECONDS, a ``key-hunt-start`` or
+    ``key-hunt-dropped`` one within KEY_HUNT_RESTART_SECONDS (each detail
+    starts with the lock id; the decision ledger survives a restart), or
+    the client's in-memory ``key_hunt_failed_until``."""
+    now = time.time()
+    until = getattr(client, "key_hunt_failed_until", None) or {}
+    if float(until.get(lock_id, 0.0) or 0.0) > now:
+        return True
+    for record in getattr(client, "decision_history", None) or ():
+        if not isinstance(record, dict):
+            continue
+        wait = _KEY_HUNT_BACKOFFS.get(record.get("action"))
+        if (wait is not None and
+                str(record.get("detail", "")).split(" ", 1)[0] == lock_id and
+                now - float(record.get("time", 0.0) or 0.0) < wait):
+            return True
+    return False
+
+
+def key_hunt_verdict(client: AtrinikClient, graph: "WorldGraph", *,
+                     search: bool = True):
+    """The key hunt due now, as (carrier, lock id, spot); None when there is
+    none; PLANNING while a reach search it needs is still undecided.
+
+    A hunt is due when an analyzer-ranked spot the farm choice could pick
+    (the effective and chosen objectives' rankings, as the choice reads
+    them first; never an encounter_deadly spot, which it never farms)
+    cannot be reached from her savebed (route_death_origin) with her
+    access, but can with exactly one more lock, and a known carrier of
+    that lock (WorldGraph.key_carriers) qualifies: she lacks the lock; no
+    hunt for it failed, started or was dropped lately
+    (key_hunt_failed_recently); its level is known and at
+    least KEY_HUNT_LEVEL_GAP under hers; its key's name opens that lock
+    alone (an ambiguous name never shows in her access); and its map is
+    reachable now, not quarantined, not behind a route death
+    (route_death_blocked_maps) and not all out of her league
+    (residents_out_of_league). The spots are taken in rank order, each
+    lock's carriers by level. Whether she then farms the spot stays with
+    the farm choice and its encounter verdict.
+
+    Every reach search goes through _reachable_from: cached, rate limited
+    and run on the planner worker, one at a time; at most one search for
+    her current access and one per candidate lock. Without ``search`` only
+    cached answers are read."""
+    carriers = getattr(graph, "key_carriers", None) or {}
+    if not carriers or getattr(client, "farm_analyzer", None) is None:
+        return None
+    state = client.state
+    level = int((getattr(state, "stats", {}) or {}).get("level", 0) or 0)
+    origin = route_death_origin(client, graph)
+    if origin is None:
+        return None
+    access = NavigateTask(graph, origin[0])._allow_locked(client)
+    if access is True:
+        return None
+    access = frozenset(access or ())
+    ambiguous = unlocks.ambiguous_aliases(
+        getattr(graph, "access_item_names", {}) or {})
+    blocked = route_death_blocked_maps(client, graph, search=search)
+    if blocked is None:
+        return PLANNING
+    quarantine = getattr(state, "farm_zone_quarantine", {}) or {}
+    now = time.time()
+    marked = out_of_league_marks(client)
+
+    def huntable(carrier: KeyCarrier) -> bool:
+        return (0 < carrier.level <= level - KEY_HUNT_LEVEL_GAP and
+                carrier.map_path in graph.nodes and
+                carrier.key_name.casefold().strip() not in ambiguous and
+                float(quarantine.get(carrier.map_path, 0.0) or 0.0) <= now and
+                carrier.map_path not in blocked and
+                not residents_out_of_league(graph, (carrier.map_path,), marked))
+
+    candidates = {lock_id: [carrier for carrier in found if huntable(carrier)]
+                  for lock_id, found in carriers.items()
+                  if lock_id not in access and
+                  not key_hunt_failed_recently(client, lock_id)}
+    candidates = {lock_id: found for lock_id, found in candidates.items() if found}
+    if not candidates:
+        return None
+    spots: list[tuple[frozenset[str], dict]] = []
+    seen: set[frozenset[str]] = set()
+    chosen = getattr(state, "farm_objective", DEFAULT_OBJECTIVE)
+    for objective in dict.fromkeys((effective_farm_objective(state), chosen)):
+        for spot in seam_ranking(client, graph, objective):
+            if farm_analyzer_plan.encounter_deadly(spot):
+                continue
+            maps = frozenset(path for path, _ in analyzer_spot_legs(spot, graph))
+            if maps and maps not in seen:
+                seen.add(maps)
+                spots.append((maps, spot))
+    if not spots:
+        return None
+    reach = _reachable_from(client, graph, origin, frozenset(), access, search)
+    if reach is None:
+        return PLANNING
+    candidates = {lock_id: [carrier for carrier in found
+                            if carrier.map_path in reach]
+                  for lock_id, found in candidates.items()}
+    locks = sorted(lock_id for lock_id, found in candidates.items() if found)
+    for maps, spot in spots:
+        if maps <= reach:
+            continue
+        for lock_id in locks:
+            opened = _reachable_from(client, graph, origin, frozenset(),
+                                     access | {lock_id}, search)
+            if opened is None:
+                return PLANNING
+            if maps <= opened:
+                carrier = min(candidates[lock_id], key=lambda carrier: (
+                    carrier.level, carrier.map_path, carrier.x, carrier.y))
+                return carrier, lock_id, spot
+    return None
+
+
 def analyzer_farm_choice(
         client: AtrinikClient, graph: "WorldGraph", *, search: bool = True,
         search_verdict: bool | None = None,
@@ -12661,6 +12900,68 @@ def farm_spawn_plan(graph: "WorldGraph", zone: str, target: str, *,
         aggressive_detection_ranges=aggressive_detection_ranges)
 
 
+class KeyHuntTask(NavigateThenTask):
+    """A one-off errand from the farm circuit: walk to a key carrier's map
+    and fight the named monster there (key_hunt_verdict) until the key
+    shows in her access (unlocks.unlock_state).
+
+    Its farm waits on the map for the carrier to respawn. It fails on a
+    death after it started, when its walk or fight fails, when the fight
+    ends without the key, or after MAX_SECONDS without the key. That cap
+    is 15 minutes: the walk from a farm near the carrier plus a respawn
+    wait, while staying well under autoplay's 20-minute stall watch
+    (AutoplayTask._end_stalled_farm), which would otherwise quarantine the
+    carrier's map as a stalled farm. At the cap a fight or loot under way
+    (``busy``) is finished first, for at most FINISH_SECONDS more. Its
+    walk is an ordinary NavigateThenTask one, so every route rule
+    applies."""
+
+    MAX_SECONDS = 15 * 60
+    FINISH_SECONDS = 3 * 60
+
+    def __init__(self, graph: WorldGraph, carrier: KeyCarrier, lock_id: str,
+                 task: BotTask, *, clock: Callable[[], float] = time.monotonic,
+                 busy: Callable[[AtrinikClient], bool] = lambda client: False,
+                 **kwargs):
+        super().__init__(graph, carrier.map_path, task, **kwargs)
+        self.name = f"key-hunt:{lock_id}"
+        self.graph = graph
+        self.carrier = carrier
+        self.lock_id = lock_id
+        self.clock = clock
+        self.busy = busy
+        self._started_at: float | None = None
+        self._started_wall = 0.0
+
+    def has_key(self, client: AtrinikClient) -> bool:
+        access = unlocks.unlock_state(client, self.graph).access
+        return access is True or self.lock_id in access
+
+    async def tick(self, client: AtrinikClient) -> None:
+        if self._started_at is None:
+            self._started_at = self.clock()
+            self._started_wall = time.time()
+        if self.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
+            return
+        if self.has_key(client):
+            self.complete()
+            return
+        if any(isinstance(record, dict) and record.get("action") == "death" and
+               float(record.get("time", 0.0) or 0.0) >= self._started_wall
+               for record in getattr(client, "decision_history", None) or ()):
+            self.fail("she died on the hunt")
+            return
+        elapsed = self.clock() - self._started_at
+        if elapsed > self.MAX_SECONDS and (
+                elapsed > self.MAX_SECONDS + self.FINISH_SECONDS or
+                not self.busy(client)):
+            self.fail(f"no key after {elapsed / 60:.0f} minutes")
+            return
+        await super().tick(client)
+        if self.status == TaskStatus.COMPLETE and not self.has_key(client):
+            self.fail("the fight ended without the key")
+
+
 class FarmCircuitTask(BotTask):
     """Rotate between nearby farm maps without abandoning fights or loot."""
 
@@ -12947,6 +13248,15 @@ class FarmCircuitTask(BotTask):
         self._heal_restock_full_since: float | None = None
         self._ship_key: MorgeeanShipKeyTask | None = None
         self._ship_key_retry_at = 0.0
+        # The key hunt under way (KeyHuntTask), and when key_hunt_verdict
+        # is next asked (KEY_HUNT_CHECK_SECONDS; KEY_HUNT_POLL_SECONDS
+        # while undecided).
+        self._key_hunt: KeyHuntTask | None = None
+        self._key_hunt_check_at = 0.0
+        # When the last key hunt started (time.time()), until her farm walk
+        # is back on its leg or the first death or recall since: that one
+        # is the hunt's, never the spot's (_observe_farm_death).
+        self._key_hunt_since: float | None = None
         self._spell_purchase: NavigateThenTask | None = None
         self._spell_retry_at = 0.0
         # The combat build she fields (builds.py), the last choice and
@@ -13113,6 +13423,18 @@ class FarmCircuitTask(BotTask):
                        None)
         if failure is None:
             return False
+        if self._key_hunt is not None or (
+                self._key_hunt_since is not None and
+                float(failure.get("time", 0.0) or 0.0) >= self._key_hunt_since):
+            # On a key hunt (which fails on a death itself), or the first
+            # failure after one: never the spot's. Only that first one: a
+            # later walk from her savebed is an ordinary approach, whose
+            # route deaths must count (_hold_for_route_death_verdict). An
+            # emergency recall on the hunt ends nothing: the hunt goes on
+            # and the mark stays for its walk back.
+            if self._key_hunt is None or failure.get("action") == "death":
+                self._key_hunt_since = None
+            return False
         failure_map = str(failure.get("map", ""))
         path = failure_map if failure_map in active_paths else ""
         # The destination can be suitable while its only approach is not (the
@@ -13193,7 +13515,8 @@ class FarmCircuitTask(BotTask):
         "_bank_sync", "_capability", "_storage", "_identification",
         "_bed_binding", "_resupply", "_selling", "_cure_funding", "_banking",
         "_shopping", "_recall_shopping", "_utility_shopping", "_heal_restock",
-        "_ship_key", "_spell_purchase", "_cure", "_restoration", "_uncurse")
+        "_ship_key", "_spell_purchase", "_cure", "_restoration", "_uncurse",
+        "_key_hunt")
 
     def _seam_failure_leg(self, client: AtrinikClient, failure: dict) -> str:
         """The leg map a failure just off the spot's maps counts for, or "".
@@ -14524,11 +14847,21 @@ class FarmCircuitTask(BotTask):
 
     def _new_child(self) -> NavigateThenTask:
         zone, target = self.legs[self.leg_index]
+        return self._farm_trip(zone, target)
+
+    def _farm_trip(self, zone: str, target: str, *,
+                   hunt: tuple[KeyCarrier, str] | None = None
+                   ) -> NavigateThenTask:
+        """The walk to ``zone`` and the farm of ``target`` there, fought as
+        the circuit fights (its build, spawn plan and margins): its own
+        leg, or with ``hunt`` (carrier, lock id) a KeyHuntTask, which
+        keeps the circuit's leg and spot bookkeeping as it is."""
+        spot = None if hunt else self.spot
         plan = farm_spawn_plan(
             self.graph, zone, target, build_spell=self._build_spell,
             radius_pulls=self._analyzer_safety,
             spot_aggressive=float(
-                (self.spot or {}).get("aggressive_spawns", 0) or 0) > 0)
+                (spot or {}).get("aggressive_spawns", 0) or 0) > 0)
         aggressive = plan.aggressive
         # A fielded caster build fights with its spell, spells only (the
         # farm's Wizardry kite); the circuit's own training plan, and its
@@ -14547,14 +14880,15 @@ class FarmCircuitTask(BotTask):
                 (not self._auto_combat_build and not bool(self.combat_spell)) or
                 self._build_name == "bow"))
         farm.fielded_caster = bool(self._build_spell)
-        self._child_build = (self._build_name, self._build_spell)
+        if hunt is None:
+            self._child_build = (self._build_name, self._build_spell)
         if self._auto_combat_build and self._build_name != "melee":
             farm.gear_style_override = builds.BUILDS[self._build_name].gear_style
         farm._lore_book_attempts = self._lore_book_attempts
         farm._spellbook_attempts = self._spellbook_attempts
         farm._unreachable_targets = self._unreachable_targets
         farm._unprepared_hold = self._unprepared_hold
-        danger = _spot_danger(self.spot or {})
+        danger = _spot_danger(spot or {})
         if danger != float("inf"):
             # A dangerous spot's kills make her rest between pulls.
             farm.spot_danger = danger
@@ -14562,7 +14896,8 @@ class FarmCircuitTask(BotTask):
             flee, heal = (self.AGGRESSIVE_SAFETY if aggressive else
                           self.PASSIVE_SAFETY)
             # Each lesson learned at this spot tightens its recovery margins.
-            level = int((self._adaptations.get(self._spot_key()) or {}).get("level", 0) or 0)
+            level = 0 if hunt else int(
+                (self._adaptations.get(self._spot_key()) or {}).get("level", 0) or 0)
             flee, heal = self_improvement.margins(level, flee, heal)
             farm.safety.flee_below = flee
             farm.safety.heal_below = heal
@@ -14573,15 +14908,68 @@ class FarmCircuitTask(BotTask):
             # create separation before the following weapon cycle.
             farm.safety.flee_below = max(farm.safety.flee_below, 0.72)
             farm.safety.heal_below = max(farm.safety.heal_below, 0.88)
-        task = NavigateThenTask(
-            self.graph, zone, farm, combat_approach=True,
-            safety=farm.safety)
+        task = (KeyHuntTask(self.graph, hunt[0], hunt[1], farm, clock=self.clock,
+                            busy=lambda client: self._busy_finishing_fight_or_loot(
+                                client, farm),
+                            combat_approach=True, safety=farm.safety)
+                if hunt else NavigateThenTask(
+                    self.graph, zone, farm, combat_approach=True,
+                    safety=farm.safety))
         task.navigation.allow_ranged_hazard_fallback = (
             self.clear_hostile_route)
         # A farm trip has no route budget: farm selection weighs its
-        # danger (ROUTING 4.5).
-        task.navigation.trip = route_costs.FARM
+        # danger (ROUTING 4.5). A key hunt is an errand, with an errand's
+        # budget: nothing chose its route's danger.
+        if hunt is None:
+            task.navigation.trip = route_costs.FARM
         return optional_trip(task)
+
+    # key_hunt_verdict is asked at most this often once it has answered,
+    # and this often while its reach searches are still undecided.
+    KEY_HUNT_CHECK_SECONDS = 10 * 60.0
+    KEY_HUNT_POLL_SECONDS = 2.0
+
+    def _key_hunt_due(self, client: AtrinikClient) -> "KeyHuntTask | None":
+        """The key hunt to start now (key_hunt_verdict), if any."""
+        now = self.clock()
+        if now < self._key_hunt_check_at:
+            return None
+        verdict = key_hunt_verdict(client, self.graph)
+        if verdict is PLANNING:
+            self._key_hunt_check_at = now + self.KEY_HUNT_POLL_SECONDS
+            return None
+        self._key_hunt_check_at = now + self.KEY_HUNT_CHECK_SECONDS
+        if verdict is None:
+            return None
+        carrier, lock_id, _ = verdict
+        # As analyzer_spot_legs writes a leg's target: a search, so a live
+        # name with more to it still matches.
+        target = re.escape(carrier.monster_name).replace("\\ ", " ")
+        trip = self._farm_trip(carrier.map_path, target, hunt=(carrier, lock_id))
+        return trip if isinstance(trip, KeyHuntTask) else None
+
+    def _settle_key_hunt(self, client: AtrinikClient, hunt: "KeyHuntTask") -> None:
+        """Record a finished key hunt; a failed one is not hunted again for
+        KEY_HUNT_BACKOFF_SECONDS (key_hunt_failed_recently)."""
+        self._key_hunt = None
+        self._key_hunt_check_at = self.clock()
+        carrier = hunt.carrier
+        recorder = getattr(client, "record_action", None)
+        if hunt.status == TaskStatus.COMPLETE:
+            log.info("key hunt done: %s from %s", hunt.lock_id, carrier.monster_name)
+            if recorder is not None:
+                recorder("key-hunt-done",
+                         f"{hunt.lock_id} from {carrier.monster_name} on "
+                         f"{carrier.map_path}")
+            return
+        log.warning("key hunt for %s failed: %s", hunt.lock_id, hunt.error)
+        until = dict(getattr(client, "key_hunt_failed_until", None) or {})
+        until[hunt.lock_id] = time.time() + KEY_HUNT_BACKOFF_SECONDS
+        _set_attr(client, "key_hunt_failed_until", until)
+        if recorder is not None:
+            recorder("key-hunt-failed",
+                     f"{hunt.lock_id} {carrier.monster_name} on "
+                     f"{carrier.map_path}: {hunt.error}")
 
     @staticmethod
     def _food_reserve(client: AtrinikClient) -> int:
@@ -16975,6 +17363,7 @@ class FarmCircuitTask(BotTask):
             self._ship_key,
             self._spell_purchase, self._cure, self._restoration,
             self._uncurse, self._expedition_return, self._capability,
+            self._key_hunt,
         )
 
     def can_feed_her(self) -> bool:
@@ -17000,12 +17389,13 @@ class FarmCircuitTask(BotTask):
 
     # Trips autoplay drops at once when farming turns unsafe: discretionary
     # purchases, recall shopping and the heal restock (never bought with
-    # the cure's money), freeing cursed gear and savebed rebinding. Every
+    # the cure's money), freeing cursed gear, savebed rebinding and a key
+    # hunt. Every
     # other trip is an essential (food, bank, identify, storage, the cure
     # and its funding, the ship key) and finishes first.
     DROPPED_AT_HANDOVER = ("_shopping", "_spell_purchase", "_utility_shopping",
                            "_recall_shopping", "_heal_restock", "_bed_binding",
-                           "_uncurse")
+                           "_uncurse", "_key_hunt")
 
     def drop_discretionary_trips(self, client: AtrinikClient) -> list[str]:
         """End the trips in DROPPED_AT_HANDOVER; the names of those ended.
@@ -17022,6 +17412,13 @@ class FarmCircuitTask(BotTask):
                     getattr(task, "settlement", None) is None):
                 dropped.append(task.name)
                 setattr(self, name, None)
+                if isinstance(task, KeyHuntTask):
+                    # Not hunted again at once (key_hunt_failed_recently).
+                    recorder = getattr(client, "record_action", None)
+                    if recorder is not None:
+                        recorder("key-hunt-dropped",
+                                 f"{task.lock_id} {task.carrier.monster_name} "
+                                 f"on {task.carrier.map_path}: handover")
         return dropped
 
     @staticmethod
@@ -18182,6 +18579,14 @@ class FarmCircuitTask(BotTask):
             if trip.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
                 self._settle_uncurse(client, trip)
             return True
+        if self._key_hunt is not None:
+            hunt = self._key_hunt
+            await hunt.tick(client)
+            if hunt.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
+                self._settle_key_hunt(client, hunt)
+                await client.clear_actions()
+                await client.set_combat(False)
+            return True
         if self._ship_key is not None:
             await self._ship_key.tick(client)
             if self._ship_key.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
@@ -18980,6 +19385,26 @@ class FarmCircuitTask(BotTask):
             self._shopping = self._new_upgrade_shopping(client)
             await self._shopping.tick(client)
             return
+        # A key that opens a ranked spot she cannot reach (key_hunt_verdict),
+        # fetched once from the monster that carries it. ``held`` covers
+        # the cure-funding farm too.
+        if (isinstance(farm, FarmTask) and self.analyzer_driven and
+                not held and
+                not self._busy_finishing_fight_or_loot(client, farm) and
+                (hunt := self._key_hunt_due(client)) is not None):
+            await client.clear_actions()
+            await client.set_combat(False)
+            self._key_hunt = hunt
+            self._key_hunt_since = time.time()
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                carrier = hunt.carrier
+                recorder("key-hunt-start",
+                         f"{hunt.lock_id} from {carrier.monster_name} (level "
+                         f"{carrier.level}) on {carrier.map_path} "
+                         f"{carrier.x},{carrier.y}")
+            await hunt.tick(client)
+            return
         # Once a leg changes, leave the respawning farm directly. The generic
         # combat-aware wrapper is intentionally biased toward clearing every
         # visible pack, which can make departure from a farm impossible. Keep
@@ -19043,6 +19468,8 @@ class FarmCircuitTask(BotTask):
             return
         # Held only in transit: on the farm, its loot counts as busy again.
         self._verdict_hold = False
+        # Back on her leg: a later failure is the spot's again.
+        self._key_hunt_since = None
         # A combat-aware wrapper may defend before ticking a zero-length
         # NavigateTask. Mark an already-reached leg explicitly so permanent
         # surface respawns cannot prevent the circuit timer from starting.
