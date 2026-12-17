@@ -76,6 +76,9 @@ LEDGER_LIMIT = 2000
 LEDGER_KIND = "lock_encounters"
 # After a failed read or write of her memory, meetings wait this long.
 RETRY_SECONDS = 60.0
+# A failing key search (the planner job) backs off from RETRY_SECONDS,
+# doubling, to this.
+REACH_RETRY_MAX = 3600.0
 # A key's square must reach this many walkable components without its own
 # lock to count as one she can get (reaches_world).
 OPEN_STATES = 300

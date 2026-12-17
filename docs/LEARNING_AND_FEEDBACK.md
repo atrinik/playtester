@@ -514,7 +514,8 @@ CREATE TABLE feedback_items (
   status TEXT NOT NULL,       -- draft | approved | checking | needs-review |
                               -- filing | filed | filed-unlabelled |
                               -- fixed | closed |
-                              -- rejected | duplicate | snoozed | failed
+                              -- rejected | duplicate | snoozed | failed |
+                              -- withdrawn
   occurrences INTEGER NOT NULL,
   first_seen REAL, last_seen REAL,
   remote_candidates_json TEXT,-- related existing issues, once queued
@@ -2598,11 +2599,16 @@ aggregate to one draft per region; rejected aggregates are not redrafted.
   search goes past 300 components; the world has about 1,440, a pocket
   behind one lock far fewer). This is a best-effort filter for the
   verdict only; **no draft claims a key can be had.** It runs off the
-  event loop: when the lock index is built, one planner job
+  event loop: once the lock index is built, planner jobs
   (`planner.submit`, on the graph's planner view, whose caches the loop
-  never shares) searches every candidate lock id, about 0.3 s each; a
-  door judged before that job ends waits for it, and is judged when it
-  does. The search goes from the key outward, so a key room whose only
+  never shares) search the candidate lock ids, one lock id a job (about
+  0.3 s), one job at a time and `brief`, so an urgent trip still plans
+  on the worker; the lock ids of a region with a waiting meeting go
+  first. A door judged before its region's doors are answered waits
+  (the region's latest meeting, one per region), and is judged once
+  they are. A rebuilt index drops the answer of a job still running for
+  the old one and starts none more for it; a failed job is tried again
+  after 60 s, the wait doubling to an hour. The search goes from the key outward, so a key room whose only
   way out is a one-way exit still counts (noise only: nothing public
   claims a key can be had). When unsure, out of scope. **Out of scope:** checker-only squares and force fields, doors
   without a slaying (the drow gate on `world_4_67_-1` (10,15)), locks
@@ -2661,16 +2667,21 @@ aggregate to one draft per region; rejected aggregates are not redrafted.
   would name a private term is left out. One occurrence a door a day.
 - **When doors drop out.** With no door left there is no claim: an item
   never filed (draft, approved, needs-review, failed, no issue) is
-  withdrawn (`BotMemory.withdraw_feedback` deletes it, unless the filer
-  has claimed it meanwhile or its audit shows a `POST /repos/...` for it:
-  an issue may then exist without a stored URL, for the retry to adopt
-  by fingerprint), so it is never filed empty; a filed, open
+  withdrawn: `BotMemory.withdraw_feedback` sets the status `withdrawn`
+  in one statement, only while the item is still unfiled with no issue
+  (a claimed one, `checking` or `filing`, stays). Nothing files, queues,
+  renders or reopens a `withdrawn` item, so it is never filed empty; the
+  row keeps its fingerprint and audit. Accepted limits: a create whose
+  answer was lost (`failed`, no URL, a `POST /repos/...` in the audit)
+  may have made an issue; it stays on GitHub as filed, since its claim
+  was true when filed, and is not updated. And a withdrawn region is not
+  reported again, even if another of its doors qualifies later. A filed, open
   issue (`filed`, `filed-unlabelled`) is updated to "Key doors in the
   `<region>` region: none listed qualifies now", whose text says only "No
   door from this list currently qualifies." A new item is never made
   without a door.
 - **Never reopened.** An item the filer is working on, or that is fixed,
-  closed, rejected, a duplicate or snoozed, is left alone: no rebuild, no
+  closed, rejected, a duplicate, snoozed or withdrawn, is left alone: no rebuild, no
   occurrence, and a fixed one never starts over on a newer content
   version (the owner may fix a hint where she cannot see it: an NPC, a
   distant sign, a book). A rejected aggregate stays rejected for its

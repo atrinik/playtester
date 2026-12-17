@@ -444,6 +444,9 @@ def _feedback_read(args: argparse.Namespace, memory, path: Path, private: list) 
               f"than {item.get('fixed_version') or '(unknown: never)'}")
     elif item["status"] == "closed":
         print("Closed as not planned or a duplicate; the playtester leaves it alone")
+    elif item["status"] == "withdrawn":
+        print("Withdrawn: its claim no longer held before it was filed; the playtester "
+              "never files, queues or updates it")
     if item["screened"] and item.get("error"):
         print(f"Error: {item['error']}")
     if item.get("remote_candidates_json") and not item["withheld"]:

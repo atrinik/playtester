@@ -44475,7 +44475,32 @@ class LockClarityClientTests(unittest.TestCase):
         # The last door drops out: a draft never filed is withdrawn, never
         # rendered empty (the screen would approve and file it).
         self.meet(client, 5, 6, DAY2 + 3 * 86_400, "/uc/sign_room")
-        self.assertEqual(self.drafts(client), [])
+        withdrawn, = self.drafts(client)
+        self.assertEqual(withdrawn["status"], "withdrawn")
+        self.assertEqual(self.items(withdrawn), ["lock:/uc/sign_room:5,5"])
+
+    def withdrawn_for_good(self, client, item_id):
+        """A withdrawn item: nothing screens, queues, files or reopens it."""
+        from .feedback_filer import Filer
+        memory = client._memory_store()
+        item, = [row for row in self.drafts(client) if row["id"] == item_id]
+        self.assertEqual(item["status"], "withdrawn")
+        self.assertNotIn(item_id, [row["id"] for row in
+                                   memory.feedback_items_to_screen("Sera")])
+        self.assertEqual(memory.queue_feedback("Sera", [item], at=DAY2 + 9 * 86_400), [])
+        filer = Filer(memory, "Sera", private=["seraacct", "hunter2", "Sera"],
+                      send=Mock(side_effect=AssertionError("no request")),
+                      clock=lambda: DAY2 + 9 * 86_400, sleep=lambda _: None,
+                      out=lambda _: None)
+        filer.recover()
+        self.assertEqual(filer.approved(), [])
+        # A door that qualifies later does not reopen it.
+        for at in (DAY2 + 5 * 86_400, DAY2 + 6 * 86_400):
+            self.meet(client, 11, 6, at, "/uc/door_hall")
+        after, = [row for row in self.drafts(client) if row["id"] == item_id]
+        self.assertEqual((after["status"], after["body_md"], after["updated_at"]),
+                         (item["status"], item["body_md"], item["updated_at"]))
+        self.assertEqual(len(self.drafts(client)), 1)
 
     def test_an_unfiled_item_with_no_door_left_is_withdrawn(self):
         for status in ("draft", "approved", "needs-review", "failed"):
@@ -44492,7 +44517,7 @@ class LockClarityClientTests(unittest.TestCase):
                         fields={"status": status}))
                 self.book(client, "side key")
                 self.meet(client, 3, 4, DAY2 + 86_400, "/uc/side")
-                self.assertEqual(self.drafts(client), [])
+                self.withdrawn_for_good(client, draft["id"])
 
     def test_withdrawing_spares_an_item_with_an_issue_or_claimed_by_the_filer(self):
         client = self.client()
@@ -44500,24 +44525,19 @@ class LockClarityClientTests(unittest.TestCase):
         for at in (DAY1, DAY2):
             self.meet(client, 3, 4, at, "/uc/side")
         draft, = self.drafts(client)
-        self.assertTrue(memory.update_feedback(
-            "Sera", draft["id"], expect_status=("draft",),
-            fields={"status": "failed", "issue_url": "https://example.invalid/2"}))
-        self.assertFalse(memory.withdraw_feedback("Sera", draft["id"]))
-        self.assertTrue(memory.update_feedback(
-            "Sera", draft["id"], expect_status=("failed",),
-            fields={"status": "checking", "issue_url": ""}))
-        self.assertFalse(memory.withdraw_feedback("Sera", draft["id"]))
-        self.assertTrue(memory.update_feedback(
-            "Sera", draft["id"], expect_status=("checking",), fields={"status": "failed"}))
-        # A failed create may have made an issue whose URL was never stored:
-        # the retry adopts it by fingerprint, so the item stays.
-        memory.record_feedback_filing({
-            "item_id": draft["id"], "at": DAY2, "request": "POST /repos/atrinik/content/issues",
-            "repo": "atrinik/content", "http_status": None, "error": "timed out"})
-        self.assertFalse(memory.withdraw_feedback("Sera", draft["id"]))
-        # Any other request (a search) does not keep it.
-        self.setUp()
+        for status, url in (("failed", "https://example.invalid/2"), ("checking", ""),
+                            ("filing", ""), ("filed", "https://example.invalid/2")):
+            with self.subTest(status=status):
+                self.assertTrue(memory.update_feedback(
+                    "Sera", draft["id"], expect_status=feedback_queue.STATUSES,
+                    fields={"status": status, "issue_url": url}))
+                self.assertFalse(memory.withdraw_feedback("Sera", draft["id"]))
+                self.assertEqual(self.drafts(client)[0]["status"], status)
+
+    def test_a_failed_item_whose_create_was_lost_is_withdrawn_as_it_stands(self):
+        # A create whose answer was lost may have made an issue; that issue
+        # stays as filed (its claim was true then), and the item is never
+        # filed, adopted or updated again (an accepted limit).
         client = self.client()
         memory = client._memory_store()
         for at in (DAY1, DAY2):
@@ -44526,10 +44546,36 @@ class LockClarityClientTests(unittest.TestCase):
         self.assertTrue(memory.update_feedback(
             "Sera", draft["id"], expect_status=("draft",), fields={"status": "failed"}))
         memory.record_feedback_filing({
-            "item_id": draft["id"], "at": DAY2,
-            "request": "GET /search/issues?q=fingerprint", "repo": "atrinik/content"})
-        self.assertTrue(memory.withdraw_feedback("Sera", draft["id"]))
-        self.assertEqual(self.drafts(client), [])
+            "item_id": draft["id"], "at": DAY2, "request": "POST /repos/atrinik/content/issues",
+            "repo": "atrinik/content", "http_status": None,
+            "error": "cannot reach GitHub: ConnectionRefusedError"})
+        self.book(client, "side key")
+        self.meet(client, 3, 4, DAY2 + 86_400, "/uc/side")
+        after, = self.drafts(client)
+        self.assertEqual(after["body_md"], draft["body_md"])
+        self.withdrawn_for_good(client, draft["id"])
+
+    def test_an_item_whose_filer_stopped_mid_create_is_withdrawn_once_recovered(self):
+        from .feedback_filer import Filer
+        client = self.client()
+        memory = client._memory_store()
+        for at in (DAY1, DAY2):
+            self.meet(client, 3, 4, at, "/uc/side")
+        draft, = self.drafts(client)
+        self.assertTrue(memory.update_feedback(
+            "Sera", draft["id"], expect_status=("draft",), fields={"status": "filing"}))
+        memory.record_feedback_filing({
+            "item_id": draft["id"], "at": DAY2, "request": "POST /repos/atrinik/content/issues",
+            "repo": "atrinik/content", "http_status": None, "error": None})
+        self.book(client, "side key")
+        # The filer owns it while filing: the producer leaves it alone.
+        self.meet(client, 3, 4, DAY2 + 86_400, "/uc/side")
+        self.assertEqual(self.drafts(client)[0]["status"], "filing")
+        Filer(memory, "Sera", private=["Sera"], send=Mock(side_effect=AssertionError),
+              clock=lambda: DAY2, sleep=lambda _: None, out=lambda _: None).recover()
+        self.assertEqual(self.drafts(client)[0]["status"], "failed")
+        self.meet(client, 3, 4, DAY2 + 2 * 86_400, "/uc/side")
+        self.withdrawn_for_good(client, draft["id"])
 
     def test_a_filed_issue_with_no_door_left_says_so_neutrally(self):
         for status in ("filed", "filed-unlabelled"):
@@ -44676,8 +44722,14 @@ class LockClarityClientTests(unittest.TestCase):
 
         def submit(fn, /, *args, **kwargs):
             future = concurrent.futures.Future()
-            jobs.append((fn, args, future))
+            jobs.append((fn, args, kwargs, future))
             return future
+
+        real_reaches = lock_clarity.reaches_world
+
+        def answer(fn, args):
+            with patch.object(lock_clarity, "reaches_world", real_reaches):
+                return fn(*args)
 
         client = self.client()
         with patch.object(planner, "submit", submit), \
@@ -44687,14 +44739,29 @@ class LockClarityClientTests(unittest.TestCase):
                 self.meet(client, 3, 4, at, "/uc/side")
             self.assertEqual(self.drafts(client), [])
             self.assertEqual(client._lock_pending,
-                             ("Sera", "lock:/uc/side:3,3", "2026-11-19"))
-            (fn, args, future), = jobs
-        # The worker answers; the next map update judges the waiting meeting.
-        future.set_result(fn(*args))
-        self.step(client, "/world/elsewhere", 2, 1, DAY2)
+                             {"underground_city_a": ("Sera", "lock:/uc/side:3,3", "2026-11-19")})
+            # One lock id a job, one job at a time, brief: an urgent trip
+            # still plans on the worker. Then the waiting region's first.
+            (fn, args, kwargs, future), = jobs
+            self.assertEqual(args[1:], (["asteria_key2"],))
+            self.assertTrue(kwargs.get("brief"))
+            index = client.lock_index()
+            region = {site.lock_id for site in index.by_region["underground_city_a"]}
+            future.set_result(answer(fn, args))
+            jobs.pop(0)
+            self.step(client, "/world/elsewhere", 3, 1, DAY2)
+            (fn, args, kwargs, future), = jobs
+            self.assertIn(args[1][0], region)
+            self.assertEqual(self.drafts(client), [])
+            # The worker answers; the next map update judges the waiting
+            # meeting once every door of its region has its answer.
+            while jobs:
+                fn, args, kwargs, future = jobs.pop(0)
+                future.set_result(answer(fn, args))
+                self.step(client, "/world/elsewhere", 2 + len(jobs) % 2, 1, DAY2)
         draft, = self.drafts(client)
         self.assertEqual(self.items(draft), ["lock:/uc/side:3,3"])
-        self.assertIsNone(client._lock_pending)
+        self.assertEqual(client._lock_pending, {})
 
     def test_a_failed_key_search_is_started_again_later(self):
         import concurrent.futures
@@ -44716,6 +44783,106 @@ class LockClarityClientTests(unittest.TestCase):
             self.clock += lock_clarity.RETRY_SECONDS
             self.step(client, "/world/elsewhere", 2, 1, DAY1)
             self.assertEqual(len(jobs), 2)
+
+    def test_each_waiting_region_is_judged_once_its_doors_are_answered(self):
+        import concurrent.futures
+        from . import lock_clarity, planner
+        jobs = []
+
+        def submit(fn, /, *args, **kwargs):
+            future = concurrent.futures.Future()
+            jobs.append((fn, args, future))
+            return future
+
+        client = self.client()
+        with patch.object(planner, "submit", submit):
+            self.meet(client, 3, 4, DAY1, "/uc/side")
+            self.meet(client, 1, 7, DAY1, "/world/sewer")
+            self.meet(client, 1, 7, DAY2, "/world/sewer")
+            # A second region waits first (its door read as generic then).
+            client._lock_pending["brynknot"] = ("Sera", "lock:/world/sewer:0,7", DAYS[1])
+            self.meet(client, 3, 4, DAY2, "/uc/side")
+            self.assertEqual(set(client._lock_pending), {"underground_city_a", "brynknot"})
+            judged = []
+            real_judge = client._judge_locks
+            with patch.object(client, "_judge_locks",
+                              side_effect=lambda *args: (judged.append(args[3].subject),
+                                                         real_judge(*args))):
+                while jobs:
+                    fn, args, future = jobs.pop(0)
+                    self.assertEqual(len(args[1]), 1)
+                    future.set_result(fn(*args))
+                    self.step(client, "/world/elsewhere", 2 + len(judged) % 2, 1, DAY2)
+                    self.step(client, "/world/elsewhere", 1, 1, DAY2)
+        self.assertEqual(sorted(judged), ["lock:/uc/side:3,3", "lock:/world/sewer:0,7"])
+        self.assertEqual(client._lock_pending, {})
+        draft, = self.drafts(client)
+        self.assertEqual(self.items(draft), ["lock:/uc/side:3,3"])
+
+    def test_a_rebuilt_index_drops_the_old_search(self):
+        import concurrent.futures
+        from . import planner
+        jobs = []
+
+        def submit(fn, /, *args, **kwargs):
+            future = concurrent.futures.Future()
+            jobs.append((fn, args, future))
+            return future
+
+        client = self.client()
+        with patch.object(planner, "submit", submit):
+            self.meet(client, 3, 4, DAY1, "/uc/side")
+            (fn, args, old), = jobs
+            old_index = client.lock_index()
+            client.world_graph = lock_graph()
+            new_index = client.lock_index()
+            self.assertIsNot(new_index, old_index)
+            # Nothing more is started while the old job runs.
+            self.assertEqual(len(jobs), 1)
+            old.set_result({args[1][0]: True})
+            self.step(client, "/world/elsewhere", 3, 1, DAY1)
+            # Its answer is dropped; the next job is for the new index.
+            self.assertFalse(old_index.obtainable_known(args[1][0]) and
+                             new_index.obtainable_known(args[1][0]))
+            self.assertFalse(new_index.obtainable_known(args[1][0]))
+            self.assertEqual(len(jobs), 2)
+            self.assertIs(jobs[1][1][0], client.world_graph)
+
+    def test_a_failing_key_search_backs_off_doubling_to_an_hour(self):
+        import concurrent.futures
+        from . import lock_clarity, planner
+        jobs = []
+
+        def submit(fn, /, *args, **kwargs):
+            future = concurrent.futures.Future()
+            future.set_exception(RuntimeError("no such square"))
+            jobs.append(future)
+            return future
+
+        client = self.client()
+        waits = []
+        with patch.object(planner, "submit", submit):
+            self.meet(client, 3, 4, DAY1, "/uc/side")
+            for _ in range(8):
+                self.step(client, "/world/elsewhere", 1, 1, DAY1)   # takes the failure
+                count = len(jobs)
+                waits.append(client._lock_reach_retry_at - self.clock)
+                self.clock += waits[-1] - 1
+                self.step(client, "/world/elsewhere", 3, 1, DAY1)
+                self.assertEqual(len(jobs), count)
+                self.clock += 1
+                self.step(client, "/world/elsewhere", 2, 1, DAY1)
+                self.assertEqual(len(jobs), count + 1)
+        self.assertEqual(waits, [60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 3600.0, 3600.0])
+        # An answer resets the back-off.
+        self.step(client, "/world/elsewhere", 1, 1, DAY1)
+        self.assertEqual(client._lock_reach_backoff, 3600.0)
+        self.clock = client._lock_reach_retry_at
+        self.step(client, "/world/elsewhere", 3, 1, DAY1)
+        self.step(client, "/world/elsewhere", 2, 1, DAY1)
+        self.assertEqual(client._lock_reach_backoff, 0.0)
+        index = client.lock_index()
+        self.assertTrue(all(index.obtainable_known(lock_id) for lock_id in index.lock_ids()))
 
     def test_the_key_search_uses_the_workers_own_graph_view(self):
         from . import client as client_module, planner

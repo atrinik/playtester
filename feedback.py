@@ -49,7 +49,7 @@ KINDS = ("bug", "hint", "balance", "qol", "clarity")
 REPOS = ("atrinik/content", "atrinik/classic", "atrinik/playtester", "atrinik/tools")
 STATUSES = ("draft", "approved", "checking", "needs-review", "filing", "filed",
             "filed-unlabelled", "fixed", "closed", "rejected", "duplicate", "snoozed",
-            "failed")
+            "failed", "withdrawn")
 
 # Excerpts: at most this many lines and characters in a draft (4.10.3).
 EXCERPT_LINES = 10

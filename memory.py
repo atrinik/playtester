@@ -100,8 +100,9 @@ FEEDBACK_RENDER_STATUSES = ("draft", "approved", "needs-review", "failed", "file
 FEEDBACK_QUEUE_STATUSES = ("draft", "needs-review", "failed")
 FEEDBACK_SYNC_STATUSES = ("filed", "filed-unlabelled")
 # Items never filed that the filer has not claimed: what withdraw_feedback
-# may delete.
+# may move to ``withdrawn``, a status nothing files, queues or renders.
 FEEDBACK_UNFILED_STATUSES = ("draft", "approved", "needs-review", "failed")
+FEEDBACK_WITHDRAWN = "withdrawn"
 FEEDBACK_RETRY_SECONDS = 86400.0
 # An issue's body is updated at most once a day, and only with text the
 # running bot screened in the last 15 minutes.
@@ -1196,28 +1197,24 @@ class BotMemory:
                 (*scope, excess))
 
     def withdraw_feedback(self, character: str, item_id: int, *,
-                          expect_status: Iterable[str] = FEEDBACK_UNFILED_STATUSES,
                           timeout: float = 10.0) -> bool:
-        """Delete one item that was never filed, in one statement, only while
-        it is still in one of ``expect_status``, has no issue and the filer's
-        audit shows no request to create one for it (``POST /repos/...``: an
-        issue may exist without a stored URL, for the retry to adopt by
-        fingerprint). A producer whose claim no longer holds withdraws it;
-        the filer claims an approved item by moving it to ``checking``, so a
-        claimed one stays. Returns whether it was deleted."""
-        statuses = list(expect_status)
+        """Mark one item ``withdrawn`` when its producer's claim no longer
+        holds: one statement, only while it is in ``FEEDBACK_UNFILED_STATUSES``
+        and has no issue. Nothing files, queues or renders a withdrawn item
+        again (the filer claims an approved item by moving it to
+        ``checking``, so a claimed one stays). The row is kept: its
+        fingerprint and the filer's audit stay with it. An issue a lost
+        create made of it (``failed`` with no URL) stays as GitHub has it.
+        Returns whether it was withdrawn."""
+        statuses = FEEDBACK_UNFILED_STATUSES
         with self._connect(timeout) as db:
             return db.execute(
-                f"""DELETE FROM feedback_items
+                f"""UPDATE feedback_items SET status = ?
                     WHERE server = ? AND account = ? AND character = ? AND id = ?
                       AND status IN ({', '.join('?' * len(statuses))})
-                      AND coalesce(issue_url, '') = ''
-                      AND NOT EXISTS (
-                          SELECT 1 FROM feedback_filings
-                          WHERE feedback_filings.item_id = feedback_items.id
-                            AND substr(request, 1, 12) = 'POST /repos/')""",
-                (self.server, self.account, character.casefold(), int(item_id),
-                 *statuses)).rowcount == 1
+                      AND coalesce(issue_url, '') = ''""",
+                (FEEDBACK_WITHDRAWN, self.server, self.account, character.casefold(),
+                 int(item_id), *statuses)).rowcount == 1
 
     def withhold_feedback(self, character: str, ids: Iterable[int], *,
                           timeout: float = FEEDBACK_SAVE_TIMEOUT) -> None:

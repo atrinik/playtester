@@ -461,13 +461,16 @@ class AtrinikClient:
         self._lock_square: tuple[str, int, int] | None = None
         self._lock_since = 0.0
         self._lock_retry_at = 0.0
-        # The planner job finding which lock ids' keys she can likely get
-        # (lock_clarity.obtainable_locks) for an index, when to start it
-        # again after a failure, and the meeting (character, door, day)
-        # waiting for its answer before it is judged.
+        # The planner job finding whether one lock id's key she can likely
+        # get (lock_clarity.obtainable_locks): (index, future), one at a
+        # time; when to start the next after a failure and the back-off
+        # (doubling from RETRY_SECONDS to REACH_RETRY_MAX); and the
+        # meetings (character, door, day) waiting for the answers, by
+        # region.
         self._lock_reach_job: tuple[Any, Any] | None = None
         self._lock_reach_retry_at = 0.0
-        self._lock_pending: tuple[str, str, str] | None = None
+        self._lock_reach_backoff = 0.0
+        self._lock_pending: dict[str, tuple[str, str, str]] = {}
         # Her pattern counts across days (feedback_producers.tally): silent
         # server refusals, farm windows and self-bug records, loaded with
         # her memory and saved by note_pattern_feedback when changed.
@@ -2851,54 +2854,80 @@ class AtrinikClient:
         if cached is None or cached[0] is not graph or cached[1] is not content:
             self._lock_index = cached = (graph, content,
                                          lock_clarity.LockIndex.build(graph, content))
-            self._lock_reach_job = None
-            self._lock_pending = None
+            # A job still running for the old index is let finish and its
+            # answer dropped (_lock_reach_poll); no more is started for it.
+            self._lock_pending = {}
+            self._lock_reach_backoff = self._lock_reach_retry_at = 0.0
             self._lock_reach_start()
         return cached[2]
 
     def _lock_reach_start(self) -> None:
-        """Start the planner job that finds which of the index's lock ids
-        have a key she can likely get (about 0.3 s each, so never on the
-        event loop: on the worker's planner view, whose caches are its
-        own)."""
+        """Start the planner job for the next lock id of the index whose
+        key she may get, those of regions with a waiting meeting first:
+        one lock id a job (about 0.3 s, so never on the event loop: on the
+        worker's planner view, whose caches are its own), one job at a
+        time, ``brief`` so an urgent trip still plans on the worker."""
         cached = self._lock_index
-        if cached is None or self._lock_reach_job is not None:
+        if (cached is None or self._lock_reach_job is not None or
+                time.monotonic() < self._lock_reach_retry_at):
             return
         graph, _, index = cached
+        waiting = {site.lock_id for region in self._lock_pending
+                   for site in index.by_region.get(region, [])}
         lock_ids = [lock_id for lock_id in index.lock_ids()
                     if not index.obtainable_known(lock_id)]
         if not lock_ids:
             return
+        lock_id = min(lock_ids, key=lambda lock_id: (lock_id not in waiting, lock_id))
         from . import planner
-        self._lock_reach_job = (index, planner.submit(_lock_reach_on_worker, graph, lock_ids))
+        self._lock_reach_job = (index, planner.submit(_lock_reach_on_worker, graph,
+                                                      [lock_id], brief=True))
 
     def _lock_reach_poll(self, character: str) -> None:
-        """Take the planner job's answer once it has one, then judge the
-        meeting that waited for it; after a failure, start it again later."""
-        job = self._lock_reach_job
-        if job is None:
-            if time.monotonic() >= self._lock_reach_retry_at:
+        """Take each answer the planner jobs have, start the next, and judge
+        every waiting meeting whose region's doors are all answered; after
+        a failure, start again after the back-off. An answer for an index
+        since rebuilt is dropped."""
+        while self._lock_reach_job is not None and self._lock_reach_job[1].done():
+            index, future = self._lock_reach_job
+            self._lock_reach_job = None
+            cached = self._lock_index
+            if cached is None or cached[2] is not index:
                 self._lock_reach_start()
+                continue
+            try:
+                index.learn(future.result())
+            except Exception as error:
+                self._lock_reach_backoff = min(
+                    lock_clarity.REACH_RETRY_MAX,
+                    self._lock_reach_backoff * 2 or lock_clarity.RETRY_SECONDS)
+                log.warning("lock key search failed: %s; trying again in %.0f s",
+                            error, self._lock_reach_backoff)
+                self._lock_reach_retry_at = time.monotonic() + self._lock_reach_backoff
+                return
+            self._lock_reach_backoff = 0.0
+            self._lock_judge_waiting(character, index)
+            self._lock_reach_start()
+        if self._lock_reach_job is None:
+            self._lock_reach_start()
+
+    def _lock_judge_waiting(self, character: str, index: "lock_clarity.LockIndex") -> None:
+        """Judge each waiting meeting of ``character`` whose region's doors
+        all have their answer."""
+        ready = [region for region, (who, _, _) in self._lock_pending.items()
+                 if who == character and all(
+                     index.obtainable_known(site.lock_id)
+                     for site in index.by_region.get(region, []))]
+        if not ready:
             return
-        index, future = job
-        if not future.done():
-            return
-        self._lock_reach_job = None
-        try:
-            index.learn(future.result())
-        except Exception as error:
-            log.warning("lock key search failed: %s", error)
-            self._lock_reach_retry_at = time.monotonic() + lock_clarity.RETRY_SECONDS
-            return
-        pending, self._lock_pending = self._lock_pending, None
-        cached = self._lock_index
-        if pending is None or cached is None or cached[2] is not index or \
-                pending[0] != character:
-            return
-        site = index.by_subject.get(pending[1])
         ledger = self._lock_ledger_now(character)
-        if site is not None and ledger is not None:
-            self._judge_locks(character, index, ledger, site, pending[2])
+        if ledger is None:
+            return
+        for region in ready:
+            _, subject, day = self._lock_pending.pop(region)
+            site = index.by_subject.get(subject)
+            if site is not None:
+                self._judge_locks(character, index, ledger, site, day)
 
     def note_lock_encounters(self) -> None:
         """Count a day she stopped in front of a lock without a key that
@@ -2997,11 +3026,12 @@ class AtrinikClient:
         region lists never depends on the keys she carries.
 
         A stored item the filer is working on, or that is fixed, closed,
-        rejected, a duplicate or snoozed, is left alone: never reopened, so
-        a hint the owner fixed in a way she cannot see (an NPC, a distant
-        sign, a book) is never filed again. With no door left, an unfiled
-        item is withdrawn (memory.withdraw_feedback) so it is never filed,
-        and a filed one is updated to say no door qualifies now."""
+        rejected, a duplicate, snoozed or withdrawn, is left alone: never
+        reopened, so a hint the owner fixed in a way she cannot see (an NPC,
+        a distant sign, a book) is never filed again. With no door left, an
+        unfiled item is withdrawn (memory.withdraw_feedback: a status nothing
+        files or queues), and a filed one is updated to say no door
+        qualifies now."""
         memory = self._memory_store()
         region = lock_clarity.region_of(site)
         subject = feedback_producers.LOCK_GENERIC_PREFIX + region
@@ -3026,8 +3056,9 @@ class AtrinikClient:
                     continue
                 obtainable = index.obtainable(other)
                 if obtainable is None:
-                    # The planner job has not answered yet: judged when it does.
-                    self._lock_pending = (character, site.subject, day)
+                    # The planner jobs have not answered yet: judged when
+                    # they have (the region's latest meeting).
+                    self._lock_pending[region] = (character, site.subject, day)
                     return
                 if obtainable:
                     entries.append((other, days))
