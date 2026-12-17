@@ -13455,9 +13455,12 @@ class TempleFoodTask(BotTask):
 class MassIdentifyTask(BotTask):
     """Buy a smith's flat-price inventory identification service."""
 
-    def __init__(self, smith: str, cost: int, *, cash_reserve: int = 1_000):
+    def __init__(self, smith: str, cost: int, *, cash_reserve: int = 1_000,
+                 reason: str = ""):
         super().__init__(f"mass-identify:{smith}")
         self.smith = smith
+        # Why she came (FarmCircuitTask._identify_due_reason), for the record.
+        self.reason = str(reason or "")
         self.cost = max(0, int(cost))
         self.cash_reserve = max(0, int(cash_reserve))
         self._unknown_tags: set[int] = set()
@@ -13520,7 +13523,8 @@ class MassIdentifyTask(BotTask):
                 recorder(
                     "mass-identify",
                     f"smith={self.smith} cost={format_money(self.cost)} "
-                    f"items={len(self._unknown_tags)}")
+                    f"items={len(self._unknown_tags)}"
+                    + (f" reason={self.reason}" if self.reason else ""))
             return
         timeout = 60.0 if self._acknowledged_at else 10.0
         started = self._acknowledged_at or self._sent_at
