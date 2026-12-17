@@ -19943,6 +19943,67 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             MapEdge("/far", "/farm", far_width - 1, 0, 0, 0))
         return graph
 
+    def test_spare_empty_key_rings_are_sold_and_a_key_ring_is_no_key(self):
+        """Live on 2026-12-17 she carried ten empty key rings, all locked:
+        "key" in their names made each a key to lock, keep from every sale
+        and never store. A key ring is a container; the best empty one is
+        kept, the other empty ones sold, and real keys stay protected."""
+        from . import storage
+        from .tasks import JunkPolicy
+        client = type("Client", (), {})()
+        client.state = GameState(phase="playing", player_tag=7)
+        client.state.stats["level"] = 60
+        rings = [Item(200 + index, name=name, item_type=c.TYPE_CONTAINER,
+                      weight=0.05, quality=quality, flags=c.ITEM_LOCKED)
+                 for index, (name, quality) in enumerate((
+                     ("steel key ring", 85), ("diamant steel key ring", 89),
+                     ("forged meteoric steel key ring", 95), ("iron key ring", 80)))]
+        holding = Item(210, name="black iron key ring", item_type=c.TYPE_CONTAINER,
+                       weight=0.055, quality=83, flags=c.ITEM_LOCKED)
+        # Each guard on its own: a ring of holding not shown as magical, and
+        # a magical plain ring.
+        bag = Item(211, name="key ring of holding", item_type=c.TYPE_CONTAINER,
+                   weight=0.05, quality=70)
+        bag.extra["bag_factor"] = 0.55
+        magical = Item(214, name="key ring", item_type=c.TYPE_CONTAINER,
+                       weight=0.05, quality=99, flags=c.ITEM_MAGICAL)
+        unknown = Item(212, name="key ring", item_type=c.TYPE_CONTAINER, weight=0.05)
+        named = Item(222, name="sewer maze key", item_type=0,
+                     weight=0.01, quality=80)
+        key = Item(220, name="Incuna Western Gate Key", item_type=c.TYPE_KEY,
+                   weight=0.01, quality=80, flags=c.ITEM_LOCKED)
+        quest = Item(221, name="quest pouch", item_type=c.TYPE_CONTAINER,
+                     weight=0.05, quality=80)
+        for item in (*rings, holding, bag, magical, unknown, key, named, quest):
+            client.state.place_item(item, 7)
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        sold = circuit._sell_tags(client)
+        # The best identified empty ring stays; one heavier than an empty
+        # ring may hold a key and stays, as does a key ring of holding; an
+        # unidentified ring is never sold.
+        self.assertNotIn(unknown.tag, {item.tag for item in storage.spare_key_rings(
+            [*rings, unknown])})
+        self.assertEqual(sold & {item.tag for item in (*rings, holding, bag, magical,
+                                                       unknown)},
+                         {200, 201, 203})
+        self.assertEqual([item.tag for item in storage.spare_key_rings(
+            [holding, Item(213, name="iron key ring", item_type=c.TYPE_CONTAINER,
+                           weight=0.055, quality=80)])], [])
+        self.assertNotIn(key.tag, sold)
+        policy = InventoryPolicy()
+        self.assertFalse(policy.should_lock(rings[0]))
+        self.assertTrue(policy.should_lock(key))
+        self.assertTrue(policy.should_lock(quest))
+        # A key that is no KEY object is still a key by its name.
+        self.assertTrue(policy.should_lock(named))
+        junk = JunkPolicy(sell_tags=frozenset(sold))
+        self.assertTrue(junk.junk(rings[0]))
+        self.assertFalse(junk.junk(rings[2]))
+        self.assertFalse(JunkPolicy(sell_tags=frozenset({key.tag})).junk(key))
+        # Never stored: the kept ring is carried, the spares go to a sale.
+        stored = {item.tag for item in circuit._find_storable(client, False)}
+        self.assertFalse(stored & {item.tag for item in rings})
+
     def test_savebed_walk_measures_from_real_tile_seam_arrivals(self):
         from .navigation import savebed_walk
 
