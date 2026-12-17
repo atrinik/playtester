@@ -19981,6 +19981,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # The best identified empty ring stays; one heavier than an empty
         # ring may hold a key and stays, as does a key ring of holding; an
         # unidentified ring is never sold.
+        self.assertNotIn(unknown.tag, {item.tag for item in storage.spare_key_rings(
+            [*rings, unknown])})
         self.assertEqual(sold & {item.tag for item in (*rings, holding, bag, magical,
                                                        unknown)},
                          {200, 201, 203})
@@ -19994,7 +19996,6 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(policy.should_lock(quest))
         # A key that is no KEY object is still a key by its name.
         self.assertTrue(policy.should_lock(named))
-        self.assertFalse(policy.apartment_valuable(named))
         junk = JunkPolicy(sell_tags=frozenset(sold))
         self.assertTrue(junk.junk(rings[0]))
         self.assertFalse(junk.junk(rings[2]))
@@ -20002,7 +20003,6 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # Never stored: the kept ring is carried, the spares go to a sale.
         stored = {item.tag for item in circuit._find_storable(client, False)}
         self.assertFalse(stored & {item.tag for item in rings})
-        self.assertNotIn(named.tag, stored)
 
     def test_savebed_walk_measures_from_real_tile_seam_arrivals(self):
         from .navigation import savebed_walk

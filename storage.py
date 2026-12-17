@@ -127,24 +127,20 @@ def spare_key_rings(items: Iterable[Item]) -> list[Item]:
     names had kept each one from every sale and store. Only plain rings at
     an empty ring's weight (EMPTY_KEY_RING_WEIGHT) go: one that may hold a
     key, a magical one and a key ring of holding (a bag, best_bag) never
-    do, as the duplicate-container rule keeps them. Of the empty ones the
-    best identified quality stays.
+    do, as the duplicate-container rule keeps them, and nor does an
+    unidentified one, whose magic the client does not show yet. Of the
+    empty ones the best quality stays.
     """
     rings = [item for item in items if key_ring(item) and
              bag_factor(item) is None and
              not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID | c.ITEM_MAGICAL)]
-    empty = [item for item in rings
-             if float(item.weight or 0) <= EMPTY_KEY_RING_WEIGHT + 1e-6]
-    if len(empty) < 2:
-        return []
     from .tasks import InventoryPolicy
     policy = InventoryPolicy()
-
-    def known_quality(item: Item) -> int:
-        # The protocol sends 255 for an unidentified item: that ranks last.
-        return int(item.quality or 0) if policy.identified(item) else -1
-
-    empty.sort(key=lambda item: (-known_quality(item), item.tag))
+    empty = [item for item in rings if policy.identified(item) and
+             float(item.weight or 0) <= EMPTY_KEY_RING_WEIGHT + 1e-6]
+    if len(empty) < 2:
+        return []
+    empty.sort(key=lambda item: (-int(item.quality or 0), item.tag))
     return empty[1:]
 
 
