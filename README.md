@@ -1385,7 +1385,10 @@ spot choice's own rule, `farm_verdict_passes`, so a warned spot, or an
 unrated one once ratings are known, is only a fallback), or a smaller likely
 yield. Live, on 2026-12-06, underground_city_0_0 yielded 0.30M XP/h against
 a 1.45M rating for hours. The 40%, 30 minutes, three hours and 24 hours are
-tunable defaults (`FarmCircuitTask.UNDERPERFORMING_*`).
+tunable defaults (`FarmCircuitTask.UNDERPERFORMING_*`). The same
+observations also build each spot's measured yield per level band, which
+orders the xp ranking once a spot holds an hour of it (COMBAT.md,
+"Measured farm yield").
 
 Explicitly configured circuits keep the old behaviour: a death or emergency
 recall there quarantines the spot.
