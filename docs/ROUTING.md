@@ -320,7 +320,9 @@ G9.
     (modelled on Greyton's lower west seam) she now lands one row from the
     guarded crossing, not two. `local_path` never ends a walk on a walk-on
     exit clamped from a crossing square, only on one that is itself the
-    goal. `_step_to_open_boundary` steps diagonally off the
+    goal; `_step_along_boundary` passes it the crossing itself for that
+    reason (one seam has such an exit: `world_3_66_-2`'s east edge at
+    (24,12)). `_step_to_open_boundary` steps diagonally off the
     border when the straight arrival on the neighbour is a wall or
     occupied (`_seam_step`), and `_bump_boundary_door` opens a door on the
     arrival square from a diagonal departure too.

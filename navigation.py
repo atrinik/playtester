@@ -5155,16 +5155,15 @@ class NavigateTask(BotTask):
         outside_y = world_y < 0 or world_y >= node.height
         if outside_x and outside_y:
             return False
-        target = (
-            max(0, min(node.width - 1, world_x)),
-            max(0, min(node.height - 1, world_y)),
-        )
         start = (m.world_x, m.world_y)
         if not (start[0] in (0, node.width - 1) or
                 start[1] in (0, node.height - 1)):
             return False
+        # The crossing itself, not its clamped border square: local_path
+        # then departs from a square beside it and never ends the walk on
+        # a walk-on exit clamped from the crossing.
         path = self.graph.local_path(
-            m.path, start, target,
+            m.path, start, (world_x, world_y),
             allow_locked=self._allow_locked(client),
             excluded=self._movement_blockers(client))
         if len(path) < 2:

@@ -21460,6 +21460,19 @@ class NavigationTests(unittest.TestCase):
         # Nor does a walk end on it: it ends beside it, on (5,0).
         self.assertEqual(graph.local_path("/w_0_0", (5, 0), (6, 1)), [(5, 0)])
 
+    def test_a_walk_along_the_border_never_steps_onto_a_clamped_exit(self):
+        # world_3_66_-2's east seam: the border square of crossing (2,5) is
+        # a walk-on exit. Walking to the crossing along the border, she
+        # steps across diagonally beside it, never onto the exit.
+        graph, client = self._diagonal_south_seam(set())
+        graph.nodes["/start"].automatic_exits = {(2, 4)}
+        client.state.map.world_x, client.state.map.world_y = 3, 4
+        task = NavigateTask(graph, "/goal")
+        task._last_action = 0
+        self.assertTrue(asyncio.run(task._click_path(client, 2, 5)))
+        self.assertEqual(client.moves, [6])
+        self.assertEqual(task._issued_click, ("/start", 2, 5))
+
     def test_planned_path_ends_where_she_walks_to_cross(self):
         from . import route_events
         graph = self._diagonal_seam_graph()
