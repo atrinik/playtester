@@ -483,8 +483,13 @@ shows an error without breaking `/api/state`.
   running farm's, walk's or idle safety policy), HP and SP, the SP she
   keeps for three heals and her spell ledger, the farm's and the walk's
   cone state (casts, futile casts and targets, the split reason), the
-  hostiles in view rated as she rates them (dangerous: an authored level
-  four or more above hers; outclassed; out of league; else in reach), her
+  hostiles her walk weighs (set-aside actors, objects across a seam,
+  peaceful kinds and a farm's unreachable targets left out, as her walk
+  leaves them out), rated in her order: dangerous (an authored level four
+  or more above hers), out of league, outclassed (a pack within four
+  tiles is not, unless her cone cannot hurt any of it), else in reach.
+  Other players are counted, never named or rated. The cone test is read
+  without her writes, so it skips her melee-fallback check. Then her
   last offensive casts, and the ledger's last casts, splits and flights
   (`farm-pack-cast`, `navigation-pack-split`, `navigation-cornered-cast`,
   `emergency-recall` and others).

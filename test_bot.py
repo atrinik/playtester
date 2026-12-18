@@ -61156,6 +61156,78 @@ class InternalsTests(unittest.TestCase):
         internals.combat(self.client, self.engine, self.graph)
         self.assertIn("old", self.client.out_of_league_kinds)
 
+    def test_threats_are_the_hostiles_her_walk_weighs(self):
+        # Her walk drops peaceful kinds, set-aside actors and objects across
+        # a seam off this map before it rates anything; other players are
+        # counted, unnamed, never rated as monsters.
+        from . import internals
+        from .model import Tile
+        from .navigation import MapNode, _ArriveTask
+        from .observations import WHITE
+        state = self.client.state
+        state.map.path, state.map.world_x, state.map.world_y = "/m", 4, 4
+        self.graph.nodes["/m"] = MapNode("/m", width=10, height=10,
+                                         peaceful_identities={"deer"})
+        self.graph.peaceful_monster_identities = {"rabbit"}
+        self.engine.task = NavigateThenTask(self.graph, "/m", _ArriveTask())
+        placed = {"kobold": ((9, 9), 7), "deer": ((9, 10), 8), "rabbit": ((10, 9), 9),
+                  "set aside": ((7, 7), 10), "far kobold": ((0, 8), 11),
+                  "Zoey": ((8, 9), 12)}
+        for name, ((x, y), tag) in placed.items():
+            obj = MapObject(5, 1, 0, 0, name=name, target_id=tag)
+            if name == "Zoey":
+                obj.name_color = WHITE
+            state.map.tiles[(x, y)] = Tile(objects={5: obj})
+        state.map.ignored_targets[10] = time.monotonic() + 60
+        combat = internals.combat(self.client, self.engine, self.graph)
+        self.assertEqual([t["name"] for t in combat["threats"]], ["kobold"])
+        self.assertEqual(combat["players_in_view"], 1)
+        self.assertNotIn("Zoey", json.dumps(combat))
+        # Reading never prunes her set-aside actors.
+        state.map.ignored_targets[13] = time.monotonic() - 1
+        internals.combat(self.client, self.engine, self.graph)
+        self.assertIn(13, state.map.ignored_targets)
+        # A farm walk's pack her spell cannot hurt stays outclassed, as
+        # her walk passes it (futile).
+        state.stats.update(level=30)
+        state.map.tiles.clear()
+        self.graph.map_monster_levels["/m"] = {"kobold": 5}
+        for index in range(3):
+            state.map.tiles[(8 + index, 9)] = Tile(objects={5: MapObject(
+                5, 1, 0, 0, name="kobold", target_id=20 + index)})
+        ratings = lambda: {t["rating"] for t in
+                           internals.combat(self.client, self.engine, self.graph)["threats"]}
+        self.assertEqual(ratings(), {"in reach"})
+        with patch.object(internals, "_futile", return_value=lambda obj: True):
+            self.assertEqual(ratings(), {"outclassed"})
+
+    def test_the_futile_test_reads_her_cone_marks_without_writing(self):
+        from . import internals
+        task = FarmTask()
+        self.assertIsNone(internals._futile(self.client, task))
+        task.fielded_caster, task.combat_skill, task.combat_spell = True, "wizardry", "firestorm"
+        obj = MapObject(5, 1, 0, 0, name="kobold", target_id=5)
+        with patch.object(FarmTask, "training_active", return_value=True), \
+                patch.object(internals, "cone_spell", return_value=True), \
+                patch.object(internals, "authored_cone_immunities",
+                             return_value={"lava golem": frozenset({"fire"})}):
+            futile = internals._futile(self.client, task)
+            self.assertFalse(futile(obj))
+            task._cone_futile_ids[5] = time.monotonic() + 60
+            self.assertTrue(futile(obj))
+            task._cone_futile_ids.clear()
+            self.assertTrue(futile(MapObject(5, 1, 0, 0, name="lava golem", target_id=6)))
+            line = task._line_key(self.client, 5, (8, 8))
+            task._futile_lines.add(line)
+            task._futile_line_at[line] = time.monotonic() - task.FUTILE_LINE_SECONDS - 1
+            self.assertFalse(futile(obj))
+            self.assertIn(line, task._futile_lines)   # not pruned
+            task._futile_line_at[line] = time.monotonic()
+            self.assertTrue(futile(obj))
+            task._caster_dry = True
+            self.assertIsNone(internals._futile(self.client, task))
+        self.assertTrue(task._caster_dry)
+
     def test_learning_lists_voyage_refusals_and_xp_strikes_without_lifting_them(self):
         from . import internals
         now = time.time()

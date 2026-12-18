@@ -25,7 +25,11 @@ from .alerts import LOOP_STALL_ACTION, stall_source
 from .client import map_object_visual_name
 from .navigation import (FarmCircuitTask, NavigateTask, NavigateThenTask,
                          RecoveryTask, WorldGraph, effective_farm_objective)
-from .tasks import POTION_FIRST_HEALTH, BotTask, FarmTask, TaskStatus
+from .observations import is_player, plain
+from .targeting import UNRESPONSIVE_TARGET_SECONDS
+from .tasks import (POTION_FIRST_HEALTH, BotTask, FarmTask, TaskStatus,
+                    authored_cone_immunities, cone_element, cone_spell,
+                    map_object_semantic, recent_hostile_contact)
 
 log = logging.getLogger(__name__)
 
@@ -286,23 +290,131 @@ def _cone(task: FarmTask | None) -> dict[str, Any] | None:
     }
 
 
-def _threats(client: Any, graph: Any, farm: FarmTask | None) -> list[dict[str, Any]]:
-    """The hostiles in view, nearest first, rated as her walk and farm
-    rate them: dangerous (an authored level DANGER_LEVEL_GAP or more
-    above hers), outclassed (NavigateThenTask.outclassed_in) or out of
-    league (a kind that out-healed her), else in reach."""
+def _set_aside(state: Any, target_id: int) -> bool:
+    """targeting.target_set_aside without its pruning: an actor set aside
+    as unselectable, unless the server has it selected or acknowledged it
+    since."""
+    ignored = getattr(state.map, "ignored_targets", None) or {}
+    expiry = float(ignored.get(target_id, 0.0) or 0.0)
+    if expiry <= time.monotonic():
+        return False
+    acked, acked_at = getattr(state, "target_ack", (0, 0.0))
+    return not (getattr(state, "target_id", 0) == target_id or
+                (acked == target_id and acked_at >= expiry - UNRESPONSIVE_TARGET_SECONDS))
+
+
+def _hostiles(client: Any, graph: Any, walk: Any) -> tuple[list, int]:
+    """The hostiles her walk would weigh (NavigateThenTask's tick, which
+    builds its threats the same way) as (distance, view x, view y,
+    object), and how many other players are in view. Read-only copies of
+    its tests: set-aside actors, a farm's targets it found unreachable
+    (unless she is being hit), a farm map's off-map squares, objects
+    across a seam off this map (unless she is being hit), peaceful kinds
+    (this map's and the world's: on a farm walk only off the farm map, or
+    unrequested there), and the farm map's peaceful kinds seen across a
+    seam. Other players are never rated as monsters: counted, unnamed."""
     state = client.state
     m = state.map
     cx, cy = m.width // 2, m.height // 2
-    # Rated against every hostile in view (a pack counts whole), listed
-    # nearest THREATS.
-    every = sorted(((max(abs(x - cx), abs(y - cy)), x, y, obj)
-                    for x, y, obj in m.targets(friendly=False)),
-                   key=lambda threat: threat[0])
+    nodes = getattr(graph, "nodes", {}) or {}
+    node = nodes.get(m.path)
+    navigation = getattr(walk, "navigation", None)
+    destination = str(getattr(navigation, "destination", "") or "")
+    destination_node = nodes.get(destination)
+    global_peaceful = getattr(graph, "peaceful_monster_identities", set()) or set()
+    task = getattr(walk, "task", None)
+    farming = isinstance(task, FarmTask)
+    contact = recent_hostile_contact(client)
+    own = plain(state.player_name)
+    content = getattr(client, "authored_content", None)
+    monotonic = time.monotonic()
+    unreachable = (getattr(task, "_unreachable_targets", None) or {}) if farming else {}
+    threats, players = [], 0
+    for x, y, obj in m.targets(friendly=False):
+        if is_player(obj, own, content):
+            players += 1
+            continue
+        if _set_aside(state, obj.target_id):
+            continue
+        if (farming and float(unreachable.get(obj.target_id, 0.0) or 0.0) > monotonic
+                and not contact):
+            continue
+        if farming and m.path == destination and not task.within_farm_map(client, x, y):
+            continue
+        visual = map_object_visual_name(client, obj)
+        identities = [identity for identity in (WorldGraph._semantic_name(obj.name),
+                                                WorldGraph._semantic_name(visual))
+                      if identity]
+        world_x, world_y = m.world_x + x - cx, m.world_y + y - cy
+        if (node is not None and not (0 <= world_x < node.width and
+                                      0 <= world_y < node.height) and not contact):
+            continue
+        peaceful = ((node is not None and any(identity in node.peaceful_identities
+                                              for identity in identities)) or
+                    any(identity in global_peaceful for identity in identities))
+        destination_peaceful = (destination_node is not None and any(
+            identity in destination_node.peaceful_identities for identity in identities))
+        if peaceful and farming and (m.path != destination or
+                                     task.ignore_unrequested_peaceful(client, obj, node)):
+            continue
+        if (destination_peaceful and farming and m.path != destination and not contact):
+            continue
+        if peaceful and not farming:
+            continue
+        threats.append((max(abs(x - cx), abs(y - cy)), x, y, obj))
+    threats.sort(key=lambda threat: threat[0])
+    return threats, players
+
+
+def _futile(client: Any, task: Any) -> Callable[[Any], bool] | None:
+    """FarmTask.spell_cannot_hurt without its writes, for a farm walk (as
+    NavigateThenTask._outclassed_ids passes it): she fights with a cone she
+    can cast (a fielded Wizardry caster in training, not out of mana) and
+    the content makes the creature immune to its element, her casts at it
+    did nothing, or casts along its line did nothing within
+    FUTILE_LINE_SECONDS. Her spell_only_training also sets her
+    out-of-mana latch and checks a melee fallback; the latch is read here,
+    the fallback is not."""
+    if not isinstance(task, FarmTask) or not task.fielded_caster:
+        return None
+    if (getattr(task, "_caster_dry", False) or "wizardry" not in task.combat_skill
+            or not task.training_active(client) or not cone_spell(task.combat_spell_item(client))):
+        return None
+    element = cone_element(task.combat_spell)
+    m = client.state.map
+    origin = (m.width // 2, m.height // 2)
+
+    def futile(obj: Any) -> bool:
+        now = time.monotonic()
+        if float((task._cone_futile_ids or {}).get(obj.target_id, 0.0) or 0.0) > now:
+            return True
+        immunities = authored_cone_immunities() if element else {}
+        if element and any(element in immunities.get(label.casefold().strip(), ())
+                           for label in (obj.name, map_object_visual_name(client, obj),
+                                         map_object_semantic(client, obj)) if label):
+            return True
+        line = task._line_key(client, obj.target_id, origin)
+        return (line in task._futile_lines and
+                now - float(task._futile_line_at.get(line, now)) < task.FUTILE_LINE_SECONDS)
+    return futile
+
+
+def _threats(client: Any, graph: Any, farm: FarmTask | None,
+             walk: Any = None) -> tuple[list[dict[str, Any]], int]:
+    """The hostiles her walk weighs (_hostiles), nearest THREATS first,
+    rated as she rates them: dangerous (an authored level
+    DANGER_LEVEL_GAP or more above hers, the walk's avoid line), out of
+    league (a kind that out-healed her), outclassed
+    (NavigateThenTask.outclassed_in over all of them, with a farm walk's
+    futile test), else in reach; and how many other players are in view."""
+    state = client.state
+    m = state.map
+    every, players = _hostiles(client, graph, walk)
     seen = every[:THREATS]
     level = int(state.stats.get("level", 0) or 0)
     resolver = getattr(graph, "monster_level", None)
-    outclassed = (NavigateThenTask.outclassed_in(client, every, graph=graph)
+    outclassed = (NavigateThenTask.outclassed_in(
+        client, every, graph=graph, futile=_futile(client, getattr(walk, "task", None)))
                   if graph is not None else set())
     league = {FarmTask._kind_key(kind) for kind, until in
               list((getattr(client, "out_of_league_kinds", None) or {}).items())
@@ -321,7 +433,7 @@ def _threats(client: Any, graph: Any, farm: FarmTask | None) -> list[dict[str, A
                      "rating": rating,
                      "target": obj.target_id in (state.target_id,
                                                  engaged[0] if engaged else None)})
-    return rows
+    return rows, players
 
 
 def combat(client: Any, engine: Any, graph: Any) -> dict[str, Any]:
@@ -344,6 +456,7 @@ def combat(client: Any, engine: Any, graph: Any) -> dict[str, Any]:
     casts = list(getattr(client, "offensive_casts", None) or ())[-RECENT_CASTS:]
     # ((), "") until a split is noted (NavigateThenTask): no split then.
     split = getattr(walk, "_cone_split_noted", None) if walk is not None else None
+    threats, players = _threats(client, graph, farm, walk)
     return {
         "lines": ({"heal_below": round(float(safety.heal_below), 3),
                    "flee_below": round(float(safety.flee_below), 3),
@@ -360,7 +473,7 @@ def combat(client: Any, engine: Any, graph: Any) -> dict[str, Any]:
                        "split": ({"targets": len(split[0]), "reason": str(split[1])}
                                  if split and split[0] else None),
                        "helper": _cone(helper)} if walk is not None else None),
-        "threats": _threats(client, graph, farm),
+        "threats": threats, "players_in_view": players,
         "casts": [{"time": float(at), "spell": str(spell)} for at, spell in reversed(casts)],
         "decisions": _decisions(client, COMBAT_ACTIONS),
     }

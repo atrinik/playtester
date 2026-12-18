@@ -1045,6 +1045,7 @@ function internalsCombat(k) {
   const flagClass = { dangerous: "bad", "out of league": "bad", outclassed: "good", "in reach": "warn" };
   for (const t of k.threats) rows.push(internalsRow(`${t.name}${t.target ? " (target)" : ""}`, t.rating, flagClass[t.rating] || "", `${t.distance} tile${t.distance === 1 ? "" : "s"} · level ${t.level ?? "unknown"}`));
   if (!k.threats.length) rows.push(node("span", "muted", "No hostile in view."));
+  if (k.players_in_view) rows.push(node("small", "muted", `${k.players_in_view} other player${k.players_in_view === 1 ? "" : "s"} in view (never rated or named)`));
   if (k.casts.length) rows.push(node("small", "muted", `Last casts: ${k.casts.map(c => `${c.spell} ${agoText(c.time)}`).join(", ")}`));
   rows.push(node("h3", "", "Casts, splits and flights"), ...decisionRows(k.decisions, "No cast, split or flight in the ledger yet."));
   return rows;
