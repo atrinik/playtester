@@ -342,6 +342,7 @@ def combat(client: Any, engine: Any, graph: Any) -> dict[str, Any]:
     reserve = budget_task.healing_mana_reserve(client) if budget_task is not None else 0
     spell_budget = getattr(budget_task, "_spell_budget_sp", None) if budget_task else None
     casts = list(getattr(client, "offensive_casts", None) or ())[-RECENT_CASTS:]
+    # ((), "") until a split is noted (NavigateThenTask): no split then.
     split = getattr(walk, "_cone_split_noted", None) if walk is not None else None
     return {
         "lines": ({"heal_below": round(float(safety.heal_below), 3),
@@ -357,7 +358,7 @@ def combat(client: Any, engine: Any, graph: Any) -> dict[str, Any]:
         "farm_cone": _cone(farm),
         "walk_cone": ({"holding": bool(getattr(walk, "_cone_holding", False)),
                        "split": ({"targets": len(split[0]), "reason": str(split[1])}
-                                 if split else None),
+                                 if split and split[0] else None),
                        "helper": _cone(helper)} if walk is not None else None),
         "threats": _threats(client, graph, farm),
         "casts": [{"time": float(at), "spell": str(spell)} for at, spell in reversed(casts)],

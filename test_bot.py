@@ -61114,6 +61114,12 @@ class InternalsTests(unittest.TestCase):
         combat = internals.combat(self.client, self.engine, self.graph)
         self.assertEqual(combat["lines"]["source"], "walk")
         self.assertIsNone(combat["farm_cone"])
+        # A walk that noted no split shows none (its default is ((), "")).
+        self.assertEqual(home._cone_split_noted, ((), ""))
+        self.assertIsNone(combat["walk_cone"]["split"])
+        home._cone_split_noted = ((7, 8), "low-sp")
+        self.assertEqual(internals.combat(self.client, self.engine, self.graph)
+                         ["walk_cone"]["split"], {"targets": 2, "reason": "low-sp"})
         # A service of its holder runs in place of the walk's.
         recovery._home_walk = None
         resupply = recovery.services._resupply = NavigateTask(self.graph, "/shop")
