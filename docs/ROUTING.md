@@ -664,8 +664,13 @@ starvations.
   `event-loop-stall` ("2.3s late in autoplay:level-115 > adaptive-farming
   (safety)": the engine's task, its child and the client's action context
   as the loop resumes, usually the tick that stalled), and the dashboard
-  raises the `loop-stall` warning, with the count, for 15 minutes. A
-  suspended process reads as a stall too.
+  raises the `loop-stall` warning for 15 minutes. It groups that window's
+  stalls by source (`alerts.stall_source`: a short label such as "route
+  checks" from the innermost project frames of the stack, else
+  file:function), "Event loop stalls: 21 route checks, 2 lore books, 2
+  other (last 1.1 s late)", and keeps the last stall's whole record as its
+  detail (the tooltip, and the toast a click opens). A suspended process
+  reads as a stall too.
 
 - **A stall names its code (2026-12-06).** The task name was all a stall
   said. Live on v1.123.0 to v1.126.0 she stalled 1.5 to 2.2 s about once an

@@ -332,6 +332,19 @@ class DashboardState:
         return None
 
     def key_hunts(self) -> list[dict[str, Any]]:
+        """_key_hunts, or [] when a record it cannot read breaks it: the
+        panel never breaks /api/state's slow poll. Each new error is
+        logged once."""
+        try:
+            return self._key_hunts()
+        except Exception as error:   # never let the panel break /api/state
+            text = f"{type(error).__name__}: {error}"
+            if getattr(self, "_key_hunts_error", None) != text:
+                self._key_hunts_error = text
+                log.warning("key hunts unavailable: %s", text)
+            return []
+
+    def _key_hunts(self) -> list[dict[str, Any]]:
         """Each dungeon key she hunted (key_hunt_verdict, KeyHuntTask) and
         still lacks: its carrier, the last attempt and how it ended, and
         when the back-off lets her try again (key_hunt_retry_at). Read from
@@ -344,6 +357,9 @@ class DashboardState:
             return []
         hunts: dict[str, dict[str, Any]] = {}
         fallbacks = []
+        # Every hunt's start: hunts run one at a time, so the next start of
+        # any lock ends the window of one that never recorded its end.
+        starts: list[float] = []
         for record in self.client.decision_history:
             if not isinstance(record, dict):
                 continue
@@ -359,6 +375,7 @@ class DashboardState:
             hunt = hunts.setdefault(fields["lock"], self._key_hunt_row(fields["lock"]))
             hunt.update(carrier=fields["carrier"], map=fields["map"])
             if action == "key-hunt-start":
+                starts.append(float(record.get("time", 0.0) or 0.0))
                 hunt["attempts"] += 1
                 hunt.update(level=int(fields["level"]), x=int(fields["x"]),
                             y=int(fields["y"]), started_at=float(record.get("time", 0.0) or 0.0),
@@ -384,15 +401,26 @@ class DashboardState:
                                         round(max(0.0, running.clock() - arrived))),
                         max_seconds=running.MAX_SECONDS,
                         total_seconds=running.TOTAL_SECONDS)
-        # The careful-clear retry of a hunt's walk names only its map.
+        # The careful-clear retry of a hunt's walk names only its map: it
+        # belongs to the hunt on that map whose window holds it, from its
+        # start to its end or, without one (interrupted, or under way), to
+        # the next hunt's start.
+        starts.sort()
+        windows = []
+        for hunt in hunts.values():
+            started = hunt.get("started_at")
+            if started is None:
+                continue
+            following = next((at for at in starts if at > started), None)
+            ends = [at for at in (hunt.get("ended_at"), following) if at is not None]
+            windows.append((hunt, float(started), min(ends) if ends else None))
         for record in fallbacks:
             destination = str(record.get("detail", "")).split(" ", 1)[0].removeprefix(
                 "destination=")
             at = float(record.get("time", 0.0) or 0.0)
-            for hunt in hunts.values():
-                if (hunt.get("map") == destination and
-                        float(hunt.get("started_at") or 0.0) <= at and
-                        (hunt.get("ended_at") is None or at <= hunt["ended_at"])):
+            for hunt, started, ended in windows:
+                if (hunt.get("map") == destination and started <= at and
+                        (ended is None or at <= ended)):
                     hunt["fallback_at"] = at
         carriers = getattr(self.graph, "key_carriers", None) or {}
         now = time.time()

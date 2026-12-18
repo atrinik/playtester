@@ -66,12 +66,19 @@ STALL_SOURCES = (
     ("web_server.py", "", "dashboard"),
 )
 _STALL_LAG = re.compile(r"^(\d+(?:\.\d+)?)s late")
-_STALL_STACK = re.compile(r"blocked in (.+?)(?: \(\d+/\d+ samples\)|$)")
+# The stack is the record's last cause (LoopWatchdog.observe); a record cut
+# at its DETAIL_LIMIT has no samples suffix and perhaps half a last frame.
+_STALL_STACK = re.compile(r"; blocked in (.+?)( \(\d+/\d+ samples\))?$")
 _STALL_FRAME = re.compile(r"^(\S+?):\d+ (\S+)$")
 # Her own modules: a stack's other frames (the standard library's, a
 # lambda's "<string>") are what her code called, not who called it.
 _PROJECT_FILES = frozenset(path.name for path in Path(__file__).parent.glob("*.py")
                            if path.name != "__init__.py")
+# Only file names are sampled, and asyncio's tasks.py, constants.py or
+# http's client.py share hers: a fallback label skips their frames, which
+# look like these (a dunder or name-mangled method, the loop's own).
+_LOOP_FUNCTIONS = frozenset(("_run_once", "_run", "run_forever", "run_until_complete",
+                             "_step", "_wakeup"))
 
 
 
@@ -144,13 +151,17 @@ def stall_source(detail: str) -> str:
     """A short label for what held the loop in one event-loop-stall
     record: the STALL_SOURCES label of its innermost project frames, else
     the innermost project frame as "file:function" (any frame without
-    one), else "gc" for a stall with only collection time, else
-    "unsampled"."""
+    one; a dunder or event-loop function, _LOOP_FUNCTIONS, only when no
+    other frame is left), else "gc" for a stall with only collection
+    time, else "unsampled"."""
     detail = str(detail or "")
     stack = _STALL_STACK.search(detail)
+    parts = [part.strip() for part in stack.group(1).split(" < ")] if stack else []
+    if stack and not stack.group(2):
+        parts = parts[:-1]   # cut at the record's limit: perhaps half a name
     frames = []
-    for part in (stack.group(1).split(" < ") if stack else ()):
-        match = _STALL_FRAME.match(part.strip())
+    for part in parts:
+        match = _STALL_FRAME.match(part)
         if match is not None:
             frames.append((match.group(1), match.group(2)))
     own = [frame for frame in frames if frame[0] in _PROJECT_FILES]
@@ -158,8 +169,13 @@ def stall_source(detail: str) -> str:
         if any(name == file and function.startswith(prefix)
                for name, function in own[:STALL_SOURCE_FRAMES]):
             return label
-    if own or frames:
-        return "{}:{}".format(*(own or frames)[0])
+    def named(found):
+        return [frame for frame in found
+                if not frame[1].startswith("__") and frame[1] not in _LOOP_FUNCTIONS]
+
+    fallback = named(own) or named(frames) or frames
+    if fallback:
+        return "{}:{}".format(*fallback[0])
     return "gc" if "; gc " in detail else "unsampled"
 
 
