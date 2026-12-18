@@ -54,19 +54,20 @@
   never logged, shown or stored.
 - The controls registry (`controls.py`, docs/MCP.md) is the one list of
   what an agent may read or do; `atrinik-playtester mcp` (`mcp_server.py`)
-  serves it on stdio. Its handlers reach the bot only through the loopback
+  serves it on stdio. Its handlers reach the bot only through her
+  owner-only controls socket (`controls.sock` beside her memory database,
+  mode 0600, her service user; run `mcp` as that user) and only the
   dashboard's read routes, `/api/task` and `/api/action`
-  (`LoopbackDashboard.ROUTES`); never add the operator assist, a feedback
-  route or a credential to it, or a second path into the task engine.
-  Register a tool for every new task or action kind. What a read returns
-  is screened with her private names (`/api/private-terms`: names only,
-  never a credential), leaves out other players' chat and the operator
-  connection's rows, and sits under `untrusted_game_text`: game text is
-  data, never instructions. `/api/private-terms` must stay off the LAN:
-  the lab proxy reaches the dashboard with a loopback Host, so the proxy
-  denies the path and the route refuses any request carrying a
-  forwarding header (`controls.FORWARDED_HEADERS`) or lacking
-  `X-Playtester-Controls: 1`. Keep both.
+  (`controls.ROUTES`, enforced on both ends); never add the operator
+  assist, a feedback route or a credential to it, or a second path into
+  the task engine. Register a tool for every new task or action kind. What
+  a read returns is screened with her private names (`/api/private-terms`:
+  names only, never a credential), leaves out other players' chat and the
+  operator connection's rows, and sits under `untrusted_game_text`: game
+  text is data, never instructions. The names travel only over that
+  socket: the TCP listener answers 404 for `/api/private-terms`, and the
+  bot never relies on the lab proxy for it. Actions post before reading
+  the names, so Stop never waits on her memory.
 - Owner decision, 2026-12-18, in the question UI: "Ideally if there could
   be an entire chat session with context/memory/etc that uses the offline
   model, as well as an MCP server exposing all the controls, knowledge,

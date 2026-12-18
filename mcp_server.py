@@ -1,8 +1,9 @@
 """``atrinik-playtester mcp``: the controls registry as an MCP server on stdio.
 
-A Claude session runs ``ssh USER@HOST atrinik-playtester mcp``; SSH is the
-authentication and this process opens no listener. It reaches the running
-bot only through its loopback dashboard (``controls.LoopbackDashboard``).
+A Claude session runs it over SSH as the bot's service user (docs/MCP.md);
+SSH and sudo are the authentication and this process opens no listener.
+It reaches the running bot only through the bot's owner-only controls
+socket (``controls.LoopbackDashboard``).
 
 The protocol is the small subset a tools-only server needs, by hand (no
 new dependency; docs/MCP.md): newline-delimited JSON-RPC 2.0 with
@@ -203,9 +204,9 @@ def _calls_an_action(message: Any) -> bool:
         return False
 
 
-def main(host: str, port: int, timeout: float) -> int:
+def main(socket_path, timeout: float) -> int:
     try:
-        backend = controls.LoopbackDashboard(host, port, timeout)
+        backend = controls.LoopbackDashboard(socket_path=socket_path, timeout=timeout)
     except ValueError as error:
         print(f"ERROR {error}", file=sys.stderr)
         return 2

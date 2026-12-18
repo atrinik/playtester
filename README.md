@@ -216,9 +216,10 @@ build; a tree without Git metadata reports an unknown build.
 ## MCP server
 
 `atrinik-playtester mcp` serves the running bot's controls to an MCP
-client on stdio, for example over `ssh USER@HOST atrinik-playtester mcp`.
-It reaches the bot only through its loopback dashboard routes and opens no
-listener. The tools, their risk flags and an example `.mcp.json` entry are
+client on stdio, run over SSH as the bot's service user (`sudo -u
+playtester` on the lab host). It reaches the bot only through its
+owner-only controls socket (`controls.sock` beside the memory database,
+mode 0600) and opens no listener. The tools, their risk flags and an example `.mcp.json` entry are
 in [docs/MCP.md](docs/MCP.md).
 
 ## Prometheus metrics

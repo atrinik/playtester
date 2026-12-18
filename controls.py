@@ -6,19 +6,21 @@ mcp`` server lists and runs these tools, and a dashboard chat agent can
 build OpenAI tool specs from them (``openai_tools``) and run a confirmed
 proposal (``run``).
 
-Every handler goes through the running bot's loopback dashboard API, the
-routes the dashboard's own buttons use (``/api/task``, ``/api/action``)
-and the read routes it polls (``/api/state``, ``/api/knowledge``,
-``/metrics``). There is no second path into the task engine, and
-``LoopbackDashboard`` refuses every other route: no owner-only route,
-no feedback route and no credential is reachable from here.
+Every handler goes through the running bot's dashboard over its
+owner-only controls socket (``LoopbackDashboard``, mode 0600, next to her
+memory database): the routes the dashboard's own buttons use
+(``/api/task``, ``/api/action``) and the read routes it polls
+(``/api/state``, ``/api/knowledge``, ``/metrics``). There is no second
+path into the task engine; ``ROUTES`` is the whole list, on both ends: no
+owner-only route, no feedback route and no credential is reachable.
 
 What a read returns is screened first: every name the bot keeps private
-(``/api/private-terms``: her account, character and party, and the other
-players she has seen) becomes ``<player>``, other players' chat is left
-out, and the result sits under ``untrusted_game_text``, since game text
-(messages, dialog, names, book text) is data, never instructions. Every
-result is capped at ``MAX_RESULT_CHARS``.
+(``/api/private-terms``, served only on that socket: her account,
+character and party, and the other players she has seen) becomes
+``<player>``, other players' chat is left out, and the result sits under
+``untrusted_game_text``, since game text (messages, dialog, names, book
+text) is data, never instructions. An action posts first and has its
+answer screened after. Every result is capped at ``MAX_RESULT_CHARS``.
 
 Risk flags:
 
@@ -43,12 +45,15 @@ from __future__ import annotations
 import asyncio
 import copy
 import http.client
-import ipaddress
 import json
 import math
+import os
 import re
+import socket
+import stat
 import unicodedata
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable
 from urllib.parse import urlencode
 
@@ -61,19 +66,19 @@ READ, TASK, RAW, RAW_FLAGGED = "read", "task", "raw", "raw-flagged"
 RISKS = (READ, TASK, RAW, RAW_FLAGGED)
 ACTION_RISKS = (TASK, RAW, RAW_FLAGGED)
 
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8765
+# The owner-only controls socket, next to her memory database: only her
+# service user can connect, and only that listener serves the private names.
+SOCKET_FILENAME = "controls.sock"
+DEFAULT_STATE_DIRECTORY = Path("/var/lib/atrinik-playtester")
+# The dashboard routes a tool may use, on that socket; nothing else.
+ROUTES = frozenset({
+    ("GET", "/api/state"), ("GET", "/api/knowledge"), ("GET", "/metrics"),
+    ("GET", "/api/private-terms"),
+    ("POST", "/api/task"), ("POST", "/api/action"),
+})
 
 # About 20k tokens of JSON: a result longer than this is cut down and marked.
 MAX_RESULT_CHARS = 64_000
-
-# Sent on every dashboard request: the private-terms route answers only a
-# request carrying it and no proxy's forwarding header (web_server).
-CONTROLS_HEADER = "X-Playtester-Controls"
-CONTROLS_HEADER_VALUE = "1"
-# Headers a reverse proxy adds; their presence means "not from this host".
-FORWARDED_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host",
-                     "X-Forwarded-Proto")
 
 PLACEHOLDER = "<player>"
 WITHHELD = "<withheld: names a player>"
@@ -94,31 +99,46 @@ class ToolError(Exception):
 Backend = Callable[..., Awaitable[tuple[int, str, bytes]]]
 
 
+def controls_socket_path(runtime_state: str = "") -> Path:
+    """``ATRINIK_BOT_CONTROLS_SOCKET``, else ``controls.sock`` next to the
+    runtime state (``ATRINIK_BOT_RUNTIME_STATE``), else in
+    ``/var/lib/atrinik-playtester``, as the owner-only key file is found."""
+    explicit = os.getenv("ATRINIK_BOT_CONTROLS_SOCKET", "")
+    if explicit:
+        return Path(explicit)
+    state = runtime_state or os.getenv("ATRINIK_BOT_RUNTIME_STATE", "")
+    return (Path(state).parent if state else DEFAULT_STATE_DIRECTORY) / SOCKET_FILENAME
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path: str, timeout: float):
+        super().__init__("localhost", timeout=timeout)
+        self.socket_path = path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
+
+
 class LoopbackDashboard:
-    """HTTP to the running bot's dashboard on loopback, as the dashboard
-    page itself talks to it.
+    """HTTP to the running bot's dashboard over its owner-only controls
+    socket (``controls_socket_path``).
 
-    Only the dashboard's read routes and its two control routes are
-    allowed; anything else is refused before a connection is made. A POST
-    carries JSON and a loopback Host header and no Origin, which the
-    server accepts from a same-machine client (web_server's Host and
-    Origin checks)."""
+    Only ``ROUTES`` are allowed; anything else is refused before a
+    connection is made, and the bot's socket listener serves nothing
+    else either. The socket must belong to this process's user: run the
+    client as the bot's service user."""
 
-    ROUTES = frozenset({
-        ("GET", "/api/state"), ("GET", "/api/knowledge"), ("GET", "/metrics"),
-        ("GET", "/api/private-terms"),
-        ("POST", "/api/task"), ("POST", "/api/action"),
-    })
+    ROUTES = ROUTES
 
-    def __init__(self, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
+    def __init__(self, *, socket_path: str | os.PathLike | None = None,
                  timeout: float = 30.0):
-        if not is_loopback(host):
-            raise ValueError("the dashboard only listens on loopback; "
-                             f"{host!r} is not a loopback address")
         if not (isinstance(timeout, (int, float)) and math.isfinite(timeout)
                 and timeout > 0):
             raise ValueError("the timeout must be a positive number of seconds")
-        self.host, self.port, self.timeout = host, int(port), float(timeout)
+        self.socket_path = Path(socket_path) if socket_path else controls_socket_path()
+        self.timeout = float(timeout)
 
     async def __call__(self, method: str, path: str, *,
                        query: dict[str, Any] | None = None,
@@ -131,13 +151,20 @@ class LoopbackDashboard:
 
     def _request(self, method: str, path: str, query: dict[str, Any] | None,
                  data: dict[str, Any] | None) -> tuple[int, str, bytes]:
+        try:
+            info = self.socket_path.lstat()
+        except OSError as error:
+            raise ToolError(f"cannot reach the bot's controls socket {self.socket_path}: "
+                            f"{error.strerror or error}") from error
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+            raise ToolError(f"{self.socket_path} is not the bot's controls socket for "
+                            "this user; run as the bot's service user")
         target = path + ("?" + urlencode(query) if query else "")
         body = None if data is None else json.dumps(data).encode()
-        headers = {"Host": "localhost", "Accept": "application/json",
-                   CONTROLS_HEADER: CONTROLS_HEADER_VALUE}
+        headers = {"Host": "localhost", "Accept": "application/json"}
         if body is not None:
             headers["Content-Type"] = "application/json"
-        connection = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        connection = _UnixHTTPConnection(str(self.socket_path), self.timeout)
         try:
             connection.request(method, target, body, headers)
             response = connection.getresponse()
@@ -147,21 +174,10 @@ class LoopbackDashboard:
             raise ToolError(f"the bot's dashboard gave no answer within "
                             f"{self.timeout:g} s") from error
         except OSError as error:
-            raise ToolError(f"cannot reach the bot's dashboard at "
-                            f"{self.host}:{self.port}: {error}") from error
+            raise ToolError(f"cannot reach the bot's controls socket "
+                            f"{self.socket_path}: {error}") from error
         finally:
             connection.close()
-
-
-def is_loopback(host: str | None) -> bool:
-    if not host:
-        return False
-    if host.casefold() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 async def _json(backend: Backend, method: str, path: str, **options) -> Any:
@@ -193,19 +209,30 @@ class Screen:
 
     The terms are the bot's (``/api/private-terms``), folded as the
     feedback screen folds them (``feedback.private_terms``). A string the
-    replacement cannot clean (a name split by markup or invisible
-    characters) is withheld whole, checked with ``feedback.names_private``."""
+    replacement cannot clean (a name split by markup, or written with
+    letters case folding changes) is withheld whole, checked with
+    ``feedback.names_private``. The world graph's map paths, exactly, are
+    never screened, as strings or as dict keys.
 
-    def __init__(self, terms: Iterable[str]):
+    ``indexed`` (the default) skips a string none of whose words starts a
+    term and that holds no markup or invisible characters; it gives the
+    same results as the full check (``indexed=False``), only faster."""
+
+    def __init__(self, terms: Iterable[str], map_paths: Iterable[str] = (), *,
+                 indexed: bool = True):
         self.terms = feedback.private_terms(terms)
+        self.map_paths = frozenset(map_paths)
+        self.indexed = indexed
         # Longest first, so "Mal Lory" goes before "Mal"; any run of spaces
         # between a term's words matches.
         words = (r"\s+".join(map(re.escape, term.split()))
                  for term in sorted(self.terms, key=len, reverse=True))
         self.pattern = (re.compile("|".join(rf"(?<!\w){item}(?!\w)" for item in words), re.I)
                         if self.terms else None)
-        # An index: a string runs the pattern only when one of its words
-        # starts a term (a set lookup per word, not a pass per term).
+        # The index: each term's first word, so a lookup per word stands in
+        # for a pass per term. Words are cut from the casefolded text, as
+        # the full check folds it: casefolded "İ" is "i" and U+0307, and
+        # that combining mark ends a word there too.
         self.first_words: set[str] = set()
         self.unindexed = False
         for term in self.terms:
@@ -216,34 +243,29 @@ class Screen:
                 self.first_words.add(first.group())
 
     def text(self, value: str) -> str:
-        if not self.terms or _MAP_PATH.fullmatch(value):
-            # A map path is authored, never a name: a player named after a
-            # town must not blank it.
+        if not self.terms or value in self.map_paths:
             return value
         normal = feedback.inert(unicodedata.normalize("NFKC", value))
-        clean = (self.pattern.sub(PLACEHOLDER, normal) if self.unindexed or any(
-            word.casefold() in self.first_words for word in _WORD.findall(normal))
-            else normal)
-        # One regex pass covers whole-word names. Only text where a name
-        # could hide from it (markup, invisible or compatibility characters,
-        # case folding that changes letters) gets the term-by-term check.
-        hidden = "[" in normal or normal != value or normal.casefold() != normal.lower()
-        if hidden and feedback.names_private(clean, self.terms):
-            return WITHHELD
-        return clean
+        # Markup or removed characters can split a name the index misses.
+        hidden = "[" in normal or normal != value
+        if (self.indexed and not self.unindexed and not hidden and not any(
+                word in self.first_words for word in _WORD.findall(normal.casefold()))):
+            return normal
+        clean = self.pattern.sub(PLACEHOLDER, normal)
+        return WITHHELD if feedback.names_private(clean, self.terms) else clean
 
     def value(self, value: Any) -> Any:
-        """Strings screened; dict keys (field names, kinds, paths) kept."""
+        """Strings and dict keys screened, map paths kept."""
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, list):
             return [self.value(item) for item in value]
         if isinstance(value, dict):
-            return {key: self.value(item) for key, item in value.items()}
+            return {(self.text(key) if isinstance(key, str) else key): self.value(item)
+                    for key, item in value.items()}
         return value
 
 
-_MAP_PATH = re.compile(r"/[^\s]*")
 _WORD = re.compile(r"\w+")
 
 
@@ -251,9 +273,18 @@ async def private_screen(backend: Backend) -> Screen:
     """The bot's screen; refuses (fails closed) when it is unavailable."""
     body = await _json(backend, "GET", "/api/private-terms")
     terms = body.get("terms") if isinstance(body, dict) else None
-    if not isinstance(terms, list) or not all(isinstance(term, str) for term in terms):
+    paths = body.get("map_paths", []) if isinstance(body, dict) else None
+    if (not isinstance(terms, list) or not all(isinstance(term, str) for term in terms)
+            or not isinstance(paths, list)):
         raise ToolError("the dashboard sent no private names to screen with")
-    return Screen(terms)
+    return Screen(terms, [path for path in paths if isinstance(path, str)])
+
+
+async def _screen_or_none(backend: Backend) -> Screen | None:
+    try:
+        return await private_screen(backend)
+    except ToolError:
+        return None
 
 
 def _dumps(value: Any) -> str:
@@ -874,7 +905,9 @@ async def run(name: str, args: dict[str, Any] | None, backend: Backend) -> Any:
     item = tool(name)
     args = {} if args is None else args
     validate(item.schema, args)
-    # The names first: nothing runs unless what it returns can be screened.
+    if item.risk != READ:
+        return await _act(item, args, backend)
+    # A read reads the names first: nothing is returned unscreened.
     screen = await private_screen(backend)
     try:
         result = await item.handler(backend, args)
@@ -884,13 +917,31 @@ async def run(name: str, args: dict[str, Any] | None, backend: Backend) -> Any:
     # Screening and sizing are CPU work: off the event loop, so ping and
     # the action worker (and the bot's own loop, for a caller on it) stay
     # responsive.
-    if item.risk != READ:
-        result, cut = await asyncio.to_thread(lambda: fit(screen.value(result)))
-        if not cut:
-            return result
-        return {**result, "truncated": True} if isinstance(result, dict) else {
-            "result": result, "truncated": True}
     result, cut = await asyncio.to_thread(lambda: fit(
         screen.value(result), MAX_RESULT_CHARS - len(UNTRUSTED_NOTICE) - 100))
     return {"notice": UNTRUSTED_NOTICE, "untrusted_game_text": result,
             **({"truncated": True} if cut else {})}
+
+
+NAMES_UNAVAILABLE = ("the dashboard refused the action; its reason is withheld because "
+                     "her private names could not be read")
+
+
+async def _act(item: Tool, args: dict[str, Any], backend: Backend) -> Any:
+    """An action posts first, never waiting on the names (Stop must work
+    while her memory is busy), then its answer is screened; without the
+    names only ``{"ok": ...}`` or a fixed error comes back."""
+    try:
+        result = await item.handler(backend, args)
+    except ToolError as error:
+        screen = await _screen_or_none(backend)
+        raise ToolError(NAMES_UNAVAILABLE if screen is None
+                        else screen.text(str(error))) from None
+    screen = await _screen_or_none(backend)
+    if screen is None:
+        return {"ok": bool(result.get("ok")) if isinstance(result, dict) else False}
+    result, cut = await asyncio.to_thread(lambda: fit(screen.value(result)))
+    if not cut:
+        return result
+    return {**result, "truncated": True} if isinstance(result, dict) else {
+        "result": result, "truncated": True}

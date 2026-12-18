@@ -241,9 +241,12 @@ def parser() -> argparse.ArgumentParser:
         "mcp",
         help="serve the running bot's controls to an MCP client on stdio "
              "(docs/MCP.md); opens no listener")
-    mcp.add_argument("--listen", default="127.0.0.1",
-                     help="the running bot's dashboard address (loopback)")
-    mcp.add_argument("--web-port", type=int, default=8765)
+    mcp.add_argument(
+        "--socket", type=Path,
+        help="the running bot's controls socket (default: "
+             "ATRINIK_BOT_CONTROLS_SOCKET, else controls.sock next to the "
+             "runtime state, else in /var/lib/atrinik-playtester); run as "
+             "the bot's service user")
     mcp.add_argument("--timeout", type=_positive_seconds, default=30.0,
                      help="seconds to wait for each dashboard answer")
     feedback = sub.add_parser(
@@ -924,10 +927,14 @@ async def main_async(args: argparse.Namespace) -> None:
                 logging.getLogger(__name__).error(
                     "operator assist unavailable: %s", error)
         start_interpreter(client, args)
+        from .controls import controls_socket_path
+
         web_server = WebControlServer(
             client, engine, graph, args.listen, args.web_port,
             operator_character=args.operator_character,
-            operator_key=operator_key)
+            operator_key=operator_key,
+            # The owner-only socket the controls tools use (docs/MCP.md).
+            controls_socket=controls_socket_path(args.runtime_state))
 
     async def report(event):
         if event.kind in ("playing", "characters", "map", "quests", "message"):
@@ -1080,7 +1087,10 @@ def main() -> None:
         logging.basicConfig(
             level=getattr(logging, args.log_level.upper()), stream=sys.stderr,
             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-        raise SystemExit(mcp_main(args.listen, args.web_port, args.timeout))
+        from .controls import controls_socket_path
+
+        raise SystemExit(mcp_main(
+            args.socket or controls_socket_path(args.runtime_state), args.timeout))
     try:
         lock = load_lock()
     except CompatibilityError as error:

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
 import ipaddress
 import json
 import logging
 import os
 import re
 import sqlite3
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -41,7 +44,7 @@ from . import route_events, route_shadow, storage
 from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
 from .observations import is_player, plain
-from .controls import CONTROLS_HEADER, CONTROLS_HEADER_VALUE, FORWARDED_HEADERS
+from .controls import ROUTES as CONTROLS_ROUTES
 from .dialogue_edges import dialogue_summary
 from .unlocks import gate_counts, unlock_state
 from .operator_assist import (KEY_HEADER, MAX_GOLD_PER_RUN, OperatorAssist,
@@ -1280,9 +1283,13 @@ class WebControlServer:
                  host: str = "127.0.0.1", port: int = 8765, *,
                  operator_character: str = "",
                  operator_assist: OperatorAssist | None = None,
-                 operator_key: str = ""):
+                 operator_key: str = "", controls_socket: Path | str | None = None):
         if not self._is_loopback_host(host):
             raise ValueError("the operator dashboard may only listen on loopback")
+        # The owner-only Unix socket the controls tools use (controls.py,
+        # docs/MCP.md); None serves none.
+        self.controls_socket = Path(controls_socket) if controls_socket else None
+        self.controls_server: asyncio.AbstractServer | None = None
         self.client, self.engine, self.graph = client, engine, graph
         self.host, self.port = host, port
         self.catalog = load_catalog()
@@ -1340,6 +1347,8 @@ class WebControlServer:
             return False
 
     async def serve(self) -> None:
+        if self.controls_socket is not None:
+            await self._open_controls_socket()
         self.server = await asyncio.start_server(self._handle, self.host, self.port)
         addresses = ", ".join(str(sock.getsockname()) for sock in self.server.sockets or [])
         log.info("web dashboard listening on http://%s", addresses)
@@ -1350,6 +1359,45 @@ class WebControlServer:
         if self.server:
             self.server.close()
             await self.server.wait_closed()
+        if self.controls_server is not None:
+            self.controls_server.close()
+            await self.controls_server.wait_closed()
+            self.controls_server = None
+            with contextlib.suppress(OSError):
+                self.controls_socket.unlink()
+
+    async def _open_controls_socket(self) -> None:
+        """Listen on the controls socket, mode 0600, replacing a stale one.
+
+        Only her service user can connect, so the private names it serves
+        never reach the TCP listener or anything that proxies it. A failure
+        leaves the dashboard running without it (the controls tools refuse
+        to read)."""
+        path = self.controls_socket
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            info = None
+        except OSError as error:
+            log.error("controls socket %s unavailable: %s", path, error)
+            return
+        if info is not None:
+            if not stat.S_ISSOCK(info.st_mode):
+                log.error("controls socket %s unavailable: a file that is not a "
+                          "socket is in the way", path)
+                return
+            path.unlink()
+        previous = os.umask(0o177)
+        try:
+            self.controls_server = await asyncio.start_unix_server(
+                functools.partial(self._handle, controls=True), path=str(path))
+        except OSError as error:
+            log.error("controls socket %s unavailable: %s", path, error)
+            return
+        finally:
+            os.umask(previous)
+        os.chmod(path, 0o600)
+        log.info("controls socket listening on %s", path)
 
     async def _reply(self, writer: asyncio.StreamWriter, status: int, body: bytes,
                      content_type: str = "application/json; charset=utf-8",
@@ -1368,7 +1416,7 @@ class WebControlServer:
         await writer.drain()
 
     async def _handle(self, reader: asyncio.StreamReader,
-                      writer: asyncio.StreamWriter) -> None:
+                      writer: asyncio.StreamWriter, *, controls: bool = False) -> None:
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5.0)
             if len(head) > 32768:
@@ -1376,6 +1424,12 @@ class WebControlServer:
                 return
             lines = head.decode("latin-1").split("\r\n")
             method, raw_target, _ = lines[0].split(" ", 2)
+            if not raw_target.startswith("/") or raw_target.startswith("//"):
+                # Origin form only: urlsplit reads "//x/api/..." and
+                # "http://h//x/api/..." as the path "/api/...", which a
+                # proxy's exact-match rules on the normalised path miss.
+                await self._reply(writer, 400, _json_bytes({"error": "invalid request target"}))
+                return
             headers = {}
             for line in lines[1:]:
                 if ":" in line:
@@ -1396,8 +1450,12 @@ class WebControlServer:
                 return
             body = await reader.readexactly(length) if length else b""
             target = urlsplit(raw_target)
+            if controls and (method, target.path) not in CONTROLS_ROUTES:
+                # The socket serves the controls routes and nothing else.
+                await self._reply(writer, 404, _json_bytes({"error": "not found"}))
+                return
             await self._route(writer, method, target.path, body, target.query,
-                              headers)
+                              headers, controls=controls)
         except (ValueError, json.JSONDecodeError, asyncio.IncompleteReadError) as exc:
             await self._reply(writer, 400, _json_bytes({"error": str(exc)}))
         except Exception as exc:
@@ -1412,7 +1470,8 @@ class WebControlServer:
 
     async def _route(self, writer: asyncio.StreamWriter, method: str,
                      path: str, body: bytes, query: str = "",
-                     headers: dict[str, str] | None = None) -> None:
+                     headers: dict[str, str] | None = None, *,
+                     controls: bool = False) -> None:
         if method == "GET" and path == "/api/state":
             include = {
                 key for value in parse_qs(query).get("include", [])
@@ -1566,24 +1625,13 @@ class WebControlServer:
                 "items": items, "counts": counts, "busy": busy, "read_only": True,
                 "kinds": list(FEEDBACK_KINDS), "repos": list(FEEDBACK_REPOS)}))
             return
-        if method == "GET" and path == "/api/private-terms":
+        if method == "GET" and path == "/api/private-terms" and controls:
             # The names the controls tools (controls.py) screen out of what
             # they read: her account, character and party, the names in
             # feedback_private_names, and the other players she has seen.
             # Names only: never the password, the invite code or any other
-            # credential. The lab proxy reaches this listener with a
-            # loopback Host, so loopback alone does not keep it off the LAN:
-            # the proxy denies the path, and this refuses any request a
-            # proxy forwarded (a forwarding header) or that lacks the
-            # controls client's header, which the dashboard page never
-            # sends and a cross-site page cannot send without a preflight
-            # this server never answers.
-            headers = headers or {}
-            if (any(name.casefold() in headers for name in FORWARDED_HEADERS) or
-                    headers.get(CONTROLS_HEADER.casefold()) != CONTROLS_HEADER_VALUE):
-                await self._reply(writer, 403, _json_bytes({
-                    "error": "only the controls client on this host may read this"}))
-                return
+            # credential. Only on the owner-only controls socket: the TCP
+            # listener (which the lab proxy reaches) answers 404.
             status, result = self._private_terms()
             await self._reply(writer, status, _json_bytes(result))
             return
@@ -1671,14 +1719,19 @@ class WebControlServer:
             # Without every name nothing is screened: the tools refuse.
             log.warning("private terms unavailable: %s", error)
             return 503, {"error": "her memory database is busy; try again"}
-        names = [config.account, config.character, config.party_name,
-                 client.state.player_name, client.state.party_name,
-                 *getattr(client, "feedback_private_names", ()), *others]
-        # An authored name (a monster, item, map or region) is never
-        # screened: a player named like a town must not blank the town.
+        own = [config.account, config.character, config.party_name,
+               client.state.player_name, client.state.party_name,
+               *getattr(client, "feedback_private_names", ())]
+        # Another player whose name is authored (a monster, item, map or
+        # region) is not screened, so a player named like a town never
+        # blanks the town. Her own names and the operator character's
+        # always are.
         authored = self._authored_names()
-        return 200, {"terms": [term for term in private_terms(names)
-                               if term not in authored]}
+        terms = set(private_terms(own)) | {
+            term for term in private_terms(others) if term not in authored}
+        # Map paths are exempt from screening: the graph's own, exactly.
+        return 200, {"terms": sorted(terms),
+                     "map_paths": sorted(getattr(self.graph, "nodes", {}))}
 
     def _authored_names(self) -> set[str]:
         """Folded authored object names (observations.AuthoredContent, as

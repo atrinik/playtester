@@ -7,58 +7,64 @@ build OpenAI tool specs from it and run a confirmed proposal through it.
 
 ## How it reaches the bot
 
-Every tool goes through the running bot's dashboard on loopback
-(`127.0.0.1:8765` by default), the same routes the dashboard page uses:
+Every tool goes through the running bot's **controls socket**, a Unix
+socket in her state directory next to her memory database
+(`/var/lib/atrinik-playtester/controls.sock` on the lab host; in general
+`controls.sock` beside `ATRINIK_BOT_RUNTIME_STATE`, or
+`ATRINIK_BOT_CONTROLS_SOCKET`). The bot creates it at startup with mode
+0600, owned by its service user, and replaces a stale socket left by an
+earlier run (it never removes a file that is not a socket). Only that
+user can connect, so the MCP server runs as that user (below). The socket
+is handled by the dashboard's own request handler, with the dashboard's
+validation, but serves these routes and nothing else (404 otherwise):
 
 | Route | Used by |
 | --- | --- |
 | `GET /api/state?include=...` | the state, view, inventory, equipment, quests, activity, farming and route reads |
 | `GET /api/knowledge` | `get_knowledge` (the dashboard's own knowledge reader) |
 | `GET /metrics` | `get_metrics` |
-| `GET /api/private-terms` | every read, to screen names first (below) |
+| `GET /api/private-terms` | every read, to screen names first (below); **only on the socket** |
 | `POST /api/task` | the `task_*` tools |
 | `POST /api/action` | the `set_*`, `retry_learn` and `act_*` tools |
 
-`controls.LoopbackDashboard` refuses any other route before it connects,
-and refuses a non-loopback address. A request carries a loopback `Host`
-header and no `Origin`, which the dashboard's Host and Origin checks accept
-from a same-machine client. So there is no second path into the task
-engine: a tool does exactly what the matching dashboard button does, with
-the dashboard's own validation, and the dashboard's error comes back as
-the tool's error.
+`controls.ROUTES` is that list on both ends: `controls.LoopbackDashboard`
+refuses any other route before it connects, and refuses a socket path that
+is not a socket owned by its own user. So there is no second path into the
+task engine: a tool does exactly what the matching dashboard button does,
+and the dashboard's error comes back as the tool's error.
 
 Out of reach by design: the owner-only operator assist route, the feedback
 routes (reading `/api/feedback` marks items screened, and nothing here may
 file feedback), the owner's route-block writes, the chat log, and any
-credential. `mcp` opens no listener; SSH is the authentication.
+credential. `mcp` opens no listener; SSH and sudo are the authentication.
 
 ## What a read returns
 
 Every read result is screened, marked and capped before it leaves
 `controls.run`:
 
-- **Private names.** First the tool fetches `GET /api/private-terms`, a
-  route added for this: the names the feedback screen keeps private (her
-  account, character and party, `feedback_private_names` such as the
-  operator character, and every other player she has seen or who wrote to
-  her), minus authored names (monsters, items, maps and regions, so a
-  player named like a town never blanks the town). It sends names only,
-  never the password, the invite code, the server host or the certificate
-  pin. Each name, matched as a whole word in any case, becomes `<player>`
-  in every string of the result, an action's answer and a dashboard error
-  included; dict keys and map paths (`/...`) are kept as they are. A
-  string where a name hides behind markup or invisible characters is
-  withheld whole. If the names cannot be read, the tool refuses before it
-  does anything.
-- **Keeping the names off the LAN.** The lab's reverse proxy reaches the
-  dashboard with a loopback Host, so loopback alone does not protect this
-  route. It is kept local two ways: the proxy denies
-  `location = /api/private-terms`, and the route itself refuses (403) any
-  request carrying `X-Forwarded-For`, `X-Real-IP`, `Forwarded`,
-  `X-Forwarded-Host` or `X-Forwarded-Proto` (the proxy sets
-  `X-Forwarded-For`), and any request without `X-Playtester-Controls: 1`,
-  which the controls client sends and the dashboard page never does. Keep
-  both.
+- **Private names.** First the tool fetches `GET /api/private-terms`: the
+  names the feedback screen keeps private and the world graph's map paths.
+  The names are her account, character and party, `feedback_private_names`
+  (such as the operator character), and every other player she has seen or
+  who wrote to her. Another player's name that is also authored (a monster,
+  item, map or region) is left out, so a player named like a town never
+  blanks the town; her own names and `feedback_private_names` are always
+  kept. It sends names only, never the password, the invite code, the
+  server host or the certificate pin. Each name, matched as a whole word in
+  any case, becomes `<player>` in every string and every dict key of the
+  result; only the graph's map paths, exactly, are kept. A string where a
+  name hides behind markup, or where case folding changes the letters, is
+  withheld whole. If the names cannot be read, a read refuses before it
+  reads anything.
+- **The names travel only over the owner-only socket.** The TCP dashboard
+  listener (which the lab's reverse proxy reaches) answers 404 for
+  `/api/private-terms`; only the controls socket, mode 0600 and owned by
+  the bot's user, serves it. The lab proxy also denies the path, as an
+  extra layer the bot does not depend on. Both listeners also refuse
+  (400) a request target that does not start with exactly one `/` (such as
+  `//x/api/...` or an absolute-form `http://host//x/...`), which a parser
+  would read as an `/api/...` path that a proxy's exact-match rules miss.
 - **Other players.** `get_view` names another player only `player` (the
   dashboard now marks each map object `is_player`, by the same rule her
   observations use). `get_recent_activity` leaves out other players' chat
@@ -163,20 +169,31 @@ fails when the dashboard gains a task or action kind without a tool (in an
 `test_each_schema_has_exactly_the_fields_its_handler_reads` when a
 handler reads a field its schema lacks.
 
+## Actions
+
+An action posts first and never waits on the names, so `task_stop` works
+while her memory is busy. Its answer is then screened like a read's. When
+the names cannot be read, the action still runs and comes back as only
+`{"ok": true}` or `{"ok": false}`, or a refusal as a fixed message
+(`controls.NAMES_UNAVAILABLE`), never the dashboard's own text.
+
 ## Connecting over SSH
 
-On the bot's host the dashboard listens on loopback only, so run the
-server there through SSH. Any account on that host can run it; it needs
-no secret. Pass `--web-port` if the bot's dashboard uses another port, and
-put global options before `mcp`:
+Run the server on the bot's host, as the bot's service user, so it can
+open the socket. On the lab host (CT 130) the service runs as
+`playtester` and the operator account has passwordless sudo, as for the
+`operator-assist` command; give the release's full path, since sudo's
+secure PATH has no `atrinik-playtester`, and put global options before
+`mcp`:
 
 ```sh
-ssh -T USER@PLAYTESTER_HOST atrinik-playtester --log-level WARNING mcp
+ssh -T zoey@PLAYTESTER_HOST sudo -n -u playtester \
+  /opt/atrinik-playtester/current/venv/bin/atrinik-playtester --log-level WARNING mcp
 ```
 
-If `atrinik-playtester` is not on the non-interactive `PATH`, give the
-full path of the installed entry point. An example Claude Code
-`.mcp.json` entry, with the host as a placeholder:
+The socket defaults to `/var/lib/atrinik-playtester/controls.sock`; pass
+`--socket PATH` for another. An example Claude Code `.mcp.json` entry,
+with the host as a placeholder:
 
 ```json
 {
@@ -184,8 +201,10 @@ full path of the installed entry point. An example Claude Code
     "sera": {
       "type": "stdio",
       "command": "ssh",
-      "args": ["-T", "-o", "BatchMode=yes", "USER@PLAYTESTER_HOST",
-               "atrinik-playtester", "--log-level", "WARNING", "mcp"]
+      "args": ["-T", "-o", "BatchMode=yes", "zoey@PLAYTESTER_HOST",
+               "sudo", "-n", "-u", "playtester",
+               "/opt/atrinik-playtester/current/venv/bin/atrinik-playtester",
+               "--log-level", "WARNING", "mcp"]
     }
   }
 }
@@ -198,12 +217,13 @@ from atrinik_bot import controls
 
 specs = controls.openai_tools([controls.READ])           # reads only
 proposals = controls.openai_tools(controls.ACTION_RISKS) # action tools
-backend = controls.LoopbackDashboard("127.0.0.1", 8765)
+backend = controls.LoopbackDashboard()  # the default socket; socket_path=... for another
 result = await controls.run("task_navigate", {"destination": "/m"}, backend)
 ```
 
 `run` validates, then calls the handler; it raises `controls.ToolError`
 with a message safe to show. A read comes back as `{"notice": ...,
-"untrusted_game_text": ...}`, an action as the dashboard's own answer. The HTTP request runs in a thread, so a
+"untrusted_game_text": ...}`, an action as the dashboard's own answer,
+screened (see Actions). The request runs in a thread, so a
 caller on the bot's own event loop does not block the loop that answers
 it.

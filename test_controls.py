@@ -11,8 +11,12 @@ import io
 import json
 import os
 import re
+import socket
+import stat
 import sys
+import tempfile
 import types
+import unicodedata
 import unittest
 from contextlib import suppress
 from pathlib import Path
@@ -253,19 +257,21 @@ class ControlsRegistryTests(unittest.TestCase):
         self.assertEqual(controls.LoopbackDashboard.ROUTES, {
             ("GET", "/api/state"), ("GET", "/api/knowledge"), ("GET", "/metrics"),
             ("GET", "/api/private-terms"), ("POST", "/api/task"), ("POST", "/api/action")})
-        dashboard = controls.LoopbackDashboard("127.0.0.1", 9)
+        dashboard = controls.LoopbackDashboard(socket_path="/nonexistent/controls.sock")
         for method, path in (("POST", "/api/operator-assist"), ("GET", "/api/feedback"),
                              ("POST", "/api/route-blocks"), ("GET", "/api/chat"),
                              ("GET", "/api/state/../operator-assist")):
             with self.subTest(path=path):
                 with self.assertRaisesRegex(controls.ToolError, "not a controls route"):
                     asyncio.run(dashboard(method, path))
-        for host in ("0.0.0.0", "192.168.1.10", "playtester.example"):
-            with self.assertRaisesRegex(ValueError, "loopback"):
-                controls.LoopbackDashboard(host)
+        # Only by keyword: the old (host, port) form fails loudly.
+        with self.assertRaises(TypeError):
+            controls.LoopbackDashboard("127.0.0.1", 8765)
         for timeout in (0, -1, float("nan"), float("inf")):
             with self.assertRaisesRegex(ValueError, "positive"):
-                controls.LoopbackDashboard("127.0.0.1", 9, timeout)
+                controls.LoopbackDashboard(timeout=timeout)
+        with self.assertRaisesRegex(controls.ToolError, "controls socket"):
+            asyncio.run(dashboard("GET", "/api/state"))
         # Neither module imports the operator assist, its key, or the filer.
         for module in ("controls", "mcp_server"):
             source = (ROOT / f"{module}.py").read_text()
@@ -326,12 +332,15 @@ class FakeDashboard:
         self.terms_status = 200
 
     async def start(self):
-        self.server = await asyncio.start_server(self.handle, "127.0.0.1", 0)
-        self.port = self.server.sockets[0].getsockname()[1]
+        self.directory = tempfile.TemporaryDirectory()
+        self.path = Path(self.directory.name) / "controls.sock"
+        self.server = await asyncio.start_unix_server(self.handle, path=str(self.path))
+        os.chmod(self.path, 0o600)
 
     async def close(self):
         self.server.close()
         await self.server.wait_closed()
+        self.directory.cleanup()
 
     async def handle(self, reader, writer):
         head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
@@ -347,7 +356,7 @@ class FakeDashboard:
         if path == "/api/state":
             payload = state_payload()
         elif path == "/api/private-terms":
-            status, payload = self.terms_status, {"terms": TERMS}
+            status, payload = self.terms_status, {"terms": TERMS, "map_paths": ["/m"]}
         elif path == "/api/knowledge":
             payload = {"observations": [], "facts": [
                 {"kind": "key-name", "subject": "door:/m:2,2", "value": "brass key",
@@ -384,10 +393,44 @@ class ScreenTests(unittest.TestCase):
         # Split by markup or invisible characters: withheld whole.
         self.assertEqual(screen.text("[b]Se[/b]ra waves"), controls.WITHHELD)
         self.assertEqual(screen.text("Se​ra waves"), "<player> waves")
-        # Keys (field names, kinds, paths) and map paths are kept.
-        self.assertEqual(screen.value({"Sera": ["Sera", 3, None, True, "/sera/home"]}),
-                         {"Sera": ["<player>", 3, None, True, "/sera/home"]})
+        # The graph's map paths, exactly, are kept, as values and keys;
+        # other keys and other path-like text are screened.
+        screen = controls.Screen(["Sera"], ["/sera/home"])
+        self.assertEqual(screen.value({"Sera": ["Sera", 3, None, True, "/sera/home",
+                                                "/sera/other"],
+                                       "/sera/home": 1, "phase": "playing"}),
+                         {"<player>": ["<player>", 3, None, True, "/sera/home",
+                                       "/<player>/other"],
+                          "/sera/home": 1, "phase": "playing"})
         self.assertEqual(controls.Screen([]).text("Sera"), "Sera")
+
+    def test_the_index_gives_the_full_checks_results(self):
+        # Property: on names with non-ASCII letters, combining marks, case
+        # folding that changes length, full-width forms, markup and
+        # invisible characters, the indexed screen and the full one agree.
+        import random
+
+        names = ["Sera", "İstanbul", "Zoë", "Straße", "Ærin", "Łukasz", "ǅemal", "Mal Lory",
+                 "o'Neil", "-zed", "Ｋｉｔｔｙ", "Ναυσικά", "Ünal", "ﬁona", "Jo"]
+        forms = [str.upper, str.lower, str.title, str.casefold, lambda name: name,
+                 lambda name: unicodedata.normalize("NFD", name),
+                 lambda name: name[:1] + "\u200b" + name[1:],
+                 lambda name: f"[b]{name[:2]}[/b]{name[2:]}",
+                 lambda name: name.replace(" ", "   ")]
+        fillers = ["hits", "the", "kobold", "İ", "ß", "x\u0307", "/m", "—", "and", ".", ""]
+        chooser = random.Random(20261218)
+        for trial in range(400):
+            terms = chooser.sample(names, chooser.randint(1, 6))
+            indexed = controls.Screen(terms)
+            full = controls.Screen(terms, indexed=False)
+            for _ in range(10):
+                words = [chooser.choice(fillers) for _ in range(chooser.randint(0, 5))]
+                for _ in range(chooser.randint(0, 2)):
+                    words.insert(chooser.randint(0, len(words)),
+                                 chooser.choice(forms)(chooser.choice(names)))
+                text = chooser.choice([" ", "", ", "]).join(words)
+                with self.subTest(terms=terms, text=text):
+                    self.assertEqual(indexed.text(text), full.text(text))
 
     def test_results_are_cut_to_the_cap_and_marked(self):
         value = {"rows": list(range(50_000)), "name": "x"}
@@ -410,7 +453,7 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.fake = FakeDashboard()
         await self.fake.start()
-        self.backend = controls.LoopbackDashboard("127.0.0.1", self.fake.port)
+        self.backend = controls.LoopbackDashboard(socket_path=self.fake.path)
 
     async def asyncTearDown(self):
         await self.fake.close()
@@ -424,7 +467,7 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
         environment = dict(os.environ, PYTHONPATH=os.pathsep.join(
             filter(None, (str(ROOT.parent), os.environ.get("PYTHONPATH")))))
         process = await asyncio.create_subprocess_exec(
-            sys.executable, "-m", __package__, "mcp", "--web-port", str(self.fake.port),
+            sys.executable, "-m", __package__, "mcp", "--socket", str(self.fake.path),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, env=environment)
         messages = [
@@ -511,7 +554,6 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request["headers"]["host"], "localhost")
             self.assertNotIn("origin", request["headers"])
             self.assertFalse(any("key" in name for name in request["headers"]))
-            self.assertEqual(request["headers"][controls.CONTROLS_HEADER.casefold()], "1")
 
     async def test_action_calls_run_one_at_a_time_in_order(self):
         events = []
@@ -575,6 +617,18 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
                          {"ok": True, "task": "bank:<player>"})
         with self.assertRaisesRegex(controls.ToolError, "^no path to <player>'s house$"):
             await controls.run("task_navigate", {"destination": "/mallory"}, self.backend)
+
+    async def test_actions_never_wait_on_the_names(self):
+        self.fake.terms_status = 503
+        self.assertEqual(await controls.run("task_stop", {}, self.backend), {"ok": True})
+        self.assertEqual(await controls.run("task_bank", {"banker": "Bob"}, self.backend),
+                         {"ok": True})
+        with self.assertRaisesRegex(controls.ToolError, "^" + re.escape(
+                controls.NAMES_UNAVAILABLE) + "$"):
+            await controls.run("task_navigate", {"destination": "/mallory"}, self.backend)
+        posts = [request["data"]["type"] for request in self.fake.requests
+                 if request["method"] == "POST"]
+        self.assertEqual(posts, ["stop", "bank", "navigate"])
 
     async def test_knowledge_keeps_hypotheses_labelled(self):
         knowledge = await self.read("get_knowledge")
@@ -650,14 +704,17 @@ class ControlsDashboardTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.client = AtrinikClient(ClientConfig())
         self.engine = TaskEngine(self.client)
-        self.server = WebControlServer(self.client, self.engine, WorldGraph(), "127.0.0.1", 0)
+        self.directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.socket_path = Path(self.directory) / "controls.sock"
+        self.server = WebControlServer(self.client, self.engine, WorldGraph(), "127.0.0.1", 0,
+                                       controls_socket=self.socket_path)
         self.serve_task = asyncio.create_task(self.server.serve())
         for _ in range(100):
             if self.server.server is not None:
                 break
             await asyncio.sleep(0.01)
-        self.backend = controls.LoopbackDashboard(
-            "127.0.0.1", self.server.server.sockets[0].getsockname()[1])
+        self.port = self.server.server.sockets[0].getsockname()[1]
+        self.backend = controls.LoopbackDashboard(socket_path=self.socket_path)
 
     async def asyncTearDown(self):
         await self.server.close()
@@ -714,29 +771,67 @@ class ControlsDashboardTests(unittest.IsolatedAsyncioTestCase):
             status, _, _ = await self.backend("GET", "/api/private-terms")
         self.assertEqual(status, 503)
 
-    async def raw_terms(self, headers: dict[str, str]) -> int:
-        reader, writer = await asyncio.open_connection("127.0.0.1", self.backend.port)
-        fields = "".join(f"{name}: {value}\r\n" for name, value in
-                         {"Host": "localhost", **headers}.items())
-        writer.write(f"GET /api/private-terms HTTP/1.1\r\n{fields}\r\n".encode())
+    async def raw(self, target: str, *, unix: bool = False) -> int:
+        if unix:
+            reader, writer = await asyncio.open_unix_connection(str(self.socket_path))
+        else:
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        writer.write(f"GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
         await writer.drain()
         raw = await reader.read()
         writer.close()
         await writer.wait_closed()
         return int(raw.split()[1])
 
-    async def test_the_private_terms_route_refuses_the_proxy_and_the_page(self):
-        client_header = {controls.CONTROLS_HEADER: controls.CONTROLS_HEADER_VALUE}
+    async def test_the_names_are_served_only_on_the_owner_only_socket(self):
+        info = self.socket_path.stat()
+        self.assertTrue(stat.S_ISSOCK(info.st_mode))
+        self.assertEqual((info.st_mode & 0o777, info.st_uid), (0o600, os.getuid()))
         with patch.object(type(self.client), "_feedback_other_names", return_value=[]):
-            self.assertEqual(await self.raw_terms(client_header), 200)
-            # The dashboard page (or anything else) without the client's header.
-            self.assertEqual(await self.raw_terms({}), 403)
-            self.assertEqual(await self.raw_terms({controls.CONTROLS_HEADER: "yes"}), 403)
-            # Anything a proxy forwarded, even with the header.
-            for name in controls.FORWARDED_HEADERS:
-                with self.subTest(name):
-                    self.assertEqual(await self.raw_terms(
-                        {**client_header, name: "192.168.1.20"}), 403)
+            self.assertEqual(await self.raw("/api/private-terms", unix=True), 200)
+            # The TCP listener, which a proxy reaches, never serves them.
+            self.assertEqual(await self.raw("/api/private-terms"), 404)
+            # And the socket serves the controls routes alone.
+            for target in ("/api/feedback", "/api/chat", "/", "/api/terrain"):
+                with self.subTest(target):
+                    self.assertEqual(await self.raw(target, unix=True), 404)
+        reader, writer = await asyncio.open_unix_connection(str(self.socket_path))
+        writer.write(b"POST /api/operator-assist HTTP/1.1\r\nHost: localhost\r\n"
+                     b"Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+        await writer.drain()
+        self.assertEqual(int((await reader.read()).split()[1]), 404)
+        writer.close()
+        # Closing removes it.
+        await self.server.close()
+        self.assertFalse(self.socket_path.exists())
+
+    async def test_a_stale_socket_is_replaced_and_a_file_is_never_removed(self):
+        await self.server.close()
+        stale = socket.socket(socket.AF_UNIX)
+        stale.bind(str(self.socket_path))
+        stale.close()
+        server = WebControlServer(self.client, self.engine, WorldGraph(), "127.0.0.1", 0,
+                                  controls_socket=self.socket_path)
+        await server._open_controls_socket()
+        self.assertIsNotNone(server.controls_server)
+        await server.close()
+        self.socket_path.write_text("not a socket")
+        server = WebControlServer(self.client, self.engine, WorldGraph(), "127.0.0.1", 0,
+                                  controls_socket=self.socket_path)
+        with self.assertLogs(f"{__package__}.web_server", "ERROR"):
+            await server._open_controls_socket()
+        self.assertIsNone(server.controls_server)
+        self.assertEqual(self.socket_path.read_text(), "not a socket")
+
+    async def test_a_request_target_must_start_with_one_slash(self):
+        # urlsplit would read these as /api/... paths a proxy's exact
+        # match never sees.
+        for target in ("//x/api/operator-assist", "//api/state",
+                       "http://localhost//x/api/state", "http://localhost/api/state", "*",
+                       "api/state"):
+            with self.subTest(target):
+                self.assertEqual(await self.raw(target), 400)
+        self.assertEqual(await self.raw("/api/state?include=phase"), 200)
 
     async def test_a_player_named_like_a_town_never_blanks_it(self):
         from .navigation import MapNode
@@ -745,10 +840,16 @@ class ControlsDashboardTests(unittest.IsolatedAsyncioTestCase):
             "/brynknot/town", name="Brynknot", region="Brynknot Region")
         self.client.authored_content = types.SimpleNamespace(names={"kobold"})
         self.client.state.player_name = "Sera"
+        # Her own names and the operator character's are kept even when
+        # authored; only other players' collisions are dropped.
+        self.client.config.party_name = "Kobold"
+        self.client.feedback_private_names.add("Brynknot Region")
         with patch.object(type(self.client), "_feedback_other_names",
                           return_value=["Brynknot", "Kobold", "Mallory"]):
             _, _, raw = await self.backend("GET", "/api/private-terms")
-            self.assertEqual(json.loads(raw)["terms"], ["mallory", "sera"])
+            body = json.loads(raw)
+            self.assertEqual(body["terms"], ["brynknot region", "kobold", "mallory", "sera"])
+            self.assertEqual(body["map_paths"], ["/brynknot/town"])
             self.client.state.map.name, self.client.state.map.path = (
                 "Brynknot", "/brynknot/town")
             state = (await controls.run("get_state", {}, self.backend))["untrusted_game_text"]
