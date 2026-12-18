@@ -14902,8 +14902,8 @@ class FarmCircuitTask(BotTask):
         failed, while her farm walks to the maps beside it took this
         retry. A hunt records key-hunt-threat-fallback, a farm walk
         farm-return-threat-fallback."""
-        hunt = trip is not None
         trip = self.child if trip is None else trip
+        hunt = isinstance(trip, KeyHuntTask)
         if trip is None:
             return False
         navigation = trip.navigation
@@ -18820,9 +18820,15 @@ class FarmCircuitTask(BotTask):
             hunt = self._key_hunt
             await hunt.tick(client)
             if (hunt.status == TaskStatus.FAILED and
+                    hunt.error == hunt.navigation.error and
                     self._retry_unavoidable_return_route(client, hunt)):
                 # Its walk alone failed, for want of a pack-free route: the
-                # hunt goes on with the careful clear its walk now has.
+                # hunt goes on with the careful clear its walk now has. A
+                # hunt that failed otherwise (a death, the cap, a train
+                # held on the approach) is never revived, even while a
+                # walk that failed under fire still reads "no component
+                # route" (NavigateThenTask holds that failure through the
+                # contact).
                 hunt.status = TaskStatus.RUNNING
                 hunt.error = ""
                 return True

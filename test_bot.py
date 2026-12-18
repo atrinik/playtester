@@ -31972,6 +31972,24 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             self.assertEqual(self.actions(client).count("key-hunt-threat-fallback"),
                              1 if error is None else 0, label)
 
+        # A hunt that failed otherwise is never revived, even while its
+        # walk, failed under fire, still reads "no component route".
+        client, circuit, carrier, verdict = self.hunt_circuit()
+        circuit._combat_progression_level = lambda client: 60
+        with patch.object(navigation, "key_hunt_verdict", verdict):
+            asyncio.run(circuit.tick(client))
+        hunt = circuit._key_hunt
+        nav = hunt.navigation
+        nav.status, nav.allow_ranged_hazard_fallback = TaskStatus.READY, False
+        nav.fail(f"no component route from /a (1, 1) to {nav.destination} []")
+        client.decision_history.append({"time": time.time() + 1, "action": "death",
+                                        "map": carrier.map_path})
+        asyncio.run(circuit.tick(client))
+        self.assertIsNone(circuit._key_hunt)
+        self.assertEqual(hunt.error, "she died on the hunt")
+        self.assertFalse(nav.allow_ranged_hazard_fallback)
+        self.assertNotIn("key-hunt-threat-fallback", self.actions(client))
+
     def test_a_key_hunt_at_its_cap_finishes_a_fight_first(self):
         from .navigation import KeyHuntTask
 

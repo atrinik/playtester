@@ -2074,7 +2074,12 @@ farm choice only ever found no route there.
   failed that way within a second: every route to `underground_city_4_0`
   enters through `world_5_65`, the Underground City's entrance, whose
   ten-strong pack makes it a pack hazard, while her farm walks to the maps
-  beside it took this retry.
+  beside it took this retry. Only a hunt its walk's own failure ended is
+  retried: one that failed otherwise (a death, the cap, a train held on
+  the approach) is settled as before. The hunt's walk keeps its own
+  defence and critical escape, but not the circuit's transit guards a farm
+  walk passes first (transit emergency recall, low-health retreat, route
+  death hold, recall wand wait).
 
 ## 5. Phased plan
 
