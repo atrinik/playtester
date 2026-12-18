@@ -14887,13 +14887,26 @@ class FarmCircuitTask(BotTask):
             return True
         return False
 
-    def _retry_unavoidable_return_route(self, client: AtrinikClient) -> bool:
+    def _retry_unavoidable_return_route(
+            self, client: AtrinikClient,
+            trip: "NavigateThenTask | None" = None) -> bool:
         """Broaden a failed level-18+ return only after safe routing fails.
         The retry's plan starts at the fallback tier: the others just
-        failed for the same inputs (_tiers_failed_at)."""
-        if self.child is None:
+        failed for the same inputs (_tiers_failed_at).
+
+        ``trip`` is the circuit's farm walk (``child``) by default, or a key
+        hunt (KeyHuntTask): its walk to the carrier's map crosses the same
+        packs as a farm walk there. Live, every way to Vlassa's map
+        (underground_city_4_0) crossed the ten-strong pack on world_5_65 at
+        the Underground City's entrance, so the hunt's safe plan always
+        failed, while her farm walks to the maps beside it took this
+        retry. A hunt records key-hunt-threat-fallback, a farm walk
+        farm-return-threat-fallback."""
+        hunt = trip is not None
+        trip = self.child if trip is None else trip
+        if trip is None:
             return False
-        navigation = self.child.navigation
+        navigation = trip.navigation
         level = self._combat_progression_level(client)
         if (navigation.status != TaskStatus.FAILED or
                 not navigation.error.startswith("no component route") or
@@ -14909,11 +14922,13 @@ class FarmCircuitTask(BotTask):
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder(
+                "key-hunt-threat-fallback" if hunt else
                 "farm-return-threat-fallback",
                 f"destination={navigation.destination} combat-level={level}")
         log.info(
-            "no pack-free farm return exists; enabling careful level-%s "
-            "route clear to %s", level, navigation.destination)
+            "no pack-free %s exists; enabling careful level-%s "
+            "route clear to %s", "key hunt walk" if hunt else "farm return",
+            level, navigation.destination)
         return True
 
     def _new_child(self) -> NavigateThenTask:
@@ -18804,6 +18819,13 @@ class FarmCircuitTask(BotTask):
         if self._key_hunt is not None:
             hunt = self._key_hunt
             await hunt.tick(client)
+            if (hunt.status == TaskStatus.FAILED and
+                    self._retry_unavoidable_return_route(client, hunt)):
+                # Its walk alone failed, for want of a pack-free route: the
+                # hunt goes on with the careful clear its walk now has.
+                hunt.status = TaskStatus.RUNNING
+                hunt.error = ""
+                return True
             if hunt.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
                 self._settle_key_hunt(client, hunt)
                 await client.clear_actions()
