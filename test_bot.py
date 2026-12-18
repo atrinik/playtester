@@ -31791,7 +31791,8 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
 
     def hunt_circuit(self, **client_kwargs):
         """(client, circuit, carrier, verdict): she stands on Vlassa's map a
-        step from its spawn (the walk is done), at the point where the
+        step from its spawn (a hunt the circuit builds still walks to its
+        pull square there), at the point where the
         circuit starts optional trips; ``verdict`` stands in for
         key_hunt_verdict, always answering Vlassa."""
         client, trees = self.client(level=60, **client_kwargs)
@@ -32007,7 +32008,9 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                           hunt.navigation.destination_xy,
                           hunt.navigation.tolerance),
                          (carrier.map_path, square, 0))
-        # A carrier with no pull square is walked to beside its spawn.
+        # A carrier with no clear square (an unpulled cluster), or one in a
+        # storm group (a square the farm takes only when it can pay for
+        # the group), is left to the farm: the walk ends on its map.
         from . import navigation
         real = navigation.farm_spawn_plan
 
@@ -32016,12 +32019,17 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             plan.pull_squares.clear()
             return plan
 
-        with patch.object(navigation, "farm_spawn_plan", no_pull_squares):
-            hunt = circuit._farm_trip(carrier.map_path, "Vlassa",
-                                      hunt=(carrier, "underground_city_key1"))
-        self.assertEqual((hunt.navigation.destination_xy,
-                          hunt.navigation.tolerance),
-                         ((carrier.x, carrier.y), 1))
+        def storm_square(*args, **kwargs):
+            plan = real(*args, **kwargs)
+            plan.storm_groups[plan.pull_squares[(carrier.x, carrier.y)]] = ()
+            return plan
+
+        for label, plan in (("unpulled", no_pull_squares), ("storm", storm_square)):
+            with patch.object(navigation, "farm_spawn_plan", plan):
+                hunt = circuit._farm_trip(carrier.map_path, "Vlassa",
+                                          hunt=(carrier, "underground_city_key1"))
+            self.assertEqual((hunt.navigation.destination_xy,
+                              hunt.navigation.tolerance), (None, 0), label)
         # A farm trip still walks to its map alone.
         trip = circuit._farm_trip(carrier.map_path, "Vlassa")
         self.assertIsNone(trip.navigation.destination_xy)
@@ -32065,7 +32073,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         asyncio.run(hunt.tick(client))
         self.assertEqual((hunt.status, hunt.error),
                          (TaskStatus.FAILED,
-                          "no key after 28 minutes (16 on its map)"))
+                          "no key after 28 minutes (16 minutes on its map)"))
         # A walk that never gets there ends at TOTAL_SECONDS.
         hunt = KeyHuntTask(circuit.graph, carrier, "underground_city_key1",
                            Walking("walking"), clock=lambda: now[0])

@@ -12954,10 +12954,11 @@ class KeyHuntTask(NavigateThenTask):
     and fight the named monster there (key_hunt_verdict) until the key
     shows in her access (unlocks.unlock_state).
 
-    Its walk ends on the carrier's pull square (``destination_xy``, from
-    the farm's spawn plan), or beside its spawn when the plan has none,
-    not just anywhere on its map. Its farm waits there for the carrier to
-    respawn. Live on 2026-12-18 the walk ended at the west edge of
+    Its walk ends on the square the farm pulls the carrier from alone
+    (``destination_xy``, from the spawn plan's pull_squares), not just
+    anywhere on its map; a storm group's square or a carrier with no
+    clear square is left to the farm, as before. Its farm waits there for
+    the carrier to respawn. Live on 2026-12-18 the walk ended at the west edge of
     Vlassa's map, and her patrol, which never steps inside another
     resident's pull range, found no step to Vlassa's corner: she held
     there until the cap. A walk fights its way, so it gets her there.
@@ -12965,7 +12966,8 @@ class KeyHuntTask(NavigateThenTask):
     It fails on a death after it started, when its walk or fight fails,
     when the fight ends without the key, after MAX_SECONDS on the
     carrier's map without the key, or after TOTAL_SECONDS in all. The map
-    cap is 15 minutes from her first arrival there: a respawn wait, well
+    cap is 15 minutes from her first arrival there (a route through the
+    map, or a recall after it, counts against it too): a respawn wait, well
     under autoplay's 20-minute stall watch (AutoplayTask._end_stalled_farm,
     which arriving resets), which would otherwise quarantine the
     carrier's map as a stalled farm. It used to count from the start, and
@@ -13022,7 +13024,7 @@ class KeyHuntTask(NavigateThenTask):
         on_map = 0.0 if self._arrived_at is None else now - self._arrived_at
         over = max(on_map - self.MAX_SECONDS, elapsed - self.TOTAL_SECONDS)
         if over > 0 and (over > self.FINISH_SECONDS or not self.busy(client)):
-            where = (f"{on_map / 60:.0f} on its map"
+            where = (f"{on_map / 60:.0f} minutes on its map"
                      if self._arrived_at is not None else "never on its map")
             self.fail(f"no key after {elapsed / 60:.0f} minutes ({where})")
             return
@@ -15014,24 +15016,26 @@ class FarmCircuitTask(BotTask):
             # create separation before the following weapon cycle.
             farm.safety.flee_below = max(farm.safety.flee_below, 0.72)
             farm.safety.heal_below = max(farm.safety.heal_below, 0.88)
+        carrier = hunt[0] if hunt else None
+        # A hunt's walk ends on the square its farm pulls the carrier from
+        # alone: the farm's patrol never steps inside another resident's
+        # pull range, so it may find no way there from the map's edge
+        # (KeyHuntTask). A storm group's square, which the farm takes only
+        # when it can pay for the group (FarmTask.storm_patrol_skip), and a
+        # carrier with no clear square are left to the farm, as before.
         square = None
-        if hunt:
-            # Its walk ends where its farm pulls the carrier from (its pull
-            # or storm square), else beside the carrier's spawn: the farm's
-            # patrol never steps inside another resident's pull range, so
-            # it may find no way there from the map's edge (KeyHuntTask).
-            carrier = hunt[0]
+        if carrier is not None:
             square = plan.pull_squares.get((carrier.x, carrier.y))
-        task = (KeyHuntTask(self.graph, hunt[0], hunt[1], farm, clock=self.clock,
+            if square in plan.storm_groups:
+                square = None
+        task = (KeyHuntTask(self.graph, carrier, hunt[1], farm, clock=self.clock,
                             busy=lambda client: self._busy_finishing_fight_or_loot(
                                 client, farm),
-                            destination_xy=square or (carrier.x, carrier.y),
+                            destination_xy=square,
                             combat_approach=True, safety=farm.safety)
                 if hunt else NavigateThenTask(
                     self.graph, zone, farm, combat_approach=True,
                     safety=farm.safety))
-        if hunt and not square:
-            task.navigation.tolerance = 1
         task.navigation.allow_ranged_hazard_fallback = (
             self.clear_hostile_route)
         # A farm trip has no route budget: farm selection weighs its
