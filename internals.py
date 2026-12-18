@@ -113,7 +113,11 @@ TICKED_ATTRIBUTES = ("child", "navigation", "dialog", "task", "chest_navigation"
 # Held but never ticked as tasks of their own, so never followed by the
 # RUNNING fallback: a walk's hidden cone helper, a recovery's standing
 # guard, defence walk and services holder, and autoplay's set-aside child.
-NOT_TICKED = frozenset({"_cone_helper", "guard", "_defense", "services", "_stall_child"})
+# Tasks held but never ticked: a walk's cone helper, a recovery's guard and
+# holder, a stalled child kept for its watch, and the paused farm a service
+# trip keeps only for its recall bookkeeping (recall_first / recall_home).
+NOT_TICKED = frozenset({"_cone_helper", "guard", "_defense", "services", "_stall_child",
+                        "recall_first", "recall_home"})
 
 
 def _live(value: Any) -> bool:

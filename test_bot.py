@@ -61385,6 +61385,14 @@ class InternalsTests(unittest.TestCase):
         trip._cone_helper.status = TaskStatus.RUNNING
         self.engine.task = trip
         self.assertEqual(internals.task_tree(self.engine), [trip, talk, other])
+        # A town trip keeps the paused farm only for its recall bookkeeping:
+        # it is RUNNING but never ticked, so it is not her running farm.
+        paused = FarmTask()
+        paused.status = TaskStatus.RUNNING
+        shop = NavigateTask(self.graph, "/shop")
+        shop.recall_first, shop.recall_home = paused, paused
+        self.engine.task = shop
+        self.assertEqual(internals.task_tree(self.engine), [shop])
 
     def test_a_farm_walk_weighs_only_what_her_farm_would(self):
         # The farm-only tests of her walk: a target she found unreachable
@@ -61419,7 +61427,8 @@ class InternalsTests(unittest.TestCase):
         self.graph.nodes["/farm"] = MapNode("/farm", width=10, height=10,
                                             peaceful_identities={"deer"})
         state.map.path = "/road"
-        self.assertEqual(place(((9, 9), "kobold", 7), ((9, 10), "deer", 8)), ["kobold"])
+        # A fresh id, so only the peaceful test (not the unreachable one) drops it.
+        self.assertEqual(place(((9, 9), "kobold", 7), ((9, 10), "deer", 11)), ["kobold"])
 
     def test_no_first_archetype_load_and_no_green_players_without_content(self):
         from . import internals
