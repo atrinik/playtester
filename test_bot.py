@@ -61094,6 +61094,31 @@ class InternalsTests(unittest.TestCase):
         self.engine.task = recovery
         self.assertIsNone(internals.plan(self.client, self.engine)["farm"])
 
+    def test_a_recovery_shows_its_walk_home_not_its_standing_guard(self):
+        # A recovery holds a ready guard (a FarmTask) and defence walk
+        # ("/recovery") it never ticks as tasks; only its walk home runs.
+        from . import internals
+        from .navigation import RecoveryTask, _ArriveTask
+        recovery = RecoveryTask(self.graph)
+        home = recovery._home_walk = NavigateThenTask(self.graph, "/home", _ArriveTask())
+        home._cone_helper = FarmTask()
+        self.engine.task = recovery
+        tree = internals.task_tree(self.engine)
+        self.assertEqual(tree, [recovery, home, home.navigation, home.task])
+        for hidden in (recovery.guard, recovery._defense, recovery._defense.navigation,
+                       recovery.services, home._cone_helper):
+            self.assertNotIn(hidden, tree)
+        plan = internals.plan(self.client, self.engine)
+        self.assertEqual(plan["navigation"]["destination"], "/home")
+        self.assertEqual(plan["chain"], [task.name for task in tree])
+        combat = internals.combat(self.client, self.engine, self.graph)
+        self.assertEqual(combat["lines"]["source"], "walk")
+        self.assertIsNone(combat["farm_cone"])
+        # A service of its holder runs in place of the walk's.
+        recovery._home_walk = None
+        resupply = recovery.services._resupply = NavigateTask(self.graph, "/shop")
+        self.assertEqual(internals.task_tree(self.engine), [recovery, resupply])
+
     def test_threats_are_rated_outclassed_and_out_of_league_as_she_rates_them(self):
         from . import internals
         from .model import Tile

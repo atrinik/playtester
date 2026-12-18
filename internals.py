@@ -96,28 +96,44 @@ def _decisions(client: Any, actions: frozenset[str],
 LIVE = (TaskStatus.READY, TaskStatus.RUNNING)
 
 
+# What a task ticks in place of its own child while one runs (the farm
+# circuit's services and the walk back from an expedition; web_server's
+# task trace follows the same), then what each task ticks otherwise.
+SERVICE_ATTRIBUTES = ("_expedition_return", *FarmCircuitTask.SERVICE_ATTRIBUTES)
+TICKED_ATTRIBUTES = ("child", "navigation", "dialog", "task")
+
+
+def _live(value: Any) -> bool:
+    return isinstance(value, BotTask) and value.status in LIVE
+
+
 def _children(task: BotTask) -> list[BotTask]:
-    """The live tasks ``task`` holds. A farm circuit on a service trip
-    (FarmCircuitTask.SERVICE_ATTRIBUTES) or walking back from an expedition
-    (``_expedition_return``) keeps its farm walk as ``child`` but does not
-    tick it then: only that trip counts."""
-    held = vars(task)
-    if isinstance(task, FarmCircuitTask):
-        services = [held.get(attribute) for attribute in
-                    ("_expedition_return", *task.SERVICE_ATTRIBUTES)]
-        services = [value for value in services
-                    if isinstance(value, BotTask) and value.status in LIVE]
-        if services:
-            return services
-    return [value for value in held.values()
-            if isinstance(value, BotTask) and value.status in LIVE]
+    """The live tasks ``task`` ticks, as DashboardState.task_trace follows
+    them: a running service (SERVICE_ATTRIBUTES) alone, since the task
+    holds its paused walk meanwhile; else its child, navigation, dialog
+    and task. A recovery ticks its walk home and its services holder's
+    services, never its standing guard or defence (which stay ready) as
+    tasks of their own; a walk's hidden cone helper is not a task she
+    runs either."""
+    if isinstance(task, RecoveryTask):
+        found = [task._home_walk] if _live(getattr(task, "_home_walk", None)) else []
+        services = getattr(task, "services", None)
+        return found + ([value for value in (getattr(services, name, None)
+                                             for name in SERVICE_ATTRIBUTES)
+                         if _live(value)] if services is not None else [])
+    service = next((value for value in (getattr(task, name, None)
+                                        for name in SERVICE_ATTRIBUTES)
+                    if _live(value)), None)
+    if service is not None:
+        return [service]
+    return [value for value in (getattr(task, name, None) for name in TICKED_ATTRIBUTES)
+            if _live(value)]
 
 
 def task_tree(engine: Any) -> list[BotTask]:
     """Her live (ready or running) tasks, the engine's task first, then
-    each live task held in an attribute of one (as
-    DashboardState.care_crossings walks them; _children), and the idle
-    survival's child. A finished or paused task is left out."""
+    each live task it ticks (_children), and the idle survival's child.
+    A finished task is left out."""
     roots = [getattr(engine, "task", None),
              getattr(getattr(engine, "idle_survival", None), "child", None)]
     found, seen = [], set()
