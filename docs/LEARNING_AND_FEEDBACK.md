@@ -5,10 +5,11 @@ parsers and tile facts), F3 (effective item stats), F4 (scoring gear by
 effective stats), F5 (the draft feedback queue), F6 (GitHub filing, automatic since 2026-12-11), F9's
 key-door part (key doors that print only a default lock message, owner
 request 2026-12-17), F10 (fights by
-terrain) and W1 (watching the owner, recording only, behind a flag) are
+terrain), F17 (the optional offline interpreter, off unless configured)
+and W1 (watching the owner, recording only, behind a flag) are
 implemented; "F1 as built", "F2 as built", "F3 as built", "F4 as built", "F5 as built",
-"F6 as built", "F9 as built", "F10 as built" and "W1 as built" in section 6 record where
-they differ from this text. Nothing else here is
+"F6 as built", "F9 as built", "F10 as built" and "W1 as built" in section 6, and
+"F17 as built" in 4.3.3, record where they differ from this text. Nothing else here is
 implemented, and nothing here changes behaviour until the phased pull
 requests at the end land.
 
@@ -651,6 +652,106 @@ monologues, quest descriptions. It is **optional and off by default**:
 - LLM facts are hypotheses only. They can rank which lock to try, never
   open an edge, file feedback or decide a fight on their own. A hint-clarity
   verdict (4.9) never counts an LLM fact as "the hint was clear".
+
+**F17 as built** (`interpreter.py`, owner decisions 2026-12-18):
+
+- **Off by default.** The client holds `NullInterpreter` (no thread, no
+  queue, nothing sent) unless the owner sets an endpoint. With one set,
+  `LocalInterpreter` talks to an OpenAI-compatible local endpoint the
+  owner configures: `POST {URL}/v1/chat/completions` (a URL that already
+  ends in `/v1` or in `/chat/completions` is kept), with
+  `Authorization: Bearer <key>` when a key file is given. It runs only in
+  the `web` and `autoplay` modes, which load the authored-text index.
+- **Local only, by configuration.** The owner must point the URL at a
+  local or lab host: whatever host it names receives her readings and the
+  key. The bot does not resolve names to check this (resolution varies),
+  but a URL whose host is a public IP literal logs a warning at start.
+- **Configuration** (CLI flag, or the environment variable as its
+  default):
+
+  | Flag | Environment | Default |
+  | --- | --- | --- |
+  | `--interpreter-url` | `ATRINIK_BOT_INTERPRETER_URL` | empty: off |
+  | `--interpreter-model` | `ATRINIK_BOT_INTERPRETER_MODEL` | `medium` |
+  | `--interpreter-key-file` | `ATRINIK_BOT_INTERPRETER_KEY_FILE` | none: no key |
+
+  The key is never taken on the command line. The key file must be a
+  regular file the bot's user owns, mode 0600 or 0400, of at most 4 KiB,
+  holding one key; it is read once at start, sent only in the header, and
+  never logged, shown or stored. No proxy is used (the environment's
+  `http_proxy` and `https_proxy` are ignored) and no redirect is followed,
+  so the key never reaches another host. A bad URL or key file leaves the interpreter off
+  with one error line, and play goes on.
+- **Input.** Her stored readings that are `authored = 1`, of the reading
+  kinds (`book`, `scroll`, `npc`, `journal`: books, NPC talk and quest
+  descriptions; today only books and scrolls are stored, since dialogue
+  and journal readings wait for F13), read by the current parser set
+  (`facts.VERSION`) and cited by no deterministic fact. Each is answered at
+  most once per model and prompt version (`observations.interpreted_by`
+  holds the tag). The text is cut to 12,000 characters for the 16k-token
+  model; stored readings are at most 4,000 anyway.
+- **Off the event loop.** `_observe` only offers the stored row's id: a
+  lock and a deque append. One daemon thread (`sera-interpreter`) re-checks
+  the row in her memory, sends one request at a time (120 s timeout) and
+  writes through `BotMemory`, one connection per call. The queue holds 50
+  ids and drops the oldest; when it is empty the thread refills it from
+  her memory at most once a minute, so a dropped or failed reading comes
+  back.
+- **Retries.** Anything that says more about the endpoint than about the
+  reading backs off from 15 s, doubling, to 10 minutes, and leaves the
+  reading unanswered: no connection, a timeout, a broken HTTP response,
+  any 3xx, HTTP 401, 403, 404, 405, 408, 415, 429 or 5xx, and a 200 that
+  is not a chat completion. Another 4xx (a 400, say) and an answer cut at
+  the token limit (`finish_reason` "length") are refusals of that reading:
+  they back off too. Only once some reading has been answered through this
+  endpoint since start does a reading refused three times count as
+  answered (skipped), so a gateway that refuses `think`, `response_format` or the
+  schema only backs off and never burns her backlog. A skip clears that
+  state again, so each skip needs a fresh real answer first. Refusals count per
+  character and reading. The back-off resets only on a real answer.
+- **Output.** The request sends `"think": false` (Qwen3 thinks by
+  default), `temperature` 0 and `response_format` with a strict JSON
+  schema: `{"facts": [{"kind", "name", "attack", "quote", "confidence"}]}`.
+  The answer is validated anyway (a `<think>` block or a code fence is
+  stripped first). A fact is kept only if its kind is `key-name`,
+  `key-holder`, `weakness`, `immunity` or `quest-part`, its name appears in
+  the text and is one she knows (the names `facts.parse` matches,
+  `AuthoredContent.names`), it is not a generic name (`key`, `special key`,
+  `door`, `gate`, `lever`, `lock` and their plurals), and a weakness or
+  immunity names an attack type the server knows. A plural names its
+  singular: the last word's `-ies`, `-ves`, `-es` and `-s` endings and a
+  few irregular plurals (`men`, `children`, `mice`, `teeth`, ...) are
+  tried, the plainest first (a cave before a cafe). The name is matched
+  casefolded but stored as the text spells it (the singular of a plural
+  keeps the text's case: "Wolves" is stored "Wolf"), as the key-name and
+  key-holder parsers store it, so the same fact from a parser is one row;
+  a weakness or immunity's creature is stored casefolded, as its parser
+  stores it. Its detail is the quote only when
+  the quote is in the text. At most ten a reading. Everything else is
+  discarded and counted. Kept facts have
+  `parser = "llm/<model>/p1"`, status `candidate` and confidence at most
+  0.5.
+- **Hypotheses, enforced in code.** `facts.is_hypothesis` and
+  `facts.HYPOTHESIS_PREFIX` name them. The store caps them at 0.5, never
+  confirms one, never lets one relabel a fact a deterministic parser
+  stated (checked before the write and again inside the SQL upsert), and
+  lets a deterministic fact replace one's confidence, source and detail.
+  Over the fact cap, hypotheses are evicted before any deterministic
+  candidate. `fact_counts` counts deterministic facts unless asked for
+  hypotheses, and the Knowledge tab counts the two apart. `BotMemory.facts`
+  leaves them out unless `include_hypotheses=True` (only the dashboard
+  asks), `tile_facts` never returns one and `lock_clarity.generic` skips
+  them. `BotMemory.hypotheses(character, kind=, subject=)` is the reader
+  meant for the lock-trial ranking (F7): there they may add a small capped
+  weight below any deterministic fact to the order she tries locks,
+  levers and doors in. F7 is not on main, so nothing ranks with them yet:
+  they are stored and shown only.
+- **Dashboard.** `/api/state` has `interpreter`: `active`, `model`,
+  `parser`, `queue` and `queue_limit`, `sent`, `answered`, `facts`
+  (hypotheses produced), `discarded`, `dropped`, `errors`, `last_error`
+  (a short reason, never a response body), `last_error_at` and
+  `backoff_until`, from in-memory counters. The Knowledge tab shows it
+  above the facts, and marks each hypothesis.
 
 ### 4.4 Trying doors, levers, signs and magic mouths safely
 
@@ -2839,6 +2940,11 @@ adapter, queueing and the dashboard indicator.
 process; only authored observations are sent; LLM facts are capped at 0.5
 confidence and never produce a clarity verdict, unlock or draft by
 themselves.
+*As built* (4.3.3, "F17 as built"): `interpreter.py`, off unless
+`--interpreter-url` is set; one daemon thread, a 50-id drop-oldest queue,
+one request at a time, back-off to 10 minutes; hypotheses with parser
+`llm/<model>/p1`, read only by the dashboard and, once F7 lands, by its
+lock ranking through `BotMemory.hypotheses`.
 
 **W1. `feat(learning)`: watch the owner, passive.** The tile animation
 and party vitals parsers, the recorder and `owner_observations` (4.14),
@@ -2953,8 +3059,11 @@ folded into the sections cited:
   opening or closing a gate or door, or showing text; anything else stays
   shadow-only.
 - **LLM (question 9).** Allowed, local only: an offline model on a lab
-  host, so no game text leaves the lab. Which host is decided when F17 is
-  next. Every limit in 4.3.3 still applies.
+  host, so no game text leaves the lab. Every limit in 4.3.3 still
+  applies. Decided 2026-12-18: a local OpenAI-compatible endpoint the
+  owner configures, its "medium" model (a 4B model with a 16k context),
+  and hypotheses may rank lock, lever and door trials (not shadow-only),
+  below any deterministic fact.
 - **Live character (question 10).** Overtaken by events: on 2026-11-18,
   after an owner-triggered operator assist gave her one gold coin, Sera paid
   the temple and was cured of depletion; she was not restarted. Her

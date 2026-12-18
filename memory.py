@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
+from .facts import HYPOTHESIS_CONFIDENCE, HYPOTHESIS_PREFIX, VERSION as FACTS_VERSION
 from .feedback import STRICT_LEGACY_PREFIX, issue_sha, newer as version_newer, relevant_version
 
 log = logging.getLogger(__name__)
@@ -262,6 +263,10 @@ class BotMemory:
             # (facts.VERSION): a repeat is read again only after it changes.
             _add_column(db, "facts", "inputs TEXT NOT NULL DEFAULT ''")
             _add_column(db, "observations", "facts_version TEXT")
+            # interpreted_by is the interpreter tag ("llm/<model>/<prompt
+            # version>", interpreter.py) that last answered for a reading:
+            # each is sent at most once per model and prompt version.
+            _add_column(db, "observations", "interpreted_by TEXT")
             # One row a fight (terrain.py): where she stood, how many hit
             # her at once and how it ended. Counts only: no attacker's or
             # other player's name.
@@ -815,9 +820,17 @@ class BotMemory:
         key = (self.server, self.account, folded, str(row["kind"]),
                str(row["subject"]), str(row["value"]))
         existing = db.execute(
-            """SELECT id FROM facts WHERE server = ? AND account = ? AND character = ?
+            """SELECT id, parser FROM facts WHERE server = ? AND account = ? AND character = ?
                  AND kind = ? AND subject = ? AND value = ?""", key).fetchone()
-        db.execute(
+        confidence, status = float(row["confidence"]), str(row["status"])
+        created = existing is None
+        if str(row["parser"]).startswith(HYPOTHESIS_PREFIX):
+            # A hypothesis (interpreter.py) is capped, never confirmed, and
+            # never relabels a fact a deterministic parser stated.
+            if existing is not None and not str(existing[1]).startswith(HYPOTHESIS_PREFIX):
+                return int(existing[0]), False
+            confidence, status = min(confidence, HYPOTHESIS_CONFIDENCE), "candidate"
+        written = db.execute(
             """INSERT INTO facts
                    (server, account, character, kind, subject, value, confidence,
                     status, observation_id, parser, detail, inputs, created_at,
@@ -825,33 +838,62 @@ class BotMemory:
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(server, account, character, kind, subject, value)
                DO UPDATE SET
-                   confidence = max(confidence, excluded.confidence),
+                   -- Hypotheses (parser llm/...): a deterministic fact keeps
+                   -- its parser and confidence against one, and replaces
+                   -- one's confidence, source and detail; otherwise the
+                   -- higher confidence wins and the first source stays.
+                   confidence = CASE
+                       WHEN substr(parser, 1, 4) != 'llm/'
+                            AND substr(excluded.parser, 1, 4) = 'llm/' THEN confidence
+                       WHEN substr(parser, 1, 4) = 'llm/'
+                            AND substr(excluded.parser, 1, 4) != 'llm/'
+                            THEN excluded.confidence
+                       ELSE max(confidence, excluded.confidence) END,
                    status = CASE WHEN excluded.status = 'confirmed'
                                  THEN 'confirmed' ELSE status END,
-                   observation_id = coalesce(observation_id, excluded.observation_id),
-                   parser = excluded.parser,
-                   detail = CASE WHEN detail = '' THEN excluded.detail ELSE detail END,
+                   observation_id = CASE
+                       WHEN substr(parser, 1, 4) = 'llm/'
+                            AND substr(excluded.parser, 1, 4) != 'llm/'
+                            THEN coalesce(excluded.observation_id, observation_id)
+                       ELSE coalesce(observation_id, excluded.observation_id) END,
+                   parser = CASE
+                       WHEN substr(parser, 1, 4) != 'llm/'
+                            AND substr(excluded.parser, 1, 4) = 'llm/' THEN parser
+                       ELSE excluded.parser END,
+                   detail = CASE
+                       WHEN substr(parser, 1, 4) = 'llm/'
+                            AND substr(excluded.parser, 1, 4) != 'llm/'
+                            THEN excluded.detail
+                       WHEN detail = '' THEN excluded.detail ELSE detail END,
                    inputs = CASE WHEN excluded.inputs = '' THEN inputs
                                  ELSE excluded.inputs END,
                    updated_at = max(updated_at, excluded.updated_at),
                    expires_at = CASE WHEN excluded.expires_at IS NULL THEN expires_at
                                      ELSE max(coalesce(expires_at, 0), excluded.expires_at)
-                                END""",
-            (*key, float(row["confidence"]), str(row["status"]),
+                                END
+               -- And a hypothesis never touches a deterministic fact at all
+               -- (the Python check above, again inside the statement).
+               WHERE NOT (substr(facts.parser, 1, 4) != 'llm/'
+                          AND substr(excluded.parser, 1, 4) = 'llm/')""",
+            (*key, confidence, status,
              row.get("observation_id"), str(row["parser"]),
              str(row.get("detail") or ""), str(row.get("inputs") or ""), at, at,
              row.get("expires_at")))
         (row_id,) = db.execute(
             """SELECT id FROM facts WHERE server = ? AND account = ? AND character = ?
                  AND kind = ? AND subject = ? AND value = ?""", key).fetchone()
-        if existing is None:
+        # A hypothesis that raced a parser's write and met the guard changed
+        # nothing: it is not new.
+        created = created and written.rowcount > 0
+        if created:
             self._fact_inserts += 1
             if self._fact_inserts % FACT_PRUNE_EVERY == 0:
                 self._prune_facts(db, folded)
-        return int(row_id), existing is None
+        return int(row_id), created
 
     def _prune_facts(self, db: sqlite3.Connection, character: str) -> None:
-        """Evict the least recently updated facts over the cap, candidates first."""
+        """Evict the least recently updated facts over the cap: hypotheses
+        first, then deterministic candidates, then confirmed facts."""
         scope = (self.server, self.account, character)
         (count,) = db.execute(
             """SELECT count(*) FROM facts
@@ -862,18 +904,24 @@ class BotMemory:
                 """DELETE FROM facts WHERE id IN (
                        SELECT id FROM facts
                        WHERE server = ? AND account = ? AND character = ?
-                       ORDER BY status = 'confirmed', updated_at, id LIMIT ?)""",
+                       ORDER BY status = 'confirmed', substr(parser, 1, 4) != 'llm/',
+                                updated_at, id LIMIT ?)""",
                 (*scope, excess))
 
     def facts(self, character: str, *, limit: int = 100, kind: str = "",
-              status: str = "", timeout: float = 10.0) -> list[dict[str, Any]]:
+              status: str = "", include_hypotheses: bool = False,
+              timeout: float = 10.0) -> list[dict[str, Any]]:
         """Her most recently updated facts, newest first, each with the map
-        and source name of the observation it came from."""
+        and source name of the observation it came from. The interpreter's
+        hypotheses (facts.HYPOTHESIS_PREFIX) are left out unless
+        ``include_hypotheses``: only the dashboard asks for them."""
         query = f"""SELECT {", ".join("f." + column for column in FACT_COLUMNS)},
                            o.map, o.source_name
                     FROM facts f LEFT JOIN observations o ON o.id = f.observation_id
                     WHERE f.server = ? AND f.account = ? AND f.character = ?"""
         params: list[Any] = [self.server, self.account, character.casefold()]
+        if not include_hypotheses:
+            query += " AND substr(f.parser, 1, 4) != 'llm/'"
         if kind:
             query += " AND f.kind = ?"
             params.append(kind)
@@ -887,13 +935,115 @@ class BotMemory:
             rows = db.execute(query, params).fetchall()
         return [dict(zip(columns, row)) for row in rows]
 
-    def fact_counts(self, character: str, *, timeout: float = 10.0) -> dict[str, int]:
-        """Stored facts by kind."""
+    def hypotheses(self, character: str, *, kind: str = "", subject: str = "",
+                   limit: int = 100, timeout: float = 10.0) -> list[dict[str, Any]]:
+        """The interpreter's hypotheses (interpreter.py, 4.3.3), newest
+        first, as ``facts`` rows: ``parser`` is "llm/<model>/<prompt
+        version>", ``confidence`` at most facts.HYPOTHESIS_CONFIDENCE and
+        ``status`` "candidate". The one reader meant for them is a ranking
+        of which lock, lever or door to try first (F7), where they add a
+        small capped weight below any deterministic fact. Nothing that opens
+        a route, files feedback, fights or judges a hint's clarity reads
+        them."""
+        query = f"""SELECT {", ".join("f." + column for column in FACT_COLUMNS)},
+                           o.map, o.source_name
+                    FROM facts f LEFT JOIN observations o ON o.id = f.observation_id
+                    WHERE f.server = ? AND f.account = ? AND f.character = ?
+                      AND substr(f.parser, 1, 4) = 'llm/'"""
+        params: list[Any] = [self.server, self.account, character.casefold()]
+        if kind:
+            query += " AND f.kind = ?"
+            params.append(kind)
+        if subject:
+            query += " AND f.subject = ?"
+            params.append(subject)
+        query += " ORDER BY f.updated_at DESC, f.id DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 1000)))
+        columns = (*FACT_COLUMNS, "map", "source_name")
+        with self._connect(timeout) as db:
+            rows = db.execute(query, params).fetchall()
+        return [dict(zip(columns, row)) for row in rows]
+
+    # The interpreter's reads and writes (interpreter.py): it runs on its own
+    # thread, and each call opens its own connection like every other.
+
+    def interpretation_candidates(self, character: str, tag: str, kinds: Iterable[str], *,
+                                  limit: int = 50, timeout: float = 10.0) -> list[int]:
+        """Ids of her readings the interpreter ``tag`` may still read, newest
+        first: authored, of these source kinds, read by the current parser
+        set (facts.VERSION), no deterministic fact cites them, and not yet
+        answered under ``tag``."""
+        kinds = sorted({str(kind) for kind in kinds})
+        if not kinds:
+            return []
         with self._connect(timeout) as db:
             rows = db.execute(
-                """SELECT kind, count(*) FROM facts
-                   WHERE server = ? AND account = ? AND character = ?
-                   GROUP BY kind""",
+                f"""SELECT o.id FROM observations o
+                    WHERE o.server = ? AND o.account = ? AND o.character = ?
+                      {self._interpretable("o", len(kinds))}
+                    ORDER BY o.last_at DESC, o.id DESC LIMIT ?""",
+                (self.server, self.account, character.casefold(), FACTS_VERSION,
+                 tag, *kinds, max(1, min(int(limit), 1000)))).fetchall()
+        return [int(row[0]) for row in rows]
+
+    def interpretation_input(self, character: str, observation_id: int, tag: str,
+                             kinds: Iterable[str], *, timeout: float = 10.0
+                             ) -> dict[str, Any] | None:
+        """The reading ``observation_id`` if the interpreter ``tag`` may read
+        it now (``interpretation_candidates``), else None."""
+        kinds = sorted({str(kind) for kind in kinds})
+        if not kinds:
+            return None
+        columns = ("id", "source_kind", "source_key", "source_name", "authored", "text")
+        with self._connect(timeout) as db:
+            row = db.execute(
+                f"""SELECT {", ".join("o." + column for column in columns)}
+                    FROM observations o
+                    WHERE o.server = ? AND o.account = ? AND o.character = ? AND o.id = ?
+                      {self._interpretable("o", len(kinds))}""",
+                (self.server, self.account, character.casefold(), int(observation_id),
+                 FACTS_VERSION, tag, *kinds)).fetchone()
+        return None if row is None else dict(zip(columns, row))
+
+    @staticmethod
+    def _interpretable(alias: str, kinds: int) -> str:
+        return f"""AND {alias}.authored = 1 AND {alias}.facts_version = ?
+                   AND coalesce({alias}.interpreted_by, '') != ?
+                   AND {alias}.source_kind IN ({", ".join("?" for _ in range(kinds))})
+                   AND NOT EXISTS (SELECT 1 FROM facts f
+                                   WHERE f.observation_id = {alias}.id
+                                     AND substr(f.parser, 1, 4) != 'llm/')"""
+
+    def record_interpretation(self, character: str, observation_id: int, tag: str,
+                              facts: list[dict[str, Any]] = (), *,
+                              timeout: float = 10.0) -> list[tuple[int, bool]]:
+        """Mark a reading answered by the interpreter ``tag`` and store the
+        hypotheses (``Fact.row()``, parser ``tag``) it gave, citing it, in
+        one transaction. Rows whose parser is not ``tag`` are refused."""
+        folded = character.casefold()
+        if any(str(fact.get("parser")) != tag for fact in facts) or \
+                not tag.startswith(HYPOTHESIS_PREFIX):
+            raise ValueError("interpretations store only their own hypotheses")
+        with self._connect(timeout) as db:
+            updated = db.execute(
+                """UPDATE observations SET interpreted_by = ?
+                   WHERE server = ? AND account = ? AND character = ? AND id = ?""",
+                (tag, self.server, self.account, folded, int(observation_id))).rowcount
+            if not updated:
+                return []
+            return [self._upsert_fact(db, folded, {**fact, "observation_id": int(observation_id)})
+                    for fact in facts]
+
+    def fact_counts(self, character: str, *, hypotheses: bool = False,
+                    timeout: float = 10.0) -> dict[str, int]:
+        """Stored facts by kind: the deterministic ones, or with
+        ``hypotheses`` only the interpreter's."""
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                f"""SELECT kind, count(*) FROM facts
+                    WHERE server = ? AND account = ? AND character = ?
+                      AND substr(parser, 1, 4) {"=" if hypotheses else "!="} 'llm/'
+                    GROUP BY kind""",
                 (self.server, self.account, character.casefold())).fetchall()
         return {kind: int(count) for kind, count in rows}
 
@@ -906,6 +1056,7 @@ class BotMemory:
                 """SELECT subject, value, updated_at FROM facts
                    WHERE server = ? AND account = ? AND character = ?
                      AND kind = 'tile-property' AND status = 'confirmed'
+                     AND substr(parser, 1, 4) != 'llm/'
                      AND expires_at > ? AND inputs = ?
                    ORDER BY updated_at DESC LIMIT ?""",
                 (self.server, self.account, character.casefold(), float(now),
