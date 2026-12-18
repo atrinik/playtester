@@ -267,9 +267,10 @@ def apply_threshold_overrides(policies: Iterable[Any], overrides: OwnerOverrides
         log.exception("owner overrides unreadable; her own thresholds hold")
         live = dict.fromkeys(THRESHOLDS)
     for policy in policies:
-        if policy is None or not hasattr(policy, "owner_base"):
+        base = getattr(policy, "owner_base", False)
+        if base is not None and not isinstance(base, tuple):
+            # No SafetyPolicy (a test double): nothing to set.
             continue
-        base = policy.owner_base
         if all(value is None for value in live.values()):
             if base is not None:
                 policy.heal_below, policy.flee_below = base
@@ -285,14 +286,19 @@ def apply_threshold_overrides(policies: Iterable[Any], overrides: OwnerOverrides
 
 
 def task_policies(task: Any) -> list[Any]:
-    """The SafetyPolicy of a task and of each child below it."""
-    found, seen = [], set()
-    while task is not None and id(task) not in seen and len(seen) < 8:
+    """The SafetyPolicy of a task and of each task below it: its child,
+    and a composite child's farm task and walk (FarmCircuitTask's
+    ``child.task`` and ``child.navigation``)."""
+    found, seen, pending = [], set(), [task]
+    while pending and len(seen) < 16:
+        task = pending.pop(0)
+        if task is None or id(task) in seen:
+            continue
         seen.add(id(task))
         policy = getattr(task, "safety", None)
-        if policy is not None:
+        if policy is not None and id(policy) not in {id(p) for p in found}:
             found.append(policy)
-        task = getattr(task, "child", None)
+        pending += [getattr(task, name, None) for name in ("child", "task", "navigation")]
     return found
 
 

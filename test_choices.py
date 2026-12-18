@@ -339,13 +339,14 @@ class OwnerOverrideTests(ChoiceTestCase):
     def test_threshold_overrides_last_while_live_and_her_own_lines_return(self):
         store = choices.OverrideStore()
         policy = SafetyPolicy()
-        task = types.SimpleNamespace(safety=policy,
-                                     child=types.SimpleNamespace(safety=SafetyPolicy()))
+        farm = types.SimpleNamespace(safety=SafetyPolicy())
+        task = types.SimpleNamespace(safety=policy, child=types.SimpleNamespace(
+            safety=SafetyPolicy(), child=types.SimpleNamespace(task=farm, navigation=None)))
         store.add(choices.OwnerOverride("threshold", lift="flee_below", value=0.2,
                                         expires_at=self.now + 30))
         choices.apply_threshold_overrides(choices.task_policies(task), store, self.now)
         self.assertEqual((policy.heal_below, policy.flee_below), (0.70, 0.2))
-        self.assertEqual(task.child.safety.flee_below, 0.2)
+        self.assertEqual((task.child.safety.flee_below, farm.safety.flee_below), (0.2, 0.2))
         self.now += 31
         choices.apply_threshold_overrides(choices.task_policies(task), store, self.now)
         self.assertEqual((policy.heal_below, policy.flee_below, policy.owner_base),
