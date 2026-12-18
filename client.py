@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import calendar
 from collections import deque
 import contextlib
@@ -1609,36 +1610,70 @@ class AtrinikClient:
                 self.state.farm_zone_last_checked)
         self._persist_character_memory()
 
-    def _lore_attempt_signature(self, item: Item) -> str:
-        literacy = next((
+    @staticmethod
+    def _literacy_level(inventory: list[Item]) -> int:
+        return next((
             int(skill.extra.get("level", 0) or 0)
-            for skill in self.state.inventory
+            for skill in inventory
             if skill.item_type == c.TYPE_SKILL and
             skill.name.casefold() == "literacy"), 0)
+
+    @staticmethod
+    def _lore_signature(literacy: int, item: Item) -> str:
         return json.dumps(
             [literacy, item.face, item.item_type, item.name.casefold()],
             ensure_ascii=False, separators=(",", ":"))
 
+    def _lore_index(self, inventory: list[Item]) -> tuple[
+            int, dict[str, list[int]], dict[int, int]]:
+        """Her Literacy level, read once, and for one pass over her
+        inventory each signature's positions and each tag's first one."""
+        literacy = self._literacy_level(inventory)
+        positions: dict[str, list[int]] = {}
+        first_tag: dict[int, int] = {}
+        for index, candidate in enumerate(inventory):
+            positions.setdefault(self._lore_signature(literacy, candidate),
+                                 []).append(index)
+            first_tag.setdefault(candidate.tag, index)
+        return literacy, positions, first_tag
+
+    def _lore_occurrence(self, item: Item, index: tuple) -> tuple[str, int]:
+        """The book's signature and which occurrence of it this is: the
+        books with its signature up to the first entry that is it or has
+        its tag (all of them when none does)."""
+        literacy, positions, first_tag = index
+        signature = self._lore_signature(literacy, item)
+        found = positions.get(signature, [])
+        stop = first_tag.get(item.tag)
+        return signature, (len(found) if stop is None
+                           else bisect.bisect_right(found, stop))
+
     def lore_book_attempted(self, item: Item) -> bool:
         """Whether this occurrence was tried at the current Literacy level."""
-        signature = self._lore_attempt_signature(item)
-        occurrence = 0
-        for candidate in self.state.inventory:
-            if self._lore_attempt_signature(candidate) == signature:
-                occurrence += 1
-            if candidate is item or candidate.tag == item.tag:
-                break
+        signature, occurrence = self._lore_occurrence(
+            item, self._lore_index(self.state.inventory))
         return self.state.lore_attempt_counts.get(signature, 0) >= occurrence
+
+    def lore_books_attempted(self) -> dict[int, bool]:
+        """lore_book_attempted for every book in her inventory, by its
+        id(), in one pass: her Literacy read once and each item's
+        signature made once. Live on 2026-12-18 (v1.167.0) the check
+        book by book, each signature rescanning her inventory, stalled
+        the event loop four times over a second (maintain_inventory)."""
+        inventory = self.state.inventory
+        index = self._lore_index(inventory)
+        counts = self.state.lore_attempt_counts
+        attempted = {}
+        for item in inventory:
+            if item.item_type == c.TYPE_BOOK:
+                signature, occurrence = self._lore_occurrence(item, index)
+                attempted[id(item)] = counts.get(signature, 0) >= occurrence
+        return attempted
 
     def mark_lore_book_attempted(self, item: Item) -> None:
         """Persist an occurrence count without relying on reconnect tags."""
-        signature = self._lore_attempt_signature(item)
-        occurrence = 0
-        for candidate in self.state.inventory:
-            if self._lore_attempt_signature(candidate) == signature:
-                occurrence += 1
-            if candidate is item or candidate.tag == item.tag:
-                break
+        signature, occurrence = self._lore_occurrence(
+            item, self._lore_index(self.state.inventory))
         self.state.lore_attempt_counts[signature] = max(
             occurrence, self.state.lore_attempt_counts.get(signature, 0))
         character = self.state.player_name or self.config.character

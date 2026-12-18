@@ -3893,6 +3893,69 @@ class ProtocolTests(unittest.TestCase):
             self.assertFalse(restored.lore_book_attempted(
                 restored.state.inventory[1]))
 
+    def test_lore_books_are_checked_in_one_pass_with_the_same_occurrences(self):
+        """Live on 2026-12-18 (v1.167.0) her lore-book check stalled the
+        event loop four times over a second (maintain_inventory): each
+        book's signature rescanned her inventory for Literacy, about
+        books x items squared per pass. A check now reads her inventory
+        once, and one pass gives every book's answer, the same occurrence
+        by occurrence as the check book by book always did."""
+        client = AtrinikClient(ClientConfig(host="zoey", account="account-a"))
+        client.state.player_tag = 7
+        names = ("Paper List of Creatures", "paper list of creatures", "Old Diary",
+                 "torn scroll", "Old diary")
+        items = [Item(100 + index, face=80 + index % 2,
+                      item_type=c.TYPE_BOOK if index % 7 else c.TYPE_SCROLL,
+                      name=names[index % len(names)])
+                 for index in range(120)]
+        items.insert(60, Item(1, item_type=c.TYPE_SKILL, name="Literacy",
+                              extra={"level": 3}))
+        for item in items:
+            client.state.place_item(item, client.state.player_tag)
+
+        def signature(literacy, item):
+            return json.dumps([literacy, item.face, item.item_type, item.name.casefold()],
+                              ensure_ascii=False, separators=(",", ":"))
+
+        def before(item):
+            # Main's check (#191's era), Literacy read once for speed.
+            inventory = client.state.inventory
+            literacy = next(int(skill.extra.get("level", 0) or 0) for skill in inventory
+                            if skill.item_type == c.TYPE_SKILL and
+                            skill.name.casefold() == "literacy")
+            wanted, occurrence = signature(literacy, item), 0
+            for candidate in inventory:
+                if signature(literacy, candidate) == wanted:
+                    occurrence += 1
+                if candidate is item or candidate.tag == item.tag:
+                    break
+            return client.state.lore_attempt_counts.get(wanted, 0) >= occurrence
+
+        books = [item for item in items if item.item_type == c.TYPE_BOOK]
+        reads = [0]
+        inventory = GameState.inventory
+
+        def counted(state):
+            reads[0] += 1
+            return inventory.fget(state)
+
+        with patch.object(GameState, "inventory", property(counted)):
+            client.lore_book_attempted(books[-1])
+            client.mark_lore_book_attempted(books[3])
+            self.assertEqual(reads[0], 2)
+            client.lore_books_attempted()
+            self.assertEqual(reads[0], 3)
+        for literacy, item, count in ((3, books[0], 4), (3, books[1], 9), (2, books[2], 5)):
+            client.state.lore_attempt_counts[signature(literacy, item)] = count
+        for mark in (books[50], books[51], books[90]):
+            client.mark_lore_book_attempted(mark)
+        expected = {id(book): before(book) for book in books}
+        self.assertIn(True, expected.values())
+        self.assertIn(False, expected.values())
+        self.assertEqual(client.lore_books_attempted(), expected)
+        self.assertEqual({id(book): client.lore_book_attempted(book) for book in books},
+                         expected)
+
     def test_savebed_location_persists_across_restarts(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "state.json")
