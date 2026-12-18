@@ -7327,6 +7327,107 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(len(client.direct_moves), 2)
         self.assertNotEqual(client.direct_moves[1][0], first_direction)
 
+    @staticmethod
+    def _patrol_farm(client, at=(1, 11), goal=(7, 9)):
+        client.state.map.tiles.clear()
+        client.state.map.world_x, client.state.map.world_y = at
+        client.recorded = []
+        client.record_action = (
+            lambda action, detail="": client.recorded.append(
+                (action, detail)))
+        node = MapNode(path="/test", width=12, height=14)
+        node.terrain = {(x, y): 1 for x in range(12) for y in range(14)}
+        task = FarmTask(zone="/test", patrol=[goal])
+        task.map_node, task.map_bounds = node, (12, 14)
+        return task
+
+    def test_farm_patrol_never_steps_through_a_walk_on_exit(self):
+        # A walk-on exit on her way teleports her off the patrol: her step
+        # goes no further than it. One that is her goal she steps onto.
+        client = self._combat_client()
+        task = self._patrol_farm(client, at=(1, 5), goal=(5, 5))
+        # One row, its third square a walk-on exit.
+        task.map_node.terrain = {(x, 5): 1 for x in range(12)}
+        task.map_node.automatic_exits = {(2, 5)}
+        self.assertEqual(task.patrol_step_direction((1, 5), (5, 5)), 0)
+        east = next(direction for direction, delta in
+                    c.DIRECTION_DELTAS.items() if delta == (1, 0))
+        self.assertEqual(task.patrol_step_direction((1, 5), (2, 5)), east)
+        asyncio.run(task.tick(client))
+        self.assertEqual(client.direct_moves, [])
+
+    def test_farm_patrol_forgets_learned_blocks_that_cut_its_way(self):
+        client = self._combat_client()
+        task = self._patrol_farm(client)
+        ring = {("/test", 1 + dx, 11 + dy) for dx, dy in
+                c.DIRECTION_DELTAS.values() if (dx, dy) != (0, 0)}
+        # Another map's marks stay.
+        task._patrol_blocked = ring | {("/other", 3, 3)}
+        asyncio.run(task.tick(client))
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertEqual(task._patrol_blocked, {("/other", 3, 3)})
+        self.assertEqual(
+            [entry for entry in client.recorded
+             if entry[0] == "patrol-blocks-reset"],
+            [("patrol-blocks-reset", f"goal=7,9 count={len(ring)}")])
+        # Learned again within PATROL_BLOCK_RESET_SECONDS, they hold her
+        # (a square truly blocked is not retried every step), noted.
+        task._patrol_step_attempt = None
+        task._patrol_blocked = set(ring)
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertEqual(task._patrol_blocked, ring)
+        self.assertIn(("patrol-hold", "goal=7,9 reason=learned-blocks"),
+                      client.recorded)
+        task._patrol_blocks_reset_at -= task.PATROL_BLOCK_RESET_SECONDS
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertEqual(len(client.direct_moves), 2)
+        self.assertEqual(task._patrol_blocked, set())
+        # Marks that leave a way round are kept, and stepped round.
+        client = self._combat_client()
+        task = self._patrol_farm(client)
+        task._patrol_blocked = {("/test", 2, 10)}
+        asyncio.run(task.tick(client))
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertEqual(task._patrol_blocked, {("/test", 2, 10)})
+        self.assertNotIn("patrol-blocks-reset",
+                         [action for action, _ in client.recorded])
+
+    def test_farm_patrol_hold_without_a_step_is_noted_once_a_minute(self):
+        client = self._combat_client()
+        task = self._patrol_farm(client)
+        # Walls all round her: no step at all, learned or not.
+        task.map_node.blocked.update(
+            (1 + dx, 11 + dy) for dx, dy in c.DIRECTION_DELTAS.values()
+            if (dx, dy) != (0, 0))
+
+        def holds():
+            return [entry for entry in client.recorded
+                    if entry[0] == "patrol-hold"]
+
+        for _ in range(3):
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+        self.assertEqual(client.direct_moves, [])
+        self.assertEqual(holds(),
+                         [("patrol-hold", "goal=7,9 reason=no-step")])
+        task._patrol_hold_noted_at -= 61.0
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertEqual(len(holds()), 2)
+        # On her one patrol square (a wait for respawns) she notes nothing,
+        # minute after minute.
+        client = self._combat_client()
+        task = self._patrol_farm(client, at=(7, 9))
+        for _ in range(5):
+            task._patrol_hold_noted_at -= 61.0
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+        self.assertEqual(client.direct_moves, [])
+        self.assertEqual(holds(), [])
+
     def test_farm_patrol_holds_between_neighbouring_squares(self):
         # Live on 2026-12-11 she paced between two neighbouring patrol
         # squares every 2 s while she waited for respawns.
@@ -17131,6 +17232,90 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             client.state.inventory[-2].extra["level"] = 1
             farm = quest_kill("aoe")
             self.assertEqual({key: getattr(farm, key) for key in bare}, bare)
+
+    def test_an_idle_galann_kill_step_fails_its_errand_within_minutes(self):
+        # Live on 2026-12-18 (v1.165.0) the kill step stood silent at
+        # (18, 17) in Torathog's outpost from 01:13:54 until the errand's
+        # ~70-minute cap failed it at 02:00:13.
+        import sys
+        from types import SimpleNamespace
+        from .catalog_quest_tasks import (QUEST_KILL_IDLE_SECONDS,
+                                          QuestErrandTask, QuestKillTask)
+        module = sys.modules[QuestKillTask.__module__]
+        policy = POLICIES[AutoplayTask.GALANN_QUEST]
+        part = "Enemy of the Past"
+        kill = policy.parts[part].action
+
+        async def noop(*args, **kwargs):
+            return None
+
+        def errand(clock):
+            client = self._gandyld_client(level=43)
+            client.request_quests = noop
+            client.state.quests[AutoplayTask.GALANN_QUEST] = QuestProgress(
+                AutoplayTask.GALANN_QUEST, status="incomplete",
+                parts=[QuestPartProgress(part, current=0, required=1)])
+            client.state.map.tiles.clear()
+            client.state.map.path = kill.place.map_path
+            client.state.map.world_x, client.state.map.world_y = 18, 17
+            task = QuestErrandTask(built_graph(), policy,
+                                   max_seconds=70 * 60)
+            task.child = task._action_task(kill, part, client=client)
+            task.child.navigation.status = TaskStatus.COMPLETE
+            self.assertIsInstance(task.child.task, QuestKillTask)
+            return client, task
+
+        def run(client, task, clock, at):
+            # Her ticks come at most 20 s apart.
+            while clock[0] + 20.0 < at:
+                clock[0] += 20.0
+                asyncio.run(task.tick(client))
+            clock[0] = at
+            asyncio.run(task.tick(client))
+
+        clock = [1000.0]
+        fake_time = SimpleNamespace(monotonic=lambda: clock[0],
+                                    time=time.time)
+        # Her farm's own tick stands her still: no step, no fight.
+        with patch.object(module, "time", fake_time), \
+                patch.object(FarmTask, "tick", noop):
+            client, task = errand(clock)
+            run(client, task, clock, 1000.0)
+            run(client, task, clock, 1000.0 + QUEST_KILL_IDLE_SECONDS - 1)
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            run(client, task, clock, 1000.0 + QUEST_KILL_IDLE_SECONDS)
+            self.assertEqual(task.status, TaskStatus.FAILED)
+            self.assertIn(
+                "kill step idle 10 min: no progress toward Torathog",
+                task.error)
+            self.assertLess(QUEST_KILL_IDLE_SECONDS, task.max_seconds / 2)
+            # Torathog in view, or a move of hers, is progress.
+            client, task = errand(clock)
+            run(client, task, clock, 1000.0)
+            client.state.map.tile(10, 8).objects[3] = MapObject(
+                3, 1, 0, 0, name="stone giant Torathog", target_id=229,
+                target_hp=100)
+            run(client, task, clock, 1000.0 + QUEST_KILL_IDLE_SECONDS)
+            client.state.map.tiles.clear()
+            client.state.map.world_x = 17
+            run(client, task, clock, 1000.0 + 2 * QUEST_KILL_IDLE_SECONDS)
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            run(client, task, clock, 1000.0 + 3 * QUEST_KILL_IDLE_SECONDS)
+            self.assertEqual(task.status, TaskStatus.FAILED)
+            # A gap in her ticks (a reconnect onto the same square) is no
+            # idle time.
+            client, task = errand(clock)
+            clock[0] = 1000.0
+            run(client, task, clock, 1000.0)
+            run(client, task, clock, 1000.0 + QUEST_KILL_IDLE_SECONDS - 60)
+            clock[0] += QUEST_KILL_IDLE_SECONDS
+            asyncio.run(task.tick(client))
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            run(client, task, clock,
+                clock[0] + QUEST_KILL_IDLE_SECONDS - 20)
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            run(client, task, clock, clock[0] + 20)
+            self.assertEqual(task.status, TaskStatus.FAILED)
 
     def test_gandyld_report_routes_back_out_of_the_old_outpost(self):
         graph = built_graph()
