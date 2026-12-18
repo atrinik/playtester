@@ -60705,6 +60705,29 @@ class InterpreterTests(unittest.TestCase):
                           status["discarded"], status["discard_reasons"]),
                          (0, 0, "", 1, {"name not in the text": 1}))
 
+    def test_rejects_are_counted_once_each_with_their_own_reasons(self):
+        import sqlite3
+        interpreter = self.interpreter()
+        first, second = self.reading(), self.reading("The brass key sleeps below the lake.")
+        # The store fails once: the reading is re-sent, and counted once.
+        self.replies.append((200, interpreter_answer([{"kind": "key-name", "name": "golden key"}])))
+        with patch.object(self.store, "record_interpretation", side_effect=sqlite3.OperationalError):
+            interpreter.offer("Sera", first)
+            with self.assertRaises(sqlite3.Error):
+                interpreter.step()
+        self.assertEqual((interpreter.rejected, dict(interpreter.discard_reasons)), (0, {}))
+        self.replies.append((200, interpreter_answer([{"kind": "key-name", "name": "golden key"}])))
+        interpreter.offer("Sera", first)
+        interpreter.step()
+        self.replies.append((200, interpreter_answer([{"kind": "key-name", "name": "kobold king"},
+                                                      {"kind": "key-name", "name": "kobold king"}])))
+        interpreter.offer("Sera", second)
+        interpreter.step()
+        status = interpreter.status()
+        # The last reject says only its own answer's reasons.
+        self.assertEqual((status["rejected"], status["last_reject"], status["discard_reasons"]),
+                         (2, "name not in the text (2)", {"name not in the text": 3}))
+
     def test_the_null_and_local_interpreters_report_the_same_fields(self):
         from .interpreter import NullInterpreter
         self.assertEqual(set(NullInterpreter().status()), set(self.interpreter().status()))
@@ -60832,6 +60855,10 @@ class InterpreterTests(unittest.TestCase):
         self.assertEqual(self.store.interpretation_candidates(
             "Sera", interpreter.tag, ("book",)), [])
         self.assertEqual(interpreter._failures, 2)
+        # A skip is a discard with its own reason, never a reject.
+        status = interpreter.status()
+        self.assertEqual((status["discard_reasons"], status["rejected"]),
+                         ({"reading skipped after refusals": 1}, 0))
         # Each skip needs a fresh real answer first: a later change of the
         # endpoint never burns her readings one by one.
         self.assertFalse(interpreter._endpoint_ok)

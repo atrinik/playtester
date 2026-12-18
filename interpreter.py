@@ -516,12 +516,14 @@ class LocalInterpreter:
         with self._lock:
             queued = len(self._queue)
             reasons = dict(self.discard_reasons.most_common())
+            rejected, last_reject, last_reject_at = (
+                self.rejected, self.last_reject, self.last_reject_at)
         return {"active": True, "model": self.model, "parser": self.tag,
                 "queue": queued, "queue_limit": self.queue_limit, "sent": self.sent,
                 "answered": self.answered, "facts": self.produced,
-                "discarded": self.discarded, "rejected": self.rejected,
-                "discard_reasons": reasons, "last_reject": self.last_reject,
-                "last_reject_at": self.last_reject_at, "dropped": self.dropped,
+                "discarded": self.discarded, "rejected": rejected,
+                "discard_reasons": reasons, "last_reject": last_reject,
+                "last_reject_at": last_reject_at, "dropped": self.dropped,
                 "errors": self.errors, "last_error": self.last_error,
                 "last_error_at": self.last_error_at, "backoff_until": self.backoff_until}
 
@@ -595,14 +597,16 @@ class LocalInterpreter:
         self.produced += sum(1 for _, created in stored if created)
         self.discarded += discarded
         # Counted once the reading is stored: a store failure re-sends it.
-        with self._lock:   # status() copies it from the dashboard's thread
+        rejected = bool(parsed and discarded and not found)
+        with self._lock:   # status() reads them from the dashboard's thread
             self.discard_reasons.update(reasons)
-        if parsed and discarded and not found:
-            self.rejected += 1
-            self.last_reject = ", ".join(
-                f"{reason} ({count})" if count > 1 else reason
-                for reason, count in reasons.most_common())[:ERROR_LIMIT]
-            self.last_reject_at = self.clock()
+            if rejected:
+                self.rejected += 1
+                self.last_reject = ", ".join(
+                    f"{reason} ({count})" if count > 1 else reason
+                    for reason, count in reasons.most_common())[:ERROR_LIMIT]
+                self.last_reject_at = self.clock()
+        if rejected:
             log.info("interpreter: answer kept nothing: %s", self.last_reject)
         return 0.0
 

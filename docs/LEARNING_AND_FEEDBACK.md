@@ -755,13 +755,14 @@ monologues, quest descriptions. It is **optional and off by default**:
   the text, name she does not know, name too generic, no known attack
   type, over the per-reading limit; her names not loaded and reading has
   no subject, which are her side, not the model's; reading skipped after
-  refusals), `rejected` (answers that gave claims and kept none) with
+  refusals), `rejected` (answers that kept nothing: no claim passed, or
+  not the schema's JSON) with
   `last_reject` (that answer's reasons) and `last_reject_at`, `dropped`,
   `errors` (no usable answer: connection, HTTP, a cut or malformed
   reply, a reading skipped, her memory unavailable), `last_error` (a
   short reason, never a response body), `last_error_at` and
-  `backoff_until`, from in-memory counters, counted once the reading is
-  stored. A rejected answer is validation working, so it is never an
+  `backoff_until`, from in-memory counters (the discard reasons and
+  rejects are counted once the reading is stored). A rejected answer is validation working, so it is never an
   error and never backs off. The Knowledge tab shows it above the facts,
   with rejects and the last one's reasons apart from errors (every reason
   on hover), and marks each hypothesis.
