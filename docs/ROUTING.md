@@ -2089,6 +2089,16 @@ farm choice only ever found no route there.
   defence and critical escape, but not the circuit's transit guards a farm
   walk passes first (transit emergency recall, low-health retreat, route
   death hold, recall wand wait).
+- **Dashboard.** `/api/state` has a `key_hunts` field (slow poll), shown
+  under the ranking in the Farming tab: each lock she hunted and still
+  lacks, with its key, carrier and map, the last try (`outcome`: hunting,
+  failed, dropped, interrupted, or done for a key lost since) and its
+  reason, the careful-clear retry if its walk took one, and `next_at`,
+  when the back-off ends (`key_hunt_retry_at`, the time
+  `key_hunt_failed_recently` turns false). It reads only the in-memory
+  decision ledger, her task tree and the cached unlock state; a key she
+  never hunted is not listed, since knowing which keys a ranked spot needs
+  takes the reach searches above.
 
 ## 5. Phased plan
 
