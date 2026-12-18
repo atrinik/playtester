@@ -751,8 +751,13 @@ monologues, quest descriptions. It is **optional and off by default**:
   `parser`, `queue` and `queue_limit`, `sent`, `answered`, `facts`
   (hypotheses produced), `discarded`, `dropped`, `errors`, `last_error`
   (a short reason, never a response body), `last_error_at` and
-  `backoff_until`, from in-memory counters. The Knowledge tab shows it
-  above the facts, and marks each hypothesis.
+  `backoff_until`, from in-memory counters, and `recent`: the last 20
+  answered readings, newest first, each with its source kind and name,
+  outcome (kept, rejected: no fact validated, skipped: refused too often,
+  or none), the facts kept (kind and name, at most 5), how many were new
+  and how many discarded; never the text. The Knowledge tab shows it
+  above the facts, and marks each hypothesis; the Internals tab lists the
+  recent readings.
 
 ### 4.4 Trying doors, levers, signs and magic mouths safely
 
