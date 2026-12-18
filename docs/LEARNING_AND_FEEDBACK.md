@@ -749,10 +749,18 @@ monologues, quest descriptions. It is **optional and off by default**:
   they are stored and shown only.
 - **Dashboard.** `/api/state` has `interpreter`: `active`, `model`,
   `parser`, `queue` and `queue_limit`, `sent`, `answered`, `facts`
-  (hypotheses produced), `discarded`, `dropped`, `errors`, `last_error`
-  (a short reason, never a response body), `last_error_at` and
-  `backoff_until`, from in-memory counters. The Knowledge tab shows it
-  above the facts, and marks each hypothesis.
+  (hypotheses produced), `discarded` (claims validation turned down),
+  `discard_reasons` (those claims counted by reason: not the schema's
+  JSON, malformed claim, name not in the text, name she does not know,
+  name too generic, no known attack type, over the per-reading limit),
+  `rejected` (answers that kept no claim) with `last_reject` and
+  `last_reject_at`, `dropped`, `errors` (only failures to get an
+  answer: connection, HTTP, a cut or malformed reply), `last_error` (a
+  short reason, never a response body), `last_error_at` and
+  `backoff_until`, from in-memory counters. A rejected answer is
+  validation working, so it is never an error and never backs off. The
+  Knowledge tab shows it above the facts, with rejects and their main
+  reason apart from errors, and marks each hypothesis.
 
 ### 4.4 Trying doors, levers, signs and magic mouths safely
 

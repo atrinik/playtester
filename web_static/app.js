@@ -883,13 +883,18 @@ function renderFacts(k) {
 }
 $("#fact-kind").onchange = pollKnowledge;
 // The optional offline interpreter (interpreter.py): which one is active,
-// its queue, the facts it produced and its last error. textContent only.
+// its queue, the facts it produced, the answers validation turned down
+// (and why) apart from real errors (no answer at all). textContent only.
 function renderInterpreter() {
-  const i = slow.interpreter;
-  if (!i) { $("#interpreter-summary").textContent = ""; return; }
-  $("#interpreter-summary").textContent = !i.active ? "Interpreter: off (no endpoint configured; no text leaves her)" :
-    `Interpreter: ${i.model} · ${i.queue}/${i.queue_limit} queued · ${i.facts} hypothes${i.facts === 1 ? "is" : "es"} · ${i.answered} read` +
-    (i.last_error ? ` · last error: ${i.last_error}` : "");
+  const i = slow.interpreter, line = $("#interpreter-summary");
+  if (!i) { line.textContent = ""; line.title = ""; return; }
+  if (!i.active) { line.textContent = "Interpreter: off (no endpoint configured; no text leaves her)"; line.title = ""; return; }
+  const reasons = Object.entries(i.discard_reasons || {});
+  const rejected = i.rejected || 0, errors = i.errors || 0;
+  line.textContent = `Interpreter: ${i.model} · ${i.queue}/${i.queue_limit} queued · ${i.facts} hypothes${i.facts === 1 ? "is" : "es"} · ${i.answered} read` +
+    (rejected ? ` · ${rejected} turned down by validation` + (reasons.length ? ` (mostly: ${reasons[0][0]})` : "") : "") +
+    (errors ? ` · ${errors} error${errors === 1 ? "" : "s"}, last: ${i.last_error}` : "");
+  line.title = reasons.length ? "Claims discarded by validation: " + reasons.map(([why, n]) => `${why} ${n}`).join(", ") : "";
 }
 // ---------- learned route subjects (read-only; docs/ROUTING.md 4.4, 4.8) ----------
 // Built with node() and textContent only. route_costs.py reads the same rows.

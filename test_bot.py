@@ -36838,7 +36838,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=43", page)
+        self.assertIn(b"/app.js?v=44", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -60472,8 +60472,17 @@ class InterpreterTests(unittest.TestCase):
             {"kind": "weakness", "name": "kobold", "attack": "tickling"},
             {"kind": "key-name", "name": 7}, "brass key", None,
         ]
-        found, discarded = validate(json.dumps({"facts": bad}), observation, self.NAMES, tag)
+        reasons = collections.Counter()
+        found, discarded = validate(json.dumps({"facts": bad}), observation, self.NAMES, tag,
+                                    reasons)
         self.assertEqual((found, discarded), ([], len(bad)))
+        # Each discard says why (shown on the Knowledge tab).
+        self.assertEqual(reasons, collections.Counter({
+            "malformed claim": 5, "name not in the text": 1,
+            "name she does not know": 1, "no known attack type": 1}))
+        reasons = collections.Counter()
+        validate("not json", observation, self.NAMES, tag, reasons)
+        self.assertEqual(reasons, collections.Counter({"not the schema's JSON": 1}))
         # Without the names list nothing validates.
         good = json.dumps({"facts": [{"kind": "key-name", "name": "brass key"}]})
         self.assertEqual(validate(good, observation, None, tag), ([], 1))
@@ -60493,7 +60502,12 @@ class InterpreterTests(unittest.TestCase):
         status = interpreter.status()
         self.assertEqual((status["facts"], status["discarded"], status["answered"]),
                          (0, len(bad), 1))
-        self.assertEqual(status["last_error"], "answer did not validate")
+        # Turned down by validation: a reject with its reasons, not an error.
+        self.assertEqual((status["rejected"], status["errors"], status["last_error"]),
+                         (1, 0, ""))
+        self.assertTrue(status["last_reject"].startswith("answer kept nothing: "))
+        self.assertEqual(sum(status["discard_reasons"].values()), len(bad))
+        self.assertIsNone(interpreter.backoff_until)
         self.assertEqual(self.store.hypotheses("Sera"), [])
         self.assertEqual(self.store.interpretation_candidates(
             "Sera", interpreter.tag, ("book",)), [])
