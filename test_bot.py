@@ -36838,7 +36838,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=43", page)
+        self.assertIn(b"/app.js?v=45", page)
+        self.assertIn(b"/style.css?v=20", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -60472,8 +60473,17 @@ class InterpreterTests(unittest.TestCase):
             {"kind": "weakness", "name": "kobold", "attack": "tickling"},
             {"kind": "key-name", "name": 7}, "brass key", None,
         ]
-        found, discarded = validate(json.dumps({"facts": bad}), observation, self.NAMES, tag)
+        reasons = collections.Counter()
+        found, discarded = validate(json.dumps({"facts": bad}), observation, self.NAMES, tag,
+                                    reasons)
         self.assertEqual((found, discarded), ([], len(bad)))
+        # Each discard says why (shown on the Knowledge tab).
+        self.assertEqual(reasons, collections.Counter({
+            "malformed claim": 5, "name not in the text": 1,
+            "name she does not know": 1, "no known attack type": 1}))
+        reasons = collections.Counter()
+        validate("not json", observation, self.NAMES, tag, reasons)
+        self.assertEqual(reasons, collections.Counter({"not the schema's JSON": 1}))
         # Without the names list nothing validates.
         good = json.dumps({"facts": [{"kind": "key-name", "name": "brass key"}]})
         self.assertEqual(validate(good, observation, None, tag), ([], 1))
@@ -60493,7 +60503,12 @@ class InterpreterTests(unittest.TestCase):
         status = interpreter.status()
         self.assertEqual((status["facts"], status["discarded"], status["answered"]),
                          (0, len(bad), 1))
-        self.assertEqual(status["last_error"], "answer did not validate")
+        # Turned down by validation: a reject with its reasons, not an error.
+        self.assertEqual((status["rejected"], status["errors"], status["last_error"]),
+                         (1, 0, ""))
+        self.assertTrue(status["last_reject"])
+        self.assertEqual(sum(status["discard_reasons"].values()), len(bad))
+        self.assertIsNone(interpreter.backoff_until)
         self.assertEqual(self.store.hypotheses("Sera"), [])
         self.assertEqual(self.store.interpretation_candidates(
             "Sera", interpreter.tag, ("book",)), [])
@@ -60655,6 +60670,72 @@ class InterpreterTests(unittest.TestCase):
         modules = {name for pair in imports for name in pair if name}
         self.assertLessEqual(modules, {"facts", "observations", "planner"})
 
+    def test_each_discard_names_its_reason(self):
+        from . import interpreter as interp
+        tag = "llm/medium/p1"
+
+        def reasons(answer, observation, names=self.NAMES):
+            counted = collections.Counter()
+            interp.validate(json.dumps({"facts": answer}), observation, names, tag, counted)
+            return dict(counted)
+
+        door = {"text": "The door and the doors open with the brass key.", "source_key": "book:x"}
+        names = self.NAMES | {"door"}
+        # Generic names are refused before (and apart from) unknown ones.
+        self.assertEqual(reasons([{"kind": "key-name", "name": "door"},
+                                  {"kind": "key-name", "name": "doors"}], door, names),
+                         {interp.GENERIC_NAME: 2})
+        # Her side, not the model's: no names to check against, no subject.
+        good = [{"kind": "key-name", "name": "brass key"}]
+        self.assertEqual(reasons(good, door, None), {interp.NO_NAMES: 1})
+        self.assertEqual(reasons(good, {"text": door["text"]}), {interp.NO_SUBJECT: 1})
+        # A valid claim past the per-reading cap.
+        both = {"text": "The brass key is here; kobolds are weak to fire.", "source_key": "book:x"}
+        with patch.object(interp, "FACTS_PER_READING", 1):
+            self.assertEqual(reasons(good + [{"kind": "weakness", "name": "kobolds",
+                                              "attack": "fire"}], both),
+                             {interp.OVER_LIMIT: 1})
+
+    def test_an_answer_that_keeps_some_claims_is_not_a_reject(self):
+        reading = self.reading()
+        self.replies.append((200, interpreter_answer([
+            {"kind": "key-name", "name": "brass key", "quote": "", "confidence": 0.4},
+            {"kind": "key-name", "name": "golden key", "quote": "", "confidence": 0.4}])))
+        interpreter = self.interpreter()
+        interpreter.offer("Sera", reading)
+        interpreter.step()
+        status = interpreter.status()
+        self.assertEqual((status["rejected"], status["errors"], status["last_reject"],
+                          status["discarded"], status["discard_reasons"]),
+                         (0, 0, "", 1, {"name not in the text": 1}))
+
+    def test_rejects_are_counted_once_each_with_their_own_reasons(self):
+        import sqlite3
+        interpreter = self.interpreter()
+        first, second = self.reading(), self.reading("The brass key sleeps below the lake.")
+        # The store fails once: the reading is re-sent, and counted once.
+        self.replies.append((200, interpreter_answer([{"kind": "key-name", "name": "golden key"}])))
+        with patch.object(self.store, "record_interpretation", side_effect=sqlite3.OperationalError):
+            interpreter.offer("Sera", first)
+            with self.assertRaises(sqlite3.Error):
+                interpreter.step()
+        self.assertEqual((interpreter.rejected, dict(interpreter.discard_reasons)), (0, {}))
+        self.replies.append((200, interpreter_answer([{"kind": "key-name", "name": "golden key"}])))
+        interpreter.offer("Sera", first)
+        interpreter.step()
+        self.replies.append((200, interpreter_answer([{"kind": "key-name", "name": "kobold king"},
+                                                      {"kind": "key-name", "name": "kobold king"}])))
+        interpreter.offer("Sera", second)
+        interpreter.step()
+        status = interpreter.status()
+        # The last reject says only its own answer's reasons.
+        self.assertEqual((status["rejected"], status["last_reject"], status["discard_reasons"]),
+                         (2, "name not in the text (2)", {"name not in the text": 3}))
+
+    def test_the_null_and_local_interpreters_report_the_same_fields(self):
+        from .interpreter import NullInterpreter
+        self.assertEqual(set(NullInterpreter().status()), set(self.interpreter().status()))
+
     def test_the_dashboard_shows_the_interpreter(self):
         client = AtrinikClient(ClientConfig(character="Sera"))
 
@@ -60676,7 +60757,7 @@ class InterpreterTests(unittest.TestCase):
         static = Path(__file__).resolve().parent / "web_static"
         script, page = (static / "app.js").read_text(), (static / "index.html").read_text()
         self.assertIn("function renderInterpreter", script)
-        self.assertIn(",interpreter\"", script)
+        self.assertIn(",interpreter,", script)
         self.assertIn('id="interpreter-summary"', page)
 
     def test_a_fake_endpoint_answers_on_the_interpreter_thread(self):
@@ -60778,6 +60859,10 @@ class InterpreterTests(unittest.TestCase):
         self.assertEqual(self.store.interpretation_candidates(
             "Sera", interpreter.tag, ("book",)), [])
         self.assertEqual(interpreter._failures, 2)
+        # A skip is a discard with its own reason, never a reject.
+        status = interpreter.status()
+        self.assertEqual((status["discard_reasons"], status["rejected"]),
+                         ({"reading skipped after refusals": 1}, 0))
         # Each skip needs a fresh real answer first: a later change of the
         # endpoint never burns her readings one by one.
         self.assertFalse(interpreter._endpoint_ok)
@@ -60929,6 +61014,550 @@ class InterpreterTests(unittest.TestCase):
                     "quest-part", f"book:{index}", "kobold", 0.5, tag).row(at=100 + index))
         self.assertEqual(self.store.fact_counts("Sera"), {"key-name": 2, "key-holder": 1})
         self.assertEqual(self.store.fact_counts("Sera", hypotheses=True), {"quest-part": 2})
+
+    def test_the_dashboard_lists_her_recent_readings(self):
+        # The Internals tab's recent readings: what each answer kept and
+        # discarded, newest first, bounded; never the text, and nothing
+        # counted differently (errors and last_error as before).
+        from .interpreter import RECENT_LIMIT
+        kept = self.reading()
+        rejected = self.reading("The brass key sleeps below the lake.")
+        self.replies.append((200, interpreter_answer([
+            {"kind": "key-name", "name": "brass key", "attack": "", "quote": "",
+             "confidence": 0.4},
+            {"kind": "key-name", "name": "invented key", "attack": "", "quote": "",
+             "confidence": 0.4}])))
+        self.replies.append((200, interpreter_answer([
+            {"kind": "key-name", "name": "made up", "attack": "", "quote": "",
+             "confidence": 0.4}])))
+        interpreter = self.interpreter()
+        interpreter.offer("Sera", kept)
+        interpreter.step()
+        interpreter.offer("Sera", rejected)
+        interpreter.step()
+        status = interpreter.status()
+        newest, oldest = status["recent"]
+        self.assertEqual((oldest["id"], oldest["outcome"], oldest["kept"], oldest["new"],
+                          oldest["discarded"], oldest["source"], oldest["name"]),
+                         (kept, "kept", ["key-name: brass key"], 1, 1, "book", "old tale"))
+        self.assertEqual((newest["id"], newest["outcome"], newest["kept"], newest["discarded"]),
+                         (rejected, "rejected", [], 1))
+        self.assertNotIn("text", newest)
+        self.assertNotIn("lake", json.dumps(status["recent"]))
+        # A rejected reading is validation working, not an error (#209).
+        self.assertEqual((status["errors"], status["rejected"]), (0, 1))
+        # Bounded, and the off interpreter lists none.
+        for _ in range(RECENT_LIMIT + 5):
+            interpreter._remember({"id": 1, "source_kind": "book"}, [], 0, 0, True)
+        self.assertEqual(len(interpreter.status()["recent"]), RECENT_LIMIT)
+        from .interpreter import NullInterpreter
+        self.assertEqual(NullInterpreter().status()["recent"], [])
+
+
+class InternalsTests(unittest.TestCase):
+    """The observer's Internals tab (internals.py, docs/ROUTING.md 4.8)."""
+
+    def setUp(self):
+        self.client = AtrinikClient(ClientConfig(character="Sera"))
+        self.engine = TaskEngine(self.client)
+        self.graph = WorldGraph()
+
+    def record(self, action, detail="", at=None, **extra):
+        self.client.decision_history.append(
+            {"time": time.time() if at is None else at, "action": action,
+             "detail": detail, "task": "t", "map": "/m", **extra})
+
+    def test_plan_shows_her_trip_its_learned_plan_and_what_is_blocked(self):
+        from . import internals, route_costs
+        from .navigation import MapEdge
+        now = time.time()
+        trip = NavigateTask(self.graph, "/dest", (4, 5))
+        trip.route = [MapEdge("/a", f"/m{index}", 1, 1) for index in range(50)]
+        trip.learned_plan = route_costs.LearnedPlan(
+            route=None, outcome=route_costs.DECLINED, trip="errand",
+            cost=route_costs.RouteCost(time=120, prior=30, learned=900,
+                                       worst=[("/m3", 900.0)]),
+            budget=600.0, reason="over budget", candidate=[object()] * 3)
+        trip._edge_exclusions = {("/a", "/b"): time.monotonic() + 60,
+                                 ("/a", "/c"): time.monotonic() - 1,
+                                 ("/a", "/d", 3, 4): time.monotonic() + 60}
+        self.engine.task = trip
+        state = self.client.state
+        state.farm_zone_quarantine = {"/hot": now + 600, "/cold": now - 5}
+        self.client.out_of_league_kinds = {"lich": time.monotonic() + 30}
+        self.record("route-variety", "/dest: best route kept; near")
+        self.record("cure-route-refused", "no route to the temple")
+        self.record("step")   # not a reason
+        plan = internals.plan(self.client, self.engine, now)
+        nav = plan["navigation"]
+        self.assertEqual((nav["destination"], nav["destination_xy"], nav["edges"],
+                          len(nav["maps"]), nav["maps"][0]),
+                         ("/dest", [4, 5], 50, internals.ROUTE_MAPS, "/m0"))
+        self.assertEqual((nav["learned_plan"]["outcome"], nav["learned_plan"]["budget"],
+                          nav["learned_plan"]["candidate_edges"],
+                          nav["learned_plan"]["cost"]["worst"]),
+                         ("declined", 600, 3, [["/m3", 900]]))
+        self.assertEqual([row["edge"] for row in nav["excluded_edges"]],
+                         ["/a > /b", "/a > /d at 3,4"])
+        self.assertEqual({(row["kind"], row["subject"]) for row in plan["blocked"]},
+                         {("farm quarantine", "/hot"), ("out of league", "lich")})
+        self.assertEqual([row["action"] for row in plan["reasons"]], ["route-variety"])
+        self.assertEqual([row["action"] for row in plan["refusals"]], ["cure-route-refused"])
+        self.assertEqual(plan["chain"], [trip.name])
+        # Bounded: the ledger's newest DECISIONS_PER_SECTION only.
+        for index in range(internals.DECISIONS_PER_SECTION + 10):
+            self.record("farm-spot-selected", f"spot {index}")
+        reasons = internals.plan(self.client, self.engine, now)["reasons"]
+        self.assertEqual((len(reasons), reasons[0]["detail"]),
+                         (internals.DECISIONS_PER_SECTION,
+                          f"spot {internals.DECISIONS_PER_SECTION + 9}"))
+
+    def test_combat_shows_her_lines_budget_cone_and_rated_threats(self):
+        from . import internals
+        from .model import Tile
+        farm = FarmTask()
+        farm.safety.heal_below, farm.safety.flee_below = 0.9, 0.75
+        farm._cone_cast_count, farm._pack_split_reason = 2, "pack-of-3"
+        farm._cone_futile_casts = 1
+        # Futile lines count only while they last (FUTILE_LINE_SECONDS).
+        # Three stamps (two stale) against two live lines (one untimed):
+        # counting stamps, or counting stale ones, gives another number.
+        stale = time.monotonic() - farm.FUTILE_LINE_SECONDS - 1
+        farm._futile_lines = {"fresh", "old", "untimed"}
+        farm._futile_line_at = {"fresh": time.monotonic(), "old": stale, "gone": stale}
+        self.engine.task = farm
+        state = self.client.state
+        state.stats.update(level=5, hp=40, maxhp=100, sp=30, maxsp=60)
+        heal = Item(3, item_type=c.TYPE_SPELL, name="minor healing")
+        heal.extra["cost"] = 5
+        state.player_tag = 70
+        state.items[heal.tag] = heal
+        state.inventories[70] = [heal.tag]
+        self.graph.map_monster_levels["/m"] = {"ogre": 12}
+        state.map.path = "/m"
+        for (x, y), name, tag in (((9, 8), "ogre", 7), ((12, 8), "kobold", 8)):
+            obj = MapObject(5, 1, 0, 0, name=name, target_id=tag)
+            state.map.tiles[(x, y)] = Tile(objects={5: obj})
+        state.target_id = 8
+        self.record("farm-pack-cast", "target=8 covered=3")
+        self.record("navigation-pack-split", "targets=1,2 reason=low-sp")
+        self.record("route-variety", "not combat")
+        combat = internals.combat(self.client, self.engine, self.graph)
+        self.assertEqual(combat["lines"], {"heal_below": 0.9, "flee_below": 0.75,
+                                           "potion_first": 0.6, "source": "farm"})
+        self.assertEqual((combat["heal_reserve_sp"], combat["sp"]), (15, 30))
+        self.assertEqual((combat["farm_cone"]["casts"], combat["farm_cone"]["split_reason"],
+                          combat["farm_cone"]["futile_casts"],
+                          combat["farm_cone"]["futile_lines"]), (2, "pack-of-3", 1, 2))
+        self.assertNotIn("untimed", farm._futile_line_at)   # never stamped by a read
+        self.assertEqual([(t["name"], t["distance"], t["level"], t["rating"], t["target"])
+                          for t in combat["threats"]],
+                         [("ogre", 1, 12, "dangerous", False),
+                          ("kobold", 4, None, "in reach", True)])
+        self.assertEqual([d["action"] for d in combat["decisions"]],
+                         ["navigation-pack-split", "farm-pack-cast"])
+        # Reading it changes nothing she decides with.
+        self.assertEqual((farm._spell_budget_sp, farm._cone_cast_count), (None, 2))
+
+    def test_the_tree_follows_what_she_runs_not_what_she_paused(self):
+        # A farm circuit on a service trip keeps its farm walk as child but
+        # does not tick it: the trip shown is the service's. A finished
+        # task is never shown.
+        from . import internals
+        circuit = FarmCircuitTask(self.graph, [("/farm", "rat")])
+        walk = NavigateThenTask(self.graph, "/farm", FarmTask())
+        circuit.child = walk
+        self.engine.task = circuit
+        self.assertEqual(internals.plan(self.client, self.engine)["navigation"]["destination"],
+                         "/farm")
+        resupply = NavigateTask(self.graph, "/shop")
+        circuit._resupply = resupply
+        plan = internals.plan(self.client, self.engine)
+        self.assertEqual(plan["navigation"]["destination"], "/shop")
+        self.assertEqual((plan["farm"]["leg_count"], plan["farm"]["objective"]),
+                         (1, "xp"))
+        resupply.status = TaskStatus.COMPLETE
+        # Walking back from an expedition: that walk, not the farm's.
+        circuit._expedition_return = NavigateTask(self.graph, "/home")
+        self.assertEqual(internals.plan(self.client, self.engine)["navigation"]["destination"],
+                         "/home")
+        circuit._expedition_return.status = TaskStatus.COMPLETE
+        walk.navigation.status = TaskStatus.COMPLETE
+        self.assertIsNone(internals.plan(self.client, self.engine)["navigation"])
+        # A recovery's service holder is no farm spot.
+        from .navigation import RecoveryTask
+        recovery = RecoveryTask(self.graph)
+        self.engine.task = recovery
+        self.assertIsNone(internals.plan(self.client, self.engine)["farm"])
+
+    def test_a_recovery_shows_its_walk_home_not_its_standing_guard(self):
+        # A recovery holds a ready guard (a FarmTask) and defence walk
+        # ("/recovery") it never ticks as tasks; only its walk home runs.
+        from . import internals
+        from .navigation import RecoveryTask, _ArriveTask
+        recovery = RecoveryTask(self.graph)
+        home = recovery._home_walk = NavigateThenTask(self.graph, "/home", _ArriveTask())
+        home._cone_helper = FarmTask()
+        self.engine.task = recovery
+        tree = internals.task_tree(self.engine)
+        self.assertEqual(tree, [recovery, home, home.navigation, home.task])
+        for hidden in (recovery.guard, recovery._defense, recovery._defense.navigation,
+                       recovery.services, home._cone_helper):
+            self.assertNotIn(hidden, tree)
+        plan = internals.plan(self.client, self.engine)
+        self.assertEqual(plan["navigation"]["destination"], "/home")
+        self.assertEqual(plan["chain"], [task.name for task in tree])
+        combat = internals.combat(self.client, self.engine, self.graph)
+        self.assertEqual(combat["lines"]["source"], "walk")
+        self.assertIsNone(combat["farm_cone"])
+        # A walk that noted no split shows none (its default is ((), "")).
+        self.assertEqual(home._cone_split_noted, ((), ""))
+        self.assertIsNone(combat["walk_cone"]["split"])
+        home._cone_split_noted = ((7, 8), "low-sp")
+        self.assertEqual(internals.combat(self.client, self.engine, self.graph)
+                         ["walk_cone"]["split"], {"targets": 2, "reason": "low-sp"})
+        # A service of its holder runs in place of the walk's.
+        recovery._home_walk = None
+        resupply = recovery.services._resupply = NavigateTask(self.graph, "/shop")
+        self.assertEqual(internals.task_tree(self.engine), [recovery, resupply])
+
+    def test_threats_are_rated_outclassed_and_out_of_league_as_she_rates_them(self):
+        from . import internals
+        from .model import Tile
+        state = self.client.state
+        state.stats.update(level=25)
+        state.map.path = "/m"
+        self.graph.map_monster_levels["/m"] = {"kobold": 5, "giant rat": 6}
+        self.client.out_of_league_kinds = {"rat_giant": time.monotonic() + 60}
+        # Kinds match as hers do (FarmTask._kind_key): case, underscores
+        # and word order.
+        for (x, y), name, tag in (((9, 8), "kobold", 7), ((12, 8), "Rat giant", 8)):
+            state.map.tiles[(x, y)] = Tile(objects={5: MapObject(5, 1, 0, 0, name=name,
+                                                                 target_id=tag)})
+        ratings = {t["name"]: t["rating"] for t in
+                   internals.combat(self.client, self.engine, self.graph)["threats"]}
+        self.assertEqual(ratings, {"kobold": "outclassed", "Rat giant": "out of league"})
+        # A pack counts whole: OUTCLASSED_PACK kobolds within 4 tiles are
+        # none of them outclassed, even with the nearest THREATS shown.
+        state.map.tiles.clear()
+        for index in range(internals.THREATS + 3):
+            x, y = (8 + index % 3, 8) if index < 3 else (index % 17, 16)
+            state.map.tiles[(x, y)] = Tile(objects={5: MapObject(
+                5, 1, 0, 0, name="kobold", target_id=100 + index)})
+        threats = internals.combat(self.client, self.engine, self.graph)["threats"]
+        self.assertEqual(len(threats), internals.THREATS)
+        self.assertEqual({t["rating"] for t in threats[:3]}, {"in reach"})
+        # Reading never prunes her marks.
+        self.client.out_of_league_kinds["old"] = time.monotonic() - 1
+        internals.combat(self.client, self.engine, self.graph)
+        self.assertIn("old", self.client.out_of_league_kinds)
+
+    def test_threats_are_the_hostiles_her_walk_weighs(self):
+        # Her walk drops peaceful kinds, set-aside actors and objects across
+        # a seam off this map before it rates anything; other players are
+        # counted, unnamed, never rated as monsters.
+        from . import internals
+        from .model import Tile
+        from .navigation import MapNode, _ArriveTask
+        from .observations import WHITE
+        state = self.client.state
+        state.map.path, state.map.world_x, state.map.world_y = "/m", 4, 4
+        self.graph.nodes["/m"] = MapNode("/m", width=10, height=10,
+                                         peaceful_identities={"deer"})
+        self.graph.peaceful_monster_identities = {"rabbit"}
+        self.engine.task = NavigateThenTask(self.graph, "/m", _ArriveTask())
+        placed = {"kobold": ((9, 9), 7), "deer": ((9, 10), 8), "rabbit": ((10, 9), 9),
+                  "set aside": ((7, 7), 10), "far kobold": ((0, 8), 11),
+                  "Zoey": ((8, 9), 12)}
+        for name, ((x, y), tag) in placed.items():
+            obj = MapObject(5, 1, 0, 0, name=name, target_id=tag)
+            if name == "Zoey":
+                obj.name_color = WHITE
+            state.map.tiles[(x, y)] = Tile(objects={5: obj})
+        state.map.ignored_targets[10] = time.monotonic() + 60
+        combat = internals.combat(self.client, self.engine, self.graph)
+        self.assertEqual([t["name"] for t in combat["threats"]], ["kobold"])
+        self.assertEqual(combat["players_in_view"], 1)
+        self.assertNotIn("Zoey", json.dumps(combat))
+        # Reading never prunes her set-aside actors.
+        state.map.ignored_targets[13] = time.monotonic() - 1
+        internals.combat(self.client, self.engine, self.graph)
+        self.assertIn(13, state.map.ignored_targets)
+        # A farm walk's pack her spell cannot hurt stays outclassed, as
+        # her walk passes it (futile).
+        state.stats.update(level=30)
+        state.map.tiles.clear()
+        self.graph.map_monster_levels["/m"] = {"kobold": 5}
+        for index in range(3):
+            state.map.tiles[(8 + index, 9)] = Tile(objects={5: MapObject(
+                5, 1, 0, 0, name="kobold", target_id=20 + index)})
+        ratings = lambda: {t["rating"] for t in
+                           internals.combat(self.client, self.engine, self.graph)["threats"]}
+        self.assertEqual(ratings(), {"in reach"})
+        with patch.object(internals, "_futile", return_value=lambda obj: True):
+            self.assertEqual(ratings(), {"outclassed"})
+
+    def test_the_futile_test_reads_her_cone_marks_without_writing(self):
+        from . import internals
+        task = FarmTask()
+        self.assertIsNone(internals._futile(self.client, task))
+        task.fielded_caster, task.combat_skill, task.combat_spell = True, "wizardry", "firestorm"
+        obj = MapObject(5, 1, 0, 0, name="kobold", target_id=5)
+        with patch.object(FarmTask, "training_active", return_value=True), \
+                patch.object(internals, "cone_spell", return_value=True), \
+                patch.object(internals, "authored_cone_immunities",
+                             return_value={"lava golem": frozenset({"fire"})}):
+            futile = internals._futile(self.client, task)
+            self.assertFalse(futile(obj))
+            task._cone_futile_ids[5] = time.monotonic() + 60
+            self.assertTrue(futile(obj))
+            task._cone_futile_ids.clear()
+            self.assertTrue(futile(MapObject(5, 1, 0, 0, name="lava golem", target_id=6)))
+            line = task._line_key(self.client, 5, (8, 8))
+            task._futile_lines.add(line)
+            task._futile_line_at[line] = time.monotonic() - task.FUTILE_LINE_SECONDS - 1
+            self.assertFalse(futile(obj))
+            self.assertIn(line, task._futile_lines)   # not pruned
+            task._futile_line_at[line] = time.monotonic()
+            self.assertTrue(futile(obj))
+            task._caster_dry = True
+            self.assertIsNone(internals._futile(self.client, task))
+        self.assertTrue(task._caster_dry)
+
+    def test_learning_lists_voyage_refusals_and_xp_strikes_without_lifting_them(self):
+        from . import internals
+        now = time.time()
+        self.client._dialogue_refusals = {
+            "talk:/a:Captain>/b": {"at": now, "until": now + 600, "reason": "did not leave",
+                                   "inputs": "old"},
+            "talk:/c:Pilot>/d": {"at": now, "until": now - 1, "reason": "x", "inputs": "old"}}
+        self.client.state.farm_xp_yield = {"/spot": {"strikes": 2, "ratio": 0.3,
+                                                     "until": now + 60},
+                                           "/fine": {"strikes": 0}}
+        learning = internals.learning(self.client, now)
+        self.assertEqual([(r["subject"], r["reason"]) for r in learning["voyage_refusals"]],
+                         [("talk:/a:Captain>/b", "did not leave")])
+        self.assertEqual(learning["xp_strikes"], [{"spot": "/spot", "strikes": 2, "ratio": 0.3}])
+        self.assertEqual(len(self.client._dialogue_refusals), 2)
+        blocked = internals.plan(self.client, self.engine, now)["blocked"]
+        self.assertEqual([(r["kind"], r["subject"], r["note"]) for r in blocked],
+                         [("XP quarantine", "/spot", "strike 2")])
+
+    def test_health_lists_every_background_planner_of_her_tasks(self):
+        import concurrent.futures
+        from . import internals
+        from .navigation import BackgroundPlans
+
+        def plans(name, running):
+            holder = BackgroundPlans()
+            future = concurrent.futures.Future()
+            if not running:
+                future.set_result(None)
+            holder._plans[name] = Mock(future=future, running_since=time.monotonic() - 5)
+            return holder
+        circuit = FarmCircuitTask(self.graph, [("/farm", "rat")])
+        circuit._plans = plans("spots", True)
+        circuit._food_planner.plans = plans("food", False)
+        walk = circuit.child = NavigateThenTask(self.graph, "/farm", FarmTask())
+        walk._checkout_plans = plans("checkout", True)
+        walk._recall_first_plans = plans("recall-first", True)
+        walk.navigation._route_plans = plans("route", True)
+        self.engine.task = circuit
+        found = {row["plan"]: row for row in
+                 internals.health(self.client, self.engine)["background_plans"]}
+        self.assertEqual(set(found), {"spots", "food", "checkout", "recall-first", "route"})
+        self.assertEqual((found["food"]["done"], found["food"]["running_seconds"]), (True, None))
+        self.assertGreaterEqual(found["route"]["running_seconds"], 5)
+
+    def test_trips_under_other_names_and_voyages_are_followed(self):
+        from . import internals
+        from .navigation import MapEdge, MorgeeanShipKeyTask
+        ship = MorgeeanShipKeyTask(self.graph)
+        ship.navigation.status = TaskStatus.COMPLETE
+        ship.return_navigation = NavigateTask(self.graph, "/safe")
+        self.engine.task = ship
+        self.assertEqual(internals.plan(self.client, self.engine)["navigation"]["destination"],
+                         "/safe")
+        # A voyage's dialogue task, and any other task she has started.
+        trip = NavigateTask(self.graph, "/isle")
+        talk, other, idle = BotTask("talk"), BotTask("started"), BotTask("standing")
+        trip._voyage = (MapEdge("/a", "/isle", 1, 1), object(), talk)
+        trip._started, trip._standing = other, idle
+        other.status = TaskStatus.RUNNING
+        trip._cone_helper = FarmTask()
+        trip._cone_helper.status = TaskStatus.RUNNING
+        self.engine.task = trip
+        self.assertEqual(internals.task_tree(self.engine), [trip, talk, other])
+        # A town trip keeps the paused farm only for its recall bookkeeping:
+        # it is RUNNING but never ticked, so it is not her running farm.
+        paused = FarmTask()
+        paused.status = TaskStatus.RUNNING
+        shop = NavigateTask(self.graph, "/shop")
+        shop.recall_first, shop.recall_home = paused, paused
+        self.engine.task = shop
+        self.assertEqual(internals.task_tree(self.engine), [shop])
+
+    def test_a_farm_walk_weighs_only_what_her_farm_would(self):
+        # The farm-only tests of her walk: a target she found unreachable
+        # (unless she is being hit), squares off the farm map, and the farm
+        # map's peaceful kinds seen from another map.
+        from . import internals
+        from .model import Tile
+        from .navigation import MapNode
+        state = self.client.state
+        farm = FarmTask()
+        farm.map_bounds = (10, 10)
+        walk = NavigateThenTask(self.graph, "/farm", farm)
+        self.engine.task = walk
+        state.map.path, state.map.world_x, state.map.world_y = "/farm", 4, 4
+
+        def place(*objects):
+            state.map.tiles.clear()
+            for (x, y), name, tag in objects:
+                state.map.tiles[(x, y)] = Tile(objects={5: MapObject(
+                    5, 1, 0, 0, name=name, target_id=tag)})
+            return [t["name"] for t in
+                    internals.combat(self.client, self.engine, self.graph)["threats"]]
+        farm._unreachable_targets[8] = time.monotonic() + 60
+        self.assertEqual(place(((9, 9), "kobold", 7), ((9, 10), "stuck", 8),
+                               ((0, 8), "off the farm", 9)), ["kobold"])
+        self.assertIn(8, farm._unreachable_targets)
+        state.messages = [(time.time(), 0, "ffffff", "The stuck kobold hit you.")]
+        self.assertEqual(place(((9, 10), "stuck", 8)), ["stuck"])
+        state.messages = []
+        # On the way: the farm's own peaceful deer across a seam is left
+        # out, a road's kobold is not.
+        self.graph.nodes["/farm"] = MapNode("/farm", width=10, height=10,
+                                            peaceful_identities={"deer"})
+        state.map.path = "/road"
+        # A fresh id, so only the peaceful test (not the unreachable one) drops it.
+        self.assertEqual(place(((9, 9), "kobold", 7), ((9, 10), "deer", 11)), ["kobold"])
+
+    def test_no_first_archetype_load_and_no_green_players_without_content(self):
+        from . import internals
+        from .model import Tile
+        task = FarmTask()
+        task.fielded_caster, task.combat_skill, task.combat_spell = True, "wizardry", "firestorm"
+        immunities = Mock(return_value={"lava golem": frozenset({"fire"})})
+        immunities.cache_info.return_value = Mock(currsize=0)
+        with patch.object(FarmTask, "training_active", return_value=True), \
+                patch.object(internals, "cone_spell", return_value=True), \
+                patch.object(internals, "authored_cone_immunities", immunities):
+            futile = internals._futile(self.client, task)
+            self.assertFalse(futile(MapObject(5, 1, 0, 0, name="lava golem", target_id=6)))
+            immunities.assert_not_called()
+            immunities.cache_info.return_value = Mock(currsize=1)
+            self.assertTrue(futile(MapObject(5, 1, 0, 0, name="lava golem", target_id=6)))
+        # Without her authored names only a white name is a player.
+        from .observations import WHITE
+        self.client.authored_content = None
+        state = self.client.state
+        for (x, y), name, color, tag in (((9, 9), "Zoey", WHITE, 7), ((9, 10), "rat", "00ff00", 8)):
+            obj = MapObject(5, 1, 0, 0, name=name, target_id=tag)
+            obj.name_color = color
+            state.map.tiles[(x, y)] = Tile(objects={5: obj})
+        combat = internals.combat(self.client, self.engine, self.graph)
+        self.assertEqual((combat["players_in_view"], [t["name"] for t in combat["threats"]]),
+                         (1, ["rat"]))
+
+    def test_health_counts_a_shared_food_planner_once(self):
+        from . import internals
+        from .navigation import TempleFoodPlanner
+        shared = TempleFoodPlanner()
+        shared.plans._plans["food"] = Mock(future=None, running_since=None)
+        circuit = FarmCircuitTask(self.graph, [("/farm", "rat")], food_planner=shared)
+        circuit.food_planner = shared
+        self.engine.task = circuit
+        rows = internals.health(self.client, self.engine)["background_plans"]
+        self.assertEqual([row["plan"] for row in rows], ["food"])
+
+    def test_stall_history_counts_each_source_per_hour(self):
+        from . import internals
+        now = 1_800_000_000.0 + 1800
+        hour = int(now) // 3600 * 3600
+        route = "1.5s late; blocked in navigation.py:10 local_path (3/3 samples)"
+        memory = "1.2s late; blocked in memory.py:5 route_rows (2/2 samples)"
+        records = [{"time": hour + 10, "action": "event-loop-stall", "detail": route, "count": 3},
+                   {"time": hour + 20, "action": "event-loop-stall", "detail": memory},
+                   {"time": hour - 100, "action": "event-loop-stall", "detail": route},
+                   {"time": now - 30 * 3600, "action": "event-loop-stall", "detail": route},
+                   {"time": hour + 30, "action": "step"}]
+        rows = internals.stall_history(records, now)
+        self.assertEqual(rows, [
+            {"hour": hour, "total": 4, "sources": {"route checks": 3, "route memory": 1}},
+            {"hour": hour - 3600, "total": 1, "sources": {"route checks": 1}}])
+        # More sources than STALL_SOURCES_PER_HOUR in an hour: the rest is "other".
+        many = [{"time": hour + index, "action": "event-loop-stall",
+                 "detail": f"1.1s late; blocked in client.py:{index} f{index} (1/1 samples)"}
+                for index in range(internals.STALL_SOURCES_PER_HOUR + 2)]
+        row, = internals.stall_history(many, now)
+        self.assertEqual((row["total"], row["sources"]["other"], len(row["sources"])),
+                         (internals.STALL_SOURCES_PER_HOUR + 2, 2,
+                          internals.STALL_SOURCES_PER_HOUR + 1))
+
+    def test_health_reads_the_watchdog_and_planner_without_starting_one(self):
+        from . import internals, planner
+        from .planner import LoopWatchdog
+        with patch.object(planner, "_worker", None):
+            health = internals.health(self.client, self.engine)
+            self.assertIsNone(planner._worker)
+        self.assertIsNone(health["loop"])
+        self.assertEqual((health["planner"]["alive"], health["planner"]["generation"]),
+                         (False, 0))
+        watchdog = LoopWatchdog(self.client, threshold=1.0)
+        self.client.loop_watchdog = watchdog
+        with self.assertLogs("atrinik_bot.planner", "WARNING"):
+            watchdog.observe(1.4)
+        watchdog.observe(0.2)
+        loop = internals.health(self.client, self.engine)["loop"]
+        self.assertEqual((loop["stalls"], loop["last"], loop["worst"], loop["threshold"]),
+                         (1, 0.2, 1.4, 1.0))
+        self.assertEqual(internals.health(self.client, self.engine)["stalls"][0]["total"], 1)
+
+    def test_the_internals_key_is_the_slow_polls_and_never_breaks_state(self):
+        from . import internals
+        static = Path(__file__).resolve().parent / "web_static"
+        script, page = (static / "app.js").read_text(), (static / "index.html").read_text()
+        slow_keys = script[script.index("const SLOW_KEYS"):].split("\n", 1)[0]
+        live_keys = script[script.index("const LIVE_KEYS"):].split("\n", 1)[0]
+        self.assertIn("internals", slow_keys)
+        self.assertNotIn("internals", live_keys)
+        self.assertIn('data-tab="internals"', page)
+        for section in ("plan", "combat", "learning", "health"):
+            self.assertIn(f'id="internals-{section}"', page)
+        # Built with node() and textContent only.
+        block = script[script.index("// ---------- internals"):
+                       script.index("// ---------- voyages")]
+        self.assertNotIn("innerHTML", block)
+        self.assertIn("function renderInternals", block)
+
+        async def snapshot(include):
+            server = WebControlServer(self.client, self.engine, self.graph, "127.0.0.1", 0)
+            return server.dashboard.snapshot(include)
+        self.assertNotIn("internals", asyncio.run(snapshot({"phase"})))
+        shown = asyncio.run(snapshot({"internals"}))["internals"]
+        self.assertEqual(set(shown), {"plan", "combat", "learning", "health"})
+        json.dumps(shown)
+        # A failing section answers with an error for that section only.
+        with patch.object(internals, "combat", side_effect=RuntimeError("x")), \
+                self.assertLogs("atrinik_bot.internals", "WARNING"):
+            shown = asyncio.run(snapshot({"internals"}))["internals"]
+        self.assertEqual(shown["combat"], {"error": "combat unavailable"})
+        self.assertIn("navigation", shown["plan"])
+        with patch.object(internals, "summary", side_effect=RuntimeError("x")), \
+                self.assertLogs("atrinik_bot.web_server", "WARNING"):
+            self.assertEqual(asyncio.run(snapshot({"internals"}))["internals"],
+                             {"error": "internals unavailable"})
+        # It never reads her memory database or plans a route.
+        source = (Path(__file__).resolve().parent / "internals.py").read_text()
+        for forbidden in ("_memory_store", "sqlite", ".hypotheses(", "route_points",
+                          "learned_model", "BackgroundPlans.get", ".get(name",
+                          "operator_assist", "_refusals(", "out_of_league(",
+                          "_sync_offensive_spell_budget", "offensive_spell_affordable",
+                          "cone_pack_hopeless", ".forget(", ".planning(", "unstick(",
+                          "planner.worker(", "planner.submit("):
+            self.assertFalse(forbidden in source, forbidden)
+
 
 # Lock, lever and sign trials (lock_trials.py) live in their own module.
 from .test_lock_trials import (LockMemoryTests, LockTrialClientTests,  # noqa: E402,F401

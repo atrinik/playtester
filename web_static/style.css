@@ -237,3 +237,11 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-
   .brand { font-size: 0; } .brand b { font-size: 13px; }
   .build, .where small { display: none; }
 }
+/* Internals: stalls per hour as bars (widths set through CSSOM). */
+/* One scale for every hour: the bar has the row's width, its sources the next line. */
+.stall-hour { display: grid; grid-template-columns: 4.6rem 1fr; gap: .1rem .4rem; align-items: center; font-size: 12px; }
+.stall-hour time { white-space: nowrap; }
+.stall-hour small { grid-column: 2; color: var(--muted); overflow-wrap: anywhere; }
+#tab-internals .quest strong { overflow-wrap: anywhere; min-width: 0; }
+.stall-bar { display: block; height: 8px; border-radius: 4px; background: var(--gold); min-width: 2px; }
+.internals-route { overflow-wrap: anywhere; }
