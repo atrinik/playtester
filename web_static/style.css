@@ -217,3 +217,23 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-
 .feedback-item small { color: var(--muted); overflow-wrap: anywhere; }
 .feedback-item summary { cursor: pointer; color: var(--muted); }
 .feedback-body { margin: .3rem 0 0; padding: .4rem; background: var(--panel2); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; max-height: 24rem; overflow: auto; }
+/* Tablets: at 768 px the map toolbar (coordinates, legend, zoom and Names)
+   made the page 891 px wide. Below 900 px it wraps instead, and the top bar
+   gives up width; wider screens keep the one-line toolbar. */
+@media (max-width: 900px) {
+  .map-toolbar { flex-wrap: wrap; row-gap: .3rem; }
+  .map-toolbar .mono { min-width: 0; overflow-wrap: anywhere; }
+  .legend { flex-wrap: wrap; }
+  .topbar { gap: .6rem; padding: 0 .6rem; }
+  .who { flex-shrink: 0; }
+  .xp { width: 110px; }
+  /* A long status ("Dashboard offline (...)") is cut; "Playing" fits. */
+  .status { flex-shrink: 1; min-width: 5.2rem; }
+  .status span { overflow: hidden; text-overflow: ellipsis; }
+}
+@media (max-width: 700px) {
+  .layout { grid-template-columns: 220px minmax(0, 1fr); }
+  /* The brand keeps only "Atrinik"; the build and region go. */
+  .brand { font-size: 0; } .brand b { font-size: 13px; }
+  .build, .where small { display: none; }
+}
