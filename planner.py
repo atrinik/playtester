@@ -150,7 +150,9 @@ class _Worker:
             if not future.set_running_or_notify_cancel():
                 _settle(future)
                 continue
-            self.future, self.started_at = future, time.monotonic()
+            # Its start first: status() reads the future, then the start.
+            self.started_at = time.monotonic()
+            self.future = future
             try:
                 result = fn(*args, **kwargs)
             except BaseException as exc:  # handed to whoever polls it
@@ -240,7 +242,10 @@ def status() -> dict[str, Any]:
     included) and the outstanding ones (busy)."""
     current = _worker
     running = None
-    if current is not None and current.future is not None:
+    # The future before its start (_Worker._run sets the start first), so
+    # a new job never shows the last one's start.
+    job = current.future if current is not None else None
+    if job is not None:
         running = round(max(0.0, time.monotonic() - current.started_at), 1)
     with _outstanding_lock:
         outstanding = sum(1 for future in _outstanding if not future.cancelled())

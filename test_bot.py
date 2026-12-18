@@ -61031,6 +61031,10 @@ class InternalsTests(unittest.TestCase):
         farm.safety.heal_below, farm.safety.flee_below = 0.9, 0.75
         farm._cone_cast_count, farm._pack_split_reason = 2, "pack-of-3"
         farm._cone_futile_casts = 1
+        # Futile lines count only while they last (FUTILE_LINE_SECONDS).
+        farm._futile_lines = {"fresh", "old", "untimed"}
+        farm._futile_line_at = {"fresh": time.monotonic(),
+                                "old": time.monotonic() - farm.FUTILE_LINE_SECONDS - 1}
         self.engine.task = farm
         state = self.client.state
         state.stats.update(level=5, hp=40, maxhp=100, sp=30, maxsp=60)
@@ -61053,7 +61057,9 @@ class InternalsTests(unittest.TestCase):
                                            "potion_first": 0.6, "source": "farm"})
         self.assertEqual((combat["heal_reserve_sp"], combat["sp"]), (15, 30))
         self.assertEqual((combat["farm_cone"]["casts"], combat["farm_cone"]["split_reason"],
-                          combat["farm_cone"]["futile_casts"]), (2, "pack-of-3", 1))
+                          combat["farm_cone"]["futile_casts"],
+                          combat["farm_cone"]["futile_lines"]), (2, "pack-of-3", 1, 2))
+        self.assertNotIn("untimed", farm._futile_line_at)   # never stamped by a read
         self.assertEqual([(t["name"], t["distance"], t["level"], t["rating"], t["target"])
                           for t in combat["threats"]],
                          [("ogre", 1, 12, "dangerous", False),
@@ -61246,6 +61252,32 @@ class InternalsTests(unittest.TestCase):
         blocked = internals.plan(self.client, self.engine, now)["blocked"]
         self.assertEqual([(r["kind"], r["subject"], r["note"]) for r in blocked],
                          [("XP quarantine", "/spot", "strike 2")])
+
+    def test_health_lists_every_background_planner_of_her_tasks(self):
+        import concurrent.futures
+        from . import internals
+        from .navigation import BackgroundPlans
+
+        def plans(name, running):
+            holder = BackgroundPlans()
+            future = concurrent.futures.Future()
+            if not running:
+                future.set_result(None)
+            holder._plans[name] = Mock(future=future, running_since=time.monotonic() - 5)
+            return holder
+        circuit = FarmCircuitTask(self.graph, [("/farm", "rat")])
+        circuit._plans = plans("spots", True)
+        circuit._food_planner.plans = plans("food", False)
+        walk = circuit.child = NavigateThenTask(self.graph, "/farm", FarmTask())
+        walk._checkout_plans = plans("checkout", True)
+        walk._recall_first_plans = plans("recall-first", True)
+        walk.navigation._route_plans = plans("route", True)
+        self.engine.task = circuit
+        found = {row["plan"]: row for row in
+                 internals.health(self.client, self.engine)["background_plans"]}
+        self.assertEqual(set(found), {"spots", "food", "checkout", "recall-first", "route"})
+        self.assertEqual((found["food"]["done"], found["food"]["running_seconds"]), (True, None))
+        self.assertGreaterEqual(found["route"]["running_seconds"], 5)
 
     def test_stall_history_counts_each_source_per_hour(self):
         from . import internals

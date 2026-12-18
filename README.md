@@ -500,7 +500,8 @@ shows an error without breaking `/api/state`.
   discarded, never the text.
 - **Loop and worker health.** The event-loop watchdog's last and worst lag
   and stall count, the planner worker's generation, running job time,
-  queued and outstanding jobs, the background plans of her running trips,
+  queued and outstanding jobs, the background plans of her running tasks
+  (route, ranking, recall-first, checkout and temple-food plans),
   the shadow planner's jobs, and event-loop stalls per hour over the
   ledger's last 24 hours by source (the loop-stall alert's labels; the
   ledger keeps 2000 decisions, so a busy day may reach back less far).

@@ -283,7 +283,12 @@ def _cone(task: FarmTask | None) -> dict[str, Any] | None:
         "futile_casts": int(getattr(task, "_cone_futile_casts", 0) or 0),
         "futile_targets": sum(1 for until in list(futile_ids.values())
                               if float(until) > monotonic),
-        "futile_lines": len(getattr(task, "_futile_line_at", None) or {}),
+        # Lines still futile (FarmTask._line_futile: FUTILE_LINE_SECONDS;
+        # one with no time yet counts from its first read).
+        "futile_lines": sum(
+            1 for line in list(getattr(task, "_futile_lines", None) or ())
+            if monotonic - float((getattr(task, "_futile_line_at", None) or {}).get(
+                line, monotonic)) < task.FUTILE_LINE_SECONDS),
         "split_reason": str(getattr(task, "_pack_split_reason", "") or ""),
         "caster_dry": bool(getattr(task, "_caster_dry", False)),
         "storm": getattr(task, "_storm", None) is not None,
@@ -483,8 +488,10 @@ def combat(client: Any, engine: Any, graph: Any) -> dict[str, Any]:
 
 def learning(client: Any, now: float | None = None) -> dict[str, Any]:
     """What she keeps learning apart from her route costs (the route_learned
-    key) and the interpreter (the interpreter key): her voyage refusals,
-    farm XP strikes and the cure route refusals in the ledger."""
+    key) and the interpreter (the interpreter key): her voyage refusals
+    still within their 24 hours (a changed unlock state lifts them too,
+    which is not checked here) and her farm spots' XP strikes. The cure
+    route refusals are the plan section's (its ledger refusals)."""
     now = time.time() if now is None else now
     refusals = getattr(client, "_dialogue_refusals", None)
     voyages = [{"subject": str(subject), "reason": str(row.get("reason", ""))[:200],
@@ -533,6 +540,19 @@ def stall_history(decisions: Iterable[dict], now: float,
     return rows
 
 
+# Where her tasks keep their BackgroundPlans (navigation.py): a trip's
+# route plans, a circuit's rankings, a walk's recall-first and checkout
+# plans, and the temple-food planner's (autoplay's and a circuit's).
+PLAN_HOLDERS = ("_route_plans", "_plans", "_recall_first_plans", "_checkout_plans")
+FOOD_PLANNERS = ("food_planner", "_food_planner")
+
+
+def _plan_holders(task: BotTask) -> list[Any]:
+    holders = [getattr(task, name, None) for name in PLAN_HOLDERS]
+    holders += [getattr(getattr(task, name, None), "plans", None) for name in FOOD_PLANNERS]
+    return [holder for holder in holders if holder is not None]
+
+
 def health(client: Any, engine: Any, now: float | None = None) -> dict[str, Any]:
     """The event loop's lag (LoopWatchdog), the planner worker's jobs and
     queue, the background plans of her running trips, the shadow planner's
@@ -542,15 +562,16 @@ def health(client: Any, engine: Any, now: float | None = None) -> dict[str, Any]
     tasks = task_tree(engine)
     plans = []
     for task in tasks:
-        holder = getattr(task, "_route_plans", None) or getattr(task, "_plans", None)
-        for name, entry in list((getattr(holder, "_plans", None) or {}).items()):
-            future = getattr(entry, "future", None)
-            since = getattr(entry, "running_since", None)
-            plans.append({"task": str(getattr(task, "name", "")), "plan": str(name),
-                          "done": bool(future is not None and future.done()),
-                          "running_seconds": (round(time.monotonic() - since, 1)
-                                              if since is not None and not
-                                              (future is not None and future.done()) else None)})
+        for holder in _plan_holders(task):
+            for name, entry in list((getattr(holder, "_plans", None) or {}).items()):
+                future = getattr(entry, "future", None)
+                since = getattr(entry, "running_since", None)
+                done = bool(future is not None and future.done())
+                plans.append({"task": str(getattr(task, "name", "")), "plan": str(name),
+                              "done": done,
+                              "running_seconds": (round(time.monotonic() - since, 1)
+                                                  if since is not None and not done
+                                                  else None)})
     shadow = getattr(client, "route_shadow", None)
     return {
         "loop": watchdog.status() if watchdog is not None else None,

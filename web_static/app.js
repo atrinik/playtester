@@ -1065,7 +1065,7 @@ function internalsLearning(l, i, r) {
   else {
     rows.push(internalsRow(i.model, `${i.queue}/${i.queue_limit} queued`, "", `${i.sent} sent · ${i.answered} answered · ${i.facts} kept · ${i.discarded} discarded · ${i.dropped} dropped${i.backoff_until ? ` · backing off until ${agoText(i.backoff_until)}` : ""}`));
     const why = { kept: "kept", rejected: "no fact validated", skipped: "refused too often: skipped", none: "no fact in the answer" };
-    for (const e of i.recent || []) rows.push(internalsRow(`${e.source}${e.name ? `: ${e.name}` : ""}`, e.outcome, e.outcome === "kept" ? "good" : e.outcome === "none" ? "" : "warn", `${agoText(e.at)} · ${why[e.outcome] || e.outcome}${e.kept.length ? ` · ${e.kept.join("; ")}` : ""}${e.new !== e.kept.length && e.kept.length ? ` (${e.new} new)` : ""}${e.discarded ? ` · ${e.discarded} discarded (not named in the text, unknown to her or not a hypothesis kind)` : ""}`));
+    for (const e of i.recent || []) rows.push(internalsRow(`${e.source}${e.name ? `: ${e.name}` : ""}`, e.outcome, e.outcome === "kept" ? "good" : e.outcome === "none" ? "" : "warn", `${agoText(e.at)} · ${why[e.outcome] || e.outcome}${e.kept.length ? ` · ${e.kept.join("; ")}` : ""}${e.new !== e.kept.length && e.kept.length ? ` (${e.new} new)` : ""}${e.discarded && e.outcome !== "skipped" ? ` · ${e.discarded} discarded (not named in the text, unknown to her or not a hypothesis kind)` : ""}`));
     if (!(i.recent || []).length) rows.push(node("span", "muted", "No reading answered since start."));
   }
   return rows;
