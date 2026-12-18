@@ -17,7 +17,7 @@ function applyStyles(root) {
 }
 
 const LIVE_KEYS = "phase,connected,character,stats,level_progress,target,current_action,task,last_task,map,inventory,inventory_ready,ground,messages,interface,economy,conditions,protections,skills,party,alerts,engine_error";
-const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,farm_spots,navigation_spots,unlocks,equipment,route_blocks,route_learned,dialogue_edges,route_shadow";
+const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,farm_spots,navigation_spots,unlocks,key_hunts,equipment,route_blocks,route_learned,dialogue_edges,route_shadow";
 // Server inventory also carries objects the real client keeps out of the bag.
 const HIDDEN_TYPES = new Set([29, 43, 105, 114]); // spell, skill, poisoning, force
 const CATEGORIES = [
@@ -93,8 +93,9 @@ function bar(label, value, max, cls) {
 let lastAlertsSig = "";
 function renderAlerts() {
   // The region is aria-live: rewrite it only when the alerts change.
+  // An alert's detail (the loop stall's last stack) shows with its text.
   const html = (live.alerts || []).map(a =>
-    `<button type="button" class="alert ${esc(a.level)}" data-id="${esc(a.id)}" title="${esc(a.text)}">${esc(a.text)}</button>`).join("");
+    `<button type="button" class="alert ${esc(a.level)}" data-id="${esc(a.id)}" title="${esc(a.detail ? `${a.text}\n${a.detail}` : a.text)}">${esc(a.text)}</button>`).join("");
   if (html === lastAlertsSig) return;
   lastAlertsSig = html;
   $("#alerts").innerHTML = html;
@@ -277,6 +278,41 @@ function renderDeaths() {
       ${vitalsChart(d)}${did}${last}
     </div>`;
   }).join("") || '<span class="muted">No deaths recorded yet.</span>';
+}
+// Key hunts (web_server key_hunts): each key she hunted and still lacks,
+// its carrier, the last try and when the back-off lets her try again.
+let lastKeyHuntsSig = "";
+const HUNT_FLAGS = { hunting: ["hunting", "flag good"], failed: ["failed", "flag bad"], dropped: ["dropped", "flag warn"], interrupted: ["interrupted", "flag warn"], done: ["key lost since", "flag warn"] };
+function renderKeyHunts() {
+  const hunts = slow.key_hunts, box = $("#key-hunts");
+  if (!box) return;
+  // Minutes in the signature keep the "next try" countdown current.
+  const sig = JSON.stringify([hunts ?? null, Math.floor(Date.now() / 60000)]);
+  if (sig === lastKeyHuntsSig) return;
+  lastKeyHuntsSig = sig;
+  if (!Array.isArray(hunts)) { box.innerHTML = '<span class="muted">Not available.</span>'; return; }
+  const now = Date.now() / 1000;
+  box.innerHTML = hunts.map(h => {
+    const [label, cls] = HUNT_FLAGS[h.outcome] || [h.outcome || "unknown", "flag"];
+    const where = `${esc(String(h.map || "").replace(/^.*\//, ""))}${h.x !== null && h.x !== undefined ? ` (${h.x}, ${h.y})` : ""}`;
+    const carrier = `<small title="${esc(h.map)}">Carried by <b>${esc(h.carrier)}</b>${h.level ? ` (level ${h.level})` : ""} on ${where}</small>`;
+    let last;
+    if (h.outcome === "hunting") {
+      last = `<small>Hunting for ${blockSpan(h.elapsed_seconds || 0)} of ${blockSpan(h.total_seconds || 0)}${h.on_map_seconds === null || h.on_map_seconds === undefined ? " · not on its map yet" : ` · ${blockSpan(h.on_map_seconds)} of ${blockSpan(h.max_seconds || 0)} on its map`}</small>`;
+    } else {
+      const at = h.ended_at || h.started_at;
+      last = `<small>Last try ${at ? blockWhen(at) : "unknown"}${h.reason ? `: ${esc(h.reason)}` : h.outcome === "interrupted" ? ": stopped before it ended (a restart or a lost circuit)" : ""}</small>`;
+    }
+    const careful = h.fallback_at ? `<small class="muted">Walk took the careful route clear at ${blockWhen(h.fallback_at)}</small>` : "";
+    const next = h.outcome === "hunting" ? ""
+      : h.backed_off ? `<small class="muted">Next try after ${blockWhen(h.next_at)} (in ${blockSpan(h.next_at - now)}, back-off)</small>`
+      : '<small class="muted">Next try: due when a ranked spot needs this key (checked every 10 min while she farms)</small>';
+    return `<div class="spot">
+      <div class="spot-head"><b>${esc(h.key || h.lock)}</b><span>${h.attempts > 1 ? `<span class="flag">${h.attempts} tries</span>` : ""}<span class="${cls}">${esc(label)}</span></span></div>
+      <small class="muted">Lock ${esc(h.lock)}</small>
+      ${carrier}${last}${careful}${next}
+    </div>`;
+  }).join("") || '<span class="muted">No key hunts: none was needed yet, or she holds every key she hunted.</span>';
 }
 // Day-long trends: hourly rates and levels from per-minute samples.
 const TREND_SERIES = [
@@ -1181,7 +1217,7 @@ async function pollSlow() {
   slowBusy = true;
   try {
     const r = await fetch(`/api/state?include=${SLOW_KEYS}`, { cache: "no-store" });
-    if (r.ok) { slow = await r.json(); renderBuild(); renderFarming(); renderCombatBuild(); renderDeaths(); renderTrends(); renderSlowLists(); renderEquipment(); renderUnlocks(); renderVoyages(); renderBlocks(); renderLearned(); renderShadow(); if ($("#tab-activity").classList.contains("active")) renderActivity(); }
+    if (r.ok) { slow = await r.json(); renderBuild(); renderFarming(); renderCombatBuild(); renderDeaths(); renderKeyHunts(); renderTrends(); renderSlowLists(); renderEquipment(); renderUnlocks(); renderVoyages(); renderBlocks(); renderLearned(); renderShadow(); if ($("#tab-activity").classList.contains("active")) renderActivity(); }
     if ($("#tab-knowledge").classList.contains("active")) pollKnowledge();
     if ($("#tab-farming").classList.contains("active")) { pollTerrain(); pollOwnerWatch(); }
     if ($("#tab-feedback").classList.contains("active")) pollFeedback();

@@ -33,8 +33,8 @@ from .alerts import active as active_alerts
 from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_farm_objective,
                          seam_ranking, measured_yield_summary,
                          CARE_OWNER_BLOCK, CARE_WAIT_SECONDS,
-                         FarmCircuitTask, NavigateTask, NavigateThenTask,
-                         ShopUpgradeSweepTask, WorldGraph)
+                         FarmCircuitTask, KeyHuntTask, NavigateTask, NavigateThenTask,
+                         ShopUpgradeSweepTask, WorldGraph, key_hunt_retry_at)
 from . import route_blocks
 from . import terrain
 from . import route_events, route_shadow, storage
@@ -293,6 +293,158 @@ class DashboardState:
         if gates is None:
             gates = self._gate_counts = gate_counts(self.graph)
         return unlock_state(self.client, self.graph).summary(gates)
+
+    # A key hunt's records (FarmCircuitTask, KeyHuntTask), each detail
+    # starting with the lock id, and how the key_hunts panel reads them.
+    KEY_HUNT_RECORDS = {
+        "key-hunt-start": re.compile(
+            r"^(?P<lock>\S+) from (?P<carrier>.+?) \(level (?P<level>\d+)\) on "
+            r"(?P<map>/\S+) (?P<x>\d+),(?P<y>\d+)$"),
+        "key-hunt-failed": re.compile(
+            r"^(?P<lock>\S+) (?P<carrier>.+?) on (?P<map>/\S+): (?P<reason>.*)$"),
+        "key-hunt-dropped": re.compile(
+            r"^(?P<lock>\S+) (?P<carrier>.+?) on (?P<map>/\S+): (?P<reason>.*)$"),
+        "key-hunt-done": re.compile(
+            r"^(?P<lock>\S+) from (?P<carrier>.+?) on (?P<map>/\S+)$"),
+    }
+    KEY_HUNT_FALLBACK = "key-hunt-threat-fallback"
+
+    @staticmethod
+    def _key_hunt_row(lock: str) -> dict[str, Any]:
+        return {"lock": lock, "key": "", "carrier": "", "level": None, "map": "",
+                "x": None, "y": None, "attempts": 0, "outcome": "", "reason": "",
+                "started_at": None, "ended_at": None, "fallback_at": None}
+
+    def _running_key_hunt(self) -> KeyHuntTask | None:
+        """The key hunt under way in her task tree, if any."""
+        pending = [(getattr(self.engine, "task", None), 0)]
+        seen: set[int] = set()
+        while pending:
+            current, depth = pending.pop()
+            if not isinstance(current, BotTask) or id(current) in seen or depth > 10:
+                continue
+            seen.add(id(current))
+            if (isinstance(current, KeyHuntTask) and
+                    current.status not in (TaskStatus.COMPLETE, TaskStatus.FAILED)):
+                return current
+            pending.extend((value, depth + 1) for value in vars(current).values()
+                           if isinstance(value, BotTask))
+        return None
+
+    def key_hunts(self) -> list[dict[str, Any]]:
+        """_key_hunts, or [] when a record it cannot read breaks it: the
+        panel never breaks /api/state's slow poll. Each new error is
+        logged once."""
+        try:
+            return self._key_hunts()
+        except Exception as error:   # never let the panel break /api/state
+            text = f"{type(error).__name__}: {error}"
+            if getattr(self, "_key_hunts_error", None) != text:
+                self._key_hunts_error = text
+                log.warning("key hunts unavailable: %s", text)
+            return []
+
+    def _key_hunts(self) -> list[dict[str, Any]]:
+        """Each dungeon key she hunted (key_hunt_verdict, KeyHuntTask) and
+        still lacks: its carrier, the last attempt and how it ended, and
+        when the back-off lets her try again (key_hunt_retry_at). Read from
+        the in-memory decision ledger, her task tree and her cached unlock
+        state: no database read and no route search. A key she never
+        hunted is not listed: which keys a ranked spot needs takes reach
+        searches (key_hunt_verdict), which never run here."""
+        access = unlock_state(self.client, self.graph).access
+        if access is True:
+            return []
+        hunts: dict[str, dict[str, Any]] = {}
+        fallbacks = []
+        # Every hunt's start: hunts run one at a time, so the next start of
+        # any lock ends the window of one that never recorded its end.
+        starts: list[float] = []
+        for record in self.client.decision_history:
+            if not isinstance(record, dict):
+                continue
+            action = record.get("action")
+            if action == self.KEY_HUNT_FALLBACK:
+                fallbacks.append(record)
+                continue
+            pattern = self.KEY_HUNT_RECORDS.get(action)
+            match = pattern.match(str(record.get("detail", ""))) if pattern else None
+            if match is None:
+                continue
+            fields = match.groupdict()
+            hunt = hunts.setdefault(fields["lock"], self._key_hunt_row(fields["lock"]))
+            hunt.update(carrier=fields["carrier"], map=fields["map"])
+            if action == "key-hunt-start":
+                starts.append(float(record.get("time", 0.0) or 0.0))
+                hunt["attempts"] += 1
+                hunt.update(level=int(fields["level"]), x=int(fields["x"]),
+                            y=int(fields["y"]), started_at=float(record.get("time", 0.0) or 0.0),
+                            outcome="interrupted", reason="", ended_at=None,
+                            fallback_at=None)
+            else:
+                hunt.update(outcome=action.removeprefix("key-hunt-"),
+                            reason=fields.get("reason", ""),
+                            ended_at=float(record.get("time", 0.0) or 0.0))
+        running = self._running_key_hunt()
+        if running is not None:
+            if running._started_wall:
+                # Its start closes an earlier unfinished hunt's window even
+                # when its own start record is missing.
+                starts.append(float(running._started_wall))
+            carrier = running.carrier
+            hunt = hunts.setdefault(running.lock_id, self._key_hunt_row(running.lock_id))
+            hunt["attempts"] = max(1, hunt["attempts"])
+            elapsed = running.clock() - running._started_at if running._started_at else 0.0
+            arrived = running._arrived_at
+            hunt.update(carrier=carrier.monster_name, map=carrier.map_path,
+                        level=carrier.level, x=carrier.x, y=carrier.y,
+                        started_at=running._started_wall or hunt.get("started_at"),
+                        outcome="hunting", reason="", ended_at=None,
+                        elapsed_seconds=round(max(0.0, elapsed)),
+                        on_map_seconds=(None if arrived is None else
+                                        round(max(0.0, running.clock() - arrived))),
+                        max_seconds=running.MAX_SECONDS,
+                        total_seconds=running.TOTAL_SECONDS)
+        # The careful-clear retry of a hunt's walk names only its map: it
+        # belongs to the hunt on that map whose window holds it, from its
+        # start to its end or, without one (interrupted, or under way), to
+        # the next hunt's start.
+        starts.sort()
+        windows = []
+        for hunt in hunts.values():
+            started = hunt.get("started_at")
+            if started is None:
+                continue
+            following = next((at for at in starts if at > started), None)
+            ends = [at for at in (hunt.get("ended_at"), following) if at is not None]
+            windows.append((hunt, float(started), min(ends) if ends else None))
+        for record in fallbacks:
+            destination = str(record.get("detail", "")).split(" ", 1)[0].removeprefix(
+                "destination=")
+            at = float(record.get("time", 0.0) or 0.0)
+            for hunt, started, ended in windows:
+                if (hunt.get("map") == destination and started <= at and
+                        (ended is None or at <= ended)):
+                    hunt["fallback_at"] = at
+        carriers = getattr(self.graph, "key_carriers", None) or {}
+        now = time.time()
+        result = []
+        for lock, hunt in hunts.items():
+            if lock in access:
+                continue
+            known = carriers.get(lock, ())
+            hunt["key"] = next((carrier.key_name for carrier in known
+                                if carrier.monster_name == hunt["carrier"] and
+                                carrier.map_path == hunt["map"]),
+                               known[0].key_name if known else "")
+            retry_at = key_hunt_retry_at(self.client, lock)
+            hunt["next_at"] = (None if hunt.get("outcome") == "hunting"
+                               else max(now, retry_at))
+            hunt["backed_off"] = hunt.get("outcome") != "hunting" and retry_at > now
+            result.append(hunt)
+        result.sort(key=lambda hunt: (hunt["outcome"] != "hunting",
+                                      hunt["next_at"] or 0.0, hunt["lock"]))
+        return result
 
     # Decisions the Blocks section lists: each care crossing and its outcome.
     CARE_ACTIONS = ("essential-route-override", "essential-care-starving",
@@ -903,6 +1055,9 @@ class DashboardState:
                if include is None or "dialogue_edges" in include else {}),
             **({"route_shadow": self.route_shadow()}
                if include is None or "route_shadow" in include else {}),
+            # The slow poll's: a pass over the decision ledger per poll.
+            **({"key_hunts": self.key_hunts()}
+               if include is None or "key_hunts" in include else {}),
         }
 
     def dialogue_edges(self) -> dict[str, Any]:
