@@ -60505,7 +60505,7 @@ class InterpreterTests(unittest.TestCase):
         # Turned down by validation: a reject with its reasons, not an error.
         self.assertEqual((status["rejected"], status["errors"], status["last_error"]),
                          (1, 0, ""))
-        self.assertTrue(status["last_reject"].startswith("answer kept nothing: "))
+        self.assertTrue(status["last_reject"])
         self.assertEqual(sum(status["discard_reasons"].values()), len(bad))
         self.assertIsNone(interpreter.backoff_until)
         self.assertEqual(self.store.hypotheses("Sera"), [])
@@ -60665,6 +60665,49 @@ class InterpreterTests(unittest.TestCase):
                                  source, re.M))
         modules = {name for pair in imports for name in pair if name}
         self.assertLessEqual(modules, {"facts", "observations", "planner"})
+
+    def test_each_discard_names_its_reason(self):
+        from . import interpreter as interp
+        tag = "llm/medium/p1"
+
+        def reasons(answer, observation, names=self.NAMES):
+            counted = collections.Counter()
+            interp.validate(json.dumps({"facts": answer}), observation, names, tag, counted)
+            return dict(counted)
+
+        door = {"text": "The door and the doors open with the brass key.", "source_key": "book:x"}
+        names = self.NAMES | {"door"}
+        # Generic names are refused before (and apart from) unknown ones.
+        self.assertEqual(reasons([{"kind": "key-name", "name": "door"},
+                                  {"kind": "key-name", "name": "doors"}], door, names),
+                         {interp.GENERIC_NAME: 2})
+        # Her side, not the model's: no names to check against, no subject.
+        good = [{"kind": "key-name", "name": "brass key"}]
+        self.assertEqual(reasons(good, door, None), {interp.NO_NAMES: 1})
+        self.assertEqual(reasons(good, {"text": door["text"]}), {interp.NO_SUBJECT: 1})
+        # A valid claim past the per-reading cap.
+        both = {"text": "The brass key is here; kobolds are weak to fire.", "source_key": "book:x"}
+        with patch.object(interp, "FACTS_PER_READING", 1):
+            self.assertEqual(reasons(good + [{"kind": "weakness", "name": "kobolds",
+                                              "attack": "fire"}], both),
+                             {interp.OVER_LIMIT: 1})
+
+    def test_an_answer_that_keeps_some_claims_is_not_a_reject(self):
+        reading = self.reading()
+        self.replies.append((200, interpreter_answer([
+            {"kind": "key-name", "name": "brass key", "quote": "", "confidence": 0.4},
+            {"kind": "key-name", "name": "golden key", "quote": "", "confidence": 0.4}])))
+        interpreter = self.interpreter()
+        interpreter.offer("Sera", reading)
+        interpreter.step()
+        status = interpreter.status()
+        self.assertEqual((status["rejected"], status["errors"], status["last_reject"],
+                          status["discarded"], status["discard_reasons"]),
+                         (0, 0, "", 1, {"name not in the text": 1}))
+
+    def test_the_null_and_local_interpreters_report_the_same_fields(self):
+        from .interpreter import NullInterpreter
+        self.assertEqual(set(NullInterpreter().status()), set(self.interpreter().status()))
 
     def test_the_dashboard_shows_the_interpreter(self):
         client = AtrinikClient(ClientConfig(character="Sera"))

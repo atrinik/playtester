@@ -387,20 +387,27 @@ def _spelling(plain: str, text: str, start: int, found: str, known: str) -> str:
 
 # Why a claim was discarded (``validate``'s reasons): shown on the
 # dashboard so a reject says what the model got wrong.
-NOT_JSON, BAD_CLAIM, NOT_IN_TEXT, UNKNOWN_NAME, GENERIC_NAME, BAD_ATTACK, OVER_LIMIT = (
+(NOT_JSON, BAD_CLAIM, NOT_IN_TEXT, UNKNOWN_NAME, GENERIC_NAME, BAD_ATTACK, OVER_LIMIT,
+ NO_NAMES, NO_SUBJECT, SKIPPED) = (
     "not the schema's JSON", "malformed claim", "name not in the text",
     "name she does not know", "name too generic", "no known attack type",
-    "over the per-reading limit")
+    "over the per-reading limit",
+    # Not the model's fault: her side had nothing to check a claim against.
+    "her names not loaded", "reading has no subject",
+    # Not validation: a reading refused too often, skipped as answered.
+    "reading skipped after refusals")
 
 
 def _fact(item: Any, text: str, plain: str, subject: str,
           names: Collection[str] | None, tag: str
           ) -> tuple[fact_parsers.Fact | None, str]:
     """The fact one claim gives, or None and why it was discarded."""
-    if not isinstance(item, dict) or not subject:
+    if not subject:
+        return None, NO_SUBJECT
+    if not isinstance(item, dict):
         return None, BAD_CLAIM
     if not names:
-        return None, UNKNOWN_NAME
+        return None, NO_NAMES
     kind, name = item.get("kind"), item.get("name")
     if kind not in KINDS or not isinstance(name, str):
         return None, BAD_CLAIM
@@ -571,7 +578,7 @@ class LocalInterpreter:
         if observation is None:
             return 0.0
         try:
-            found, discarded, parsed = self._interpret(character, observation)
+            found, discarded, parsed, reasons = self._interpret(character, observation)
         except RetryableError as error:
             self._error(str(error))
             return 0.0
@@ -587,6 +594,16 @@ class LocalInterpreter:
         self.answered += 1
         self.produced += sum(1 for _, created in stored if created)
         self.discarded += discarded
+        # Counted once the reading is stored: a store failure re-sends it.
+        with self._lock:   # status() copies it from the dashboard's thread
+            self.discard_reasons.update(reasons)
+        if parsed and discarded and not found:
+            self.rejected += 1
+            self.last_reject = ", ".join(
+                f"{reason} ({count})" if count > 1 else reason
+                for reason, count in reasons.most_common())[:ERROR_LIMIT]
+            self.last_reject_at = self.clock()
+            log.info("interpreter: answer kept nothing: %s", self.last_reject)
         return 0.0
 
     def _fill(self) -> None:
@@ -598,7 +615,7 @@ class LocalInterpreter:
             self.offer(character, observation_id)
 
     def _interpret(self, character: str, observation: dict[str, Any]
-                   ) -> tuple[list[fact_parsers.Fact], int, bool]:
+                   ) -> tuple[list[fact_parsers.Fact], int, bool, "collections.Counter[str]"]:
         """The facts of one answer, how many were discarded, and whether the
         endpoint gave a real chat completion. RetryableError for anything
         that says more about the endpoint than about this reading."""
@@ -635,19 +652,10 @@ class LocalInterpreter:
             raise RetryableError("answer was not a chat completion") from None
         reasons: collections.Counter[str] = collections.Counter()
         found, discarded = validate(answer, observation, self.names(), self.tag, reasons)
-        with self._lock:   # status() copies it from the dashboard's thread
-            self.discard_reasons.update(reasons)
-        if discarded and not found:
-            self.rejected += 1
-            why = ", ".join(f"{reason} ({count})" if count > 1 else reason
-                            for reason, count in reasons.most_common())
-            self.last_reject = f"answer kept nothing: {why}"[:ERROR_LIMIT]
-            self.last_reject_at = self.clock()
-            log.info("interpreter: %s", self.last_reject)
-        return found, discarded, True
+        return found, discarded, True, reasons
 
     def _refused(self, character: str, observation: dict[str, Any], reason: str
-                 ) -> tuple[list[fact_parsers.Fact], int, bool]:
+                 ) -> tuple[list[fact_parsers.Fact], int, bool, "collections.Counter[str]"]:
         """One refusal of this reading (another 4xx, or an answer cut at the
         token limit): a back-off, or after REFUSALS_PER_READING of them, once
         the endpoint is known good, the reading skipped as answered. Before
@@ -666,7 +674,7 @@ class LocalInterpreter:
         # the endpoint (a refused field, every answer cut) never burns her
         # readings one by one.
         self._endpoint_ok = False
-        return [], 1, False
+        return [], 1, False, collections.Counter({SKIPPED: 1})
 
     def _error(self, message: str, *, backoff: bool = True) -> None:
         self.errors += 1

@@ -892,7 +892,7 @@ function renderInterpreter() {
   const reasons = Object.entries(i.discard_reasons || {});
   const rejected = i.rejected || 0, errors = i.errors || 0;
   line.textContent = `Interpreter: ${i.model} · ${i.queue}/${i.queue_limit} queued · ${i.facts} hypothes${i.facts === 1 ? "is" : "es"} · ${i.answered} read` +
-    (rejected ? ` · ${rejected} turned down by validation` + (reasons.length ? ` (mostly: ${reasons[0][0]})` : "") : "") +
+    (rejected ? ` · ${rejected} turned down by validation` + (i.last_reject ? ` (last: ${i.last_reject})` : "") : "") +
     (errors ? ` · ${errors} error${errors === 1 ? "" : "s"}, last: ${i.last_error}` : "");
   line.title = reasons.length ? "Claims discarded by validation: " + reasons.map(([why, n]) => `${why} ${n}`).join(", ") : "";
 }
