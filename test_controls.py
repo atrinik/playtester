@@ -417,14 +417,28 @@ class ScreenTests(unittest.TestCase):
         import random
 
         names = ["Sera", "İstanbul", "Zoë", "Straße", "Ærin", "Łukasz", "ǅemal", "Mal Lory",
-                 "o'Neil", "-zed", "Ｋｉｔｔｙ", "Ναυσικά", "Ünal", "ﬁona", "Jo"]
+                 "o'Neil", "-zed", "Ｋｉｔｔｙ", "Ναυσικά", "Ünal", "ﬁona", "Jo",
+                 # re.I folds Turkish i and final sigma; casefold does not.
+                 "Işıl", "Kıra", "Ilık", "ſimon", "Σοφίας", "Σοφιας", "Οδυσσευς"]
         forms = [str.upper, str.lower, str.title, str.casefold, lambda name: name,
                  lambda name: unicodedata.normalize("NFD", name),
                  lambda name: name[:1] + "\u200b" + name[1:],
                  lambda name: f"[b]{name[:2]}[/b]{name[2:]}",
-                 lambda name: name.replace(" ", "   ")]
-        fillers = ["hits", "the", "kobold", "İ", "ß", "x\u0307", "/m", "—", "and", ".", ""]
+                 lambda name: name.replace(" ", "   "),
+                 lambda name: name.replace("ı", "I").replace("ς", "σ"),
+                 lambda name: name.upper().replace("İ", "I")]
+        fillers = ["hits", "the", "kobold", "İ", "ß", "x\u0307", "/m", "—", "and", ".", "",
+                   "ISIL", "KIRA", "kira", "ILIK", "SIMON", "simon", "ΣΟΦΙΑΣ", "σοφιας",
+                   "ΟΔΥΣΣΕΥΣ", "IŞIL", "işil", "\u212aira"]
         chooser = random.Random(20261218)
+        # The cases that once leaked, then random ones.
+        for terms, text in ((["Işıl"], "IŞIL"), (["Kıra"], "KIRA hits"),
+                            (["Σοφιας"], "ΣΟΦΙΑΣ"), (["Kira"], "\u212aira")):
+            with self.subTest(terms=terms, text=text):
+                self.assertEqual(controls.Screen(terms).text(text),
+                                 controls.Screen(terms, indexed=False).text(text))
+                self.assertEqual(controls.Screen(terms, indexed=False).text(text)[:8],
+                                 "<player>")
         for trial in range(400):
             terms = chooser.sample(names, chooser.randint(1, 6))
             indexed = controls.Screen(terms)
@@ -636,6 +650,37 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
                  if request["method"] == "POST"]
         self.assertEqual(posts, ["stop", "bank", "navigate"])
 
+    async def test_client_errors_pass_through_and_unexpected_ones_stay_local(self):
+        # A transport error names only the socket path: passed as it is,
+        # never as the dashboard's (screened or withheld) refusal.
+        missing = controls.LoopbackDashboard(
+            socket_path=Path(self.fake.directory.name) / "Sera" / "controls.sock")
+        for name, args in (("task_stop", {}), ("get_state", {})):
+            with self.subTest(name), self.assertRaises(controls.ToolError) as caught:
+                await controls.run(name, args, missing)
+            self.assertNotIsInstance(caught.exception, controls.DashboardRefusal)
+            self.assertIn("/Sera/controls.sock", str(caught.exception))
+
+        async def slow(method, path, **options):
+            if method == "POST":
+                raise controls.DashboardTimeout("the bot's dashboard gave no answer within 1 s")
+            return await self.backend(method, path, **options)
+        with self.assertRaisesRegex(controls.DashboardTimeout, "may still have run"):
+            await controls.run("task_stop", {}, slow)
+
+        async def broken(method, path, **options):
+            raise RuntimeError("Mallory says hi")
+        for name in ("task_stop", "get_state"):
+            with self.subTest(name), self.assertLogs("atrinik_bot.controls", "ERROR") as logs:
+                with self.assertRaisesRegex(controls.ToolError,
+                                            "^" + re.escape(controls.INTERNAL_ERROR) + "$"):
+                    await controls.run(name, {}, broken)
+            self.assertIn("Mallory says hi", "\n".join(logs.output))
+        with patch.object(controls, "run", side_effect=RuntimeError("Mallory says hi")), \
+                self.assertLogs(f"{__package__}.mcp_server", "ERROR"):
+            answer = await McpServer(self.backend).call("get_state", {})
+        self.assertEqual(answer["content"][0]["text"], controls.INTERNAL_ERROR)
+
     async def test_knowledge_keeps_hypotheses_labelled(self):
         knowledge = await self.read("get_knowledge")
         self.assertEqual([(row["parser"], row["label"]) for row in knowledge["facts"]],
@@ -811,6 +856,32 @@ class ControlsDashboardTests(unittest.IsolatedAsyncioTestCase):
         await self.server.close()
         self.assertFalse(self.socket_path.exists())
 
+    async def test_a_live_socket_is_never_taken_or_removed(self):
+        second = WebControlServer(self.client, self.engine, WorldGraph(), "127.0.0.1", 0,
+                                  controls_socket=self.socket_path)
+        with self.assertLogs(f"{__package__}.web_server", "ERROR"):
+            await second._open_controls_socket()
+        self.assertIsNone(second.controls_server)
+        await second.close()
+        # The first server still answers on it.
+        self.assertEqual(await self.raw("/api/state?include=phase", unix=True), 200)
+        # And a server whose socket was replaced never removes the new one.
+        self.socket_path.unlink()
+        successor = socket.socket(socket.AF_UNIX)
+        successor.bind(str(self.socket_path))
+        await self.server.close()
+        self.assertTrue(self.socket_path.exists())
+        successor.close()
+
+    async def test_peers_of_another_user_are_refused_on_both_ends(self):
+        with patch.object(controls, "peer_uid", return_value=os.getuid() + 1):
+            with self.assertRaisesRegex(controls.ToolError, "another user's"):
+                await self.backend("GET", "/api/state", query={"include": "phase"})
+        from . import web_server
+        with patch.object(web_server, "controls_peer_uid", return_value=os.getuid() + 1):
+            self.assertEqual(await self.raw("/api/state?include=phase", unix=True), 403)
+        self.assertEqual(await self.raw("/api/state?include=phase", unix=True), 200)
+
     async def test_a_stale_socket_is_replaced_and_a_file_is_never_removed(self):
         await self.server.close()
         stale = socket.socket(socket.AF_UNIX)
@@ -818,8 +889,19 @@ class ControlsDashboardTests(unittest.IsolatedAsyncioTestCase):
         stale.close()
         server = WebControlServer(self.client, self.engine, WorldGraph(), "127.0.0.1", 0,
                                   controls_socket=self.socket_path)
-        await server._open_controls_socket()
+        from . import web_server
+        listening_at_chmod = []
+        real_chmod = os.chmod
+
+        def chmod(path, mode):
+            # Bound, but nothing can connect yet: no window before 0600.
+            listening_at_chmod.append(web_server._answers(Path(path)))
+            real_chmod(path, mode)
+        with patch.object(web_server.os, "chmod", side_effect=chmod):
+            await server._open_controls_socket()
+        self.assertEqual(listening_at_chmod, [False])
         self.assertIsNotNone(server.controls_server)
+        self.assertEqual(self.socket_path.stat().st_mode & 0o777, 0o600)
         await server.close()
         self.socket_path.write_text("not a socket")
         server = WebControlServer(self.client, self.engine, WorldGraph(), "127.0.0.1", 0,
@@ -835,8 +917,9 @@ class ControlsDashboardTests(unittest.IsolatedAsyncioTestCase):
         for target in ("//x/api/operator-assist", "//api/state",
                        "http://localhost//x/api/state", "http://localhost/api/state", "*",
                        "api/state"):
-            with self.subTest(target):
-                self.assertEqual(await self.raw(target), 400)
+            for unix in (False, True):
+                with self.subTest(target, unix=unix):
+                    self.assertEqual(await self.raw(target, unix=unix), 400)
         self.assertEqual(await self.raw("/api/state?include=phase"), 200)
 
     async def test_a_player_named_like_a_town_never_blanks_it(self):

@@ -7,8 +7,8 @@ build OpenAI tool specs from them (``openai_tools``) and run a confirmed
 proposal (``run``).
 
 Every handler goes through the running bot's dashboard over its
-owner-only controls socket (``LoopbackDashboard``, mode 0600, next to her
-memory database): the routes the dashboard's own buttons use
+owner-only controls socket (``LoopbackDashboard``, mode 0600, in the
+directory of the runtime state file): the routes the dashboard's own buttons use
 (``/api/task``, ``/api/action``) and the read routes it polls
 (``/api/state``, ``/api/knowledge``, ``/metrics``). There is no second
 path into the task engine; ``ROUTES`` is the whole list, on both ends: no
@@ -46,11 +46,14 @@ import asyncio
 import copy
 import http.client
 import json
+import errno
+import logging
 import math
 import os
 import re
 import socket
 import stat
+import struct
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,8 +69,8 @@ READ, TASK, RAW, RAW_FLAGGED = "read", "task", "raw", "raw-flagged"
 RISKS = (READ, TASK, RAW, RAW_FLAGGED)
 ACTION_RISKS = (TASK, RAW, RAW_FLAGGED)
 
-# The owner-only controls socket, next to her memory database: only her
-# service user can connect, and only that listener serves the private names.
+# The owner-only controls socket, in the directory of the runtime state
+# file (ATRINIK_BOT_RUNTIME_STATE): only her service user can connect, and only that listener serves the private names.
 SOCKET_FILENAME = "controls.sock"
 DEFAULT_STATE_DIRECTORY = Path("/var/lib/atrinik-playtester")
 # The dashboard routes a tool may use, on that socket; nothing else.
@@ -94,9 +97,22 @@ class ToolError(Exception):
     The message is safe to show the model and the person."""
 
 
+class DashboardRefusal(ToolError):
+    """The dashboard answered, but not 200: its text can echo game text
+    (names), so it is screened before anyone sees it."""
+
+
+class DashboardTimeout(ToolError):
+    """The dashboard gave no answer in time: an action may still have run."""
+
+
+INTERNAL_ERROR = "internal error (logged)"
+
+
 # -- Reaching the running bot ------------------------------------------------
 
 Backend = Callable[..., Awaitable[tuple[int, str, bytes]]]
+log = logging.getLogger(__name__)
 
 
 def controls_socket_path(runtime_state: str = "") -> Path:
@@ -119,6 +135,22 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(self.timeout)
         self.sock.connect(self.socket_path)
+        # The process listening must be this user's (the bot, run as its
+        # service user), not whoever could put a socket at that path.
+        if peer_uid(self.sock) != os.getuid():
+            raise PermissionError(errno.EPERM, "the process listening there is "
+                                  "another user's; run as the bot's service user")
+
+
+def peer_uid(sock: socket.socket) -> int | None:
+    """The uid of the process at the other end of a Unix socket
+    (SO_PEERCRED), or None where the platform cannot say."""
+    option = getattr(socket, "SO_PEERCRED", None)
+    if option is None:
+        return None
+    _, uid, _ = struct.unpack("3i", sock.getsockopt(
+        socket.SOL_SOCKET, option, struct.calcsize("3i")))
+    return uid
 
 
 class LoopbackDashboard:
@@ -171,11 +203,11 @@ class LoopbackDashboard:
             raw = response.read(32 * 1024 * 1024)
             return response.status, response.getheader("Content-Type", ""), raw
         except TimeoutError as error:
-            raise ToolError(f"the bot's dashboard gave no answer within "
-                            f"{self.timeout:g} s") from error
+            raise DashboardTimeout(f"the bot's dashboard gave no answer within "
+                                   f"{self.timeout:g} s") from error
         except OSError as error:
             raise ToolError(f"cannot reach the bot's controls socket "
-                            f"{self.socket_path}: {error}") from error
+                            f"{self.socket_path}: {error.strerror or error}") from error
         finally:
             connection.close()
 
@@ -190,7 +222,7 @@ async def _json(backend: Backend, method: str, path: str, **options) -> Any:
         body = {"error": raw.decode("utf-8", "replace")[:500]}
     if status != 200:
         error = body.get("error") if isinstance(body, dict) else None
-        raise ToolError(str(error or f"the dashboard answered HTTP {status}"))
+        raise DashboardRefusal(str(error or f"the dashboard answered HTTP {status}"))
     return body
 
 
@@ -214,9 +246,10 @@ class Screen:
     ``feedback.names_private``. The world graph's map paths, exactly, are
     never screened, as strings or as dict keys.
 
-    ``indexed`` (the default) skips a string none of whose words starts a
-    term and that holds no markup or invisible characters; it gives the
-    same results as the full check (``indexed=False``), only faster."""
+    ``indexed`` (the default) skips an ASCII string none of whose words
+    starts a term and that holds no markup; it gives the same results as
+    the full check (``indexed=False``), only faster. Any other string gets
+    the full check."""
 
     def __init__(self, terms: Iterable[str], map_paths: Iterable[str] = (), *,
                  indexed: bool = True):
@@ -229,14 +262,16 @@ class Screen:
                  for term in sorted(self.terms, key=len, reverse=True))
         self.pattern = (re.compile("|".join(rf"(?<!\w){item}(?!\w)" for item in words), re.I)
                         if self.terms else None)
-        # The index: each term's first word, so a lookup per word stands in
-        # for a pass per term. Words are cut from the casefolded text, as
-        # the full check folds it: casefolded "İ" is "i" and U+0307, and
-        # that combining mark ends a word there too.
+        # The index, for ASCII text only: each term's first word, so a
+        # lookup per word stands in for a pass per term. Under re.I a few
+        # non-ASCII letters match ASCII ones (dotless and dotted i, long s,
+        # the Kelvin sign), so a term's word is indexed as those ASCII
+        # letters. Text that is not ASCII always gets the full check: re.I
+        # folds letters casefold does not (Turkish i, final sigma).
         self.first_words: set[str] = set()
         self.unindexed = False
         for term in self.terms:
-            first = _WORD.match(term)
+            first = _WORD.match(term.translate(_ASCII_ALIKE))
             if first is None:
                 self.unindexed = True
             else:
@@ -248,8 +283,9 @@ class Screen:
         normal = feedback.inert(unicodedata.normalize("NFKC", value))
         # Markup or removed characters can split a name the index misses.
         hidden = "[" in normal or normal != value
-        if (self.indexed and not self.unindexed and not hidden and not any(
-                word in self.first_words for word in _WORD.findall(normal.casefold()))):
+        if (self.indexed and not self.unindexed and not hidden and normal.isascii()
+                and not any(word in self.first_words
+                            for word in _WORD.findall(normal.lower()))):
             return normal
         clean = self.pattern.sub(PLACEHOLDER, normal)
         return WITHHELD if feedback.names_private(clean, self.terms) else clean
@@ -267,6 +303,8 @@ class Screen:
 
 
 _WORD = re.compile(r"\w+")
+# Non-ASCII letters re.I matches to ASCII ones, as those (folded terms).
+_ASCII_ALIKE = str.maketrans({"ı": "i", "İ": "i", "ſ": "s", "\u212a": "k"})
 
 
 async def private_screen(backend: Backend) -> Screen:
@@ -602,7 +640,7 @@ def is_hypothesis(row: Any) -> bool:
 async def get_metrics(backend, args):
     status, _, raw = await backend("GET", "/metrics")
     if status != 200:
-        raise ToolError(f"the dashboard answered HTTP {status}")
+        raise DashboardRefusal(f"the dashboard answered HTTP {status}")
     text = raw.decode("utf-8", "replace")
     prefix = args.get("prefix", "")
     if prefix:
@@ -905,15 +943,27 @@ async def run(name: str, args: dict[str, Any] | None, backend: Backend) -> Any:
     item = tool(name)
     args = {} if args is None else args
     validate(item.schema, args)
-    if item.risk != READ:
-        return await _act(item, args, backend)
+    try:
+        if item.risk != READ:
+            return await _act(item, args, backend)
+        return await _read(item, args, backend)
+    except ToolError:
+        raise
+    except Exception:
+        # Details stay in the local log: they can hold game text.
+        log.exception("tool %s failed", name)
+        raise ToolError(INTERNAL_ERROR) from None
+
+
+async def _read(item: Tool, args: dict[str, Any], backend: Backend) -> Any:
     # A read reads the names first: nothing is returned unscreened.
     screen = await private_screen(backend)
     try:
         result = await item.handler(backend, args)
-    except ToolError as error:
-        # The dashboard's refusal can echo game text too.
-        raise ToolError(screen.text(str(error))) from None
+    except DashboardRefusal as error:
+        # The dashboard's refusal can echo game text; the client's own
+        # errors (the socket path, a timeout) pass through as they are.
+        raise DashboardRefusal(screen.text(str(error))) from None
     # Screening and sizing are CPU work: off the event loop, so ping and
     # the action worker (and the bot's own loop, for a caller on it) stay
     # responsive.
@@ -933,10 +983,13 @@ async def _act(item: Tool, args: dict[str, Any], backend: Backend) -> Any:
     names only ``{"ok": ...}`` or a fixed error comes back."""
     try:
         result = await item.handler(backend, args)
-    except ToolError as error:
+    except DashboardRefusal as error:
         screen = await _screen_or_none(backend)
-        raise ToolError(NAMES_UNAVAILABLE if screen is None
-                        else screen.text(str(error))) from None
+        raise DashboardRefusal(NAMES_UNAVAILABLE if screen is None
+                               else screen.text(str(error))) from None
+    except DashboardTimeout as error:
+        raise DashboardTimeout(f"{error}; the action may still have run: "
+                               "check get_state") from None
     screen = await _screen_or_none(backend)
     if screen is None:
         return {"ok": bool(result.get("ok")) if isinstance(result, dict) else False}

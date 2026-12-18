@@ -120,9 +120,10 @@ class McpServer:
             value = await controls.run(name, arguments, self.backend)
         except controls.ToolError as error:
             return {"content": [{"type": "text", "text": str(error)}], "isError": True}
-        except Exception as error:   # a tool error, never a dead server
+        except Exception:   # a tool error, never a dead server
+            # Details stay in the local log (stderr): they can hold game text.
             log.exception("tool %s failed", name)
-            return {"content": [{"type": "text", "text": f"internal error: {error}"}],
+            return {"content": [{"type": "text", "text": controls.INTERNAL_ERROR}],
                     "isError": True}
         return {"content": [{"type": "text", "text": _text(value)}], "isError": False}
 

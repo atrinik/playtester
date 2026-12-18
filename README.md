@@ -218,7 +218,7 @@ build; a tree without Git metadata reports an unknown build.
 `atrinik-playtester mcp` serves the running bot's controls to an MCP
 client on stdio, run over SSH as the bot's service user (`sudo -u
 playtester` on the lab host). It reaches the bot only through its
-owner-only controls socket (`controls.sock` beside the memory database,
+owner-only controls socket (`controls.sock` in the runtime state file's directory,
 mode 0600) and opens no listener. The tools, their risk flags and an example `.mcp.json` entry are
 in [docs/MCP.md](docs/MCP.md).
 

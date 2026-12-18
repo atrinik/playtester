@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import functools
 import ipaddress
 import json
 import logging
 import os
 import re
+import socket
 import sqlite3
 import stat
 import time
@@ -45,6 +47,7 @@ from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
 from .observations import is_player, plain
 from .controls import ROUTES as CONTROLS_ROUTES
+from .controls import peer_uid as controls_peer_uid
 from .dialogue_edges import dialogue_summary
 from .unlocks import gate_counts, unlock_state
 from .operator_assist import (KEY_HEADER, MAX_GOLD_PER_RUN, OperatorAssist,
@@ -1278,6 +1281,21 @@ class DashboardState:
         return snapshot
 
 
+def _answers(path: Path) -> bool:
+    """Whether a process still listens on the Unix socket at ``path``."""
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(1.0)
+    try:
+        probe.connect(str(path))
+    except (ConnectionRefusedError, FileNotFoundError):
+        return False
+    except OSError:
+        return True   # unsure (a timeout, a full backlog): leave it alone
+    finally:
+        probe.close()
+    return True
+
+
 class WebControlServer:
     def __init__(self, client: AtrinikClient, engine: TaskEngine, graph: WorldGraph,
                  host: str = "127.0.0.1", port: int = 8765, *,
@@ -1290,6 +1308,7 @@ class WebControlServer:
         # docs/MCP.md); None serves none.
         self.controls_socket = Path(controls_socket) if controls_socket else None
         self.controls_server: asyncio.AbstractServer | None = None
+        self._controls_identity: tuple[int, int] | None = None
         self.client, self.engine, self.graph = client, engine, graph
         self.host, self.port = host, port
         self.catalog = load_catalog()
@@ -1363,40 +1382,50 @@ class WebControlServer:
             self.controls_server.close()
             await self.controls_server.wait_closed()
             self.controls_server = None
+            # Only the socket this server bound: never a successor's.
             with contextlib.suppress(OSError):
-                self.controls_socket.unlink()
+                info = self.controls_socket.lstat()
+                if (info.st_dev, info.st_ino) == self._controls_identity:
+                    self.controls_socket.unlink()
 
     async def _open_controls_socket(self) -> None:
         """Listen on the controls socket, mode 0600, replacing a stale one.
 
-        Only her service user can connect, so the private names it serves
-        never reach the TCP listener or anything that proxies it. A failure
-        leaves the dashboard running without it (the controls tools refuse
-        to read)."""
+        Only her service user can connect (the mode, and each peer's
+        SO_PEERCRED uid), so the private names it serves never reach the
+        TCP listener or anything that proxies it. A socket another process
+        still answers on is left alone, and so is a file that is not a
+        socket. Any failure leaves the dashboard running without the
+        controls socket (the controls tools then cannot connect)."""
         path = self.controls_socket
+        listener = None
         try:
+            if os.path.lexists(path):
+                if not stat.S_ISSOCK(path.lstat().st_mode):
+                    raise OSError(errno.EEXIST, "a file that is not a socket is in the way")
+                if await asyncio.to_thread(_answers, path):
+                    raise OSError(errno.EADDRINUSE, "another process is listening on it")
+                path.unlink()
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            # Bound but not listening: nothing can connect before the mode
+            # is 0600, whatever the umask made it.
+            listener.bind(str(path))
             info = path.lstat()
-        except FileNotFoundError:
-            info = None
-        except OSError as error:
-            log.error("controls socket %s unavailable: %s", path, error)
-            return
-        if info is not None:
-            if not stat.S_ISSOCK(info.st_mode):
-                log.error("controls socket %s unavailable: a file that is not a "
-                          "socket is in the way", path)
-                return
-            path.unlink()
-        previous = os.umask(0o177)
-        try:
+            self._controls_identity = (info.st_dev, info.st_ino)
+            os.chmod(path, 0o600)
             self.controls_server = await asyncio.start_unix_server(
-                functools.partial(self._handle, controls=True), path=str(path))
+                functools.partial(self._handle, controls=True), sock=listener)
         except OSError as error:
-            log.error("controls socket %s unavailable: %s", path, error)
+            log.error("controls socket %s unavailable: %s", path, error.strerror or error)
+            if listener is not None:
+                listener.close()
+                if self._controls_identity is not None:
+                    with contextlib.suppress(OSError):
+                        info = path.lstat()
+                        if (info.st_dev, info.st_ino) == self._controls_identity:
+                            path.unlink()
+            self.controls_server = None
             return
-        finally:
-            os.umask(previous)
-        os.chmod(path, 0o600)
         log.info("controls socket listening on %s", path)
 
     async def _reply(self, writer: asyncio.StreamWriter, status: int, body: bytes,
@@ -1419,6 +1448,11 @@ class WebControlServer:
                       writer: asyncio.StreamWriter, *, controls: bool = False) -> None:
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5.0)
+            if controls and controls_peer_uid(writer.get_extra_info("socket")) != os.getuid():
+                # The mode already keeps other users out; this refuses any
+                # peer that is not her own service user regardless.
+                await self._reply(writer, 403, _json_bytes({"error": "not this user"}))
+                return
             if len(head) > 32768:
                 await self._reply(writer, 413, _json_bytes({"error": "headers too large"}))
                 return
@@ -1731,7 +1765,7 @@ class WebControlServer:
             term for term in private_terms(others) if term not in authored}
         # Map paths are exempt from screening: the graph's own, exactly.
         return 200, {"terms": sorted(terms),
-                     "map_paths": sorted(getattr(self.graph, "nodes", {}))}
+                     "map_paths": self._map_paths}
 
     def _authored_names(self) -> set[str]:
         """Folded authored object names (observations.AuthoredContent, as
@@ -1743,6 +1777,7 @@ class WebControlServer:
             for node in getattr(self.graph, "nodes", {}).values():
                 names.update(fold(value) for value in (node.name, node.region) if value)
             self._authored_key, self._authored_cache = key, names
+            self._map_paths = sorted(getattr(self.graph, "nodes", {}))
         return self._authored_cache
 
     def _terrain(self, params: dict[str, list[str]]) -> dict[str, Any]:

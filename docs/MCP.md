@@ -8,13 +8,19 @@ build OpenAI tool specs from it and run a confirmed proposal through it.
 ## How it reaches the bot
 
 Every tool goes through the running bot's **controls socket**, a Unix
-socket in her state directory next to her memory database
-(`/var/lib/atrinik-playtester/controls.sock` on the lab host; in general
-`controls.sock` beside `ATRINIK_BOT_RUNTIME_STATE`, or
-`ATRINIK_BOT_CONTROLS_SOCKET`). The bot creates it at startup with mode
-0600, owned by its service user, and replaces a stale socket left by an
-earlier run (it never removes a file that is not a socket). Only that
-user can connect, so the MCP server runs as that user (below). The socket
+socket named `controls.sock` in the directory of the runtime state file
+(`ATRINIK_BOT_RUNTIME_STATE`), unless `ATRINIK_BOT_CONTROLS_SOCKET` names
+another path. On the lab host that is
+`/var/lib/atrinik-playtester/controls.sock`. The bot binds it at startup,
+sets mode 0600 before it listens, so nothing can connect earlier, and
+owns it as its service user. It replaces a stale socket left by an
+earlier run, but never one that another process still answers on, and
+never a file that is not a socket. When it stops, it removes the socket
+only if the socket is still the one it bound. If any of this fails, the
+dashboard keeps running on TCP without the socket. Both ends check the
+peer's uid (`SO_PEERCRED`): the server refuses (403) any peer that is not
+its own user, and the client refuses a listener that belongs to another
+user. So the MCP server runs as the bot's user (below). The socket
 is handled by the dashboard's own request handler, with the dashboard's
 validation, but serves these routes and nothing else (404 otherwise):
 
@@ -177,22 +183,34 @@ the names cannot be read, the action still runs and comes back as only
 `{"ok": true}` or `{"ok": false}`, or a refusal as a fixed message
 (`controls.NAMES_UNAVAILABLE`), never the dashboard's own text.
 
+Only the dashboard's own refusals (`controls.DashboardRefusal`) are
+screened or replaced, since they can echo game text. The client's own
+errors (the socket cannot be reached, the owner check fails, or no answer
+comes in time) name only the socket path and pass through unchanged. A
+timeout on an action says the action may still have run. Any unexpected
+error comes back as `internal error (logged)`, and its details go only to
+the local log (stderr).
+
 ## Connecting over SSH
 
 Run the server on the bot's host, as the bot's service user, so it can
-open the socket. On the lab host (CT 130) the service runs as
-`playtester` and the operator account has passwordless sudo, as for the
-`operator-assist` command; give the release's full path, since sudo's
+open the socket. On the lab host the service runs as `playtester`, and
+the operator's SSH account runs commands as that user with passwordless
+sudo, as for the `operator-assist` command; give the release's full path, since sudo's
 secure PATH has no `atrinik-playtester`, and put global options before
 `mcp`:
 
 ```sh
-ssh -T zoey@PLAYTESTER_HOST sudo -n -u playtester \
+ssh -T USER@PLAYTESTER_HOST sudo -n -u playtester \
   /opt/atrinik-playtester/current/venv/bin/atrinik-playtester --log-level WARNING mcp
 ```
 
-The socket defaults to `/var/lib/atrinik-playtester/controls.sock`; pass
-`--socket PATH` for another. An example Claude Code `.mcp.json` entry,
+`sudo -n -u` starts `mcp` with a cleared environment, so it does not see
+the service's `ATRINIK_BOT_RUNTIME_STATE` and uses the default socket,
+`/var/lib/atrinik-playtester/controls.sock`. That is correct only while
+the service's runtime state lives in `/var/lib/atrinik-playtester`. If it
+lives elsewhere, pass `--socket` with `controls.sock` in that directory,
+or `--runtime-state` with the service's value, before `mcp`. An example Claude Code `.mcp.json` entry,
 with the host as a placeholder:
 
 ```json
@@ -201,7 +219,7 @@ with the host as a placeholder:
     "sera": {
       "type": "stdio",
       "command": "ssh",
-      "args": ["-T", "-o", "BatchMode=yes", "zoey@PLAYTESTER_HOST",
+      "args": ["-T", "-o", "BatchMode=yes", "USER@PLAYTESTER_HOST",
                "sudo", "-n", "-u", "playtester",
                "/opt/atrinik-playtester/current/venv/bin/atrinik-playtester",
                "--log-level", "WARNING", "mcp"]

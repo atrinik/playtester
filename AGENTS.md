@@ -55,8 +55,8 @@
 - The controls registry (`controls.py`, docs/MCP.md) is the one list of
   what an agent may read or do; `atrinik-playtester mcp` (`mcp_server.py`)
   serves it on stdio. Its handlers reach the bot only through her
-  owner-only controls socket (`controls.sock` beside her memory database,
-  mode 0600, her service user; run `mcp` as that user) and only the
+  owner-only controls socket (`controls.sock` in the directory of the
+  runtime state file, mode 0600, her service user; run `mcp` as that user) and only the
   dashboard's read routes, `/api/task` and `/api/action`
   (`controls.ROUTES`, enforced on both ends); never add the operator
   assist, a feedback route or a credential to it, or a second path into
