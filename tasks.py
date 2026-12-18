@@ -3822,6 +3822,9 @@ class FarmTask(BotTask):
     PULL_SQUARE_REACH = 7
     # The farthest next patrol square she may hold beside (patrol_holds).
     PATROL_HOLD_TILES = 1
+    # She forgets the squares learned as blocked that cut her patrol's way
+    # at most this often (patrol-blocks-reset).
+    PATROL_BLOCK_RESET_SECONDS = 60.0
     FINISHER_FEEDBACK_GRACE_SECONDS = 2.0
     WIZARD_FINISHER_CAST_LIMIT = 6
     # Spell-only training holds its target this far away between casts:
@@ -4314,6 +4317,10 @@ class FarmTask(BotTask):
         self._patrol_step_attempt: tuple[
             str, int, int, int, int, float] | None = None
         self._patrol_blocked: set[tuple[str, int, int]] = set()
+        # When she last noted a patrol hold with no step (patrol-hold), and
+        # last forgot learned blocks (patrol-blocks-reset).
+        self._patrol_hold_noted_at = float("-inf")
+        self._patrol_blocks_reset_at = float("-inf")
         self.map_bounds: tuple[int, int] | None = None
         # Filled by NavigateThenTask from the authored world graph. Keeping
         # the node here lets combat distinguish ground the player can enter
@@ -10708,6 +10715,20 @@ class FarmTask(BotTask):
         return (here not in self.storm_groups or
                 not self.storm_patrol_skip(client, here))
 
+    def patrol_step(self, here: tuple[int, int], goal: tuple[int, int],
+                    excluded: set[tuple[int, int]],
+                    passer_squares) -> tuple[int, bool]:
+        """Her patrol step toward ``goal`` round ``excluded``
+        (patrol_step_direction), and whether it goes on into passers-by:
+        round them where a way goes round them, else on into one, which
+        then blocks her way (FarmTask.tick)."""
+        direction = (self.patrol_step_direction(
+            here, goal, excluded, held=frozenset(passer_squares))
+            if passer_squares else 0)
+        through = bool(passer_squares and not direction)
+        return (direction or
+                self.patrol_step_direction(here, goal, excluded)), through
+
     def patrol_step_direction(
             self, start: tuple[int, int], goal: tuple[int, int],
             excluded: set[tuple[int, int]] | None = None, *,
@@ -11761,8 +11782,15 @@ class FarmTask(BotTask):
                     self.engage_blocker(client, x, y, obj)
                     self._last_action = now
                     return
-                elif (position != (path, from_x, from_y) or
-                      now - sent_at >= movement_ack_timeout(client)):
+                elif position != (path, from_x, from_y):
+                    # Live on 2026-12-18 a step left pending while she
+                    # fought and fled at Torathog's outpost was taken for a
+                    # blocked square once she stood elsewhere; such learned
+                    # blocks cut every way to her one patrol square. Off
+                    # the square she stepped from for another reason, the
+                    # step says nothing about the square it went to.
+                    self._patrol_step_attempt = None
+                elif now - sent_at >= movement_ack_timeout(client):
                     self._patrol_blocked.add((path, to_x, to_y))
                     self._patrol_step_attempt = None
                 else:
@@ -11793,19 +11821,37 @@ class FarmTask(BotTask):
                 return
             if self.map_node is not None:
                 here = (client.state.map.world_x, client.state.map.world_y)
-                learned = ({(x, y) for path, x, y in self._patrol_blocked
-                            if path == client.state.map.path} |
-                           self.pull_avoidance.get((world_x, world_y), set()))
-                # Round passers-by where a way goes round them; else on into
-                # one, which then blocks her way (above).
-                direction = (self.patrol_step_direction(
-                    here, (world_x, world_y), learned,
-                    held=frozenset(passer_squares))
-                    if passer_squares else 0)
-                self._patrol_step_through = bool(passer_squares and
-                                                 not direction)
-                direction = direction or self.patrol_step_direction(
-                    here, (world_x, world_y), learned)
+                goal = (world_x, world_y)
+                avoid = self.pull_avoidance.get(goal, set())
+                blocks = {(x, y) for path, x, y in self._patrol_blocked
+                          if path == client.state.map.path}
+                direction, self._patrol_step_through = self.patrol_step(
+                    here, goal, blocks | avoid, passer_squares)
+                hold_reason = "no-step"
+                if not direction and blocks:
+                    # Live on 2026-12-18 squares learned as blocked cut
+                    # every way to her one patrol square at Torathog's
+                    # outpost, and she stood still for 46 minutes. When
+                    # they alone cut it, she forgets them (as navigation
+                    # does: LEARNED_BLOCK_RESET_SECONDS) and steps, at
+                    # most once a PATROL_BLOCK_RESET_SECONDS, so a square
+                    # truly blocked is not retried every step.
+                    direction, through = self.patrol_step(
+                        here, goal, avoid, passer_squares)
+                    if (direction and now - self._patrol_blocks_reset_at <
+                            self.PATROL_BLOCK_RESET_SECONDS):
+                        direction, hold_reason = 0, "learned-blocks"
+                    if direction:
+                        self._patrol_blocks_reset_at = now
+                        self._patrol_step_through = through
+                        self._patrol_blocked = {
+                            entry for entry in self._patrol_blocked
+                            if entry[0] != client.state.map.path}
+                        recorder = getattr(client, "record_action", None)
+                        if recorder is not None:
+                            recorder("patrol-blocks-reset",
+                                     f"goal={world_x},{world_y} "
+                                     f"count={len(blocks)}")
                 if direction:
                     self.note_storm_plan(client, (world_x, world_y))
                     await client.clear_actions()
@@ -11823,6 +11869,15 @@ class FarmTask(BotTask):
                         dx, dy = c.DIRECTION_DELTAS[direction]
                         await client.move_to_view(cx + dx, cy + dy)
                 else:
+                    # No step to it: she holds where she stands, noted at
+                    # most once a minute so a long hold shows.
+                    if now - self._patrol_hold_noted_at >= 60.0:
+                        self._patrol_hold_noted_at = now
+                        recorder = getattr(client, "record_action", None)
+                        if recorder is not None:
+                            recorder("patrol-hold",
+                                     f"goal={world_x},{world_y} "
+                                     f"reason={hold_reason}")
                     self._patrol_index += 1
                 self._last_action = time.monotonic()
                 return

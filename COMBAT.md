@@ -346,10 +346,19 @@ Getting the crystal and upgrading it:
     square, a Firestorm group square that wakes him with one stone giant
     captain. The spawn point itself never follows: walking onto it would
     wake what the square avoids. A storm square she passes (short of
-    mana, a kind out of her league) holds her until it clears, within the
-    errand's time cap. He stays the priority target. Under melee or the
-    bow build, or with no castable spell, the step is as before, and the
-    quest leg's safety margins are unchanged.
+    mana, a kind out of her league) holds her until it clears, for at
+    most 10 minutes with no progress (below) and within the errand's time
+    cap. He stays the priority target. Under melee or the bow build, or
+    with no castable spell, the step is as before, and the quest leg's
+    safety margins are unchanged.
+  - **An idle kill step fails.** Live, on 2026-12-18, the kill step stood
+    silent for 46 minutes (see "Patrol steps that do not land") until
+    the errand's ~70-minute cap failed it. A quest kill step
+    (`QuestKillTask`) now fails after `QUEST_KILL_IDLE_SECONDS` (10
+    minutes) with no progress: the quest counter rising, a move of hers,
+    a fight, a rest, or the target in view (`QuestKillTask.idle`; "kill
+    step idle 10 min: Torathog not seen"). The errand fails with it and
+    waits a day, as any failed trip does.
 - **Trip guards.** The trip runs outside the farm circuit, whose death and
   recall handling never sees it. It fails on a death or emergency recall
   recorded after it started, and after 30 minutes (Galann's: sized to its
@@ -1029,6 +1038,23 @@ The rules:
     - Live, on 2026-12-11, she paced every 2 seconds between the group's
       square (16, 23) at `underground_city_0_1` and the pull square
       (17, 22) beside it while she waited for respawns.
+- **Patrol steps that do not land.** A patrol step still on the square
+  she stepped from after `movement_ack_timeout` marks the square it went
+  to as blocked, and later steps go round it (`_patrol_blocked`). A step
+  left pending while she fought or fled, so that she now stands
+  elsewhere, is dropped without marking anything. When squares marked
+  blocked are all that cut her way to the next patrol square, she
+  forgets those of the map and steps (`patrol-blocks-reset`, with the
+  goal and their count), as navigation forgets its learned blocks
+  (`LEARNED_BLOCK_RESET_SECONDS`), at most once a
+  `PATROL_BLOCK_RESET_SECONDS` (60 s), so a square truly blocked is not
+  retried every step. With no step she holds and records `patrol-hold`
+  (goal, `reason=no-step` or `reason=learned-blocks`) at most once a
+  minute.
+  - Live, on 2026-12-18 (v1.165.0), after 15 minutes of fighting at
+    Torathog's outpost the squares marked blocked by such pending steps
+    cut every way to her one patrol square, and she stood silent at
+    (18, 17) for 46 minutes until the errand's time cap failed it.
 - **Waking the group** (`_storm_tag`, `storm-pull-tag`). A monster within
   its radius may not have noticed her yet, and the pack rules would cast at
   the first two within reach before they come.
