@@ -571,7 +571,7 @@ TOOLS: tuple[Tool, ...] = (
             "Say something aloud in game. Other players nearby see it.", {
                 "text": _string("What to say.", pattern=NON_BLANK, maxLength=500)},
             ["text"]),
-    _action("action", "command", "act_command", "Type a command", RAW,
+    _action("action", "command", "act_command", "Type a command", RAW_FLAGGED,
             "Type one game command as a player would, e.g. '/talk 1 hello' or "
             "'/version'. Some commands talk to other players.", {
                 "command": _string("The command line.", pattern=NON_BLANK,

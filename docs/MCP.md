@@ -58,11 +58,11 @@ its `_meta` (`atrinik/risk`) and in its MCP annotations:
 | `read` | reads her state, changes nothing | `readOnlyHint`, `idempotentHint` |
 | `task` | replaces her current task or changes a farming setting | `openWorldHint` |
 | `raw` | one raw game action, as the dashboard's manual controls send | `openWorldHint` |
-| `raw-flagged` | other players see it (chat) or an item can be lost (drop) | `destructiveHint`, `openWorldHint` |
+| `raw-flagged` | other players may see it (chat, a typed command) or an item can be lost (drop) | `destructiveHint`, `openWorldHint` |
 
 The MCP client's own permission prompt is the confirm step for every
-action tool. `act_command` is `raw`, but a typed command can also talk to
-other players; review it as you would chat.
+action tool. `act_command` is `raw-flagged` like chat: a typed command
+can also talk to other players.
 
 ## Tools
 
@@ -93,7 +93,7 @@ other players; review it as you would chat.
 | `set_build_choice` | task | `/api/action` `build_choice` |
 | `retry_learn` | task | `/api/action` `retry_learn` |
 | `act_chat` | raw-flagged | `/api/action` `chat` |
-| `act_command` | raw | `/api/action` `command` |
+| `act_command` | raw-flagged | `/api/action` `command` |
 | `act_apply` | raw | `/api/action` `apply` |
 | `act_apply_ground` | raw | `/api/action` `apply_ground` |
 | `act_examine` | raw | `/api/action` `examine` |

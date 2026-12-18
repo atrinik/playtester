@@ -131,7 +131,7 @@ class ControlsRegistryTests(unittest.TestCase):
                 self.assertTrue(tool.mcp()["description"].startswith(f"[{tool.risk}] "))
                 # Read tools post nothing; every action tool posts one kind.
                 self.assertEqual(bool(tool.endpoint), tool.risk != controls.READ)
-        self.assertEqual(by_risk[controls.RAW_FLAGGED], {"act_chat", "act_drop"})
+        self.assertEqual(by_risk[controls.RAW_FLAGGED], {"act_chat", "act_command", "act_drop"})
         self.assertEqual(by_risk[controls.TASK], {
             tool.name for tool in controls.TOOLS if tool.endpoint == "task"} | {
             "set_farm_objective", "set_build_choice", "retry_learn"})
