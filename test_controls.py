@@ -354,13 +354,15 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replies[7]["error"]["code"], -32602)
         self.assertEqual(replies[8]["result"], {})
         self.assertEqual(replies[9]["error"]["code"], -32601)
-        # What reached the dashboard: one state read and two task posts, each
-        # with a loopback Host, no Origin and no owner key.
-        self.assertEqual([(request["method"], request["target"].split("?")[0])
-                          for request in self.fake.requests],
+        # What reached the dashboard (requests run concurrently, in any
+        # order): one state read and two task posts, each with a loopback
+        # Host, no Origin and no owner key.
+        self.assertEqual(sorted((request["method"], request["target"].split("?")[0])
+                                for request in self.fake.requests),
                          [("GET", "/api/state"), ("POST", "/api/task"),
                           ("POST", "/api/task")])
-        posted = self.fake.requests[1]
+        posted, = [request for request in self.fake.requests
+                   if (request["data"] or {}).get("destination") == "/m"]
         self.assertEqual(posted["data"], {"destination": "/m", "type": "navigate"})
         self.assertEqual(posted["headers"]["content-type"], "application/json")
         for request in self.fake.requests:
