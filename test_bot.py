@@ -36593,7 +36593,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=40", page)
+        self.assertIn(b"/app.js?v=41", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -59373,6 +59373,443 @@ class StormPullPlannerTests(unittest.TestCase):
             (8, 14), goal, storm.pull_avoidance[goal]))
         self.assertFalse(storm.patrol_step_direction(
             (8, 14), goal, storm.pull_avoidance[(8, 14)] - {goal}))
+
+
+INTERPRETER_TEXT = "The kobold king carries the brass key around his neck, they say."
+
+
+def interpreter_answer(facts, *, think=False):
+    """A chat-completions reply whose message is ``facts`` as JSON."""
+    content = json.dumps({"facts": facts})
+    if think:
+        content = "<think>\nhmm\n</think>\n```json\n" + content + "\n```"
+    return json.dumps({"choices": [{"message": {"role": "assistant",
+                                                "content": content}}]}).encode()
+
+
+class InterpreterTests(unittest.TestCase):
+    """Phase F17: the optional offline interpreter (interpreter.py, 4.3.3)."""
+
+    NAMES = frozenset({"brass key", "kobold", "troll", "warden argoth"})
+    KEY = "sk-test-not-a-real-key-7f3a"
+
+    def setUp(self):
+        from .memory import BotMemory
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.store = BotMemory(Path(self.directory.name) / "memory.sqlite3",
+                               server="test", account="acct")
+        self.now = 1000.0
+        self.calls = []
+        self.replies = []
+
+    def clock(self):
+        return self.now
+
+    def transport(self, url, headers, body, timeout):
+        self.calls.append((url, dict(headers), json.loads(body), timeout))
+        reply = self.replies.pop(0) if self.replies else (200, interpreter_answer([]))
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    def interpreter(self, **kwargs):
+        from .interpreter import LocalInterpreter
+        kwargs.setdefault("key", self.KEY)
+        return LocalInterpreter("http://127.0.0.1:9/", store=lambda: self.store,
+                                names=lambda: self.NAMES, character=lambda: "Sera",
+                                transport=self.transport, clock=self.clock, **kwargs)
+
+    def reading(self, text=INTERPRETER_TEXT, *, kind="book", key=None, authored=True):
+        """Store one reading as the client does (deterministic facts first)."""
+        from . import facts as fact_parsers
+        from .observations import text_hash
+        row = {"at": self.now, "map": "/m", "x": 1, "y": 1, "source_kind": kind,
+               "source_key": key or f"{kind}:{text_hash(text)}", "source_name": "old tale",
+               "attribution": "exact", "authored": int(authored),
+               "text_hash": text_hash(text), "text": text}
+        found = fact_parsers.parse(row, self.NAMES)
+        row_id, _ = self.store.record_observation_facts(
+            "Sera", row, [f.row(at=self.now) for f in found], fact_parsers.VERSION)
+        return row_id
+
+    def test_off_by_default_starts_nothing_and_sends_nothing(self):
+        from . import interpreter
+        from .cli import parser as cli_parser, start_interpreter
+        args = cli_parser().parse_args(["web"])
+        self.assertEqual((args.interpreter_url, args.interpreter_model,
+                          args.interpreter_key_file), ("", "medium", None))
+        client = AtrinikClient(ClientConfig(
+            character="Sera",
+            runtime_state_path=str(Path(self.directory.name) / "client.sqlite3")))
+        self.assertIsInstance(client.interpreter, interpreter.NullInterpreter)
+        with patch("urllib.request.OpenerDirector.open",
+                   side_effect=AssertionError("sent")) as opened, \
+                patch.object(interpreter, "LocalInterpreter",
+                             side_effect=AssertionError("built")):
+            start_interpreter(client, args)
+            client.send = AsyncMock()
+            client.authored_content = observation_content(Path(self.directory.name))
+            client.state.player_name = "Sera"
+            client.state.player_tag = 1
+            client.load_character_memory("Sera")
+            client.state.phase = "playing"
+            ObservationTests.at("/test/room", 5, 5, client)
+            raw = book_packet("old tale", "The old tale of the drowned king.\n"
+                                          "He sleeps below the lake.\n")
+            asyncio.run(client._handle_book(Cursor(raw), raw))
+        self.assertEqual(len(client._memory_store().observations("Sera")), 1)
+        self.assertIsInstance(client.interpreter, interpreter.NullInterpreter)
+        self.assertFalse(opened.called)
+        self.assertNotIn("sera-interpreter", {t.name for t in threading.enumerate()})
+        self.assertFalse(client.interpreter.status()["active"])
+
+    def test_only_authored_readings_no_parser_explained_are_queued(self):
+        from . import facts as fact_parsers
+        from .interpreter import SOURCES
+        unexplained = self.reading()
+        self.reading("Unknown words.", authored=False)
+        self.reading("Trolls are very vulnerable to fire.")          # a parser read it
+        self.reading("Mind the brass key.", kind="sign", key="sign:/m:1,1")
+        answered = self.reading("The brass key sleeps below the lake.")
+        tag = "llm/medium/p1"
+        self.store.record_interpretation("Sera", answered, tag)
+        self.assertEqual(self.store.interpretation_candidates("Sera", tag, SOURCES),
+                         [unexplained])
+        # Another model or prompt version may read it again.
+        self.assertEqual(len(self.store.interpretation_candidates(
+            "Sera", "llm/medium/p2", SOURCES)), 2)
+        # A reading the old parser set read waits for the new one.
+        with patch.object(fact_parsers, "VERSION", "facts/2"), \
+                patch("atrinik_bot.memory.FACTS_VERSION", "facts/2"):
+            self.assertEqual(self.store.interpretation_candidates("Sera", tag, SOURCES), [])
+        # The thread re-checks a queued id before sending: an offered
+        # unauthored or explained reading is never sent.
+        interpreter = self.interpreter()
+        for row in self.store.observations("Sera"):
+            interpreter.offer("Sera", row["id"])
+        for _ in range(6):
+            interpreter.step()
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("kobold king", self.calls[0][2]["messages"][1]["content"])
+        # The client offers only authored readings of the reading kinds that
+        # gave no deterministic fact.
+        client = AtrinikClient(ClientConfig(
+            character="Sera",
+            runtime_state_path=str(Path(self.directory.name) / "client.sqlite3")))
+        client.interpreter = Mock(active=True)
+        client.state.player_name = "Sera"
+        client.load_character_memory("Sera")
+        from .observations import Observation
+        rows = [Observation(1.0, "/m", 1, 1, "book", "book:a", "a", "exact", True, "Plain prose."),
+                Observation(1.0, "/m", 1, 1, "book", "book:b", "b", "exact", False, "Plain prose."),
+                Observation(1.0, "/m", 1, 1, "book", "book:c", "c", "exact", True,
+                            "The password is \"mellon\"."),
+                Observation(1.0, "/m", 1, 1, "sign", "sign:/m:2,2", "s", "exact", True,
+                            "Plain prose.")]
+        client._observe(lambda recorder: rows)
+        (call,) = client.interpreter.offer.call_args_list
+        stored = {row["source_key"]: row["id"] for row in client._memory_store().observations("Sera")}
+        self.assertEqual(call.args, ("Sera", stored["book:a"]))
+
+    def test_an_answer_becomes_capped_hypotheses_with_the_llm_parser(self):
+        reading = self.reading()
+        self.replies.append((200, interpreter_answer([
+            {"kind": "key-name", "name": "Brass Key", "attack": "",
+             "quote": "The kobold king carries the brass key around his neck", "confidence": 0.95},
+            {"kind": "key-holder", "name": "kobold", "attack": "", "quote": "", "confidence": 0.7},
+        ], think=True)))
+        interpreter = self.interpreter()
+        interpreter.offer("Sera", reading)
+        self.assertEqual(interpreter.step(), 0.0)
+        facts = {(f["kind"], f["value"]): f for f in self.store.hypotheses("Sera")}
+        self.assertEqual(set(facts), {("key-name", "Brass Key"), ("key-holder", "kobold")})
+        for fact in facts.values():
+            self.assertEqual((fact["parser"], fact["status"], fact["observation_id"]),
+                             ("llm/medium/p1", "candidate", reading))
+            self.assertLessEqual(fact["confidence"], 0.5)
+        self.assertEqual(facts[("key-name", "Brass Key")]["detail"],
+                         "The kobold king carries the brass key around his neck")
+        # Hypotheses are not facts to anything but the dashboard.
+        self.assertEqual(self.store.facts("Sera"), [])
+        self.assertEqual(len(self.store.facts("Sera", include_hypotheses=True)), 2)
+        # The request: one model, no thinking, strict JSON, bounded text.
+        url, headers, body, timeout = self.calls[0]
+        self.assertEqual(url, "http://127.0.0.1:9/v1/chat/completions")
+        self.assertEqual((body["model"], body["think"], body["stream"], timeout),
+                         ("medium", False, False, 120.0))
+        self.assertEqual(body["response_format"]["type"], "json_schema")
+        self.assertTrue(body["response_format"]["json_schema"]["strict"])
+        # Tried once per model and prompt version: never sent again.
+        interpreter.offer("Sera", reading)
+        interpreter._backlog_at = -1e9
+        interpreter.step()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(interpreter.status()["facts"], 2)
+        # Long texts are cut to the model's budget.
+        from .interpreter import INPUT_CHARACTERS, build_request
+        long = build_request("medium", {"text": "x" * 50_000, "source_kind": "book"})
+        self.assertLess(len(long["messages"][1]["content"]), INPUT_CHARACTERS + 100)
+
+    def test_invalid_answers_and_unknown_names_are_discarded(self):
+        from .interpreter import validate
+        observation = {"text": INTERPRETER_TEXT, "source_key": "book:x"}
+        tag = "llm/medium/p1"
+        for answer in ("not json", "[]", '{"facts": 3}', '{"other": []}', "{" * 5000):
+            self.assertEqual(validate(answer, observation, self.NAMES, tag), ([], 1), answer[:20])
+        bad = [
+            {"kind": "key-name", "name": "golden key"},             # not in the text
+            {"kind": "key-name", "name": "kobold king"},            # not a name she knows
+            {"kind": "password", "name": "brass key"},              # not a hypothesis kind
+            {"kind": "tile-property", "name": "brass key"},
+            {"kind": "weakness", "name": "kobold", "attack": "tickling"},
+            {"kind": "key-name", "name": 7}, "brass key", None,
+        ]
+        found, discarded = validate(json.dumps({"facts": bad}), observation, self.NAMES, tag)
+        self.assertEqual((found, discarded), ([], len(bad)))
+        # Without the names list nothing validates.
+        good = json.dumps({"facts": [{"kind": "key-name", "name": "brass key"}]})
+        self.assertEqual(validate(good, observation, None, tag), ([], 1))
+        fact, = validate(good, observation, self.NAMES, tag)[0]
+        self.assertEqual((fact.kind, fact.value, fact.parser, fact.confidence),
+                         ("key-name", "brass key", tag, 0.5))
+        # A quote that is not in the text is not kept as the detail.
+        quoted = json.dumps({"facts": [{"kind": "key-name", "name": "brass key",
+                                        "quote": "made up", "confidence": "high"}]})
+        self.assertEqual(validate(quoted, observation, self.NAMES, tag)[0][0].detail, "")
+        # End to end: the reading is answered (never re-sent) with no facts.
+        reading = self.reading()
+        self.replies.append((200, interpreter_answer(bad)))
+        interpreter = self.interpreter()
+        interpreter.offer("Sera", reading)
+        interpreter.step()
+        status = interpreter.status()
+        self.assertEqual((status["facts"], status["discarded"], status["answered"]),
+                         (0, len(bad), 1))
+        self.assertEqual(status["last_error"], "answer did not validate")
+        self.assertEqual(self.store.hypotheses("Sera"), [])
+        self.assertEqual(self.store.interpretation_candidates(
+            "Sera", interpreter.tag, ("book",)), [])
+
+    def test_errors_back_off_exponentially_to_ten_minutes(self):
+        reading = self.reading()
+        interpreter = self.interpreter()
+        delays = []
+        for _ in range(8):
+            self.replies.append(OSError("refused"))
+            interpreter.offer("Sera", reading)
+            interpreter.step()
+            delays.append(interpreter.backoff_until - self.now)
+            # While backing off, nothing is sent.
+            sent = len(self.calls)
+            self.assertAlmostEqual(interpreter.step(), delays[-1])
+            self.assertEqual(len(self.calls), sent)
+            self.now = interpreter.backoff_until
+        self.assertEqual(delays, [15, 30, 60, 120, 240, 480, 600, 600])
+        self.assertEqual(interpreter.status()["last_error"], "connection failed (OSError)")
+        # Server errors and throttling back off too, and keep the reading.
+        for status in (500, 429, 401):
+            self.replies.append((status, b""))
+            interpreter.offer("Sera", reading)
+            interpreter.step()
+            self.assertIsNotNone(interpreter.backoff_until)
+            self.now = interpreter.backoff_until
+        # A success resets the back-off and answers the reading.
+        interpreter.offer("Sera", reading)
+        interpreter.step()
+        self.assertIsNone(interpreter.backoff_until)
+        self.assertEqual(interpreter.status()["answered"], 1)
+        self.assertEqual(interpreter._failures, 0)
+        # A reading the endpoint keeps refusing is skipped after three tries.
+        other = self.reading("The brass key sleeps below the lake.")
+        for _ in range(3):
+            self.replies.append((400, b""))
+            interpreter.offer("Sera", other)
+            interpreter.step()
+            self.now = interpreter.backoff_until or self.now
+        self.assertEqual(self.store.interpretation_candidates(
+            "Sera", interpreter.tag, ("book",)), [])
+
+    def test_the_queue_is_bounded_and_drops_the_oldest(self):
+        interpreter = self.interpreter()
+        for observation_id in range(60):
+            interpreter.offer("Sera", observation_id)
+        interpreter.offer("Sera", 59)            # already queued
+        status = interpreter.status()
+        self.assertEqual((status["queue"], status["queue_limit"], status["dropped"]), (50, 50, 10))
+        self.assertEqual([entry[1] for entry in interpreter._queue], list(range(10, 60)))
+        # An empty queue is filled from her memory, at most once a minute.
+        interpreter._queue.clear()
+        reading = self.reading()
+        interpreter.step()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][2]["messages"][1]["content"].count("kobold king"), 1)
+        self.assertEqual(interpreter.step(), 60.0)
+        self.assertEqual(self.store.interpretation_candidates(
+            "Sera", interpreter.tag, ("book",)), [])
+        self.assertTrue(reading)
+
+    def test_the_key_never_reaches_logs_the_snapshot_or_errors(self):
+        from . import interpreter as interp
+        path = Path(self.directory.name) / "key"
+        path.write_text(self.KEY + "\n")
+        path.chmod(0o644)
+        with self.assertRaises(interp.InterpreterConfigError) as refused:
+            interp.read_key_file(path)
+        self.assertNotIn(self.KEY, str(refused.exception))
+        path.chmod(0o600)
+        self.assertEqual(interp.read_key_file(path), self.KEY)
+        built = interp.build("http://127.0.0.1:9", key_file=path, store=lambda: self.store,
+                             names=lambda: self.NAMES)
+        built.transport, built.clock = self.transport, self.clock
+        for bad in ("ftp://host/", "http://user:pw@host/", "nohost"):
+            with self.assertRaises(interp.InterpreterConfigError):
+                interp.endpoint_url(bad)
+        reading = self.reading()
+        self.replies += [(401, b""), (200, interpreter_answer([]))]
+        with self.assertLogs("atrinik_bot.interpreter", "INFO") as logs:
+            built.offer("Sera", reading)
+            built.step()
+            self.now = built.backoff_until
+            built.offer("Sera", reading)
+            built.step()
+        self.assertEqual(self.calls[0][1]["Authorization"], f"Bearer {self.KEY}")
+        client = AtrinikClient(ClientConfig(character="Sera"))
+        client.interpreter = built
+
+        async def snapshot():
+            server = WebControlServer(client, TaskEngine(client), WorldGraph(), "127.0.0.1", 0)
+            return server.dashboard.snapshot({"interpreter"})
+        shown = asyncio.run(snapshot())["interpreter"]
+        for text in ("\n".join(logs.output), json.dumps(shown), repr(built),
+                     repr(vars(built).get("url")), json.dumps(built.status())):
+            self.assertNotIn(self.KEY, text)
+        self.assertNotIn("127.0.0.1", json.dumps(shown))
+        self.assertIn("HTTP 401", "\n".join(logs.output))
+
+    def test_hypotheses_never_open_file_fight_or_judge(self):
+        from . import facts as fact_parsers
+        from .lock_clarity import LockSite, generic
+        reading = self.reading()
+        tag = "llm/medium/p1"
+        hypothesis = fact_parsers.Fact("key-name", "book:x", "brass key", 0.9, tag)
+        # The row and the store cap it and keep it a candidate.
+        self.assertEqual((hypothesis.row(at=1)["confidence"], hypothesis.row(at=1)["status"]),
+                         (0.5, "candidate"))
+        self.store.record_fact("Sera", {**hypothesis.row(at=1), "confidence": 1.0,
+                                        "status": "confirmed"})
+        self.store.record_fact("Sera", {**fact_parsers.Fact(
+            "tile-property", "tile:/m:1,1", "no_magic", 1.0, tag, status="confirmed"
+        ).row(at=1, expires_at=1e12), "status": "confirmed", "inputs": "c"})
+        rows = self.store.facts("Sera", include_hypotheses=True)
+        self.assertEqual({(r["confidence"], r["status"]) for r in rows}, {(0.5, "candidate")})
+        self.assertEqual(self.store.facts("Sera"), [])
+        self.assertEqual(self.store.tile_facts("Sera", now=2, inputs="c"), [])
+        self.assertEqual(len(self.store.hypotheses("Sera", kind="key-name")), 1)
+        with self.assertRaises(ValueError):
+            self.store.record_interpretation("Sera", reading, tag, [
+                fact_parsers.Fact("key-name", "b", "brass key", 0.4, "key-name/1").row(at=1)])
+        # A hypothesis never relabels a deterministic fact; a deterministic
+        # fact replaces a hypothesis.
+        sure = fact_parsers.Fact("key-name", "door:/m:2,2", "brass key", 0.8, "key-name/1")
+        self.store.record_fact("Sera", sure.row(at=2))
+        self.store.record_fact("Sera", fact_parsers.Fact(
+            "key-name", "door:/m:2,2", "brass key", 0.5, tag).row(at=3))
+        stored, = self.store.facts("Sera")
+        self.assertEqual((stored["parser"], stored["confidence"]), ("key-name/1", 0.8))
+        self.store.record_fact("Sera", fact_parsers.Fact(
+            "key-name", "book:x", "brass key", 0.3, "key-name/1").row(at=4))
+        replaced, = [r for r in self.store.facts("Sera") if r["subject"] == "book:x"]
+        self.assertEqual((replaced["parser"], replaced["confidence"]), ("key-name/1", 0.3))
+        # A hint-clarity verdict never counts a hypothesis as "the hint was
+        # clear"; the same deterministic fact does (the test can fail).
+        site = LockSite("/m", ((5, 4),), "room_key", key_names=("brass key",),
+                        holders=("kobold",), door_texts=("You need a special key to open this door.",))
+        llm_rows = [{"kind": "key-name", "value": "brass key", "parser": tag},
+                    {"kind": "key-holder", "value": "kobold", "parser": tag}]
+        self.assertIs(generic(site, days=DAYS, rows=[], facts=llm_rows), True)
+        self.assertIs(generic(site, days=DAYS, rows=[], facts=[
+            {**llm_rows[0], "parser": "key-name/1"}]), False)
+        # Only the dashboard asks for hypotheses: no module that opens a
+        # route, files feedback, fights or judges reads them, and the
+        # interpreter imports none of those.
+        root = Path(__file__).resolve().parent
+        readers = {path.name for path in root.glob("*.py")
+                   if not path.name.startswith("test_") and re.search(
+                       r"include_hypotheses\s*=\s*True|\.hypotheses\(", path.read_text())}
+        self.assertEqual(readers, {"web_server.py"})
+        source = (root / "interpreter.py").read_text()
+        imports = set(re.findall(r"^\s*from \.(\w*) import|^\s*from \. import (\w+)",
+                                 source, re.M))
+        modules = {name for pair in imports for name in pair if name}
+        self.assertLessEqual(modules, {"facts", "observations", "planner"})
+
+    def test_the_dashboard_shows_the_interpreter(self):
+        client = AtrinikClient(ClientConfig(character="Sera"))
+
+        async def snapshot():
+            server = WebControlServer(client, TaskEngine(client), WorldGraph(), "127.0.0.1", 0)
+            return server.dashboard.snapshot({"interpreter"})["interpreter"]
+        off = asyncio.run(snapshot())
+        self.assertEqual((off["active"], off["model"], off["queue"], off["last_error"]),
+                         (False, "", 0, ""))
+        client.interpreter = self.interpreter()
+        client.interpreter.offer("Sera", 1)
+        client.interpreter.produced, client.interpreter.last_error = 3, "HTTP 500"
+        on = asyncio.run(snapshot())
+        self.assertEqual((on["active"], on["model"], on["parser"], on["queue"], on["facts"],
+                          on["last_error"]), (True, "medium", "llm/medium/p1", 1, 3, "HTTP 500"))
+        # A broken interpreter never breaks the state endpoint.
+        client.interpreter = Mock(status=Mock(side_effect=RuntimeError("x")))
+        self.assertFalse(asyncio.run(snapshot())["active"])
+        static = Path(__file__).resolve().parent / "web_static"
+        script, page = (static / "app.js").read_text(), (static / "index.html").read_text()
+        self.assertIn("function renderInterpreter", script)
+        self.assertIn(",interpreter\"", script)
+        self.assertIn('id="interpreter-summary"', page)
+
+    def test_a_fake_endpoint_answers_on_the_interpreter_thread(self):
+        import http.server
+        from .interpreter import LocalInterpreter
+        seen = []
+        answer = interpreter_answer([{"kind": "key-name", "name": "brass key", "attack": "",
+                                      "quote": "", "confidence": 0.4}])
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers["Content-Length"])
+                seen.append((self.path, self.headers.get("Authorization"),
+                             json.loads(self.rfile.read(length))))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        reading = self.reading()
+        interpreter = LocalInterpreter(f"http://127.0.0.1:{server.server_port}",
+                                       model="medium", key=self.KEY, store=lambda: self.store,
+                                       names=lambda: self.NAMES, character=lambda: "Sera")
+        interpreter.start()
+        self.addCleanup(interpreter.stop)
+        self.assertIn("sera-interpreter", {t.name for t in threading.enumerate()})
+        deadline = time.monotonic() + 10
+        while interpreter.status()["answered"] < 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(interpreter.status()["answered"], 1)
+        (path, auth, body), = seen
+        self.assertEqual((path, auth, body["model"]),
+                         ("/v1/chat/completions", f"Bearer {self.KEY}", "medium"))
+        fact, = self.store.hypotheses("Sera")
+        self.assertEqual((fact["value"], fact["confidence"], fact["observation_id"]),
+                         ("brass key", 0.4, reading))
 
 
 if __name__ == "__main__":

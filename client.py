@@ -31,6 +31,7 @@ from .alerts import ProgressWatch
 from .memory import FEEDBACK_RENDER_STATUSES, FEEDBACK_SYNC_STATUSES, BotMemory
 from .metrics import BotMetrics
 from . import facts as fact_parsers
+from .interpreter import NullInterpreter, SOURCES as _INTERPRETER_SOURCES
 from . import feedback
 from . import feedback_producers
 from . import lock_clarity
@@ -420,6 +421,10 @@ class AtrinikClient:
         self.animations = self._load_animations()
         # Background farm ranking; set by the CLI when the bundle provides it.
         self.farm_analyzer = None
+        # The optional offline interpreter (interpreter.py, 4.3.3): off (the
+        # no-op) unless the owner configures an endpoint; ``_observe`` only
+        # offers it readings, it never waits on it.
+        self.interpreter = NullInterpreter()
         # Her own readings (observations.py), kept in memory's observations
         # table. The authored-text index is loaded by the CLI at start-up;
         # without it only unattributed fact lines are kept.
@@ -2673,7 +2678,7 @@ class AtrinikClient:
             # repeat the same parser set read stores none again.
             found = self._parse_facts(observation)
             try:
-                _, stored = self._memory_store().record_observation_facts(
+                row_id, stored = self._memory_store().record_observation_facts(
                     character, observation.row(),
                     [fact.row(at=observation.at) for fact in found], fact_parsers.VERSION)
             except sqlite3.Error as error:
@@ -2683,12 +2688,27 @@ class AtrinikClient:
                 log.exception("observation not kept")
                 continue
             self._feedback_from_observation(observation.row())
+            if not found and observation.authored:
+                self._offer_interpreter(character, observation, row_id)
             if self.metrics is not None:
                 self.metrics.observation(observation.source_kind)
                 # Facts come only from what was kept: the row is their source.
                 for fact, (_, created) in zip(found, stored):
                     if created:
                         self.metrics.fact(fact.kind, fact.status)
+
+    def _offer_interpreter(self, character: str, observation: Observation,
+                           row_id: int) -> None:
+        """Offer an authored reading no parser explained to the interpreter
+        (a deque append; it re-checks the row in her memory before sending)."""
+        interpreter = getattr(self, "interpreter", None)
+        if interpreter is None or not getattr(interpreter, "active", False) or \
+                observation.source_kind not in _INTERPRETER_SOURCES:
+            return
+        try:
+            interpreter.offer(character, row_id)
+        except Exception:
+            log.exception("interpreter offer failed")
 
     def store_fight(self, row: dict[str, Any]) -> bool:
         """Keep one fight row (terrain.py) for the character it belongs to,

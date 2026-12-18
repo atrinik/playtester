@@ -17,7 +17,7 @@ function applyStyles(root) {
 }
 
 const LIVE_KEYS = "phase,connected,character,stats,level_progress,target,current_action,task,last_task,map,inventory,inventory_ready,ground,messages,interface,economy,conditions,protections,skills,party,alerts,engine_error";
-const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,farm_spots,navigation_spots,unlocks,equipment,route_blocks,route_learned,dialogue_edges,route_shadow";
+const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,farm_spots,navigation_spots,unlocks,equipment,route_blocks,route_learned,dialogue_edges,route_shadow,interpreter";
 // Server inventory also carries objects the real client keeps out of the bag.
 const HIDDEN_TYPES = new Set([29, 43, 105, 114]); // spell, skill, poisoning, force
 const CATEGORIES = [
@@ -827,11 +827,13 @@ function renderFacts(k) {
   $("#facts-summary").textContent = `${total.toLocaleString()} fact${total === 1 ? "" : "s"} kept · no-magic tile facts ` +
     (k.persist_tile_facts ? "put a potion before a spell there (persist_tile_facts on)" : "are recorded only (persist_tile_facts off)");
   const when = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  renderInterpreter();
   const rows = (k.facts || []).map(f => {
     const row = node("div", "reading fact");
     const head = node("div", "reading-head");
     head.append(node("b", "", FACT_LABELS[f.kind] || f.kind), node("span", "fact-value", f.value === "" ? "(not given)" : f.value),
       node("span", `flag ${f.status === "confirmed" ? "good" : ""}`.trim(), f.status), node("span", "flag", `${Math.round((f.confidence || 0) * 100)}%`));
+    if (String(f.parser || "").startsWith("llm/")) head.append(node("span", "flag", "hypothesis"));
     const time = node("time", "", when(f.updated_at)); head.append(time);
     row.append(head);
     if (f.detail) row.append(node("p", "", clean(f.detail)));
@@ -841,6 +843,15 @@ function renderFacts(k) {
   $("#facts").replaceChildren(...(rows.length ? rows : [node("span", "muted", "No facts yet.")]));
 }
 $("#fact-kind").onchange = pollKnowledge;
+// The optional offline interpreter (interpreter.py): which one is active,
+// its queue, the facts it produced and its last error. textContent only.
+function renderInterpreter() {
+  const i = slow.interpreter;
+  if (!i) { $("#interpreter-summary").textContent = ""; return; }
+  $("#interpreter-summary").textContent = !i.active ? "Interpreter: off (no endpoint configured; no text leaves her)" :
+    `Interpreter: ${i.model} · ${i.queue}/${i.queue_limit} queued · ${i.facts} hypothes${i.facts === 1 ? "is" : "es"} · ${i.answered} read` +
+    (i.last_error ? ` · last error: ${i.last_error}` : "");
+}
 // ---------- learned route subjects (read-only; docs/ROUTING.md 4.4, 4.8) ----------
 // Built with node() and textContent only. route_costs.py reads the same rows.
 const SIGNAL_LABELS = { death: ["death", "deaths"], recall: ["recall", "recalls"], damage: ["damage", "damage"], blocked: ["held exit", "held exits"], crossing_failed: ["failed crossing", "failed crossings"] };

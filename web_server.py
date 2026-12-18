@@ -38,6 +38,7 @@ from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_far
 from . import route_blocks
 from . import terrain
 from . import route_events, route_shadow, storage
+from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
 from .dialogue_edges import dialogue_summary
 from .unlocks import gate_counts, unlock_state
@@ -894,6 +895,7 @@ class DashboardState:
             "post_mortems": list(reversed(
                 getattr(self.client, "post_mortems", [])[-10:])),
             "alerts": self.alerts(),
+            "interpreter": self.interpreter(),
             # Built only for the polls that ask for it (the slow one).
             **({"equipment": self.equipment()}
                if include is None or "equipment" in include else {}),
@@ -904,6 +906,15 @@ class DashboardState:
             **({"route_shadow": self.route_shadow()}
                if include is None or "route_shadow" in include else {}),
         }
+
+    def interpreter(self) -> dict[str, Any]:
+        """The optional interpreter's indicator (interpreter.py): off or the
+        model, its queue, facts produced and the last error. In-memory
+        counters only; never the endpoint or its key."""
+        try:
+            return dict(self.client.interpreter.status())
+        except Exception:   # never let the indicator break /api/state
+            return NullInterpreter().status()
 
     def dialogue_edges(self) -> dict[str, Any]:
         """The dialogue_edges flag, each compiled voyage and whether it is
@@ -1266,7 +1277,7 @@ class WebControlServer:
                     facts = memory.facts(
                         character, limit=int((params.get("fact_limit") or ["100"])[0]),
                         kind=(params.get("fact_kind") or [""])[0],
-                        timeout=KNOWLEDGE_READ_TIMEOUT)
+                        include_hypotheses=True, timeout=KNOWLEDGE_READ_TIMEOUT)
                     fact_counts = memory.fact_counts(
                         character, timeout=KNOWLEDGE_READ_TIMEOUT)
                 except sqlite3.OperationalError:
