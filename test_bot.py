@@ -60931,6 +60931,9 @@ class InterpreterTests(unittest.TestCase):
 from .test_lock_trials import (LockMemoryTests, LockTrialClientTests,  # noqa: E402,F401
                                LockTrialPreconditionTests, LockTrialRankingTests,
                                LockTrialResolutionTests)
+# The controls registry and the MCP server (controls.py, mcp_server.py).
+from .test_controls import (ControlsDashboardTests, ControlsRegistryTests,  # noqa: E402,F401
+                            McpServerTests)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,453 @@
+"""The controls registry and the ``atrinik-playtester mcp`` server
+(controls.py, mcp_server.py; docs/MCP.md). test_bot imports these cases,
+so the parallel runner and ``runk.py`` run them with the rest of the suite."""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import collections
+import json
+import os
+import re
+import sys
+import unittest
+from contextlib import suppress
+from pathlib import Path
+
+from . import controls
+from .client import AtrinikClient, ClientConfig
+from .mcp_server import PROTOCOL_VERSIONS, McpServer
+from .navigation import WorldGraph
+from .tasks import TaskEngine
+from .web_server import WebControlServer
+
+ROOT = Path(__file__).resolve().parent
+
+
+def _function(tree: ast.AST, name: str) -> ast.FunctionDef:
+    return next(node for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name == name)
+
+
+def _kind_of(test: ast.AST) -> str | None:
+    """"X" for an ``if kind == "X"`` test, else None."""
+    if (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
+            and test.left.id == "kind" and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq)
+            and isinstance(test.comparators[0], ast.Constant)
+            and isinstance(test.comparators[0].value, str)):
+        return test.comparators[0].value
+    return None
+
+
+def _fields_read(statements: list[ast.stmt], variable: str = "data") -> set[str]:
+    """The keys ``statements`` read from ``variable`` (``.get("k")``,
+    ``["k"]``, and ``.get(key) for key in ("a", "b")``)."""
+    fields: set[str] = set()
+    for statement in statements:
+        for node in ast.walk(statement):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "get" and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == variable and node.args
+                    and isinstance(node.args[0], ast.Constant)):
+                fields.add(node.args[0].value)
+            elif (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                    and node.value.id == variable and isinstance(node.slice, ast.Constant)):
+                fields.add(node.slice.value)
+            elif isinstance(node, (ast.GeneratorExp, ast.ListComp)):
+                generator = node.generators[0]
+                if (isinstance(generator.iter, ast.Tuple) and
+                        isinstance(generator.target, ast.Name) and any(
+                            isinstance(call, ast.Call) and
+                            isinstance(call.func, ast.Attribute) and
+                            call.func.attr == "get" and
+                            isinstance(call.func.value, ast.Name) and
+                            call.func.value.id == variable and call.args and
+                            isinstance(call.args[0], ast.Name) and
+                            call.args[0].id == generator.target.id
+                            for call in ast.walk(node.elt))):
+                    fields.update(item.value for item in generator.iter.elts)
+    return fields
+
+
+def dashboard_kinds() -> dict[tuple[str, str], set[str]]:
+    """Every (route, type) web_server's task and action handlers accept,
+    with the request fields each branch reads."""
+    tree = ast.parse((ROOT / "web_server.py").read_text())
+    kinds: dict[tuple[str, str], set[str]] = {}
+    for endpoint, name in (("task", "_set_task"), ("action", "_action")):
+        for node in ast.walk(_function(tree, name)):
+            kind = _kind_of(node.test) if isinstance(node, ast.If) else None
+            if kind is not None:
+                key = (endpoint, kind)
+                if key in kinds:
+                    raise AssertionError(f"{key} has two branches")
+                kinds[key] = _fields_read(node.body)
+    return kinds
+
+
+class ControlsRegistryTests(unittest.TestCase):
+    def test_every_dashboard_task_and_action_kind_has_exactly_one_tool(self):
+        # A kind added to the dashboard later fails here until it is registered.
+        kinds = dashboard_kinds()
+        self.assertIn(("task", "farm_circuit"), kinds)
+        self.assertIn(("action", "retry_learn"), kinds)
+        registered = collections.Counter(
+            (tool.endpoint, tool.kind) for tool in controls.TOOLS if tool.endpoint)
+        self.assertEqual({key for key, count in registered.items() if count > 1}, set())
+        self.assertEqual(set(registered), set(kinds))
+        self.assertEqual(len({tool.name for tool in controls.TOOLS}), len(controls.TOOLS))
+        for tool in controls.TOOLS:
+            self.assertRegex(tool.name, r"^[a-z][a-z0-9_]{0,63}$")
+            self.assertGreater(len(tool.description), 30, tool.name)
+
+    def test_each_schema_has_exactly_the_fields_its_handler_reads(self):
+        kinds = dashboard_kinds()
+        for tool in controls.TOOLS:
+            if tool.endpoint:
+                with self.subTest(tool.name):
+                    self.assertEqual(set(tool.properties), kinds[(tool.endpoint, tool.kind)])
+                    self.assertNotIn("type", tool.properties)
+        # And a farm circuit's leg, the fields the handler reads from each.
+        tree = ast.parse((ROOT / "web_server.py").read_text())
+        branch = next(node for node in ast.walk(_function(tree, "_set_task"))
+                      if isinstance(node, ast.If) and _kind_of(node.test) == "farm_circuit")
+        self.assertEqual(set(controls.LEG["properties"]), _fields_read(branch.body, "raw"))
+
+    def test_risk_flags_and_annotations(self):
+        by_risk = collections.defaultdict(set)
+        for tool in controls.TOOLS:
+            self.assertIn(tool.risk, controls.RISKS)
+            by_risk[tool.risk].add(tool.name)
+            annotations = tool.mcp()["annotations"]
+            with self.subTest(tool.name):
+                self.assertIs(annotations["readOnlyHint"], tool.risk == controls.READ)
+                self.assertIs(annotations["destructiveHint"],
+                              tool.risk == controls.RAW_FLAGGED)
+                self.assertIs(annotations["openWorldHint"], tool.risk != controls.READ)
+                self.assertEqual(tool.mcp()["_meta"], {"atrinik/risk": tool.risk})
+                self.assertTrue(tool.mcp()["description"].startswith(f"[{tool.risk}] "))
+                # Read tools post nothing; every action tool posts one kind.
+                self.assertEqual(bool(tool.endpoint), tool.risk != controls.READ)
+        self.assertEqual(by_risk[controls.RAW_FLAGGED], {"act_chat", "act_drop"})
+        self.assertEqual(by_risk[controls.TASK], {
+            tool.name for tool in controls.TOOLS if tool.endpoint == "task"} | {
+            "set_farm_objective", "set_build_choice", "retry_learn"})
+        self.assertEqual(by_risk[controls.READ], {
+            "get_state", "get_view", "get_inventory", "get_equipment", "get_quests",
+            "get_knowledge", "get_metrics", "get_recent_activity", "get_farming",
+            "get_routes"})
+        self.assertTrue(all(name.startswith("act_") for name in by_risk[controls.RAW]))
+        # The chat agent's filter (PR C): reads alone, or the proposals.
+        reads = controls.openai_tools([controls.READ])
+        self.assertEqual({spec["function"]["name"] for spec in reads}, by_risk[controls.READ])
+        self.assertEqual(len(controls.openai_tools()), len(controls.TOOLS))
+        self.assertEqual(
+            {spec["function"]["name"] for spec in controls.openai_tools(controls.ACTION_RISKS)},
+            set().union(*(by_risk[risk] for risk in controls.ACTION_RISKS)))
+        spec = controls.openai_tools()[0]
+        self.assertEqual(spec["type"], "function")
+        self.assertEqual(spec["function"]["parameters"]["type"], "object")
+        with self.assertRaisesRegex(ValueError, "unknown risk"):
+            controls.openai_tools(["dangerous"])
+
+    def test_inputs_are_validated_against_the_schema_first(self):
+        posted = []
+
+        async def backend(method, path, **options):
+            posted.append((method, path, options))
+            return 200, "application/json", b'{"ok": true}'
+
+        def run(name, args):
+            return asyncio.run(controls.run(name, args, backend))
+
+        refused = (
+            ("task_navigate", {}, "destination: is required"),
+            ("task_navigate", {"destination": "town"}, "must match"),
+            ("task_navigate", {"destination": "/m", "x": 1}, "y: is required with x"),
+            ("task_navigate", {"destination": "/m", "x": "1", "y": 2}, "x: expected integer"),
+            ("task_navigate", {"destination": "/m", "type": "drop"}, "unknown field(s) type"),
+            ("task_autoplay", {"until_level": 116}, "at most 115"),
+            ("task_autoplay", {"until_level": True}, "expected integer"),
+            ("task_farm_circuit", {}, "give analyzer_spot or legs"),
+            ("task_farm_circuit", {"legs": []}, "at least 1"),
+            ("task_farm_circuit", {"legs": [{"target": "x"}]}, "legs[0].zone: is required"),
+            ("task_farm_circuit", {"legs": [{"zone": "/m", "target": "("}]},
+             "not a valid regular expression"),
+            ("task_sell_junk", {"patterns": ["[ "]}, "not a valid regular expression"),
+            ("task_sell_items", {"tags": ["7"]}, "tags[0]: expected integer"),
+            ("task_bank", {"banker": "  "}, "banker: must match"),
+            ("set_farm_objective", {"objective": "fame"}, "must be one of"),
+            ("set_build_choice", {"build": "wizard"}, "must be one of"),
+            ("act_chat", {"text": " "}, "text: must match"),
+            ("act_drop", {}, "tag: is required"),
+            ("act_move", {"x": -1, "y": 0}, "at least 0"),
+            ("act_combat", {"enabled": 1}, "expected boolean"),
+            ("act_refresh_quests", {"now": True}, "unknown field"),
+            ("no_such_tool", {}, "unknown tool"),
+        )
+        for name, args, error in refused:
+            with self.subTest(name=name, args=args):
+                with self.assertRaises(controls.ToolError) as caught:
+                    run(name, args)
+                self.assertIn(error, str(caught.exception))
+        self.assertEqual(posted, [])
+        accepted = (
+            ("task_navigate", {"destination": "/m", "x": 1, "y": 2}),
+            ("task_farm_circuit", {"analyzer_spot": "/spot"}),
+            ("task_farm_circuit", {"legs": [{"zone": "/m", "target": "kobold|ant"}],
+                                   "dwell_seconds": 60.5}),
+            ("task_stop", None),
+            ("act_pickup", {"tag": 7, "quantity": 0}),
+        )
+        for name, args in accepted:
+            with self.subTest(name=name):
+                self.assertEqual(run(name, args), {"ok": True})
+        tool = controls.tool("task_navigate")
+        self.assertEqual(posted[0], ("POST", "/api/task", {"data": {
+            "destination": "/m", "x": 1, "y": 2, "type": tool.kind}}))
+        self.assertEqual(posted[-1][2]["data"]["type"], "pickup")
+
+    def test_the_dashboards_refusal_is_the_tool_error(self):
+        async def backend(method, path, **options):
+            return 400, "application/json", b'{"error": "unknown formal quest"}'
+
+        with self.assertRaisesRegex(controls.ToolError, "^unknown formal quest$"):
+            asyncio.run(controls.run("task_quest", {"name": "Nope"}, backend))
+
+    def test_no_owner_only_route_or_feedback_is_reachable(self):
+        # Only the dashboard's reads and its two control routes; every other
+        # route is refused before a connection is made.
+        self.assertEqual(controls.LoopbackDashboard.ROUTES, {
+            ("GET", "/api/state"), ("GET", "/api/knowledge"), ("GET", "/metrics"),
+            ("POST", "/api/task"), ("POST", "/api/action")})
+        dashboard = controls.LoopbackDashboard("127.0.0.1", 9)
+        for method, path in (("POST", "/api/operator-assist"), ("GET", "/api/feedback"),
+                             ("POST", "/api/route-blocks"), ("GET", "/api/chat"),
+                             ("GET", "/api/state/../operator-assist")):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(controls.ToolError, "not a controls route"):
+                    asyncio.run(dashboard(method, path))
+        for host in ("0.0.0.0", "192.168.1.10", "playtester.example"):
+            with self.assertRaisesRegex(ValueError, "loopback"):
+                controls.LoopbackDashboard(host)
+        # Neither module imports the operator assist, its key, or the filer.
+        for module in ("controls", "mcp_server"):
+            source = (ROOT / f"{module}.py").read_text()
+            with self.subTest(module):
+                self.assertNotRegex(source, r"operator_assist|operator-assist|operator_key|"
+                                            r"OperatorAssist|KEY_HEADER|feedback_filer|"
+                                            r"password|access_code")
+                imports = set(re.findall(r"^\s*from \.(\w*) import|^\s*from \. import (\w+)",
+                                         source, re.M))
+                self.assertLessEqual({name for pair in imports for name in pair if name},
+                                     {"builds", "farm_analyzer", "controls", "build_info"})
+        for tool in controls.TOOLS:
+            self.assertNotRegex(json.dumps(tool.mcp()).casefold(), r"operator|feedback")
+
+
+class FakeDashboard:
+    """A loopback stand-in for the bot's dashboard that records requests."""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+
+    async def start(self):
+        self.server = await asyncio.start_server(self.handle, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+
+    async def close(self):
+        self.server.close()
+        await self.server.wait_closed()
+
+    async def handle(self, reader, writer):
+        head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
+        method, target, _ = head[0].split(" ", 2)
+        headers = {line.split(":", 1)[0].casefold(): line.split(":", 1)[1].strip()
+                   for line in head[1:] if ":" in line}
+        body = await reader.readexactly(int(headers.get("content-length", "0")))
+        data = json.loads(body) if body else None
+        self.requests.append({"method": method, "target": target, "headers": headers,
+                              "data": data})
+        status, content_type, payload = 200, "application/json", {"ok": True}
+        path = target.split("?", 1)[0]
+        if path == "/api/state":
+            payload = {"phase": "playing", "character": "Sera", "account": "secret-acct",
+                       "stats": {"level": 7}, "map": {"name": "Village", "path": "/m",
+                       "tiles": [{"x": 1, "y": 1, "player": True, "objects": []}]}}
+        elif path == "/metrics":
+            content_type, payload = "text/plain", "atrinik_playtester_up 1\n"
+        elif data and data.get("destination") == "/nowhere":
+            status, payload = 400, {"error": "destination is not an authored map path"}
+        elif path not in ("/api/knowledge", "/api/task", "/api/action"):
+            status, payload = 404, {"error": "not found"}
+        raw = payload.encode() if isinstance(payload, str) else json.dumps(payload).encode()
+        writer.write(f"HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\n"
+                     f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode() + raw)
+        await writer.drain()
+        writer.close()
+
+
+class McpServerTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.fake = FakeDashboard()
+        await self.fake.start()
+
+    async def asyncTearDown(self):
+        await self.fake.close()
+
+    async def test_stdio_round_trip_against_a_loopback_dashboard(self):
+        environment = dict(os.environ, PYTHONPATH=os.pathsep.join(
+            filter(None, (str(ROOT.parent), os.environ.get("PYTHONPATH")))))
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", __package__, "mcp", "--web-port", str(self.fake.port),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, env=environment)
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "get_state", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+             "params": {"name": "task_navigate", "arguments": {"destination": "/m"}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+             "params": {"name": "task_navigate", "arguments": {"destination": "/nowhere"}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+             "params": {"name": "act_drop", "arguments": {"tag": "x"}}},
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+             "params": {"name": "operator_assist", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 8, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 9, "method": "resources/list"},
+        ]
+        stdin = "".join(json.dumps(message) + "\n" for message in messages).encode()
+        stdout, stderr = await asyncio.wait_for(process.communicate(stdin + b"not json\n"), 60)
+        self.assertEqual(process.returncode, 0, stderr.decode()[-2000:])
+        lines = stdout.decode().splitlines()
+        replies = {reply.get("id"): reply for reply in map(json.loads, lines)}
+        # One reply per request (none for the notification), plus the parse error.
+        self.assertEqual(len(lines), 10)
+        self.assertEqual(replies[None]["error"]["code"], -32700)
+        init = replies[1]["result"]
+        self.assertEqual(init["protocolVersion"], "2025-06-18")
+        self.assertEqual(init["capabilities"], {"tools": {"listChanged": False}})
+        self.assertEqual(init["serverInfo"]["name"], "atrinik-playtester")
+        listed = replies[2]["result"]["tools"]
+        self.assertEqual([tool["name"] for tool in listed],
+                         [tool.name for tool in controls.TOOLS])
+        state = replies[3]["result"]
+        self.assertFalse(state["isError"])
+        body = json.loads(state["content"][0]["text"])
+        self.assertEqual((body["character"], body["map"]), ("Sera", {"name": "Village",
+                                                                     "path": "/m"}))
+        self.assertNotIn("account", body)
+        self.assertEqual(json.loads(replies[4]["result"]["content"][0]["text"]), {"ok": True})
+        self.assertEqual(replies[5]["result"], {"content": [{
+            "type": "text", "text": "destination is not an authored map path"}],
+            "isError": True})
+        self.assertTrue(replies[6]["result"]["isError"])
+        self.assertIn("expected integer", replies[6]["result"]["content"][0]["text"])
+        self.assertEqual(replies[7]["error"]["code"], -32602)
+        self.assertEqual(replies[8]["result"], {})
+        self.assertEqual(replies[9]["error"]["code"], -32601)
+        # What reached the dashboard: one state read and two task posts, each
+        # with a loopback Host, no Origin and no owner key.
+        self.assertEqual([(request["method"], request["target"].split("?")[0])
+                          for request in self.fake.requests],
+                         [("GET", "/api/state"), ("POST", "/api/task"),
+                          ("POST", "/api/task")])
+        posted = self.fake.requests[1]
+        self.assertEqual(posted["data"], {"destination": "/m", "type": "navigate"})
+        self.assertEqual(posted["headers"]["content-type"], "application/json")
+        for request in self.fake.requests:
+            self.assertEqual(request["headers"]["host"], "localhost")
+            self.assertNotIn("origin", request["headers"])
+            self.assertFalse(any("key" in name for name in request["headers"]))
+
+    async def test_protocol_version_negotiation(self):
+        server = McpServer(controls.LoopbackDashboard("127.0.0.1", self.fake.port))
+        for requested, answered in (("2024-11-05", "2024-11-05"),
+                                    ("2025-03-26", "2025-03-26"),
+                                    ("1999-01-01", PROTOCOL_VERSIONS[0]), (None, PROTOCOL_VERSIONS[0])):
+            reply = await server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                         "params": {"protocolVersion": requested}})
+            self.assertEqual(reply["result"]["protocolVersion"], answered)
+        self.assertIsNone(await server.handle(
+            {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {}}))
+        self.assertEqual((await server.handle({"id": 1, "method": "ping"}))["error"]["code"],
+                         -32600)
+
+    async def test_every_tool_reaches_only_the_controls_routes(self):
+        backend = controls.LoopbackDashboard("127.0.0.1", self.fake.port)
+        samples = {"tag": 1, "x": 0, "y": 0, "index": 0, "enabled": False,
+                   "text": "hi", "command": "/version", "name": "all",
+                   "destination": "/m", "objective": "xp", "build": "auto",
+                   "banker": "Bob", "container": "chest", "patterns": ["rat"],
+                   "tags": [1], "analyzer_spot": "/spot"}
+        for tool in controls.TOOLS:
+            args = {name: samples[name] for name in tool.required}
+            if tool.name == "task_farm_circuit":
+                args = {"analyzer_spot": "/spot"}
+            with self.subTest(tool.name):
+                await controls.run(tool.name, args, backend)
+        self.assertLessEqual(
+            {(request["method"], request["target"].split("?")[0])
+             for request in self.fake.requests}, controls.LoopbackDashboard.ROUTES)
+        self.assertEqual(
+            collections.Counter(request["data"]["type"] for request in self.fake.requests
+                                if request["data"]),
+            collections.Counter(tool.kind for tool in controls.TOOLS if tool.endpoint))
+
+
+class ControlsDashboardTests(unittest.IsolatedAsyncioTestCase):
+    """The registry against the real dashboard routes (Host and Origin
+    checks included)."""
+
+    async def asyncSetUp(self):
+        self.client = AtrinikClient(ClientConfig())
+        self.engine = TaskEngine(self.client)
+        self.server = WebControlServer(self.client, self.engine, WorldGraph(), "127.0.0.1", 0)
+        self.serve_task = asyncio.create_task(self.server.serve())
+        for _ in range(100):
+            if self.server.server is not None:
+                break
+            await asyncio.sleep(0.01)
+        self.backend = controls.LoopbackDashboard(
+            "127.0.0.1", self.server.server.sockets[0].getsockname()[1])
+
+    async def asyncTearDown(self):
+        await self.server.close()
+        self.serve_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await self.serve_task
+
+    async def test_every_read_tool_answers(self):
+        for tool in controls.tools([controls.READ]):
+            with self.subTest(tool.name):
+                result = await controls.run(tool.name, {}, self.backend)
+                self.assertIsInstance(result, dict)
+        state = await controls.run("get_state", {}, self.backend)
+        self.assertEqual(set(state), set(controls.STATE_SECTIONS))
+        self.assertNotIn("tiles", state["map"])
+        self.assertIn("atrinik_playtester", (await controls.run(
+            "get_metrics", {}, self.backend))["prometheus"])
+        knowledge = await controls.run("get_knowledge", {"limit": 5}, self.backend)
+        self.assertEqual(knowledge["facts"], [])
+
+    async def test_action_tools_run_the_dashboard_handlers(self):
+        self.assertEqual(await controls.run(
+            "set_farm_objective", {"objective": "money"}, self.backend),
+            {"ok": True, "objective": "money"})
+        self.assertEqual(self.client.state.farm_objective, "money")
+        self.assertEqual(await controls.run("task_stop", {}, self.backend),
+                         {"ok": True, "task": None})
+        self.assertTrue(self.engine.owner_stop_hold)
+        with self.assertRaisesRegex(controls.ToolError, "not an authored map path"):
+            await controls.run("task_navigate", {"destination": "/nowhere"}, self.backend)
+        with self.assertRaisesRegex(controls.ToolError, "no learn errand has given up"):
+            await controls.run("retry_learn", {}, self.backend)
+        self.assertIsNone(self.engine.task)

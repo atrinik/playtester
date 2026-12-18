@@ -213,6 +213,14 @@ name the build: its release tag (with `+N` when the commit is N commits past
 it) and short commit, linked to GitHub. CMake records them from Git on every
 build; a tree without Git metadata reports an unknown build.
 
+## MCP server
+
+`atrinik-playtester mcp` serves the running bot's controls to an MCP
+client on stdio, for example over `ssh USER@HOST atrinik-playtester mcp`.
+It reaches the bot only through its loopback dashboard routes and opens no
+listener. The tools, their risk flags and an example `.mcp.json` entry are
+in [docs/MCP.md](docs/MCP.md).
+
 ## Prometheus metrics
 
 The dashboard serves `GET /metrics` in the Prometheus text format 0.0.4

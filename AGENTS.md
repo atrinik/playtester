@@ -52,6 +52,13 @@
   them open a route, file feedback, decide a fight or a hint-clarity
   verdict. The endpoint key comes only from an owner-only key file and is
   never logged, shown or stored.
+- The controls registry (`controls.py`, docs/MCP.md) is the one list of
+  what an agent may read or do; `atrinik-playtester mcp` (`mcp_server.py`)
+  serves it on stdio. Its handlers reach the bot only through the loopback
+  dashboard's read routes, `/api/task` and `/api/action`
+  (`LoopbackDashboard.ROUTES`); never add the operator assist, a feedback
+  route or a credential to it, or a second path into the task engine.
+  Register a tool for every new task or action kind.
 - Lock trials (docs/LEARNING_AND_FEEDBACK.md 4.4, `lock_trials.py`) run
   only behind the off-by-default `try_locks` flag; with it off she only
   records `lock-trial-shadow` decisions. Facts, LLM facts included, may

@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -226,6 +227,15 @@ def parser() -> argparse.ArgumentParser:
              "ATRINIK_BOT_OPERATOR_KEY_FILE, else operator-assist.key next to "
              "the runtime state, else /var/lib/atrinik-playtester); run as "
              "the bot's service user")
+    mcp = sub.add_parser(
+        "mcp",
+        help="serve the running bot's controls to an MCP client on stdio "
+             "(docs/MCP.md); opens no listener")
+    mcp.add_argument("--listen", default="127.0.0.1",
+                     help="the running bot's dashboard address (loopback)")
+    mcp.add_argument("--web-port", type=int, default=8765)
+    mcp.add_argument("--timeout", type=float, default=30.0,
+                     help="seconds to wait for each dashboard answer")
     feedback = sub.add_parser(
         "feedback",
         help="her feedback queue in her memory database: list, show, reject, edit "
@@ -1052,6 +1062,15 @@ def main() -> None:
     if args.task == "operator-assist":
         # Needs no game inputs: it only talks to the running bot.
         raise SystemExit(operator_assist(args))
+    if args.task == "mcp":
+        # Needs no game inputs either: the running bot's loopback dashboard
+        # does the work. stdout carries only JSON-RPC, so logs go to stderr.
+        from .mcp_server import main as mcp_main
+
+        logging.basicConfig(
+            level=getattr(logging, args.log_level.upper()), stream=sys.stderr,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        raise SystemExit(mcp_main(args.listen, args.web_port, args.timeout))
     try:
         lock = load_lock()
     except CompatibilityError as error:
