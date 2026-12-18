@@ -2659,7 +2659,11 @@ default). Where the code differs from 4.4:
   subject and verdict a UTC day) saying what she would try and why she
   would or would not, and nothing is sent. With it on, the first allowed
   one becomes a `LockTrialTask`, which the engine ticks instead of the
-  trip or farm until it ends; a Stop or a new task drops it. The trip's
+  trip or farm until it ends; a Stop or a new task drops it (a lever left
+  pulled is recorded as `lock-trial-unrestored`). An object whose trial
+  ended, however it ended, is not offered again that UTC day. Her stored
+  budget, lock rows and (flag on only) facts for a map are read once in
+  30 s, so offers add no database read to each step. The trip's
   own timers keep running meanwhile, so the supervised session should
   watch for a stall right after a trial.
 - **Candidates.** Doors with a lock id (`slaying`), handles, signs that
@@ -2673,7 +2677,9 @@ default). Where the code differs from 4.4:
   when any target is not a gate, door, plain sign or handle, or carries an
   event script; when it has a script itself, is one-shot (`exp -1`), or
   has `path_repelled` set (its connection reaches tiled maps, which the
-  map-local resolution cannot see). All reasons are listed, targets
+  map-local resolution cannot see), when a target handle is one-shot, and
+  when the map has a map event object (type 127), since a map script can
+  react to anything on it. All reasons are listed, targets
   first: the Altar of Loki is refused for its spawn points. A map whose
   difficulty, or a hostile monster on it, is above her level refuses
   levers and other objects without marking them, since that changes as she
@@ -2687,28 +2693,38 @@ default). Where the code differs from 4.4:
   authored peaceful on that map. The recall source must be ready now
   (`FarmTask.emergency_recall_candidates`). Player housing is any map
   whose path or region names an apartment or house, her own included.
-  Every precondition is checked again right before the bump or pull.
+  Every precondition is checked again right before the bump or pull, and
+  a hostile in reach or unseen contact ends the trial in every phase
+  before it (`/who`, Find Traps, examine) and before a restore.
 - **The shared budget** (`ProbeBudget`, her memory's `probe_budget`
   state): 3 a UTC day across trials and, once P10 lands, ROUTING's probes,
-  once a subject a day, and stopped for the day by a spawn, damage, a trap
-  or a map change. Signs count too. A door's refusal does not stop it.
+  once a subject a day, and stopped for the day by a spawn, damage
+  (a trap that went off) or a map change. Signs count too. A door's refusal does not stop it.
 - **Traps.** Before the first trial of a door or lever she fires Find
   Traps when she has the skill. Only "You can't detect any trap here."
-  lets the trial go on; trap signs or no answer mark the object `trapped`
-  and she leaves it. She never uses Remove Traps: she cannot know the
-  trap's level.
+  lets the trial go on. Trap signs or a spotted trap ("You spot a ...")
+  mark the object `trapped` and she leaves it; that touched nothing, so the
+  day goes on. No answer ends the trial without marking anything. She
+  never uses Remove Traps: she cannot know the trap's level.
 - **Other objects.** She examines the object and reads the stored texts
-  of the plain signs within 8 squares and of the books she has read. It
+  that speak of it: a plain sign beside it (within one square), and a
+  plain sign within 8 squares or a book she has read that names it. It
   is applied only when one of them says it opens or closes a gate or door,
   or shows text, and none names any other effect (summoning, traps,
   teleports, fire, guards and the like: `states_only_safe_effect`). She
-  never applies or examines a book on the ground for it.
+  never applies or examines a book on the ground for it. Every
+  precondition is checked again between the examine and the apply.
 - **Watching and restoring.** For 10 s after a pull she watches for a new
-  hostile within 8 squares, any HP loss and a map change. A spawn or
-  damage ends the trial at once: the lever is `forbidden`, the day's trials
-  stop, `lock-trial-retreat` is recorded, and the trip or farm that
-  offered it takes over with its own retreat and recall. Tiles changed are
-  read only on the lever's connected squares in view. A changed tile
+  hostile within 8 squares (not a player and not authored peaceful), any
+  HP loss and a map change; a door's bump is watched the same way until
+  its answer. A spawn or damage ends the trial at once, even when the door
+  opened: the object is `forbidden`, the day's trials stop and
+  `lock-trial-retreat` is recorded. She retreats: combat off, one running
+  step away from what came, and her recall source fired (a word of recall
+  spell or a readied rod or wand; an unreadied one is readied), then the
+  trip or farm that offered it goes on with its own retreat and recall.
+  Tiles changed are read on every tick on the lever's connected squares in
+  view, so a lever that resets within the watch still counts. A changed tile
   makes the lever `toggled` and a candidate `lever-opens` fact. A lever
   with `exp 0` is pulled again (`restore`); one she cannot restore is
   recorded as `lock-trial-unrestored`.

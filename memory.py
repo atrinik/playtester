@@ -1714,7 +1714,8 @@ class BotMemory:
         """Create or refresh one ``locks`` row. ``row``: ``source_key``,
         ``kind``, ``at``; optional ``state`` (None keeps the stored one),
         ``opened_with``, ``hint`` (her refusal text), ``hypotheses_json``,
-        and ``attempt``/``refusal`` (count one more)."""
+        ``attempt``/``refusal`` (count one more) and ``settle`` (stamp
+        ``last_attempt`` without counting an attempt)."""
         folded = character.casefold()
         at = float(row["at"])
         attempt = 1 if row.get("attempt") else 0
@@ -1736,15 +1737,14 @@ class BotMemory:
                        opened_with = coalesce(excluded.opened_with, opened_with),
                        attempts = attempts + excluded.attempts,
                        refusals = refusals + excluded.refusals,
-                       last_attempt = CASE WHEN excluded.attempts > 0
-                                           THEN excluded.last_attempt ELSE last_attempt END,
+                       last_attempt = coalesce(excluded.last_attempt, last_attempt),
                        hypotheses_json = coalesce(excluded.hypotheses_json,
                                                   hypotheses_json)""",
                 (self.server, self.account, folded, str(row["source_key"]),
                  str(row["kind"]), at, at,
                  str(row["hint"])[:OBSERVATION_TEXT_LIMIT] if row.get("hint") else None,
                  state or "unknown", row.get("opened_with"), attempt, refusal,
-                 at if attempt else None, row.get("hypotheses_json"),
+                 at if attempt or row.get("settle") else None, row.get("hypotheses_json"),
                  int(state is not None)))
             (count,) = db.execute(
                 """SELECT count(*) FROM locks

@@ -116,7 +116,14 @@ SETTLED = frozenset({"opened", "toggled", "suspected-unopenable", "forbidden",
                      "trapped"})
 # Outcomes that stop the day's trials (4.4.3: damage, a spawn, a trap or a
 # recall; a teleport is a recall's kind of surprise).
-FAILURES = frozenset({"damaged", "spawned", "trap", "teleported"})
+# Her memory's budget, lock rows and facts are read at most this often a
+# map (and again after her own write), so a walk past many objects reads
+# SQLite on the event loop rarely.
+MEMORY_REFRESH_SECONDS = 30.0
+# Map event objects (MAP_EVENT_OBJ): their scripts may run on any apply,
+# examine or skill use on the map (server MEVENT_APPLY, MEVENT_EXAMINE,
+# MEVENT_SKILL_USED), so nothing on such a map is tried.
+MAP_EVENT_OBJ = 127
 
 # Server object types (classic-server include/define.h).
 DOOR, GATE, BUTTON, HANDLE, SIGN = 20, 91, 92, 93, 98
@@ -152,6 +159,8 @@ DOOR_OPENED = re.compile(r"^You open the (?P<name>.+?) with the (?P<key>.+)\.$")
 DOOR_OPENED_FOR_YOU = re.compile(r"^The .+ is opened for you\.$")
 WHO_TOTAL = re.compile(r"^There (?:is|are) (?P<count>\d+) players? online\.$")
 NO_TRAP = "You can't detect any trap here."
+# A trap she sees (server rune.c trap_show / skills.c find_traps).
+TRAP_SPOTTED = re.compile(r"^You spot an? .+!$")
 TRAP_SIGNS = "You detect trap signs!"
 
 # An examine or hint that states the object's only effect (4.4.2): it
@@ -181,6 +190,8 @@ class Target:
     scripted: bool = False
     # A sign: no script and no read limit.
     plain: bool = True
+    # A handle with exp -1: a connection would leave it stuck for everyone.
+    one_shot: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +214,7 @@ class TrialSite:
     difficulty: int = 0
     resident_level: int = 0   # the highest hostile monster level on its map
     gate_arch: bool = False   # a door drawn as a gate (AuthoredSource's kind)
+    map_scripted: bool = False  # its map has a map event object
 
     @property
     def source_key(self) -> str:
@@ -278,6 +290,7 @@ def collect_sites(source: str, node: Any, objects: Sequence[tuple[dict, dict | N
         if connected and connected != "0":
             by_connection.setdefault(connected, []).append(obj)
     difficulty = _int(getattr(node, "difficulty", 0))
+    map_scripted = any(_int(get(obj, "type")) == MAP_EVENT_OBJ for obj in roots)
     sites: list[TrialSite] = []
     for obj in roots:
         obj_type = _int(get(obj, "type"))
@@ -305,20 +318,24 @@ def collect_sites(source: str, node: Any, objects: Sequence[tuple[dict, dict | N
         targets = tuple(
             Target(_int(get(other, "type")), other["arch"], *placed(other, None),
                    scripted=scripted(other),
-                   plain=not scripted(other) and not _int(get(other, "food")))
+                   plain=not scripted(other) and not _int(get(other, "food")),
+                   one_shot=_int(get(other, "type")) == HANDLE and _int(get(other, "exp")) == -1)
             for other in by_connection.get(connected, ()) if other is not obj
         ) if connected else ()
         sites.append(TrialSite(
             kind, source, x, y, name, obj["arch"], obj_type, connected,
             _int(get(obj, "exp")), own_script, _int(get(obj, "food")) if obj_type == SIGN else 0,
             bool(get(obj, "slaying")), bool(_int(get(obj, "path_repelled"))), targets,
-            difficulty, resident, "gate" in obj["arch"].casefold()))
+            difficulty, resident, "gate" in obj["arch"].casefold(), map_scripted))
     return sites
 
 
 def resolve(site: TrialSite, level: int) -> Resolution:
     """4.4.1 for one site at her level: the action and every refusal,
     targets first (so the Altar of Loki is refused for its spawn points)."""
+    if site.map_scripted:
+        return Resolution({"door": "bump", "sign": "apply", "lever": "apply"}.get(
+            site.kind, "examine"), "map event script", True)
     if site.kind == "door":
         return Resolution("bump")
     forbidden: list[str] = []
@@ -342,6 +359,8 @@ def resolve(site: TrialSite, level: int) -> Resolution:
                       if target.obj_type == SIGN and not target.scripted and not target.plain})
     if limited:
         forbidden.append("drives a sign with a read limit (" + ", ".join(limited) + ")")
+    if any(target.one_shot for target in site.targets):
+        forbidden.append("drives a one-shot handle")
     if site.scripted:
         forbidden.append("event script")
     if site.kind == "lever" and site.exp == -1:
@@ -705,6 +724,14 @@ class LockTrialOffers:
         self.shadowed: set[tuple[str, str, str]] = set()
         self.task: "LockTrialTask | None" = None
         self.refused_logged: set[tuple[str, str]] = set()
+        # Subjects a trial ended on today (UTC day): not offered again that
+        # day, whatever the trial wrote, so a refusal inside a trial (/who,
+        # an unreachable square, no answer) never makes her try again at once.
+        self.ended: dict[str, str] = {}
+        # Her memory as last read for one map (MEMORY_REFRESH_SECONDS):
+        # (map, monotonic, budget, lock rows by key, facts).
+        self.cache: tuple[str, float, Any, dict[str, dict[str, Any]],
+                          list[dict[str, Any]]] | None = None
 
 
 def offers(client: Any) -> LockTrialOffers:
@@ -727,22 +754,49 @@ def _character(client: Any) -> str:
     return str(getattr(client, "_memory_character", "") or client.state.player_name or "")
 
 
-def decide(client: Any, sites: Sequence[TrialSite], now: float) -> list[Decision]:
-    """Each site's decision, in rank_candidates order."""
+def _remembered(client: Any, now: float) -> tuple[ProbeBudget | None, dict[str, dict[str, Any]],
+                                                  list[dict[str, Any]]]:
+    """Her budget, the lock rows of her map's sites and (with try_locks on,
+    the only time they order anything) her facts: read at most every
+    MEMORY_REFRESH_SECONDS a map. An unreadable memory gives no budget, so
+    no trial starts."""
+    state = offers(client)
+    path = client.state.map.path
+    cached = state.cache
+    if cached is not None and cached[0] == path and \
+            time.monotonic() - cached[1] < MEMORY_REFRESH_SECONDS and \
+            (cached[2] is None or cached[2].day == utc_day(now)):
+        return cached[2], cached[3], cached[4]
     memory = _memory(client)
     character = _character(client)
-    budget = load_budget(memory, character, now) if memory is not None and character else None
-    facts: list[dict[str, Any]] = []
+    budget = None
     locks: dict[str, dict[str, Any]] = {}
+    facts: list[dict[str, Any]] = []
     if memory is not None and character:
+        budget = load_budget(memory, character, now)
+        graph = getattr(client, "world_graph", None)
+        keys = [site.source_key for site in (getattr(graph, "trial_sites", {}) or {})
+                .get(path, ())]
         try:
-            facts = memory.facts(character, limit=500, timeout=BUDGET_SAVE_TIMEOUT)
             locks = {row["source_key"]: row for row in memory.locks(
-                character, keys=[site.source_key for site in sites],
-                timeout=BUDGET_SAVE_TIMEOUT)}
+                character, keys=keys, limit=1000, timeout=BUDGET_SAVE_TIMEOUT)} if keys else {}
+            if enabled(client):
+                facts = memory.facts(character, limit=500, timeout=BUDGET_SAVE_TIMEOUT)
         except (sqlite3.Error, OSError, AttributeError) as error:
             log.warning("lock trial: memory unavailable: %s", error)
             budget = None
+    state.cache = (path, time.monotonic(), budget, locks, facts)
+    return budget, locks, facts
+
+
+def forget(client: Any) -> None:
+    """Her own write changed her memory: read it again on the next offer."""
+    offers(client).cache = None
+
+
+def decide(client: Any, sites: Sequence[TrialSite], now: float) -> list[Decision]:
+    """Each site's decision, in rank_candidates order."""
+    budget, locks, facts = _remembered(client, now)
     m = client.state.map
     level = _int(client.state.stats.get("level"), 1)
     decisions = []
@@ -771,17 +825,21 @@ def _offer(client: Any, host: str) -> None:
     m = client.state.map
     square = (m.path, m.world_x, m.world_y)
     now = time.time()
+    if state.task is not None and state.task.status == TaskStatus.READY and \
+            time.monotonic() - state.task.created_at > OFFER_SECONDS:
+        # Offered by a trip the engine did not run (idle survival's): stale.
+        state.task = None
     state.offered_at, state.offered_by = time.monotonic(), host
     if square == state.square or state.task is not None:
         return
     state.square = square
-    sites = sites_near(client)
+    day = utc_day(now)
+    sites = [site for site in sites_near(client) if state.ended.get(site.subject) != day]
     if not sites:
         state.decisions = []
         return
     state.decisions = decide(client, sites, now)
     on = enabled(client)
-    day = utc_day(now)
     if len(state.shadowed) > SHADOW_KEYS_LIMIT:
         state.shadowed.clear()
     for decision in state.decisions:
@@ -829,6 +887,7 @@ def refuse(client: Any, site: TrialSite, resolution: Resolution, now: float) -> 
 
 
 _REASON_LABELS = {"scripted sign": "script", "event script": "script",
+                  "map event script": "script", "drives a one-shot handle": "one-shot",
                   "one-shot lever": "one-shot", "sign with a read limit": "read-limit",
                   "no resolvable effect": "unresolved",
                   "connection reaches tiled maps": "cross-map"}
@@ -851,7 +910,7 @@ def pending(client: Any) -> "LockTrialTask | None":
     if state.task is None:
         return None
     if not enabled(client):
-        state.task = None
+        abandon(client, "try_locks turned off")
         return None
     if state.task.status == TaskStatus.READY and \
             time.monotonic() - state.offered_at > OFFER_SECONDS:
@@ -861,10 +920,27 @@ def pending(client: Any) -> "LockTrialTask | None":
 
 
 def finished(client: Any) -> None:
-    """The engine's trial ended (or was dropped): offers start again."""
+    """The engine's trial ended: its subject is done for today, and offers
+    start again on her next square."""
     state = offers(client)
+    task = state.task
+    if task is not None:
+        state.ended[task.site.subject] = utc_day(time.time())
+        if len(state.ended) > SHADOW_KEYS_LIMIT:
+            state.ended.clear()
     state.task = None
-    state.square = None
+    state.cache = None
+
+
+def abandon(client: Any, reason: str) -> None:
+    """A trial dropped before it ended (a Stop, a new task, the flag off):
+    a lever pulled and not restored is recorded as lock-trial-unrestored."""
+    task = offers(client).task
+    if task is not None and task.status == TaskStatus.RUNNING and \
+            task.phase in ("watch", "restore") and task.site.exp == 0 and not task.restored:
+        task._record(client, "lock-trial-unrestored", f"{task.site.subject}: {reason}")
+        task.fail(reason)
+    finished(client)
 
 
 # ---------------------------------------------------------------------------
@@ -910,6 +986,7 @@ class LockTrialTask(BotTask):
         self.restored = False
         self.budget: ProbeBudget | None = None
         self.retreat = False
+        self.created_at = time.monotonic()
 
     # Helpers.
 
@@ -967,14 +1044,23 @@ class LockTrialTask(BotTask):
         return preconditions(self.site, self._context(client))
 
     def _ground_object(self, client: Any) -> Any:
-        name = self.site.name.casefold()
-        found = [item for item in client.state.ground
-                 if item.item_type == self.site.obj_type or name and name in item.name.casefold()]
-        return next((item for item in found if item.item_type != c.TYPE_BOOK), None)
+        """The object underfoot: its name, and for a lever or sign its type
+        too; never a book."""
+        name = self.site.name.casefold().strip()
+        for item in client.state.ground:
+            if item.item_type == c.TYPE_BOOK or not name or name not in item.name.casefold():
+                continue
+            if self.site.kind == "other" or item.item_type == self.site.obj_type:
+                return item
+        return None
 
     def _write(self, client: Any, action: str, outcome: str, *,
                state: str | None = None, refused: bool = False, opened_with: str = "",
-               attempt: bool = True) -> None:
+               attempt: bool = True, settle: bool = False) -> None:
+        """One interactions row and the lock row; ``settle`` stamps the
+        attempt time without counting an attempt (trapped), so the
+        retry rule holds."""
+        forget(client)
         memory = _memory(client)
         character = _character(client)
         if memory is None or not character:
@@ -998,12 +1084,13 @@ class LockTrialTask(BotTask):
             memory.upsert_lock(character, {
                 "source_key": self.site.source_key, "kind": self.site.kind, "at": now,
                 "state": state, "opened_with": opened_with or None,
-                "attempt": attempt, "refusal": refused,
+                "attempt": attempt, "settle": settle, "refusal": refused,
                 "hint": self.texts[0] if refused and self.texts else None})
         except (sqlite3.Error, OSError) as error:
             log.warning("lock trial not recorded: %s", error)
         metrics = getattr(client, "metrics", None)
-        if metrics is not None and hasattr(metrics, "lock_trial") and action != "examine":
+        if metrics is not None and hasattr(metrics, "lock_trial") and \
+                (action != "examine" or outcome == "trap"):
             metrics.lock_trial(self.site.kind, outcome)
 
     def _stop_day(self, client: Any, reason: str) -> None:
@@ -1033,8 +1120,15 @@ class LockTrialTask(BotTask):
             self._enter("approach", client)
         if self.status != TaskStatus.RUNNING:
             return
+        if self.phase in ("who", "traps", "examine") and self._threat(client):
+            await self._refuse_now(client, ["a threat arrived"])
+            return
         step = getattr(self, f"_tick_{self.phase.replace('-', '_')}")
         await step(client)
+
+    def _threat(self, client: Any) -> bool:
+        ctx = self._context(client)
+        return ctx.hostile_near or ctx.unseen_contact
 
     async def _refuse_now(self, client: Any, reasons: list[str]) -> None:
         self._record(client, "lock-trial-refused", f"{self.site.subject}: {'; '.join(reasons)}")
@@ -1101,13 +1195,20 @@ class LockTrialTask(BotTask):
         if NO_TRAP in texts:
             self._enter("act", client)
             return
-        if TRAP_SIGNS in texts or self._elapsed() > ANSWER_SECONDS:
-            # Found, signs of one, or no answer: she leaves it alone (she
-            # never uses Remove Traps, whose failure sets it off).
-            self.effects["find_traps"] = "signs" if TRAP_SIGNS in texts else "no answer"
-            self._write(client, "examine", "trap", state="trapped", attempt=False)
+        if TRAP_SIGNS in texts or any(TRAP_SPOTTED.match(text) for text in texts):
+            # Found, or signs of one: she leaves it alone (she never uses
+            # Remove Traps, whose failure sets it off). Not a failure: she
+            # touched nothing, so the day goes on.
+            self.effects["find_traps"] = "found"
+            self.texts = texts[:20]
+            self._write(client, "examine", "trap", state="trapped", attempt=False, settle=True)
             self._record(client, "lock-trial-trapped", self.site.subject)
             self._end(client, "trapped")
+            return
+        if self._elapsed() > ANSWER_SECONDS:
+            # No answer (the server drops a fire while her last action
+            # recovers): nothing is known, so nothing is tried today.
+            await self._refuse_now(client, ["Find Traps did not answer"])
 
     def _snapshot(self, client: Any) -> None:
         m = client.state.map
@@ -1118,6 +1219,7 @@ class LockTrialTask(BotTask):
             "tiles": {(t.x, t.y): _tile_signature(client, t.x, t.y)
                       for t in self.site.targets if (t.x, t.y) != (m.world_x, m.world_y)},
             "center": (cx, cy)})
+        self.before["changed"] = set()
 
     async def _tick_act(self, client: Any) -> None:
         reasons = self._still_allowed(client)
@@ -1155,7 +1257,8 @@ class LockTrialTask(BotTask):
 
     async def _tick_examine(self, client: Any) -> None:
         """Any other appliable object: examine it, read her stored plain
-        signs and books, and go on only when they state its only effect."""
+        signs and books that name it, and go on only when they state its
+        only effect."""
         if not self.before.get("examined"):
             target = self._ground_object(client)
             if target is None:
@@ -1175,6 +1278,10 @@ class LockTrialTask(BotTask):
                          f"{self.site.subject}: what she read does not state its only effect")
             self._end(client, "no positive hint")
             return
+        reasons = self._still_allowed(client)
+        if reasons:
+            await self._refuse_now(client, reasons)
+            return
         target = self._ground_object(client)
         if target is None or not self._spend(client):
             await self._refuse_now(client, ["not underfoot or no budget"])
@@ -1184,7 +1291,10 @@ class LockTrialTask(BotTask):
         await client.apply(target.tag)
 
     async def _tick_answer(self, client: Any) -> None:
-        """A door or a sign: its answer within ANSWER_SECONDS."""
+        """A door or a sign: its answer within ANSWER_SECONDS. A trap that
+        a door's opening springs shows as damage, which comes first."""
+        if await self._surprise(client):
+            return
         texts = _messages(client, self.position)
         self.texts = texts[:20]
         m = client.state.map
@@ -1201,8 +1311,6 @@ class LockTrialTask(BotTask):
                     m.path == self.before.get("map"):
                 self._settle(client, "bump", "opened", "opened", opened_with="none")
                 return
-        if self._surprise(client):
-            return
         if self._elapsed() < ANSWER_SECONDS:
             return
         if self.site.kind == "door":
@@ -1212,20 +1320,34 @@ class LockTrialTask(BotTask):
         else:
             self._settle(client, "apply", "read" if texts else "no-effect", None)
 
-    def _surprise(self, client: Any) -> bool:
-        """A spawn, damage or map change since the act: the trial ends at
-        once, the object is forbidden and the day's trials stop."""
+    def _new_hostiles(self, client: Any) -> list[tuple[int, int]]:
+        """Creatures in view within SPAWN_RADIUS that were not there before
+        the act: not players, not authored peaceful."""
+        from .observations import is_player
         m = client.state.map
         cx, cy = m.width // 2, m.height // 2
+        own = str(client.state.player_name or "")
+        content = getattr(client, "authored_content", None)
+        graph = getattr(client, "world_graph", None)
+        node = (getattr(graph, "nodes", {}) or {}).get(self.site.map)
+        return [(x, y) for x, y, obj in m.targets(friendly=False)
+                if obj.target_id not in self.before.get("hostiles", set()) and
+                max(abs(x - cx), abs(y - cy)) <= SPAWN_RADIUS and
+                not is_player(obj, own, content) and not _peaceful(client, obj, node)]
+
+    async def _surprise(self, client: Any) -> bool:
+        """A spawn, damage or map change since the act: the trial ends at
+        once, the object is forbidden and the day's trials stop; on a spawn
+        or damage she retreats (``_retreat``)."""
+        m = client.state.map
         outcome = ""
+        new: list[tuple[int, int]] = []
         if m.path != self.before.get("map"):
             outcome = "teleported"
         elif _int(client.state.stats.get("hp")) < int(self.before.get("hp", 0)):
             outcome = "damaged"
         else:
-            new = [obj for x, y, obj in m.targets(friendly=False)
-                   if obj.target_id not in self.before.get("hostiles", set()) and
-                   max(abs(x - cx), abs(y - cy)) <= SPAWN_RADIUS]
+            new = self._new_hostiles(client)
             if new:
                 outcome = "spawned"
                 self.effects["spawned"] = len(new)
@@ -1240,29 +1362,64 @@ class LockTrialTask(BotTask):
         if self.site.kind == "lever" and self.site.exp == 0:
             self._record(client, "lock-trial-unrestored",
                          f"{self.site.subject}: not restored ({outcome})")
+        if self.retreat:
+            await self._retreat(client, new)
         self._end(client, f"{outcome}: retreat" if self.retreat else outcome, failed=True)
         return True
+
+    async def _retreat(self, client: Any, hostiles: Sequence[tuple[int, int]]) -> None:
+        """Leave at once: combat off, one running step away from what came,
+        and her recall source fired (a spell, or a rod or wand already
+        readied; an unreadied one is readied for the trip's own recall to
+        fire). The trip or farm that offered the trial goes on from there
+        with its own retreat and recall."""
+        from .tasks import FarmTask
+        await client.clear_actions()
+        await client.set_combat(False)
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        if hostiles:
+            hx = sum(x for x, _ in hostiles) / len(hostiles)
+            hy = sum(y for _, y in hostiles) / len(hostiles)
+            away = ((cx > hx) - (cx < hx), (cy > hy) - (cy < hy))
+            direction = next((d for d, step in c.DIRECTION_DELTAS.items() if step == away),
+                             None)
+            if direction is not None:
+                await client.move(direction, run=True)
+        sources = FarmTask.emergency_recall_candidates(client)
+        if not sources:
+            return
+        source = sources[0]
+        if source.item_type in (c.TYPE_ROD, c.TYPE_WAND) and not source.flags & c.ITEM_APPLIED:
+            await client.apply(source.tag)
+        elif source.item_type in (c.TYPE_ROD, c.TYPE_WAND):
+            await client.fire(0)
+        else:
+            await client.fire(0, source.tag)
+        self._record(client, "lock-trial-recall", f"{self.site.subject}: {source.name}")
 
     async def _tick_watch(self, client: Any) -> None:
         """A lever's (or other object's) watch: its answer, then
         WATCH_SECONDS of looking for a spawn, damage, a map change and
-        tiles that changed."""
+        tiles that changed (a lever that resets itself within the watch
+        still counts, since every tick is compared)."""
         texts = _messages(client, self.position)
         self.texts = texts[:20]
         if any(LEVER_LOCKED.match(text) or LEVER_STUCK.match(text) for text in texts):
             self._settle(client, "apply", "refused", "refused", refused=True)
             return
-        if self._surprise(client):
+        if await self._surprise(client):
             return
+        changed: set = self.before.setdefault("changed", set())
+        changed.update(point for point, signature in self.before.get("tiles", {}).items()
+                       if _tile_signature(client, *point) != signature)
         if self._elapsed() < WATCH_SECONDS:
             return
-        changed = sorted(point for point, signature in self.before.get("tiles", {}).items()
-                         if _tile_signature(client, *point) != signature)
-        self.effects["tiles_changed"] = [list(point) for point in changed]
+        self.effects["tiles_changed"] = [list(point) for point in sorted(changed)]
         outcome = "toggled" if changed else "no-effect"
         self._write(client, "apply", outcome, state="toggled" if changed else None)
         if changed:
-            self._lever_fact(client, changed)
+            self._lever_fact(client, sorted(changed))
         if self.site.exp == 0:
             self._enter("restore", client)
             ground = self._ground_object(client)
@@ -1275,9 +1432,8 @@ class LockTrialTask(BotTask):
         self._end(client)
 
     def _still_allowed_for_restore(self, client: Any) -> list[str]:
-        ctx = self._context(client)
         reasons = []
-        if ctx.hostile_near or ctx.unseen_contact:
+        if self._threat(client):
             reasons.append("a threat arrived")
         if client.state.map.path != self.site.map:
             reasons.append("left the map")
@@ -1322,23 +1478,38 @@ class LockTrialTask(BotTask):
 
 
 def hint_texts(client: Any, site: TrialSite, radius: int = 8) -> list[str]:
-    """The stored texts of the plain signs within ``radius`` squares and of
-    the books she has read (4.6 allowed them; she never reads a world
-    book for this). LLM facts are not texts and are not read here."""
+    """The stored texts that speak of this object: a plain sign beside it
+    (within one square), and a plain sign within ``radius`` squares or a
+    book she has read (4.6 allowed them; she never reads a world book for
+    this) that names it. LLM facts are not texts and are not read here."""
     memory = _memory(client)
     character = _character(client)
     if memory is None or not character:
         return []
     graph = getattr(client, "world_graph", None)
-    plain = {other.source_key for other in (getattr(graph, "trial_sites", {}) or {})
-             .get(site.map, ()) if other.kind == "sign" and resolve(other, 999).allowed and
-             max(abs(other.x - site.x), abs(other.y - site.y)) <= radius}
+    near = {other.source_key: max(abs(other.x - site.x), abs(other.y - site.y))
+            for other in (getattr(graph, "trial_sites", {}) or {}).get(site.map, ())
+            if other.kind == "sign" and resolve(other, 999).allowed and
+            max(abs(other.x - site.x), abs(other.y - site.y)) <= radius}
     try:
-        rows = memory.observations_from(character, sorted(plain), timeout=BUDGET_SAVE_TIMEOUT) \
-            if plain else []
+        rows = memory.observations_from(character, sorted(near), timeout=BUDGET_SAVE_TIMEOUT) \
+            if near else []
         books = memory.observations(character, limit=50, source_kind="book",
                                     timeout=BUDGET_SAVE_TIMEOUT)
     except (sqlite3.Error, OSError, TypeError) as error:
         log.warning("lock trial: hints unavailable: %s", error)
         return []
-    return [str(row.get("text") or "") for row in [*rows, *books] if row.get("authored")]
+    name = site.name.casefold().strip()
+
+    def names_it(text: str) -> bool:
+        return len(name) >= 3 and name in text.casefold()
+
+    texts = []
+    for row in rows:
+        text = str(row.get("text") or "")
+        if row.get("authored") and (near.get(str(row.get("source_key") or ""), radius + 1) <= 1
+                                    or names_it(text)):
+            texts.append(text)
+    texts.extend(str(row.get("text") or "") for row in books
+                 if row.get("authored") and names_it(str(row.get("text") or "")))
+    return texts

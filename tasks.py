@@ -14634,8 +14634,9 @@ class TaskEngine:
         if owner is None:
             trial.engine_task = owner = task
         if owner is not task:
-            # Stopped or replaced meanwhile: the trial goes with it.
-            lock_trials.finished(self.client)
+            # Stopped or replaced meanwhile: the trial goes with it (an
+            # unrestored lever is recorded).
+            lock_trials.abandon(self.client, "task stopped")
             return False
         self.client.action_context = trial.name
         try:
@@ -14643,9 +14644,11 @@ class TaskEngine:
         except ConnectionError as exc:
             # The server went away: the trial is dropped, never resumed.
             log.warning("lock trial %s dropped: connection lost (%s)", trial.name, exc)
+            lock_trials.abandon(self.client, "connection lost")
             trial.fail(str(exc))
         except Exception as exc:
             log.exception("lock trial %s failed", trial.name)
+            lock_trials.abandon(self.client, f"error: {exc}")
             trial.fail(str(exc))
         finally:
             self.client.action_context = ""

@@ -137,6 +137,21 @@ class LockTrialResolutionTests(unittest.TestCase):
         # Another object with no connection and no script: nothing to say.
         self.assertFalse(lt.resolve(site("other", connected="", targets=()), 50).allowed)
 
+    def test_a_map_event_script_or_a_one_shot_target_handle_is_refused(self):
+        found = lt.resolve(site(map_scripted=True), 10)
+        self.assertTrue(found.forbidden)
+        self.assertIn("map event script", found.refusal)
+        one_shot = lt.Target(lt.HANDLE, "handle_lever", 8, 5, one_shot=True)
+        found = lt.resolve(site(targets=(gate(7, 5), one_shot)), 10)
+        self.assertTrue(found.forbidden)
+        self.assertIn("one-shot", found.refusal)
+        roots = [parsed("handle_lever", type=lt.HANDLE, x=1, y=1, connected=3),
+                 parsed("gate_closed", type=lt.GATE, x=2, y=1, connected=3),
+                 parsed("map_event", x=0, y=0, type=lt.MAP_EVENT_OBJ)]
+        lever, = lt.collect_sites(MAP, None, flat(roots), {}, attr)
+        self.assertTrue(lever.map_scripted)
+        self.assertFalse(lt.resolve(lever, 10).allowed)
+
     def test_collect_sites_reads_connections_scripts_and_exp(self):
         event = parsed("event_obj", type=118, sub_type=1, race="/x.py")
         roots = [
@@ -238,7 +253,7 @@ class LockTrialClientTests(unittest.TestCase):
             runtime_state_path=str(Path(self.directory.name) / "memory.sqlite3")))
         client.send = AsyncMock()
         for name in ("apply", "move", "command", "move_to_view", "clear_actions", "fire",
-                     "examine"):
+                     "examine", "set_combat"):
             setattr(client, name, AsyncMock())
         node = types.SimpleNamespace(walkable=lambda x, y: True, region="", shop=False,
                                      peaceful_identities=set(), difficulty=1)
@@ -530,6 +545,169 @@ class LockTrialClientTests(unittest.TestCase):
         client.apply.assert_not_awaited()
         self.assertFalse(self.memory(client).route_requirements("Sera"))
         self.assertEqual(self.memory(client).feedback_items("Sera"), [])
+
+    def reoffer(self, client):
+        client._lock_trial_offers.square = None
+        client._lock_trial_offers.cache = None
+        lt.offer(client, "navigation")
+        return lt.pending(client)
+
+    def test_a_trial_ended_today_is_not_offered_again(self):
+        # Refused within the trial (/who) or found trapped: she touched
+        # nothing, and still the object waits for another day.
+        client = self.client([site()])
+        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        task = self.start(client, site())
+        self.run_ticks(client, task, 2)
+        self.say(client, "There are 2 players online.")
+        self.run_ticks(client, task)
+        self.assertEqual(str(task.status.value), "failed")
+        self.assertIsNone(lt.pending(client))
+        self.assertIsNone(self.reoffer(client))
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        lever = site(exp=0)
+        client = self.client([lever], skill=True)
+        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        task = self.start(client, lever)
+        self.run_ticks(client, task, 2)
+        self.say(client, "There is 1 player online.")
+        self.run_ticks(client, task, 2)
+        self.say(client, "You spot a poison needle (lvl 3)!")
+        self.run_ticks(client, task)
+        self.assertEqual(self.lock(client, lever)["state"], "trapped")
+        self.assertIsNone(lt.pending(client))
+        self.assertIsNone(self.reoffer(client))
+        client.apply.assert_not_awaited()
+
+    def test_find_traps_without_an_answer_tries_nothing_and_marks_nothing(self):
+        lever = site(exp=0)
+        client = self.client([lever], skill=True)
+        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        task = self.start(client, lever)
+        self.run_ticks(client, task, 2)
+        self.say(client, "There is 1 player online.")
+        self.run_ticks(client, task, 2)
+        client.fire.assert_awaited_with(0, 11)
+        self.later(task, lt.ANSWER_SECONDS + 1)
+        self.run_ticks(client, task)
+        self.assertEqual(str(task.status.value), "failed")
+        self.assertIn("did not answer", task.error)
+        client.apply.assert_not_awaited()
+        row = self.lock(client, lever)
+        self.assertNotEqual((row or {}).get("state"), "trapped")
+        self.assertEqual(lt.load_budget(self.memory(client), "Sera", time.time()).used, 0)
+
+    def test_a_trap_the_door_springs_forbids_it_even_though_it_opened(self):
+        door = site("door", x=6, y=5)
+        client = self.client([door])
+        task = self.start(client, door)
+        self.run_ticks(client, task, 2)
+        client.move.assert_awaited_with(3)
+        self.say(client, "You open the door with the brass key.")
+        client.state.stats["hp"] = 30
+        self.run_ticks(client, task)
+        self.assertEqual(str(task.status.value), "failed")
+        self.assertEqual(self.lock(client, door)["state"], "forbidden")
+        self.assertIn("damaged", lt.load_budget(self.memory(client), "Sera",
+                                                time.time()).stopped)
+
+    def test_a_spawn_or_damage_retreats_with_combat_off_and_recall(self):
+        lever = site(exp=30)
+        client = self.client([lever])
+        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        task = self.start(client, lever)
+        self.pull_to_watch(client, task)
+        self.hostile(client, 3, 0)
+        self.run_ticks(client, task)
+        self.assertTrue(task.retreat)
+        client.set_combat.assert_awaited_with(False)
+        client.move.assert_awaited_with(7, run=True)  # west, away from it
+        client.fire.assert_awaited_with(0, 10)       # word of recall
+        self.assertTrue(self.actions(client, "lock-trial-recall"))
+
+    def test_a_player_or_peaceful_npc_walking_up_is_not_a_spawn(self):
+        lever = site(exp=30)
+        client = self.client([lever])
+        client.world_graph.nodes[MAP].peaceful_identities = {"guard"}
+        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        task = self.start(client, lever)
+        self.pull_to_watch(client, task)
+        m = client.state.map
+        m.tiles.setdefault((m.width // 2 + 3, m.height // 2), Tile()).objects[3] = \
+            MapObject(3, 5, 0, 0, name="Bob", name_color="ffffff", target_id=78)
+        m.tiles.setdefault((m.width // 2, m.height // 2 + 3), Tile()).objects[3] = \
+            MapObject(3, 5, 0, 0, name="guard", name_color="ff0000", target_id=79)
+        self.later(task, lt.WATCH_SECONDS + 1)
+        self.run_ticks(client, task)
+        self.assertEqual(str(task.status.value), "complete")
+        self.assertFalse(task.retreat)
+
+    def test_a_lever_that_resets_within_the_watch_still_counts_as_toggled(self):
+        lever = site(exp=4)
+        client = self.client([lever])
+        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        task = self.start(client, lever)
+        self.pull_to_watch(client, task)
+        m = client.state.map
+        tile = m.tiles.setdefault((m.width // 2 + 2, m.height // 2), Tile())
+        tile.objects[1] = MapObject(1, 99, 0, 0)
+        self.run_ticks(client, task)                 # seen open
+        tile.objects.pop(1)                          # and shut again
+        self.later(task, lt.WATCH_SECONDS + 1)
+        self.run_ticks(client, task)
+        self.assertEqual(str(task.status.value), "complete")
+        self.assertEqual(self.lock(client, lever)["state"], "toggled")
+
+    def test_a_threat_before_the_pull_ends_the_trial(self):
+        lever = site()
+        client = self.client([lever])
+        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        task = self.start(client, lever)
+        self.run_ticks(client, task, 2)
+        self.hostile(client, 1, 0)
+        self.say(client, "There is 1 player online.")
+        self.run_ticks(client, task, 2)
+        client.apply.assert_not_awaited()
+        self.assertIn("threat", task.error)
+
+    def test_only_a_book_that_names_the_object_is_a_hint_for_it(self):
+        statue = site("other")
+        for text, applies in (("The statue opens the nearby gate.", True),
+                              ("The lever opens the nearby gate.", False)):
+            with self.subTest(text):
+                self.directory = tempfile.TemporaryDirectory()
+                self.addCleanup(self.directory.cleanup)
+                client = self.client([statue])
+                self.ground(client, Item(30, 0, item_type=0, name="statue"))
+                self.memory(client).record_observation("Sera", {
+                    "at": time.time(), "map": "/elsewhere", "x": 0, "y": 0,
+                    "source_kind": "book", "source_key": "book:a tome",
+                    "attribution": "book", "authored": 1, "text_hash": text,
+                    "text": text})
+                task = self.start(client, statue)
+                self.run_ticks(client, task, 2)
+                self.say(client, "There is 1 player online.")
+                self.run_ticks(client, task, 2)
+                self.say(client, "A heavy statue.")
+                self.later(task, lt.ANSWER_SECONDS + 1)
+                self.run_ticks(client, task)
+                self.assertEqual(client.apply.await_count, int(applies))
+
+    def test_a_stop_mid_watch_records_the_lever_left_pulled(self):
+        from .tasks import BotTask, TaskEngine
+        lever = site(exp=0)
+        client = self.client([lever])
+        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        task = self.start(client, lever)
+        self.pull_to_watch(client, task)
+        engine = TaskEngine(client)
+        task.engine_task = BotTask("host")
+        engine.task = other = BotTask("other")
+        other.tick = AsyncMock()
+        asyncio.run(engine._step())
+        self.assertIsNone(lt.pending(client))
+        self.assertTrue(self.actions(client, "lock-trial-unrestored"))
 
     def test_the_engine_runs_an_offered_trial_before_the_task_and_drops_it_on_a_stop(self):
         from .tasks import BotTask, TaskEngine
