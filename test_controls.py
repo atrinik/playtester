@@ -172,6 +172,8 @@ class ControlsRegistryTests(unittest.TestCase):
         posted = []
 
         async def backend(method, path, **options):
+            if path == "/api/private-terms":
+                return 200, "application/json", b'{"terms": []}'
             posted.append((method, path, options))
             return 200, "application/json", b'{"ok": true}'
 
@@ -238,6 +240,8 @@ class ControlsRegistryTests(unittest.TestCase):
 
     def test_the_dashboards_refusal_is_the_tool_error(self):
         async def backend(method, path, **options):
+            if path == "/api/private-terms":
+                return 200, "application/json", b'{"terms": []}'
             return 400, "application/json", b'{"error": "unknown formal quest"}'
 
         with self.assertRaisesRegex(controls.ToolError, "^unknown formal quest$"):
@@ -357,6 +361,10 @@ class FakeDashboard:
                 "# HELP atrinik_playtester_deaths_total Deaths.\n"
                 "# TYPE atrinik_playtester_deaths_total counter\n"
                 "atrinik_playtester_deaths_total 3\n")
+        elif data and data.get("type") == "bank":
+            payload = {"ok": True, "task": "bank:Mallory"}
+        elif data and data.get("destination") == "/mallory":
+            status, payload = 400, {"error": "no path to Mallory's house"}
         elif data and data.get("destination") == "/nowhere":
             status, payload = 400, {"error": "destination is not an authored map path"}
         elif path not in ("/api/task", "/api/action"):
@@ -376,8 +384,9 @@ class ScreenTests(unittest.TestCase):
         # Split by markup or invisible characters: withheld whole.
         self.assertEqual(screen.text("[b]Se[/b]ra waves"), controls.WITHHELD)
         self.assertEqual(screen.text("Se​ra waves"), "<player> waves")
-        self.assertEqual(screen.value({"Sera": ["Sera", 3, None, True]}),
-                         {"<player>": ["<player>", 3, None, True]})
+        # Keys (field names, kinds, paths) and map paths are kept.
+        self.assertEqual(screen.value({"Sera": ["Sera", 3, None, True, "/sera/home"]}),
+                         {"Sera": ["<player>", 3, None, True, "/sera/home"]})
         self.assertEqual(controls.Screen([]).text("Sera"), "Sera")
 
     def test_results_are_cut_to_the_cap_and_marked(self):
@@ -387,6 +396,11 @@ class ScreenTests(unittest.TestCase):
         self.assertLessEqual(len(json.dumps(cut, separators=(",", ":"))), 5_000)
         self.assertEqual(cut["rows"][:3], [0, 1, 2])
         self.assertEqual(controls.fit({"a": 1}), ({"a": 1}, False))
+        # Oldest-first lists keep their newest entries.
+        cut, _ = controls.fit({"messages": list(range(10_000)),
+                               "decisions": [], "actions": list(range(5))}, 2_000)
+        self.assertEqual(cut["messages"][-1], 9_999)
+        self.assertGreater(cut["messages"][0], 0)
         text, truncated = controls.fit("y" * 10_000, 1_000)
         self.assertTrue(truncated)
         self.assertLessEqual(len(text["text"]), 1_000)
@@ -482,10 +496,11 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
         # What reached the dashboard (reads run concurrently, in any order):
         # the names, one state read and two task posts, each with a loopback
         # Host, no Origin and no owner key.
+        # (every call reads the names first, actions included).
         self.assertEqual(sorted((request["method"], request["target"].split("?")[0])
                                 for request in self.fake.requests),
-                         [("GET", "/api/private-terms"), ("GET", "/api/state"),
-                          ("POST", "/api/task"), ("POST", "/api/task")])
+                         [("GET", "/api/private-terms")] * 3 + [
+                          ("GET", "/api/state"), ("POST", "/api/task"), ("POST", "/api/task")])
         posts = [request for request in self.fake.requests if request["method"] == "POST"]
         # Actions in the order they arrived.
         self.assertEqual([request["data"] for request in posts],
@@ -496,6 +511,7 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request["headers"]["host"], "localhost")
             self.assertNotIn("origin", request["headers"])
             self.assertFalse(any("key" in name for name in request["headers"]))
+            self.assertEqual(request["headers"][controls.CONTROLS_HEADER.casefold()], "1")
 
     async def test_action_calls_run_one_at_a_time_in_order(self):
         events = []
@@ -552,8 +568,13 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
             await controls.run("get_state", {}, self.backend)
         self.assertEqual([request["target"] for request in self.fake.requests[before:]],
                          ["/api/private-terms"])
-        # An action's result is not wrapped.
+        # An action's result is not wrapped, but it and an error are screened.
+        self.fake.terms_status = 200
         self.assertEqual(await controls.run("task_stop", {}, self.backend), {"ok": True})
+        self.assertEqual(await controls.run("task_bank", {"banker": "Bob"}, self.backend),
+                         {"ok": True, "task": "bank:<player>"})
+        with self.assertRaisesRegex(controls.ToolError, "^no path to <player>'s house$"):
+            await controls.run("task_navigate", {"destination": "/mallory"}, self.backend)
 
     async def test_knowledge_keeps_hypotheses_labelled(self):
         knowledge = await self.read("get_knowledge")
@@ -692,6 +713,47 @@ class ControlsDashboardTests(unittest.IsolatedAsyncioTestCase):
                           side_effect=sqlite3_error()):
             status, _, _ = await self.backend("GET", "/api/private-terms")
         self.assertEqual(status, 503)
+
+    async def raw_terms(self, headers: dict[str, str]) -> int:
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.backend.port)
+        fields = "".join(f"{name}: {value}\r\n" for name, value in
+                         {"Host": "localhost", **headers}.items())
+        writer.write(f"GET /api/private-terms HTTP/1.1\r\n{fields}\r\n".encode())
+        await writer.drain()
+        raw = await reader.read()
+        writer.close()
+        await writer.wait_closed()
+        return int(raw.split()[1])
+
+    async def test_the_private_terms_route_refuses_the_proxy_and_the_page(self):
+        client_header = {controls.CONTROLS_HEADER: controls.CONTROLS_HEADER_VALUE}
+        with patch.object(type(self.client), "_feedback_other_names", return_value=[]):
+            self.assertEqual(await self.raw_terms(client_header), 200)
+            # The dashboard page (or anything else) without the client's header.
+            self.assertEqual(await self.raw_terms({}), 403)
+            self.assertEqual(await self.raw_terms({controls.CONTROLS_HEADER: "yes"}), 403)
+            # Anything a proxy forwarded, even with the header.
+            for name in controls.FORWARDED_HEADERS:
+                with self.subTest(name):
+                    self.assertEqual(await self.raw_terms(
+                        {**client_header, name: "192.168.1.20"}), 403)
+
+    async def test_a_player_named_like_a_town_never_blanks_it(self):
+        from .navigation import MapNode
+
+        self.server.graph.nodes["/brynknot/town"] = MapNode(
+            "/brynknot/town", name="Brynknot", region="Brynknot Region")
+        self.client.authored_content = types.SimpleNamespace(names={"kobold"})
+        self.client.state.player_name = "Sera"
+        with patch.object(type(self.client), "_feedback_other_names",
+                          return_value=["Brynknot", "Kobold", "Mallory"]):
+            _, _, raw = await self.backend("GET", "/api/private-terms")
+            self.assertEqual(json.loads(raw)["terms"], ["mallory", "sera"])
+            self.client.state.map.name, self.client.state.map.path = (
+                "Brynknot", "/brynknot/town")
+            state = (await controls.run("get_state", {}, self.backend))["untrusted_game_text"]
+        self.assertEqual((state["map"]["name"], state["map"]["path"], state["character"]),
+                         ("Brynknot", "/brynknot/town", "<player>"))
 
     async def test_the_view_marks_other_players(self):
         from .model import MapObject, Tile

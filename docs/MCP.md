@@ -38,14 +38,27 @@ Every read result is screened, marked and capped before it leaves
 `controls.run`:
 
 - **Private names.** First the tool fetches `GET /api/private-terms`, a
-  loopback route added for this: the names the feedback screen keeps
-  private (her account, character and party, `feedback_private_names` such
-  as the operator character, and every other player she has seen or who
-  wrote to her). It sends names only, never the password, the invite code,
-  the server host or the certificate pin. Each name, matched as a whole
-  word in any case, becomes `<player>`; a string where a name hides behind
-  markup or invisible characters is withheld whole. If the names cannot be
-  read, the tool refuses rather than return unscreened text.
+  route added for this: the names the feedback screen keeps private (her
+  account, character and party, `feedback_private_names` such as the
+  operator character, and every other player she has seen or who wrote to
+  her), minus authored names (monsters, items, maps and regions, so a
+  player named like a town never blanks the town). It sends names only,
+  never the password, the invite code, the server host or the certificate
+  pin. Each name, matched as a whole word in any case, becomes `<player>`
+  in every string of the result, an action's answer and a dashboard error
+  included; dict keys and map paths (`/...`) are kept as they are. A
+  string where a name hides behind markup or invisible characters is
+  withheld whole. If the names cannot be read, the tool refuses before it
+  does anything.
+- **Keeping the names off the LAN.** The lab's reverse proxy reaches the
+  dashboard with a loopback Host, so loopback alone does not protect this
+  route. It is kept local two ways: the proxy denies
+  `location = /api/private-terms`, and the route itself refuses (403) any
+  request carrying `X-Forwarded-For`, `X-Real-IP`, `Forwarded`,
+  `X-Forwarded-Host` or `X-Forwarded-Proto` (the proxy sets
+  `X-Forwarded-For`), and any request without `X-Playtester-Controls: 1`,
+  which the controls client sends and the dashboard page never does. Keep
+  both.
 - **Other players.** `get_view` names another player only `player` (the
   dashboard now marks each map object `is_player`, by the same rule her
   observations use). `get_recent_activity` leaves out other players' chat
@@ -60,8 +73,10 @@ Every read result is screened, marked and capped before it leaves
   "hypothesis", its parser, confidence and status, and a note that it is
   an unconfirmed guess (owner decision, 2026-12-18; AGENTS.md).
 - **Size.** A result over `MAX_RESULT_CHARS` (64,000 characters, about 20k
-  tokens) is cut, the longest lists first, and carries `"truncated":
-  true`. `get_metrics` takes a metric-name `prefix` to ask for less.
+  tokens) is cut, the longest lists first (the newest entries of the
+  oldest-first `actions`, `decisions` and `messages`, the first of any
+  other list), and carries `"truncated": true`. Screening and cutting run
+  off the event loop. `get_metrics` takes a metric-name `prefix` to ask for less.
 
 ## Protocol
 

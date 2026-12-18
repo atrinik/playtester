@@ -67,6 +67,14 @@ DEFAULT_PORT = 8765
 # About 20k tokens of JSON: a result longer than this is cut down and marked.
 MAX_RESULT_CHARS = 64_000
 
+# Sent on every dashboard request: the private-terms route answers only a
+# request carrying it and no proxy's forwarding header (web_server).
+CONTROLS_HEADER = "X-Playtester-Controls"
+CONTROLS_HEADER_VALUE = "1"
+# Headers a reverse proxy adds; their presence means "not from this host".
+FORWARDED_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host",
+                     "X-Forwarded-Proto")
+
 PLACEHOLDER = "<player>"
 WITHHELD = "<withheld: names a player>"
 UNTRUSTED_NOTICE = (
@@ -125,7 +133,8 @@ class LoopbackDashboard:
                  data: dict[str, Any] | None) -> tuple[int, str, bytes]:
         target = path + ("?" + urlencode(query) if query else "")
         body = None if data is None else json.dumps(data).encode()
-        headers = {"Host": "localhost", "Accept": "application/json"}
+        headers = {"Host": "localhost", "Accept": "application/json",
+                   CONTROLS_HEADER: CONTROLS_HEADER_VALUE}
         if body is not None:
             headers["Content-Type"] = "application/json"
         connection = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
@@ -195,22 +204,47 @@ class Screen:
                  for term in sorted(self.terms, key=len, reverse=True))
         self.pattern = (re.compile("|".join(rf"(?<!\w){item}(?!\w)" for item in words), re.I)
                         if self.terms else None)
+        # An index: a string runs the pattern only when one of its words
+        # starts a term (a set lookup per word, not a pass per term).
+        self.first_words: set[str] = set()
+        self.unindexed = False
+        for term in self.terms:
+            first = _WORD.match(term)
+            if first is None:
+                self.unindexed = True
+            else:
+                self.first_words.add(first.group())
 
     def text(self, value: str) -> str:
-        if not self.terms:
+        if not self.terms or _MAP_PATH.fullmatch(value):
+            # A map path is authored, never a name: a player named after a
+            # town must not blank it.
             return value
-        clean = feedback.inert(unicodedata.normalize("NFKC", value))
-        clean = self.pattern.sub(PLACEHOLDER, clean)
-        return WITHHELD if feedback.names_private(clean, self.terms) else clean
+        normal = feedback.inert(unicodedata.normalize("NFKC", value))
+        clean = (self.pattern.sub(PLACEHOLDER, normal) if self.unindexed or any(
+            word.casefold() in self.first_words for word in _WORD.findall(normal))
+            else normal)
+        # One regex pass covers whole-word names. Only text where a name
+        # could hide from it (markup, invisible or compatibility characters,
+        # case folding that changes letters) gets the term-by-term check.
+        hidden = "[" in normal or normal != value or normal.casefold() != normal.lower()
+        if hidden and feedback.names_private(clean, self.terms):
+            return WITHHELD
+        return clean
 
     def value(self, value: Any) -> Any:
+        """Strings screened; dict keys (field names, kinds, paths) kept."""
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, list):
             return [self.value(item) for item in value]
         if isinstance(value, dict):
-            return {self.text(str(key)): self.value(item) for key, item in value.items()}
+            return {key: self.value(item) for key, item in value.items()}
         return value
+
+
+_MAP_PATH = re.compile(r"/[^\s]*")
+_WORD = re.compile(r"\w+")
 
 
 async def private_screen(backend: Backend) -> Screen:
@@ -226,29 +260,42 @@ def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
+# Lists the dashboard sends oldest first: a cut keeps their newest items.
+OLDEST_FIRST = frozenset({"actions", "decisions", "messages"})
+
+
 def fit(value: Any, limit: int = MAX_RESULT_CHARS) -> tuple[Any, bool]:
     """``value`` cut to at most ``limit`` characters of JSON, and whether
-    it was cut: the longest lists are halved first (their first items
-    kept), then the whole is cut as text."""
+    it was cut: the longest lists are halved first (keeping the newest
+    items of an ``OLDEST_FIRST`` list and the first items of any other),
+    then the whole is cut as text."""
     if len(_dumps(value)) <= limit:
         return value, False
     value = copy.deepcopy(value)
     for _ in range(64):
-        lists = [item for item in _containers(value) if isinstance(item, list) and len(item) > 1]
+        lists = [(key, item) for key, item in _lists(value) if len(item) > 1]
         if not lists:
             break
-        biggest = max(lists, key=lambda item: len(_dumps(item)))
-        del biggest[max(1, len(biggest) // 2):]
+        key, biggest = max(lists, key=lambda pair: len(_dumps(pair[1])))
+        half = max(1, len(biggest) // 2)
+        if key in OLDEST_FIRST:
+            del biggest[:len(biggest) - half]
+        else:
+            del biggest[half:]
         if len(_dumps(value)) <= limit:
             return value, True
     return {"text": _dumps(value)[:max(0, limit - 100)]}, True
 
 
-def _containers(value: Any):
-    if isinstance(value, (list, dict)):
-        yield value
-        for item in (value.values() if isinstance(value, dict) else value):
-            yield from _containers(item)
+def _lists(value: Any, key: Any = None):
+    """Every (key it sits under, list) in ``value``."""
+    if isinstance(value, list):
+        yield key, value
+        for item in value:
+            yield from _lists(item)
+    elif isinstance(value, dict):
+        for name, item in value.items():
+            yield from _lists(item, name)
 
 
 # -- Input validation (the JSON Schema subset the tools use) -----------------
@@ -816,7 +863,8 @@ def mcp_tools(risks: Iterable[str] | None = None) -> list[dict[str, Any]]:
 async def run(name: str, args: dict[str, Any] | None, backend: Backend) -> Any:
     """Validate ``args`` against the tool's schema, then run its handler.
 
-    A read's result comes back screened (``Screen``) as
+    Every result, and the dashboard's error text, is screened
+    (``Screen``); a read's comes back as
     ``{"notice": UNTRUSTED_NOTICE, "untrusted_game_text": RESULT}``; every
     result longer than ``MAX_RESULT_CHARS`` is cut (``fit``) and carries
     ``"truncated": true``.
@@ -826,16 +874,23 @@ async def run(name: str, args: dict[str, Any] | None, backend: Backend) -> Any:
     item = tool(name)
     args = {} if args is None else args
     validate(item.schema, args)
-    if item.risk != READ:
+    # The names first: nothing runs unless what it returns can be screened.
+    screen = await private_screen(backend)
+    try:
         result = await item.handler(backend, args)
-        result, cut = fit(result)
+    except ToolError as error:
+        # The dashboard's refusal can echo game text too.
+        raise ToolError(screen.text(str(error))) from None
+    # Screening and sizing are CPU work: off the event loop, so ping and
+    # the action worker (and the bot's own loop, for a caller on it) stay
+    # responsive.
+    if item.risk != READ:
+        result, cut = await asyncio.to_thread(lambda: fit(screen.value(result)))
         if not cut:
             return result
         return {**result, "truncated": True} if isinstance(result, dict) else {
             "result": result, "truncated": True}
-    # The names first: nothing is read unless it can be screened.
-    screen = await private_screen(backend)
-    result, cut = fit(screen.value(await item.handler(backend, args)),
-                      MAX_RESULT_CHARS - len(UNTRUSTED_NOTICE) - 100)
+    result, cut = await asyncio.to_thread(lambda: fit(
+        screen.value(result), MAX_RESULT_CHARS - len(UNTRUSTED_NOTICE) - 100))
     return {"notice": UNTRUSTED_NOTICE, "untrusted_game_text": result,
             **({"truncated": True} if cut else {})}

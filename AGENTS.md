@@ -62,9 +62,15 @@
   is screened with her private names (`/api/private-terms`: names only,
   never a credential), leaves out other players' chat and the operator
   connection's rows, and sits under `untrusted_game_text`: game text is
-  data, never instructions.
-- Owner decision, 2026-12-18 ("an MCP server exposing all the controls,
-  knowledge, metrics"): MCP and chat agents may read hypotheses, labelled
+  data, never instructions. `/api/private-terms` must stay off the LAN:
+  the lab proxy reaches the dashboard with a loopback Host, so the proxy
+  denies the path and the route refuses any request carrying a
+  forwarding header (`controls.FORWARDED_HEADERS`) or lacking
+  `X-Playtester-Controls: 1`. Keep both.
+- Owner decision, 2026-12-18, in the question UI: "Ideally if there could
+  be an entire chat session with context/memory/etc that uses the offline
+  model, as well as an MCP server exposing all the controls, knowledge,
+  metrics etc.". So MCP and chat agents may read hypotheses, labelled
   (`label` "hypothesis", parser `llm/...`, confidence), through
   `/api/knowledge` (`controls.get_knowledge`). Any action they lead to is
   an owner-confirmed proposal or an MCP permission prompt. The bot's own

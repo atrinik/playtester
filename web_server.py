@@ -26,7 +26,7 @@ from . import self_improvement
 from .client import AtrinikClient, map_object_visual_name
 from .equipment import equipment_report
 from .feedback import (KINDS as FEEDBACK_KINDS, REPOS as FEEDBACK_REPOS,
-                       private_terms, screen as screen_feedback, short_fingerprint)
+                       fold, private_terms, screen as screen_feedback, short_fingerprint)
 from .face_images import FaceImages
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .alerts import active as active_alerts
@@ -41,6 +41,7 @@ from . import route_events, route_shadow, storage
 from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
 from .observations import is_player, plain
+from .controls import CONTROLS_HEADER, CONTROLS_HEADER_VALUE, FORWARDED_HEADERS
 from .dialogue_edges import dialogue_summary
 from .unlocks import gate_counts, unlock_state
 from .operator_assist import (KEY_HEADER, MAX_GOLD_PER_RUN, OperatorAssist,
@@ -1570,7 +1571,19 @@ class WebControlServer:
             # they read: her account, character and party, the names in
             # feedback_private_names, and the other players she has seen.
             # Names only: never the password, the invite code or any other
-            # credential. Loopback only, like every route here.
+            # credential. The lab proxy reaches this listener with a
+            # loopback Host, so loopback alone does not keep it off the LAN:
+            # the proxy denies the path, and this refuses any request a
+            # proxy forwarded (a forwarding header) or that lacks the
+            # controls client's header, which the dashboard page never
+            # sends and a cross-site page cannot send without a preflight
+            # this server never answers.
+            headers = headers or {}
+            if (any(name.casefold() in headers for name in FORWARDED_HEADERS) or
+                    headers.get(CONTROLS_HEADER.casefold()) != CONTROLS_HEADER_VALUE):
+                await self._reply(writer, 403, _json_bytes({
+                    "error": "only the controls client on this host may read this"}))
+                return
             status, result = self._private_terms()
             await self._reply(writer, status, _json_bytes(result))
             return
@@ -1661,7 +1674,23 @@ class WebControlServer:
         names = [config.account, config.character, config.party_name,
                  client.state.player_name, client.state.party_name,
                  *getattr(client, "feedback_private_names", ()), *others]
-        return 200, {"terms": private_terms(names)}
+        # An authored name (a monster, item, map or region) is never
+        # screened: a player named like a town must not blank the town.
+        authored = self._authored_names()
+        return 200, {"terms": [term for term in private_terms(names)
+                               if term not in authored]}
+
+    def _authored_names(self) -> set[str]:
+        """Folded authored object names (observations.AuthoredContent, as
+        is_player uses them) and map and region names."""
+        content = getattr(self.client, "authored_content", None)
+        key = (id(content), id(self.graph), len(getattr(self.graph, "nodes", ())))
+        if getattr(self, "_authored_key", None) != key:
+            names = {fold(name) for name in getattr(content, "names", ()) or ()}
+            for node in getattr(self.graph, "nodes", {}).values():
+                names.update(fold(value) for value in (node.name, node.region) if value)
+            self._authored_key, self._authored_cache = key, names
+        return self._authored_cache
 
     def _terrain(self, params: dict[str, list[str]]) -> dict[str, Any]:
         """The Terrain panel: recent fights and the learned rates."""
