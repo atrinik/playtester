@@ -132,6 +132,8 @@ async def _json(backend: Backend, method: str, path: str, **options) -> Any:
     try:
         body = json.loads(raw or b"{}")
     except ValueError:
+        if status == 200:
+            raise ToolError("the dashboard sent an answer that is not JSON") from None
         body = {"error": raw.decode("utf-8", "replace")[:500]}
     if status != 200:
         error = body.get("error") if isinstance(body, dict) else None
