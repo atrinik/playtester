@@ -64,6 +64,7 @@ STALL_SOURCES = (
     ("unlocks.py", "carried_objects", "inventory"),
     ("client.py", "_handle_map", "map updates"),
     ("web_server.py", "", "dashboard"),
+    ("internals.py", "", "dashboard"),
 )
 _STALL_LAG = re.compile(r"^(\d+(?:\.\d+)?)s late")
 # The stack is the record's last cause (LoopWatchdog.observe); a record cut

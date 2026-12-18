@@ -233,6 +233,23 @@ def busy() -> bool:
         return any(not future.cancelled() for future in _outstanding)
 
 
+def status() -> dict[str, Any]:
+    """The dashboard's read of the planner worker, with no side effect
+    (it never starts one): its generation, whether it is alive, how long
+    its job has run, the jobs queued (cancelled ones still queued
+    included) and the outstanding ones (busy)."""
+    current = _worker
+    running = None
+    if current is not None and current.future is not None:
+        running = round(max(0.0, time.monotonic() - current.started_at), 1)
+    with _outstanding_lock:
+        outstanding = sum(1 for future in _outstanding if not future.cancelled())
+    return {"generation": current.generation if current is not None else 0,
+            "alive": bool(current is not None and current.thread.is_alive()),
+            "running_seconds": running, "queued": _jobs.qsize(),
+            "outstanding": outstanding, "busy": outstanding > 0}
+
+
 def submit(fn: Callable[..., Any], /, *args: Any,
            priority: int = PRIORITY_OTHER, brief: bool = False,
            **kwargs: Any) -> concurrent.futures.Future:
@@ -567,6 +584,13 @@ class LoopWatchdog:
             except Exception:
                 log.exception("event loop stall not recorded")
         return True
+
+    def status(self) -> dict[str, Any]:
+        """The dashboard's read: the last and worst lag, the stalls
+        counted since start, and the interval and threshold."""
+        return {"last": round(self.last, 3), "worst": round(self.worst, 3),
+                "stalls": self.stalls, "interval": self.interval,
+                "threshold": self.threshold}
 
     async def run(self) -> None:
         self.sampler.start(threading.get_ident())

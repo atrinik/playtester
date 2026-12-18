@@ -37,7 +37,7 @@ from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_far
                          ShopUpgradeSweepTask, WorldGraph, key_hunt_retry_at)
 from . import route_blocks
 from . import terrain
-from . import route_events, route_shadow, storage
+from . import internals, route_events, route_shadow, storage
 from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
 from .dialogue_edges import dialogue_summary
@@ -1089,7 +1089,21 @@ class DashboardState:
             # The slow poll's: a pass over the decision ledger per poll.
             **({"key_hunts": self.key_hunts()}
                if include is None or "key_hunts" in include else {}),
+            # The Internals tab (internals.py): the slow poll's too.
+            **({"internals": self.internals()}
+               if include is None or "internals" in include else {}),
         }
+
+    def internals(self) -> dict[str, Any]:
+        """The Internals tab's four read-only sections (internals.py):
+        plan and route reasoning, combat and safety, memory and
+        learning, loop and worker health. Attributes and the decision
+        ledger only; no route search and no database read."""
+        try:
+            return internals.summary(self.client, self.engine, self.graph)
+        except Exception as error:   # never let the panel break /api/state
+            log.warning("internals panel unavailable: %s", error)
+            return {"error": "internals unavailable"}
 
     def interpreter(self) -> dict[str, Any]:
         """The optional interpreter's indicator (interpreter.py): off or the

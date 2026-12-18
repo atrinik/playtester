@@ -36838,7 +36838,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=43", page)
+        self.assertIn(b"/app.js?v=44", page)
+        self.assertIn(b"/style.css?v=20", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -60673,7 +60674,7 @@ class InterpreterTests(unittest.TestCase):
         static = Path(__file__).resolve().parent / "web_static"
         script, page = (static / "app.js").read_text(), (static / "index.html").read_text()
         self.assertIn("function renderInterpreter", script)
-        self.assertIn(",interpreter\"", script)
+        self.assertIn(",interpreter,", script)
         self.assertIn('id="interpreter-summary"', page)
 
     def test_a_fake_endpoint_answers_on_the_interpreter_thread(self):
@@ -60928,6 +60929,225 @@ class InterpreterTests(unittest.TestCase):
         self.assertEqual(self.store.fact_counts("Sera", hypotheses=True), {"quest-part": 2})
 
 # Lock, lever and sign trials (lock_trials.py) live in their own module.
+
+    def test_the_dashboard_lists_her_recent_readings(self):
+        # The Internals tab's recent readings: what each answer kept and
+        # discarded, newest first, bounded; never the text, and nothing
+        # counted differently (errors and last_error as before).
+        from .interpreter import RECENT_LIMIT
+        kept = self.reading()
+        rejected = self.reading("The brass key sleeps below the lake.")
+        self.replies.append((200, interpreter_answer([
+            {"kind": "key-name", "name": "brass key", "attack": "", "quote": "",
+             "confidence": 0.4},
+            {"kind": "key-name", "name": "invented key", "attack": "", "quote": "",
+             "confidence": 0.4}])))
+        self.replies.append((200, interpreter_answer([
+            {"kind": "key-name", "name": "made up", "attack": "", "quote": "",
+             "confidence": 0.4}])))
+        interpreter = self.interpreter()
+        interpreter.offer("Sera", kept)
+        interpreter.step()
+        interpreter.offer("Sera", rejected)
+        interpreter.step()
+        status = interpreter.status()
+        newest, oldest = status["recent"]
+        self.assertEqual((oldest["id"], oldest["outcome"], oldest["kept"], oldest["new"],
+                          oldest["discarded"], oldest["source"], oldest["name"]),
+                         (kept, "kept", ["key-name: brass key"], 1, 1, "book", "old tale"))
+        self.assertEqual((newest["id"], newest["outcome"], newest["kept"], newest["discarded"]),
+                         (rejected, "rejected", [], 1))
+        self.assertNotIn("text", newest)
+        self.assertNotIn("lake", json.dumps(status["recent"]))
+        self.assertEqual((status["errors"], status["last_error"]), (1, "answer did not validate"))
+        # Bounded, and the off interpreter lists none.
+        for _ in range(RECENT_LIMIT + 5):
+            interpreter._remember({"id": 1, "source_kind": "book"}, [], 0, 0, True)
+        self.assertEqual(len(interpreter.status()["recent"]), RECENT_LIMIT)
+        from .interpreter import NullInterpreter
+        self.assertEqual(NullInterpreter().status()["recent"], [])
+
+
+class InternalsTests(unittest.TestCase):
+    """The observer's Internals tab (internals.py, docs/ROUTING.md 4.8)."""
+
+    def setUp(self):
+        self.client = AtrinikClient(ClientConfig(character="Sera"))
+        self.engine = TaskEngine(self.client)
+        self.graph = WorldGraph()
+
+    def record(self, action, detail="", at=None, **extra):
+        self.client.decision_history.append(
+            {"time": time.time() if at is None else at, "action": action,
+             "detail": detail, "task": "t", "map": "/m", **extra})
+
+    def test_plan_shows_her_trip_its_learned_plan_and_what_is_blocked(self):
+        from . import internals, route_costs
+        from .navigation import MapEdge
+        now = time.time()
+        trip = NavigateTask(self.graph, "/dest", (4, 5))
+        trip.route = [MapEdge("/a", f"/m{index}", 1, 1) for index in range(50)]
+        trip.learned_plan = route_costs.LearnedPlan(
+            route=None, outcome=route_costs.DECLINED, trip="errand",
+            cost=route_costs.RouteCost(time=120, prior=30, learned=900,
+                                       worst=[("/m3", 900.0)]),
+            budget=600.0, reason="over budget", candidate=[object()] * 3)
+        trip._edge_exclusions = {("/a", "/b"): time.monotonic() + 60,
+                                 ("/a", "/c"): time.monotonic() - 1}
+        self.engine.task = trip
+        state = self.client.state
+        state.farm_zone_quarantine = {"/hot": now + 600, "/cold": now - 5}
+        self.client.out_of_league_kinds = {"lich": time.monotonic() + 30}
+        self.record("route-variety", "/dest: best route kept; near")
+        self.record("cure-route-refused", "no route to the temple")
+        self.record("step")   # not a reason
+        plan = internals.plan(self.client, self.engine, now)
+        nav = plan["navigation"]
+        self.assertEqual((nav["destination"], nav["destination_xy"], nav["edges"],
+                          len(nav["maps"]), nav["maps"][0]),
+                         ("/dest", [4, 5], 50, internals.ROUTE_MAPS, "/m0"))
+        self.assertEqual((nav["learned_plan"]["outcome"], nav["learned_plan"]["budget"],
+                          nav["learned_plan"]["candidate_edges"],
+                          nav["learned_plan"]["cost"]["worst"]),
+                         ("declined", 600, 3, [["/m3", 900]]))
+        self.assertEqual([row["edge"] for row in nav["excluded_edges"]], ["/a > /b"])
+        self.assertEqual({(row["kind"], row["subject"]) for row in plan["blocked"]},
+                         {("farm quarantine", "/hot"), ("out of league", "lich")})
+        self.assertEqual([row["action"] for row in plan["reasons"]], ["route-variety"])
+        self.assertEqual([row["action"] for row in plan["refusals"]], ["cure-route-refused"])
+        self.assertEqual(plan["chain"], [trip.name])
+        # Bounded: the ledger's newest DECISIONS_PER_SECTION only.
+        for index in range(internals.DECISIONS_PER_SECTION + 10):
+            self.record("farm-spot-selected", f"spot {index}")
+        reasons = internals.plan(self.client, self.engine, now)["reasons"]
+        self.assertEqual((len(reasons), reasons[0]["detail"]),
+                         (internals.DECISIONS_PER_SECTION,
+                          f"spot {internals.DECISIONS_PER_SECTION + 9}"))
+
+    def test_combat_shows_her_lines_budget_cone_and_rated_threats(self):
+        from . import internals
+        from .model import Tile
+        farm = FarmTask()
+        farm.safety.heal_below, farm.safety.flee_below = 0.9, 0.75
+        farm._cone_cast_count, farm._pack_split_reason = 2, "pack-of-3"
+        farm._cone_futile_casts = 1
+        self.engine.task = farm
+        state = self.client.state
+        state.stats.update(level=5, hp=40, maxhp=100, sp=30, maxsp=60)
+        heal = Item(3, item_type=c.TYPE_SPELL, name="minor healing")
+        heal.extra["cost"] = 5
+        state.player_tag = 70
+        state.items[heal.tag] = heal
+        state.inventories[70] = [heal.tag]
+        self.graph.map_monster_levels["/m"] = {"ogre": 12}
+        state.map.path = "/m"
+        for (x, y), name, tag in (((9, 8), "ogre", 7), ((12, 8), "kobold", 8)):
+            obj = MapObject(5, 1, 0, 0, name=name, target_id=tag)
+            state.map.tiles[(x, y)] = Tile(objects={5: obj})
+        state.target_id = 8
+        self.record("farm-pack-cast", "target=8 covered=3")
+        self.record("navigation-pack-split", "targets=1,2 reason=low-sp")
+        self.record("route-variety", "not combat")
+        combat = internals.combat(self.client, self.engine, self.graph)
+        self.assertEqual(combat["lines"], {"heal_below": 0.9, "flee_below": 0.75,
+                                           "potion_first": 0.6, "source": "farm"})
+        self.assertEqual((combat["heal_reserve_sp"], combat["sp"]), (15, 30))
+        self.assertEqual((combat["farm_cone"]["casts"], combat["farm_cone"]["split_reason"],
+                          combat["farm_cone"]["futile_casts"]), (2, "pack-of-3", 1))
+        self.assertEqual([(t["name"], t["distance"], t["level"], t["rating"], t["target"])
+                          for t in combat["threats"]],
+                         [("ogre", 1, 12, "dangerous", False),
+                          ("kobold", 4, None, "in reach", True)])
+        self.assertEqual([d["action"] for d in combat["decisions"]],
+                         ["navigation-pack-split", "farm-pack-cast"])
+        # Reading it changes nothing she decides with.
+        self.assertEqual((farm._spell_budget_sp, farm._cone_cast_count), (None, 2))
+
+    def test_stall_history_counts_each_source_per_hour(self):
+        from . import internals
+        now = 1_800_000_000.0 + 1800
+        hour = int(now) // 3600 * 3600
+        route = "1.5s late; blocked in navigation.py:10 local_path (3/3 samples)"
+        memory = "1.2s late; blocked in memory.py:5 route_rows (2/2 samples)"
+        records = [{"time": hour + 10, "action": "event-loop-stall", "detail": route, "count": 3},
+                   {"time": hour + 20, "action": "event-loop-stall", "detail": memory},
+                   {"time": hour - 100, "action": "event-loop-stall", "detail": route},
+                   {"time": now - 30 * 3600, "action": "event-loop-stall", "detail": route},
+                   {"time": hour + 30, "action": "step"}]
+        rows = internals.stall_history(records, now)
+        self.assertEqual(rows, [
+            {"hour": hour, "total": 4, "sources": {"route checks": 3, "route memory": 1}},
+            {"hour": hour - 3600, "total": 1, "sources": {"route checks": 1}}])
+        # More sources than STALL_SOURCES_PER_HOUR in an hour: the rest is "other".
+        many = [{"time": hour + index, "action": "event-loop-stall",
+                 "detail": f"1.1s late; blocked in client.py:{index} f{index} (1/1 samples)"}
+                for index in range(internals.STALL_SOURCES_PER_HOUR + 2)]
+        row, = internals.stall_history(many, now)
+        self.assertEqual((row["total"], row["sources"]["other"], len(row["sources"])),
+                         (internals.STALL_SOURCES_PER_HOUR + 2, 2,
+                          internals.STALL_SOURCES_PER_HOUR + 1))
+
+    def test_health_reads_the_watchdog_and_planner_without_starting_one(self):
+        from . import internals, planner
+        from .planner import LoopWatchdog
+        with patch.object(planner, "_worker", None):
+            health = internals.health(self.client, self.engine)
+            self.assertIsNone(planner._worker)
+        self.assertIsNone(health["loop"])
+        self.assertEqual((health["planner"]["alive"], health["planner"]["generation"]),
+                         (False, 0))
+        watchdog = LoopWatchdog(self.client, threshold=1.0)
+        self.client.loop_watchdog = watchdog
+        with self.assertLogs("atrinik_bot.planner", "WARNING"):
+            watchdog.observe(1.4)
+        watchdog.observe(0.2)
+        loop = internals.health(self.client, self.engine)["loop"]
+        self.assertEqual((loop["stalls"], loop["last"], loop["worst"], loop["threshold"]),
+                         (1, 0.2, 1.4, 1.0))
+        self.assertEqual(internals.health(self.client, self.engine)["stalls"][0]["total"], 1)
+
+    def test_the_internals_key_is_the_slow_polls_and_never_breaks_state(self):
+        from . import internals
+        static = Path(__file__).resolve().parent / "web_static"
+        script, page = (static / "app.js").read_text(), (static / "index.html").read_text()
+        slow_keys = script[script.index("const SLOW_KEYS"):].split("\n", 1)[0]
+        live_keys = script[script.index("const LIVE_KEYS"):].split("\n", 1)[0]
+        self.assertIn("internals", slow_keys)
+        self.assertNotIn("internals", live_keys)
+        self.assertIn('data-tab="internals"', page)
+        for section in ("plan", "combat", "learning", "health"):
+            self.assertIn(f'id="internals-{section}"', page)
+        # Built with node() and textContent only.
+        block = script[script.index("// ---------- internals"):
+                       script.index("// ---------- voyages")]
+        self.assertNotIn("innerHTML", block)
+        self.assertIn("function renderInternals", block)
+
+        async def snapshot(include):
+            server = WebControlServer(self.client, self.engine, self.graph, "127.0.0.1", 0)
+            return server.dashboard.snapshot(include)
+        self.assertNotIn("internals", asyncio.run(snapshot({"phase"})))
+        shown = asyncio.run(snapshot({"internals"}))["internals"]
+        self.assertEqual(set(shown), {"plan", "combat", "learning", "health"})
+        json.dumps(shown)
+        # A failing section answers with an error for that section only.
+        with patch.object(internals, "combat", side_effect=RuntimeError("x")), \
+                self.assertLogs("atrinik_bot.internals", "WARNING"):
+            shown = asyncio.run(snapshot({"internals"}))["internals"]
+        self.assertEqual(shown["combat"], {"error": "combat unavailable"})
+        self.assertIn("navigation", shown["plan"])
+        with patch.object(internals, "summary", side_effect=RuntimeError("x")), \
+                self.assertLogs("atrinik_bot.web_server", "WARNING"):
+            self.assertEqual(asyncio.run(snapshot({"internals"}))["internals"],
+                             {"error": "internals unavailable"})
+        # It never reads her memory database or plans a route.
+        source = (Path(__file__).resolve().parent / "internals.py").read_text()
+        for forbidden in ("_memory_store", "sqlite", ".hypotheses(", "route_points",
+                          "learned_model", "BackgroundPlans.get", ".get(name",
+                          "operator_assist"):
+            self.assertNotIn(forbidden, source)
+
+
 from .test_lock_trials import (LockMemoryTests, LockTrialClientTests,  # noqa: E402,F401
                                LockTrialPreconditionTests, LockTrialRankingTests,
                                LockTrialResolutionTests)

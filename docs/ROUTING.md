@@ -1775,7 +1775,13 @@ Dashboard, Navigation section:
   and when their cost drops below half;
 - **Blocks**: owner blocks with their expiry, a remove control, and the
   block form (subject and a 1 h to 7 d duration);
-- shadow mode: the last 20 divergences between the current and the new plan.
+- shadow mode: the last 20 divergences between the current and the new plan;
+- **Internals** tab (README, "Internals"): the trip she walks with its
+  learned plan, quarantines, the ledger's route reasons and refusals, and
+  the planner worker and event-loop stalls per hour, all read-only. No
+  alternative route is kept after planning (`_plan_on_copy` drops its
+  search), so only a declined plan's cheaper candidate and the shadow
+  comparison are shown.
 
 ### 4.9 Interaction with the farming analyzer
 

@@ -452,6 +452,9 @@ class AtrinikClient:
         self.route_recorder = route_events.RouteRecorder()
         # Shadow planning with learned costs (route_shadow.py, ROUTING P6).
         self.route_shadow = route_shadow.RouteShadow()
+        # The CLI's event-loop watchdog (planner.LoopWatchdog), for the
+        # dashboard's Internals tab; None until it runs.
+        self.loop_watchdog = None
         # The feedback queue (feedback.py): (fingerprint, occurrence, detail)
         # already noted in this process, so a repeat costs no write, and
         # other names drafts must never contain (the operator character).
