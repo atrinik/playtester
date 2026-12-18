@@ -14358,6 +14358,12 @@ class TaskEngine:
         return f"{text} ({context})" if context else text
 
     def set_task(self, task: BotTask | None) -> None:
+        if task is not self.task:
+            # A lock trial belongs to the task that offered it: a Stop or a
+            # new task drops it (and records a lever left pulled).
+            from . import lock_trials
+            if lock_trials.pending(self.client) is not None:
+                lock_trials.abandon(self.client, "task stopped")
         self.task = task
         if task is not None:
             recorder = getattr(self.client, "record_action", None)

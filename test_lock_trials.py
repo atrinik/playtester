@@ -576,6 +576,7 @@ class LockTrialClientTests(unittest.TestCase):
         self.say(client, "You spot a poison needle (lvl 3)!")
         self.run_ticks(client, task)
         self.assertEqual(self.lock(client, lever)["state"], "trapped")
+        self.assertEqual(lt.load_budget(self.memory(client), "Sera", time.time()).stopped, "")
         self.assertIsNone(lt.pending(client))
         self.assertIsNone(self.reoffer(client))
         client.apply.assert_not_awaited()
@@ -622,9 +623,49 @@ class LockTrialClientTests(unittest.TestCase):
         self.run_ticks(client, task)
         self.assertTrue(task.retreat)
         client.set_combat.assert_awaited_with(False)
-        client.move.assert_awaited_with(7, run=True)  # west, away from it
+        client.move.assert_awaited_with(7)            # one step west, away from it
         client.fire.assert_awaited_with(0, 10)       # word of recall
         self.assertTrue(self.actions(client, "lock-trial-recall"))
+
+    def test_the_retreat_step_is_skipped_onto_a_square_she_cannot_walk(self):
+        lever = site(exp=30)
+        client = self.client([lever])
+        client.world_graph.nodes[MAP].walkable = lambda x, y: (x, y) != (4, 5)
+        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        task = self.start(client, lever)
+        self.pull_to_watch(client, task)
+        self.hostile(client, 3, 0)
+        self.run_ticks(client, task)
+        self.assertTrue(task.retreat)
+        client.move.assert_not_awaited()
+        client.fire.assert_awaited_with(0, 10)
+
+    def test_a_door_that_opens_onto_a_room_with_monsters_is_not_a_spawn(self):
+        door = site("door", x=6, y=5)
+        client = self.client([door])
+        task = self.start(client, door)
+        self.run_ticks(client, task, 2)
+        self.say(client, "You open the door with the brass key.")
+        self.hostile(client, 4, 0)
+        self.run_ticks(client, task)
+        self.assertEqual(str(task.status.value), "complete")
+        self.assertEqual(self.lock(client, door)["state"], "opened")
+        client.fire.assert_not_awaited()
+
+    def test_a_monster_crossing_a_target_square_is_not_a_toggle(self):
+        lever = site(exp=30)
+        client = self.client([lever])
+        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        task = self.start(client, lever)
+        self.pull_to_watch(client, task)
+        m = client.state.map
+        m.tiles.setdefault((m.width // 2 + 2, m.height // 2), Tile()).objects[3] = \
+            MapObject(3, 5, 0, 0, name="guard", name_color="ff0000", target_id=81)
+        client.world_graph.nodes[MAP].peaceful_identities = {"guard"}
+        self.later(task, lt.WATCH_SECONDS + 1)
+        self.run_ticks(client, task)
+        self.assertEqual(str(task.status.value), "complete")
+        self.assertNotEqual((self.lock(client, lever) or {}).get("state"), "toggled")
 
     def test_a_player_or_peaceful_npc_walking_up_is_not_a_spawn(self):
         lever = site(exp=30)
@@ -702,10 +743,8 @@ class LockTrialClientTests(unittest.TestCase):
         task = self.start(client, lever)
         self.pull_to_watch(client, task)
         engine = TaskEngine(client)
-        task.engine_task = BotTask("host")
-        engine.task = other = BotTask("other")
-        other.tick = AsyncMock()
-        asyncio.run(engine._step())
+        engine.task = task.engine_task = BotTask("host")
+        engine.set_task(None)  # the owner's Stop
         self.assertIsNone(lt.pending(client))
         self.assertTrue(self.actions(client, "lock-trial-unrestored"))
 

@@ -961,8 +961,10 @@ def _tile_signature(client: Any, x: int, y: int) -> tuple:
     tile = client.state.map.tiles.get(_view(client, x, y))
     if tile is None:
         return ()
+    # A creature (it has a target id) walking over the square is not the
+    # square changing.
     return tuple(sorted((layer, obj.face, obj.animation, obj.direction)
-                        for layer, obj in tile.objects.items()))
+                        for layer, obj in tile.objects.items() if not obj.target_id))
 
 
 class LockTrialTask(BotTask):
@@ -1346,7 +1348,9 @@ class LockTrialTask(BotTask):
             outcome = "teleported"
         elif _int(client.state.stats.get("hp")) < int(self.before.get("hp", 0)):
             outcome = "damaged"
-        else:
+        elif self.site.kind != "door":
+            # A door that opens shows the room behind it: what is there was
+            # not spawned by it (4.4.4's spawn check is the lever's watch).
             new = self._new_hostiles(client)
             if new:
                 outcome = "spawned"
@@ -1354,25 +1358,28 @@ class LockTrialTask(BotTask):
         if not outcome:
             return False
         self.retreat = outcome in ("spawned", "damaged")
+        if self.retreat:
+            # Leave first; the records follow.
+            await self._retreat(client, new)
         self._write(client, "apply" if self.site.kind != "door" else "bump", outcome,
                     state="forbidden")
         self._stop_day(client, f"{outcome} at {self.site.subject}")
         self._record(client, "lock-trial-retreat" if self.retreat else "lock-trial-failed",
                      f"{self.site.subject}: {outcome}")
-        if self.site.kind == "lever" and self.site.exp == 0:
+        if self.site.changes_world and self.site.exp == 0:
             self._record(client, "lock-trial-unrestored",
                          f"{self.site.subject}: not restored ({outcome})")
-        if self.retreat:
-            await self._retreat(client, new)
         self._end(client, f"{outcome}: retreat" if self.retreat else outcome, failed=True)
         return True
 
     async def _retreat(self, client: Any, hostiles: Sequence[tuple[int, int]]) -> None:
-        """Leave at once: combat off, one running step away from what came,
-        and her recall source fired (a spell, or a rod or wand already
-        readied; an unreadied one is readied for the trip's own recall to
-        fire). The trip or farm that offered the trial goes on from there
-        with its own retreat and recall."""
+        """Leave at once: combat off, one step away from what came onto a
+        square her map knows is walkable, and her recall source fired (a
+        spell, or a rod or wand already readied; an unreadied one is
+        readied for the trip's own recall to fire). The trip or farm that
+        offered the trial goes on from there with its own retreat and
+        recall. Her recall bookkeeping is the trip's own (FarmTask), so the
+        trip does not know this fire was sent and may send its own."""
         from .tasks import FarmTask
         await client.clear_actions()
         await client.set_combat(False)
@@ -1384,16 +1391,27 @@ class LockTrialTask(BotTask):
             away = ((cx > hx) - (cx < hx), (cy > hy) - (cy < hy))
             direction = next((d for d, step in c.DIRECTION_DELTAS.items() if step == away),
                              None)
-            if direction is not None:
-                await client.move(direction, run=True)
+            graph = getattr(client, "world_graph", None)
+            node = (getattr(graph, "nodes", {}) or {}).get(m.path)
+            walkable = getattr(node, "walkable", None)
+            if direction is not None and walkable is not None and \
+                    walkable(m.world_x + away[0], m.world_y + away[1]):
+                # One step, never a run: a run goes on into walls, traps
+                # or exits until something stops it.
+                await client.move(direction)
         sources = FarmTask.emergency_recall_candidates(client)
         if not sources:
             return
         source = sources[0]
         if source.item_type in (c.TYPE_ROD, c.TYPE_WAND) and not source.flags & c.ITEM_APPLIED:
             await client.apply(source.tag)
-        elif source.item_type in (c.TYPE_ROD, c.TYPE_WAND):
+            self._record(client, "lock-trial-recall", f"{self.site.subject}: readied {source.name}")
+            return
+        if source.item_type in (c.TYPE_ROD, c.TYPE_WAND):
             await client.fire(0)
+            note = getattr(client, "_note_spell_cast", None)
+            if note is not None:
+                note(source)
         else:
             await client.fire(0, source.tag)
         self._record(client, "lock-trial-recall", f"{self.site.subject}: {source.name}")

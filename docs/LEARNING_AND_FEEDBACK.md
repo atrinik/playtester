@@ -2716,15 +2716,19 @@ default). Where the code differs from 4.4:
   precondition is checked again between the examine and the apply.
 - **Watching and restoring.** For 10 s after a pull she watches for a new
   hostile within 8 squares (not a player and not authored peaceful), any
-  HP loss and a map change; a door's bump is watched the same way until
-  its answer. A spawn or damage ends the trial at once, even when the door
-  opened: the object is `forbidden`, the day's trials stop and
-  `lock-trial-retreat` is recorded. She retreats: combat off, one running
-  step away from what came, and her recall source fired (a word of recall
-  spell or a readied rod or wand; an unreadied one is readied), then the
-  trip or farm that offered it goes on with its own retreat and recall.
-  Tiles changed are read on every tick on the lever's connected squares in
-  view, so a lever that resets within the watch still counts. A changed tile
+  HP loss and a map change. A door's bump is watched for damage and a map
+  change until its answer, even when it opened (what an opened door shows
+  behind it was not spawned by it). A spawn or damage ends the trial at
+  once: she retreats first (combat off, one step away from what came onto
+  a square her map knows is walkable, never a run, and her recall source
+  fired: a word of recall spell or a readied rod or wand; an unreadied one
+  is readied), then the object is `forbidden`, the day's trials stop and
+  `lock-trial-retreat` is recorded. The trip or farm that offered it goes
+  on with its own retreat and recall; it does not know of this fire, so
+  it may send its own. Tiles changed are read on every tick on the
+  lever's connected squares in view, creatures left out, so a lever that
+  resets within the watch still counts and a monster crossing a gate's
+  square does not. A changed tile
   makes the lever `toggled` and a candidate `lever-opens` fact. A lever
   with `exp 0` is pulled again (`restore`); one she cannot restore is
   recorded as `lock-trial-unrestored`.
