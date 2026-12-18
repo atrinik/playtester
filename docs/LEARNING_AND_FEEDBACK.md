@@ -706,7 +706,8 @@ monologues, quest descriptions. It is **optional and off by default**:
   they back off too. Only once some reading has been answered through this
   endpoint since start does a reading refused three times count as
   answered (skipped), so a gateway that refuses `think`, `response_format` or the
-  schema only backs off and never burns her backlog. Refusals count per
+  schema only backs off and never burns her backlog. A skip clears that
+  state again, so each skip needs a fresh real answer first. Refusals count per
   character and reading. The back-off resets only on a real answer.
 - **Output.** The request sends `"think": false` (Qwen3 thinks by
   default), `temperature` 0 and `response_format` with a strict JSON
@@ -720,7 +721,12 @@ monologues, quest descriptions. It is **optional and off by default**:
   immunity names an attack type the server knows. A plural names its
   singular: the last word's `-ies`, `-ves`, `-es` and `-s` endings and a
   few irregular plurals (`men`, `children`, `mice`, `teeth`, ...) are
-  tried. The value stored is that known name, casefolded and singular. Its detail is the quote only when
+  tried, the plainest first (a cave before a cafe). The name is matched
+  casefolded but stored as the text spells it (the singular of a plural
+  keeps the text's case: "Wolves" is stored "Wolf"), as the key-name and
+  key-holder parsers store it, so the same fact from a parser is one row;
+  a weakness or immunity's creature is stored casefolded, as its parser
+  stores it. Its detail is the quote only when
   the quote is in the text. At most ten a reading. Everything else is
   discarded and counted. Kept facts have
   `parser = "llm/<model>/p1"`, status `candidate` and confidence at most

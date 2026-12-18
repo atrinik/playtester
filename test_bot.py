@@ -59868,6 +59868,9 @@ class InterpreterTests(unittest.TestCase):
         self.assertEqual(self.store.interpretation_candidates(
             "Sera", interpreter.tag, ("book",)), [])
         self.assertEqual(interpreter._failures, 2)
+        # Each skip needs a fresh real answer first: a later change of the
+        # endpoint never burns her readings one by one.
+        self.assertFalse(interpreter._endpoint_ok)
         # Refusals count per character and reading.
         self.assertEqual(interpreter._refusals, {})
         interpreter._refusals[("Mallory", other)] = 2
@@ -59877,10 +59880,22 @@ class InterpreterTests(unittest.TestCase):
         interpreter.offer("Sera", third)
         interpreter.step()
         self.assertEqual(interpreter._refusals[("Sera", third)], 1)
-        # Once the endpoint is known good, an answer always cut at the
-        # token limit is that reading's refusal: skipped after three tries.
+        # Not known good again yet: an answer always cut only backs off.
         cut = self.reading("The troll sleeps below the lake.")
         self.now = interpreter.backoff_until or self.now
+        for _ in range(4):
+            self.assertEqual(attempt((200, length), cut), "answer cut at the token limit")
+        self.assertIn(cut, self.store.interpretation_candidates(
+            "Sera", interpreter.tag, ("book",)))
+        # Once a real answer shows the endpoint good again, an answer always
+        # cut at the token limit is that reading's refusal: skipped after
+        # three tries.
+        fresh = self.reading("The warden argoth sleeps below the lake.")
+        self.replies.append((200, interpreter_answer([])))
+        interpreter.offer("Sera", fresh)
+        interpreter.step()
+        self.assertTrue(interpreter._endpoint_ok)
+        interpreter._refusals.clear()
         for _ in range(2):
             self.assertEqual(attempt((200, length), cut), "answer cut at the token limit")
         self.replies.append((200, length))
@@ -59890,6 +59905,7 @@ class InterpreterTests(unittest.TestCase):
         self.assertNotIn(cut, self.store.interpretation_candidates(
             "Sera", interpreter.tag, ("book",)))
         self.assertEqual(self.store.hypotheses("Sera"), [])
+        self.assertFalse(interpreter._endpoint_ok)
 
     def test_a_truncated_answer_and_a_public_endpoint(self):
         from . import interpreter as interp
@@ -59925,23 +59941,50 @@ class InterpreterTests(unittest.TestCase):
             ("quest-part", "book:x", "dwarf"), ("quest-part", "book:x", "harpy"),
             ("weakness", "troll", "fire")})
         self.assertIn("stone giant", singulars("stone giants"))
+        # The plainest singular first: a cave before a cafe, an axe before
+        # an ax, when she knows both; the text's own case is kept.
+        both = self.NAMES | {"cave", "cafe", "axe", "ax", "wolf"}
+        found, _ = validate(json.dumps({"facts": [
+            {"kind": "quest-part", "name": "caves"}, {"kind": "quest-part", "name": "axes"},
+            {"kind": "key-holder", "name": "wolves"}]}),
+            {"text": "Beyond the Caves the axes of the Wolves wait.", "source_key": "book:y"},
+            both, "llm/medium/p1")
+        self.assertEqual([f.value for f in found], ["Cave", "axe", "Wolf"])
 
     def test_the_store_keeps_deterministic_facts_over_hypotheses(self):
         from . import facts as fact_parsers
         from . import memory as memory_module
         tag = "llm/medium/p1"
+        from .interpreter import validate
         reading = self.reading()
-        # A hypothesis first, then the same fact from a parser: the parser's
-        # source, detail and confidence win.
-        self.store.record_interpretation("Sera", reading, tag, [fact_parsers.Fact(
-            "key-name", "door:/m:2,2", "brass key", 0.5, tag, "a guess").row(at=1)])
-        other = self.reading("Plain words.", kind="book", key="book:plain")
-        self.store.record_fact("Sera", {**fact_parsers.Fact(
-            "key-name", "door:/m:2,2", "brass key", 0.3, "key-name/1", "You need brass key."
-        ).row(at=2), "observation_id": other})
-        row, = self.store.facts("Sera")
-        self.assertEqual((row["parser"], row["confidence"], row["observation_id"], row["detail"]),
-                         ("key-name/1", 0.3, other, "You need brass key."))
+        door = "You need Brass Key to pass."
+        names = self.NAMES
+
+        def guessed(subject, text, name):
+            return validate(json.dumps({"facts": [{"kind": "key-name", "name": name}]}),
+                            {"text": text, "source_key": subject}, names, tag)[0]
+        # The interpreter stores the text's own spelling, as the parser does:
+        # matched casefolded, one row either way round.
+        hypothesis, = guessed("door:/m:2,2", door, "brass key")
+        self.assertEqual(hypothesis.value, "Brass Key")
+        # A hypothesis first, then the same fact from the parser: the
+        # parser's source, detail and confidence win.
+        self.store.record_interpretation("Sera", reading, tag, [
+            {**hypothesis.row(at=1), "detail": "a guess"}])
+        other = self.reading(door, kind="door", key="door:/m:2,2")
+        row, = self.store.facts("Sera", include_hypotheses=True)
+        parsed, = fact_parsers.parse({"source_kind": "door", "source_key": "door:/m:2,2",
+                                      "text": door}, names)
+        self.assertEqual((row["parser"], row["confidence"], row["observation_id"], row["detail"],
+                          row["value"]),
+                         ("key-name/1", parsed.confidence, other, door, "Brass Key"))
+        # The parser's fact first (the reviewer's case), then the hypothesis:
+        # still one fact and no hypothesis.
+        later = self.reading("You need Brass Key to enter.", kind="door", key="door:/m:3,3")
+        hypothesis, = guessed("door:/m:3,3", "You need Brass Key to enter.", "BRASS KEY")
+        self.store.record_interpretation("Sera", later, tag, [hypothesis.row(at=5)])
+        self.assertEqual(self.store.fact_counts("Sera"), {"key-name": 2})
+        self.assertEqual(self.store.fact_counts("Sera", hypotheses=True), {})
         # A hypothesis racing a parser's write (its existence check saw no
         # row) still never touches the parser's fact.
         sure = fact_parsers.Fact("key-holder", "door:/m:2,2", "kobold", 0.8, "key-holder/1")
@@ -59958,22 +60001,24 @@ class InterpreterTests(unittest.TestCase):
                     return Mock(fetchone=lambda: None)
                 return cursor
         with self.store._connect() as db:
-            self.store._upsert_fact(Blind(db), "sera", fact_parsers.Fact(
+            raced = self.store._upsert_fact(Blind(db), "sera", fact_parsers.Fact(
                 "key-holder", "door:/m:2,2", "kobold", 0.5, tag, "guess").row(at=9))
+        # It changed nothing, so it is not new.
+        self.assertFalse(raced[1])
         held, = self.store.facts("Sera", kind="key-holder")
         self.assertEqual((held["parser"], held["confidence"], held["updated_at"], held["detail"]),
                          ("key-holder/1", 0.8, 3.0, ""))
         # Counts keep them apart, and a flood of hypotheses is evicted
         # before any deterministic candidate.
-        self.assertEqual(self.store.fact_counts("Sera"), {"key-name": 1, "key-holder": 1})
+        self.assertEqual(self.store.fact_counts("Sera"), {"key-name": 2, "key-holder": 1})
         self.assertEqual(self.store.fact_counts("Sera", hypotheses=True), {})
         with patch.object(memory_module, "FACT_ROW_LIMIT", 5), \
                 patch.object(memory_module, "FACT_PRUNE_EVERY", 1):
             for index in range(10):
                 self.store.record_fact("Sera", fact_parsers.Fact(
                     "quest-part", f"book:{index}", "kobold", 0.5, tag).row(at=100 + index))
-        self.assertEqual(self.store.fact_counts("Sera"), {"key-name": 1, "key-holder": 1})
-        self.assertEqual(self.store.fact_counts("Sera", hypotheses=True), {"quest-part": 3})
+        self.assertEqual(self.store.fact_counts("Sera"), {"key-name": 2, "key-holder": 1})
+        self.assertEqual(self.store.fact_counts("Sera", hypotheses=True), {"quest-part": 2})
 
 
 if __name__ == "__main__":

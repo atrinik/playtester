@@ -823,13 +823,14 @@ class BotMemory:
             """SELECT id, parser FROM facts WHERE server = ? AND account = ? AND character = ?
                  AND kind = ? AND subject = ? AND value = ?""", key).fetchone()
         confidence, status = float(row["confidence"]), str(row["status"])
+        created = existing is None
         if str(row["parser"]).startswith(HYPOTHESIS_PREFIX):
             # A hypothesis (interpreter.py) is capped, never confirmed, and
             # never relabels a fact a deterministic parser stated.
             if existing is not None and not str(existing[1]).startswith(HYPOTHESIS_PREFIX):
                 return int(existing[0]), False
             confidence, status = min(confidence, HYPOTHESIS_CONFIDENCE), "candidate"
-        db.execute(
+        written = db.execute(
             """INSERT INTO facts
                    (server, account, character, kind, subject, value, confidence,
                     status, observation_id, parser, detail, inputs, created_at,
@@ -881,11 +882,14 @@ class BotMemory:
         (row_id,) = db.execute(
             """SELECT id FROM facts WHERE server = ? AND account = ? AND character = ?
                  AND kind = ? AND subject = ? AND value = ?""", key).fetchone()
-        if existing is None:
+        # A hypothesis that raced a parser's write and met the guard changed
+        # nothing: it is not new.
+        created = created and written.rowcount > 0
+        if created:
             self._fact_inserts += 1
             if self._fact_inserts % FACT_PRUNE_EVERY == 0:
                 self._prune_facts(db, folded)
-        return int(row_id), existing is None
+        return int(row_id), created
 
     def _prune_facts(self, db: sqlite3.Connection, character: str) -> None:
         """Evict the least recently updated facts over the cap: hypotheses

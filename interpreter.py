@@ -312,19 +312,25 @@ def singulars(name: str) -> list[str]:
     forms = [name]
     if last in IRREGULAR_PLURALS:
         forms.append(prefix + IRREGULAR_PLURALS[last])
+    # The plainest first ("caves" is a cave before a cafe, "axes" an axe
+    # before an ax); the caller takes the first form she knows.
+    if last.endswith("s") and len(last) > 1:
+        forms.append(prefix + last[:-1])
+    if last.endswith("es") and len(last) > 2:
+        forms.append(prefix + last[:-2])
     if last.endswith("ies") and len(last) > 3:
         forms.append(prefix + last[:-3] + "y")
     if last.endswith("ves") and len(last) > 3:
         forms += [prefix + last[:-3] + "f", prefix + last[:-3] + "fe"]
-    if last.endswith("es") and len(last) > 2:
-        forms.append(prefix + last[:-2])
-    if last.endswith("s") and len(last) > 1:
-        forms.append(prefix + last[:-1])
     return forms
 
 
+def _plain(text: str) -> str:
+    return " ".join(normalize(MARKUP.sub("", text)).split())
+
+
 def _folded(text: str) -> str:
-    return " ".join(normalize(MARKUP.sub("", text)).casefold().split())
+    return _plain(text).casefold()
 
 
 def validate(answer: str, observation: dict[str, Any], names: Collection[str] | None,
@@ -339,13 +345,14 @@ def validate(answer: str, observation: dict[str, Any], names: Collection[str] | 
     items = data.get("facts") if isinstance(data, dict) else None
     if not isinstance(items, list):
         return [], 1
-    text = _folded(str(observation.get("text") or ""))
+    plain = _plain(str(observation.get("text") or ""))
+    text = plain.casefold()
     subject = str(observation.get("source_key") or "")
     kept: list[fact_parsers.Fact] = []
     seen: set[tuple[str, str, str]] = set()
     discarded = 0
     for item in items[:FACTS_PER_READING * 2]:
-        fact = _fact(item, text, subject, names, tag)
+        fact = _fact(item, text, plain, subject, names, tag)
         if fact is None or len(kept) >= FACTS_PER_READING:
             discarded += 1
             continue
@@ -356,8 +363,23 @@ def validate(answer: str, observation: dict[str, Any], names: Collection[str] | 
     return kept, discarded
 
 
-def _fact(item: Any, text: str, subject: str, names: Collection[str] | None,
-          tag: str) -> fact_parsers.Fact | None:
+def _spelling(plain: str, text: str, start: int, found: str, known: str) -> str:
+    """The text's own spelling of ``known``, the name (or the singular of
+    the plural) ``found`` at ``start`` of the casefolded ``text``: the
+    deterministic parsers store names as the text writes them, and facts
+    deduplicate on the exact value. ``known`` itself when casefolding
+    changed the text's length."""
+    if len(plain) != len(text):
+        return known
+    shown = plain[start:start + len(found)]
+    common = 0
+    while common < min(len(found), len(known)) and found[common] == known[common]:
+        common += 1
+    return shown[:common] + known[common:]
+
+
+def _fact(item: Any, text: str, plain: str, subject: str,
+          names: Collection[str] | None, tag: str) -> fact_parsers.Fact | None:
     if not isinstance(item, dict) or not names or not subject:
         return None
     kind, name = item.get("kind"), item.get("name")
@@ -368,12 +390,14 @@ def _fact(item: Any, text: str, subject: str, names: Collection[str] | None,
     if not folded or len(folded) > fact_parsers.VALUE_LIMIT:
         return None
     # Named in the text, and something she knows: never an invented name.
-    if not re.search(rf"(?<!\w){re.escape(folded)}(?!\w)", text):
+    match = re.search(rf"(?<!\w){re.escape(folded)}(?!\w)", text)
+    if match is None:
         return None
     # A plural ("trolls are weak to fire", "wolves") names its singular.
     known = next((form for form in singulars(folded) if form in names), None)
     if known is None or known in GENERIC_NAMES or folded in GENERIC_NAMES:
         return None
+    spelled = _spelling(plain, text, match.start(), folded, known)
     folded = known
     quote = item.get("quote")
     detail = ""
@@ -394,7 +418,9 @@ def _fact(item: Any, text: str, subject: str, names: Collection[str] | None,
         if attack is None:
             return None
         return fact_parsers.Fact(kind, folded, attack, confidence, tag, detail)
-    return fact_parsers.Fact(kind, subject, folded, confidence, tag, detail)
+    # Matched casefolded, stored as the text spells it (as key-name and
+    # key-holder are), so the same fact from a parser is one row.
+    return fact_parsers.Fact(kind, subject, spelled, confidence, tag, detail)
 
 
 class LocalInterpreter:
@@ -599,6 +625,10 @@ class LocalInterpreter:
             self._refusals[key] = refusals
             raise RetryableError(reason)
         self._error(f"{reason}: reading skipped", backoff=False)
+        # The next skip needs a fresh real answer first: a later change of
+        # the endpoint (a refused field, every answer cut) never burns her
+        # readings one by one.
+        self._endpoint_ok = False
         return [], 1, False
 
     def _error(self, message: str, *, backoff: bool = True) -> None:
