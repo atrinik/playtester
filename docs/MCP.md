@@ -209,8 +209,10 @@ ssh -T USER@PLAYTESTER_HOST sudo -n -u playtester \
 the service's `ATRINIK_BOT_RUNTIME_STATE` and uses the default socket,
 `/var/lib/atrinik-playtester/controls.sock`. That is correct only while
 the service's runtime state lives in `/var/lib/atrinik-playtester`. If it
-lives elsewhere, pass `--socket` with `controls.sock` in that directory,
-or `--runtime-state` with the service's value, before `mcp`. An example Claude Code `.mcp.json` entry,
+lives elsewhere, add `--socket PATH` after `mcp` (with `controls.sock` in
+that directory), or `--runtime-state VALUE` with the service's value before
+`mcp`. The socket's peer checks use `SO_PEERCRED`, so it works on Linux
+only; elsewhere every connection is refused. An example Claude Code `.mcp.json` entry,
 with the host as a placeholder:
 
 ```json

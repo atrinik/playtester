@@ -144,7 +144,8 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 
 def peer_uid(sock: socket.socket) -> int | None:
     """The uid of the process at the other end of a Unix socket
-    (SO_PEERCRED), or None where the platform cannot say."""
+    (SO_PEERCRED, Linux), or None where the platform cannot say. Both
+    ends treat None as a refusal: the controls socket is Linux-only."""
     option = getattr(socket, "SO_PEERCRED", None)
     if option is None:
         return None
