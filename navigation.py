@@ -12238,15 +12238,28 @@ def routed_farm_choice(
     ``settled``) the rules keep it, and the choice she would make without
     it is asked ahead (prefetch). An owner's pick holds while she farms
     that circuit, after a one-shot override is used up, until she leaves
-    it (``farm_choice_pick``)."""
+    it or the override's expiry passes, whichever comes first
+    (``farm_choice_pick``); then her rules' choice applies again."""
     from . import choices as model_choices
+    broker = model_choices.broker(client)
     sticky = getattr(client, "farm_choice_pick", None)
-    if isinstance(sticky, tuple) and len(sticky) == 3 and sticky[0] == "owner":
-        held = sticky[2]
-        if current_legs is not None and tuple(held[1]) == tuple(current_legs):
+    if isinstance(sticky, tuple) and len(sticky) == 4 and sticky[0] == "owner":
+        _, held_key, held, expires_at = sticky
+        if (current_legs is not None and tuple(held[1]) == tuple(current_legs) and
+                (expires_at is None or broker.clock() < expires_at)):
+            # The spot as the current ranking rates it, the held copy if
+            # it has dropped out.
+            analyzer = getattr(client, "farm_analyzer", None)
+            spot = next((spot for spot in (analyzer.ranking(held[0])
+                                           if analyzer is not None else ())
+                         if farm_spot_key(held[0], spot) == held_key), None)
+            if spot is not None:
+                held = (held[0], held[1], spot)
+                client.farm_choice_pick = ("owner", held_key, held, expires_at)
             return held
         client.farm_choice_pick = None
-    broker = model_choices.broker(client)
+    elif isinstance(sticky, tuple) and sticky and sticky[0] == "owner":
+        client.farm_choice_pick = None
     owner = broker.has_overrides("farm", "next")
     if not broker.active and not owner:
         return choice
@@ -12288,7 +12301,7 @@ def routed_farm_choice(
     if decision is None or decision.pick == rules_key or decision.pick not in entries:
         return choice
     picked = entries[decision.pick]
-    client.farm_choice_pick = (("owner", decision.pick, picked)
+    client.farm_choice_pick = (("owner", decision.pick, picked, decision.expires_at)
                                if decision.source == "owner" else (ids, decision.pick))
     broker.done(decision, f"farming {picked[2].get('name', '?')}")
     return picked

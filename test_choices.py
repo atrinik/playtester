@@ -490,6 +490,21 @@ class OwnerOverrideTests(ChoiceTestCase):
         self.now += 31
         choices.apply_threshold_overrides([], store, self.now, changed)
         self.assertEqual((gone.flee_below, gone.owner_base, len(changed)), (0.55, None, 0))
+        # Per line: an ended flee override restores flee out of the tree
+        # while a live heal override keeps its own line.
+        store.add(choices.OwnerOverride("threshold", lift="heal_below", value=0.2,
+                                        expires_at=self.now + 60))
+        flee = store.add(choices.OwnerOverride("threshold", lift="flee_below", value=0.1,
+                                               expires_at=self.now + 30))
+        choices.apply_threshold_overrides([gone], store, self.now, changed)
+        self.assertEqual((gone.heal_below, gone.flee_below), (0.2, 0.1))
+        store.remove(flee.id)
+        choices.apply_threshold_overrides([], store, self.now, changed)
+        self.assertEqual((gone.heal_below, gone.flee_below), (0.2, 0.55))
+        self.now += 61
+        choices.apply_threshold_overrides([], store, self.now, changed)
+        self.assertEqual((gone.heal_below, gone.flee_below, gone.owner_base),
+                         (SafetyPolicy().heal_below, 0.55, None))
         # A value out of range is clamped.
         store.add(choices.OwnerOverride("threshold", lift="heal_below", value=5.0))
         choices.apply_threshold_overrides([policy], store, self.now)
@@ -779,6 +794,13 @@ class RoutedChoiceTests(ChoiceTestCase):
         self.assertIs(routed_farm_choice(owner, None, spots[0], list(spots),
                                          current_legs=spots[0][1], settled=True), spots[0])
         self.assertIsNone(owner.farm_choice_pick)
+        # A one-shot still holds only until its expiry.
+        store.add(choices.OwnerOverride("farm", scope="next", pick="xp:/b", once=True,
+                                        expires_at=self.now + 60))
+        self.assertIs(routed_farm_choice(owner, None, spots[0], list(spots)), spots[1])
+        self.now += 61
+        self.assertIs(routed_farm_choice(owner, None, spots[0], list(spots),
+                                         current_legs=spots[1][1], settled=True), spots[0])
         # Build: warned and held builds are bound; the operator's choice is
         # never routed.
         choice = builds.Choice("melee")

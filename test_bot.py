@@ -27014,25 +27014,53 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(offered()[1], [])
         client.state.remove_item(504)
         # The owner's one-shot pick of the risky spot her rules refuse is
-        # taken, and holds while she farms it after the one-shot is used.
+        # taken, and holds while she farms it after the one-shot is used,
+        # until she leaves or the override's expiry passes.
         store = choices.OverrideStore()
-        client.choices = choices.ChoiceBroker(overrides=store)
-        store.add(choices.OwnerOverride("farm", scope="next", once=True,
-                                        pick=farm_spot_key("xp", risky),
-                                        expires_at=time.time() + 600))
-        choice, alternatives = None, []
-        choice = analyzer_farm_choice(client, graph, search=False, alternatives=alternatives)
-        picked = routed_farm_choice(client, graph, choice, alternatives)
-        self.assertEqual(picked[2]["name"], "Risky")
-        self.assertEqual(store.list(time.time()), [])
-        again = []
-        rules = analyzer_farm_choice(client, graph, search=False, alternatives=again)
-        self.assertEqual(routed_farm_choice(client, graph, rules, again,
-                                            current_legs=picked[1], settled=True)[2]["name"],
-                         "Risky")
-        self.assertNotEqual(routed_farm_choice(client, graph, rules, again,
-                                               current_legs=rules[1],
-                                               settled=True)[2]["name"], "Risky")
+        now = [time.time()]
+        client.choices = choices.ChoiceBroker(overrides=store, clock=lambda: now[0])
+
+        def pick_risky():
+            store.add(choices.OwnerOverride("farm", scope="next", once=True,
+                                            pick=farm_spot_key("xp", risky),
+                                            expires_at=now[0] + 600))
+            alternatives = []
+            choice = analyzer_farm_choice(client, graph, search=False,
+                                          alternatives=alternatives)
+            picked = routed_farm_choice(client, graph, choice, alternatives)
+            self.assertEqual(picked[2]["name"], "Risky")
+            self.assertEqual(store.list(now[0]), [])
+            return picked
+
+        def routed(legs):
+            again = []
+            rules = analyzer_farm_choice(client, graph, search=False, alternatives=again)
+            return rules, routed_farm_choice(client, graph, rules, again,
+                                             current_legs=legs, settled=True)
+        picked = pick_risky()
+        self.assertEqual(routed(picked[1])[1][2]["name"], "Risky")
+        # A re-rating of the held spot is seen...
+        rated = {**risky, "xp_hour": 995}
+        ranking = client.farm_analyzer.rankings["xp"]
+        ranking[ranking.index(risky)] = rated
+        self.assertIs(routed(picked[1])[1][2], rated)
+        # ...and a spot dropped from the ranking keeps its held copy.
+        ranking.remove(rated)
+        self.assertIs(routed(picked[1])[1][2], rated)
+        ranking.insert(1, risky)
+        # Leaving the circuit ends the hold.
+        rules, after = routed(analyzer_farm_choice(client, graph, search=False)[1])
+        self.assertIs(after, rules)
+        self.assertIsNone(client.farm_choice_pick)
+        # So does the expiry, while she is still there.
+        picked = pick_risky()
+        now[0] += 599
+        self.assertEqual(routed(picked[1])[1][2]["name"], "Risky")
+        now[0] += 2
+        rules, after = routed(picked[1])
+        self.assertIs(after, rules)
+        self.assertNotEqual(after[2]["name"], "Risky")
+        self.assertIsNone(client.farm_choice_pick)
 
     UC = "/shattered_islands/strakewood_island/underground_city/underground_city_"
     # Where Sera respawned after each live underground city death.

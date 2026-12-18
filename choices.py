@@ -169,6 +169,9 @@ class Decision:
     # The override is one-shot: used up when the call site applies this
     # decision (ChoiceBroker.done), never by a decision it did not change.
     once: bool = False
+    # When the override behind an owner's decision ends (None: no end); a
+    # call site that holds the pick (the farm) holds it no longer.
+    expires_at: float | None = None
 
     @property
     def changed(self) -> bool:
@@ -291,6 +294,17 @@ def apply_threshold_overrides(policies: Iterable[Any], overrides: OwnerOverrides
             _restore(policy)
         changed.clear()
         return
+    policies = list(policies)
+    current = {id(policy) for policy in policies}
+    for policy in changed.values():
+        # Out of the tree now: a line whose override ended gets her own
+        # value back; a live one waits for its own end.
+        base = getattr(policy, "owner_base", None)
+        if id(policy) in current or not isinstance(base, tuple):
+            continue
+        for index, name in enumerate(THRESHOLDS):
+            if live[name] is None:
+                setattr(policy, name, base[index])
     for policy in policies:
         base = getattr(policy, "owner_base", False)
         if base is not None and not isinstance(base, tuple):
@@ -650,7 +664,8 @@ class ChoiceBroker:
             if item.pick and item.pick in ids and item.live(now):
                 decision = Decision(request.kind, request.key, item.pick, request.rules_pick,
                                     "owner", _text(item.note, REASON_LIMIT) or "owner override",
-                                    "", None, True, item.id, once=item.once)
+                                    "", None, True, item.id, once=item.once,
+                                    expires_at=item.expires_at)
                 return self._settle(None, request, decision, mark=item.id)
         return None
 
