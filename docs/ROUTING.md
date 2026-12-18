@@ -618,7 +618,9 @@ starvations.
   `dialogue_edges`, `unlocks`). With learned costs on, her learned model
   is refreshed on the loop and frozen on the copy (its state reads as
   never stale), so `route_costs.learned_model` on the worker returns it
-  and never opens her memory database.
+  and never opens her memory database. The refresh on the loop never
+  reads her memory there either: a due re-read is a brief job on the
+  worker (P6, **Kit and recovery**; 2026-12-18).
 - **The worker never touches the loop's graph caches.** The map data never
   changes after `WorldGraph.build`, but searches fill and clear derived
   caches (`_component_cache`, `_route_open_cache`, `_aggro_pack_cache`,
@@ -850,6 +852,18 @@ starvations.
   voyage about to be taken (`_take_voyage`) and the exclusion wait's
   open-route checks; by then a farm tick or plan has mostly had the
   worker check her new inputs.
+- **Learned-cost reads off the loop (2026-12-18).** The same day, seven
+  more stalls over a second were SQLite reads of her learned rows on the
+  loop, each with a fresh connection: three of her learned model's
+  30-second re-read (`route_costs.learned_model`, from the farm shadow's
+  `request_farm`) and four of the dashboard's learned subjects
+  (`RouteRecorder.learned`, from `/api/state`). A due model re-read is
+  now a `brief` job on the worker and the loop keeps its model until it
+  collects the answer; only her first model is read on the loop. The
+  dashboard's subjects are read in a thread (`asyncio.to_thread`) that
+  `/api/state` awaits before it answers; one read runs at a time. Her
+  memory store is made on the loop, and each read opens its own
+  connection.
 
 Still on the loop, each measured offline from `world_7_79` and visible to
 the watchdog when it runs long: a care crossing's walk to her savebed
@@ -2655,7 +2669,9 @@ three tables. The planner is unchanged. Notes against the text above:
   a read-only **Learned routes** section: the 25 subjects with the highest
   provisional cost (4.4's weights and half-lives, without the kit rule or
   traversal recovery, which are P6's), their signals, the last event and
-  when the cost falls below half, re-read at most every 30 s. Metrics:
+  when the cost falls below half, re-read at most every 30 s, in a
+  thread (`DashboardState.refresh_route_learned`, which `/api/state`
+  awaits before it builds its answer), never on the event loop. Metrics:
   `route_events_total{signal}`, once per occurrence (a death with a map,
   an edge and a cell row counts one); the plan and learned-subject metrics of 4.8
   come with P6.
@@ -2711,7 +2727,12 @@ the live plans. Notes against the text above:
   predicate on the four fields a row keeps, and
   `CombatProfile.no_survivability_gain` now calls it. Each distinct kit
   text is parsed once per model. The model is re-read early after any
-  write that changed something, traversals and recoveries included. A safe pass is a
+  write that changed something, traversals and recoveries included. Only
+  her first model is read on the event loop: each re-read there is a
+  `brief` job on the planner worker (`route_costs._refresh_on_worker`,
+  one at a time, asked again after `MODEL_JOB_MAX_PENDING_SECONDS`), and
+  the loop keeps the model it has until a later call collects the answer.
+  A safe pass is a
   timed crossing with no damage or recall on that visit; it multiplies the
   map's and the edge's earlier recall, damage and blocked rows by 0.7, in
   a new `recovery` column of `route_events`. Deaths keep 1; cells never

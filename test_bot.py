@@ -42720,6 +42720,39 @@ class RouteLearnedRouteTests(unittest.IsolatedAsyncioTestCase):
     asyncTearDown = WebTests.asyncTearDown
     request = WebTests.request
 
+    async def test_the_dashboard_reads_learned_subjects_off_the_loop(self):
+        """Live on 2026-12-18 (v1.167.0) /api/state read her learned route
+        subjects from her memory on the event loop every 30 s: four
+        stalls over a second. They are read in a thread, and the panel
+        answers from what it read until they are due again."""
+        from .memory import BotMemory
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.client.config.character = "Sera"
+        self.client._memory_path = Path(directory) / "memory.sqlite3"
+        self.client.memory = None
+        self.client.state.player_name = "Sera"
+        self.client.load_character_memory("Sera")
+        now = time.time()
+        self.client._memory_store().record_route_events("Sera", events=[
+            {"at": now - 60, "subject": "map:/hall", "signal": "death", "magnitude": 1.0}],
+            now=now)
+        threads = []
+        events = BotMemory.route_events
+
+        def watched(store, *args, **kwargs):
+            threads.append(threading.get_ident())
+            return events(store, *args, **kwargs)
+
+        with patch.object(BotMemory, "route_events", watched):
+            for _ in range(2):
+                status, payload = await self.request("GET", "/api/state?include=route_learned")
+                self.assertEqual(status, 200, payload)
+                self.assertEqual([s["subject"] for s in
+                                  json.loads(payload)["route_learned"]["subjects"]],
+                                 ["map:/hall"])
+        self.assertEqual(len(threads), 1)
+        self.assertNotEqual(threads[0], threading.get_ident())
+
     async def test_the_dashboard_lists_learned_subjects_read_only(self):
         status, payload = await self.request("GET", "/api/state?include=route_learned")
         self.assertEqual(status, 200, payload)
@@ -48580,6 +48613,61 @@ class LearnedCostModelTests(unittest.TestCase):
     def view(self, *rows, kit=None):
         model = self.route_costs.RouteCostModel(rows=learned_rows(*rows, now=self.now))
         return model.view(self.now, kit)
+
+    def test_her_model_is_re_read_on_the_planner_worker(self):
+        """Live on 2026-12-18 (v1.167.0) her model's re-read every 30 s
+        (each a fresh SQLite connection) stalled the event loop three times
+        over a second, from the farm shadow's request_farm. Only her first
+        model is read on the loop; a re-read is a brief job on the planner
+        worker, one at a time, and the loop keeps the model it has until it
+        collects the answer."""
+        import concurrent.futures
+        from . import route_events
+        route_costs = self.route_costs
+        rows = learned_rows((60, "map:/a", "death", 1.0))
+        reads = []
+
+        class Store:
+            def route_cost_rows(self, character, *, since, timeout):
+                reads.append("rows")
+                return list(rows)
+
+            def route_traversal_rows(self, character, *, timeout):
+                reads.append("traversals")
+                return {}
+
+        store = Store()
+        client = types.SimpleNamespace(route_recorder=route_events.RouteRecorder(),
+                                       _memory_store=lambda: store)
+        client.route_recorder.character = "Sera"
+        jobs = []
+
+        def submit(fn, /, *args, priority=None, brief=False, **kwargs):
+            self.assertTrue(brief)
+            jobs.append((concurrent.futures.Future(), fn, args))
+            return jobs[-1][0]
+
+        monotonic = [1000.0]
+        clock = types.SimpleNamespace(monotonic=lambda: monotonic[0], time=time.time)
+        with patch("atrinik_bot.planner.submit", submit), \
+                patch.object(route_costs, "time", clock):
+            first = route_costs.learned_model(client)
+            self.assertEqual((len(first.rows), reads, jobs), (1, ["rows", "traversals"], []))
+            reads.clear()
+            rows.extend(learned_rows((30, "map:/b", "recall", 1.0)))
+            monotonic[0] += route_costs.MODEL_REFRESH_SECONDS + 1
+            # Due: asked of the worker, once, and nothing read here.
+            self.assertIs(route_costs.learned_model(client), first)
+            self.assertIs(route_costs.learned_model(client), first)
+            self.assertEqual((reads, len(jobs)), ([], 1))
+            future, fn, args = jobs[0]
+            future.set_running_or_notify_cancel()
+            future.set_result(fn(*args))
+            self.assertEqual(reads, ["rows", "traversals"])
+            model = route_costs.learned_model(client)
+            self.assertEqual((len(model.rows), model.version), (2, first.version + 1))
+            self.assertIs(route_costs.learned_model(client), model)
+            self.assertEqual((len(reads), len(jobs)), (2, 1))
 
     def test_each_signal_weighs_and_halves_as_4_4_says(self):
         hour = 3600.0
