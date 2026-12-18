@@ -895,6 +895,12 @@ The rules:
   `covered=`. Without SP for a cast, or with no cone that reaches any of
   them, the sword rules apply as before, checked before she holds, so a
   sword breakout is not turned off between swings.
+- **On a walk** (owner decision, 2026-12-18). Her walk to the farm uses
+  the pack cast, the hold between casts and the cornered breakout too,
+  where it would fight: [Packs on a walk](#packs-on-a-walk-cornered-and-outclassed-2026-11-24).
+  Off the farm map the cone's walls and the authored casters are those of
+  the map she stands on and the maps tiled to it (`walk_map_node`), as
+  well as the farm area's.
 
 Expected effect: a pack of two or three at one or two tiles takes about 37
 damage each per 13 SP cast instead of a retreat, so 75 to 110 damage a cast.
@@ -3311,14 +3317,53 @@ below it was never reached; 100 of the 102 attacks on her missed.
   square, same creatures within 4 tiles) sends neither its clear nor
   combat off again, unless combat was turned back on meanwhile; a retreat
   step in flight is waited for, as before.
+- **Firestorm before the split** (owner decision, 2026-12-18). Most of
+  her fights happen on walks, and a farm circuit's walk had only the
+  cone finisher: a pack on the way was split with combat off, and
+  cornered she swung the sword. Now, when the walk's farm is a fielded
+  cone caster's that can cast (`FarmTask.cone_caster_spell`), the walk's
+  defence (`_defend_while_navigating`, `_walk_cone_task`) fights a pack
+  as the farm does ([Firestorm pack tactics](#firestorm-pack-tactics-2026-12-06))
+  before it would split it. It does so when she is overwhelmed (two or
+  more within 4 tiles), with no hold-fire, no safety hold, no critical
+  escape and no heal or meal sent this tick, and with her health above the
+  farm's pack flee line (`pack_flee_line`) for the pack: the walk's fight
+  threats within `CONE_MAX_RANGE`, passers-by left out. Then the farm's
+  combat guard holds (`hold_caster_combat_off`), the last cone is judged
+  (`_settle_cone_effect`), and she casts at the pack (`pack_cast`, the
+  shot covering at least two of it, waking no bystander: only the pack
+  and her committed target are in the fight). Between casts she holds,
+  or takes one gaining retreat step of her own from one beside her
+  (`cone_pack_hold` with the walk's `_retreat_step`: the farm's retreat
+  knows only the farm map). A pack she cannot win (`cone_pack_hopeless`:
+  more than 4, an authored caster, an out-of-league kind, none she can
+  hurt, low SP) or with no such shot is split as before, recorded once
+  per pack and reason as `navigation-pack-split targets=... reason=...`.
+  The walk's ranged pack pull stays out of it. Not on a neutral farm.
+  Hold-fire keeps its meaning: on a transit map she still walks past a
+  pack that leaves her alone. She casts only where she would fight it:
+  cornered, an approach stand, seam contact, or the farm's own map.
+- **Cornered, the cone first.** A cornered fight (above) with attackers
+  beside her casts the cone at them first (`FarmTask.cone_stand`, recorded
+  `navigation-cornered-cast`; any bystander but a dangerous one), holding
+  between casts with combat off, at any health, as the farm's cornered
+  breakout does. Without SP and crystal charge, or with no cone that
+  reaches one of them, she fights with the sword as before, and the
+  combat guard stands aside (`_note_melee_fallback`).
+- **XP.** Kill XP is split by each skill's share of the damage
+  (`award_kill_exp`), so a walk's pack kills now feed Wizardry rather
+  than her weapon's skill (owner accepted, 2026-12-18). A melee build's
+  walk is unchanged.
 
 Accepted limits: the level gap reads authored levels only, not her
-equipment or theirs; a pack split that does find a gaining step still
-retreats with combat off, stepping again each time the pack closes in;
+equipment or theirs; a pack split (one she does not cast into) that
+does find a gaining step still retreats with combat off, stepping again each time the pack closes in;
 the farm map's own pack split (`farm-pack-split` in `FarmTask`) counts
 every active threat but its passers-by (its walk hands the farm the
 authored levels: `outclassed_ids`), with its cornered breakout
-unchanged.
+unchanged. A walk's cone fight casts at the walk's tick (the engine's
+cone wake is the farm tick's), and after it the walk's usual recovery
+hold waits for 80% SP.
 
 ## Passers-by on the way (owner decisions, 2026-12-11)
 
@@ -3787,8 +3832,9 @@ Open questions:
   threat detection still use authored radii.
 - No AoE pulls yet. Firestorm lifts the single-target Wizardry filter once
   she casts it, and a fielded cone caster casts at the packs that come at
-  her ([Firestorm pack tactics](#firestorm-pack-tactics-2026-12-06)), but
-  pulls still require a lone target.
+  her ([Firestorm pack tactics](#firestorm-pack-tactics-2026-12-06)), on
+  her walks too where they would fight, but pulls still require a lone
+  target.
 - No hiding of set-aside monsters from threat handling. A pull set-aside
   hides a monster from target choice only; it stays a threat and is released
   only when it expires or the monster arrives within 2 tiles of her.
