@@ -935,9 +935,18 @@ def finished(client: Any) -> None:
 def abandon(client: Any, reason: str) -> None:
     """A trial dropped before it ended (a Stop, a new task, the flag off):
     a lever pulled and not restored is recorded as lock-trial-unrestored."""
-    task = offers(client).task
+    state = offers(client)
+    task = state.task
+    if task is not None and task.status == TaskStatus.READY:
+        # Offered and never started: nothing was tried, so it may be
+        # offered again today.
+        state.task = None
+        state.cache = None
+        return
     if task is not None and task.status == TaskStatus.RUNNING and \
-            task.phase in ("watch", "restore") and task.site.exp == 0 and not task.restored:
+            task.phase in ("watch", "restore") and task.site.exp == 0 and \
+            not task.restored and not task.unrestored_logged:
+        task.unrestored_logged = True
         task._record(client, "lock-trial-unrestored", f"{task.site.subject}: {reason}")
         task.fail(reason)
     finished(client)
@@ -986,6 +995,7 @@ class LockTrialTask(BotTask):
         self.before: dict[str, Any] = {}
         self.effects: dict[str, Any] = {}
         self.restored = False
+        self.unrestored_logged = False
         self.budget: ProbeBudget | None = None
         self.retreat = False
         self.created_at = time.monotonic()
@@ -1358,17 +1368,21 @@ class LockTrialTask(BotTask):
         if not outcome:
             return False
         self.retreat = outcome in ("spawned", "damaged")
-        if self.retreat:
-            # Leave first; the records follow.
-            await self._retreat(client, new)
-        self._write(client, "apply" if self.site.kind != "door" else "bump", outcome,
-                    state="forbidden")
-        self._stop_day(client, f"{outcome} at {self.site.subject}")
-        self._record(client, "lock-trial-retreat" if self.retreat else "lock-trial-failed",
-                     f"{self.site.subject}: {outcome}")
-        if self.site.changes_world and self.site.exp == 0:
-            self._record(client, "lock-trial-unrestored",
-                         f"{self.site.subject}: not restored ({outcome})")
+        try:
+            if self.retreat:
+                # Leave first; the records follow, even when a send of the
+                # retreat fails (the connection lost, her death).
+                await self._retreat(client, new)
+        finally:
+            self._write(client, "apply" if self.site.kind != "door" else "bump", outcome,
+                        state="forbidden")
+            self._stop_day(client, f"{outcome} at {self.site.subject}")
+            self._record(client, "lock-trial-retreat" if self.retreat else "lock-trial-failed",
+                         f"{self.site.subject}: {outcome}")
+            if self.site.changes_world and self.site.exp == 0:
+                self.unrestored_logged = True
+                self._record(client, "lock-trial-unrestored",
+                             f"{self.site.subject}: not restored ({outcome})")
         self._end(client, f"{outcome}: retreat" if self.retreat else outcome, failed=True)
         return True
 

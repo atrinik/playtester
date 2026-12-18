@@ -667,6 +667,35 @@ class LockTrialClientTests(unittest.TestCase):
         self.assertEqual(str(task.status.value), "complete")
         self.assertNotEqual((self.lock(client, lever) or {}).get("state"), "toggled")
 
+    def test_a_retreat_send_that_fails_still_forbids_the_lever_and_stops_the_day(self):
+        from .tasks import BotTask, TaskEngine
+        lever = site(exp=0)
+        client = self.client([lever])
+        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        task = self.start(client, lever)
+        self.pull_to_watch(client, task)
+        engine = TaskEngine(client)
+        engine.task = task.engine_task = BotTask("host")
+        client.set_combat.side_effect = ConnectionError("gone")
+        self.hostile(client, 3, 0)
+        asyncio.run(engine._step())
+        self.assertEqual(self.lock(client, lever)["state"], "forbidden")
+        self.assertIn("spawned", lt.load_budget(self.memory(client), "Sera",
+                                                time.time()).stopped)
+        self.assertEqual(len(self.actions(client, "lock-trial-unrestored")), 1)
+        self.assertIsNone(lt.pending(client))
+
+    def test_a_stop_before_an_offered_trial_starts_leaves_it_for_later(self):
+        from .tasks import BotTask, TaskEngine
+        client = self.client([site()])
+        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.start(client, site())
+        engine = TaskEngine(client)
+        engine.task = BotTask("host")
+        engine.set_task(None)
+        self.assertIsNone(lt.pending(client))
+        self.assertIsNotNone(self.reoffer(client))
+
     def test_a_player_or_peaceful_npc_walking_up_is_not_a_spawn(self):
         lever = site(exp=30)
         client = self.client([lever])

@@ -2660,8 +2660,10 @@ default). Where the code differs from 4.4:
   would or would not, and nothing is sent. With it on, the first allowed
   one becomes a `LockTrialTask`, which the engine ticks instead of the
   trip or farm until it ends; a Stop or a new task drops it (a lever left
-  pulled is recorded as `lock-trial-unrestored`). An object whose trial
-  ended, however it ended, is not offered again that UTC day. Her stored
+  pulled is recorded as `lock-trial-unrestored`; one offered and not yet
+  started is only dropped). An object whose trial ended, however it
+  ended, is not offered again that UTC day. A failed retreat send still
+  leaves the object `forbidden` and the day stopped. Her stored
   budget, lock rows and (flag on only) facts for a map are read once in
   30 s, so offers add no database read to each step. The trip's
   own timers keep running meanwhile, so the supervised session should
