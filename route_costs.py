@@ -34,7 +34,10 @@ through that map) assumes it counts once. Cells are kept for P9.
 Nothing here touches play. The model is read from her memory database at
 most every MODEL_REFRESH_SECONDS (sooner after a write, never more often
 than MODEL_MIN_REFRESH_SECONDS), each read waiting at most
-route_events.WRITE_TIMEOUT; a failed read keeps the last model.
+route_events.WRITE_TIMEOUT; a failed read keeps the last model. Only her
+first model is read on the event loop: each re-read there is a brief job
+on the planner worker, and the loop keeps the model it has until the
+loop collects the answer (learned_model).
 """
 
 from __future__ import annotations
@@ -49,7 +52,7 @@ import weakref
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator
 
-from . import route_events
+from . import planner, route_events
 from .farm_analyzer import survivability_unchanged
 from .route_blocks import edge_subject, map_subject
 
@@ -101,6 +104,9 @@ MODEL_REFRESH_SECONDS = 30.0
 MODEL_MIN_REFRESH_SECONDS = 5.0
 # Rows the model reads at most (the per-signal caps sum to 11,000).
 MODEL_ROW_LIMIT = 20000
+# A re-read on the worker with no answer after this long (its worker was
+# replaced, planner.unstick) is asked again.
+MODEL_JOB_MAX_PENDING_SECONDS = 300.0
 # The dominant subjects a plan reports.
 WORST_SUBJECTS = 3
 
@@ -280,44 +286,129 @@ def learned_model(client: Any, *, now: float | None = None,
     """Her learned route model, re-read from memory at most every
     MODEL_REFRESH_SECONDS, sooner (but not within MODEL_MIN_REFRESH_SECONDS)
     after the recorder wrote. Never raises: a failed read keeps the last
-    model (an empty one before the first)."""
+    model (an empty one before the first).
+
+    Only her first model (and a ``refresh``) is read here and then on the
+    event loop. Live on 2026-12-18 (v1.167.0) the re-reads every 30 s,
+    each a fresh SQLite connection, stalled the loop three times over a
+    second (the farm shadow's request_farm). On the loop a re-read is a
+    brief job on the planner worker (_refresh_on_worker); the model she
+    has is returned until a later call collects the answer
+    (_collect_refresh). On the worker it reads there and then."""
     source = getattr(client, "route_cost_source", None)
     if source is not None and source is not client:
         # A planning proxy (town_safely_reachable) plans with her model.
         return learned_model(source, now=now, refresh=refresh)
     recorder = route_events.recorder(client)
     character = recorder.character if recorder is not None else ""
+    on_loop = not planner.on_worker()
     model = getattr(client, "_route_cost_model", None)
+    if on_loop:
+        model = _collect_refresh(client, model)
     monotonic = time.monotonic()
     written = recorder.changes if recorder is not None else 0
     state = getattr(client, "_route_cost_model_state", (None, -math.inf, -1))
-    if isinstance(model, RouteCostModel) and model.character == character and not refresh:
+    loaded = isinstance(model, RouteCostModel) and model.character == character
+    if loaded and not refresh:
         age = monotonic - state[1]
         if age < MODEL_MIN_REFRESH_SECONDS or (
                 age < MODEL_REFRESH_SECONDS and state[2] == written):
             return model
-    if not isinstance(model, RouteCostModel) or model.character != character:
+    if not loaded:
         model = RouteCostModel(character=character)
     if not character:
         _keep(client, model, monotonic, written)
         return model
     now = time.time() if now is None else now
+    if loaded and not refresh and on_loop:
+        _refresh_on_worker(client, model, now, monotonic, written)
+        return model
     try:
         store = client._memory_store()
-        rows = store.route_cost_rows(character, since=now - route_events.EVENT_MAX_AGE,
-                                     timeout=route_events.WRITE_TIMEOUT)
-        traversals = store.route_traversal_rows(character,
-                                                timeout=route_events.WRITE_TIMEOUT)
+        rows, traversals = _read_rows(store, character, now - route_events.EVENT_MAX_AGE)
     except (sqlite3.Error, OSError, AttributeError, TypeError, ValueError) as error:
         log.debug("learned route costs not readable now: %s", error)
         _keep(client, model, monotonic, written)
         return model
+    return _install(client, model, rows, traversals, now, monotonic, written)
+
+
+def _read_rows(store: Any, character: str, since: float) -> tuple[list, dict]:
+    """Her route-cost rows and traversals (learned_model). Each read opens
+    a connection of its own (BotMemory._connect), so the planner worker
+    reads them as safely as the loop."""
+    rows = store.route_cost_rows(character, since=since,
+                                 timeout=route_events.WRITE_TIMEOUT)
+    traversals = store.route_traversal_rows(character,
+                                            timeout=route_events.WRITE_TIMEOUT)
+    return rows, traversals
+
+
+def _install(client: Any, model: RouteCostModel, rows: list, traversals: dict,
+             now: float, monotonic: float, written: int) -> RouteCostModel:
+    """Keep the rows read at ``now`` as her model: a new version only when
+    they changed."""
     rows = rows[-MODEL_ROW_LIMIT:]
     if rows != model.rows or traversals != model.traversals:
         model = RouteCostModel(rows=rows, traversals=traversals, version=model.version + 1,
-                               loaded_at=now, character=character)
+                               loaded_at=now, character=model.character)
     _keep(client, model, monotonic, written)
     return model
+
+
+def _refresh_on_worker(client: Any, model: RouteCostModel, now: float,
+                       monotonic: float, written: int) -> None:
+    """Start her model's re-read on the planner worker (a brief job),
+    unless one is under way: one with no answer after
+    MODEL_JOB_MAX_PENDING_SECONDS is dropped and asked again. Her memory
+    store is made here, on the loop, never on the worker."""
+    job = getattr(client, "_route_cost_model_job", None)
+    if job is not None:
+        if (job[0] == model.character and not job[4].done() and
+                monotonic - job[2] < MODEL_JOB_MAX_PENDING_SECONDS):
+            return
+        job[4].cancel()
+    try:
+        store = client._memory_store()
+    except (sqlite3.Error, OSError, AttributeError, TypeError, ValueError) as error:
+        log.debug("learned route costs not readable now: %s", error)
+        _keep(client, model, monotonic, written)
+        return
+    future = planner.submit(_read_rows, store, model.character,
+                            now - route_events.EVENT_MAX_AGE, brief=True)
+    try:
+        client._route_cost_model_job = (model.character, now, monotonic, written, future)
+    except AttributeError:
+        future.cancel()
+
+
+def _collect_refresh(client: Any, model: Any) -> Any:
+    """``model``, or the model the worker's finished re-read makes of it
+    (_refresh_on_worker); kept as read when the re-read was asked for, so
+    a write since then is read again. A failed re-read keeps ``model`` and
+    waits as a failed read here does."""
+    job = getattr(client, "_route_cost_model_job", None)
+    if job is None or not job[4].done():
+        return model
+    try:
+        client._route_cost_model_job = None
+    except AttributeError:
+        pass
+    character, now, monotonic, written, future = job
+    if (future.cancelled() or not isinstance(model, RouteCostModel) or
+            model.character != character):
+        return model
+    try:
+        rows, traversals = future.result()
+    except (sqlite3.Error, OSError, AttributeError, TypeError, ValueError) as error:
+        log.debug("learned route costs not readable now: %s", error)
+        _keep(client, model, monotonic, written)
+        return model
+    except Exception:
+        log.exception("learned route costs re-read failed")
+        _keep(client, model, monotonic, written)
+        return model
+    return _install(client, model, rows, traversals, now, monotonic, written)
 
 
 def _keep(client: Any, model: RouteCostModel, monotonic: float, written: int) -> None:

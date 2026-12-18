@@ -513,6 +513,35 @@ class DashboardState:
         return {"subjects": [], **summary,
                 "weights": route_events.WEIGHTS, "half_lives": route_events.HALF_LIVES}
 
+    async def refresh_route_learned(self) -> None:
+        """Re-read her learned route subjects in a thread
+        (asyncio.to_thread) when they are due, so route_learned answers
+        from their cache. Live on 2026-12-18 (v1.167.0) the read on the
+        loop, every 30 s, stalled it four times over a second. One re-read
+        runs at a time; a second poll waits for it. Her memory store is
+        made here, on the loop."""
+        recorder = route_events.recorder(self.client)
+        if recorder is None or not recorder.learned_due():
+            return
+        task = getattr(self, "_route_learned_task", None)
+        if (task is None or task.done() or
+                task.get_loop() is not asyncio.get_running_loop()):
+            task = self._route_learned_task = asyncio.ensure_future(
+                self._read_route_learned(recorder))
+        await asyncio.shield(task)
+
+    async def _read_route_learned(self, recorder: route_events.RouteRecorder) -> None:
+        character = recorder.character
+        try:
+            store = self.client._memory_store()
+            read = await asyncio.to_thread(route_events.read_learned, store,
+                                           character, recorder.clock())
+        except Exception as error:
+            # Kept too: not asked again on every poll.
+            log.warning("learned route subjects not readable: %s", error)
+            read = {"error": "learned subjects unavailable"}
+        recorder.install_learned(character, read)
+
     def route_shadow(self) -> dict[str, Any]:
         """Shadow planning with learned costs, read-only (docs/ROUTING.md
         4.8, P6): the flag, comparisons per trip kind, the last
@@ -1381,6 +1410,9 @@ class WebControlServer:
             include = {
                 key for value in parse_qs(query).get("include", [])
                 for key in value.split(",") if key}
+            if not include or "route_learned" in include:
+                # Her memory is read in a thread, never on the loop.
+                await self.dashboard.refresh_route_learned()
             snapshot = self.dashboard.snapshot(include or None)
             if not include or "trends" in include:
                 # A day of buckets: built only for polls that ask for it.

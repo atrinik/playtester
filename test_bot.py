@@ -3893,6 +3893,69 @@ class ProtocolTests(unittest.TestCase):
             self.assertFalse(restored.lore_book_attempted(
                 restored.state.inventory[1]))
 
+    def test_lore_books_are_checked_in_one_pass_with_the_same_occurrences(self):
+        """Live on 2026-12-18 (v1.167.0) her lore-book check stalled the
+        event loop four times over a second (maintain_inventory): each
+        book's signature rescanned her inventory for Literacy, about
+        books x items squared per pass. A check now reads her inventory
+        once, and one pass gives every book's answer, the same occurrence
+        by occurrence as the check book by book always did."""
+        client = AtrinikClient(ClientConfig(host="zoey", account="account-a"))
+        client.state.player_tag = 7
+        names = ("Paper List of Creatures", "paper list of creatures", "Old Diary",
+                 "torn scroll", "Old diary")
+        items = [Item(100 + index, face=80 + index % 2,
+                      item_type=c.TYPE_BOOK if index % 7 else c.TYPE_SCROLL,
+                      name=names[index % len(names)])
+                 for index in range(120)]
+        items.insert(60, Item(1, item_type=c.TYPE_SKILL, name="Literacy",
+                              extra={"level": 3}))
+        for item in items:
+            client.state.place_item(item, client.state.player_tag)
+
+        def signature(literacy, item):
+            return json.dumps([literacy, item.face, item.item_type, item.name.casefold()],
+                              ensure_ascii=False, separators=(",", ":"))
+
+        def before(item):
+            # Main's check (#191's era), Literacy read once for speed.
+            inventory = client.state.inventory
+            literacy = next(int(skill.extra.get("level", 0) or 0) for skill in inventory
+                            if skill.item_type == c.TYPE_SKILL and
+                            skill.name.casefold() == "literacy")
+            wanted, occurrence = signature(literacy, item), 0
+            for candidate in inventory:
+                if signature(literacy, candidate) == wanted:
+                    occurrence += 1
+                if candidate is item or candidate.tag == item.tag:
+                    break
+            return client.state.lore_attempt_counts.get(wanted, 0) >= occurrence
+
+        books = [item for item in items if item.item_type == c.TYPE_BOOK]
+        reads = [0]
+        inventory = GameState.inventory
+
+        def counted(state):
+            reads[0] += 1
+            return inventory.fget(state)
+
+        with patch.object(GameState, "inventory", property(counted)):
+            client.lore_book_attempted(books[-1])
+            client.mark_lore_book_attempted(books[3])
+            self.assertEqual(reads[0], 2)
+            client.lore_books_attempted()
+            self.assertEqual(reads[0], 3)
+        for literacy, item, count in ((3, books[0], 4), (3, books[1], 9), (2, books[2], 5)):
+            client.state.lore_attempt_counts[signature(literacy, item)] = count
+        for mark in (books[50], books[51], books[90]):
+            client.mark_lore_book_attempted(mark)
+        expected = {id(book): before(book) for book in books}
+        self.assertIn(True, expected.values())
+        self.assertIn(False, expected.values())
+        self.assertEqual(client.lore_books_attempted(), expected)
+        self.assertEqual({id(book): client.lore_book_attempted(book) for book in books},
+                         expected)
+
     def test_savebed_location_persists_across_restarts(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "state.json")
@@ -42902,6 +42965,39 @@ class RouteLearnedRouteTests(unittest.IsolatedAsyncioTestCase):
     asyncTearDown = WebTests.asyncTearDown
     request = WebTests.request
 
+    async def test_the_dashboard_reads_learned_subjects_off_the_loop(self):
+        """Live on 2026-12-18 (v1.167.0) /api/state read her learned route
+        subjects from her memory on the event loop every 30 s: four
+        stalls over a second. They are read in a thread, and the panel
+        answers from what it read until they are due again."""
+        from .memory import BotMemory
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.client.config.character = "Sera"
+        self.client._memory_path = Path(directory) / "memory.sqlite3"
+        self.client.memory = None
+        self.client.state.player_name = "Sera"
+        self.client.load_character_memory("Sera")
+        now = time.time()
+        self.client._memory_store().record_route_events("Sera", events=[
+            {"at": now - 60, "subject": "map:/hall", "signal": "death", "magnitude": 1.0}],
+            now=now)
+        threads = []
+        events = BotMemory.route_events
+
+        def watched(store, *args, **kwargs):
+            threads.append(threading.get_ident())
+            return events(store, *args, **kwargs)
+
+        with patch.object(BotMemory, "route_events", watched):
+            for _ in range(2):
+                status, payload = await self.request("GET", "/api/state?include=route_learned")
+                self.assertEqual(status, 200, payload)
+                self.assertEqual([s["subject"] for s in
+                                  json.loads(payload)["route_learned"]["subjects"]],
+                                 ["map:/hall"])
+        self.assertEqual(len(threads), 1)
+        self.assertNotEqual(threads[0], threading.get_ident())
+
     async def test_the_dashboard_lists_learned_subjects_read_only(self):
         status, payload = await self.request("GET", "/api/state?include=route_learned")
         self.assertEqual(status, 200, payload)
@@ -48437,6 +48533,99 @@ class DialogueEdgeTests(unittest.IsolatedAsyncioTestCase):
             summary(self.client, self.graph)
             self.assertEqual(len(jobs), 3)
 
+    def test_her_reach_and_plans_check_new_inputs_on_the_planner_worker(self):
+        """Live on 2026-12-18 (v1.167.0, dialogue_edges on) she stalled 21
+        times in 18 hours, 1.0 to 2.4 s each, in ``_component_states``:
+        each time her inputs changed, the first route-death reach verdict
+        or plan to ask checked every voyage's route back on the loop. Now
+        her reach verdict stays undecided and a plan's inputs carry the
+        interim offer while the worker checks; the plan settles it on the
+        worker, and the worker checks once however many ask."""
+        import concurrent.futures
+        from . import navigation, planner
+        jobs = []
+
+        def submit(fn, /, *args, priority=None, brief=False, **kwargs):
+            self.assertTrue(brief)
+            jobs.append((concurrent.futures.Future(), fn, args))
+            return jobs[-1][0]
+
+        searched_on = []
+        reachable = WorldGraph.reachable_maps
+
+        def watched(graph, *args, **kwargs):
+            searched_on.append(getattr(graph, "_is_planner_view", False))
+            return reachable(graph, *args, **kwargs)
+
+        def reset():
+            navigation._reach_cache.clear()
+            navigation._reach_search_after[0] = 0.0
+            navigation._reach_job[0] = None
+
+        reset()
+        self.addCleanup(reset)
+        component = self.graph._component("/dock", (1, 1), allow_locked=frozenset())
+        origin = ("/dock", (1, 1), min(component), None)
+        offer = self.dialogue_edges.dialogue_offer
+        # Her first offer, checked and cached.
+        self.assertEqual(len(offer(self.client, self.graph).edges), 1)
+        with patch("atrinik_bot.planner.submit", submit), \
+                patch.object(WorldGraph, "reachable_maps", watched):
+            # New inputs (her savebed). A farm tick's reach verdict and a
+            # plan's inputs never check on the loop.
+            self.client.state.savebed_map = "/isle"
+            self.assertIsNone(navigation._reachable_from(
+                self.client, self.graph, origin, frozenset(), frozenset(), True))
+            inputs = navigation.plan_inputs(self.client, self.graph)
+            self.assertEqual(searched_on, [])
+            self.assertEqual(len(jobs), 1)
+            interim = inputs.offer
+            self.assertIsNotNone(interim.pending)
+            self.assertEqual((interim.edges, interim.voyage(self.graph.voyages[0].edge)),
+                             ((), None))
+            # A plan on the worker settles it there, on its own view.
+            proxy = planner.PlanningClient(self.client)
+            proxy.plan_inputs = inputs
+            with patch("atrinik_bot.planner.worker_generation", lambda: 1):
+                route = NavigateTask(self.graph, "/isle")._plan(proxy)
+            self.assertEqual(self.kinds(route), [("dialogue", "/isle")])
+            self.assertEqual(searched_on, [True])
+            # The worker's job reuses that answer, and the loop installs it.
+            future, fn, args = jobs[0]
+            future.set_running_or_notify_cancel()
+            future.set_result(fn(*args))
+            self.assertEqual(searched_on, [True])
+            settled = offer(self.client, self.graph, wait=False)
+            self.assertIsNone(settled.pending)
+            self.assertEqual(len(settled.edges), 1)
+            # Her inputs back as they were: still cached, nothing checked.
+            self.client.state.savebed_map = ""
+            self.assertEqual(len(offer(self.client, self.graph, wait=False).edges), 1)
+            self.assertEqual((searched_on, len(jobs)), ([True], 1))
+
+    def test_a_fresh_worker_never_waits_for_an_abandoned_route_back_check(self):
+        """A worker abandoned mid-check (planner.unstick) holds its lock for
+        ever: a plan on its successor checks for itself."""
+        voyages, status, candidates, closed, savebed, access = \
+            self.dialogue_edges._candidates(self.client, self.graph)
+        check = self.dialogue_edges.RouteBackCheck(
+            self.graph, candidates, closed, savebed, access)
+        held = threading.Lock()
+        held.acquire()
+        self.addCleanup(held.release)
+        check._locks[1] = held
+        answers = []
+
+        def plan():
+            with patch("atrinik_bot.planner.worker_generation", lambda: 2):
+                answers.append(check.run()[0])
+
+        thread = threading.Thread(target=plan, daemon=True)
+        thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(answers[0].edges), 1)
+
     def test_savebed_and_unmet_voyages_are_never_offered(self):
         for graph, expected in (
                 (voyage_graph(savebed=True), "never: moves her savebed"),
@@ -48692,6 +48881,61 @@ class LearnedCostModelTests(unittest.TestCase):
     def view(self, *rows, kit=None):
         model = self.route_costs.RouteCostModel(rows=learned_rows(*rows, now=self.now))
         return model.view(self.now, kit)
+
+    def test_her_model_is_re_read_on_the_planner_worker(self):
+        """Live on 2026-12-18 (v1.167.0) her model's re-read every 30 s
+        (each a fresh SQLite connection) stalled the event loop three times
+        over a second, from the farm shadow's request_farm. Only her first
+        model is read on the loop; a re-read is a brief job on the planner
+        worker, one at a time, and the loop keeps the model it has until it
+        collects the answer."""
+        import concurrent.futures
+        from . import route_events
+        route_costs = self.route_costs
+        rows = learned_rows((60, "map:/a", "death", 1.0))
+        reads = []
+
+        class Store:
+            def route_cost_rows(self, character, *, since, timeout):
+                reads.append("rows")
+                return list(rows)
+
+            def route_traversal_rows(self, character, *, timeout):
+                reads.append("traversals")
+                return {}
+
+        store = Store()
+        client = types.SimpleNamespace(route_recorder=route_events.RouteRecorder(),
+                                       _memory_store=lambda: store)
+        client.route_recorder.character = "Sera"
+        jobs = []
+
+        def submit(fn, /, *args, priority=None, brief=False, **kwargs):
+            self.assertTrue(brief)
+            jobs.append((concurrent.futures.Future(), fn, args))
+            return jobs[-1][0]
+
+        monotonic = [1000.0]
+        clock = types.SimpleNamespace(monotonic=lambda: monotonic[0], time=time.time)
+        with patch("atrinik_bot.planner.submit", submit), \
+                patch.object(route_costs, "time", clock):
+            first = route_costs.learned_model(client)
+            self.assertEqual((len(first.rows), reads, jobs), (1, ["rows", "traversals"], []))
+            reads.clear()
+            rows.extend(learned_rows((30, "map:/b", "recall", 1.0)))
+            monotonic[0] += route_costs.MODEL_REFRESH_SECONDS + 1
+            # Due: asked of the worker, once, and nothing read here.
+            self.assertIs(route_costs.learned_model(client), first)
+            self.assertIs(route_costs.learned_model(client), first)
+            self.assertEqual((reads, len(jobs)), ([], 1))
+            future, fn, args = jobs[0]
+            future.set_running_or_notify_cancel()
+            future.set_result(fn(*args))
+            self.assertEqual(reads, ["rows", "traversals"])
+            model = route_costs.learned_model(client)
+            self.assertEqual((len(model.rows), model.version), (2, first.version + 1))
+            self.assertIs(route_costs.learned_model(client), model)
+            self.assertEqual((len(reads), len(jobs)), (2, 1))
 
     def test_each_signal_weighs_and_halves_as_4_4_says(self):
         hour = 3600.0

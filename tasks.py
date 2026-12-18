@@ -449,6 +449,19 @@ WAND_CHARGES_MESSAGE = re.compile(r"^It has (\d{1,9}) charges? left", re.I)
 WAND_EMPTY_MESSAGE = re.compile(r"^The (.+) says poof\.", re.I)
 
 
+def _lore_attempted(client: Any) -> Callable[[Item], bool]:
+    """Whether a book was tried at her Literacy level now: every book's
+    answer read in one pass (AtrinikClient.lore_books_attempted), else the
+    client's check book by book, else never."""
+    single = getattr(client, "lore_book_attempted", None)
+    books = getattr(client, "lore_books_attempted", None)
+    if books is None:
+        return single if single is not None else (lambda item: False)
+    attempted = books()
+    return lambda item: (attempted[id(item)] if id(item) in attempted else
+                         single is not None and single(item))
+
+
 def aimed_projectile_spell(spell: Item | None) -> bool:
     """Whether a spell flies straight at the selected target when cast."""
     return bool(
@@ -8296,15 +8309,19 @@ class FarmTask(BotTask):
             if self.inventory_policy.caster_stats else None)
         self.inventory_policy.gear_style = self.gear_style_override or gear_style(
             self.combat_skill, self.inventory_policy.caster_stats)
+        # Whether each book was tried at her Literacy level now, read for
+        # every book at once on the first one that passes the flag checks
+        # (AtrinikClient.lore_books_attempted).
+        lore_attempted: Callable[[Item], bool] | None = None
         for item in client.state.inventory:
-            lore_attempted = getattr(client, "lore_book_attempted", None)
-            if (item.item_type == c.TYPE_BOOK and
-                    item.tag not in self._lore_book_attempts and
-                    not item.flags & c.ITEM_NO_SKILL_IDENT and
-                    not (lore_attempted is not None and
-                         lore_attempted(item)) and
-                    not item.flags & (c.ITEM_UNPAID | c.ITEM_CURSED |
-                                      c.ITEM_DAMNED)):
+            unread = (item.item_type == c.TYPE_BOOK and
+                      item.tag not in self._lore_book_attempts and
+                      not item.flags & c.ITEM_NO_SKILL_IDENT and
+                      not item.flags & (c.ITEM_UNPAID | c.ITEM_CURSED |
+                                        c.ITEM_DAMNED))
+            if unread and lore_attempted is None:
+                lore_attempted = _lore_attempted(client)
+            if unread and not lore_attempted(item):
                 # A readable book grants literacy XP only once. Applying an
                 # already-read or too-difficult book is harmless, while doing
                 # this before sale/storage makes otherwise discarded lore a
