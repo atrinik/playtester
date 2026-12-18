@@ -31791,7 +31791,8 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
 
     def hunt_circuit(self, **client_kwargs):
         """(client, circuit, carrier, verdict): she stands on Vlassa's map a
-        step from its spawn (the walk is done), at the point where the
+        step from its spawn (a hunt the circuit builds still walks to its
+        pull square there), at the point where the
         circuit starts optional trips; ``verdict`` stands in for
         key_hunt_verdict, always answering Vlassa."""
         client, trees = self.client(level=60, **client_kwargs)
@@ -31854,6 +31855,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             hunt = circuit._key_hunt
             self.assertIsInstance(hunt, KeyHuntTask)
             hunt._started_at -= KeyHuntTask.MAX_SECONDS + 1
+            hunt._arrived_at -= KeyHuntTask.MAX_SECONDS + 1
             asyncio.run(circuit.tick(client))
             self.assertIsNone(circuit._key_hunt)
             self.assertEqual(hunt.status, TaskStatus.FAILED)
@@ -31990,6 +31992,100 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertFalse(nav.allow_ranged_hazard_fallback)
         self.assertNotIn("key-hunt-threat-fallback", self.actions(client))
 
+    def test_a_key_hunt_walks_to_the_carriers_pull_square(self):
+        # Live on 2026-12-18 the hunt's walk ended at the west edge of
+        # Vlassa's map, and her patrol found no step to Vlassa's corner
+        # that kept out of the other residents' pull range.
+        client, circuit, carrier, _ = self.hunt_circuit()
+        # Analyzer-driven, as live: one pull square per resident.
+        circuit._analyzer_safety = True
+        hunt = circuit._farm_trip(carrier.map_path, "Vlassa",
+                                  hunt=(carrier, "underground_city_key1"))
+        square = hunt.task.pull_squares.get((carrier.x, carrier.y))
+        self.assertIsNotNone(square)
+        self.assertIn(square, hunt.task.patrol)
+        self.assertEqual((hunt.navigation.destination,
+                          hunt.navigation.destination_xy,
+                          hunt.navigation.tolerance),
+                         (carrier.map_path, square, 0))
+        # A carrier with no clear square (an unpulled cluster), or one in a
+        # storm group (a square the farm takes only when it can pay for
+        # the group), is left to the farm: the walk ends on its map.
+        from . import navigation
+        real = navigation.farm_spawn_plan
+
+        def no_pull_squares(*args, **kwargs):
+            plan = real(*args, **kwargs)
+            plan.pull_squares.clear()
+            return plan
+
+        def storm_square(*args, **kwargs):
+            plan = real(*args, **kwargs)
+            plan.storm_groups[plan.pull_squares[(carrier.x, carrier.y)]] = ()
+            return plan
+
+        for label, plan in (("unpulled", no_pull_squares), ("storm", storm_square)):
+            with patch.object(navigation, "farm_spawn_plan", plan):
+                hunt = circuit._farm_trip(carrier.map_path, "Vlassa",
+                                          hunt=(carrier, "underground_city_key1"))
+            self.assertEqual((hunt.navigation.destination_xy,
+                              hunt.navigation.tolerance), (None, 0), label)
+        # A farm trip still walks to its map alone.
+        trip = circuit._farm_trip(carrier.map_path, "Vlassa")
+        self.assertIsNone(trip.navigation.destination_xy)
+
+    def test_a_key_hunt_counts_its_cap_from_arrival_on_the_carriers_map(self):
+        # Live, a careful-clear walk to Vlassa took 11.5 of the hunt's 15
+        # minutes, when the cap counted from its start.
+        from .navigation import KeyHuntTask
+
+        class Walking(BotTask):
+            async def tick(self, client):
+                pass
+
+        client, circuit, carrier, _ = self.hunt_circuit()
+        away = self.UC_4_0.replace("4_0", "3_0")
+        now = [1000.0]
+        hunt = KeyHuntTask(circuit.graph, carrier, "underground_city_key1",
+                           Walking("walking"), clock=lambda: now[0])
+
+        async def walk(client):
+            pass
+
+        hunt.navigation.tick = walk
+        self.place(client, (away, (12, 12)))
+        asyncio.run(hunt.tick(client))
+        self.assertIsNone(hunt._arrived_at)
+        # Twelve minutes of walk, then she arrives.
+        now[0] += 12 * 60
+        asyncio.run(hunt.tick(client))
+        self.assertEqual(hunt.status, TaskStatus.RUNNING)
+        self.place(client, (self.UC_4_0, (15, 5)))
+        asyncio.run(hunt.tick(client))
+        self.assertEqual(hunt._arrived_at, now[0])
+        # Fourteen minutes there: 26 in all, past the old 15-minute cap
+        # from the start, and she still waits.
+        now[0] += 14 * 60
+        asyncio.run(hunt.tick(client))
+        self.assertEqual(hunt.status, TaskStatus.RUNNING)
+        # Fifteen minutes from her arrival, not from the start, it ends.
+        now[0] += 2 * 60
+        asyncio.run(hunt.tick(client))
+        self.assertEqual((hunt.status, hunt.error),
+                         (TaskStatus.FAILED,
+                          "no key after 28 minutes (16 minutes on its map)"))
+        # A walk that never gets there ends at TOTAL_SECONDS.
+        hunt = KeyHuntTask(circuit.graph, carrier, "underground_city_key1",
+                           Walking("walking"), clock=lambda: now[0])
+        hunt.navigation.tick = walk
+        self.place(client, (away, (12, 12)))
+        asyncio.run(hunt.tick(client))
+        now[0] += KeyHuntTask.TOTAL_SECONDS + 1
+        asyncio.run(hunt.tick(client))
+        self.assertEqual((hunt.status, hunt.error),
+                         (TaskStatus.FAILED,
+                          "no key after 30 minutes (never on its map)"))
+
     def test_a_key_hunt_at_its_cap_finishes_a_fight_first(self):
         from .navigation import KeyHuntTask
 
@@ -32000,10 +32096,12 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                            busy=lambda client: fighting[0])
         asyncio.run(hunt.tick(client))
         hunt._started_at -= KeyHuntTask.MAX_SECONDS + 1
+        hunt._arrived_at -= KeyHuntTask.MAX_SECONDS + 1
         asyncio.run(hunt.tick(client))
         self.assertEqual(hunt.status, TaskStatus.RUNNING)
         # Past the finishing time, it ends fight or not.
         hunt._started_at -= KeyHuntTask.FINISH_SECONDS
+        hunt._arrived_at -= KeyHuntTask.FINISH_SECONDS
         asyncio.run(hunt.tick(client))
         self.assertEqual(hunt.status, TaskStatus.FAILED)
         # Out of the fight at the cap, it ends at once.
@@ -32012,6 +32110,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                            busy=lambda client: fighting[0])
         asyncio.run(hunt.tick(client))
         hunt._started_at -= KeyHuntTask.MAX_SECONDS + 1
+        hunt._arrived_at -= KeyHuntTask.MAX_SECONDS + 1
         fighting[0] = False
         asyncio.run(hunt.tick(client))
         self.assertEqual(hunt.status, TaskStatus.FAILED)
