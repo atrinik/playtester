@@ -837,22 +837,43 @@ class BotMemory:
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(server, account, character, kind, subject, value)
                DO UPDATE SET
-                   -- A deterministic parser's fact replaces a hypothesis's
-                   -- confidence; otherwise the higher one wins.
-                   confidence = CASE WHEN substr(parser, 1, 4) = 'llm/'
-                                     THEN excluded.confidence
-                                     ELSE max(confidence, excluded.confidence) END,
+                   -- Hypotheses (parser llm/...): a deterministic fact keeps
+                   -- its parser and confidence against one, and replaces
+                   -- one's confidence, source and detail; otherwise the
+                   -- higher confidence wins and the first source stays.
+                   confidence = CASE
+                       WHEN substr(parser, 1, 4) != 'llm/'
+                            AND substr(excluded.parser, 1, 4) = 'llm/' THEN confidence
+                       WHEN substr(parser, 1, 4) = 'llm/'
+                            AND substr(excluded.parser, 1, 4) != 'llm/'
+                            THEN excluded.confidence
+                       ELSE max(confidence, excluded.confidence) END,
                    status = CASE WHEN excluded.status = 'confirmed'
                                  THEN 'confirmed' ELSE status END,
-                   observation_id = coalesce(observation_id, excluded.observation_id),
-                   parser = excluded.parser,
-                   detail = CASE WHEN detail = '' THEN excluded.detail ELSE detail END,
+                   observation_id = CASE
+                       WHEN substr(parser, 1, 4) = 'llm/'
+                            AND substr(excluded.parser, 1, 4) != 'llm/'
+                            THEN coalesce(excluded.observation_id, observation_id)
+                       ELSE coalesce(observation_id, excluded.observation_id) END,
+                   parser = CASE
+                       WHEN substr(parser, 1, 4) != 'llm/'
+                            AND substr(excluded.parser, 1, 4) = 'llm/' THEN parser
+                       ELSE excluded.parser END,
+                   detail = CASE
+                       WHEN substr(parser, 1, 4) = 'llm/'
+                            AND substr(excluded.parser, 1, 4) != 'llm/'
+                            THEN excluded.detail
+                       WHEN detail = '' THEN excluded.detail ELSE detail END,
                    inputs = CASE WHEN excluded.inputs = '' THEN inputs
                                  ELSE excluded.inputs END,
                    updated_at = max(updated_at, excluded.updated_at),
                    expires_at = CASE WHEN excluded.expires_at IS NULL THEN expires_at
                                      ELSE max(coalesce(expires_at, 0), excluded.expires_at)
-                                END""",
+                                END
+               -- And a hypothesis never touches a deterministic fact at all
+               -- (the Python check above, again inside the statement).
+               WHERE NOT (substr(facts.parser, 1, 4) != 'llm/'
+                          AND substr(excluded.parser, 1, 4) = 'llm/')""",
             (*key, confidence, status,
              row.get("observation_id"), str(row["parser"]),
              str(row.get("detail") or ""), str(row.get("inputs") or ""), at, at,
@@ -867,7 +888,8 @@ class BotMemory:
         return int(row_id), existing is None
 
     def _prune_facts(self, db: sqlite3.Connection, character: str) -> None:
-        """Evict the least recently updated facts over the cap, candidates first."""
+        """Evict the least recently updated facts over the cap: hypotheses
+        first, then deterministic candidates, then confirmed facts."""
         scope = (self.server, self.account, character)
         (count,) = db.execute(
             """SELECT count(*) FROM facts
@@ -878,7 +900,8 @@ class BotMemory:
                 """DELETE FROM facts WHERE id IN (
                        SELECT id FROM facts
                        WHERE server = ? AND account = ? AND character = ?
-                       ORDER BY status = 'confirmed', updated_at, id LIMIT ?)""",
+                       ORDER BY status = 'confirmed', substr(parser, 1, 4) != 'llm/',
+                                updated_at, id LIMIT ?)""",
                 (*scope, excess))
 
     def facts(self, character: str, *, limit: int = 100, kind: str = "",
@@ -1007,13 +1030,16 @@ class BotMemory:
             return [self._upsert_fact(db, folded, {**fact, "observation_id": int(observation_id)})
                     for fact in facts]
 
-    def fact_counts(self, character: str, *, timeout: float = 10.0) -> dict[str, int]:
-        """Stored facts by kind."""
+    def fact_counts(self, character: str, *, hypotheses: bool = False,
+                    timeout: float = 10.0) -> dict[str, int]:
+        """Stored facts by kind: the deterministic ones, or with
+        ``hypotheses`` only the interpreter's."""
         with self._connect(timeout) as db:
             rows = db.execute(
-                """SELECT kind, count(*) FROM facts
-                   WHERE server = ? AND account = ? AND character = ?
-                   GROUP BY kind""",
+                f"""SELECT kind, count(*) FROM facts
+                    WHERE server = ? AND account = ? AND character = ?
+                      AND substr(parser, 1, 4) {"=" if hypotheses else "!="} 'llm/'
+                    GROUP BY kind""",
                 (self.server, self.account, character.casefold())).fetchall()
         return {kind: int(count) for kind, count in rows}
 

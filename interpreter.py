@@ -18,8 +18,11 @@ the owner configures (``POST {base}/v1/chat/completions``):
   (``QUEUE_LIMIT``, the oldest dropped). ``offer`` is the only call the
   game makes: a lock and a deque append, never I/O. When the queue is
   empty the thread fills it from her memory (``BACKLOG_SECONDS``), so a
-  dropped or failed reading is tried later. Errors back off exponentially
-  up to ``BACKOFF_MAX``. Every database call goes through her ``BotMemory``,
+  dropped or failed reading is tried later. Errors that say more about the
+  endpoint than the reading (no connection, a broken response, a timeout,
+  401/403/404/405/408/415/429, 3xx, 5xx, a 200 that is no chat completion,
+  an answer cut at the token limit) back off exponentially up to
+  ``BACKOFF_MAX`` and leave the reading unanswered. Every database call goes through her ``BotMemory``,
   one connection per call.
 - **Output.** Strict JSON (``response_format`` with a JSON schema, then
   validation here). A fact is kept only if its kind is one of
@@ -33,12 +36,16 @@ the owner configures (``POST {base}/v1/chat/completions``):
   feedback, fights or judges a hint's clarity reads them.
 
 The key is read once from an owner-only file, is sent only in the
-``Authorization`` header, and is never logged, shown or stored.
+``Authorization`` header (no proxy, no redirect), and is never logged,
+shown or stored. The owner points the URL at a local or lab host; a public
+IP literal gets a warning at start (names are not resolved).
 """
 
 from __future__ import annotations
 
 import collections
+import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -76,9 +83,13 @@ BACKOFF_START = 15.0
 BACKOFF_MAX = 600.0
 # How often an empty queue is filled from her memory.
 BACKLOG_SECONDS = 60.0
-# A reading the endpoint refuses (HTTP 4xx other than auth and throttling)
-# this many times in a row is marked answered, so it never blocks the rest.
+# A reading the endpoint refuses (HTTP 4xx other than 401, 403, 404, 405,
+# 408, 415 and 429) this many times is marked answered, so it never blocks
+# the rest; only once some reading was answered through this endpoint since
+# start, so a 400 for a request field it refuses never skips readings.
 REFUSALS_PER_READING = 3
+# Answers that say the URL or the endpoint is wrong, whatever the reading.
+ENDPOINT_ERRORS = frozenset({404, 405, 415})
 KEY_FILE_LIMIT = 4096
 ERROR_LIMIT = 160
 _MODEL_TAG = re.compile(r"[^A-Za-z0-9._:-]+")
@@ -214,10 +225,11 @@ Transport = Callable[[str, dict[str, str], bytes, float], tuple[int, bytes]]
 
 def urllib_transport(url: str, headers: dict[str, str], body: bytes,
                      timeout: float) -> tuple[int, bytes]:
-    """POST ``body``; (HTTP status, response body). No redirects are
-    followed, so the key never goes to another host."""
+    """POST ``body``; (HTTP status, response body). No proxy is used (the
+    environment's proxy settings are ignored) and no redirect is followed,
+    so the key goes only to the configured host."""
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    opener = urllib.request.build_opener(_NoRedirect)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
     try:
         with opener.open(request, timeout=timeout) as response:
             return int(response.status), response.read(1 << 20)
@@ -232,6 +244,20 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class RetryableError(Exception):
     """The endpoint did not answer this time: try again after a back-off."""
+
+
+class TruncatedAnswer(ValueError):
+    """The model stopped at its token limit (finish_reason "length")."""
+
+
+def public_host(url: str) -> bool:
+    """Whether the URL's host is a public (global) IP literal. Names are not
+    resolved: where a name points is the owner's to decide."""
+    host = urllib.parse.urlsplit(url).hostname or ""
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return False
 
 
 def build_request(model: str, observation: dict[str, Any]) -> dict[str, Any]:
@@ -257,10 +283,41 @@ def build_request(model: str, observation: dict[str, Any]) -> dict[str, Any]:
 def answer_text(body: bytes) -> str:
     """The assistant message of a chat-completions response."""
     reply = json.loads(body.decode("utf-8"))
-    content = reply["choices"][0]["message"]["content"]
+    choice = reply["choices"][0]
+    if choice.get("finish_reason") == "length":
+        raise TruncatedAnswer("answer cut at the token limit")
+    content = choice["message"]["content"]
     if not isinstance(content, str):
         raise ValueError("no text content")
     return _FENCE.sub("", _THINK.sub("", content).strip()).strip()
+
+
+# Names too generic to be a hypothesis: the deterministic parsers' generic
+# keys, and the bare lock words.
+GENERIC_NAMES = frozenset({*fact_parsers.GENERIC_KEYS, "keys", "door", "doors", "gate",
+                           "gates", "lever", "levers", "lock", "locks"})
+# Common irregular plurals; otherwise -ies, -ves, -es and -s are tried.
+IRREGULAR_PLURALS = {"men": "man", "women": "woman", "children": "child", "mice": "mouse",
+                     "geese": "goose", "teeth": "tooth", "feet": "foot", "oxen": "ox",
+                     "lice": "louse", "dice": "die", "people": "person"}
+
+
+def singulars(name: str) -> list[str]:
+    """``name`` and the singulars its last word may be the plural of."""
+    head, _, last = name.rpartition(" ")
+    prefix = f"{head} " if head else ""
+    forms = [name]
+    if last in IRREGULAR_PLURALS:
+        forms.append(prefix + IRREGULAR_PLURALS[last])
+    if last.endswith("ies") and len(last) > 3:
+        forms.append(prefix + last[:-3] + "y")
+    if last.endswith("ves") and len(last) > 3:
+        forms += [prefix + last[:-3] + "f", prefix + last[:-3] + "fe"]
+    if last.endswith("es") and len(last) > 2:
+        forms.append(prefix + last[:-2])
+    if last.endswith("s") and len(last) > 1:
+        forms.append(prefix + last[:-1])
+    return forms
 
 
 def _folded(text: str) -> str:
@@ -310,11 +367,11 @@ def _fact(item: Any, text: str, subject: str, names: Collection[str] | None,
     # Named in the text, and something she knows: never an invented name.
     if not re.search(rf"(?<!\w){re.escape(folded)}(?!\w)", text):
         return None
-    if folded not in names:
-        # A plural ("trolls are weak to fire") names the creature.
-        if not (folded.endswith("s") and folded[:-1] in names):
-            return None
-        folded = folded[:-1]
+    # A plural ("trolls are weak to fire", "wolves") names its singular.
+    known = next((form for form in singulars(folded) if form in names), None)
+    if known is None or known in GENERIC_NAMES or folded in GENERIC_NAMES:
+        return None
+    folded = known
     quote = item.get("quote")
     detail = ""
     if isinstance(quote, str) and _folded(quote) and _folded(quote) in text:
@@ -334,7 +391,7 @@ def _fact(item: Any, text: str, subject: str, names: Collection[str] | None,
         if attack is None:
             return None
         return fact_parsers.Fact(kind, folded, attack, confidence, tag, detail)
-    return fact_parsers.Fact(kind, subject, bare, confidence, tag, detail)
+    return fact_parsers.Fact(kind, subject, folded, confidence, tag, detail)
 
 
 class LocalInterpreter:
@@ -362,13 +419,19 @@ class LocalInterpreter:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._refusals: dict[int, int] = {}
+        # Refusals (HTTP 4xx) by (character, reading), and whether any
+        # reading has been answered through this endpoint since start.
+        self._refusals: dict[tuple[str, int], int] = {}
+        self._endpoint_ok = False
         self._failures = 0
         self._backlog_at = 0.0
         self.sent = self.answered = self.produced = self.discarded = 0
         self.dropped = self.errors = 0
         self.last_error, self.last_error_at = "", None
         self.backoff_until: float | None = None
+        if public_host(self.url):
+            log.warning("interpreter endpoint is a public address: readings will "
+                        "leave the machine; point it at a local or lab host")
 
     def __repr__(self) -> str:
         return f"LocalInterpreter(model={self.model!r}, tag={self.tag!r})"
@@ -450,16 +513,19 @@ class LocalInterpreter:
         if observation is None:
             return 0.0
         try:
-            found, discarded = self._interpret(observation)
+            found, discarded, parsed = self._interpret(character, observation)
         except RetryableError as error:
             self._error(str(error))
             return 0.0
         stored = self.store().record_interpretation(
             character, observation_id, self.tag,
             [fact.row(at=self.clock()) for fact in found])
-        self._refusals.pop(observation_id, None)
-        self._failures = 0
-        self.backoff_until = None
+        self._refusals.pop((character, observation_id), None)
+        if parsed:
+            # Only a real answer shows the endpoint works.
+            self._endpoint_ok = True
+            self._failures = 0
+            self.backoff_until = None
         self.answered += 1
         self.produced += sum(1 for _, created in stored if created)
         self.discarded += discarded
@@ -473,8 +539,11 @@ class LocalInterpreter:
                 character, self.tag, SOURCES, limit=self.queue_limit)):
             self.offer(character, observation_id)
 
-    def _interpret(self, observation: dict[str, Any]
-                   ) -> tuple[list[fact_parsers.Fact], int]:
+    def _interpret(self, character: str, observation: dict[str, Any]
+                   ) -> tuple[list[fact_parsers.Fact], int, bool]:
+        """The facts of one answer, how many were discarded, and whether the
+        endpoint gave a real chat completion. RetryableError for anything
+        that says more about the endpoint than about this reading."""
         body = json.dumps(build_request(self.model, observation)).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if self.__key:
@@ -484,6 +553,8 @@ class LocalInterpreter:
             status, reply = self.transport(self.url, headers, body, self.timeout)
         except TimeoutError:
             raise RetryableError("timeout") from None
+        except http.client.HTTPException as error:
+            raise RetryableError(f"connection failed ({type(error).__name__})") from None
         except (OSError, ValueError) as error:
             reason = getattr(error, "reason", None)
             raise RetryableError(
@@ -492,26 +563,33 @@ class LocalInterpreter:
             raise RetryableError(f"HTTP {status}: check the key file")
         if status in (408, 429) or status >= 500 or status < 200:
             raise RetryableError(f"HTTP {status}")
-        observation_id = int(observation["id"])
-        if status >= 300:
-            refusals = self._refusals.get(observation_id, 0) + 1
-            if refusals < REFUSALS_PER_READING:
-                # Bounded: one entry a refused reading, the queue's size.
+        if 300 <= status < 400 or status in ENDPOINT_ERRORS:
+            # The URL or the endpoint is wrong, not this reading.
+            raise RetryableError(f"HTTP {status}: check the interpreter URL")
+        if status >= 400:
+            key = (character, int(observation["id"]))
+            refusals = self._refusals.get(key, 0) + 1
+            if not self._endpoint_ok or refusals < REFUSALS_PER_READING:
+                # Before any answer, a 400 is likely the endpoint refusing
+                # a request field (think, response_format): never a reason
+                # to skip readings. Bounded: at most a few queues' worth.
                 if len(self._refusals) >= self.queue_limit * 4:
                     self._refusals.clear()
-                self._refusals[observation_id] = refusals
+                self._refusals[key] = refusals
                 raise RetryableError(f"HTTP {status}")
             self._error(f"HTTP {status}: reading skipped", backoff=False)
-            return [], 1
+            return [], 1, False
         try:
             answer = answer_text(reply)
-        except (ValueError, KeyError, IndexError, TypeError, UnicodeDecodeError):
-            self._error("answer was not a chat completion", backoff=False)
-            return [], 1
+        except TruncatedAnswer:
+            raise RetryableError("answer cut at the token limit") from None
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError,
+                UnicodeDecodeError, RecursionError):
+            raise RetryableError("answer was not a chat completion") from None
         found, discarded = validate(answer, observation, self.names(), self.tag)
         if discarded and not found:
             self._error("answer did not validate", backoff=False)
-        return found, discarded
+        return found, discarded, True
 
     def _error(self, message: str, *, backoff: bool = True) -> None:
         self.errors += 1

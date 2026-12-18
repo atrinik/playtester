@@ -36593,7 +36593,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=41", page)
+        self.assertIn(b"/app.js?v=42", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -59523,12 +59523,13 @@ class InterpreterTests(unittest.TestCase):
         interpreter.offer("Sera", reading)
         self.assertEqual(interpreter.step(), 0.0)
         facts = {(f["kind"], f["value"]): f for f in self.store.hypotheses("Sera")}
-        self.assertEqual(set(facts), {("key-name", "Brass Key"), ("key-holder", "kobold")})
+        # Values are stored casefolded, as the names she knows are.
+        self.assertEqual(set(facts), {("key-name", "brass key"), ("key-holder", "kobold")})
         for fact in facts.values():
             self.assertEqual((fact["parser"], fact["status"], fact["observation_id"]),
                              ("llm/medium/p1", "candidate", reading))
             self.assertLessEqual(fact["confidence"], 0.5)
-        self.assertEqual(facts[("key-name", "Brass Key")]["detail"],
+        self.assertEqual(facts[("key-name", "brass key")]["detail"],
                          "The kobold king carries the brass key around his neck")
         # Hypotheses are not facts to anything but the dashboard.
         self.assertEqual(self.store.facts("Sera"), [])
@@ -59797,6 +59798,14 @@ class InterpreterTests(unittest.TestCase):
         interpreter = LocalInterpreter(f"http://127.0.0.1:{server.server_port}",
                                        model="medium", key=self.KEY, store=lambda: self.store,
                                        names=lambda: self.NAMES, character=lambda: "Sera")
+        # The environment's proxy is never used: the key goes only to the
+        # configured host.
+        proxy = "http://127.0.0.1:1"
+        environment = patch.dict(os.environ, {"http_proxy": proxy, "HTTP_PROXY": proxy,
+                                              "https_proxy": proxy, "HTTPS_PROXY": proxy,
+                                              "no_proxy": "", "NO_PROXY": ""})
+        environment.start()
+        self.addCleanup(environment.stop)
         interpreter.start()
         self.addCleanup(interpreter.stop)
         self.assertIn("sera-interpreter", {t.name for t in threading.enumerate()})
@@ -59810,6 +59819,148 @@ class InterpreterTests(unittest.TestCase):
         fact, = self.store.hypotheses("Sera")
         self.assertEqual((fact["value"], fact["confidence"], fact["observation_id"]),
                          ("brass key", 0.4, reading))
+
+
+    def test_a_misconfigured_endpoint_burns_nothing(self):
+        import http.client
+        reading = self.reading()
+        interpreter = self.interpreter()
+
+        def attempt(reply, which=reading):
+            self.replies.append(reply)
+            interpreter.offer("Sera", which)
+            interpreter.step()
+            self.assertIsNotNone(interpreter.backoff_until, reply)
+            self.now = interpreter.backoff_until
+            return interpreter.last_error
+        length = json.dumps({"choices": [{"finish_reason": "length", "message": {
+            "content": '{"facts": ['}}]}).encode()
+        replies = [(200, b"<html><body>It works!</body></html>"), (200, b'{"ok": true}'),
+                   (404, b""), (405, b""), (415, b""), (302, b""), (200, length),
+                   http.client.IncompleteRead(b"partial"), http.client.BadStatusLine("x"),
+                   # Before any reading was answered, a 400 is the endpoint
+                   # refusing a request field: never a reason to skip.
+                   (400, b""), (400, b""), (400, b""), (400, b""), (422, b"")]
+        errors = [attempt(reply) for reply in replies]
+        self.assertEqual(errors[:9], [
+            "answer was not a chat completion", "answer was not a chat completion",
+            "HTTP 404: check the interpreter URL", "HTTP 405: check the interpreter URL",
+            "HTTP 415: check the interpreter URL", "HTTP 302: check the interpreter URL",
+            "answer cut at the token limit", "connection failed (IncompleteRead)",
+            "connection failed (BadStatusLine)"])
+        status = interpreter.status()
+        self.assertEqual((status["answered"], status["errors"], interpreter._failures),
+                         (0, len(replies), len(replies)))
+        self.assertEqual(self.store.interpretation_candidates(
+            "Sera", interpreter.tag, ("book",)), [reading])
+        # Once a reading was answered, a reading refused three times is
+        # skipped, without resetting the back-off of the endpoint.
+        self.replies.append((200, interpreter_answer([])))
+        interpreter.offer("Sera", reading)
+        interpreter.step()
+        self.assertEqual(interpreter._failures, 0)
+        other = self.reading("The brass key sleeps below the lake.")
+        for _ in range(2):
+            attempt((400, b""), other)
+        self.replies.append((400, b""))
+        interpreter.offer("Sera", other)
+        interpreter.step()
+        self.assertEqual(self.store.interpretation_candidates(
+            "Sera", interpreter.tag, ("book",)), [])
+        self.assertEqual(interpreter._failures, 2)
+        # Refusals count per character and reading.
+        self.assertEqual(interpreter._refusals, {})
+        interpreter._refusals[("Mallory", other)] = 2
+        self.replies.append((400, b""))
+        third = self.reading("The kobold sleeps below the lake.")
+        self.now = interpreter.backoff_until or self.now
+        interpreter.offer("Sera", third)
+        interpreter.step()
+        self.assertEqual(interpreter._refusals[("Sera", third)], 1)
+
+    def test_a_truncated_answer_and_a_public_endpoint(self):
+        from . import interpreter as interp
+        with self.assertRaises(interp.TruncatedAnswer):
+            interp.answer_text(json.dumps({"choices": [{"finish_reason": "length",
+                                                        "message": {"content": "{}"}}]}).encode())
+        for url, public in (("http://8.8.8.8/", True), ("http://127.0.0.1:9/", False),
+                            ("http://192.168.1.5/", False), ("http://[::1]:8/", False),
+                            ("http://models.example/", False)):
+            self.assertIs(interp.public_host(url), public, url)
+        with self.assertLogs("atrinik_bot.interpreter", "WARNING") as logs:
+            interp.LocalInterpreter("http://8.8.8.8/", store=lambda: self.store,
+                                    names=lambda: self.NAMES)
+        self.assertIn("public address", logs.output[0])
+
+    def test_validation_drops_generic_names_and_folds_plurals(self):
+        from .interpreter import singulars, validate
+        names = self.NAMES | {"key", "wolf", "man", "dwarf", "harpy"}
+        text = ("The key is held by wolves, and the men fear the dwarves and the harpies. "
+                "Trolls are weak to fire.")
+        observation = {"text": text, "source_key": "book:x"}
+        answer = json.dumps({"facts": [
+            {"kind": "key-name", "name": "the key"},
+            {"kind": "key-holder", "name": "Wolves"},
+            {"kind": "quest-part", "name": "men"},
+            {"kind": "quest-part", "name": "dwarves"},
+            {"kind": "quest-part", "name": "harpies"},
+            {"kind": "weakness", "name": "Trolls", "attack": "fire"}]})
+        found, discarded = validate(answer, observation, names, "llm/medium/p1")
+        self.assertEqual(discarded, 1)
+        self.assertEqual({(f.kind, f.subject, f.value) for f in found}, {
+            ("key-holder", "book:x", "wolf"), ("quest-part", "book:x", "man"),
+            ("quest-part", "book:x", "dwarf"), ("quest-part", "book:x", "harpy"),
+            ("weakness", "troll", "fire")})
+        self.assertIn("stone giant", singulars("stone giants"))
+
+    def test_the_store_keeps_deterministic_facts_over_hypotheses(self):
+        from . import facts as fact_parsers
+        from . import memory as memory_module
+        tag = "llm/medium/p1"
+        reading = self.reading()
+        # A hypothesis first, then the same fact from a parser: the parser's
+        # source, detail and confidence win.
+        self.store.record_interpretation("Sera", reading, tag, [fact_parsers.Fact(
+            "key-name", "door:/m:2,2", "brass key", 0.5, tag, "a guess").row(at=1)])
+        other = self.reading("Plain words.", kind="book", key="book:plain")
+        self.store.record_fact("Sera", {**fact_parsers.Fact(
+            "key-name", "door:/m:2,2", "brass key", 0.3, "key-name/1", "You need brass key."
+        ).row(at=2), "observation_id": other})
+        row, = self.store.facts("Sera")
+        self.assertEqual((row["parser"], row["confidence"], row["observation_id"], row["detail"]),
+                         ("key-name/1", 0.3, other, "You need brass key."))
+        # A hypothesis racing a parser's write (its existence check saw no
+        # row) still never touches the parser's fact.
+        sure = fact_parsers.Fact("key-holder", "door:/m:2,2", "kobold", 0.8, "key-holder/1")
+        self.store.record_fact("Sera", sure.row(at=3))
+
+        class Blind:
+            def __init__(self, db):
+                self.db, self.first = db, True
+
+            def execute(self, *args):
+                cursor = self.db.execute(*args)
+                if self.first:
+                    self.first = False
+                    return Mock(fetchone=lambda: None)
+                return cursor
+        with self.store._connect() as db:
+            self.store._upsert_fact(Blind(db), "sera", fact_parsers.Fact(
+                "key-holder", "door:/m:2,2", "kobold", 0.5, tag, "guess").row(at=9))
+        held, = self.store.facts("Sera", kind="key-holder")
+        self.assertEqual((held["parser"], held["confidence"], held["updated_at"], held["detail"]),
+                         ("key-holder/1", 0.8, 3.0, ""))
+        # Counts keep them apart, and a flood of hypotheses is evicted
+        # before any deterministic candidate.
+        self.assertEqual(self.store.fact_counts("Sera"), {"key-name": 1, "key-holder": 1})
+        self.assertEqual(self.store.fact_counts("Sera", hypotheses=True), {})
+        with patch.object(memory_module, "FACT_ROW_LIMIT", 5), \
+                patch.object(memory_module, "FACT_PRUNE_EVERY", 1):
+            for index in range(10):
+                self.store.record_fact("Sera", fact_parsers.Fact(
+                    "quest-part", f"book:{index}", "kobold", 0.5, tag).row(at=100 + index))
+        self.assertEqual(self.store.fact_counts("Sera"), {"key-name": 1, "key-holder": 1})
+        self.assertEqual(self.store.fact_counts("Sera", hypotheses=True), {"quest-part": 3})
 
 
 if __name__ == "__main__":

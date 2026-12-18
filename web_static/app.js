@@ -814,7 +814,9 @@ $("#knowledge-kind").onchange = pollKnowledge;
 const FACT_LABELS = { "tile-property": "Tile property", "key-name": "Key name", "key-holder": "Key holder", "lock-colour": "Lock colour", "npc-key": "NPC mentions a key", password: "Password", direction: "Direction", "trap-warning": "Trap warning", weakness: "Weakness", immunity: "Immunity", "quest-gate": "Quest gate", "quest-part": "Quest part", unopenable: "Unopenable", "generic-lock": "Generic lock text" };
 const node = (tag, className, text) => { const e = document.createElement(tag); if (className) e.className = className; if (text != null) e.textContent = String(text); return e; };
 function renderFacts(k) {
-  const counts = k.fact_counts || {}, select = $("#fact-kind"), chosen = select.value;
+  const facts = k.fact_counts || {}, guesses = k.hypothesis_counts || {}, select = $("#fact-kind"), chosen = select.value;
+  const counts = { ...facts };
+  for (const x in guesses) counts[x] = (counts[x] || 0) + guesses[x];
   const kinds = Object.keys(counts).sort();
   const sig = kinds.map(x => `${x}:${counts[x]}`).join(",");
   if (select.dataset.sig !== sig) {
@@ -823,8 +825,9 @@ function renderFacts(k) {
     select.value = kinds.includes(chosen) ? chosen : "";
     select.dataset.sig = sig;
   }
-  const total = kinds.reduce((sum, x) => sum + counts[x], 0);
-  $("#facts-summary").textContent = `${total.toLocaleString()} fact${total === 1 ? "" : "s"} kept · no-magic tile facts ` +
+  const total = Object.values(facts).reduce((sum, n) => sum + n, 0), guessed = Object.values(guesses).reduce((sum, n) => sum + n, 0);
+  $("#facts-summary").textContent = `${total.toLocaleString()} fact${total === 1 ? "" : "s"} kept` +
+    (guessed ? ` · ${guessed.toLocaleString()} hypothes${guessed === 1 ? "is" : "es"}` : "") + " · no-magic tile facts " +
     (k.persist_tile_facts ? "put a potion before a spell there (persist_tile_facts on)" : "are recorded only (persist_tile_facts off)");
   const when = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
   renderInterpreter();
