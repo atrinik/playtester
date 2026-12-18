@@ -1371,7 +1371,24 @@ $("#feedback-repo").onchange = pollFeedback;
 // ---------- Sera (the owner's chat with her) ----------
 // Text nodes only: chat, proposals and guidance are shown with node() and
 // textContent, never as HTML. Nothing runs until Confirm is pressed.
-const sera = { session: "", sig: "", busy: false };
+const sera = { session: "", sig: "", busy: false, cards: new Map() };
+function seraCard(p, turnText) {
+  const card = node("div", `sera-proposal${p.flagged ? " flagged" : ""}`);
+  const head = node("div", "reading-head"), expiry = node("span", "flag", "");
+  head.append(node("b", "", p.kind === "override" ? "Proposed safety override" : "Proposed action"),
+    node("span", `flag ${p.flagged ? "bad" : "warn"}`, p.risk), expiry);
+  card.append(head, node("span", "", p.summary));
+  if (p.warning) card.append(node("span", "warning", p.warning));
+  card.append(node("small", "", `Tool ${p.tool} with:`), node("pre", "", JSON.stringify(p.args, null, 2)));
+  card.append(node("small", "", `From your message: “${clean(turnText.get(p.owner_turn) || p.owner_text)}”`));
+  const buttons = node("div", "row");
+  const yes = node("button", p.flagged ? "danger" : "", "Confirm"), no = node("button", "secondary", "Dismiss");
+  yes.onclick = () => { yes.disabled = no.disabled = true; seraPost("/api/sera/confirm", { id: p.id }, `Confirmed ${p.tool}`); };
+  no.onclick = () => { yes.disabled = no.disabled = true; seraPost("/api/sera/dismiss", { id: p.id }, "Dismissed"); };
+  buttons.append(yes, no);
+  card.append(buttons);
+  return { card, expiry, yes, no };
+}
 const SERA_KIND_LABELS = { hint: "Hint", goal: "Goal", fact: "Told fact", override: "Override" };
 async function pollSera() {
   if (sera.busy) return;
@@ -1409,32 +1426,35 @@ function renderSera(s) {
   if (atEnd) box.scrollTop = box.scrollHeight;
   const now = Date.now() / 1000;
   const turnText = new Map((s.turns || []).map(t => [t.id, t.text]));
-  const cards = (s.proposals || []).map(p => {
-    const card = node("div", `sera-proposal${p.flagged ? " flagged" : ""}`);
-    const head = node("div", "reading-head");
-    head.append(node("b", "", p.kind === "action" ? "Proposed action" : p.kind === "override" ? "Proposed safety override" : "Proposed feedback"),
-      node("span", `flag ${p.flagged ? "bad" : "warn"}`, p.risk), node("span", "flag", `expires in ${Math.max(0, Math.round(p.expires_at - now))}s`));
-    card.append(head, node("span", "", p.summary));
-    if (p.warning) card.append(node("span", "warning", p.warning));
-    card.append(node("small", "", `Tool ${p.tool} with:`), node("pre", "", JSON.stringify(p.args, null, 2)));
-    card.append(node("small", "", `From your message: “${clean(turnText.get(p.owner_turn) || p.owner_text)}”`));
-    const buttons = node("div", "row");
-    const yes = node("button", p.flagged ? "danger" : "", "Confirm"), no = node("button", "secondary", "Dismiss");
-    yes.onclick = () => { yes.disabled = no.disabled = true; seraPost("/api/sera/confirm", { id: p.id }, `Confirmed ${p.tool}`); };
-    no.onclick = () => { yes.disabled = no.disabled = true; seraPost("/api/sera/dismiss", { id: p.id }, "Dismissed"); };
-    buttons.append(yes, no);
-    card.append(buttons);
-    return card;
-  });
-  $("#sera-proposals").replaceChildren(...cards);
-  $("#sera-badge").textContent = cards.length ? String(cards.length) : "";
+  // Cards are kept by proposal id: an existing card only updates its
+  // expiry, new ones go at the end, and none is removed while the pointer
+  // is over the list, so a click never lands on a card that moved.
+  const list = $("#sera-proposals"), live = new Set();
+  for (const p of s.proposals || []) {
+    live.add(p.id);
+    let entry = sera.cards.get(p.id);
+    if (!entry) {
+      entry = seraCard(p, turnText);
+      sera.cards.set(p.id, entry);
+      list.append(entry.card);
+    }
+    entry.expiry.textContent = `expires in ${Math.max(0, Math.round(p.expires_at - now))}s`;
+  }
+  const hovered = list.matches(":hover");
+  for (const [id, entry] of sera.cards) {
+    if (live.has(id)) continue;
+    entry.yes.disabled = entry.no.disabled = true;
+    entry.card.classList.add("ended");
+    if (!hovered) { entry.card.remove(); sera.cards.delete(id); }
+  }
+  $("#sera-badge").textContent = live.size ? String(live.size) : "";
   const items = (s.guidance || []).map(g => {
     const row = node("div", "sera-guidance");
     const text = node("div");
     text.append(node("span", `flag ${g.kind === "override" ? "bad" : ""}`.trim(), SERA_KIND_LABELS[g.kind] || g.kind), node("span", "", g.text));
     const ends = g.expires_at ? ` · until ${new Date(g.expires_at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}` : "";
     const outcome = g.data && g.data.outcome ? ` · ${g.data.outcome}` : "";
-    text.append(node("br"), node("small", "", `${g.status}${ends}${outcome}${g.data && g.data.owner_words ? ` · your words: “${g.data.owner_words}”` : ""}`));
+    text.append(node("br"), node("small", "", `${g.status}${ends}${outcome}${g.data && g.data.owner_words ? ` · from your message: “${g.data.owner_words}”` : ""}`));
     row.append(text);
     if (g.status === "active") {
       const remove = node("button", "secondary small", "Remove");
@@ -1455,6 +1475,7 @@ $("#sera-form").addEventListener("submit", e => {
     .catch(err => toast(`Sera: ${err.message}`, true))
     .finally(() => { input.disabled = false; input.focus(); });
 });
+$("#sera-proposals").addEventListener("mouseleave", () => { sera.sig = ""; pollSera(); });
 $("#sera-new").onclick = () => post("/api/sera/session", {})
   .then(out => { sera.session = out.session; sera.sig = ""; pollSera(); })
   .catch(err => toast(`New conversation failed: ${err.message}`, true));

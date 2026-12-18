@@ -36,16 +36,23 @@ Remove button, on the dashboard's Sera tab:
     such kind.
 
 Every item records the owner chat message it came from (``owner_turn``)
-and the owner's own words it was built from (``owner_words``): guidance is
-only ever the owner's.
+and that message, screened (``owner_words``): guidance is only ever the
+owner's. The chat checks that every content word of an item comes from
+that message (sera_chat.uncovered) and screens its text before it reaches
+the store.
 
-The store keeps every row in memory under a lock, so the tick loop reads
-it without touching the database; writes go through to her memory with a
-short timeout, and a failed write keeps the change in memory (logged).
+The store keeps every row in memory under a lock that is held for
+in-memory work only, never across the database: a change queues a
+snapshot of its row, and a writer thread (or the chat's own thread, which
+can wait) writes the snapshots in order outside the lock. The tick loop
+(``apply``, ``overrides``, ``next_hint``, ``hint_finished``, ``consume``)
+never waits for the database once the rows are loaded; a failed write
+keeps the change in memory and is retried with the next one (logged).
 """
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 import secrets
@@ -143,6 +150,11 @@ def validate_override(spec: dict[str, Any]) -> dict[str, Any]:
     value = spec.get("value")
     once = bool(spec.get("once", False))
     if kind == THRESHOLD:
+        if once:
+            # A threshold holds for every step until it ends: there is no
+            # single decision to spend it on.
+            raise GuidanceError("a threshold override is standing: give minutes, "
+                                "not once")
         if lift not in THRESHOLDS:
             raise GuidanceError("a threshold override lifts heal_below or flee_below")
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
@@ -197,11 +209,17 @@ class GuidanceStore:
     def __init__(self, memory: Callable[[], Any], character: Callable[[], str], *,
                  clock: Callable[[], float] = time.time):
         self._memory, self._character, self.clock = memory, character, clock
+        # Held for in-memory work only: never across a database call.
         self._lock = threading.RLock()
         self._rows: dict[str, dict[str, Any]] = {}
         self._loaded_for = ""
         self._load_retry_at = 0.0
-        self._started: dict[str, float] = {}
+        # Row snapshots waiting to be written, by id, with their character;
+        # _write_lock keeps the writes in order.
+        self._pending: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._write_lock = threading.Lock()
+        self._wake = threading.Event()
+        self._writer: threading.Thread | None = None
 
     # -- loading and writing --------------------------------------------------
 
@@ -214,30 +232,74 @@ class GuidanceStore:
                 return character
             if time.monotonic() < self._load_retry_at:
                 return ""
-            try:
-                rows = self._memory().guidance_rows(character, timeout=timeout)
-            except (OSError, sqlite3.Error) as error:
+        # The first read is outside the lock: another caller reads the
+        # (empty) rows meanwhile instead of waiting.
+        try:
+            rows = self._memory().guidance_rows(character, timeout=timeout)
+        except (OSError, sqlite3.Error) as error:
+            with self._lock:
                 self._load_retry_at = time.monotonic() + 5.0
-                log.warning("owner guidance unreadable (retrying): %s", error)
-                return ""
-            self._rows = {row["id"]: row for row in rows}
-            self._loaded_for = character
+            log.warning("owner guidance unreadable (retrying): %s", error)
+            return ""
+        with self._lock:
+            if self._loaded_for != character:
+                self._rows = {row["id"]: row for row in rows}
+                self._loaded_for = character
             return character
 
-    def _write(self, row: dict[str, Any], timeout: float) -> None:
-        character = self._loaded_for
-        try:
-            self._memory().save_guidance(character, row, timeout=timeout)
-        except (OSError, sqlite3.Error) as error:
-            # Kept in memory: the next change of the row writes it again.
-            log.warning("owner guidance %s not saved: %s", row["id"], error)
+    def _queue(self, row: dict[str, Any]) -> None:
+        """Queue ``row``'s snapshot for writing (call with the lock held)."""
+        self._pending[row["id"]] = (self._loaded_for, copy.deepcopy(row))
 
-    def _expire(self, now: float, timeout: float) -> None:
+    def _kick(self) -> None:
+        """Have the writer thread write what is queued: never waits."""
+        with self._lock:
+            if not self._pending:
+                return
+            if self._writer is None or not self._writer.is_alive():
+                self._writer = threading.Thread(target=self._write_loop,
+                                                name="guidance-writer", daemon=True)
+                self._writer.start()
+        self._wake.set()
+
+    def _write_loop(self) -> None:
+        while True:
+            self._wake.wait(30.0)
+            self._wake.clear()
+            self.flush(THREAD_TIMEOUT)
+            with self._lock:
+                if not self._pending:
+                    # Idle: the next change starts a new writer.
+                    self._writer = None
+                    return
+
+    def flush(self, timeout: float = THREAD_TIMEOUT) -> bool:
+        """Write every queued snapshot, in order, outside the store lock;
+        whether all were written. Waits for another flush in progress."""
+        with self._write_lock:
+            while True:
+                with self._lock:
+                    batch, self._pending = self._pending, {}
+                if not batch:
+                    return True
+                for item_id, (character, row) in batch.items():
+                    try:
+                        self._memory().save_guidance(character, row, timeout=timeout)
+                    except (OSError, sqlite3.Error) as error:
+                        log.warning("owner guidance %s not saved: %s", item_id, error)
+                        with self._lock:
+                            # Kept: retried with the next change, unless a
+                            # newer snapshot of the row is already queued.
+                            self._pending.setdefault(item_id, (character, row))
+                        return False
+
+    def _expire(self, now: float) -> None:
+        """Mark ended items expired (call with the lock held)."""
         for row in list(self._rows.values()):
             if (row["status"] == ACTIVE and row.get("expires_at") is not None
                     and now >= float(row["expires_at"])):
                 row.update(status=EXPIRED, updated_at=now)
-                self._write(row, timeout)
+                self._queue(row)
 
     def _add(self, kind: str, data: dict[str, Any], hours: float, *, owner_turn: int,
              owner_words: str, timeout: float) -> dict[str, Any]:
@@ -245,7 +307,7 @@ class GuidanceStore:
             raise GuidanceError("no character is loaded yet")
         now = self.clock()
         with self._lock:
-            self._expire(now, timeout)
+            self._expire(now)
             if sum(row["status"] == ACTIVE for row in self._rows.values()) >= ACTIVE_LIMIT:
                 raise GuidanceError(f"at most {ACTIVE_LIMIT} guidance items at once: "
                                     "remove one first")
@@ -255,8 +317,18 @@ class GuidanceStore:
                    "data": {**data, "owner_turn": int(owner_turn),
                             "owner_words": _text(owner_words, WORDS_LIMIT)}}
             self._rows[row["id"]] = row
-            self._write(row, timeout)
-            return dict(row)
+            self._queue(row)
+            made = copy.deepcopy(row)
+        self._settle(timeout)
+        return made
+
+    def _settle(self, timeout: float) -> None:
+        """Write now from a thread that may wait (the chat's, a request's
+        worker); the tick loop's changes go to the writer thread."""
+        if timeout > LOOP_TIMEOUT:
+            self.flush(timeout)
+        else:
+            self._kick()
 
     # -- the chat's side --------------------------------------------------------
 
@@ -344,8 +416,10 @@ class GuidanceStore:
             if row is None or row["status"] != ACTIVE:
                 raise GuidanceError("no active guidance item has that id")
             row.update(status=REMOVED, updated_at=self.clock())
-            self._write(row, timeout)
-            return dict(row)
+            self._queue(row)
+            made = copy.deepcopy(row)
+        self._settle(timeout)
+        return made
 
     def items(self, *, ended: int = 10, timeout: float = LOOP_TIMEOUT
               ) -> list[dict[str, Any]]:
@@ -354,20 +428,22 @@ class GuidanceStore:
             return []
         now = self.clock()
         with self._lock:
-            self._expire(now, timeout)
+            self._expire(now)
             rows = sorted(self._rows.values(), key=lambda row: row["created_at"])
             active = [row for row in rows if row["status"] == ACTIVE]
             done = sorted((row for row in rows if row["status"] != ACTIVE),
                           key=lambda row: row["updated_at"], reverse=True)[:ended]
-            return [{**row, "data": dict(row["data"]), "text": describe(row)}
+            made = [{**copy.deepcopy(row), "text": describe(row)}
                     for row in (*active, *done)]
+        self._kick()
+        return made
 
     def _active(self, kind: str, now: float) -> list[dict[str, Any]]:
         if not self._ensure():
             return []
         with self._lock:
-            return [row for row in self._rows.values() if row["kind"] == kind and
-                    row["status"] == ACTIVE and
+            return [copy.deepcopy(row) for row in self._rows.values()
+                    if row["kind"] == kind and row["status"] == ACTIVE and
                     (row.get("expires_at") is None or now < float(row["expires_at"]))]
 
     # -- goals (PR E's choices read ``client.owner_goals``) -----------------------
@@ -394,7 +470,7 @@ class GuidanceStore:
             if now < float(data.get("retry_at", 0.0) or 0.0):
                 continue
             if usable(row):
-                return {**row, "data": dict(data)}
+                return row
         return None
 
     def hint_started(self, item_id: str) -> None:
@@ -404,7 +480,8 @@ class GuidanceStore:
                 return
             row["data"]["tries"] = int(row["data"].get("tries", 0)) + 1
             row["updated_at"] = self.clock()
-            self._write(row, LOOP_TIMEOUT)
+            self._queue(row)
+        self._kick()
 
     def hint_finished(self, item_id: str, ok: bool, detail: str = "") -> None:
         """How a hint trip went: done, or failed after HINT_TRIES tries."""
@@ -422,14 +499,14 @@ class GuidanceStore:
             else:
                 data["retry_at"] = now + HINT_RETRY_SECONDS
             row["updated_at"] = now
-            self._write(row, LOOP_TIMEOUT)
+            self._queue(row)
+        self._kick()
 
     # -- told facts -------------------------------------------------------------
 
     def told_facts(self) -> list[dict[str, Any]]:
         """Active told facts, for the chat and the dashboard only."""
-        return [{**row, "data": dict(row["data"])}
-                for row in self._active("fact", self.clock())]
+        return self._active("fact", self.clock())
 
     def verify(self, own_facts: Iterable[dict[str, Any]],
                timeout: float = THREAD_TIMEOUT) -> int:
@@ -443,21 +520,26 @@ class GuidanceStore:
                 if text:
                     values.setdefault(text, fact)
         changed = 0
-        with self._lock:
-            for row in self._active("fact", self.clock()):
-                subject = row["data"].get("subject") or ""
-                if len(subject) < 3:
+        for told in self._active("fact", self.clock()):
+            subject = told["data"].get("subject") or ""
+            if len(subject) < 3:
+                continue
+            pattern = re.compile(rf"(?<!\w){re.escape(subject)}(?!\w)")
+            found = next((fact for text, fact in values.items()
+                          if pattern.search(text)), None)
+            if found is None:
+                continue
+            with self._lock:
+                row = self._rows.get(told["id"])
+                if row is None or row["status"] != ACTIVE:
                     continue
-                pattern = re.compile(rf"(?<!\w){re.escape(subject)}(?!\w)")
-                found = next((fact for text, fact in values.items()
-                              if pattern.search(text)), None)
-                if found is not None:
-                    row["status"] = SEEN
-                    row["data"]["seen"] = _text(
-                        f"{found.get('kind', '')}: {found.get('value', '')}", 120)
-                    row["updated_at"] = self.clock()
-                    self._write(row, timeout)
-                    changed += 1
+                row["status"] = SEEN
+                row["data"]["seen"] = _text(
+                    f"{found.get('kind', '')}: {found.get('value', '')}", 120)
+                row["updated_at"] = self.clock()
+                self._queue(row)
+            changed += 1
+        self._settle(timeout)
         return changed
 
     # -- overrides (PR E's choices.OwnerOverrides protocol) ------------------------
@@ -491,25 +573,35 @@ class GuidanceStore:
             row = self._rows.get(override_id)
             if row is not None and row["status"] == ACTIVE:
                 row.update(status=USED, updated_at=self.clock())
-                self._write(row, LOOP_TIMEOUT)
+                self._queue(row)
+        self._kick()
+
+
+_STORE_LOCK = threading.Lock()
 
 
 def store(client: Any) -> GuidanceStore | None:
-    """The client's guidance store (made on first use), or None for a client
-    without memory (tests, tools). Sets ``client.owner_goals`` for PR E."""
+    """The client's guidance store (made once, on first use, under a module
+    lock: the chat thread and the tick loop get the same one), or None for
+    a client without memory (tests, tools). Sets ``client.owner_goals`` for
+    PR E."""
     found = getattr(client, "_guidance_store", None)
     if isinstance(found, GuidanceStore):
         return found
     if not callable(getattr(client, "_memory_store", None)):
         return None
-    made = GuidanceStore(client._memory_store,
-                         lambda: getattr(client, "_memory_character", "") or "")
-    try:
-        client._guidance_store = made
-        client.owner_goals = made.goal_texts
-    except AttributeError:
-        return None
-    return made
+    with _STORE_LOCK:
+        found = getattr(client, "_guidance_store", None)
+        if isinstance(found, GuidanceStore):
+            return found
+        made = GuidanceStore(client._memory_store,
+                             lambda: getattr(client, "_memory_character", "") or "")
+        try:
+            client._guidance_store = made
+            client.owner_goals = made.goal_texts
+        except AttributeError:
+            return None
+        return made
 
 
 # -- The engine's per-step hook ------------------------------------------------
@@ -549,8 +641,10 @@ class ThresholdOverrides:
                 live[item.lift] = max(low, min(high, float(item.value)))
         current = {id(policy) for policy in policies}
         for key in [key for key in self._bases if key not in current]:
-            # A policy no longer in her task tree: its task ended.
-            del self._bases[key]
+            # A policy that left her task tree while lifted: its own lines
+            # back, should its task run again.
+            policy, (heal, flee) = self._bases.pop(key)
+            policy.heal_below, policy.flee_below = heal, flee
         for policy in policies:
             entry = self._bases.get(id(policy))
             if not live:

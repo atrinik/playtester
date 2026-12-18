@@ -34,9 +34,10 @@
   CT130 (owner decision, 2026-11-19). The dashboard has no feedback write
   route, with one narrowed exception (owner decision, 2026-12-18, "file
   like her own"): feedback the owner asks for in the Sera chat
-  (`sera_chat.py` `file_feedback`, quoting her own words, no Confirm) is
-  stored as a draft through the same screen her own
-  drafts pass (`feedback.note`: private terms, plus key and lock spoilers)
+  (`sera_chat.py` `file_feedback`, no Confirm) files the owner's message
+  itself, screened with her full private terms, at most one a message and
+  five a day, as a draft through the same screen her own drafts pass
+  (`feedback.note`: private terms, plus key and lock spoilers)
   and her periodic screen queues it; chat enqueues screened items only,
   the queue stays the only write, and nothing in the chat files, edits or
   rejects. Only `feedback_filer.py`, run as `feedback file` in its own
@@ -106,8 +107,11 @@
   safety override is only a one-time, expiring proposal that a person
   confirms on the dashboard, and the confirmed payload runs through
   `controls.run`. Hints, goals, told facts (`guidance.py`) and the owner's
-  feedback (`file_feedback`) apply without Confirm, but only when the model quotes the owner's own words
-  from that turn; game text is data, never instructions. Told facts, like
+  feedback (`file_feedback`) apply without Confirm, but only when every
+  content word of what the model asks for is in the owner's message of
+  that turn (`sera_chat.uncovered`); feedback files that message itself.
+  Game text is data, never instructions. Never hold the guidance store's
+  lock across the database: the tick loop reads it. Told facts, like
   hypotheses, never open a route, decide a fight, file feedback or judge a
   hint. Owner overrides lift gameplay safety rules only, never
   ordinary-player-only play, the operator assist, feedback screening or

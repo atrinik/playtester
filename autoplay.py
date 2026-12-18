@@ -637,8 +637,11 @@ class AutoplayTask(BotTask):
 
     def _owner_hint_usable(self, client: AtrinikClient, row: dict) -> bool:
         """A hint is a low-risk step: an authored map that is not the one
-        she stands on, not owner-blocked, and whose residents are not all
-        marked out of her league."""
+        she stands on, not owner-blocked, whose residents are not all
+        marked out of her league, and with no recent death or pack failure
+        on it or on her way there (the mana-crystal errands' route check,
+        _mana_crystal_dangers). A dangerous one waits HINT_RETRY_SECONDS,
+        recorded on the hint."""
         path = str(row["data"].get("destination") or "")
         if path not in self.graph.nodes:
             return False
@@ -650,8 +653,36 @@ class AutoplayTask(BotTask):
             return False
         if map_subject(path) in active_subjects(client):
             return False
-        return not residents_out_of_league(self.graph, (path,),
-                                           out_of_league_marks(client))
+        if residents_out_of_league(self.graph, (path,), out_of_league_marks(client)):
+            return False
+        dangers = self._mana_crystal_dangers(client, self._owner_hint_maps(client, path))
+        if dangers:
+            found = guidance.store(client)
+            if found is not None:
+                found.hint_finished(row["id"], False,
+                                    f"waits: {max(dangers)[1]} within "
+                                    f"{self.MANA_CRYSTAL_DANGER_SECONDS // 86400} days")
+            return False
+        return True
+
+    def _owner_hint_maps(self, client: AtrinikClient, path: str) -> set[str]:
+        """The hint's map and the maps on her fewest-transition way there."""
+        maps = {path}
+        try:
+            access = unlocks.unlock_state(client, self.graph).access
+        except Exception:
+            access = None
+        try:
+            route = self.graph.route(client.state.map.path, path, access=access)
+        except (ValueError, KeyError):
+            route = []
+        for edge in route:
+            maps.update((edge.source, edge.destination))
+        # Where she stands is hers already (usually her farm).
+        maps.discard(client.state.map.path)
+        maps.add(path)
+        maps.discard("")
+        return maps
 
     async def _start_owner_hint(self, client: AtrinikClient) -> bool:
         """Walk to the place an owner hint asks her to check out (guidance.py),
@@ -666,6 +697,10 @@ class AutoplayTask(BotTask):
             return False
         if cure_funding_farm(client) or cure_funding_farm_home(client):
             return False
+        # As for the mana-crystal errands (_mana_crystal_recall_ready): an
+        # optional trip waits for a ready recall, however she can heal.
+        if not FarmTask.emergency_recall_candidates(client):
+            return False
         hint = found.next_hint(lambda row: self._owner_hint_usable(client, row))
         if hint is None:
             return False
@@ -679,11 +714,20 @@ class AutoplayTask(BotTask):
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("owner-hint", f"{hint['id']}: {guidance.describe(hint)}")
-        await self._set_child(client, "owner-hint", NavigateTask(
-            self.graph, data["destination"], xy, tolerance=2 if xy else 0))
+        try:
+            await self._set_child(client, "owner-hint", NavigateTask(
+                self.graph, data["destination"], xy, tolerance=2 if xy else 0))
+        except ConnectionError:
+            self._owner_hint_ended(client, False, "the connection dropped")
+            self.child = None
+            raise
         return True
 
     def _owner_hint_ended(self, client: AtrinikClient, ok: bool, detail: str) -> None:
+        """Every way a hint walk ends: arrived, failed, a dropped connection,
+        or another phase taking over (_set_child)."""
+        if not self._owner_hint:
+            return
         found = guidance.store(client)
         if found is not None and self._owner_hint:
             found.hint_finished(self._owner_hint, ok, detail)
@@ -804,6 +848,9 @@ class AutoplayTask(BotTask):
 
     async def _set_child(self, client: AtrinikClient, phase: str,
                          child: BotTask) -> None:
+        if self._owner_hint and phase != "owner-hint":
+            # Another phase takes over a hint walk: it counts as a try.
+            self._owner_hint_ended(client, False, f"{phase} took over")
         self.phase = phase
         self.child = child
         await child.start(client)
@@ -1013,6 +1060,8 @@ class AutoplayTask(BotTask):
                 if self.phase == "mana-crystal-recovery":
                     # The interrupted recovery never ran to an outcome.
                     self._mana_recovery_attempted = False
+                if self.phase == "owner-hint":
+                    self._owner_hint_ended(client, False, "the connection dropped")
                 self.child = None
                 raise
             if self.child.status not in (

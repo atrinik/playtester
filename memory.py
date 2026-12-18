@@ -74,6 +74,10 @@ OWNER_OBSERVATION_RETENTION_SECONDS = 90 * 24 * 3600
 # (guidance.py): rows kept per character.
 SERA_TURN_LIMIT = 5_000
 SERA_TEXT_LIMIT = 8_000
+# A turn's data (tools, proposals, outcomes) past this is cut to a marker;
+# the oldest conversations past SERA_SESSION_LIMIT go with their turns.
+SERA_DATA_LIMIT = 8_000
+SERA_SESSION_LIMIT = 200
 GUIDANCE_ROW_LIMIT = 500
 OWNER_OBSERVATION_PRUNE_EVERY = 50
 OWNER_OBSERVATION_SAVE_TIMEOUT = OBSERVATION_SAVE_TIMEOUT
@@ -2287,11 +2291,25 @@ class BotMemory:
                          timeout: float = 10.0) -> int:
         """Store one turn; its id. The oldest rows past SERA_TURN_LIMIT go."""
         scope = (self.server, self.account, character.casefold())
+        encoded = json.dumps(data or {}, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded) > SERA_DATA_LIMIT:
+            encoded = json.dumps({"truncated": True, "chars": len(encoded)})
         with self._connect(timeout) as db:
-            db.execute(
+            added = db.execute(
                 """INSERT OR IGNORE INTO sera_sessions
                        (server, account, character, session, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?)""", (*scope, session, at, at))
+                   VALUES (?, ?, ?, ?, ?, ?)""", (*scope, session, at, at)).rowcount
+            if added:
+                old = [row[0] for row in db.execute(
+                    """SELECT session FROM sera_sessions
+                       WHERE server = ? AND account = ? AND character = ?
+                       ORDER BY updated_at DESC, session DESC LIMIT -1 OFFSET ?""",
+                    (*scope, SERA_SESSION_LIMIT))]
+                for gone in old:
+                    db.execute("""DELETE FROM sera_turns WHERE server = ? AND account = ?
+                                  AND character = ? AND session = ?""", (*scope, gone))
+                    db.execute("""DELETE FROM sera_sessions WHERE server = ? AND account = ?
+                                  AND character = ? AND session = ?""", (*scope, gone))
             db.execute(
                 """UPDATE sera_sessions SET updated_at = ?
                    WHERE server = ? AND account = ? AND character = ? AND session = ?""",
@@ -2300,8 +2318,7 @@ class BotMemory:
                 """INSERT INTO sera_turns
                        (server, account, character, session, at, role, text, data_json)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (*scope, session, at, role, str(text)[:SERA_TEXT_LIMIT],
-                 json.dumps(data or {}, ensure_ascii=False, separators=(",", ":"))))
+                (*scope, session, at, role, str(text)[:SERA_TEXT_LIMIT], encoded))
             turn = int(cursor.lastrowid)
             db.execute(
                 """DELETE FROM sera_turns

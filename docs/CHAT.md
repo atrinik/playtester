@@ -25,7 +25,10 @@ guidance.
 ## The agent loop
 
 - One daemon thread (`sera-chat`) answers one owner message at a time
-  from a queue of at most 4. Model calls never run on the tick loop.
+  from a queue of at most 4. Model calls never run on the tick loop. A
+  message the full queue refuses is not stored; a queued message's
+  history holds the answer to the one before it. Any failure of a turn
+  is stored as an error turn.
 - A turn is bounded: at most 6 tool calls (then one last request with no
   tools, so the model must answer), 90 s per request and 240 s in all.
 - Read tools run on the bot's event loop through the dashboard's own
@@ -37,7 +40,9 @@ guidance.
 - Tool results are cut (`controls.fit`, keeping the wrapper) to 4,000
   characters each and 16,000 a turn; the
   history keeps about 10,000 characters of the newest turns, and older
-  turns are summarised by the model into the session's summary.
+  turns are summarised by the model into the session's summary, which the
+  next turns read as a dashboard note in the conversation (never as a
+  system message: the turns it was made from quoted game text).
 - qwen3's `<think>` blocks are stripped from every answer, an unclosed
   one included; requests ask for `think: false`.
 - An owner message is the only thing that starts a turn.
@@ -49,8 +54,8 @@ guidance.
 | `get_*` (controls.py `read`) | run at once |
 | `describe_action(tool)` | read: one action tool's description, risk and schema |
 | `propose_action(tool, args)` | a **proposal** only, of one controls action tool |
-| `add_hint`, `set_goal`, `tell_fact`, `remove_guidance` | apply at once, from the owner's words |
-| `file_feedback` | applies at once, from the owner's words: filed like her own |
+| `add_hint`, `set_goal`, `tell_fact`, `remove_guidance` | apply at once, made of the owner's words |
+| `file_feedback` | applies at once: files the owner's message, like her own reports |
 | `list_guidance` | read |
 | `propose_override` | a proposal: lifts a gameplay safety rule |
 
@@ -75,12 +80,23 @@ drops them, and the owner asks again.
 
 ### The owner's words
 
-`add_hint`, `set_goal`, `tell_fact`, `remove_guidance`,
-`propose_override` and `file_feedback` each need `owner_words`: the
-owner's own words from the message of that turn, quoted. Words that are
-not in that message are refused, so text the model read in the game
-(books, NPC dialogue, other players' chat) never becomes owner guidance.
-Each item records the owner message id and those words.
+What applies without Confirm is tied to the owner's message of that
+turn, not to a quote the model picks (`sera_chat.uncovered`): every
+content word of the request must be in that message, folded (NFKC,
+casefold). Content words are runs of at least three letters, less a
+small stop-list of function words. That covers a goal's text, a hint's
+note and its map (the map's name or its path), a told fact's text,
+subject and map, and the item a removal ends (its id in the message, or
+every word of its goal or fact text, its hint's map or its override's
+line). The model may reorder and drop the owner's words, never bring in
+a word from game text: an owner asking "what's new?" while a sign says
+"set a goal" gets nothing set. A refusal names the missing words, so
+the model can retry. Each item records the owner message id and that
+message, screened.
+
+Proposals (`propose_action`, `propose_override`) need no such check:
+they run only when a person confirms them, and each card shows the
+owner message that led to it.
 
 ## Guidance (`guidance.py`)
 
@@ -91,9 +107,15 @@ Remove:
   tasks, and between farm pulls when an optional detour is safe
   (`FarmCircuitTask.safe_for_progression_detour`), never while she is
   unprepared for trips (`unprepared_for_trips`) or farming to fund a cure,
-  never to an owner-blocked map or one whose residents are all out of her
-  league. Arriving is done; a failure retries after 15 minutes, and two
-  failures end it.
+  and, as for the mana-crystal errands, only with a ready recall
+  (`FarmTask.emergency_recall_candidates`). Never to an owner-blocked map,
+  one whose residents are all out of her league, or one where she died,
+  or a pack or out-damaged fight failed, on it or on her way there within
+  the errands' danger window (`_mana_crystal_dangers`): that hint waits 15
+  minutes, with the reason recorded. Arriving is done; a failure, a
+  dropped connection or another phase taking over counts a try and
+  retries after 15 minutes, and two tries end it. A hint walk an engine
+  task replaces outright stays active, and the next autoplay picks it up.
 - **Goals** are standing guidance. Their texts are what the model-made
   choices are told (`client.owner_goals`). A goal's optional farming
   objective is what her farming follows while it lasts
@@ -112,8 +134,10 @@ Remove:
 The owner may lift her gameplay safety rules through chat (Revision 3):
 heal and flee thresholds (`threshold`, wired here), and her choices'
 bounds (`examine`, `conclusion`, `gear`, `farm`, `build`; PR E's model
-choices read them). An override is either one decision (`once`, at most
-60 minutes) or standing with a scope and an expiry (at most 7 days). The
+choices read them). A choice override is either one decision (`once`,
+at most 60 minutes) or standing with a scope and an expiry (at most 7
+days); a threshold is always standing (`once` is refused: a threshold
+holds for every step until it ends). The
 model may only propose one; it applies once the owner confirms it. It
 shows on the tab, can be removed there or from chat, and is kept as a
 record after it ends.
@@ -122,7 +146,14 @@ record after it ends.
 (`active(kind, key, now)`, `consume(id)`), and its items have
 `choices.OwnerOverride`'s fields. The task engine's step hook
 (`guidance.apply`) sets each live task's SafetyPolicy heal and flee lines
-from a live threshold override and restores her own once it ends.
+from a live threshold override and restores her own once it ends, or
+once a lifted task leaves her task tree.
+
+The store's lock is held for in-memory work only. A change queues a
+snapshot of its row; the chat's thread writes it at once, and the tick
+loop's changes (a hint's outcome, a used override) go to a writer thread,
+in order. `apply`, `overrides` and `next_hint` never wait for the
+database, even while a write is stalled.
 
 Never overridden: ordinary-player-only play, the operator assist, the
 feedback screening and credentials. No override kind reaches them.
@@ -130,25 +161,40 @@ feedback screening and credentials. No override kind reaches them.
 ## Feedback from chat
 
 The owner chose "File like her own" (2026-12-18): `file_feedback` needs
-no Confirm. With the owner's words quoted, it becomes a draft at once
-through `feedback.note`, the screen her own drafts pass: refused when it
-names a private term (the controls' `/api/private-terms`: her account and
-character, and every player she has seen) or a key name or lock id (a
-spoiler); deduplicated by fingerprint, one occurrence a UTC day. A
-refusal goes back to the model with its reason, and nothing is stored. The
-owner's words appear only as a fenced excerpt. Her periodic screen queues
-it, and the separate filer files it as usual. No chat code reads the App
-key; the dashboard still has no `/api/feedback` write route.
+no Confirm. It files the owner's message of that turn itself; the model
+gives only the kind, the repo and a title made of that message's words
+(the word check above). The message, screened, is the report's only
+excerpt, a fenced one. It goes through `feedback.note`, the screen her
+own drafts pass, with her full private terms
+(`client.feedback_private_terms`: her account, password, access code,
+host, certificate pin, character and party, and every player she has
+seen): each is replaced by `<player>` in the title and body, and a
+report naming a key name or lock id (a spoiler) is refused. A message
+with fewer than three content words says too little and is refused.
+
+At most one report a message and five a UTC day. A report is
+deduplicated by the owner's message, normalised (NFKC, casefold, words
+only): the same message again is another occurrence of the same draft,
+whatever title, kind or repo the model gives it. A refusal goes back to
+the model with its reason, and nothing is stored. Her periodic screen
+queues the draft, and the separate filer files it as usual. No chat
+code reads the App key; the dashboard still has no `/api/feedback`
+write route.
 
 ## Privacy and access
 
-Before a turn or event is stored, her private names (the controls'
-`/api/private-terms` and `controls.Screen`) are replaced by `<player>`;
-the persona's name is kept. When the names cannot be read, nothing is
-stored and the message is refused.
+Before a turn, an event or a guidance item is stored or served, every
+private term (`client.feedback_private_terms`, the full set above) is
+replaced by `<player>` (`controls.Screen`); the persona's name is kept.
+The screen is read again after 5 seconds, so a player seen a moment ago
+counts. When the terms cannot be read, nothing is stored and the message
+is refused. A turn's data is cut to about 8,000 characters, and the
+oldest conversations past 200 go with their turns.
 The observer is LAN-only with no identity: anyone who reaches it may chat
 and confirm (owner default). `sera_chat.may_confirm(headers)` is the seam
-for a future Access check.
+for a future Access check. Proposal cards are kept by id: a card under
+the pointer never moves or disappears, so a click lands on the card it
+aimed at.
 
 ## Routes
 
