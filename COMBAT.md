@@ -895,12 +895,15 @@ The rules:
   `covered=`. Without SP for a cast, or with no cone that reaches any of
   them, the sword rules apply as before, checked before she holds, so a
   sword breakout is not turned off between swings.
-- **On a walk** (owner decision, 2026-12-18). Her walk to the farm uses
-  the pack cast, the hold between casts and the cornered breakout too,
-  where it would fight: [Packs on a walk](#packs-on-a-walk-cornered-and-outclassed-2026-11-24).
-  Off the farm map the cone's walls and the authored casters are those of
-  the map she stands on and the maps tiled to it (`walk_map_node`), as
-  well as the farm area's.
+- **On a walk** (owner decision, 2026-12-18). Every walk of hers while
+  she fields the build, to the farm or anywhere else, uses the pack cast,
+  the hold between casts and the cornered breakout too, where it would
+  fight: [Packs on a walk](#packs-on-a-walk-cornered-and-outclassed-2026-11-24).
+  In a walk's fight the cone's walls are those of the map she stands on
+  and, across its seams, of the maps tiled to it, and the authored
+  casters theirs as well as the farm area's (`FarmTask.walk_terrain`,
+  lent by the walk for that call only: the farm's own tick, a seam
+  retreat's included, judges by the farm map as before).
 
 Expected effect: a pack of two or three at one or two tiles takes about 37
 damage each per 13 SP cast instead of a retreat, so 75 to 110 damage a cast.
@@ -3328,21 +3331,37 @@ below it was never reached; 100 of the 102 attacks on her missed.
   more within 4 tiles), with no hold-fire, no safety hold, no critical
   escape and no heal or meal sent this tick, and with her health above the
   farm's pack flee line (`pack_flee_line`) for the pack: the walk's fight
-  threats within `CONE_MAX_RANGE`, passers-by left out. Then the farm's
+  threats within `CONE_MAX_RANGE`, passers-by left out, and on the farm
+  map only the farm's active threats (`FarmTask.is_active_threat`: hitting
+  her, engaged, or within their detection radius), so she never opens on
+  an idle group the farm would leave. Off the farm map every such threat
+  counts: there she fights only cornered, in an approach stand or under
+  seam contact. Then the farm's
   combat guard holds (`hold_caster_combat_off`), the last cone is judged
   (`_settle_cone_effect`), and she casts at the pack (`pack_cast`, the
   shot covering at least two of it, waking no bystander: only the pack
   and her committed target are in the fight). Between casts she holds,
   or takes one gaining retreat step of her own from one beside her
   (`cone_pack_hold` with the walk's `_retreat_step`: the farm's retreat
-  knows only the farm map). A pack she cannot win (`cone_pack_hopeless`:
+  knows only the farm map), but none off a defensible square an approach
+  stand holds. Entering the hold without a cast, she sends one clear, so
+  a walk step in flight does not carry her into the pack (a cast sends
+  its own). A pack she cannot win (`cone_pack_hopeless`:
   more than 4, an authored caster, an out-of-league kind, none she can
   hurt, low SP) or with no such shot is split as before, recorded once
-  per pack and reason as `navigation-pack-split targets=... reason=...`.
+  per pack and reason as `navigation-pack-split targets=... reason=...`
+  (`cannot-cast` when she can no longer cast it at all).
   The walk's ranged pack pull stays out of it. Not on a neutral farm.
   Hold-fire keeps its meaning: on a transit map she still walks past a
   pack that leaves her alone. She casts only where she would fight it:
   cornered, an approach stand, seam contact, or the farm's own map.
+- **Every walk.** A walk that is not a farm's (home, a vendor, storage,
+  the apartment, a quest step) fights the same way while she fields a
+  cone caster build (the client's `active_build` with a cone spell,
+  `builds.build_spell`): its cone helper is a `FarmTask` with no farm
+  map, fielding that spell, used only for its cone, cast and hold rules,
+  with the walk's safety (`_fielded_cone_helper`). A farm's walk keeps
+  its farm's build: a farm that fields no cone casts none on its walk.
 - **Cornered, the cone first.** A cornered fight (above) with attackers
   beside her casts the cone at them first (`FarmTask.cone_stand`, recorded
   `navigation-cornered-cast`; any bystander but a dangerous one), holding

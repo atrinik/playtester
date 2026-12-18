@@ -57949,10 +57949,13 @@ class FirestormPackTacticsTests(unittest.TestCase):
     CORNER_WALLS = ((19, 19), (20, 19), (21, 19), (21, 20), (21, 21))
     CORNER = ((7, 8), (7, 9), (8, 9))
 
-    def walk(self, *kobolds, transit=False, walls=(), **farm):
+    def walk(self, *kobolds, transit=False, walls=(), errand=None, **farm):
         """Her walk to the farm (NavigateThenTask, the farm circuit's leg):
         on the farm map /test itself, or with ``transit`` on /road, a
-        transit map off it. ``walls``: world squares of the map she is on."""
+        transit map off it. ``walls``: world squares of the map she is on.
+        ``errand``: a walk to /test that is not the farm's (a walk home,
+        _ArriveTask) while she fields that build (active_build), her
+        Wizardry at 16."""
         client, task = self.farm(*kobolds, **farm)
         graph = WorldGraph()
         graph.nodes = {"/test": task.map_node}
@@ -57963,7 +57966,14 @@ class FirestormPackTacticsTests(unittest.TestCase):
             graph.nodes["/road"] = node
             client.state.map.path = "/road"
         node.blocked.update(walls)
-        client.world_graph = graph
+        if errand is not None:
+            from .navigation import _ArriveTask
+            client.active_build = errand
+            next(item for item in client.state.inventory
+                 if item.name == "wizardry spells").extra["level"] = 16
+            walk = NavigateThenTask(graph, "/test", _ArriveTask("savebed"),
+                                    combat_approach=True)
+            return client, task, walk
         walk = NavigateThenTask(graph, "/test", task, combat_approach=True)
         return client, task, walk
 
@@ -58034,6 +58044,8 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.assertEqual(len(detail), 1)
         self.assertIn("covered=2", detail[0])
         self.assertEqual(self.splits(client), [])
+        # The walk's terrain was lent for its defence only.
+        self.assertIsNone(task.walk_terrain_lent)
         # Between casts: one step back from the kobold beside her.
         steps = []
 
@@ -58119,12 +58131,38 @@ class FirestormPackTacticsTests(unittest.TestCase):
                                  [f"targets=100,101 reason={reason}"])
 
     def test_a_transit_maps_walls_and_casters_count_for_a_walk(self):
-        """Off the farm map the cone is judged on the map she stands on
-        (walk_map_node): its walls stop the cone, and its authored casters
-        make a pack one she splits (caster)."""
+        """In a walk's fight the cone is judged on the map she stands on
+        (FarmTask.walk_terrain, lent by the walk): its walls stop the cone,
+        those of a map tiled to it across a seam too, and its authored
+        casters make a pack one she splits (caster). The farm's own tick
+        is lent nothing."""
         client, task, walk = self.walk((9, 8), (10, 8), transit=True,
                                        walls=((21, 20),))
+        self.assertIsNotNone(task.cone_shot(client, 9, 8, 100))  # unlent
+        task.walk_terrain_lent = walk._walk_terrain(client)
         self.assertIsNone(task.cone_shot(client, 9, 8, 100))
+        # A seam two tiles east, a wall just past it on the map tiled
+        # there: the kobold across it is behind that wall, so no cone
+        # covers both (min_covered).
+        client, task, walk = self.walk((9, 8), (11, 8), transit=True)
+        road = walk.navigation.graph.nodes["/road"]
+        road.width = 22
+        road.terrain = {(x, y): 1 for x in range(22) for y in range(40)}
+        east = MapNode(path="/east", width=40, height=40)
+        east.terrain = {(x, y): 1 for x in range(40) for y in range(40)}
+        east.blocked.add((0, 20))
+        road.edges.append(MapEdge("/road", "/east", 22, 20, kind="tile"))
+        walk.navigation.graph.nodes["/east"] = east
+        task.walk_terrain_lent = walk._walk_terrain(client)
+        self.assertEqual(task.cone_shot(client, 9, 8, 100, {100, 101}).covered,
+                         (100,))
+        self.assertIsNone(task.best_cone_shot(
+            client, [(1, 9, 8, client.state.map.tile(9, 8).objects[3]),
+                     (3, 11, 8, client.state.map.tile(11, 8).objects[3])],
+            {100, 101}, min_covered=2))
+        task.walk_terrain_lent = None
+        self.assertEqual(task.cone_shot(client, 9, 8, 100, {100, 101}).covered,
+                         (100, 101))
         client, task, walk = self.walk(*self.CORNER, transit=True,
                                        walls=self.CORNER_WALLS)
         walk.navigation.graph.nodes["/road"].caster_identities.add("kobold")
@@ -58134,6 +58172,93 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.assertEqual(self.splits(client)[0],
                          "targets=100,101,102 reason=caster")
         self.assertNotIn("farm-pack-cast", self.actions(client))
+
+    def test_a_walk_pack_cast_must_cover_two(self):
+        """Two kobolds two tiles off on either side of her: every cone
+        covers one of them, so the walk's pack cast (min_covered=2) has no
+        shot and she splits them, though a cone at either would be worth
+        a finisher."""
+        client, task, walk = self.walk((10, 8), (6, 8))
+        self.assertTrue(self.defend(client, walk))
+        self.assertEqual(client.fired, [])
+        self.assertEqual(self.splits(client),
+                         ["targets=100,101 reason=no-shot"])
+
+    def test_the_walks_ranged_pull_stays_out_of_a_cone_pack(self):
+        """A pack three and four tiles off with a bystander behind it in
+        every cone: the cone case splits it (no-shot), and the walk's
+        ranged pack pull, which casts along the line with no bystander
+        rule, does not fire instead."""
+        client, task, walk = self.walk((11, 8), (12, 8), (13, 8))
+        self.assertTrue(self.defend(client, walk))
+        self.assertEqual(client.fired, [])
+        self.assertEqual(self.splits(client),
+                         ["targets=100,101 reason=no-shot"])
+
+    def test_every_walk_of_a_fielded_cone_build_casts(self):
+        """A walk home (no farm) while she fields the aoe build casts into
+        the pack and, cornered, at those beside her, by a cone helper with
+        the walk's safety; fielding melee, the walk splits as before."""
+        client, _, walk = self.walk((9, 8), (10, 8), errand="aoe")
+        self.assertTrue(self.defend(client, walk))
+        self.assertEqual(len(self.casts(client)), 1)
+        self.assertIn("farm-pack-cast", self.actions(client))
+        self.assertIs(walk._cone_helper.safety, walk.safety)
+        self.assertIsNone(walk._cone_helper.walk_terrain_lent)
+        self.assertNotIn(True, client.combat)
+        client, _, walk = self.walk(*self.CORNER, transit=True,
+                                    walls=self.CORNER_WALLS, hp=296,
+                                    errand="aoe")
+        self.kobold_hits(client)
+        QuestTests._corner(walk, client)
+        self.assertTrue(self.defend(client, walk))
+        self.assertIn("navigation-cornered-cast", self.actions(client))
+        client, _, walk = self.walk((9, 8), (10, 8), errand="melee")
+        self.assertTrue(self.defend(client, walk))
+        self.assertEqual(client.fired, [])
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertIsNone(walk._cone_helper)
+
+    def test_a_walk_holding_its_square_holds_between_casts(self):
+        """An approach stand holding a defensible square (holding): between
+        casts she does not step off it from the kobold beside her. Entering
+        the hold without a cast, one clear stops a walk step in flight."""
+        client, task, walk = self.walk((9, 8), (10, 8))
+        walk._approach_mode = lambda *args, **kwargs: "stand"
+        walk._defensible = lambda *args, **kwargs: True
+        # Her action timer runs: the hold first.
+        self.answer(client, self.ACTION_TIME)
+        client.server_ready_at = time.monotonic() + self.ACTION_TIME
+        clears = client.clears
+        self.assertTrue(self.defend(client, walk))
+        self.assertEqual((client.fired, client.direct_moves), ([], []))
+        self.assertEqual(client.clears, clears + 1)
+        walk._last_defense_action = 0.0
+        self.assertTrue(self.defend(client, walk))
+        self.assertEqual((client.fired, client.direct_moves), ([], []))
+        self.assertEqual(client.clears, clears + 1)
+        self.wait(client, task)
+        self.assertTrue(self.defend(client, walk))
+        self.assertEqual(len(self.casts(client)), 1)
+        self.assertTrue(self.defend(client, walk))
+        self.assertEqual(client.direct_moves, [])
+
+    def test_on_the_farm_map_a_walk_casts_only_at_active_threats(self):
+        """On the farm map an idle group (beyond the kobolds' authored
+        detection radius of one tile, not hitting her) is not one the
+        farm opens on: no cone case, the split as before."""
+        client, task, walk = self.walk((10, 8), (10, 9))
+        task.aggressive_detection_ranges = {"kobold": 1}
+        self.assertTrue(self.defend(client, walk))
+        self.assertEqual(client.fired, [])
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertEqual(self.splits(client), [])
+        # Hitting her, they are active: the cast.
+        client, task, walk = self.walk((10, 8), (10, 9))
+        task.aggressive_detection_ranges = {"kobold": 1}
+        self.kobold_hits(client)
+        self.assertTrue(self.defend(client, walk))
+        self.assertEqual(len(self.casts(client)), 1)
 
     def test_at_the_pack_flee_line_a_walk_heals_or_splits(self):
         """At or below the pack flee line (80% for two) she does not cast:

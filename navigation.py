@@ -6040,6 +6040,14 @@ class NavigateThenTask(BotTask):
         # (a walk's cone pack she splits), so a split repeated each tick
         # is recorded once.
         self._cone_split_noted: tuple[tuple[int, ...], str] = ((), "")
+        # A walk's cone fight: whether its hold has begun (one clear when
+        # it does), the cone helper of a fielded cone build when the walk
+        # is not a farm's (_walk_cone_task: its build and spell, and the
+        # helper), and the terrain lent to them (_walk_terrain).
+        self._cone_holding = False
+        self._cone_helper_for: tuple[str, str] = ("", "")
+        self._cone_helper: FarmTask | None = None
+        self._terrain_cache: tuple[Any, dict, frozenset] | None = None
         # The pack-avoidance replan's last tick: the map, every halo square
         # a replan has been made around since it began, and when. A halo
         # within it is not planned again (PACK_AVOID_MEMORY_SECONDS).
@@ -6127,6 +6135,7 @@ class NavigateThenTask(BotTask):
         self._cornered_hold_since = 0.0
         self._split_hold = None
         self._cone_split_noted = ((), "")
+        self._cone_holding = False
         self._pack_avoided = None
         self._still_at = None
 
@@ -6695,14 +6704,42 @@ class NavigateThenTask(BotTask):
                         self.navigation._threat_blocked.add(point)
 
     def _walk_cone_task(self, client: AtrinikClient):
-        """The walk's farm when it is a fielded cone caster's who can cast
-        it now (FarmTask.cone_caster_spell), else None: then the walk's
-        pack and cornered fights cast its cone (_defend_while_navigating)."""
+        """Whose cone the walk's pack and cornered fights cast
+        (_defend_while_navigating), or None. A farm's walk: the farm, when
+        it fields a cone caster build that can cast it now
+        (FarmTask.cone_caster_spell); a farm that does not keeps its walk
+        as it was. Any other walk (home, a vendor, storage, a quest step):
+        while she fields a cone caster build (the client's
+        ``active_build``, builds.build_spell), a cone helper: a FarmTask
+        with no farm map, fielding that spell, used only for its cone,
+        cast and hold rules, with the walk's safety."""
         task = self.task
-        if (isinstance(task, FarmTask) and
-                task.cone_caster_spell(client) is not None):
+        if not isinstance(task, FarmTask):
+            task = self._fielded_cone_helper(client)
+        if task is not None and task.cone_caster_spell(client) is not None:
             return task
         return None
+
+    def _fielded_cone_helper(self, client: AtrinikClient):
+        """The cone helper for the build she fields (_walk_cone_task), made
+        once per build and spell, or None for a build without a cone."""
+        build = str(getattr(client, "active_build", "") or "")
+        spell = ""
+        if build in builds.BUILDS:
+            levels = getattr(self.navigation.graph, "spell_levels", None)
+            spell = builds.build_spell(
+                build, client.state, levels() if callable(levels) else {})
+        if (build, spell) != self._cone_helper_for:
+            self._cone_helper_for = (build, spell)
+            self._cone_helper = None
+            if spell and CONE_SPELL.search(spell):
+                helper = FarmTask(combat_skill="wizardry spells",
+                                  combat_spell=spell, safety=self.safety)
+                helper.fielded_caster = True
+                # Made mid-call: lent the walk's terrain as from the start.
+                helper.walk_terrain_lent = self._walk_terrain(client)
+                self._cone_helper = helper
+        return self._cone_helper
 
     @staticmethod
     def _note_walk_melee(client: AtrinikClient, cone_task) -> None:
@@ -7503,7 +7540,45 @@ class NavigateThenTask(BotTask):
         phase's, the farm circuit's escape from a failed route, a walk
         home's hold while its rod's recall is under way) passes False:
         every attacker is fought as before.
+
+        For the length of the call the walk lends its farm, and the cone
+        helper of a fielded cone build (_walk_cone_task), the terrain of
+        the map she stands on (FarmTask.walk_terrain), so their cone and
+        ray rules see its walls, those across its seams and its casters.
         """
+        lent = [task for task in (
+            self.task if isinstance(self.task, FarmTask) else None,
+            self._cone_helper) if task is not None]
+        terrain = self._walk_terrain(client)
+        for task in lent:
+            task.walk_terrain_lent = terrain
+        try:
+            return await self._defend_walk(client, own_walk=own_walk,
+                                           passers=passers)
+        finally:
+            for task in (*lent, self._cone_helper):
+                if task is not None:
+                    task.walk_terrain_lent = None
+
+    def _walk_terrain(self, client: AtrinikClient):
+        """The map she stands on as FarmTask.walk_terrain takes it: its
+        node, the maps tiled to it by direction and their caster kinds;
+        None for a map the graph does not know."""
+        graph = self.navigation.graph
+        path = client.state.map.path
+        node = (getattr(graph, "nodes", None) or {}).get(path)
+        if node is None:
+            return None
+        cached = self._terrain_cache
+        if cached is None or cached[0] is not node:
+            neighbours = tiled_neighbours(graph, node)
+            cached = self._terrain_cache = (
+                node, neighbours, area_caster_identities(node, neighbours))
+        return cached
+
+    async def _defend_walk(self, client: AtrinikClient, *,
+                           own_walk: bool, passers: bool) -> bool:
+        """_defend_while_navigating's defence, with the walk's terrain lent."""
         if not self.combat_approach or not combat_allowed(client):
             # In recall mode (combat_allowed) the farm task only retreats.
             return False
@@ -7894,16 +7969,39 @@ class NavigateThenTask(BotTask):
         # (cone_pack_hopeless, or no such shot) is split as before
         # (navigation-pack-split, its reason). Not on a neutral farm,
         # whose residents do not fight until woken.
+        # A stand holding a doorway, corridor or safe square fights there:
+        # the split's retreat step would give the square up. Not with more
+        # than APPROACH_PACK_CAP beside her, nor with heals losing: then
+        # the split and cornered rules decide as anywhere else.
+        holding = bool(
+            approach_stand and node is not None and node.terrain and
+            not healing_outpaced(client) and
+            sum(threat[0] <= 1 and threat[3].target_id not in outclassed
+                for threat in nearby) <= self.APPROACH_PACK_CAP and
+            self._defensible(client, node, (m.world_x, m.world_y)))
+        # On the farm map only the farm's active threats
+        # (FarmTask.is_active_threat) count, so she never opens on an idle
+        # group the farm would leave; off it every threat she would fight
+        # does (she fights there only cornered, standing or under contact).
         cone_task = self._walk_cone_task(client)
-        cone_pack = ([threat for threat in fight_nearby
-                      if threat[0] <= cone_task.CONE_MAX_RANGE]
-                     if cone_task is not None else [])
+        cone_pack = []
+        if cone_task is not None:
+            cone_pack = [threat for threat in fight_nearby
+                         if threat[0] <= cone_task.CONE_MAX_RANGE]
+            if (cone_task is self.task and
+                    m.path == self.navigation.destination):
+                attackers = recent_hostile_attackers(client)
+                cone_pack = [threat for threat in cone_pack
+                             if cone_task.is_active_threat(
+                                 client, threat, threats, attackers)]
         cone_case = bool(
             cone_task is not None and overwhelmed and len(cone_pack) >= 2 and
             not cone_task.neutral_targets and not hold_fire and
             not safety_hold and not escape_due and
             not safety_action_issued and
             ratio > cone_task.pack_flee_line(client, cone_pack))
+        if not cone_case:
+            self._cone_holding = False
         if cone_case:
             now = time.monotonic()
             await cone_task.hold_caster_combat_off(client, now)
@@ -7913,28 +8011,49 @@ class NavigateThenTask(BotTask):
                 fight_ids.add(committed_id)
             if await cone_task.pack_cast(client, cone_pack, fight_ids,
                                          min_covered=2):
+                # A cast sends its own clear first (send_cone_cast).
+                self._cone_holding = True
                 self._cone_split_noted = ((), "")
                 self._defending = True
                 self._last_defense_action = time.monotonic()
                 return True
 
+            # Between casts: one gaining step of her own from one beside
+            # her, none while she holds a defensible square (holding).
+            # Entering the hold, one clear stops a walk step in flight
+            # from carrying her into the pack.
+            entering = not self._cone_holding
+            cleared = False
+
             async def step(client: AtrinikClient) -> bool:
+                nonlocal cleared
+                if entering:
+                    await client.clear_actions()
+                    cleared = True
+                if holding:
+                    return True
                 return await self._retreat_step(
                     client, nearby, avoid_backtrack=True, gain_only=True)
 
             if await cone_task.cone_pack_hold(client, cone_pack, step):
+                if entering and not cleared:
+                    await client.clear_actions()
+                self._cone_holding = True
                 self._defending = True
                 return True
+            self._cone_holding = False
+            # No reason means she can no longer cast it (dry: the hold
+            # found no cone).
             noted = (tuple(sorted(threat[3].target_id
                                   for threat in cone_pack)),
-                     cone_task._pack_split_reason)
+                     cone_task._pack_split_reason or "cannot-cast")
             if noted != self._cone_split_noted:
                 self._cone_split_noted = noted
                 recorder = getattr(client, "record_action", None)
                 if recorder is not None:
                     recorder("navigation-pack-split",
                              f"targets={','.join(map(str, noted[0]))} "
-                             f"reason={noted[1] or 'none'}")
+                             f"reason={noted[1]}")
         if (safe and nearest is not None and nearest[0] > 2 and
                 len(pull_pack) >= 2 and
                 (pack_offensive is None or hold_fire) and
@@ -8067,16 +8186,6 @@ class NavigateThenTask(BotTask):
                 nearest = min(beside, key=lambda threat: (
                     int(getattr(threat[3], "target_hp", 0) or 100),
                     threat[3].target_id))
-        # A stand holding a doorway, corridor or safe square fights there:
-        # the split's retreat step would give the square up. Not with more
-        # than APPROACH_PACK_CAP beside her, nor with heals losing: then
-        # the split and cornered rules decide as anywhere else.
-        holding = bool(
-            approach_stand and node is not None and node.terrain and
-            not healing_outpaced(client) and
-            sum(threat[0] <= 1 and threat[3].target_id not in outclassed
-                for threat in nearby) <= self.APPROACH_PACK_CAP and
-            self._defensible(client, node, (m.world_x, m.world_y)))
         split = (overwhelmed and not hold_fire and not safety_hold and
                  not seam_beside and not holding)
         cornered = None
