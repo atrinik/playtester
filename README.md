@@ -488,7 +488,7 @@ shows an error without breaking `/api/state`.
   leaves them out), rated in her order: dangerous (an authored level four
   or more above hers), out of league, outclassed (a pack within four
   tiles is not, unless her cone cannot hurt any of it), else in reach.
-  Other players are counted, never named or rated. The cone test is read
+  Hostile players are counted, never named or rated. The cone test is read
   without her writes, so it skips her melee-fallback check. Then her
   last offensive casts, and the ledger's last casts, splits and flights
   (`farm-pack-cast`, `navigation-pack-split`, `navigation-cornered-cast`,

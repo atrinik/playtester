@@ -61117,9 +61117,11 @@ class InternalsTests(unittest.TestCase):
         farm._cone_cast_count, farm._pack_split_reason = 2, "pack-of-3"
         farm._cone_futile_casts = 1
         # Futile lines count only while they last (FUTILE_LINE_SECONDS).
+        # Three stamps (two stale) against two live lines (one untimed):
+        # counting stamps, or counting stale ones, gives another number.
+        stale = time.monotonic() - farm.FUTILE_LINE_SECONDS - 1
         farm._futile_lines = {"fresh", "old", "untimed"}
-        farm._futile_line_at = {"fresh": time.monotonic(),
-                                "old": time.monotonic() - farm.FUTILE_LINE_SECONDS - 1}
+        farm._futile_line_at = {"fresh": time.monotonic(), "old": stale, "gone": stale}
         self.engine.task = farm
         state = self.client.state
         state.stats.update(level=5, hp=40, maxhp=100, sp=30, maxsp=60)
@@ -61363,6 +61365,99 @@ class InternalsTests(unittest.TestCase):
         self.assertEqual(set(found), {"spots", "food", "checkout", "recall-first", "route"})
         self.assertEqual((found["food"]["done"], found["food"]["running_seconds"]), (True, None))
         self.assertGreaterEqual(found["route"]["running_seconds"], 5)
+
+    def test_trips_under_other_names_and_voyages_are_followed(self):
+        from . import internals
+        from .navigation import MapEdge, MorgeeanShipKeyTask
+        ship = MorgeeanShipKeyTask(self.graph)
+        ship.navigation.status = TaskStatus.COMPLETE
+        ship.return_navigation = NavigateTask(self.graph, "/safe")
+        self.engine.task = ship
+        self.assertEqual(internals.plan(self.client, self.engine)["navigation"]["destination"],
+                         "/safe")
+        # A voyage's dialogue task, and any other task she has started.
+        trip = NavigateTask(self.graph, "/isle")
+        talk, other, idle = BotTask("talk"), BotTask("started"), BotTask("standing")
+        trip._voyage = (MapEdge("/a", "/isle", 1, 1), object(), talk)
+        trip._started, trip._standing = other, idle
+        other.status = TaskStatus.RUNNING
+        trip._cone_helper = FarmTask()
+        trip._cone_helper.status = TaskStatus.RUNNING
+        self.engine.task = trip
+        self.assertEqual(internals.task_tree(self.engine), [trip, talk, other])
+
+    def test_a_farm_walk_weighs_only_what_her_farm_would(self):
+        # The farm-only tests of her walk: a target she found unreachable
+        # (unless she is being hit), squares off the farm map, and the farm
+        # map's peaceful kinds seen from another map.
+        from . import internals
+        from .model import Tile
+        from .navigation import MapNode
+        state = self.client.state
+        farm = FarmTask()
+        farm.map_bounds = (10, 10)
+        walk = NavigateThenTask(self.graph, "/farm", farm)
+        self.engine.task = walk
+        state.map.path, state.map.world_x, state.map.world_y = "/farm", 4, 4
+
+        def place(*objects):
+            state.map.tiles.clear()
+            for (x, y), name, tag in objects:
+                state.map.tiles[(x, y)] = Tile(objects={5: MapObject(
+                    5, 1, 0, 0, name=name, target_id=tag)})
+            return [t["name"] for t in
+                    internals.combat(self.client, self.engine, self.graph)["threats"]]
+        farm._unreachable_targets[8] = time.monotonic() + 60
+        self.assertEqual(place(((9, 9), "kobold", 7), ((9, 10), "stuck", 8),
+                               ((0, 8), "off the farm", 9)), ["kobold"])
+        self.assertIn(8, farm._unreachable_targets)
+        state.messages = [(time.time(), 0, "ffffff", "The stuck kobold hit you.")]
+        self.assertEqual(place(((9, 10), "stuck", 8)), ["stuck"])
+        state.messages = []
+        # On the way: the farm's own peaceful deer across a seam is left
+        # out, a road's kobold is not.
+        self.graph.nodes["/farm"] = MapNode("/farm", width=10, height=10,
+                                            peaceful_identities={"deer"})
+        state.map.path = "/road"
+        self.assertEqual(place(((9, 9), "kobold", 7), ((9, 10), "deer", 8)), ["kobold"])
+
+    def test_no_first_archetype_load_and_no_green_players_without_content(self):
+        from . import internals
+        from .model import Tile
+        task = FarmTask()
+        task.fielded_caster, task.combat_skill, task.combat_spell = True, "wizardry", "firestorm"
+        immunities = Mock(return_value={"lava golem": frozenset({"fire"})})
+        immunities.cache_info.return_value = Mock(currsize=0)
+        with patch.object(FarmTask, "training_active", return_value=True), \
+                patch.object(internals, "cone_spell", return_value=True), \
+                patch.object(internals, "authored_cone_immunities", immunities):
+            futile = internals._futile(self.client, task)
+            self.assertFalse(futile(MapObject(5, 1, 0, 0, name="lava golem", target_id=6)))
+            immunities.assert_not_called()
+            immunities.cache_info.return_value = Mock(currsize=1)
+            self.assertTrue(futile(MapObject(5, 1, 0, 0, name="lava golem", target_id=6)))
+        # Without her authored names only a white name is a player.
+        from .observations import WHITE
+        self.client.authored_content = None
+        state = self.client.state
+        for (x, y), name, color, tag in (((9, 9), "Zoey", WHITE, 7), ((9, 10), "rat", "00ff00", 8)):
+            obj = MapObject(5, 1, 0, 0, name=name, target_id=tag)
+            obj.name_color = color
+            state.map.tiles[(x, y)] = Tile(objects={5: obj})
+        combat = internals.combat(self.client, self.engine, self.graph)
+        self.assertEqual((combat["players_in_view"], [t["name"] for t in combat["threats"]]),
+                         (1, ["rat"]))
+
+    def test_health_counts_a_shared_food_planner_once(self):
+        from . import internals
+        from .navigation import TempleFoodPlanner
+        shared = TempleFoodPlanner()
+        shared.plans._plans["food"] = Mock(future=None, running_since=None)
+        circuit = FarmCircuitTask(self.graph, [("/farm", "rat")], food_planner=shared)
+        circuit.food_planner = shared
+        self.engine.task = circuit
+        rows = internals.health(self.client, self.engine)["background_plans"]
+        self.assertEqual([row["plan"] for row in rows], ["food"])
 
     def test_stall_history_counts_each_source_per_hour(self):
         from . import internals

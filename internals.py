@@ -25,7 +25,7 @@ from .alerts import LOOP_STALL_ACTION, stall_source
 from .client import map_object_visual_name
 from .navigation import (FarmCircuitTask, NavigateTask, NavigateThenTask,
                          RecoveryTask, WorldGraph, effective_farm_objective)
-from .observations import is_player, plain
+from .observations import WHITE, is_player, plain
 from .targeting import UNRESPONSIVE_TARGET_SECONDS
 from .tasks import (POTION_FIRST_HEALTH, BotTask, FarmTask, TaskStatus,
                     authored_cone_immunities, cone_element, cone_spell,
@@ -104,7 +104,16 @@ LIVE = (TaskStatus.READY, TaskStatus.RUNNING)
 # circuit's services and the walk back from an expedition; web_server's
 # task trace follows the same), then what each task ticks otherwise.
 SERVICE_ATTRIBUTES = ("_expedition_return", *FarmCircuitTask.SERVICE_ATTRIBUTES)
-TICKED_ATTRIBUTES = ("child", "navigation", "dialog", "task")
+# What a task ticks otherwise, by name: the common ones, the ship-key
+# task's walks, a shop sweep's settlement trip, a set swap's retrieval, a
+# deposit's retrieval after it and a dialogue's leg.
+TICKED_ATTRIBUTES = ("child", "navigation", "dialog", "task", "chest_navigation",
+                     "return_navigation", "settlement", "retrieve", "then_retrieve",
+                     "_leg")
+# Held but never ticked as tasks of their own, so never followed by the
+# RUNNING fallback: a walk's hidden cone helper, a recovery's standing
+# guard, defence walk and services holder, and autoplay's set-aside child.
+NOT_TICKED = frozenset({"_cone_helper", "guard", "_defense", "services", "_stall_child"})
 
 
 def _live(value: Any) -> bool:
@@ -114,8 +123,9 @@ def _live(value: Any) -> bool:
 def _children(task: BotTask) -> list[BotTask]:
     """The live tasks ``task`` ticks, as DashboardState.task_trace follows
     them: a running service (SERVICE_ATTRIBUTES) alone, since the task
-    holds its paused walk meanwhile; else its child, navigation, dialog
-    and task. A recovery ticks its walk home and its services holder's
+    holds its paused walk meanwhile; else what it ticks by name
+    (TICKED_ATTRIBUTES), a NavigateTask's voyage dialogue, and any other
+    task it holds that is RUNNING (not NOT_TICKED). A recovery ticks its walk home and its services holder's
     services, never its standing guard or defence (which stay ready) as
     tasks of their own; a walk's hidden cone helper is not a task she
     runs either."""
@@ -130,8 +140,20 @@ def _children(task: BotTask) -> list[BotTask]:
                     if _live(value)), None)
     if service is not None:
         return [service]
-    return [value for value in (getattr(task, name, None) for name in TICKED_ATTRIBUTES)
-            if _live(value)]
+    found = [value for value in (getattr(task, name, None) for name in TICKED_ATTRIBUTES)
+             if _live(value)]
+    # A NavigateTask's voyage: (edge, voyage, the dialogue task it ticks).
+    voyage = getattr(task, "_voyage", None)
+    if isinstance(voyage, tuple) and len(voyage) == 3 and _live(voyage[2]):
+        found.append(voyage[2])
+    # Any other attribute holding a task she has started (RUNNING; a
+    # standing task that is never ticked stays READY).
+    for name, value in vars(task).items():
+        if (name not in NOT_TICKED and name not in TICKED_ATTRIBUTES and
+                isinstance(value, BotTask) and value.status is TaskStatus.RUNNING and
+                all(value is not other for other in found)):
+            found.append(value)
+    return found
 
 
 def task_tree(engine: Any) -> list[BotTask]:
@@ -308,10 +330,19 @@ def _set_aside(state: Any, target_id: int) -> bool:
                 (acked == target_id and acked_at >= expiry - UNRESPONSIVE_TARGET_SECONDS))
 
 
+def _hostile_player(obj: Any, own: str, content: Any) -> bool:
+    """Another player among the hostiles, as NavigateThenTask's player test
+    has it: without her authored names, only a white name is a player
+    (the server names weaker creatures green too)."""
+    if content is None and str(obj.name_color).casefold() != WHITE:
+        return False
+    return is_player(obj, own, content)
+
+
 def _hostiles(client: Any, graph: Any, walk: Any) -> tuple[list, int]:
     """The hostiles her walk would weigh (NavigateThenTask's tick, which
     builds its threats the same way) as (distance, view x, view y,
-    object), and how many other players are in view. Read-only copies of
+    object), and how many hostile players are in view. Read-only copies of
     its tests: set-aside actors, a farm's targets it found unreachable
     (unless she is being hit), a farm map's off-map squares, objects
     across a seam off this map (unless she is being hit), peaceful kinds
@@ -336,7 +367,7 @@ def _hostiles(client: Any, graph: Any, walk: Any) -> tuple[list, int]:
     unreachable = (getattr(task, "_unreachable_targets", None) or {}) if farming else {}
     threats, players = [], 0
     for x, y, obj in m.targets(friendly=False):
-        if is_player(obj, own, content):
+        if _hostile_player(obj, own, content):
             players += 1
             continue
         if _set_aside(state, obj.target_id):
@@ -393,7 +424,10 @@ def _futile(client: Any, task: Any) -> Callable[[Any], bool] | None:
         now = time.monotonic()
         if float((task._cone_futile_ids or {}).get(obj.target_id, 0.0) or 0.0) > now:
             return True
-        immunities = authored_cone_immunities() if element else {}
+        # Never the first archetype load on a dashboard poll: until her own
+        # fights loaded them, no authored immunity is read.
+        loaded = authored_cone_immunities.cache_info().currsize
+        immunities = authored_cone_immunities() if element and loaded else {}
         if element and any(element in immunities.get(label.casefold().strip(), ())
                            for label in (obj.name, map_object_visual_name(client, obj),
                                          map_object_semantic(client, obj)) if label):
@@ -411,7 +445,7 @@ def _threats(client: Any, graph: Any, farm: FarmTask | None,
     DANGER_LEVEL_GAP or more above hers, the walk's avoid line), out of
     league (a kind that out-healed her), outclassed
     (NavigateThenTask.outclassed_in over all of them, with a farm walk's
-    futile test), else in reach; and how many other players are in view."""
+    futile test), else in reach; and how many hostile players are in view."""
     state = client.state
     m = state.map
     every, players = _hostiles(client, graph, walk)
@@ -553,6 +587,7 @@ def _plan_holders(task: BotTask) -> list[Any]:
     return [holder for holder in holders if holder is not None]
 
 
+
 def health(client: Any, engine: Any, now: float | None = None) -> dict[str, Any]:
     """The event loop's lag (LoopWatchdog), the planner worker's jobs and
     queue, the background plans of her running trips, the shadow planner's
@@ -560,9 +595,14 @@ def health(client: Any, engine: Any, now: float | None = None) -> dict[str, Any]
     now = time.time() if now is None else now
     watchdog = getattr(client, "loop_watchdog", None)
     tasks = task_tree(engine)
-    plans = []
+    plans, seen = [], set()
     for task in tasks:
         for holder in _plan_holders(task):
+            # A planner two tasks share (autoplay's temple-food planner,
+            # lent to its circuit) is listed once.
+            if id(holder) in seen:
+                continue
+            seen.add(id(holder))
             for name, entry in list((getattr(holder, "_plans", None) or {}).items()):
                 future = getattr(entry, "future", None)
                 since = getattr(entry, "running_since", None)
