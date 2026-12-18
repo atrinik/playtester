@@ -36838,7 +36838,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=43", page)
+        self.assertIn(b"/app.js?v=44", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -60472,8 +60472,17 @@ class InterpreterTests(unittest.TestCase):
             {"kind": "weakness", "name": "kobold", "attack": "tickling"},
             {"kind": "key-name", "name": 7}, "brass key", None,
         ]
-        found, discarded = validate(json.dumps({"facts": bad}), observation, self.NAMES, tag)
+        reasons = collections.Counter()
+        found, discarded = validate(json.dumps({"facts": bad}), observation, self.NAMES, tag,
+                                    reasons)
         self.assertEqual((found, discarded), ([], len(bad)))
+        # Each discard says why (shown on the Knowledge tab).
+        self.assertEqual(reasons, collections.Counter({
+            "malformed claim": 5, "name not in the text": 1,
+            "name she does not know": 1, "no known attack type": 1}))
+        reasons = collections.Counter()
+        validate("not json", observation, self.NAMES, tag, reasons)
+        self.assertEqual(reasons, collections.Counter({"not the schema's JSON": 1}))
         # Without the names list nothing validates.
         good = json.dumps({"facts": [{"kind": "key-name", "name": "brass key"}]})
         self.assertEqual(validate(good, observation, None, tag), ([], 1))
@@ -60493,7 +60502,12 @@ class InterpreterTests(unittest.TestCase):
         status = interpreter.status()
         self.assertEqual((status["facts"], status["discarded"], status["answered"]),
                          (0, len(bad), 1))
-        self.assertEqual(status["last_error"], "answer did not validate")
+        # Turned down by validation: a reject with its reasons, not an error.
+        self.assertEqual((status["rejected"], status["errors"], status["last_error"]),
+                         (1, 0, ""))
+        self.assertTrue(status["last_reject"])
+        self.assertEqual(sum(status["discard_reasons"].values()), len(bad))
+        self.assertIsNone(interpreter.backoff_until)
         self.assertEqual(self.store.hypotheses("Sera"), [])
         self.assertEqual(self.store.interpretation_candidates(
             "Sera", interpreter.tag, ("book",)), [])
@@ -60652,6 +60666,72 @@ class InterpreterTests(unittest.TestCase):
         modules = {name for pair in imports for name in pair if name}
         self.assertLessEqual(modules, {"facts", "observations", "planner"})
 
+    def test_each_discard_names_its_reason(self):
+        from . import interpreter as interp
+        tag = "llm/medium/p1"
+
+        def reasons(answer, observation, names=self.NAMES):
+            counted = collections.Counter()
+            interp.validate(json.dumps({"facts": answer}), observation, names, tag, counted)
+            return dict(counted)
+
+        door = {"text": "The door and the doors open with the brass key.", "source_key": "book:x"}
+        names = self.NAMES | {"door"}
+        # Generic names are refused before (and apart from) unknown ones.
+        self.assertEqual(reasons([{"kind": "key-name", "name": "door"},
+                                  {"kind": "key-name", "name": "doors"}], door, names),
+                         {interp.GENERIC_NAME: 2})
+        # Her side, not the model's: no names to check against, no subject.
+        good = [{"kind": "key-name", "name": "brass key"}]
+        self.assertEqual(reasons(good, door, None), {interp.NO_NAMES: 1})
+        self.assertEqual(reasons(good, {"text": door["text"]}), {interp.NO_SUBJECT: 1})
+        # A valid claim past the per-reading cap.
+        both = {"text": "The brass key is here; kobolds are weak to fire.", "source_key": "book:x"}
+        with patch.object(interp, "FACTS_PER_READING", 1):
+            self.assertEqual(reasons(good + [{"kind": "weakness", "name": "kobolds",
+                                              "attack": "fire"}], both),
+                             {interp.OVER_LIMIT: 1})
+
+    def test_an_answer_that_keeps_some_claims_is_not_a_reject(self):
+        reading = self.reading()
+        self.replies.append((200, interpreter_answer([
+            {"kind": "key-name", "name": "brass key", "quote": "", "confidence": 0.4},
+            {"kind": "key-name", "name": "golden key", "quote": "", "confidence": 0.4}])))
+        interpreter = self.interpreter()
+        interpreter.offer("Sera", reading)
+        interpreter.step()
+        status = interpreter.status()
+        self.assertEqual((status["rejected"], status["errors"], status["last_reject"],
+                          status["discarded"], status["discard_reasons"]),
+                         (0, 0, "", 1, {"name not in the text": 1}))
+
+    def test_rejects_are_counted_once_each_with_their_own_reasons(self):
+        import sqlite3
+        interpreter = self.interpreter()
+        first, second = self.reading(), self.reading("The brass key sleeps below the lake.")
+        # The store fails once: the reading is re-sent, and counted once.
+        self.replies.append((200, interpreter_answer([{"kind": "key-name", "name": "golden key"}])))
+        with patch.object(self.store, "record_interpretation", side_effect=sqlite3.OperationalError):
+            interpreter.offer("Sera", first)
+            with self.assertRaises(sqlite3.Error):
+                interpreter.step()
+        self.assertEqual((interpreter.rejected, dict(interpreter.discard_reasons)), (0, {}))
+        self.replies.append((200, interpreter_answer([{"kind": "key-name", "name": "golden key"}])))
+        interpreter.offer("Sera", first)
+        interpreter.step()
+        self.replies.append((200, interpreter_answer([{"kind": "key-name", "name": "kobold king"},
+                                                      {"kind": "key-name", "name": "kobold king"}])))
+        interpreter.offer("Sera", second)
+        interpreter.step()
+        status = interpreter.status()
+        # The last reject says only its own answer's reasons.
+        self.assertEqual((status["rejected"], status["last_reject"], status["discard_reasons"]),
+                         (2, "name not in the text (2)", {"name not in the text": 3}))
+
+    def test_the_null_and_local_interpreters_report_the_same_fields(self):
+        from .interpreter import NullInterpreter
+        self.assertEqual(set(NullInterpreter().status()), set(self.interpreter().status()))
+
     def test_the_dashboard_shows_the_interpreter(self):
         client = AtrinikClient(ClientConfig(character="Sera"))
 
@@ -60775,6 +60855,10 @@ class InterpreterTests(unittest.TestCase):
         self.assertEqual(self.store.interpretation_candidates(
             "Sera", interpreter.tag, ("book",)), [])
         self.assertEqual(interpreter._failures, 2)
+        # A skip is a discard with its own reason, never a reject.
+        status = interpreter.status()
+        self.assertEqual((status["discard_reasons"], status["rejected"]),
+                         ({"reading skipped after refusals": 1}, 0))
         # Each skip needs a fresh real answer first: a later change of the
         # endpoint never burns her readings one by one.
         self.assertFalse(interpreter._endpoint_ok)
