@@ -9,6 +9,7 @@ import logging
 import os
 import time
 from pathlib import Path
+from typing import Any
 
 from . import hunger
 from .build_info import build_info
@@ -112,6 +113,25 @@ def parser() -> argparse.ArgumentParser:
         in ("1", "true", "yes", "on"),
         help="record how the operator character fights while it is in view "
              "and she is not fighting (default: off; recording only)",
+    )
+    p.add_argument(
+        "--interpreter-url",
+        default=os.getenv("ATRINIK_BOT_INTERPRETER_URL", ""),
+        help="an OpenAI-compatible local model endpoint (POST {URL}/v1/chat/"
+             "completions) that reads authored books and quest texts no parser "
+             "explained into hypotheses (default: empty, off; nothing is sent)",
+    )
+    p.add_argument(
+        "--interpreter-model",
+        default=os.getenv("ATRINIK_BOT_INTERPRETER_MODEL", "") or "medium",
+        help="the model the interpreter endpoint is asked for (default: %(default)s)",
+    )
+    p.add_argument(
+        "--interpreter-key-file", type=Path,
+        default=(Path(os.environ["ATRINIK_BOT_INTERPRETER_KEY_FILE"])
+                 if os.getenv("ATRINIK_BOT_INTERPRETER_KEY_FILE") else None),
+        help="owner-only (0600) file holding the interpreter endpoint's bearer "
+             "key; never pass the key itself (default: no key)",
     )
     p.add_argument(
         "--food-obsolete", choices=hunger.SETTINGS,
@@ -712,6 +732,30 @@ def autoplay_hold_reason(client) -> str:
     return ""
 
 
+def start_interpreter(client: Any, args: argparse.Namespace) -> None:
+    """Start the optional interpreter (interpreter.py) when the owner
+    configured an endpoint; otherwise the client keeps the no-op. A bad URL
+    or key file leaves it off with an error, and the game goes on."""
+    from . import interpreter
+
+    url = str(getattr(args, "interpreter_url", "") or "")
+    if not url.strip():
+        return
+    content = client.authored_content
+    try:
+        client.interpreter = interpreter.build(
+            url, model=str(getattr(args, "interpreter_model", "") or interpreter.DEFAULT_MODEL),
+            key_file=getattr(args, "interpreter_key_file", None),
+            store=client._memory_store,
+            names=lambda: content.names if content is not None else None,
+            character=lambda: getattr(client, "_memory_character", "") or "")
+    except interpreter.InterpreterConfigError as error:
+        logging.getLogger(__name__).error("interpreter off: %s", error)
+        return
+    client.interpreter.start()
+    logging.getLogger(__name__).info("interpreter on: %s", client.interpreter.tag)
+
+
 async def main_async(args: argparse.Namespace) -> None:
     from .autoplay import AutoplayTask, IdleSurvival
     from .catalog_quest_tasks import (AllFormalQuestsTask, CatalogQuestTask,
@@ -851,6 +895,7 @@ async def main_async(args: argparse.Namespace) -> None:
                 # The game goes on; only operator assist stays unavailable.
                 logging.getLogger(__name__).error(
                     "operator assist unavailable: %s", error)
+        start_interpreter(client, args)
         web_server = WebControlServer(
             client, engine, graph, args.listen, args.web_port,
             operator_character=args.operator_character,
@@ -902,6 +947,8 @@ async def main_async(args: argparse.Namespace) -> None:
     finally:
         screening.cancel()
         watching.cancel()
+        if hasattr(getattr(client, "interpreter", None), "stop"):
+            client.interpreter.stop()
         if client.farm_analyzer is not None:
             await client.farm_analyzer.close()
         if web_server is not None:

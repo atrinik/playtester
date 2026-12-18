@@ -38,6 +38,7 @@ from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_far
 from . import route_blocks
 from . import terrain
 from . import route_events, route_shadow, storage
+from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
 from .dialogue_edges import dialogue_summary
 from .unlocks import gate_counts, unlock_state
@@ -511,6 +512,35 @@ class DashboardState:
                     "error": "learned subjects unavailable"}
         return {"subjects": [], **summary,
                 "weights": route_events.WEIGHTS, "half_lives": route_events.HALF_LIVES}
+
+    async def refresh_route_learned(self) -> None:
+        """Re-read her learned route subjects in a thread
+        (asyncio.to_thread) when they are due, so route_learned answers
+        from their cache. Live on 2026-12-18 (v1.167.0) the read on the
+        loop, every 30 s, stalled it four times over a second. One re-read
+        runs at a time; a second poll waits for it. Her memory store is
+        made here, on the loop."""
+        recorder = route_events.recorder(self.client)
+        if recorder is None or not recorder.learned_due():
+            return
+        task = getattr(self, "_route_learned_task", None)
+        if (task is None or task.done() or
+                task.get_loop() is not asyncio.get_running_loop()):
+            task = self._route_learned_task = asyncio.ensure_future(
+                self._read_route_learned(recorder))
+        await asyncio.shield(task)
+
+    async def _read_route_learned(self, recorder: route_events.RouteRecorder) -> None:
+        character = recorder.character
+        try:
+            store = self.client._memory_store()
+            read = await asyncio.to_thread(route_events.read_learned, store,
+                                           character, recorder.clock())
+        except Exception as error:
+            # Kept too: not asked again on every poll.
+            log.warning("learned route subjects not readable: %s", error)
+            read = {"error": "learned subjects unavailable"}
+        recorder.install_learned(character, read)
 
     def route_shadow(self) -> dict[str, Any]:
         """Shadow planning with learned costs, read-only (docs/ROUTING.md
@@ -1046,6 +1076,7 @@ class DashboardState:
             "post_mortems": list(reversed(
                 getattr(self.client, "post_mortems", [])[-10:])),
             "alerts": self.alerts(),
+            "interpreter": self.interpreter(),
             # Built only for the polls that ask for it (the slow one).
             **({"equipment": self.equipment()}
                if include is None or "equipment" in include else {}),
@@ -1059,6 +1090,15 @@ class DashboardState:
             **({"key_hunts": self.key_hunts()}
                if include is None or "key_hunts" in include else {}),
         }
+
+    def interpreter(self) -> dict[str, Any]:
+        """The optional interpreter's indicator (interpreter.py): off or the
+        model, its queue, facts produced and the last error. In-memory
+        counters only; never the endpoint or its key."""
+        try:
+            return dict(self.client.interpreter.status())
+        except Exception:   # never let the indicator break /api/state
+            return NullInterpreter().status()
 
     def dialogue_edges(self) -> dict[str, Any]:
         """The dialogue_edges flag, each compiled voyage and whether it is
@@ -1370,6 +1410,9 @@ class WebControlServer:
             include = {
                 key for value in parse_qs(query).get("include", [])
                 for key in value.split(",") if key}
+            if not include or "route_learned" in include:
+                # Her memory is read in a thread, never on the loop.
+                await self.dashboard.refresh_route_learned()
             snapshot = self.dashboard.snapshot(include or None)
             if not include or "trends" in include:
                 # A day of buckets: built only for polls that ask for it.
@@ -1407,7 +1450,7 @@ class WebControlServer:
             character = getattr(self.client, "_memory_character", "")
             # Facts too (facts.py): ?fact_kind=KIND&fact_limit=N.
             observations, counts, busy = [], {}, False
-            facts, fact_counts = [], {}
+            facts, fact_counts, hypothesis_counts = [], {}, {}
             if character:
                 memory = self.client._memory_store()
                 try:
@@ -1421,15 +1464,18 @@ class WebControlServer:
                     facts = memory.facts(
                         character, limit=int((params.get("fact_limit") or ["100"])[0]),
                         kind=(params.get("fact_kind") or [""])[0],
-                        timeout=KNOWLEDGE_READ_TIMEOUT)
+                        include_hypotheses=True, timeout=KNOWLEDGE_READ_TIMEOUT)
                     fact_counts = memory.fact_counts(
                         character, timeout=KNOWLEDGE_READ_TIMEOUT)
+                    hypothesis_counts = memory.fact_counts(
+                        character, hypotheses=True, timeout=KNOWLEDGE_READ_TIMEOUT)
                 except sqlite3.OperationalError:
                     observations, counts, busy = [], {}, True
-                    facts, fact_counts = [], {}
+                    facts, fact_counts, hypothesis_counts = [], {}, {}
             await self._reply(writer, 200, _json_bytes({
                 "observations": observations, "counts": counts, "busy": busy,
                 "facts": facts, "fact_counts": fact_counts,
+                "hypothesis_counts": hypothesis_counts,
                 "persist_tile_facts": bool(getattr(
                     self.client.config, "persist_tile_facts", False)),
                 "authored_index": getattr(self.client, "authored_content", None) is not None}))

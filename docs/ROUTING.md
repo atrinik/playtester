@@ -618,7 +618,11 @@ starvations.
   `dialogue_edges`, `unlocks`). With learned costs on, her learned model
   is refreshed on the loop and frozen on the copy (its state reads as
   never stale), so `route_costs.learned_model` on the worker returns it
-  and never opens her memory database.
+  and never opens her memory database. The refresh on the loop reads
+  her memory there only for her first model (or an explicit
+  `refresh=True`): a due re-read is a brief job on the worker, and the
+  loop keeps the model it has until it collects the answer (P6, **Kit
+  and recovery**; 2026-12-18).
 - **The worker never touches the loop's graph caches.** The map data never
   changes after `WorldGraph.build`, but searches fill and clear derived
   caches (`_component_cache`, `_route_open_cache`, `_aggro_pack_cache`,
@@ -826,14 +830,63 @@ starvations.
     (60 s). A plan's first offer after her keys or journal change is
     still checked on the loop when no dashboard read came first, or
     before the worker has answered one (queued behind a ranking).
+    Superseded for background plans and reach verdicts by the next
+    bullet (2026-12-18): only a plan on the loop, a voyage about to be
+    taken and the exclusion wait still check there.
+- **Her reach verdicts and plans' offers too (2026-12-18).** Live on
+  v1.167.0 with `dialogue_edges` on, she stalled 21 times in 18 hours,
+  1.0 to 2.4 s each, in the same `_component_states` chain: whenever her
+  offer's inputs changed (access set, journal, savebed, refusals), the
+  first caller to miss the one-entry cache checked every voyage's route
+  back on the loop, most often a farm tick's route-death reach
+  (`_reachable_from`, which asked for the offer before its own cache)
+  or a background plan's inputs (`plan_inputs`). Those callers, and the
+  farm shadow's snapshot, now ask with `dialogue_offer(..., wait=False)`:
+  on a miss the worker is asked (the dashboard's brief job) and, until
+  it answers, they get the *interim* offer (`pending` set: no voyage, her
+  gated exits closed as they are now). Nothing plans on it: the reach
+  verdict stays undecided (None, as while its own search runs) and its
+  cache is not filled; the shadow skips that comparison; a plan on the
+  worker settles it first (`dialogue_edges.settled`, in
+  `NavigateTask._plan`), running the same check there on its planner
+  view. The check (`RouteBackCheck`) runs once for its inputs on each
+  worker, whichever asks first there, the brief job or a plan (a worker
+  that replaced an abandoned one has a lock of its own and never waits
+  for the abandoned check). In the `EVALUATE_RETRY_SECONDS` after a
+  failed check no job is asked for, and each interim offer then carries
+  a check of its own, so every plan given one checks for itself on the
+  worker. Either way no edge failure,
+  exclusion, quarantine or refusal is ever recorded against a trip
+  planned without its voyages. The cache keeps
+  `OFFER_CACHE_ENTRIES` (4) sets of inputs, replaced whole (a plan on
+  the worker reads it through her planning client). A check with no
+  answer after `CHECK_MAX_PENDING_SECONDS` (300 s; its worker was
+  replaced) is asked again. The rarer callers still wait for the offer
+  for her state now, checked there and then on a miss: a trip's plan on
+  the loop (an urgent trip while the worker is busy, a care walk), a
+  voyage about to be taken (`_take_voyage`) and the exclusion wait's
+  open-route checks; by then a farm tick or plan has mostly had the
+  worker check her new inputs.
+- **Learned-cost reads off the loop (2026-12-18).** The same day, seven
+  more stalls over a second were SQLite reads of her learned rows on the
+  loop, each with a fresh connection: three of her learned model's
+  30-second re-read (`route_costs.learned_model`, from the farm shadow's
+  `request_farm`) and four of the dashboard's learned subjects
+  (`RouteRecorder.learned`, from `/api/state`). A due model re-read is
+  now a `brief` job on the worker and the loop keeps its model until it
+  collects the answer; only her first model is read on the loop. The
+  dashboard's subjects are read in a thread (`asyncio.to_thread`) that
+  `/api/state` awaits before it answers; one read runs at a time. Her
+  memory store is made on the loop, and each read opens its own
+  connection.
 
 Still on the loop, each measured offline from `world_7_79` and visible to
 the watchdog when it runs long: a care crossing's walk to her savebed
 (`_begin_care_staging`); an essential or critical trip's plan while the
 worker is busy; the other direct `_plan` probes outside a trip's start
-and replan; a plan's first dialogue offer after her keys or journal
-change when the worker has not checked them yet (0.7 s cold, cached on
-her client after); `town_safely_reachable`, which
+and replan; a loop plan's, voyage's or exclusion wait's first dialogue
+offer after her keys or journal change when the worker has not checked
+them yet (0.7 s cold, cached on her client after); `town_safely_reachable`, which
 caps its new strict plans per call; and `graph_route_open` in
 `_wait_for_exclusions` (cooperative only in `graph_route_open_async`).
 
@@ -2641,7 +2694,9 @@ three tables. The planner is unchanged. Notes against the text above:
   a read-only **Learned routes** section: the 25 subjects with the highest
   provisional cost (4.4's weights and half-lives, without the kit rule or
   traversal recovery, which are P6's), their signals, the last event and
-  when the cost falls below half, re-read at most every 30 s. Metrics:
+  when the cost falls below half, re-read at most every 30 s, in a
+  thread (`DashboardState.refresh_route_learned`, which `/api/state`
+  awaits before it builds its answer), never on the event loop. Metrics:
   `route_events_total{signal}`, once per occurrence (a death with a map,
   an edge and a cell row counts one); the plan and learned-subject metrics of 4.8
   come with P6.
@@ -2697,7 +2752,12 @@ the live plans. Notes against the text above:
   predicate on the four fields a row keeps, and
   `CombatProfile.no_survivability_gain` now calls it. Each distinct kit
   text is parsed once per model. The model is re-read early after any
-  write that changed something, traversals and recoveries included. A safe pass is a
+  write that changed something, traversals and recoveries included. Only
+  her first model is read on the event loop: each re-read there is a
+  `brief` job on the planner worker (`route_costs._refresh_on_worker`,
+  one at a time, asked again after `MODEL_JOB_MAX_PENDING_SECONDS`), and
+  the loop keeps the model it has until a later call collects the answer.
+  A safe pass is a
   timed crossing with no damage or recall on that visit; it multiplies the
   map's and the edge's earlier recall, damage and blocked rows by 0.7, in
   a new `recovery` column of `route_events`. Deaths keep 1; cells never

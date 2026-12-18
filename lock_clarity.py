@@ -46,7 +46,8 @@ yet; each draft says so.
 every sign and magic mouth on or next to it is a default lock sentence (or
 there is none), nothing she read within ``NEAR`` squares states any key
 name, key holder, lock colour or that it does not open, and no stored fact
-names this door's key or one of its carriers. Such doors are items of
+names this door's key or one of its carriers (the interpreter's hypotheses,
+facts.is_hypothesis, never count). Such doors are items of
 their region's draft. Nothing here touches the network.
 """
 
@@ -411,6 +412,9 @@ def generic(site: LockSite, *, days: Collection[str], rows: Iterable[dict[str, A
         return False
     holders = {holder.casefold() for holder in site.holders}
     for row in facts:
+        if fact_parsers.is_hypothesis(row):
+            # The interpreter's guesses never decide a verdict (4.3.3).
+            continue
         value = str(row.get("value") or "")
         if row.get("kind") == "key-name" and _matches_key(value, site.key_names):
             return False

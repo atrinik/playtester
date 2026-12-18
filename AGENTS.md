@@ -42,6 +42,16 @@
   are positions only and a fight with one in view is dropped; no player's name is
   stored. Following the owner and rules from what she saw (W2, W3) need a
   new owner decision.
+- The optional offline interpreter (docs/LEARNING_AND_FEEDBACK.md 4.3.3,
+  `interpreter.py`) stays off unless the owner sets `--interpreter-url`;
+  then only authored readings no parser explained go to that local
+  endpoint, from its own thread, never the tick loop. Its facts (parser
+  `llm/...`, confidence at most 0.5) are hypotheses: `BotMemory.facts`
+  leaves them out unless asked. Only the dashboard and the lock-trial
+  ranking (F7, through `BotMemory.hypotheses`) may read them; never let
+  them open a route, file feedback, decide a fight or a hint-clarity
+  verdict. The endpoint key comes only from an owner-only key file and is
+  never logged, shown or stored.
 - Her connection, safety, combat and every task tick share one asyncio
   event loop. Never run a whole-world route search or a ranking of many
   routes on it: run it on the planner worker (`planner.py`,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import calendar
 from collections import deque
 import contextlib
@@ -31,6 +32,7 @@ from .alerts import ProgressWatch
 from .memory import FEEDBACK_RENDER_STATUSES, FEEDBACK_SYNC_STATUSES, BotMemory
 from .metrics import BotMetrics
 from . import facts as fact_parsers
+from .interpreter import NullInterpreter, SOURCES as _INTERPRETER_SOURCES
 from . import feedback
 from . import feedback_producers
 from . import lock_clarity
@@ -420,6 +422,10 @@ class AtrinikClient:
         self.animations = self._load_animations()
         # Background farm ranking; set by the CLI when the bundle provides it.
         self.farm_analyzer = None
+        # The optional offline interpreter (interpreter.py, 4.3.3): off (the
+        # no-op) unless the owner configures an endpoint; ``_observe`` only
+        # offers it readings, it never waits on it.
+        self.interpreter = NullInterpreter()
         # Her own readings (observations.py), kept in memory's observations
         # table. The authored-text index is loaded by the CLI at start-up;
         # without it only unattributed fact lines are kept.
@@ -1609,36 +1615,70 @@ class AtrinikClient:
                 self.state.farm_zone_last_checked)
         self._persist_character_memory()
 
-    def _lore_attempt_signature(self, item: Item) -> str:
-        literacy = next((
+    @staticmethod
+    def _literacy_level(inventory: list[Item]) -> int:
+        return next((
             int(skill.extra.get("level", 0) or 0)
-            for skill in self.state.inventory
+            for skill in inventory
             if skill.item_type == c.TYPE_SKILL and
             skill.name.casefold() == "literacy"), 0)
+
+    @staticmethod
+    def _lore_signature(literacy: int, item: Item) -> str:
         return json.dumps(
             [literacy, item.face, item.item_type, item.name.casefold()],
             ensure_ascii=False, separators=(",", ":"))
 
+    def _lore_index(self, inventory: list[Item]) -> tuple[
+            int, dict[str, list[int]], dict[int, int]]:
+        """Her Literacy level, read once, and for one pass over her
+        inventory each signature's positions and each tag's first one."""
+        literacy = self._literacy_level(inventory)
+        positions: dict[str, list[int]] = {}
+        first_tag: dict[int, int] = {}
+        for index, candidate in enumerate(inventory):
+            positions.setdefault(self._lore_signature(literacy, candidate),
+                                 []).append(index)
+            first_tag.setdefault(candidate.tag, index)
+        return literacy, positions, first_tag
+
+    def _lore_occurrence(self, item: Item, index: tuple) -> tuple[str, int]:
+        """The book's signature and which occurrence of it this is: the
+        books with its signature up to the first entry that is it or has
+        its tag (all of them when none does)."""
+        literacy, positions, first_tag = index
+        signature = self._lore_signature(literacy, item)
+        found = positions.get(signature, [])
+        stop = first_tag.get(item.tag)
+        return signature, (len(found) if stop is None
+                           else bisect.bisect_right(found, stop))
+
     def lore_book_attempted(self, item: Item) -> bool:
         """Whether this occurrence was tried at the current Literacy level."""
-        signature = self._lore_attempt_signature(item)
-        occurrence = 0
-        for candidate in self.state.inventory:
-            if self._lore_attempt_signature(candidate) == signature:
-                occurrence += 1
-            if candidate is item or candidate.tag == item.tag:
-                break
+        signature, occurrence = self._lore_occurrence(
+            item, self._lore_index(self.state.inventory))
         return self.state.lore_attempt_counts.get(signature, 0) >= occurrence
+
+    def lore_books_attempted(self) -> dict[int, bool]:
+        """lore_book_attempted for every book in her inventory, by its
+        id(), in one pass: her Literacy read once and each item's
+        signature made once. Live on 2026-12-18 (v1.167.0) the check
+        book by book, each signature rescanning her inventory, stalled
+        the event loop four times over a second (maintain_inventory)."""
+        inventory = self.state.inventory
+        index = self._lore_index(inventory)
+        counts = self.state.lore_attempt_counts
+        attempted = {}
+        for item in inventory:
+            if item.item_type == c.TYPE_BOOK:
+                signature, occurrence = self._lore_occurrence(item, index)
+                attempted[id(item)] = counts.get(signature, 0) >= occurrence
+        return attempted
 
     def mark_lore_book_attempted(self, item: Item) -> None:
         """Persist an occurrence count without relying on reconnect tags."""
-        signature = self._lore_attempt_signature(item)
-        occurrence = 0
-        for candidate in self.state.inventory:
-            if self._lore_attempt_signature(candidate) == signature:
-                occurrence += 1
-            if candidate is item or candidate.tag == item.tag:
-                break
+        signature, occurrence = self._lore_occurrence(
+            item, self._lore_index(self.state.inventory))
         self.state.lore_attempt_counts[signature] = max(
             occurrence, self.state.lore_attempt_counts.get(signature, 0))
         character = self.state.player_name or self.config.character
@@ -2673,7 +2713,7 @@ class AtrinikClient:
             # repeat the same parser set read stores none again.
             found = self._parse_facts(observation)
             try:
-                _, stored = self._memory_store().record_observation_facts(
+                row_id, stored = self._memory_store().record_observation_facts(
                     character, observation.row(),
                     [fact.row(at=observation.at) for fact in found], fact_parsers.VERSION)
             except sqlite3.Error as error:
@@ -2683,12 +2723,27 @@ class AtrinikClient:
                 log.exception("observation not kept")
                 continue
             self._feedback_from_observation(observation.row())
+            if not found and observation.authored:
+                self._offer_interpreter(character, observation, row_id)
             if self.metrics is not None:
                 self.metrics.observation(observation.source_kind)
                 # Facts come only from what was kept: the row is their source.
                 for fact, (_, created) in zip(found, stored):
                     if created:
                         self.metrics.fact(fact.kind, fact.status)
+
+    def _offer_interpreter(self, character: str, observation: Observation,
+                           row_id: int) -> None:
+        """Offer an authored reading no parser explained to the interpreter
+        (a deque append; it re-checks the row in her memory before sending)."""
+        interpreter = getattr(self, "interpreter", None)
+        if interpreter is None or not getattr(interpreter, "active", False) or \
+                observation.source_kind not in _INTERPRETER_SOURCES:
+            return
+        try:
+            interpreter.offer(character, row_id)
+        except Exception:
+            log.exception("interpreter offer failed")
 
     def store_fight(self, row: dict[str, Any]) -> bool:
         """Keep one fight row (terrain.py) for the character it belongs to,

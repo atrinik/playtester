@@ -2992,9 +2992,12 @@ class PlanInputs:
 
 
 def plan_inputs(client: AtrinikClient, graph: "WorldGraph") -> PlanInputs:
-    """Her plan inputs now (PlanInputs). Call on the loop."""
+    """Her plan inputs now (PlanInputs). Call on the loop. Her dialogue
+    offer is never checked here: while the worker checks her new inputs'
+    routes back it is the interim offer, which the plan settles on the
+    worker (NavigateTask._plan)."""
     return PlanInputs(route_blocks.owner_walls(client),
-                      dialogue_edges.dialogue_offer(client, graph),
+                      dialogue_edges.dialogue_offer(client, graph, wait=False),
                       unlocks.unlock_state(client, graph).access)
 
 
@@ -3774,7 +3777,10 @@ class NavigateTask(BotTask):
         _check_cancelled(client)
         inputs = _plan_inputs_of(client)
         if inputs is not None:
-            self._walls, self._offer = inputs.walls, inputs.offer
+            # An interim offer (plan_inputs) is checked here, on the
+            # worker, once for every plan given it.
+            self._walls = inputs.walls
+            self._offer = dialogue_edges.settled(inputs.offer)
         else:
             self._walls = route_blocks.owner_walls(client)
             self._offer = dialogue_edges.dialogue_offer(client, self.graph)
@@ -11281,8 +11287,12 @@ def _reachable_from(client: AtrinikClient, graph: "WorldGraph", origin,
     """
     path, xy, component, _ = origin
     # With the dialogue_edges flag on, reach follows the planner: offered
-    # voyages count, closed quest gates do not.
-    offer = dialogue_edges.dialogue_offer(client, graph)
+    # voyages count, closed quest gates do not. Her new inputs' routes back
+    # are checked on the worker, never here: until it has answered the
+    # verdict is undecided (dialogue_offer, ``wait=False``).
+    offer = dialogue_edges.dialogue_offer(client, graph, wait=False)
+    if offer is not None and offer.pending is not None:
+        return None
     key = (id(graph), path, component, avoided, access,
            None if offer is None else (offer.edges, offer.closed_exits))
     if key in _reach_cache:
@@ -12017,6 +12027,11 @@ def farm_shadow_snapshot(client: AtrinikClient, graph: "WorldGraph",
     origin = route_death_origin(client, graph)
     if origin is None:
         return None
+    # While the worker checks her new inputs' routes back, no comparison,
+    # and none of its work.
+    offer = dialogue_edges.dialogue_offer(client, graph, wait=False)
+    if offer is not None and offer.pending is not None:
+        return None
     chosen = getattr(client.state, "farm_objective", DEFAULT_OBJECTIVE)
     quarantine = getattr(client.state, "farm_zone_quarantine", {}) or {}
     now = time.time()
@@ -12057,7 +12072,7 @@ def farm_shadow_snapshot(client: AtrinikClient, graph: "WorldGraph",
     return FarmShadowSnapshot(
         graph, origin[0], origin[1], free,
         NavigateTask(graph, origin[0])._allow_locked(client),
-        route_blocks.owner_walls(client), dialogue_edges.dialogue_offer(client, graph),
+        route_blocks.owner_walls(client), offer,
         context, [(candidate, legs) for candidate, legs, _ in usable], live_key)
 
 

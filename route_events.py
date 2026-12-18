@@ -700,30 +700,62 @@ class RouteRecorder:
     def learned(self, client: Any, *, now: float | None = None,
                 refresh: bool = False) -> dict[str, Any]:
         """Her learned subjects (read-only), re-read every
-        LEARNED_REFRESH_SECONDS."""
+        LEARNED_REFRESH_SECONDS. The dashboard re-reads them off the loop
+        first (learned_due, read_learned in a thread, install_learned), so
+        its read here is cached."""
+        cached = None if refresh else self._learned_cached()
+        if cached is not None:
+            return cached
         character = self.character
-        monotonic = self.monotonic()
-        cached = self._learned
-        if (not refresh and cached is not None and cached[0] == character and
-                monotonic - cached[1] < LEARNED_REFRESH_SECONDS):
-            return cached[2]
         now = self.clock() if now is None else now
-        summary: dict[str, Any] = {"character_loaded": bool(character),
-                                   "pending": self._pending(),
-                                   "migrated": self.migrated}
+        read: dict[str, Any] = {}
         if character:
             try:
                 store = client._memory_store()
-                rows = store.route_events(character, since=now - EVENT_MAX_AGE,
-                                          timeout=WRITE_TIMEOUT)
-                traversed = store.route_traversals(character, timeout=WRITE_TIMEOUT)
             except (sqlite3.Error, OSError) as error:
-                # Cached too: a busy database is not asked again on every poll.
-                summary["error"] = f"not readable now: {error}"
+                read = {"error": f"not readable now: {error}"}
             else:
-                summary.update(learned_summary(rows, traversed, now=now))
-        self._learned = (character, monotonic, summary)
+                read = read_learned(store, character, now)
+        return self._install_learned(character, read)
+
+    def learned_due(self) -> bool:
+        """Whether learned() would read her memory now: her character is
+        loaded and its subjects are older than LEARNED_REFRESH_SECONDS."""
+        return bool(self.character) and self._learned_cached() is None
+
+    def _learned_cached(self) -> dict[str, Any] | None:
+        cached = self._learned
+        if (cached is not None and cached[0] == self.character and
+                self.monotonic() - cached[1] < LEARNED_REFRESH_SECONDS):
+            return cached[2]
+        return None
+
+    def install_learned(self, character: str, read: dict[str, Any]) -> dict[str, Any]:
+        """Keep what read_learned read for ``character``, unless she has
+        logged in as another since."""
+        if character != self.character:
+            return {}
+        return self._install_learned(character, read)
+
+    def _install_learned(self, character: str, read: dict[str, Any]) -> dict[str, Any]:
+        summary: dict[str, Any] = {"character_loaded": bool(character),
+                                   "pending": self._pending(),
+                                   "migrated": self.migrated, **read}
+        self._learned = (character, self.monotonic(), summary)
         return summary
+
+
+def read_learned(store: Any, character: str, now: float) -> dict[str, Any]:
+    """Her learned subjects from her memory (RouteRecorder.learned), or why
+    they are not readable now. Each read opens a connection of its own
+    (BotMemory._connect), so a thread reads them as safely as the loop."""
+    try:
+        rows = store.route_events(character, since=now - EVENT_MAX_AGE,
+                                  timeout=WRITE_TIMEOUT)
+        traversed = store.route_traversals(character, timeout=WRITE_TIMEOUT)
+    except (sqlite3.Error, OSError) as error:
+        return {"error": f"not readable now: {error}"}
+    return learned_summary(rows, traversed, now=now)
 
 
 @dataclass(slots=True)
