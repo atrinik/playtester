@@ -40,6 +40,7 @@ from __future__ import annotations
 import ast
 import posixpath
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -528,6 +529,11 @@ class DialogueOffer:
     closed_exits: frozenset[tuple[str, int, int]] = frozenset()
     voyages: Mapping[Any, Voyage] = field(default_factory=dict, compare=False)
     by_source: Mapping[str, tuple] = field(default_factory=dict, compare=False)
+    # The interim offer (dialogue_offer with ``wait=False``) while the
+    # planner worker checks her new inputs' routes back: no voyage, her
+    # gated exits as they are now. It is never planned on: a plan settles
+    # it first (settled).
+    pending: "RouteBackCheck | None" = field(default=None, compare=False)
 
     def from_map(self, path: str) -> tuple:
         return self.by_source.get(path, ())
@@ -676,8 +682,14 @@ def _evaluate(client: Any, graph: Any) -> tuple[DialogueOffer, list[dict]]:
 
 
 # A route-back check that failed on the planner worker is asked again
-# after this long (dialogue_summary).
+# after this long (dialogue_summary, dialogue_offer with ``wait=False``).
 EVALUATE_RETRY_SECONDS = 60.0
+# A check that has waited this long without an answer (its worker was
+# replaced, planner.unstick) is asked again.
+CHECK_MAX_PENDING_SECONDS = 300.0
+# The offers kept on her client, newest first: a few sets of inputs, so a
+# change and its undoing (a key used and got back) is not checked again.
+OFFER_CACHE_ENTRIES = 4
 
 
 def _offer_key(client: Any, graph: Any) -> tuple:
@@ -692,25 +704,53 @@ def _offer_key(client: Any, graph: Any) -> tuple:
             tuple(sorted((subject, row.get("until")) for subject, row in refusals.items())))
 
 
+def _from_cache(client: Any, graph: Any,
+                key: tuple) -> tuple[DialogueOffer, list[dict]] | None:
+    cache = getattr(client, "_dialogue_offer_cache", None)
+    if not isinstance(cache, tuple):
+        return None
+    refusals = getattr(client, "_dialogue_refusals", None) or {}
+    if not all(row.get("until", 0) > time.time() for row in refusals.values()):
+        return None
+    for entry in cache:
+        if entry[0] == key and entry[1] is graph:
+            return entry[2]
+    return None
+
+
+def _store(client: Any, graph: Any, key: tuple,
+           result: tuple[DialogueOffer, list[dict]]) -> None:
+    """Keep ``result`` first in her cache. The cache is replaced, never
+    changed in place: a plan on the worker reads it through her planning
+    client (planner.PlanningClient), and its writes stay on that copy."""
+    cache = getattr(client, "_dialogue_offer_cache", None)
+    kept = tuple(entry for entry in cache if entry[0] != key) \
+        if isinstance(cache, tuple) else ()
+    try:
+        client._dialogue_offer_cache = ((key, graph, result),
+                                        *kept[:OFFER_CACHE_ENTRIES - 1])
+    except AttributeError:
+        pass
+
+
 def _cached(client: Any, graph: Any, *,
             wait: bool = True) -> tuple[DialogueOffer, list[dict]] | None:
     """The offer and its rows for her state now, cached on her client.
 
-    A plan (``wait``) always gets the offer for her state now: checked
-    here and then on a cache miss, as it always was, unless the planner
-    worker has just checked these inputs for the dashboard. The
-    dashboard (``wait=False``, on the loop) never checks there: it asks
-    the worker (_check_on_worker) and gets None until it has answered.
-    Live on 2026-12-13 (v1.157.0) her journal loading at login changed
-    the inputs, and the dashboard's read checked every voyage's route
-    back on the loop: a 1.7 s stall in ``_component_states``. Asked on
-    the worker first, the cache is warm for the plans that follow."""
+    Waiting (``wait``), a caller always gets the offer for her state now:
+    checked here and then on a cache miss, unless the planner worker has
+    already checked these inputs. Not waiting, on the loop, it never
+    checks there: it asks the worker (_check_on_worker) and gets None
+    until it has answered. On the worker it checks there and then either
+    way. Live on 2026-12-13 (v1.157.0) her journal loading at login
+    changed the inputs, and the dashboard's read checked every voyage's
+    route back on the loop: a 1.7 s stall in ``_component_states``; on
+    2026-12-18 (v1.167.0) her farm ticks and plans did the same 21 times
+    in 18 hours (dialogue_offer)."""
     key = _offer_key(client, graph)
-    refusals = getattr(client, "_dialogue_refusals", None) or {}
-    cache = getattr(client, "_dialogue_offer_cache", None)
-    if (isinstance(cache, tuple) and cache[0] == key and cache[1] is graph and
-            all(row.get("until", 0) > time.time() for row in refusals.values())):
-        return cache[2]
+    cached = _from_cache(client, graph, key)
+    if cached is not None:
+        return cached
     from . import planner
     result = _checked_on_worker(client, key)
     if result is None:
@@ -721,21 +761,67 @@ def _cached(client: Any, graph: Any, *,
                 return None
         else:
             result = _evaluate(client, graph)
-    try:
-        client._dialogue_offer_cache = (key, graph, result)
-    except AttributeError:
-        pass
+    _store(client, graph, key, result)
     return result
+
+
+class RouteBackCheck:
+    """The route-back checks (_routable) for one set of her inputs, from
+    the values read on the loop (_candidates): run once, on the planner
+    worker's own view of the graph, by whichever asks first there, the
+    brief job (_check_on_worker) or a plan given the interim offer
+    (settled)."""
+
+    def __init__(self, graph: Any, candidates: list, closed: frozenset,
+                 savebed: str, access: Any):
+        self.graph = graph
+        self.closed = closed
+        self._args = (candidates, closed, savebed, access)
+        self._lock = threading.Lock()
+        self._result: tuple[DialogueOffer, list, dict[int, str]] | None = None
+
+    def run(self) -> tuple[DialogueOffer, list, dict[int, str]]:
+        """_routable on this worker's planner view (_routable_on_worker),
+        once: a second caller gets the first one's answer. A failure is
+        raised and not kept, so the next caller checks again."""
+        with self._lock:
+            if self._result is None:
+                self._result = _routable_on_worker(self.graph, *self._args)
+            return self._result
+
+    def offer(self) -> DialogueOffer:
+        """The checked offer: run on the worker; on the loop (no plan
+        there is given an interim offer, so only as a fallback) the
+        answer already in, or a check there and then on the loop's own
+        graph, never waiting for the worker."""
+        from . import planner
+        if planner.on_worker():
+            return self.run()[0]
+        result = self._result
+        if result is None:
+            result = _routable(self.graph, *self._args)
+        return result[0]
+
+
+def settled(offer: DialogueOffer | None) -> DialogueOffer | None:
+    """``offer`` itself, or for an interim offer (``pending``) the offer
+    it stands for, checked now (RouteBackCheck.offer)."""
+    if offer is None or offer.pending is None:
+        return offer
+    return offer.pending.offer()
 
 
 def _check_on_worker(client: Any, graph: Any, key: tuple) -> None:
     """Start the route-back checks (_routable) for ``key`` on the planner
     worker, as a brief job, unless one for ``key`` is under way. One for
-    older inputs is dropped. The worker checks on its own planner view
-    (_routable_on_worker); she offers what was read here (_candidates)."""
+    older inputs is dropped, and one with no answer after
+    CHECK_MAX_PENDING_SECONDS is asked again. The worker checks on its
+    own planner view (RouteBackCheck); she offers what was read here
+    (_candidates)."""
     from . import planner
     job = getattr(client, "_dialogue_offer_job", None)
-    if job is not None and job[0] == key:
+    if job is not None and job[0] == key and (
+            job[1].done() or time.monotonic() - job[4] < CHECK_MAX_PENDING_SECONDS):
         return
     if job is not None:
         job[1].cancel()
@@ -743,10 +829,10 @@ def _check_on_worker(client: Any, graph: Any, key: tuple) -> None:
         return
     parts = _candidates(client, graph)
     _, _, candidates, closed, savebed, access = parts
-    future = planner.submit(_routable_on_worker, graph, candidates, closed,
-                            savebed, access, brief=True)
+    check = RouteBackCheck(graph, candidates, closed, savebed, access)
+    future = planner.submit(check.run, brief=True)
     try:
-        client._dialogue_offer_job = [key, future, parts]
+        client._dialogue_offer_job = [key, future, parts, check, time.monotonic()]
     except AttributeError:
         future.cancel()
 
@@ -764,7 +850,7 @@ def _checked_on_worker(client: Any,
                        key: tuple) -> tuple[DialogueOffer, list[dict]] | None:
     """The worker's answer for ``key`` once it has one (the job is then
     done with); None while it runs, or when it is for other inputs. A
-    failure is logged, and the dashboard asks again after
+    failure is logged, and the worker is asked again after
     EVALUATE_RETRY_SECONDS."""
     job = getattr(client, "_dialogue_offer_job", None)
     if job is None or job[0] != key or not job[1].done():
@@ -773,7 +859,7 @@ def _checked_on_worker(client: Any,
         client._dialogue_offer_job = None
     except AttributeError:
         pass
-    _, future, parts = job
+    _, future, parts, _, _ = job
     if future.cancelled():
         return None
     try:
@@ -793,6 +879,23 @@ def _checked_on_worker(client: Any,
     return offer, _rows(voyages, status)
 
 
+def _interim(client: Any, graph: Any) -> DialogueOffer:
+    """The interim offer while the worker checks her inputs now
+    (dialogue_offer): no voyage, her gated exits closed as they are now,
+    and the check it stands for (``pending``), the worker's own when one
+    is under way for these inputs."""
+    job = getattr(client, "_dialogue_offer_job", None)
+    if job is not None and job[0] == _offer_key(client, graph) and \
+            not job[1].cancelled():
+        check = job[3]
+    else:
+        # No job: a failed check waits EVALUATE_RETRY_SECONDS; a plan
+        # given this offer checks for itself.
+        _, _, candidates, closed, savebed, access = _candidates(client, graph)
+        check = RouteBackCheck(graph, candidates, closed, savebed, access)
+    return DialogueOffer((), check.closed, {}, {}, check)
+
+
 def _pending_rows(client: Any, graph: Any) -> list[dict]:
     """The dashboard's rows while the worker checks: candidates show as
     being checked."""
@@ -803,12 +906,26 @@ def _pending_rows(client: Any, graph: Any) -> list[dict]:
     return _rows(voyages, status)
 
 
-def dialogue_offer(client: Any, graph: Any) -> DialogueOffer | None:
-    """What one plan may use: None with the flag off (plans unchanged)."""
+def dialogue_offer(client: Any, graph: Any, *,
+                   wait: bool = True) -> DialogueOffer | None:
+    """What one plan may use: None with the flag off (plans unchanged).
+
+    Waiting (the default), it is the offer for her state now, checked
+    here and then when her inputs changed and the worker has not checked
+    them yet. With ``wait=False``, on the loop, the checks never run
+    there: until the worker has answered (_cached) it is the interim
+    offer (``pending``: no voyage, her gated exits as they are now). Her
+    frequent callers take it so (route-death reach, a plan's inputs for
+    the worker, the farm shadow): a reach verdict stays undecided, a plan
+    on the worker settles it there (settled), and a shadow waits. The
+    rarer decisions (a plan on the loop, a voyage about to be taken, the
+    exclusion wait's open route) wait, and by then the worker has mostly
+    answered."""
     if not enabled(client) or not getattr(graph, "voyages", None) and \
             not getattr(graph, "gated_exits", None):
         return None
-    return _cached(client, graph)[0]
+    cached = _cached(client, graph, wait=wait)
+    return cached[0] if cached is not None else _interim(client, graph)
 
 
 def dialogue_summary(client: Any, graph: Any) -> dict[str, Any]:

@@ -48255,6 +48255,76 @@ class DialogueEdgeTests(unittest.IsolatedAsyncioTestCase):
             summary(self.client, self.graph)
             self.assertEqual(len(jobs), 3)
 
+    def test_her_reach_and_plans_check_new_inputs_on_the_planner_worker(self):
+        """Live on 2026-12-18 (v1.167.0, dialogue_edges on) she stalled 21
+        times in 18 hours, 1.0 to 2.4 s each, in ``_component_states``:
+        each time her inputs changed, the first route-death reach verdict
+        or plan to ask checked every voyage's route back on the loop. Now
+        her reach verdict stays undecided and a plan's inputs carry the
+        interim offer while the worker checks; the plan settles it on the
+        worker, and the worker checks once however many ask."""
+        import concurrent.futures
+        from . import navigation, planner
+        jobs = []
+
+        def submit(fn, /, *args, priority=None, brief=False, **kwargs):
+            self.assertTrue(brief)
+            jobs.append((concurrent.futures.Future(), fn, args))
+            return jobs[-1][0]
+
+        searched_on = []
+        reachable = WorldGraph.reachable_maps
+
+        def watched(graph, *args, **kwargs):
+            searched_on.append(getattr(graph, "_is_planner_view", False))
+            return reachable(graph, *args, **kwargs)
+
+        def reset():
+            navigation._reach_cache.clear()
+            navigation._reach_search_after[0] = 0.0
+            navigation._reach_job[0] = None
+
+        reset()
+        self.addCleanup(reset)
+        component = self.graph._component("/dock", (1, 1), allow_locked=frozenset())
+        origin = ("/dock", (1, 1), min(component), None)
+        offer = self.dialogue_edges.dialogue_offer
+        # Her first offer, checked and cached.
+        self.assertEqual(len(offer(self.client, self.graph).edges), 1)
+        with patch("atrinik_bot.planner.submit", submit), \
+                patch.object(WorldGraph, "reachable_maps", watched):
+            # New inputs (her savebed). A farm tick's reach verdict and a
+            # plan's inputs never check on the loop.
+            self.client.state.savebed_map = "/isle"
+            self.assertIsNone(navigation._reachable_from(
+                self.client, self.graph, origin, frozenset(), frozenset(), True))
+            inputs = navigation.plan_inputs(self.client, self.graph)
+            self.assertEqual(searched_on, [])
+            self.assertEqual(len(jobs), 1)
+            interim = inputs.offer
+            self.assertIsNotNone(interim.pending)
+            self.assertEqual((interim.edges, interim.voyage(self.graph.voyages[0].edge)),
+                             ((), None))
+            # A plan on the worker settles it there, on its own view.
+            proxy = planner.PlanningClient(self.client)
+            proxy.plan_inputs = inputs
+            with patch("atrinik_bot.planner.worker_generation", lambda: 1):
+                route = NavigateTask(self.graph, "/isle")._plan(proxy)
+            self.assertEqual(self.kinds(route), [("dialogue", "/isle")])
+            self.assertEqual(searched_on, [True])
+            # The worker's job reuses that answer, and the loop installs it.
+            future, fn, args = jobs[0]
+            future.set_running_or_notify_cancel()
+            future.set_result(fn(*args))
+            self.assertEqual(searched_on, [True])
+            settled = offer(self.client, self.graph, wait=False)
+            self.assertIsNone(settled.pending)
+            self.assertEqual(len(settled.edges), 1)
+            # Her inputs back as they were: still cached, nothing checked.
+            self.client.state.savebed_map = ""
+            self.assertEqual(len(offer(self.client, self.graph, wait=False).edges), 1)
+            self.assertEqual((searched_on, len(jobs)), ([True], 1))
+
     def test_savebed_and_unmet_voyages_are_never_offered(self):
         for graph, expected in (
                 (voyage_graph(savebed=True), "never: moves her savebed"),

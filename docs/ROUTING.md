@@ -821,14 +821,43 @@ starvations.
     (60 s). A plan's first offer after her keys or journal change is
     still checked on the loop when no dashboard read came first, or
     before the worker has answered one (queued behind a ranking).
+- **Her reach verdicts and plans' offers too (2026-12-18).** Live on
+  v1.167.0 with `dialogue_edges` on, she stalled 21 times in 18 hours,
+  1.0 to 2.4 s each, in the same `_component_states` chain: whenever her
+  offer's inputs changed (access set, journal, savebed, refusals), the
+  first caller to miss the one-entry cache checked every voyage's route
+  back on the loop, most often a farm tick's route-death reach
+  (`_reachable_from`, which asked for the offer before its own cache)
+  or a background plan's inputs (`plan_inputs`). Those callers, and the
+  farm shadow's snapshot, now ask with `dialogue_offer(..., wait=False)`:
+  on a miss the worker is asked (the dashboard's brief job) and, until
+  it answers, they get the *interim* offer (`pending` set: no voyage, her
+  gated exits closed as they are now). Nothing plans on it: the reach
+  verdict stays undecided (None, as while its own search runs) and its
+  cache is not filled; the shadow skips that comparison; a plan on the
+  worker settles it first (`dialogue_edges.settled`, in
+  `NavigateTask._plan`), running the same check there on its planner
+  view. The check (`RouteBackCheck`) runs once for its inputs, whichever
+  asks first on the worker, the brief job or a plan, so no edge failure,
+  exclusion, quarantine or refusal is ever recorded against a trip
+  planned without its voyages. The cache keeps
+  `OFFER_CACHE_ENTRIES` (4) sets of inputs, replaced whole (a plan on
+  the worker reads it through her planning client). A check with no
+  answer after `CHECK_MAX_PENDING_SECONDS` (300 s; its worker was
+  replaced) is asked again. The rarer callers still wait for the offer
+  for her state now, checked there and then on a miss: a trip's plan on
+  the loop (an urgent trip while the worker is busy, a care walk), a
+  voyage about to be taken (`_take_voyage`) and the exclusion wait's
+  open-route checks; by then a farm tick or plan has mostly had the
+  worker check her new inputs.
 
 Still on the loop, each measured offline from `world_7_79` and visible to
 the watchdog when it runs long: a care crossing's walk to her savebed
 (`_begin_care_staging`); an essential or critical trip's plan while the
 worker is busy; the other direct `_plan` probes outside a trip's start
-and replan; a plan's first dialogue offer after her keys or journal
-change when the worker has not checked them yet (0.7 s cold, cached on
-her client after); `town_safely_reachable`, which
+and replan; a loop plan's, voyage's or exclusion wait's first dialogue
+offer after her keys or journal change when the worker has not checked
+them yet (0.7 s cold, cached on her client after); `town_safely_reachable`, which
 caps its new strict plans per call; and `graph_route_open` in
 `_wait_for_exclusions` (cooperative only in `graph_route_open_async`).
 
