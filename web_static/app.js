@@ -94,7 +94,7 @@ let lastAlertsSig = "";
 function renderAlerts() {
   // The region is aria-live: rewrite it only when the alerts change.
   const html = (live.alerts || []).map(a =>
-    `<span class="alert ${esc(a.level)}" title="${esc(a.id)}">${esc(a.text)}</span>`).join("");
+    `<span class="alert ${esc(a.level)}" data-id="${esc(a.id)}" title="${esc(a.text)}">${esc(a.text)}</span>`).join("");
   if (html === lastAlertsSig) return;
   lastAlertsSig = html;
   $("#alerts").innerHTML = html;

@@ -6,7 +6,10 @@
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
-body { background: var(--bg); display: grid; grid-template-rows: 48px 1fr; overflow: hidden; }
+body { background: var(--bg); display: grid; grid-template-rows: 48px 1fr; grid-template-columns: minmax(0, 1fr); overflow: hidden; }
+/* minmax(0, 1fr): the column is the window's width, never its content's. Its
+   default (auto) grew to fit the top bar, and overflow: hidden then cut off
+   the right of the page: the inventory and its buttons. */
 button, input, select, textarea { font: inherit; color: inherit; }
 button { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: .35rem .7rem; cursor: pointer; }
 button:hover:not(:disabled) { border-color: var(--gold); }
@@ -172,10 +175,15 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-
 .trend { background: #121719; border-radius: 6px; padding: .35rem .55rem; display: grid; gap: .15rem; }
 .trend-chart { width: 100%; height: 32px; }
 .trend-chart polyline { fill: none; stroke: #7fb8a4; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
-/* Alerts keep their width; the map name gives way first on narrow screens. */
-.alerts { display: flex; gap: .4rem; flex-shrink: 0; }
-.where { min-width: 0; }
-.alert { font-size: 12px; padding: .1rem .5rem; border-radius: 999px; border: 1px solid currentColor; }
+/* Alerts share the bar with the map name and never widen the page: each
+   is cut to one line (its full text is its tooltip). Live, an event-loop
+   stall alert of some 1,800 px made the page 4,763 px wide, and the
+   inventory and its buttons on the right were out of reach. */
+.alerts { display: flex; gap: .4rem; flex: 0 1 auto; min-width: 0; overflow: hidden; }
+.where { min-width: 6rem; }
+.brand, .status { flex-shrink: 0; }
+.alert { font-size: 12px; padding: .1rem .5rem; border-radius: 999px; border: 1px solid currentColor;
+  flex: 0 1 auto; min-width: 3rem; max-width: 28rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: help; }
 .alert.critical { color: #ff8a8a; background: #3a1d1d; }
 .alert.warn { color: #f3c969; background: #33291a; }
 .alert.info { color: #9cc8ff; background: #1b2a3d; }
