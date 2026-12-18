@@ -8,12 +8,13 @@ import re
 import sqlite3
 import time
 
-from . import route_events, self_improvement, storage, unlocks
+from . import guidance, route_events, self_improvement, storage, unlocks
 from .client import AtrinikClient
 from .catalog_quest_tasks import (CatalogQuestTask, ManaCrystalUpgradeTask,
                                   POLICIES, QuestErrandTask)
 from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
-                         FarmCircuitTask, NavigateThenTask, RecoveryTask,
+                         FarmCircuitTask, NavigateTask, NavigateThenTask, RecoveryTask,
+                         out_of_league_marks, residents_out_of_league,
                          begin_errand_home, smith_unreachable,
                          cure_funding_farm, cure_funding_farm_alerts,
                          cure_funding_farm_home,
@@ -28,7 +29,7 @@ from .alerts import HUNGRY_FOOD
 from .hunger import food_obsolete
 from .model import apartment_layout
 from .quest_tasks import EscapingDesertedIslandTask
-from .route_blocks import map_subject
+from .route_blocks import active_subjects, map_subject
 from .tasks import (BotTask, FarmTask, RetrieveItemsTask, SafetyPolicy,
                     TaskStatus, unprepared_for_trips)
 
@@ -142,6 +143,8 @@ class AutoplayTask(BotTask):
         # Per errand, the transitions its fixed legs took when its route
         # was last checked (_mana_crystal_errand_maps).
         self._errand_transitions: dict[str, int] = {}
+        # The owner hint (guidance.py) the "owner-hint" phase walks to.
+        self._owner_hint = ""
 
     def _needs_temple_food(self, client: AtrinikClient) -> bool:
         """Starving where nothing else will feed her.
@@ -632,6 +635,64 @@ class AutoplayTask(BotTask):
                 self.child = None
             raise
 
+    def _owner_hint_usable(self, client: AtrinikClient, row: dict) -> bool:
+        """A hint is a low-risk step: an authored map that is not the one
+        she stands on, not owner-blocked, and whose residents are not all
+        marked out of her league."""
+        path = str(row["data"].get("destination") or "")
+        if path not in self.graph.nodes:
+            return False
+        if path == client.state.map.path and row["data"].get("x") is None:
+            # She is there already: checked.
+            found = guidance.store(client)
+            if found is not None:
+                found.hint_finished(row["id"], True, f"already on {path}")
+            return False
+        if map_subject(path) in active_subjects(client):
+            return False
+        return not residents_out_of_league(self.graph, (path,),
+                                           out_of_league_marks(client))
+
+    async def _start_owner_hint(self, client: AtrinikClient) -> bool:
+        """Walk to the place an owner hint asks her to check out (guidance.py),
+        when an optional trip is safe: never unprepared for trips, never while
+        she farms to fund a cure. Her safety policy guards the walk as it
+        guards any; arriving is the hint's outcome, and her observations
+        record what she sees there."""
+        found = guidance.store(client)
+        if found is None:
+            return False
+        if unprepared_for_trips(client, self.safety):
+            return False
+        if cure_funding_farm(client) or cure_funding_farm_home(client):
+            return False
+        hint = found.next_hint(lambda row: self._owner_hint_usable(client, row))
+        if hint is None:
+            return False
+        data = hint["data"]
+        xy = (int(data["x"]), int(data["y"])) if data.get("x") is not None else None
+        await client.clear_actions()
+        await client.set_combat(False)
+        await client.clear_target()
+        found.hint_started(hint["id"])
+        self._owner_hint = hint["id"]
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("owner-hint", f"{hint['id']}: {guidance.describe(hint)}")
+        await self._set_child(client, "owner-hint", NavigateTask(
+            self.graph, data["destination"], xy, tolerance=2 if xy else 0))
+        return True
+
+    def _owner_hint_ended(self, client: AtrinikClient, ok: bool, detail: str) -> None:
+        found = guidance.store(client)
+        if found is not None and self._owner_hint:
+            found.hint_finished(self._owner_hint, ok, detail)
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("owner-hint-done" if ok else "owner-hint-failed",
+                     f"{self._owner_hint}: {detail}")
+        self._owner_hint = ""
+
     async def _start_recovery(self, client: AtrinikClient) -> None:
         """Run the recovery phase while farming is unsafe (RecoveryTask)."""
         await client.clear_actions()
@@ -919,6 +980,12 @@ class AutoplayTask(BotTask):
                     self.child.safe_for_progression_detour(client) and
                     await self._start_mana_crystal_detours(client)):
                 return
+            # An owner hint, between pulls, under the same rule.
+            if (self.phase == "adaptive-farming" and not errand_home and not unsafe and
+                    isinstance(self.child, FarmCircuitTask) and
+                    self.child.safe_for_progression_detour(client) and
+                    await self._start_owner_hint(client)):
+                return
             ended = (self.phase == "temple-food" and food_obsolete(client) and
                      self.child.status not in (TaskStatus.COMPLETE,
                                                TaskStatus.FAILED))
@@ -950,6 +1017,12 @@ class AutoplayTask(BotTask):
                 raise
             if self.child.status not in (
                     TaskStatus.COMPLETE, TaskStatus.FAILED):
+                return
+            if self.child.status == TaskStatus.FAILED and self.phase == "owner-hint":
+                # A hint is optional: it counts one try, and she goes on.
+                self._owner_hint_ended(client, False, self.child.error or "failed")
+                await client.clear_actions()
+                self.child = None
                 return
             if self.child.status == TaskStatus.FAILED:
                 if self.phase == "temple-food":
@@ -997,6 +1070,8 @@ class AutoplayTask(BotTask):
                     return
             elif completed_phase == "errand-home":
                 self._errand_home_arrived(client)
+            elif completed_phase == "owner-hint":
+                self._owner_hint_ended(client, True, f"arrived at {client.state.map.path}")
 
         # Always ask the live quest journal first.  On an established
         # character this child completes immediately; on a fresh character it
@@ -1017,6 +1092,9 @@ class AutoplayTask(BotTask):
             await self._start_recovery(client)
             return
         if await self._start_mana_crystal_detours(client):
+            return
+        # Between tasks: an owner hint to check something out.
+        if await self._start_owner_hint(client):
             return
 
         # The farming analyzer is the only source of farm spots. Until its

@@ -34,6 +34,7 @@ from .equipment import (MAGIC_HIDDEN_TYPES, WEIGHT_NONE, WEIGHT_UNOWNED, BaseSta
                         gear_style, live_plus_n_effect, parse_description)
 from . import route_shadow, terrain
 from . import owner_watch
+from . import guidance
 from . import storage
 from .builds import AREA_SPELLS
 from .observations import is_player, plain
@@ -14860,6 +14861,10 @@ class TaskEngine:
             # An owner override of her heal and flee lines (choices.py,
             # Revision 3) while it lasts; her own once it ends. Never raises.
             self._apply_owner_thresholds()
+            # The owner's chat guidance (guidance.py): a threshold override
+            # while it lasts, her own lines once it ends, and a goal's
+            # farming objective. Memory reads only; never raises.
+            guidance.apply(self)
             try:
                 await self._step()
             except ConnectionError as exc:

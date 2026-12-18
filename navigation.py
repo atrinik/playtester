@@ -9466,11 +9466,16 @@ def depleted_for_temple(state) -> bool:
 def effective_farm_objective(state) -> str:
     """The objective farming follows right now.
 
-    While depletion is at the temple-service threshold, its lowered stats
+    An active owner goal with a farming objective (guidance.py) replaces
+    her chosen one while it lasts. While depletion is at the temple-service
+    threshold, its lowered stats
     make the chosen objective's spots deadly, so farming prefers the safest
     spots until the temple removes it; then the choice applies again.
     """
-    chosen = getattr(state, "farm_objective", DEFAULT_OBJECTIVE)
+    # An active owner goal's objective (guidance.py) is weighed first; it
+    # never lifts the depletion rule.
+    chosen = (getattr(state, "owner_goal_objective", "") or
+              getattr(state, "farm_objective", DEFAULT_OBJECTIVE))
     return "safety" if depleted_for_temple(state) else chosen
 
 

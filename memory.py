@@ -70,6 +70,11 @@ FIGHT_COLUMNS = ("id", "started", "ended", "map", "x", "y", "cell", "feature",
 # every OWNER_OBSERVATION_PRUNE_EVERY new rows; best effort like fights.
 OWNER_OBSERVATION_ROW_LIMIT = 5_000
 OWNER_OBSERVATION_RETENTION_SECONDS = 90 * 24 * 3600
+# The dashboard chat with Sera (sera_chat.py) and her owner guidance
+# (guidance.py): rows kept per character.
+SERA_TURN_LIMIT = 5_000
+SERA_TEXT_LIMIT = 8_000
+GUIDANCE_ROW_LIMIT = 500
 OWNER_OBSERVATION_PRUNE_EVERY = 50
 OWNER_OBSERVATION_SAVE_TIMEOUT = OBSERVATION_SAVE_TIMEOUT
 OWNER_OBSERVATION_COLUMNS = (
@@ -607,6 +612,54 @@ class BotMemory:
             db.execute(
                 """CREATE INDEX IF NOT EXISTS choices_by_age
                    ON choices (server, account, character, at)""")
+            # The dashboard's chat with Sera (sera_chat.py): one row per
+            # owner message, answer or dashboard event, per conversation;
+            # the newest SERA_TURN_LIMIT rows are kept. Text is stored with
+            # private terms redacted (sera_chat.redact).
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS sera_turns (
+                       id INTEGER PRIMARY KEY,
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       session TEXT NOT NULL,
+                       at REAL NOT NULL,
+                       role TEXT NOT NULL,
+                       text TEXT NOT NULL,
+                       data_json TEXT NOT NULL DEFAULT '{}'
+                   )""")
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS sera_turns_by_session
+                   ON sera_turns (server, account, character, session, id)""")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS sera_sessions (
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       session TEXT NOT NULL,
+                       created_at REAL NOT NULL,
+                       updated_at REAL NOT NULL,
+                       summary TEXT NOT NULL DEFAULT '',
+                       summary_through INTEGER NOT NULL DEFAULT 0,
+                       PRIMARY KEY (server, account, character, session)
+                   )""")
+            # The owner's guidance from that chat (guidance.py): hints,
+            # goals, told facts and safety overrides, kept after they end as
+            # the record (the newest GUIDANCE_ROW_LIMIT).
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS sera_guidance (
+                       id TEXT NOT NULL,
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       kind TEXT NOT NULL,
+                       created_at REAL NOT NULL,
+                       updated_at REAL NOT NULL,
+                       expires_at REAL,
+                       status TEXT NOT NULL,
+                       data_json TEXT NOT NULL,
+                       PRIMARY KEY (server, account, character, id)
+                   )""")
         self._chat_appends = 0
         self._observation_inserts = 0
         self._fact_inserts = 0
@@ -2197,6 +2250,148 @@ class BotMemory:
         return {str(edge): {"outcome": outcome, "at": at, "until": until,
                             "inputs": fingerprint, "evidence": evidence}
                 for edge, outcome, at, until, fingerprint, evidence in rows}
+
+    # -- The dashboard chat with Sera (sera_chat.py) --------------------------
+
+    def start_sera_session(self, character: str, session: str, *, at: float,
+                           timeout: float = 10.0) -> None:
+        with self._connect(timeout) as db:
+            db.execute(
+                """INSERT OR IGNORE INTO sera_sessions
+                       (server, account, character, session, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (self.server, self.account, character.casefold(), session, at, at))
+
+    def sera_sessions(self, character: str, *, limit: int = 20,
+                      timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Her conversations, the most recently used first."""
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                """SELECT session, created_at, updated_at, summary, summary_through
+                   FROM sera_sessions WHERE server = ? AND account = ? AND character = ?
+                   ORDER BY updated_at DESC, rowid DESC LIMIT ?""",
+                (self.server, self.account, character.casefold(),
+                 max(1, int(limit)))).fetchall()
+        return [{"session": session, "created_at": created, "updated_at": updated,
+                 "summary": summary, "summary_through": through}
+                for session, created, updated, summary, through in rows]
+
+    def sera_session(self, character: str, session: str, *,
+                     timeout: float = 10.0) -> dict[str, Any] | None:
+        return next((row for row in self.sera_sessions(character, limit=1000,
+                                                       timeout=timeout)
+                     if row["session"] == session), None)
+
+    def append_sera_turn(self, character: str, session: str, role: str, text: str,
+                         data: dict[str, Any] | None = None, *, at: float,
+                         timeout: float = 10.0) -> int:
+        """Store one turn; its id. The oldest rows past SERA_TURN_LIMIT go."""
+        scope = (self.server, self.account, character.casefold())
+        with self._connect(timeout) as db:
+            db.execute(
+                """INSERT OR IGNORE INTO sera_sessions
+                       (server, account, character, session, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""", (*scope, session, at, at))
+            db.execute(
+                """UPDATE sera_sessions SET updated_at = ?
+                   WHERE server = ? AND account = ? AND character = ? AND session = ?""",
+                (at, *scope, session))
+            cursor = db.execute(
+                """INSERT INTO sera_turns
+                       (server, account, character, session, at, role, text, data_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (*scope, session, at, role, str(text)[:SERA_TEXT_LIMIT],
+                 json.dumps(data or {}, ensure_ascii=False, separators=(",", ":"))))
+            turn = int(cursor.lastrowid)
+            db.execute(
+                """DELETE FROM sera_turns
+                   WHERE server = ? AND account = ? AND character = ? AND id <= (
+                       SELECT id FROM sera_turns
+                       WHERE server = ? AND account = ? AND character = ?
+                       ORDER BY id DESC LIMIT 1 OFFSET ?)""",
+                (*scope, *scope, SERA_TURN_LIMIT))
+        return turn
+
+    def sera_turns(self, character: str, session: str, *, after: int = 0,
+                   limit: int = 200, timeout: float = 10.0) -> list[dict[str, Any]]:
+        """A conversation's newest ``limit`` turns after id ``after``, oldest first."""
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                """SELECT id, at, role, text, data_json FROM sera_turns
+                   WHERE server = ? AND account = ? AND character = ? AND session = ?
+                     AND id > ? ORDER BY id DESC LIMIT ?""",
+                (self.server, self.account, character.casefold(), session, int(after),
+                 max(1, min(int(limit), 1000)))).fetchall()
+        out = []
+        for turn, at, role, text, data in reversed(rows):
+            try:
+                decoded = json.loads(data or "{}")
+            except ValueError:
+                decoded = {}
+            out.append({"id": turn, "at": at, "role": role, "text": text,
+                        "data": decoded if isinstance(decoded, dict) else {}})
+        return out
+
+    def set_sera_summary(self, character: str, session: str, summary: str, through: int, *,
+                         timeout: float = 10.0) -> None:
+        with self._connect(timeout) as db:
+            db.execute(
+                """UPDATE sera_sessions SET summary = ?, summary_through = ?
+                   WHERE server = ? AND account = ? AND character = ? AND session = ?""",
+                (str(summary)[:SERA_TEXT_LIMIT], int(through), self.server, self.account,
+                 character.casefold(), session))
+
+    def save_guidance(self, character: str, row: dict[str, Any], *,
+                      timeout: float = 10.0) -> None:
+        """Insert or update one guidance row (guidance.py); the oldest rows
+        that have ended go past GUIDANCE_ROW_LIMIT."""
+        scope = (self.server, self.account, character.casefold())
+        with self._connect(timeout) as db:
+            db.execute(
+                """INSERT INTO sera_guidance
+                       (id, server, account, character, kind, created_at, updated_at,
+                        expires_at, status, data_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(server, account, character, id) DO UPDATE SET
+                       updated_at = excluded.updated_at,
+                       expires_at = excluded.expires_at,
+                       status = excluded.status,
+                       data_json = excluded.data_json""",
+                (str(row["id"]), *scope, str(row["kind"]), float(row["created_at"]),
+                 float(row["updated_at"]),
+                 None if row.get("expires_at") is None else float(row["expires_at"]),
+                 str(row["status"]),
+                 json.dumps(row.get("data") or {}, ensure_ascii=False,
+                            separators=(",", ":"), sort_keys=True)))
+            db.execute(
+                """DELETE FROM sera_guidance
+                   WHERE server = ? AND account = ? AND character = ? AND status != 'active'
+                     AND rowid IN (
+                       SELECT rowid FROM sera_guidance
+                       WHERE server = ? AND account = ? AND character = ?
+                         AND status != 'active'
+                       ORDER BY updated_at DESC LIMIT -1 OFFSET ?)""",
+                (*scope, *scope, GUIDANCE_ROW_LIMIT))
+
+    def guidance_rows(self, character: str, *, timeout: float = 10.0
+                      ) -> list[dict[str, Any]]:
+        """Every kept guidance row, oldest first."""
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                """SELECT id, kind, created_at, updated_at, expires_at, status, data_json
+                   FROM sera_guidance WHERE server = ? AND account = ? AND character = ?
+                   ORDER BY created_at, id""",
+                (self.server, self.account, character.casefold())).fetchall()
+        out = []
+        for item, kind, created, updated, expires, status, data in rows:
+            try:
+                decoded = json.loads(data or "{}")
+            except ValueError:
+                decoded = {}
+            out.append({"id": item, "kind": kind, "created_at": created,
+                        "updated_at": updated, "expires_at": expires, "status": status,
+                        "data": decoded if isinstance(decoded, dict) else {}})
+        return out
 
     def import_legacy(self, state_path: Path, activity_path: Path) -> None:
         """Import the old unscoped JSON files once without modifying them."""

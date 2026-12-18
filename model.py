@@ -431,6 +431,9 @@ class GameState:
     farm_train_holds: dict[str, list[float]] = field(default_factory=dict)
     # Which farming-analyzer ranking autoplay follows (see farm_analyzer.OBJECTIVES).
     farm_objective: str = "xp"
+    # The farming objective an active owner goal asks for (guidance.py);
+    # "" while none does. effective_farm_objective prefers it.
+    owner_goal_objective: str = ""
     # The operator's combat build per farm spot (its path) or for every
     # spot ("*"): a build name or "auto" (builds.py).
     build_choices: dict[str, str] = field(default_factory=dict)

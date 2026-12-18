@@ -1,0 +1,581 @@
+"""The owner's guidance from the dashboard chat with Sera (owner decisions,
+2026-12-18, revisions 2 and 3 of the chat design; docs/CHAT.md).
+
+Four kinds, each kept in her memory (``sera_guidance``) and shown, with a
+Remove button, on the dashboard's Sera tab:
+
+``hint``
+    "Check out this place": a low-risk scheduled goal. Autoplay walks there
+    between tasks or between farm pulls, when it would start an optional
+    trip anyway (``next_hint``, autoplay.AutoplayTask._start_owner_hint),
+    and records how it went. Each hint is tried at most ``HINT_TRIES``
+    times.
+``goal``
+    Standing guidance. Its text is what the model-made choices are told
+    (``goal_texts``, read as ``client.owner_goals``); an optional farming
+    objective is what her farming follows while the goal lasts
+    (``GameState.owner_goal_objective``, read by
+    navigation.effective_farm_objective; depletion still forces "safety").
+``fact``
+    A *told* fact: something the owner says is true. Kept apart from what
+    she saw (her ``facts`` table never holds one), at confidence at most
+    ``TOLD_CONFIDENCE``. She tries to verify it: one naming an authored
+    map adds a hint to go and look, and one naming a subject is marked
+    ``seen`` once a fact of her own names it (``verify``). Like the
+    interpreter's hypotheses, nothing that plans a route, fights, files
+    feedback or judges a hint reads told facts.
+``override``
+    An owner override of a gameplay safety rule (Revision 3): explicit,
+    scoped, expiring. It is created only when the owner confirms a
+    proposal on the dashboard, never by the model alone. It matches PR E's
+    ``choices.OwnerOverride`` and the store answers ``choices.OwnerOverrides``
+    (``active``, ``consume``), so model-made choices read it once both
+    land. Here it lifts her heal and flee thresholds (kind ``threshold``,
+    ``apply``). It never relaxes ordinary-player-only play, the operator
+    assist, feedback screening or credentials: ``OVERRIDE_KINDS`` has no
+    such kind.
+
+Every item records the owner chat message it came from (``owner_turn``)
+and the owner's own words it was built from (``owner_words``): guidance is
+only ever the owner's.
+
+The store keeps every row in memory under a lock, so the tick loop reads
+it without touching the database; writes go through to her memory with a
+short timeout, and a failed write keeps the change in memory (logged).
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable
+
+log = logging.getLogger(__name__)
+
+KINDS = ("hint", "goal", "fact", "override")
+ACTIVE, DONE, FAILED, REMOVED, EXPIRED, USED, SEEN = (
+    "active", "done", "failed", "removed", "expired", "used", "seen")
+TEXT_LIMIT = 300
+WORDS_LIMIT = 300
+HINT_HOURS, HINT_MAX_HOURS = 24.0, 7 * 24.0
+GOAL_HOURS, GOAL_MAX_HOURS = 72.0, 30 * 24.0
+FACT_HOURS, FACT_MAX_HOURS = 7 * 24.0, 30 * 24.0
+# A told fact is a hypothesis: never more sure than the interpreter's.
+TOLD_CONFIDENCE = 0.5
+HINT_TRIES = 2
+HINT_RETRY_SECONDS = 15 * 60.0
+ACTIVE_LIMIT = 30
+# The longest a write from the tick loop or a request waits for a locked
+# database (seconds); the chat thread waits longer.
+LOOP_TIMEOUT = 0.25
+THREAD_TIMEOUT = 5.0
+GOALS_LIMIT = 5
+
+# Owner overrides (Revision 3). "threshold" lifts a SafetyPolicy line
+# (heal_below, flee_below) to ``value``; the rest are PR E's choice kinds:
+# an override picks an option (``pick``) or lifts a bound (``lift``).
+THRESHOLD = "threshold"
+THRESHOLDS = ("heal_below", "flee_below")
+THRESHOLD_RANGE = (0.0, 0.95)
+CHOICE_KINDS = ("examine", "conclusion", "gear", "farm", "build")
+OVERRIDE_KINDS = (THRESHOLD, *CHOICE_KINDS)
+ONCE_MAX_MINUTES = 60.0
+STANDING_MAX_MINUTES = 7 * 24 * 60.0
+OVERRIDE_MINUTES = 60.0
+
+
+class GuidanceError(ValueError):
+    """Refused guidance; the message is safe to show the model and owner."""
+
+
+@dataclass(frozen=True)
+class Override:
+    """One owner override, the shape of PR E's ``choices.OwnerOverride``."""
+
+    kind: str
+    scope: str = "*"
+    pick: str = ""
+    lift: str = ""
+    value: float | None = None
+    once: bool = False
+    expires_at: float | None = None
+    note: str = ""
+    id: str = field(default_factory=lambda: secrets.token_hex(6))
+
+    def live(self, now: float) -> bool:
+        return self.expires_at is None or now < self.expires_at
+
+    def covers(self, kind: str, key: str) -> bool:
+        return self.kind == kind and self.scope in ("*", key)
+
+
+def _text(value: Any, limit: int = TEXT_LIMIT) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _hours(value: Any, default: float, maximum: float) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        raise GuidanceError("hours must be a number")
+    if not 0 < value <= maximum:
+        raise GuidanceError(f"hours must be above 0 and at most {maximum:g}")
+    return float(value)
+
+
+def validate_override(spec: dict[str, Any]) -> dict[str, Any]:
+    """The canonical override fields of ``spec``, or GuidanceError."""
+    if not isinstance(spec, dict):
+        raise GuidanceError("an override must be an object")
+    kind = str(spec.get("kind") or "")
+    if kind not in OVERRIDE_KINDS:
+        raise GuidanceError("an override lifts one of her gameplay safety rules: kind must "
+                            "be one of " + ", ".join(OVERRIDE_KINDS) + " (ordinary-player "
+                            "play, the operator assist, feedback screening and credentials "
+                            "are never overridden)")
+    scope = _text(spec.get("scope") or "*", 120) or "*"
+    pick, lift = _text(spec.get("pick"), 80), _text(spec.get("lift"), 80)
+    value = spec.get("value")
+    once = bool(spec.get("once", False))
+    if kind == THRESHOLD:
+        if lift not in THRESHOLDS:
+            raise GuidanceError("a threshold override lifts heal_below or flee_below")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+            raise GuidanceError("a threshold override needs value, a fraction of her HP")
+        low, high = THRESHOLD_RANGE
+        if not low <= float(value) <= high:
+            raise GuidanceError(f"value must be from {low:g} to {high:g}")
+        if scope != "*":
+            raise GuidanceError("a threshold override covers every fight (scope '*')")
+        pick, value = "", float(value)
+    else:
+        if bool(pick) == bool(lift):
+            raise GuidanceError("a choice override gives either pick or lift")
+        value = None
+    minutes = spec.get("minutes", OVERRIDE_MINUTES)
+    limit = ONCE_MAX_MINUTES if once else STANDING_MAX_MINUTES
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or \
+            not 0 < minutes <= limit:
+        raise GuidanceError(f"minutes must be above 0 and at most {limit:g}: every "
+                            "override ends")
+    return {"kind": kind, "scope": scope, "pick": pick, "lift": lift, "value": value,
+            "once": once, "minutes": float(minutes), "note": _text(spec.get("note"), 200)}
+
+
+def describe(row: dict[str, Any]) -> str:
+    """One line for the guidance list and the model."""
+    data = row.get("data") or {}
+    kind = row.get("kind")
+    if kind == "hint":
+        where = data.get("destination", "")
+        if data.get("x") is not None:
+            where += f" ({data['x']}, {data['y']})"
+        return f"Check out {where}" + (f": {data['note']}" if data.get("note") else "")
+    if kind == "goal":
+        return data.get("text", "") + (f" (farming for {data['objective']})"
+                                       if data.get("objective") else "")
+    if kind == "fact":
+        return f"Told: {data.get('text', '')} (unverified, {data.get('confidence', 0):.0%})"
+    if kind == "override":
+        o = data.get("override") or {}
+        what = (f"{o.get('lift')} at {float(o.get('value') or 0):.0%} HP"
+                if o.get("kind") == THRESHOLD else
+                f"{o.get('kind')} {o.get('scope')}: " +
+                (f"pick {o.get('pick')}" if o.get("pick") else f"lift {o.get('lift')}"))
+        return f"Override: {what}" + (" (once)" if o.get("once") else "")
+    return kind or ""
+
+
+class GuidanceStore:
+    """Her guidance, in memory, written through to her memory database."""
+
+    def __init__(self, memory: Callable[[], Any], character: Callable[[], str], *,
+                 clock: Callable[[], float] = time.time):
+        self._memory, self._character, self.clock = memory, character, clock
+        self._lock = threading.RLock()
+        self._rows: dict[str, dict[str, Any]] = {}
+        self._loaded_for = ""
+        self._load_retry_at = 0.0
+        self._started: dict[str, float] = {}
+
+    # -- loading and writing --------------------------------------------------
+
+    def _ensure(self, timeout: float = LOOP_TIMEOUT) -> str:
+        character = str(self._character() or "")
+        if not character:
+            return ""
+        with self._lock:
+            if self._loaded_for == character:
+                return character
+            if time.monotonic() < self._load_retry_at:
+                return ""
+            try:
+                rows = self._memory().guidance_rows(character, timeout=timeout)
+            except (OSError, sqlite3.Error) as error:
+                self._load_retry_at = time.monotonic() + 5.0
+                log.warning("owner guidance unreadable (retrying): %s", error)
+                return ""
+            self._rows = {row["id"]: row for row in rows}
+            self._loaded_for = character
+            return character
+
+    def _write(self, row: dict[str, Any], timeout: float) -> None:
+        character = self._loaded_for
+        try:
+            self._memory().save_guidance(character, row, timeout=timeout)
+        except (OSError, sqlite3.Error) as error:
+            # Kept in memory: the next change of the row writes it again.
+            log.warning("owner guidance %s not saved: %s", row["id"], error)
+
+    def _expire(self, now: float, timeout: float) -> None:
+        for row in list(self._rows.values()):
+            if (row["status"] == ACTIVE and row.get("expires_at") is not None
+                    and now >= float(row["expires_at"])):
+                row.update(status=EXPIRED, updated_at=now)
+                self._write(row, timeout)
+
+    def _add(self, kind: str, data: dict[str, Any], hours: float, *, owner_turn: int,
+             owner_words: str, timeout: float) -> dict[str, Any]:
+        if not self._ensure(timeout):
+            raise GuidanceError("no character is loaded yet")
+        now = self.clock()
+        with self._lock:
+            self._expire(now, timeout)
+            if sum(row["status"] == ACTIVE for row in self._rows.values()) >= ACTIVE_LIMIT:
+                raise GuidanceError(f"at most {ACTIVE_LIMIT} guidance items at once: "
+                                    "remove one first")
+            row = {"id": f"{kind[0]}-{secrets.token_hex(5)}", "kind": kind,
+                   "created_at": now, "updated_at": now, "expires_at": now + hours * 3600,
+                   "status": ACTIVE,
+                   "data": {**data, "owner_turn": int(owner_turn),
+                            "owner_words": _text(owner_words, WORDS_LIMIT)}}
+            self._rows[row["id"]] = row
+            self._write(row, timeout)
+            return dict(row)
+
+    # -- the chat's side --------------------------------------------------------
+
+    def add_hint(self, graph: Any, destination: Any, *, x: Any = None, y: Any = None,
+                 note: Any = "", hours: Any = None, owner_turn: int, owner_words: str,
+                 because: str = "", timeout: float = THREAD_TIMEOUT) -> dict[str, Any]:
+        destination = str(destination or "").strip()
+        if destination not in getattr(graph, "nodes", {}):
+            raise GuidanceError(f"{destination or '(empty)'} is not an authored map path; "
+                                "use one from get_routes")
+        if (x is None) != (y is None):
+            raise GuidanceError("give x and y together, or neither")
+        for value in (x, y):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int)
+                                      or value < 0):
+                raise GuidanceError("x and y are tile numbers")
+        data = {"destination": destination, "x": x, "y": y, "note": _text(note),
+                "tries": 0, "outcome": ""}
+        if because:
+            data["because"] = because
+        return self._add("hint", data, _hours(hours, HINT_HOURS, HINT_MAX_HOURS),
+                         owner_turn=owner_turn, owner_words=owner_words, timeout=timeout)
+
+    def add_goal(self, text: Any, *, objective: Any = "", hours: Any = None,
+                 owner_turn: int, owner_words: str,
+                 timeout: float = THREAD_TIMEOUT) -> dict[str, Any]:
+        from .farm_analyzer import OBJECTIVES
+        text = _text(text)
+        if not text:
+            raise GuidanceError("a goal needs its text")
+        objective = str(objective or "")
+        if objective and objective not in OBJECTIVES:
+            raise GuidanceError("objective must be one of " + ", ".join(OBJECTIVES))
+        return self._add("goal", {"text": text, "objective": objective},
+                         _hours(hours, GOAL_HOURS, GOAL_MAX_HOURS),
+                         owner_turn=owner_turn, owner_words=owner_words, timeout=timeout)
+
+    def add_fact(self, graph: Any, text: Any, *, subject: Any = "", map_path: Any = "",
+                 confidence: Any = TOLD_CONFIDENCE, hours: Any = None, owner_turn: int,
+                 owner_words: str, timeout: float = THREAD_TIMEOUT) -> dict[str, Any]:
+        text = _text(text)
+        if not text:
+            raise GuidanceError("a told fact needs its text")
+        map_path = str(map_path or "").strip()
+        if map_path and map_path not in getattr(graph, "nodes", {}):
+            raise GuidanceError(f"{map_path} is not an authored map path")
+        try:
+            sure = float(confidence)
+        except (TypeError, ValueError):
+            sure = TOLD_CONFIDENCE
+        if sure != sure:
+            sure = 0.0
+        sure = max(0.0, min(TOLD_CONFIDENCE, sure))
+        hours = _hours(hours, FACT_HOURS, FACT_MAX_HOURS)
+        row = self._add("fact", {"text": text, "subject": _text(subject, 80).casefold(),
+                                 "map": map_path, "confidence": sure, "seen": ""},
+                        hours, owner_turn=owner_turn, owner_words=owner_words,
+                        timeout=timeout)
+        if map_path:
+            # Verify it: go and look, when it is safe to.
+            try:
+                self.add_hint(graph, map_path, note=f"verify: {text}",
+                              hours=min(hours, HINT_MAX_HOURS), owner_turn=owner_turn,
+                              owner_words=owner_words, because=row["id"], timeout=timeout)
+            except GuidanceError as error:
+                log.info("told fact %s gets no hint: %s", row["id"], error)
+        return row
+
+    def add_override(self, spec: dict[str, Any], *, owner_turn: int, owner_words: str,
+                     confirmed_by: str = "dashboard",
+                     timeout: float = LOOP_TIMEOUT) -> dict[str, Any]:
+        """Store a confirmed override (only the Confirm route calls this)."""
+        clean = validate_override(spec)
+        override = {key: clean[key] for key in
+                    ("kind", "scope", "pick", "lift", "value", "once", "note")}
+        return self._add("override", {"override": override, "confirmed_by": confirmed_by},
+                         clean["minutes"] / 60.0, owner_turn=owner_turn,
+                         owner_words=owner_words, timeout=timeout)
+
+    def remove(self, item_id: Any, *, timeout: float = LOOP_TIMEOUT) -> dict[str, Any]:
+        if not self._ensure(timeout):
+            raise GuidanceError("no character is loaded yet")
+        with self._lock:
+            row = self._rows.get(str(item_id or ""))
+            if row is None or row["status"] != ACTIVE:
+                raise GuidanceError("no active guidance item has that id")
+            row.update(status=REMOVED, updated_at=self.clock())
+            self._write(row, timeout)
+            return dict(row)
+
+    def items(self, *, ended: int = 10, timeout: float = LOOP_TIMEOUT
+              ) -> list[dict[str, Any]]:
+        """Active items (oldest first) and the newest ``ended`` ended ones."""
+        if not self._ensure(timeout):
+            return []
+        now = self.clock()
+        with self._lock:
+            self._expire(now, timeout)
+            rows = sorted(self._rows.values(), key=lambda row: row["created_at"])
+            active = [row for row in rows if row["status"] == ACTIVE]
+            done = sorted((row for row in rows if row["status"] != ACTIVE),
+                          key=lambda row: row["updated_at"], reverse=True)[:ended]
+            return [{**row, "data": dict(row["data"]), "text": describe(row)}
+                    for row in (*active, *done)]
+
+    def _active(self, kind: str, now: float) -> list[dict[str, Any]]:
+        if not self._ensure():
+            return []
+        with self._lock:
+            return [row for row in self._rows.values() if row["kind"] == kind and
+                    row["status"] == ACTIVE and
+                    (row.get("expires_at") is None or now < float(row["expires_at"]))]
+
+    # -- goals (PR E's choices read ``client.owner_goals``) -----------------------
+
+    def goal_texts(self) -> tuple[str, ...]:
+        rows = sorted(self._active("goal", self.clock()), key=lambda row: row["created_at"],
+                      reverse=True)
+        return tuple(row["data"]["text"] for row in rows[:GOALS_LIMIT])
+
+    def goal_objective(self) -> str:
+        rows = sorted((row for row in self._active("goal", self.clock())
+                       if row["data"].get("objective")),
+                      key=lambda row: row["created_at"], reverse=True)
+        return rows[0]["data"]["objective"] if rows else ""
+
+    # -- hints (autoplay) ----------------------------------------------------------
+
+    def next_hint(self, usable: Callable[[dict[str, Any]], bool] = lambda row: True
+                  ) -> dict[str, Any] | None:
+        """The oldest active hint due now that ``usable`` accepts."""
+        now = self.clock()
+        for row in sorted(self._active("hint", now), key=lambda row: row["created_at"]):
+            data = row["data"]
+            if now < float(data.get("retry_at", 0.0) or 0.0):
+                continue
+            if usable(row):
+                return {**row, "data": dict(data)}
+        return None
+
+    def hint_started(self, item_id: str) -> None:
+        with self._lock:
+            row = self._rows.get(item_id)
+            if row is None:
+                return
+            row["data"]["tries"] = int(row["data"].get("tries", 0)) + 1
+            row["updated_at"] = self.clock()
+            self._write(row, LOOP_TIMEOUT)
+
+    def hint_finished(self, item_id: str, ok: bool, detail: str = "") -> None:
+        """How a hint trip went: done, or failed after HINT_TRIES tries."""
+        now = self.clock()
+        with self._lock:
+            row = self._rows.get(item_id)
+            if row is None or row["status"] != ACTIVE:
+                return
+            data = row["data"]
+            data["outcome"] = _text(detail or ("arrived" if ok else "failed"), 200)
+            if ok:
+                row["status"] = DONE
+            elif int(data.get("tries", 0)) >= HINT_TRIES:
+                row["status"] = FAILED
+            else:
+                data["retry_at"] = now + HINT_RETRY_SECONDS
+            row["updated_at"] = now
+            self._write(row, LOOP_TIMEOUT)
+
+    # -- told facts -------------------------------------------------------------
+
+    def told_facts(self) -> list[dict[str, Any]]:
+        """Active told facts, for the chat and the dashboard only."""
+        return [{**row, "data": dict(row["data"])}
+                for row in self._active("fact", self.clock())]
+
+    def verify(self, own_facts: Iterable[dict[str, Any]],
+               timeout: float = THREAD_TIMEOUT) -> int:
+        """Mark told facts whose subject a fact of her own names as seen:
+        ``own_facts`` are her deterministic facts (``BotMemory.facts``,
+        which leaves the interpreter's hypotheses out). How many changed."""
+        values = {}
+        for fact in own_facts:
+            for key in ("value", "subject"):
+                text = " ".join(str(fact.get(key) or "").casefold().split())
+                if text:
+                    values.setdefault(text, fact)
+        changed = 0
+        with self._lock:
+            for row in self._active("fact", self.clock()):
+                subject = row["data"].get("subject") or ""
+                if len(subject) < 3:
+                    continue
+                pattern = re.compile(rf"(?<!\w){re.escape(subject)}(?!\w)")
+                found = next((fact for text, fact in values.items()
+                              if pattern.search(text)), None)
+                if found is not None:
+                    row["status"] = SEEN
+                    row["data"]["seen"] = _text(
+                        f"{found.get('kind', '')}: {found.get('value', '')}", 120)
+                    row["updated_at"] = self.clock()
+                    self._write(row, timeout)
+                    changed += 1
+        return changed
+
+    # -- overrides (PR E's choices.OwnerOverrides protocol) ------------------------
+
+    def overrides(self, now: float | None = None) -> list[Override]:
+        now = self.clock() if now is None else now
+        rows = sorted(self._active("override", now), key=lambda row: row["created_at"])
+        out = []
+        for row in rows:
+            o = row["data"].get("override") or {}
+            out.append(Override(
+                kind=str(o.get("kind", "")), scope=str(o.get("scope", "*")),
+                pick=str(o.get("pick", "")), lift=str(o.get("lift", "")),
+                value=o.get("value"), once=bool(o.get("once")),
+                expires_at=row.get("expires_at"), note=str(o.get("note", "")),
+                id=row["id"]))
+        return out
+
+    def active(self, kind: str, key: str, now: float) -> list[Override]:
+        """Live overrides covering this decision, newest first."""
+        return [item for item in reversed(self.overrides(now)) if item.covers(kind, key)]
+
+    def consume(self, override_id: str) -> None:
+        """A ``once`` override was used: it ends."""
+        with self._lock:
+            row = self._rows.get(override_id)
+            if row is not None and row["status"] == ACTIVE:
+                row.update(status=USED, updated_at=self.clock())
+                self._write(row, LOOP_TIMEOUT)
+
+
+def store(client: Any) -> GuidanceStore | None:
+    """The client's guidance store (made on first use), or None for a client
+    without memory (tests, tools). Sets ``client.owner_goals`` for PR E."""
+    found = getattr(client, "_guidance_store", None)
+    if isinstance(found, GuidanceStore):
+        return found
+    if not callable(getattr(client, "_memory_store", None)):
+        return None
+    made = GuidanceStore(client._memory_store,
+                         lambda: getattr(client, "_memory_character", "") or "")
+    try:
+        client._guidance_store = made
+        client.owner_goals = made.goal_texts
+    except AttributeError:
+        return None
+    return made
+
+
+# -- The engine's per-step hook ------------------------------------------------
+
+def task_policies(task: Any) -> list[Any]:
+    """The SafetyPolicy of a task and of every task below it (``child``,
+    ``task`` and ``navigation``), bounded."""
+    found, seen, queue = [], set(), [task]
+    while queue and len(seen) < 16:
+        current = queue.pop(0)
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        policy = getattr(current, "safety", None)
+        if policy is not None and hasattr(policy, "heal_below") and \
+                all(policy is not other for other in found):
+            found.append(policy)
+        queue.extend(getattr(current, name, None) for name in ("child", "task", "navigation"))
+    return found
+
+
+class ThresholdOverrides:
+    """Lifts heal_below and flee_below on her live tasks' policies while a
+    threshold override lasts, and restores her own lines once it ends:
+    safety resumes when the override ends. SafetyPolicy has slots, so her
+    own lines are kept here, by policy."""
+
+    def __init__(self) -> None:
+        self._bases: dict[int, tuple[Any, tuple[float, float]]] = {}
+
+    def apply(self, policies: list[Any], overrides: list[Override]) -> None:
+        live: dict[str, float] = {}
+        for item in reversed(overrides):   # newest first wins
+            if item.kind == THRESHOLD and item.lift in THRESHOLDS and \
+                    item.lift not in live and isinstance(item.value, (int, float)):
+                low, high = THRESHOLD_RANGE
+                live[item.lift] = max(low, min(high, float(item.value)))
+        current = {id(policy) for policy in policies}
+        for key in [key for key in self._bases if key not in current]:
+            # A policy no longer in her task tree: its task ended.
+            del self._bases[key]
+        for policy in policies:
+            entry = self._bases.get(id(policy))
+            if not live:
+                if entry is not None:
+                    policy.heal_below, policy.flee_below = entry[1]
+                    del self._bases[id(policy)]
+                continue
+            if entry is None:
+                entry = self._bases[id(policy)] = (
+                    policy, (policy.heal_below, policy.flee_below))
+            heal, flee = entry[1]
+            policy.heal_below = live.get("heal_below", heal)
+            policy.flee_below = live.get("flee_below", flee)
+
+
+def apply(engine: Any) -> None:
+    """The engine's step hook: owner threshold overrides on her tasks, and
+    the farming objective her owner goals ask for. Never raises."""
+    try:
+        client = engine.client
+        found = getattr(client, "_guidance_store", None)
+        if not isinstance(found, GuidanceStore):
+            found = store(client) if getattr(client, "_memory_character", "") else None
+        overrides = found.overrides() if found is not None else []
+        thresholds = getattr(engine, "_owner_thresholds", None)
+        if thresholds is None:
+            thresholds = engine._owner_thresholds = ThresholdOverrides()
+        thresholds.apply(task_policies(engine.task), overrides)
+        state = getattr(client, "state", None)
+        if state is not None and hasattr(state, "owner_goal_objective"):
+            state.owner_goal_objective = found.goal_objective() if found is not None else ""
+    except Exception:
+        log.exception("owner guidance not applied")
