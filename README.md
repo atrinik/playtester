@@ -1580,6 +1580,21 @@ them. An event-loop stall over a second is logged, recorded as
 `event-loop-stall` with what was running, and raised as the dashboard's
 `loop-stall` warning; see section 1.12 of [docs/ROUTING.md](docs/ROUTING.md).
 
+An optional offline interpreter reads authored books and quest texts that
+no fixed parser explained through an OpenAI-compatible local endpoint the
+owner configures, and stores what it finds as hypotheses (confidence at
+most 0.5, parser `llm/<model>/<prompt version>`). It is off by default:
+without `--interpreter-url` (`ATRINIK_BOT_INTERPRETER_URL`) nothing runs
+and no text leaves the process. `--interpreter-model`
+(`ATRINIK_BOT_INTERPRETER_MODEL`, default `medium`) names the model and
+`--interpreter-key-file` (`ATRINIK_BOT_INTERPRETER_KEY_FILE`) an
+owner-only (0600) file with its bearer key; the key is never taken on the
+command line. It runs on its own thread, never in the tick loop; its
+hypotheses never open a route, file feedback, decide a fight or judge a
+hint. The Knowledge tab shows which interpreter is active, its queue, the
+hypotheses it produced and its last error; see 4.3.3 of
+[docs/LEARNING_AND_FEEDBACK.md](docs/LEARNING_AND_FEEDBACK.md).
+
 She can watch the owner play, behind the `watch_owner` flag
 (`--watch-owner` or `ATRINIK_BOT_WATCH_OWNER=1`), off by default; with it
 off nothing is recorded (the client still decodes the map's damage
