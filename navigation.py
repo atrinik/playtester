@@ -11251,19 +11251,22 @@ def key_hunt_failed_recently(client: AtrinikClient, lock_id: str) -> bool:
     ``key-hunt-dropped`` one within KEY_HUNT_RESTART_SECONDS (each detail
     starts with the lock id; the decision ledger survives a restart), or
     the client's in-memory ``key_hunt_failed_until``."""
-    now = time.time()
+    return key_hunt_retry_at(client, lock_id) > time.time()
+
+
+def key_hunt_retry_at(client: AtrinikClient, lock_id: str) -> float:
+    """When ``lock_id``'s back-off (key_hunt_failed_recently) ends, as a
+    wall-clock time; 0 without one. In-memory only: the dashboard shows it."""
     until = getattr(client, "key_hunt_failed_until", None) or {}
-    if float(until.get(lock_id, 0.0) or 0.0) > now:
-        return True
+    retry_at = float(until.get(lock_id, 0.0) or 0.0)
     for record in getattr(client, "decision_history", None) or ():
         if not isinstance(record, dict):
             continue
         wait = _KEY_HUNT_BACKOFFS.get(record.get("action"))
         if (wait is not None and
-                str(record.get("detail", "")).split(" ", 1)[0] == lock_id and
-                now - float(record.get("time", 0.0) or 0.0) < wait):
-            return True
-    return False
+                str(record.get("detail", "")).split(" ", 1)[0] == lock_id):
+            retry_at = max(retry_at, float(record.get("time", 0.0) or 0.0) + wait)
+    return retry_at
 
 
 def key_hunt_verdict(client: AtrinikClient, graph: "WorldGraph", *,

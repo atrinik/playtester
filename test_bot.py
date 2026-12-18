@@ -29474,6 +29474,122 @@ class KeyHuntTests(RouteDeathReachIsolation, unittest.TestCase):
             {"safety": spots} if safety_only else {"xp": spots, "safety": spots})
         return client
 
+    def test_the_dashboard_lists_the_keys_she_still_hunts(self):
+        from .navigation import KEY_HUNT_BACKOFF_SECONDS, KEY_HUNT_RESTART_SECONDS, KeyHuntTask
+        from .web_server import DashboardState
+
+        graph = self.key_graph()
+        client = self.hunter("/vault")
+        now = time.time()
+        failure = "no key after 16 minutes (15 minutes on its map)"
+        client.decision_history += [
+            {"time": now - 7200, "action": "key-hunt-start",
+             "detail": "vault_key from Warden (level 40) on /den 2,0"},
+            {"time": now - 6500, "action": "key-hunt-threat-fallback",
+             "detail": "destination=/den combat-level=60"},
+            {"time": now - 5400, "action": "key-hunt-failed",
+             "detail": f"vault_key Warden on /den: {failure}"},
+            {"time": now - 120, "action": "key-hunt-start",
+             "detail": "inner_key from Jailer (level 40) on /den 3,0"},
+        ]
+        carrier = graph.key_carriers["inner_key"][0]
+        ticks = [1000.0]
+        hunt = KeyHuntTask(graph, carrier, "inner_key", FarmTask(zone="/den", target="Jailer"),
+                           clock=lambda: ticks[0])
+        hunt._started_at, hunt._started_wall, hunt._arrived_at = 880.0, now - 120, 940.0
+
+        class Circuit(BotTask):
+            pass
+
+        circuit = Circuit("farm-circuit")
+        circuit._key_hunt = hunt
+        engine = type("Engine", (), {"task": circuit})()
+        view = DashboardState(client, engine, graph, {})
+        hunts = view.key_hunts()
+        self.assertEqual([row["lock"] for row in hunts], ["inner_key", "vault_key"])
+        running, failed = hunts
+        self.assertEqual(
+            {key: running[key] for key in ("key", "carrier", "level", "map", "x", "y",
+                                           "outcome", "next_at", "elapsed_seconds",
+                                           "on_map_seconds", "max_seconds", "attempts")},
+            {"key": "inner key", "carrier": "Jailer", "level": 40, "map": "/den",
+             "x": 3, "y": 0, "outcome": "hunting", "next_at": None,
+             "elapsed_seconds": 120, "on_map_seconds": 60,
+             "max_seconds": KeyHuntTask.MAX_SECONDS, "attempts": 1})
+        self.assertEqual(
+            {key: failed[key] for key in ("key", "carrier", "map", "outcome", "reason",
+                                          "ended_at", "fallback_at", "backed_off")},
+            {"key": "vault key", "carrier": "Warden", "map": "/den", "outcome": "failed",
+             "reason": failure, "ended_at": now - 5400, "fallback_at": now - 6500,
+             "backed_off": True})
+        # The 6-hour back-off counts from the failure (key_hunt_retry_at).
+        self.assertAlmostEqual(failed["next_at"], now - 5400 + KEY_HUNT_BACKOFF_SECONDS,
+                               delta=1)
+        json.dumps(hunts)
+        # Lost with its circuit (no running task): an interrupted start
+        # waits KEY_HUNT_RESTART_SECONDS from its start.
+        engine.task = None
+        interrupted = DashboardState(client, engine, graph, {}).key_hunts()[0]
+        self.assertEqual((interrupted["lock"], interrupted["outcome"], interrupted["backed_off"]),
+                         ("inner_key", "interrupted", True))
+        self.assertAlmostEqual(interrupted["next_at"], now - 120 + KEY_HUNT_RESTART_SECONDS,
+                               delta=1)
+        # A key she holds is no longer listed; a back-off that ran out is due.
+        client.state.place_item(Item(30, name="vault key"), client.state.player_tag)
+        client.decision_history[-1]["time"] = now - KEY_HUNT_RESTART_SECONDS - 60
+        rows = DashboardState(client, engine, graph, {}).key_hunts()
+        self.assertEqual([(row["lock"], row["backed_off"]) for row in rows],
+                         [("inner_key", False)])
+        self.assertGreaterEqual(rows[0]["next_at"], now)
+        # The Farming tab renders the list from the slow poll.
+        static = Path(__file__).resolve().parent / "web_static"
+        self.assertIn('id="key-hunts"', (static / "index.html").read_text())
+        script = (static / "app.js").read_text()
+        self.assertIn("key_hunts", script[script.index("const SLOW_KEYS"):][:400])
+        block = script[script.index("function renderKeyHunts"):
+                       script.index("// Day-long trends")]
+        for marker in ("h.carrier", "h.reason", "h.next_at", "back-off", "esc(h.map)"):
+            self.assertIn(marker, block)
+        self.assertIn("renderKeyHunts();", script[script.index("async function pollSlow"):])
+
+    def test_a_careful_clear_belongs_to_the_hunt_whose_window_holds_it(self):
+        from .web_server import DashboardState
+
+        # Hunt A on /den is lost at a restart (no end); hunt B, for another
+        # lock on the same map, then takes the careful clear. Hunts run one
+        # at a time, so B's start ends A's window.
+        graph = self.key_graph()
+        client = self.hunter("/vault")
+        now = time.time()
+        client.decision_history += [
+            {"time": now - 9000, "action": "key-hunt-start",
+             "detail": "vault_key from Warden (level 40) on /den 2,0"},
+            {"time": now - 8900, "action": "key-hunt-threat-fallback",
+             "detail": "destination=/den combat-level=60"},
+            {"time": now - 3000, "action": "key-hunt-start",
+             "detail": "inner_key from Jailer (level 40) on /den 3,0"},
+            {"time": now - 2900, "action": "key-hunt-threat-fallback",
+             "detail": "destination=/den combat-level=60"},
+        ]
+        engine = type("Engine", (), {"task": None})()
+        rows = {row["lock"]: row for row in DashboardState(client, engine, graph, {}).key_hunts()}
+        self.assertEqual((rows["vault_key"]["outcome"], rows["vault_key"]["fallback_at"]),
+                         ("interrupted", now - 8900))
+        self.assertEqual((rows["inner_key"]["outcome"], rows["inner_key"]["fallback_at"]),
+                         ("interrupted", now - 2900))
+
+    def test_a_broken_key_hunt_panel_never_breaks_the_state(self):
+        from .web_server import DashboardState
+
+        view = DashboardState(self.hunter("/vault"), None, self.key_graph(), {})
+        with patch.object(DashboardState, "_key_hunts", side_effect=ValueError("bad record")):
+            with self.assertLogs("atrinik_bot.web_server", "WARNING") as logged:
+                self.assertEqual(view.key_hunts(), [])
+            self.assertIn("ValueError: bad record", logged.output[0])
+            # The same error is logged once.
+            with self.assertNoLogs("atrinik_bot.web_server", "WARNING"):
+                self.assertEqual(view.key_hunts(), [])
+
     def test_only_spots_the_farm_choice_could_pick_count(self):
         from .farm_analyzer import ENCOUNTER_DEADLY_SAFETY, ENCOUNTER_SCHEMA
         from .navigation import key_hunt_verdict
@@ -31861,6 +31977,68 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             self.assertEqual(hunt.status, TaskStatus.FAILED)
             self.assertIn("key-hunt-failed", self.actions(client))
             self.assertTrue(key_hunt_failed_recently(client, "underground_city_key1"))
+
+    def test_the_dashboard_reads_the_circuits_own_key_hunt_records(self):
+        # Each row from the records the circuit itself writes: done, a key
+        # lost since, failed at the cap, and dropped at a handover.
+        from . import navigation
+        from .navigation import KEY_HUNT_BACKOFF_SECONDS, KeyHuntTask
+        from .web_server import DashboardState
+
+        client, circuit, carrier, verdict = self.hunt_circuit()
+        engine = type("Engine", (), {"task": circuit})()
+
+        def row():
+            rows = DashboardState(client, engine, circuit.graph, {}).key_hunts()
+            self.assertLessEqual(len(rows), 1)
+            return rows[0] if rows else None
+
+        where = (carrier.monster_name, carrier.map_path, carrier.level, carrier.x, carrier.y)
+        with patch.object(navigation, "key_hunt_verdict", verdict):
+            asyncio.run(circuit.tick(client))
+            hunt = circuit._key_hunt
+            running = row()
+            self.assertEqual((running["outcome"], running["attempts"], running["next_at"]),
+                             ("hunting", 1, None))
+            self.assertEqual((running["carrier"], running["map"], running["level"],
+                              running["x"], running["y"]), where)
+            self.assertEqual(running["key"], "Underground City Key 1")
+            # Done: the key she holds is not listed...
+            client.state.place_item(Item(300, name="Underground City Key 1"),
+                                    client.state.player_tag)
+            asyncio.run(circuit.tick(client))
+            self.assertIn("key-hunt-done", self.actions(client))
+            self.assertIsNone(row())
+            # ...until she loses it.
+            client.state.remove_item(300)
+            lost = row()
+            self.assertEqual((lost["outcome"], lost["carrier"], lost["map"], lost["backed_off"]),
+                             ("done", carrier.monster_name, carrier.map_path, True))
+            # Failed at the cap: its reason and the 6-hour back-off.
+            circuit._key_hunt_check_at = 0.0
+            asyncio.run(circuit.tick(client))
+            hunt = circuit._key_hunt
+            self.assertIsInstance(hunt, KeyHuntTask)
+            hunt._started_at -= KeyHuntTask.MAX_SECONDS + 1
+            hunt._arrived_at -= KeyHuntTask.MAX_SECONDS + 1
+            asyncio.run(circuit.tick(client))
+            self.assertEqual(hunt.status, TaskStatus.FAILED)
+            failed = row()
+            self.assertEqual((failed["outcome"], failed["reason"], failed["attempts"]),
+                             ("failed", hunt.error, 2))
+            self.assertTrue(failed["reason"].startswith("no key after "))
+            self.assertAlmostEqual(failed["next_at"],
+                                   failed["ended_at"] + KEY_HUNT_BACKOFF_SECONDS, delta=1)
+        # Dropped at a handover.
+        client, circuit, carrier, verdict = self.hunt_circuit()
+        engine.task = circuit
+        with patch.object(navigation, "key_hunt_verdict", verdict):
+            asyncio.run(circuit.tick(client))
+        circuit.drop_discretionary_trips(client)
+        dropped = row()
+        self.assertEqual((dropped["outcome"], dropped["reason"], dropped["carrier"],
+                          dropped["backed_off"]),
+                         ("dropped", "handover", carrier.monster_name, True))
 
     def test_the_circuit_starts_no_key_hunt_when_held_funding_busy_or_not_analyzer(self):
         from . import navigation
@@ -36439,6 +36617,10 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(json.loads(payload)), {"phase", "stats"})
         status, payload = await self.request("GET", "/api/state")
         self.assertIn("decisions", json.loads(payload))
+        # Key hunts come with every full snapshot and on request.
+        self.assertEqual(json.loads(payload)["key_hunts"], [])
+        status, payload = await self.request("GET", "/api/state?include=key_hunts")
+        self.assertEqual(json.loads(payload), {"key_hunts": []})
 
     async def test_dashboard_can_resume_autoplay_and_items_carry_faces(self):
         from .autoplay import AutoplayTask
@@ -36593,7 +36775,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=42", page)
+        self.assertIn(b"/app.js?v=43", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -51527,6 +51709,76 @@ class PlanningOffLoopTests(unittest.TestCase):
                               autoplay_started_at=None,
                               now=time.time() + alerts.LOOP_STALL_ALERT_SECONDS + 1)
         self.assertEqual(later, [])
+
+    def test_the_stall_alert_groups_stalls_by_their_source(self):
+        from . import alerts
+
+        now = 1_000_000.0
+        route = ("1.1s late in autoplay:level-115 > farm-circuit:underground_city_2_1; "
+                 "blocked in pathfinding.py:56 grid_search < navigation.py:1808 "
+                 "local_path < navigation.py:2002 _transition (8/8 samples)")
+        lore = ("1.0s late in idle; blocked in model.py:120 inventory < "
+                "client.py:1614 _lore_attempt_signature < client.py:1630 "
+                "lore_book_attempted (5/6 samples)")
+        # A standard-library frame is skipped for her own code under it.
+        catalog = ("1.6s late in idle; blocked in _local.py:539 open < tasks.py:213 "
+                   "equipment_face_catalog < tasks.py:12100 _prototype (6/12 samples)")
+        other = ("1.3s late in idle; blocked in __init__.py:1100 emit < "
+                 "navigation.py:11100 _retry_unavoidable_return_route (3/4 samples)")
+        self.assertEqual(
+            [alerts.stall_source(detail) for detail in (route, lore, catalog, other)],
+            ["route checks", "lore books", "equipment",
+             "navigation.py:_retry_unavoidable_return_route"])
+        self.assertEqual(alerts.stall_source("2.0s late in idle; gc 1.9s"), "gc")
+        # Only the record's own "; blocked in" cause is a stack.
+        self.assertEqual(alerts.stall_source(
+            "1.2s late in quest:blocked in pathfinding.py:56 grid_search"), "unsampled")
+        # Cut at LoopWatchdog.DETAIL_LIMIT (no samples suffix), its last
+        # frame may be half a name: dropped, it matches no rule. A fallback
+        # skips asyncio's tasks.py (its name is hers too) for her own frame.
+        self.assertEqual(alerts.stall_source(
+            "1.4s late in idle; blocked in tasks.py:293 __step < "
+            "navigation.py:19700 tick < client.py:1614 _lore_atte"), "navigation.py:tick")
+        self.assertEqual(alerts.stall_source(
+            "1.4s late in idle; blocked in tasks.py:293 __step < "
+            "base_events.py:1936 _run_once (3/4 samples)"), "tasks.py:__step")
+        # Her own _run (another file) is kept over a standard-library frame.
+        self.assertEqual(alerts.stall_source(
+            "1.4s late in idle; blocked in decoder.py:353 raw_decode < "
+            "farm_analyzer.py:2030 _run (3/4 samples)"), "farm_analyzer.py:_run")
+        self.assertEqual(alerts.stall_source("1.2s late in idle"), "unsampled")
+        # A coalesced record counts each of its stalls; one past the window
+        # none.
+        decisions = [
+            {"action": "event-loop-stall", "time": now - 60, "detail": route, "count": 20},
+            {"action": "event-loop-stall", "time": now - 50, "detail": lore},
+            {"action": "event-loop-stall", "time": now - 40, "detail": lore},
+            {"action": "event-loop-stall", "time": now - 30, "detail": catalog},
+            {"action": "event-loop-stall", "time": now - 20, "detail": other},
+            {"action": "event-loop-stall",
+             "time": now - alerts.LOOP_STALL_ALERT_SECONDS - 1, "detail": lore},
+            {"action": "event-loop-stall", "time": now - 10, "detail": route},
+        ]
+        found = alerts.active(GameState(), decisions, alerts.ProgressWatch(now),
+                              autoplay_started_at=None, now=now)
+        self.assertEqual(found, [{
+            "id": "loop-stall", "level": "warn",
+            "text": "Event loop stalls: 21 route checks, 2 lore books, 2 other "
+                    "(last 1.1 s late)",
+            # The whole last stack stays with it.
+            "detail": route}])
+        # Up to three sources are each named.
+        text = alerts.loop_stall_text(decisions[:4], now)[0]
+        self.assertEqual(text, "Event loop stalls: 20 route checks, 2 lore books, "
+                               "1 equipment (last 1.6 s late)")
+        self.assertEqual(alerts.loop_stall_text(decisions[3:4], now),
+                         ("Event loop stalled: equipment (last 1.6 s late)", catalog))
+        self.assertIsNone(alerts.loop_stall_text(decisions[5:6], now))
+        # The top bar shows the text and keeps the detail for its tooltip
+        # and the toast a click opens.
+        script = (Path(__file__).resolve().parent / "web_static" / "app.js").read_text()
+        block = script[script.index("function renderAlerts"):script.index("function renderHeader")]
+        self.assertIn("a.detail", block)
 
     def test_a_stall_reports_its_garbage_collection_time(self):
         from .planner import LoopWatchdog

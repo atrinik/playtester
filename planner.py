@@ -471,7 +471,7 @@ class LoopWatchdog:
     ``threshold`` it logs a warning and records ``event-loop-stall`` with
     the lag and what runs as the loop resumes (``describe``: the stalled
     code has returned by then, but a tick's task is usually the same),
-    which the dashboard turns into an alert (alerts.loop_stall). The
+    which the dashboard turns into an alert (alerts.loop_stall_text). The
     record adds where the loop thread was held (``sampler``, a
     StallSampler; ``blocked in``, innermost first) and the garbage
     collection time in the stall (``gc``). A suspended process reads as a
