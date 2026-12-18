@@ -2738,10 +2738,12 @@ default). Where the code differs from 4.4:
   origin=None)`): a deterministic fact about the site weighs its
   confidence (twice when confirmed), an LLM fact (`parser` "llm/...")
   at most 0.2 of a confidence capped at 0.5, and all of a site's LLM
-  facts together at most 0.1, then the nearest first. No fact enters the
-  resolution, the preconditions or the other-object rule, and
-  `lock_clarity.generic` ignores LLM facts, so an LLM fact never counts as
-  a clear hint. F7 writes no `route_requirements` row (F8) and drafts no
+  facts together at most 0.1, then the nearest first. With the flag on,
+  the offer reads her facts and F17's hypotheses (`BotMemory.hypotheses`,
+  which `BotMemory.facts` leaves out) and passes them to this function
+  alone. No fact enters the resolution, the preconditions or the
+  other-object rule, and `lock_clarity.generic` skips hypotheses
+  (`facts.is_hypothesis`), so an LLM fact never counts as a clear hint. F7 writes no `route_requirements` row (F8) and drafts no
   feedback.
 - **Not built:** the dashboard's Knowledge tab and the `locks_known`
   gauge, `suspected-unopenable` (it needs the candidate keys she held on
@@ -3045,8 +3047,8 @@ themselves.
 *As built* (4.3.3, "F17 as built"): `interpreter.py`, off unless
 `--interpreter-url` is set; one daemon thread, a 50-id drop-oldest queue,
 one request at a time, back-off to 10 minutes; hypotheses with parser
-`llm/<model>/p1`, read only by the dashboard and, once F7 lands, by its
-lock ranking through `BotMemory.hypotheses`.
+`llm/<model>/p1`, read only by the dashboard and by F7's lock ranking
+through `BotMemory.hypotheses`.
 
 **W1. `feat(learning)`: watch the owner, passive.** The tile animation
 and party vitals parsers, the recorder and `owner_observations` (4.14),

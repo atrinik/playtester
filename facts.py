@@ -38,18 +38,6 @@ LOCK_SOURCES = frozenset({"door", "gate", "lever", "sign", "magic_mouth"})
 READING_SOURCES = frozenset({"book", "scroll", "npc", "journal"})
 TEXT_SOURCES = LOCK_SOURCES | READING_SOURCES
 
-# An LLM interpreter's facts (4.3.3, F17) carry a parser id with this
-# prefix: hypotheses that may order lock trials (lock_trials.rank_candidates)
-# and nothing else; never a clear hint, an edge, a fight or feedback.
-LLM_PARSER_PREFIX = "llm/"
-
-
-def is_llm(fact: Any) -> bool:
-    """Whether a fact (a row or a Fact) came from an LLM interpreter."""
-    parser = fact.get("parser") if isinstance(fact, dict) else getattr(fact, "parser", "")
-    return str(parser or "").startswith(LLM_PARSER_PREFIX)
-
-
 # The parser set: an observation it has read is not read again on a repeat
 # (observations.facts_version). Bump it whenever a parser changes.
 VERSION = "facts/1"

@@ -777,6 +777,20 @@ class LockTrialClientTests(unittest.TestCase):
         self.assertIsNone(lt.pending(client))
         self.assertTrue(self.actions(client, "lock-trial-unrestored"))
 
+    def test_a_stored_interpreter_hypothesis_reorders_the_offer_and_nothing_else(self):
+        north, south = site(x=5, y=4), site(x=5, y=6)
+        client = self.client([north, south])
+        self.assertEqual(self.start(client, north).site, north)  # a tie: by subject
+        lt.abandon(client, "test")
+        self.memory(client).record_fact("Sera", {
+            "kind": "quest-gate", "subject": south.source_key, "value": "pull it",
+            "confidence": 0.5, "status": "candidate", "parser": "llm/medium/1",
+            "detail": "", "observation_id": None, "inputs": "", "expires_at": None,
+            "at": time.time()})
+        # BotMemory.facts leaves hypotheses out; the offer reads them too.
+        self.assertFalse(self.memory(client).facts("Sera"))
+        self.assertEqual(self.reoffer(client).site, south)
+
     def test_the_engine_runs_an_offered_trial_before_the_task_and_drops_it_on_a_stop(self):
         from .tasks import BotTask, TaskEngine
         lever = site()

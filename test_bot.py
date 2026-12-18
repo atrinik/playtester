@@ -60228,14 +60228,15 @@ class InterpreterTests(unittest.TestCase):
         self.assertIs(generic(site, days=DAYS, rows=[], facts=llm_rows), True)
         self.assertIs(generic(site, days=DAYS, rows=[], facts=[
             {**llm_rows[0], "parser": "key-name/1"}]), False)
-        # Only the dashboard asks for hypotheses: no module that opens a
-        # route, files feedback, fights or judges reads them, and the
-        # interpreter imports none of those.
+        # Only the dashboard and the lock-trial ranking (F7, which passes
+        # them to rank_candidates alone) ask for hypotheses: no module that
+        # opens a route, files feedback, fights or judges reads them, and
+        # the interpreter imports none of those.
         root = Path(__file__).resolve().parent
         readers = {path.name for path in root.glob("*.py")
                    if not path.name.startswith("test_") and re.search(
                        r"include_hypotheses\s*=\s*True|\.hypotheses\(", path.read_text())}
-        self.assertEqual(readers, {"web_server.py"})
+        self.assertEqual(readers, {"web_server.py", "lock_trials.py"})
         source = (root / "interpreter.py").read_text()
         imports = set(re.findall(r"^\s*from \.(\w*) import|^\s*from \. import (\w+)",
                                  source, re.M))

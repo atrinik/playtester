@@ -405,7 +405,7 @@ LLM_CONFIDENCE_CAP = 0.5
 
 def is_llm_fact(fact: Mapping[str, Any]) -> bool:
     """A fact from an LLM interpreter (4.3.3): a hypothesis only."""
-    return facts_module.is_llm(dict(fact))
+    return facts_module.is_hypothesis(dict(fact))
 
 
 def fact_subjects(site: TrialSite) -> frozenset[str]:
@@ -781,7 +781,12 @@ def _remembered(client: Any, now: float) -> tuple[ProbeBudget | None, dict[str, 
             locks = {row["source_key"]: row for row in memory.locks(
                 character, keys=keys, limit=1000, timeout=BUDGET_SAVE_TIMEOUT)} if keys else {}
             if enabled(client):
-                facts = memory.facts(character, limit=500, timeout=BUDGET_SAVE_TIMEOUT)
+                # Deterministic facts, and the interpreter's hypotheses
+                # (F17), which BotMemory.facts leaves out: both only order
+                # candidates (rank_candidates).
+                facts = [*memory.facts(character, limit=500, timeout=BUDGET_SAVE_TIMEOUT),
+                         *memory.hypotheses(character, limit=500,
+                                            timeout=BUDGET_SAVE_TIMEOUT)]
         except (sqlite3.Error, OSError, AttributeError) as error:
             log.warning("lock trial: memory unavailable: %s", error)
             budget = None
