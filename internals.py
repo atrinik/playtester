@@ -24,8 +24,8 @@ from . import planner, route_shadow, route_variety
 from .alerts import LOOP_STALL_ACTION, stall_source
 from .client import map_object_visual_name
 from .navigation import (FarmCircuitTask, NavigateTask, NavigateThenTask,
-                         WorldGraph)
-from .tasks import POTION_FIRST_HEALTH, BotTask, FarmTask
+                         WorldGraph, effective_farm_objective)
+from .tasks import POTION_FIRST_HEALTH, BotTask, FarmTask, TaskStatus
 
 log = logging.getLogger(__name__)
 
@@ -93,22 +93,41 @@ def _decisions(client: Any, actions: frozenset[str],
     return found
 
 
+LIVE = (TaskStatus.READY, TaskStatus.RUNNING)
+
+
+def _children(task: BotTask) -> list[BotTask]:
+    """The live tasks ``task`` holds. A farm circuit on a service trip
+    (FarmCircuitTask.SERVICE_ATTRIBUTES) keeps its farm walk as ``child``
+    but does not tick it then: only the service counts."""
+    held = vars(task)
+    if isinstance(task, FarmCircuitTask):
+        services = [held.get(attribute) for attribute in task.SERVICE_ATTRIBUTES]
+        services = [value for value in services
+                    if isinstance(value, BotTask) and value.status in LIVE]
+        if services:
+            return services
+    return [value for value in held.values()
+            if isinstance(value, BotTask) and value.status in LIVE]
+
+
 def task_tree(engine: Any) -> list[BotTask]:
-    """Her running tasks, the engine's task first, then each task held in
-    an attribute of one (as DashboardState.care_crossings walks them),
-    and the idle survival's child."""
+    """Her live (ready or running) tasks, the engine's task first, then
+    each live task held in an attribute of one (as
+    DashboardState.care_crossings walks them; _children), and the idle
+    survival's child. A finished or paused task is left out."""
     roots = [getattr(engine, "task", None),
              getattr(getattr(engine, "idle_survival", None), "child", None)]
     found, seen = [], set()
     pending = [(root, 0) for root in reversed(roots)]
     while pending:
         current, depth = pending.pop()
-        if not isinstance(current, BotTask) or id(current) in seen or depth > TASK_DEPTH:
+        if (not isinstance(current, BotTask) or id(current) in seen or
+                depth > TASK_DEPTH or current.status not in LIVE):
             continue
         seen.add(id(current))
         found.append(current)
-        children = [value for value in vars(current).values() if isinstance(value, BotTask)]
-        pending.extend((child, depth + 1) for child in reversed(children))
+        pending.extend((child, depth + 1) for child in reversed(_children(current)))
     return found
 
 
@@ -141,7 +160,8 @@ def _navigation(task: NavigateTask, client: Any, now: float) -> dict[str, Any]:
                    "candidate_edges": len(plan.candidate or ())}
     monotonic = time.monotonic()
     exclusions = getattr(task, "_edge_exclusions", None) or {}
-    excluded = [{"edge": " > ".join(str(part) for part in key[:2]),
+    excluded = [{"edge": " > ".join(str(part) for part in key[:2]) +
+                 (f" at {key[2]},{key[3]}" if len(key) >= 4 else ""),
                  "remaining_seconds": _remaining(until, monotonic)}
                 for key, until in list(exclusions.items())
                 if float(until) > monotonic][:10]
@@ -175,9 +195,10 @@ def plan(client: Any, engine: Any, now: float | None = None) -> dict[str, Any]:
     if circuit is not None:
         spot = getattr(circuit, "spot", None) or {}
         farm = {"spot": str(spot.get("name") or spot.get("id") or ""),
-                "objective": str(getattr(circuit, "_objective", "") or ""),
+                "objective": str(effective_farm_objective(client.state) or ""),
                 "analyzer_driven": bool(getattr(circuit, "analyzer_driven", False)),
                 "leg": int(getattr(circuit, "leg_index", 0) or 0),
+                "leg_count": len(getattr(circuit, "legs", ()) or ()),
                 "legs": [str(leg[0]) for leg in list(getattr(circuit, "legs", ()) or ())[:10]]}
     state = client.state
     shadow = getattr(client, "route_shadow", None)
@@ -251,14 +272,17 @@ def _threats(client: Any, graph: Any, farm: FarmTask | None) -> list[dict[str, A
     state = client.state
     m = state.map
     cx, cy = m.width // 2, m.height // 2
-    seen = sorted(((max(abs(x - cx), abs(y - cy)), x, y, obj)
-                   for x, y, obj in m.targets(friendly=False)),
-                  key=lambda threat: threat[0])[:THREATS]
+    # Rated against every hostile in view (a pack counts whole), listed
+    # nearest THREATS.
+    every = sorted(((max(abs(x - cx), abs(y - cy)), x, y, obj)
+                    for x, y, obj in m.targets(friendly=False)),
+                   key=lambda threat: threat[0])
+    seen = every[:THREATS]
     level = int(state.stats.get("level", 0) or 0)
     resolver = getattr(graph, "monster_level", None)
-    outclassed = (NavigateThenTask.outclassed_in(client, seen, graph=graph)
+    outclassed = (NavigateThenTask.outclassed_in(client, every, graph=graph)
                   if graph is not None else set())
-    league = {str(kind).casefold() for kind, until in
+    league = {FarmTask._kind_key(kind) for kind, until in
               list((getattr(client, "out_of_league_kinds", None) or {}).items())
               if float(until) > time.monotonic()}
     engaged = getattr(farm, "_engaged_target", None) if farm is not None else None
@@ -267,8 +291,9 @@ def _threats(client: Any, graph: Any, farm: FarmTask | None) -> list[dict[str, A
         visual = map_object_visual_name(client, obj)
         authored = resolver(obj.name, visual, map_path=m.path) if resolver else 0
         name = obj.name or visual
+        kinds = {FarmTask._kind_key(obj.name), FarmTask._kind_key(visual)}
         rating = ("dangerous" if authored and authored >= level + DANGER_LEVEL_GAP
-                  else "out of league" if name.casefold() in league
+                  else "out of league" if kinds & league
                   else "outclassed" if obj.target_id in outclassed else "in reach")
         rows.append({"name": name, "distance": distance, "level": authored or None,
                      "rating": rating,

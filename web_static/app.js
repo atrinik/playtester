@@ -1003,7 +1003,7 @@ function internalsPlan(p) {
     for (const e of n.excluded_edges) rows.push(internalsRow(`Excluded edge ${e.edge}`, blockSpan(e.remaining_seconds), "warn", "this trip's routes avoid it"));
     if (n.background_plans.length) rows.push(node("small", "muted", `Background plans: ${n.background_plans.join(", ")}`));
   }
-  if (p.farm) rows.push(internalsRow(`Farm: ${p.farm.spot || "unknown spot"}`, p.farm.objective || "", "", `${p.farm.analyzer_driven ? "chosen by the analyzer" : "chosen by hand"} · leg ${p.farm.leg + 1} of ${p.farm.legs.length}${p.farm.legs.length ? `: ${p.farm.legs.map(m => m.split("/").pop()).join(", ")}` : ""}`));
+  if (p.farm) rows.push(internalsRow(`Farm: ${p.farm.spot || "unknown spot"}`, p.farm.objective || "", "", `${p.farm.analyzer_driven ? "chosen by the analyzer" : "chosen by hand"} · leg ${p.farm.leg + 1} of ${p.farm.leg_count}${p.farm.legs.length ? `: ${p.farm.legs.map(m => m.split("/").pop()).join(", ")}` : ""}`));
   const sc = p.shadow_cost || {};
   if (Object.keys(sc).length) rows.push(internalsRow("Last shadow cost", "", "", Object.entries(sc).map(([k, v]) => `${k} ${learnedCost(v)}`).join(", ")));
   if (p.shadow_farm) {
@@ -1056,7 +1056,7 @@ function internalsLearning(l, i, r) {
     const top = (r.subjects || []).slice(0, 5);
     rows.push(internalsRow("Learned route costs", `${r.learned || 0} subjects`, "", top.length ? top.map(s => `${s.subject} ${learnedCost(s.cost_seconds)}`).join(", ") : "nothing learned yet (all of them: Tasks tab)"));
   }
-  for (const v of l.voyage_refusals || []) rows.push(internalsRow(v.subject, "voyage refused", "warn", `${blockSpan(v.remaining_seconds)} left · ${v.reason}`));
+  for (const v of l.voyage_refusals || []) rows.push(internalsRow(v.subject, "voyage refused", "warn", `${blockSpan(v.remaining_seconds)} left, unless her unlocks changed · ${v.reason}`));
   for (const s of l.xp_strikes || []) rows.push(internalsRow(s.spot, `${s.strikes} XP strike${s.strikes === 1 ? "" : "s"}`, "warn", s.ratio != null ? `last ${ratioPct(s.ratio)} of the predicted XP` : ""));
   if (!(l.voyage_refusals || []).length && !(l.xp_strikes || []).length) rows.push(node("span", "muted", "No voyage refusal or XP strike."));
   rows.push(node("h3", "", "Interpreter"));

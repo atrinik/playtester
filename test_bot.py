@@ -60928,8 +60928,6 @@ class InterpreterTests(unittest.TestCase):
         self.assertEqual(self.store.fact_counts("Sera"), {"key-name": 2, "key-holder": 1})
         self.assertEqual(self.store.fact_counts("Sera", hypotheses=True), {"quest-part": 2})
 
-# Lock, lever and sign trials (lock_trials.py) live in their own module.
-
     def test_the_dashboard_lists_her_recent_readings(self):
         # The Internals tab's recent readings: what each answer kept and
         # discarded, newest first, bounded; never the text, and nothing
@@ -61063,6 +61061,67 @@ class InternalsTests(unittest.TestCase):
         # Reading it changes nothing she decides with.
         self.assertEqual((farm._spell_budget_sp, farm._cone_cast_count), (None, 2))
 
+    def test_the_tree_follows_what_she_runs_not_what_she_paused(self):
+        # A farm circuit on a service trip keeps its farm walk as child but
+        # does not tick it: the trip shown is the service's. A finished
+        # task is never shown.
+        from . import internals
+        circuit = FarmCircuitTask(self.graph, [("/farm", "rat")])
+        walk = NavigateThenTask(self.graph, "/farm", FarmTask())
+        circuit.child = walk
+        self.engine.task = circuit
+        self.assertEqual(internals.plan(self.client, self.engine)["navigation"]["destination"],
+                         "/farm")
+        resupply = NavigateTask(self.graph, "/shop")
+        circuit._resupply = resupply
+        plan = internals.plan(self.client, self.engine)
+        self.assertEqual(plan["navigation"]["destination"], "/shop")
+        self.assertEqual((plan["farm"]["leg_count"], plan["farm"]["objective"]),
+                         (1, "xp"))
+        resupply.status = TaskStatus.COMPLETE
+        walk.navigation.status = TaskStatus.COMPLETE
+        self.assertIsNone(internals.plan(self.client, self.engine)["navigation"])
+
+    def test_threats_are_rated_outclassed_and_out_of_league_as_she_rates_them(self):
+        from . import internals
+        from .model import Tile
+        state = self.client.state
+        state.stats.update(level=25)
+        state.map.path = "/m"
+        self.graph.map_monster_levels["/m"] = {"kobold": 5, "giant rat": 6}
+        self.client.out_of_league_kinds = {"rat_giant": time.monotonic() + 60}
+        # Kinds match as hers do (FarmTask._kind_key): case, underscores
+        # and word order.
+        for (x, y), name, tag in (((9, 8), "kobold", 7), ((12, 8), "Rat giant", 8)):
+            state.map.tiles[(x, y)] = Tile(objects={5: MapObject(5, 1, 0, 0, name=name,
+                                                                 target_id=tag)})
+        ratings = {t["name"]: t["rating"] for t in
+                   internals.combat(self.client, self.engine, self.graph)["threats"]}
+        self.assertEqual(ratings, {"kobold": "outclassed", "Rat giant": "out of league"})
+        # Reading never prunes her marks.
+        self.client.out_of_league_kinds["old"] = time.monotonic() - 1
+        internals.combat(self.client, self.engine, self.graph)
+        self.assertIn("old", self.client.out_of_league_kinds)
+
+    def test_learning_lists_voyage_refusals_and_xp_strikes_without_lifting_them(self):
+        from . import internals
+        now = time.time()
+        self.client._dialogue_refusals = {
+            "talk:/a:Captain>/b": {"at": now, "until": now + 600, "reason": "did not leave",
+                                   "inputs": "old"},
+            "talk:/c:Pilot>/d": {"at": now, "until": now - 1, "reason": "x", "inputs": "old"}}
+        self.client.state.farm_xp_yield = {"/spot": {"strikes": 2, "ratio": 0.3,
+                                                     "until": now + 60},
+                                           "/fine": {"strikes": 0}}
+        learning = internals.learning(self.client, now)
+        self.assertEqual([(r["subject"], r["reason"]) for r in learning["voyage_refusals"]],
+                         [("talk:/a:Captain>/b", "did not leave")])
+        self.assertEqual(learning["xp_strikes"], [{"spot": "/spot", "strikes": 2, "ratio": 0.3}])
+        self.assertEqual(len(self.client._dialogue_refusals), 2)
+        blocked = internals.plan(self.client, self.engine, now)["blocked"]
+        self.assertEqual([(r["kind"], r["subject"], r["note"]) for r in blocked],
+                         [("XP quarantine", "/spot", "strike 2")])
+
     def test_stall_history_counts_each_source_per_hour(self):
         from . import internals
         now = 1_800_000_000.0 + 1800
@@ -61144,10 +61203,14 @@ class InternalsTests(unittest.TestCase):
         source = (Path(__file__).resolve().parent / "internals.py").read_text()
         for forbidden in ("_memory_store", "sqlite", ".hypotheses(", "route_points",
                           "learned_model", "BackgroundPlans.get", ".get(name",
-                          "operator_assist"):
-            self.assertNotIn(forbidden, source)
+                          "operator_assist", "_refusals(", "out_of_league(",
+                          "_sync_offensive_spell_budget", "offensive_spell_affordable",
+                          "cone_pack_hopeless", ".forget(", ".planning(", "unstick(",
+                          "planner.worker(", "planner.submit("):
+            self.assertFalse(forbidden in source, forbidden)
 
 
+# Lock, lever and sign trials (lock_trials.py) live in their own module.
 from .test_lock_trials import (LockMemoryTests, LockTrialClientTests,  # noqa: E402,F401
                                LockTrialPreconditionTests, LockTrialRankingTests,
                                LockTrialResolutionTests)
