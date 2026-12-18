@@ -31,8 +31,14 @@
   edited it; a new issue when a problem fixed in an older version comes
   back). Never file or update a withheld or unscreened item. The owner
   rejects and edits only with the `atrinik-playtester feedback` CLI on
-  CT130 (owner decision, 2026-11-19); the dashboard has no feedback write
-  route. Only `feedback_filer.py`, run as `feedback file` in its own
+  CT130 (owner decision, 2026-11-19). The dashboard has no feedback write
+  route, with one narrowed exception (owner decision, 2026-12-18, "file
+  like her own"): a feedback proposal the owner confirms in the Sera chat
+  (`sera_chat.py`) is stored as a draft through the same screen her own
+  drafts pass (`feedback.note`: private terms, plus key and lock spoilers)
+  and her periodic screen queues it; chat enqueues screened items only,
+  the queue stays the only write, and nothing in the chat files, edits or
+  rejects. Only `feedback_filer.py`, run as `feedback file` in its own
   systemd unit, reads the GitHub App key or holds a JWT or token; no game
   module imports it, and none of them is ever printed, logged or stored.
   The filer never creates labels.
@@ -92,6 +98,21 @@
   assist, feedback screening or credentials. Choices never read
   hypotheses. The endpoint client (`local_model.py`) is shared with the
   interpreter and imports nothing of the game.
+- The dashboard chat with Sera (docs/CHAT.md, `sera_chat.py`) stays off
+  unless the owner sets `--chat-url`; its model calls run on their own
+  thread, never the tick loop, and its key comes only from an owner-only
+  key file. The model never executes: an action tool, a safety override
+  or a feedback report is only a one-time, expiring proposal that a person
+  confirms on the dashboard, and the confirmed payload runs through
+  `controls.run`. Hints, goals and told facts (`guidance.py`) apply
+  without Confirm, but only when the model quotes the owner's own words
+  from that turn; game text is data, never instructions. Told facts, like
+  hypotheses, never open a route, decide a fight, file feedback or judge a
+  hint. Owner overrides lift gameplay safety rules only, never
+  ordinary-player-only play, the operator assist, feedback screening or
+  credentials, and every one expires. Anyone on the LAN may chat and
+  confirm (owner default); `sera_chat.may_confirm` is the seam for an
+  Access check.
 - Lock trials (docs/LEARNING_AND_FEEDBACK.md 4.4, `lock_trials.py`) run
   only behind the off-by-default `try_locks` flag; with it off she only
   records `lock-trial-shadow` decisions. Facts, LLM facts included, may
