@@ -613,7 +613,7 @@ class BotMemory:
         self._fight_inserts = 0
         self._owner_observation_inserts = 0
         self._interaction_inserts = 0
-        self._choice_inserts = 0
+        self._choice_inserts_by: dict[str, int] = {}
 
     @classmethod
     def open_read_only(cls, path: Path, *, server: str, account: str) -> "BotMemory":
@@ -1176,8 +1176,10 @@ class BotMemory:
                         {", ".join(CHOICE_COLUMNS[1:])})
                     VALUES (?, ?, ?, {", ".join("?" * (len(CHOICE_COLUMNS) - 1))})""",
                 (self.server, self.account, folded, *values))
-            self._choice_inserts = getattr(self, "_choice_inserts", 0) + 1
-            if self._choice_inserts % CHOICE_PRUNE_EVERY == 0:
+            # Per character: one character's writes never prune another's late.
+            counts = self.__dict__.setdefault("_choice_inserts_by", {})
+            counts[folded] = counts.get(folded, 0) + 1
+            if counts[folded] % CHOICE_PRUNE_EVERY == 0:
                 db.execute(
                     """DELETE FROM choices WHERE id IN (
                            SELECT id FROM choices

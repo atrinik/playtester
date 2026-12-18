@@ -12236,8 +12236,16 @@ def routed_farm_choice(
     (``settled`` False), else at the next choice with the same spots. Once
     she farms a comparable circuit (``current_legs`` among them and
     ``settled``) the rules keep it, and the choice she would make without
-    it is asked ahead (prefetch)."""
+    it is asked ahead (prefetch). An owner's pick holds while she farms
+    that circuit, after a one-shot override is used up, until she leaves
+    it (``farm_choice_pick``)."""
     from . import choices as model_choices
+    sticky = getattr(client, "farm_choice_pick", None)
+    if isinstance(sticky, tuple) and len(sticky) == 3 and sticky[0] == "owner":
+        held = sticky[2]
+        if current_legs is not None and tuple(held[1]) == tuple(current_legs):
+            return held
+        client.farm_choice_pick = None
     broker = model_choices.broker(client)
     owner = broker.has_overrides("farm", "next")
     if not broker.active and not owner:
@@ -12280,7 +12288,8 @@ def routed_farm_choice(
     if decision is None or decision.pick == rules_key or decision.pick not in entries:
         return choice
     picked = entries[decision.pick]
-    client.farm_choice_pick = (ids, decision.pick)
+    client.farm_choice_pick = (("owner", decision.pick, picked)
+                               if decision.source == "owner" else (ids, decision.pick))
     broker.done(decision, f"farming {picked[2].get('name', '?')}")
     return picked
 

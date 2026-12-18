@@ -1682,9 +1682,9 @@ comes from, and how its latency is handled:
 | Kind | Call site | Allowed set | Latency |
 | --- | --- | --- | --- |
 | `examine` | `GearExaminer._routed_examine` (`equipment.py`) | the items `GearExaminer.wanted` would examine now, at most 8, worn first (her rules' pick) | waits up to 10 s; nothing is examined meanwhile, and the examiner only runs on quiet farm ticks |
-| `conclusion` | `GearExaminer._ask_conclusion`, `settle_conclusions`; read by `tasks.JunkPolicy.junk` | keep (always), sell only when `sellable_junk` already sells it (bound `protected-item` when `preserve` or `should_lock` keeps it, `not-junk` otherwise), keep as an equip candidate only for gear she could wear; nothing for a worn or unpaid item | asked when the examine answer is read, settled up to 120 s later; it only matters at her next sale, so her rules hold until it lands (a prefetch) |
+| `conclusion` | `GearExaminer._ask_conclusion`, `settle_conclusions`; read by `tasks.JunkPolicy.junk` | keep (always), sell only when `sellable_junk` already sells it (bound `protected-item` when `preserve` or `should_lock` keeps it, `not-junk` otherwise), keep as an equip candidate only for gear she could wear; nothing for a worn or unpaid item. A verdict is written only where it changes her rules: a keep of identified junk spares it from the `sell_identified_junk` branch alone, never from `sell_tags`, `tags`, patterns or an operator's sale; an override's sell sells an item she would keep | asked when the examine answer is read, settled up to 120 s later; it only matters at her next sale, so her rules hold until it lands (a prefetch) |
 | `gear` | `FarmTask._routed_gear` in `maintain_inventory` (`tasks.py`) | the clear upgrades of the slot family of her rules' best upgrade (`GearScorer.beats`, the same filters as before); `tried`, `unidentified`, `cursed`, `school-switch` and `not-upgrade` items are bound | waits up to 15 s; nothing is worn meanwhile |
-| `farm` | `routed_farm_choice` (`navigation.py`) from `FarmCircuitTask._upgrade_progression` and autoplay's `analyzer_farm_selection` | `_analyzer_farm_choice`'s equals of its pick: same objective, safe approach and spot, passing the encounter verdict, no recent failure, comparable by measure (`travel`), at most 6; none on the cure-funding farm, the encounter fallback or while depleted | never waited for: asked when the choice is made and applied while she is still on her way (before `_farm_started_at`), never mid-fight or mid-loot; once she farms a comparable circuit her rules keep it and the choice without it is asked ahead (`prefetch`); a routed pick stays hers for the same spots (`farm_choice_pick`) |
+| `farm` | `routed_farm_choice` (`navigation.py`) from `FarmCircuitTask._upgrade_progression` and autoplay's `analyzer_farm_selection` | `_analyzer_farm_choice`'s equals of its pick: same objective, safe approach and spot, passing the encounter verdict, no recent failure, comparable by measure (`travel`), at most 6; none on the cure-funding farm, the encounter fallback or while depleted | never waited for: asked when the choice is made and applied while she is still on her way (before `_farm_started_at`), never mid-fight or mid-loot; once she farms a comparable circuit her rules keep it and the choice without it is asked ahead (`prefetch`); a model's pick stays hers for the same spots, and an owner's pick holds while she farms that circuit, after a one-shot is used up, until she leaves it (`farm_choice_pick`) |
 | `build` | `FarmCircuitTask._routed_build` from `_choose_build` (`navigation.py`), `builds.choice_options` | on auto only: the builds she can field that the analyzer rated without a warning; within `HOLD_SECONDS` of a switch the others are bound `build-hold`; warned and unrated builds are bound; the operator's dashboard choice is never routed | she keeps the build she fields up to 30 s while asked if it is allowed, else takes her rules' pick at once |
 
 **What the model sees** (`choices.build_request`): the kind, her level,
@@ -1707,7 +1707,9 @@ and backs off from 15 s, doubling, to 10 minutes on what says the
 endpoint is wrong or down (as the interpreter, `local_model.send`); in
 the back-off every new decision is her rules' at once ("endpoint-down").
 An answer is reused for the same decision (kind, key, options, rules'
-pick) for 30 minutes.
+pick) for 30 minutes. A call site's wait counts from the first time that
+decision was seen: a question asked again (dropped, stale, refused, the
+endpoint back) never restarts it.
 
 **Fallback causes** (`choices.CAUSES`): `off`, `kind-off`, `pending`
 (asked, applied next time), `timeout` (the call site's wait ended),
@@ -1717,13 +1719,18 @@ pick) for 30 minutes.
 protocol; `NoOverrides` until the chat PR's store supplies one through
 `client.choices.overrides`; `OverrideStore` is a small in-memory one).
 An override is explicit and scoped: a kind, a decision key or `*`, an
-expiry, optionally one-shot. It either picks an option id, which may be
+expiry, optionally one-shot. A one-shot pick or lift is used up only when
+a call site applies a decision it changed (`ChoiceBroker.done`): a pick
+equal to her rules' pick, or one the call site could not apply, leaves
+it. It either picks an option id, which may be
 an option her rules exclude (a bound option: the cursed boots, a refused
 farm spot, a warned build, selling a protected item), or lifts a bound,
 which widens the set the model picks from. A `threshold` override sets
 her heal or flee line (`heal_below`, `flee_below`, clamped to 0 to 0.95)
 on the task and its children each engine step while it lasts, and her
-own lines return when it ends (`apply_threshold_overrides`). A worn item
+own lines return when it ends on every policy it changed, in the task
+tree then or not (`apply_threshold_overrides`, the engine's record of
+the policies changed). A worn item
 is still never sold (the server takes no worn item) and a locked one
 needs its lock lifted first. Overrides relax gameplay safety only, never
 ordinary-player-only, operator assist, the feedback screening or the
@@ -1736,8 +1743,10 @@ her rules' pick, the model's pick and reason, the pick and its source,
 what she did, the answer's latency, the fallback cause, whether and by
 which override it was overridden) goes to a ring of 200 in memory and,
 with an endpoint, to the `choices` table of memory.sqlite3 (5,000 rows a
-character, the oldest dropped), written only by the choices thread. The
-same outcome of the same decision is recorded once.
+character, the oldest dropped), written only by the choices thread; a
+memory that cannot be written never stops the answers. The same outcome
+of the same decision is recorded once. A kind switched off is only
+counted (`causes`), never recorded.
 
 **Configuration** (off unless set):
 

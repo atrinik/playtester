@@ -166,6 +166,9 @@ class Decision:
     overridden: bool = False
     override_id: str = ""
     model_pick: str = ""
+    # The override is one-shot: used up when the call site applies this
+    # decision (ChoiceBroker.done), never by a decision it did not change.
+    once: bool = False
 
     @property
     def changed(self) -> bool:
@@ -254,11 +257,28 @@ THRESHOLDS = ("heal_below", "flee_below")
 THRESHOLD_RANGE = (0.0, 0.95)
 
 
+# The policies a threshold override changed, by id: each gets her own
+# lines back when no override is live, wherever it is in the task tree
+# then (or out of it). Bounded: the oldest is restored first.
+_CHANGED: "collections.OrderedDict[int, Any]" = collections.OrderedDict()
+CHANGED_LIMIT = 256
+
+
+def _restore(policy: Any) -> None:
+    base = getattr(policy, "owner_base", None)
+    if isinstance(base, tuple):
+        policy.heal_below, policy.flee_below = base
+        policy.owner_base = None
+
+
 def apply_threshold_overrides(policies: Iterable[Any], overrides: OwnerOverrides,
-                              now: float) -> None:
+                              now: float, changed: "collections.OrderedDict | None" = None
+                              ) -> None:
     """Set each SafetyPolicy's heal and flee lines from a live "threshold"
-    override (scope "*"), and restore her own once none is live: safety
-    resumes when the override ends. Never raises."""
+    override (scope "*"), and restore her own on every policy it changed
+    (``changed``) once none is live: safety resumes when the override
+    ends. Never raises."""
+    changed = _CHANGED if changed is None else changed
     try:
         live = {name: next((item.value for item in overrides.active("threshold", "*", now)
                             if item.lift == name and isinstance(item.value, (int, float))),
@@ -266,18 +286,22 @@ def apply_threshold_overrides(policies: Iterable[Any], overrides: OwnerOverrides
     except Exception:
         log.exception("owner overrides unreadable; her own thresholds hold")
         live = dict.fromkeys(THRESHOLDS)
+    if all(value is None for value in live.values()):
+        for policy in (*changed.values(), *policies):
+            _restore(policy)
+        changed.clear()
+        return
     for policy in policies:
         base = getattr(policy, "owner_base", False)
         if base is not None and not isinstance(base, tuple):
             # No SafetyPolicy (a test double): nothing to set.
             continue
-        if all(value is None for value in live.values()):
-            if base is not None:
-                policy.heal_below, policy.flee_below = base
-                policy.owner_base = None
-            continue
         if base is None:
             base = policy.owner_base = (policy.heal_below, policy.flee_below)
+        changed[id(policy)] = policy
+        changed.move_to_end(id(policy))
+        while len(changed) > CHANGED_LIMIT:
+            _restore(changed.popitem(last=False)[1])
         low, high = THRESHOLD_RANGE
         heal, flee = (base[index] if live[name] is None else
                       max(low, min(high, float(live[name])))
@@ -410,6 +434,13 @@ class ChoiceBroker:
         self.transport, self.clock, self.timeout = transport, clock, timeout
         self.queue_limit = max(1, int(queue_limit))
         self._entries: collections.OrderedDict[tuple, _Entry] = collections.OrderedDict()
+        # Outcomes recorded without a question (owner picks, endpoint-down,
+        # kind-off): kept apart, so they never evict a queued question.
+        self._settled: collections.OrderedDict[tuple, None] = collections.OrderedDict()
+        # When each decision (its signature) was first seen: a wait counts
+        # from here, however often the question is asked again.
+        self._first_seen: collections.OrderedDict[tuple, float] = collections.OrderedDict()
+        self._warned: set[str] = set()
         self._queue: collections.deque[tuple] = collections.deque()
         # Reentrant: a decision settled while the queue is held records
         # under the same lock.
@@ -473,15 +504,25 @@ class ChoiceBroker:
         allowed = self.allowed(request)
         ids = tuple(option.id for option in allowed)
         if request.rules_pick not in ids:
-            # A call-site error: her rules' pick is always allowed.
-            log.warning("choice %s: her rules' pick is not in its allowed set", request.kind)
+            # A call-site error: her rules' pick is always allowed. Logged
+            # once a kind, never per tick.
+            if request.kind not in self._warned:
+                self._warned.add(request.kind)
+                log.warning("choice %s: her rules' pick is not in its allowed set",
+                            request.kind)
             return replace(rules, cause="invalid")
         if not self.kinds.get(request.kind, False):
-            return self._settle(None, request, replace(rules, cause="kind-off"))
+            # Counted only: a switched-off kind is no choice to record.
+            return self._settle(None, request, replace(rules, cause="kind-off"),
+                                record=False)
         if len(ids) < 2:
             return rules
         signature = (*request.signature(), ids)
         with self._lock:
+            start = self._first_seen.setdefault(signature, now)
+            self._first_seen.move_to_end(signature)
+            while len(self._first_seen) > ENTRY_LIMIT * 2:
+                self._first_seen.popitem(last=False)
             entry = self._entries.get(signature)
             backoff = self.backoff_until is not None and now < self.backoff_until
             if entry is not None and (
@@ -504,10 +545,14 @@ class ChoiceBroker:
             lift = self.lifted(request.kind, request.key, bound) if bound else None
             return self._settle(entry, request, Decision(
                 request.kind, request.key, pick, request.rules_pick, "model", reason,
-                "", latency, lift is not None, lift.id if lift else "", model_pick=pick))
+                "", latency, lift is not None, lift.id if lift else "", model_pick=pick,
+                once=bool(lift and lift.once)))
         if entry.cause:
             return self._settle(entry, request, replace(rules, cause=entry.cause))
-        if wait > 0 and now - entry.asked_at < wait:
+        # From the first time this decision was seen: a question asked
+        # again (dropped, stale, refused, the endpoint back) never restarts
+        # the wait.
+        if wait > 0 and now - start < wait:
             return None
         return self._settle(entry, request, replace(
             rules, cause="timeout" if wait > 0 else "pending"))
@@ -529,7 +574,14 @@ class ChoiceBroker:
             self._ask(signature, request, ids, now)
 
     def done(self, decision: Decision, did: str) -> None:
-        """What she did with a decision (the latest record of it)."""
+        """What she did with a decision (the latest record of it). The call
+        site calls it only when it applied the pick: a one-shot override
+        (a pick or a lift) is used up here, by the decision it changed."""
+        if decision.once and decision.override_id and decision.changed:
+            try:
+                self.overrides.consume(decision.override_id)
+            except Exception:
+                log.exception("owner override not consumed")
         with self._lock:
             for record in reversed(self.ring):
                 if (record["kind"], record["key"], record["pick"]) == (
@@ -598,18 +650,14 @@ class ChoiceBroker:
             if item.pick and item.pick in ids and item.live(now):
                 decision = Decision(request.kind, request.key, item.pick, request.rules_pick,
                                     "owner", _text(item.note, REASON_LIMIT) or "owner override",
-                                    "", None, True, item.id)
-                if item.once:
-                    try:
-                        self.overrides.consume(item.id)
-                    except Exception:
-                        log.exception("owner override not consumed")
+                                    "", None, True, item.id, once=item.once)
                 return self._settle(None, request, decision, mark=item.id)
         return None
 
     def _settle(self, entry: _Entry | None, request: ChoiceRequest, decision: Decision,
-                mark: str = "") -> Decision:
-        """Record a decision once per distinct outcome of a question."""
+                mark: str = "", record: bool = True) -> Decision:
+        """Record a decision once per distinct outcome of a question; with
+        ``record`` False only count it."""
         outcome = (decision.source, decision.pick, decision.cause, mark)
         with self._lock:
             if entry is not None:
@@ -617,13 +665,16 @@ class ChoiceBroker:
                     return decision
                 entry.recorded.add(outcome)
             else:
-                key = ("settled", *request.signature(), outcome)
-                if key in self._entries:
+                key = (*request.signature(), outcome)
+                if key in self._settled:
                     return decision
-                self._entries[key] = _Entry(request, (), self.clock(),
-                                            answered_at=self.clock(), cause="settled")
-                while len(self._entries) > ENTRY_LIMIT:
-                    self._entries.popitem(last=False)
+                self._settled[key] = None
+                while len(self._settled) > ENTRY_LIMIT:
+                    self._settled.popitem(last=False)
+            if not record:
+                if decision.cause:
+                    self.causes[decision.kind][decision.cause] += 1
+                return decision
             self._seq += 1
             labels = {option.id: option.label for option in request.options}
             record = {
@@ -670,16 +721,27 @@ class ChoiceBroker:
         """Write pending choice records to her memory (the thread)."""
         written = 0
         character = self.character() if self.store is not None else ""
-        while self._persist and character:
-            record = self._persist[0]
+        while character:
+            with self._lock:
+                if not self._persist:
+                    break
+                record = self._persist[0]
             self.store().record_choice(character, record)
-            self._persist.popleft()
+            with self._lock:
+                if self._persist and self._persist[0] is record:
+                    self._persist.popleft()
             written += 1
         return written
 
     def step(self) -> float:
-        """Answer one queued question; how long to wait before the next."""
-        self.flush()
+        """Answer one queued question; how long to wait before the next.
+        A memory that cannot be written never stops the answers: the
+        records wait in their bounded deque."""
+        try:
+            self.flush()
+        except Exception as error:   # sqlite3.Error, a full disk, a bad row
+            self._error(f"choice records not written ({type(error).__name__})",
+                        backoff=False)
         now = self.clock()
         if self.backoff_until is not None and now < self.backoff_until:
             with self._lock:

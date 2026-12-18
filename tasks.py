@@ -8520,13 +8520,18 @@ class FarmTask(BotTask):
                       if bound_of(candidate) == "" and not stuck(candidate)), None)
         if first is None:
             return False
-        candidate = self._routed_gear(client, first, ranked, bound_of, scorer)
-        if candidate is None:
+        routed = self._routed_gear(client, first, ranked, bound_of, scorer)
+        if routed is None:
             # Her choice among close upgrades is still being asked
             # (GEAR_CHOICE_WAIT): nothing is worn meanwhile.
             return False
+        candidate, decision = routed
         if stuck(candidate):
             candidate = first
+        elif decision is not None:
+            # Applied: what she did (and a one-shot override used up).
+            from . import choices as model_choices
+            model_choices.broker(client).done(decision, f"equipped {candidate.name}")
         worst = displaced(candidate)
         if worst is not None:
             await client.apply(worst.tag)
@@ -8540,16 +8545,18 @@ class FarmTask(BotTask):
     GEAR_CHOICE_WAIT = 15.0
 
     def _routed_gear(self, client: AtrinikClient, first: Item, ranked: list[Item],
-                     bound_of: Callable[[Item], str | None], scorer: Any) -> Item | None:
+                     bound_of: Callable[[Item], str | None], scorer: Any
+                     ) -> tuple[Item, Any] | None:
         """The item to wear in ``first``'s slot family: her rules' pick
         (``first``, the best-scored clear upgrade), or one the model picked
         among the clear upgrades of the same family (choices.py), or one
-        an owner override picked; None while the choice waits."""
+        an owner override picked, with its decision (None for her rules'
+        own pick); None while the choice waits."""
         from . import choices as model_choices
         from .equipment import stat_lines
         broker = model_choices.broker(client)
         if not broker.active and not broker.has_overrides("gear", str(first.item_type)):
-            return first
+            return first, None
         options = []
         for item in ranked:
             if item.item_type != first.item_type:
@@ -8574,8 +8581,7 @@ class FarmTask(BotTask):
         if decision is None:
             return None
         chosen = next((item for item in ranked if str(item.tag) == decision.pick), first)
-        broker.done(decision, f"equipped {chosen.name}")
-        return chosen
+        return chosen, (decision if chosen is not first else None)
 
     def _item_count(self, client: AtrinikClient) -> int:
         if self.item_pattern is None:
@@ -13291,15 +13297,16 @@ class JunkPolicy:
             return False
         if not InventoryPolicy().identified(item):
             return False
-        # What an examination concluded (choices.py, GearExaminer): a
-        # model's or the owner's "keep" or "equip" keeps an item her rules
-        # would sell; only an owner override sells one they would keep.
+        # What an examination concluded (choices.py, GearExaminer), written
+        # only where it differs from her rules: an owner's "sell" (an
+        # override) sells an item they would keep; a "keep" only spares
+        # identified junk (the sell_identified_junk branch below), never a
+        # sale named by sell_tags, tags, patterns or the operator.
         verdict = item.extra.get("choice_verdict")
-        if isinstance(verdict, dict) and verdict.get("name") == item.name:
-            if verdict.get("verdict") in ("keep", "equip"):
-                return False
-            if verdict.get("verdict") == "sell" and verdict.get("overridden"):
-                return True
+        if not (isinstance(verdict, dict) and verdict.get("name") == item.name):
+            verdict = {}
+        if verdict.get("verdict") == "sell" and verdict.get("overridden"):
+            return True
         if item.tag in self.keep_tags or item.item_type in (c.TYPE_RING, c.TYPE_AMULET):
             return False
         # A key ring is no key and no jewellery ring: neither keep pattern
@@ -13311,7 +13318,8 @@ class JunkPolicy:
         if item.tag in self.sell_tags:
             return True
         policy = InventoryPolicy(plus_n_effect=self.plus_n_effect)
-        if self.sell_identified_junk and policy.sellable_junk(item):
+        if (self.sell_identified_junk and policy.sellable_junk(item) and
+                verdict.get("verdict") != "keep"):
             return True
         if policy.preserve(item):
             return False
@@ -14891,8 +14899,14 @@ class TaskEngine:
         from . import choices
         broker = choices.broker(self.client)
         try:
+            # The policies it changed are the engine's: each gets her own
+            # lines back when the override ends, in the tree or not.
+            import collections
+            changed = self.__dict__.setdefault("_owner_thresholds",
+                                               collections.OrderedDict())
             choices.apply_threshold_overrides(
-                choices.task_policies(self.task), broker.overrides, broker.clock())
+                choices.task_policies(self.task), broker.overrides, broker.clock(),
+                changed)
         except Exception:
             log.exception("owner threshold overrides not applied")
 

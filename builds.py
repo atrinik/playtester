@@ -351,6 +351,10 @@ def choice_options(ratings: Mapping[str, Mapping[str, Any] | None], choice: Choi
         else:
             bound = ""
         options.append((name, bound, facts))
+    if choice.build not in {name for name, _, _ in options}:
+        # Her rules' pick is always an allowed option.
+        options.insert(0, (choice.build, "", {"routine": BUILDS[choice.build].routine}
+                           if choice.build in BUILDS else {}))
     return options
 
 

@@ -25,6 +25,40 @@ def choice_answer(pick, reason="best for her task", *, raw=None):
                                                 "content": content}}]}).encode()
 
 
+def gear_client():
+    """Worn sandals, two clear boot upgrades and cursed boots."""
+    class FakeClient:
+        def __init__(self):
+            current = Item(1, flags=c.ITEM_APPLIED, item_type=c.TYPE_BOOTS,
+                           quality=10, condition=50, name="worn sandals")
+            best = Item(2, item_type=c.TYPE_BOOTS, quality=90, condition=100,
+                        name="fine boots")
+            good = Item(3, item_type=c.TYPE_BOOTS, quality=80, condition=100,
+                        name="sturdy boots")
+            cursed = Item(4, flags=c.ITEM_CURSED, item_type=c.TYPE_BOOTS, quality=99,
+                          condition=100, name="black boots")
+            self.state = types.SimpleNamespace(
+                stats={"level": 10}, inventory=[current, best, good, cursed],
+                items={1: current, 2: best, 3: good, 4: cursed},
+                equipment={c.EQUIP_BOOTS: 1})
+            self.applied = []
+
+        async def apply(self, tag):
+            self.applied.append(tag)
+
+        async def lock_item(self, tag):
+            return None
+    return FakeClient()
+
+
+def rated(xp, safety, **extra):
+    """A build's encounter rating as the analyzer stamps it."""
+    from .farm_analyzer import ENCOUNTER_SCHEMA
+    return {"xp_hour": xp, "encounter_safety": safety, "worst_pack": 1,
+            "analyzer_schema_version": ENCOUNTER_SCHEMA, "encounter_applied": True,
+            **extra}
+
+
 class ChoiceTestCase(unittest.TestCase):
     KEY = "sk-test-not-a-real-choice-key"
 
@@ -79,8 +113,13 @@ class ChoiceBrokerTests(ChoiceTestCase):
         self.assertEqual((decision.pick, decision.source, decision.cause), ("a", "rules", "off"))
         status = client.choices.status()
         self.assertEqual((status["active"], status["model"], status["recent"]), (False, "", []))
-        # The gear loop is unchanged: her best upgrade, at once.
-        self.assertEqual(choices.broker(object()).active, False)
+        # The gear loop is unchanged: her best upgrade, at once, with no
+        # question.
+        gear = gear_client()
+        gear.choices = client.choices
+        self.assertTrue(asyncio.run(FarmTask().maintain_inventory(gear)))
+        self.assertEqual(gear.applied, [2])
+        self.assertEqual(client.choices.status()["queue"], 0)
 
     def test_choices_enabled_reuses_the_interpreter_endpoint_and_kind_switches(self):
         from .cli import choices_endpoint, parser as cli_parser
@@ -98,10 +137,14 @@ class ChoiceBrokerTests(ChoiceTestCase):
             choices.parse_kinds("gear,trade")
         # A kind switched off keeps her rules' pick, and is counted so.
         broker = self.broker(kinds=("farm",))
-        decision = broker.decide(self.request("gear"))
+        for _ in range(3):
+            decision = broker.decide(self.request("gear"))
         self.assertEqual((decision.pick, decision.cause), ("a", "kind-off"))
         self.assertEqual(self.calls, [])
-        self.assertEqual(broker.status()["causes"]["gear"], {"kind-off": 1})
+        # Counted once a decision, never recorded or stored.
+        status = broker.status()
+        self.assertEqual((status["causes"]["gear"], status["counts"]["gear"], status["recent"]),
+                         ({"kind-off": 1}, {}, []))
 
     def test_the_model_sees_only_the_allowed_set_and_must_pick_from_it(self):
         broker = self.broker()
@@ -160,6 +203,55 @@ class ChoiceBrokerTests(ChoiceTestCase):
         self.assertEqual(broker.decide(other).cause, "endpoint-down")
         self.assertEqual(broker.last_error, "timeout")
         self.assertIsNotNone(broker.backoff_until)
+
+    def test_a_wait_never_restarts_when_the_question_is_asked_again(self):
+        broker = self.broker(queue_limit=1)
+        request = self.request()
+        self.assertIsNone(broker.decide(request, wait=10.0))
+        broker.decide(self.request(key="other"))           # drops the first
+        self.now += 6
+        # Asked again (it was dropped), still within the first wait.
+        self.assertIsNone(broker.decide(request, wait=10.0))
+        self.now += 5
+        late = broker.decide(request, wait=10.0)
+        self.assertEqual((late.pick, late.cause), ("a", "timeout"))
+        # Refused and asked again: the same.
+        broker = self.broker()
+        refused = self.request(key="refused")
+        self.assertIsNone(broker.decide(refused, wait=10.0))
+        self.replies.append((400, b""))
+        broker.step()
+        self.now = broker.backoff_until + 1                # 15 s later
+        self.assertEqual(broker.decide(refused, wait=10.0).cause, "timeout")
+
+    def test_settled_outcomes_never_evict_a_queued_question(self):
+        broker = self.broker(kinds=("farm",))
+        queued = self.request(kind="farm")
+        broker.decide(queued)
+        for index in range(choices.ENTRY_LIMIT + 50):
+            broker.decide(self.request(kind="gear", key=f"k{index}"))
+        self.assertEqual(broker.status()["queue"], 1)
+        self.replies.append((200, choice_answer("b")))
+        broker.step()
+        self.assertEqual(broker.decide(queued).pick, "b")
+
+    def test_a_memory_that_cannot_be_written_never_stops_the_answers(self):
+        import sqlite3
+
+        class Broken:
+            def record_choice(self, character, record):
+                raise sqlite3.OperationalError("disk I/O error")
+        broker = self.broker(store=lambda: Broken(), character=lambda: "Sera")
+        first = self.request(key="one")
+        broker.decide(first)        # a record waits to be written
+        broker.decide(self.request(key="two"))
+        self.replies += [(200, choice_answer("b")), (200, choice_answer("c"))]
+        broker.step()
+        broker.step()
+        self.assertEqual(broker.decide(first).pick, "b")
+        self.assertEqual(broker.decide(self.request(key="two")).pick, "c")
+        self.assertEqual(broker.last_error, "choice records not written (OperationalError)")
+        self.assertTrue(broker._persist)
 
     def test_a_down_endpoint_falls_back_at_once_and_sends_nothing_more(self):
         broker = self.broker()
@@ -263,7 +355,8 @@ class ChoiceBrokerTests(ChoiceTestCase):
         static = Path(__file__).resolve().parent / "web_static"
         script, page = (static / "app.js").read_text(), (static / "index.html").read_text()
         self.assertIn("function renderChoices", script)
-        self.assertIn(",choices,", re.search(r'const SLOW_KEYS = "([^"]*)"', script).group(0))
+        slow_keys = re.search(r'const SLOW_KEYS = "([^"]*)"', script).group(1).split(",")
+        self.assertIn("choices", slow_keys)
         self.assertIn('id="choices-summary"', page)
 
     def test_choices_never_read_hypotheses_or_reach_the_operator_or_filer(self):
@@ -310,8 +403,42 @@ class OwnerOverrideTests(ChoiceTestCase):
         self.assertEqual(store.list(self.now), [])
         store.add(choices.OwnerOverride("gear", pick="c", once=True,
                                         expires_at=self.now + 600))
-        self.assertEqual(broker.decide(request).pick, "c")
+        once = broker.decide(request)
+        self.assertEqual(once.pick, "c")
+        broker.done(once, "equipped item c")      # applied: used up
         self.assertEqual(broker.decide(request).source, "rules")
+
+    def test_a_one_shot_is_used_up_only_by_a_decision_it_changed_and_applied(self):
+        store = choices.OverrideStore()
+        broker = choices.ChoiceBroker(overrides=store, clock=self.clock)
+        request = self.request(bounds={"c": "cursed"})
+        same = store.add(choices.OwnerOverride("gear", pick="a", once=True,
+                                               expires_at=self.now + 60))
+        decision = broker.decide(request)
+        broker.done(decision, "equipped item a")
+        self.assertIn(same, store.list(self.now))       # it changed nothing
+        store.remove(same.id)
+        other = store.add(choices.OwnerOverride("gear", pick="c", once=True,
+                                                expires_at=self.now + 60))
+        # Not applied (the call site dropped it): still there.
+        self.assertEqual(broker.decide(request).pick, "c")
+        self.assertEqual(broker.decide(request).pick, "c")
+        self.assertIn(other, store.list(self.now))
+        broker.done(broker.decide(request), "equipped item c")
+        self.assertEqual(store.list(self.now), [])
+        self.assertEqual(broker.decide(request).pick, "a")
+        # A one-shot lift is used up by the model pick that used it.
+        model = self.broker(overrides=store)
+        lift = store.add(choices.OwnerOverride("gear", lift="cursed", once=True,
+                                               expires_at=self.now + 60))
+        model.decide(request)
+        self.replies.append((200, choice_answer("c")))
+        model.step()
+        decision = model.decide(request)
+        self.assertEqual((decision.pick, decision.once, decision.override_id),
+                         ("c", True, lift.id))
+        model.done(decision, "equipped item c")
+        self.assertEqual(store.list(self.now), [])
 
     def test_the_model_picks_outside_the_set_only_where_the_owner_lifted_the_bound(self):
         store = choices.OverrideStore()
@@ -351,6 +478,18 @@ class OwnerOverrideTests(ChoiceTestCase):
         choices.apply_threshold_overrides(choices.task_policies(task), store, self.now)
         self.assertEqual((policy.heal_below, policy.flee_below, policy.owner_base),
                          (0.70, 0.55, None))
+        # A policy that left the tree while it was changed gets her lines
+        # back too.
+        import collections
+        changed = collections.OrderedDict()
+        gone = SafetyPolicy()
+        store.add(choices.OwnerOverride("threshold", lift="flee_below", value=0.1,
+                                        expires_at=self.now + 30))
+        choices.apply_threshold_overrides([gone], store, self.now, changed)
+        self.assertEqual(gone.flee_below, 0.1)
+        self.now += 31
+        choices.apply_threshold_overrides([], store, self.now, changed)
+        self.assertEqual((gone.flee_below, gone.owner_base, len(changed)), (0.55, None, 0))
         # A value out of range is clamped.
         store.add(choices.OwnerOverride("threshold", lift="heal_below", value=5.0))
         choices.apply_threshold_overrides([policy], store, self.now)
@@ -438,6 +577,14 @@ class ChoiceSafetyTests(ChoiceTestCase):
         self.assertFalse(JunkPolicy(sell_identified_junk=True).junk(book))
         self.assertTrue(JunkPolicy(sell_identified_junk=True).junk(
             Item(4, item_type=c.TYPE_BOOK, quality=80, condition=90, name="other book")))
+        # The model agreeing with her rules writes no verdict.
+        other = Item(7, item_type=c.TYPE_BOOK, quality=80, condition=90, name="old book")
+        client.state.items[7] = other
+        examiner._ask_conclusion(client, other, "That is old book.")
+        self.replies.append((200, choice_answer("sell")))
+        client.choices.step()
+        examiner.settle_conclusions(client)
+        self.assertNotIn("choice_verdict", other.extra)
         # Only the owner's override sells a protected item she does not wear.
         store = choices.OverrideStore()
         client.choices.overrides = store
@@ -448,30 +595,46 @@ class ChoiceSafetyTests(ChoiceTestCase):
         self.assertTrue(JunkPolicy().junk(ring))
 
 
+class ChoiceSaleTests(ChoiceTestCase):
+    def test_a_keep_never_blocks_a_pattern_tags_sell_tags_or_owner_sale(self):
+        from .equipment import GearExaminer
+        from .tasks import InventoryPolicy
+        sword = Item(8, item_type=c.TYPE_WEAPON, quality=60, condition=90, name="iron sword")
+        spare = Item(9, item_type=c.TYPE_ARMOUR, quality=95, condition=90, name="fine mail")
+        book = Item(10, item_type=c.TYPE_BOOK, quality=80, condition=90, name="dull book")
+        client = types.SimpleNamespace(
+            state=types.SimpleNamespace(stats={"level": 30}, inventory=[sword, spare, book],
+                                        items={8: sword, 9: spare, 10: book}),
+            choices=self.broker())
+        examiner = GearExaminer()
+        examiner.policy = InventoryPolicy()
+        # A plain sword: her rules keep it (no junk), so the model's keep
+        # agrees and writes nothing; a pattern still sells it.
+        for item in (sword, spare, book):
+            examiner._ask_conclusion(client, item, f"That is {item.name}.")
+            self.replies.append((200, choice_answer("keep", "might be useful")))
+            client.choices.step()
+        examiner.settle_conclusions(client)
+        self.assertNotIn("choice_verdict", sword.extra)
+        self.assertTrue(JunkPolicy(("sword",)).junk(sword))
+        self.assertTrue(JunkPolicy(tags=frozenset({8})).junk(sword))
+        # Even a written keep only spares identified junk: never sell_tags
+        # (spare gear no build uses), tags (an operator sale) or patterns.
+        for item in (sword, spare):
+            item.extra["choice_verdict"] = {"verdict": "keep", "source": "model",
+                                            "name": item.name, "overridden": False}
+        self.assertTrue(JunkPolicy(("sword",)).junk(sword))
+        self.assertTrue(JunkPolicy(tags=frozenset({8})).junk(sword))
+        self.assertTrue(JunkPolicy(sell_tags=frozenset({9})).junk(spare))
+        # The junk book is spared from the junk branch alone.
+        self.assertEqual(book.extra["choice_verdict"]["verdict"], "keep")
+        self.assertFalse(JunkPolicy(sell_identified_junk=True).junk(book))
+        self.assertTrue(JunkPolicy(("book",), sell_identified_junk=True).junk(book))
+
+
 class RoutedChoiceTests(ChoiceTestCase):
     def gear_client(self):
-        class FakeClient:
-            def __init__(self):
-                current = Item(1, flags=c.ITEM_APPLIED, item_type=c.TYPE_BOOTS,
-                               quality=10, condition=50, name="worn sandals")
-                best = Item(2, item_type=c.TYPE_BOOTS, quality=90, condition=100,
-                            name="fine boots")
-                good = Item(3, item_type=c.TYPE_BOOTS, quality=80, condition=100,
-                            name="sturdy boots")
-                cursed = Item(4, flags=c.ITEM_CURSED, item_type=c.TYPE_BOOTS, quality=99,
-                              condition=100, name="black boots")
-                self.state = types.SimpleNamespace(
-                    stats={"level": 10}, inventory=[current, best, good, cursed],
-                    items={1: current, 2: best, 3: good, 4: cursed},
-                    equipment={c.EQUIP_BOOTS: 1})
-                self.applied = []
-
-            async def apply(self, tag):
-                self.applied.append(tag)
-
-            async def lock_item(self, tag):
-                return None
-        return FakeClient()
+        return gear_client()
 
     def test_gear_her_rules_pick_with_the_model_off(self):
         client = self.gear_client()
@@ -517,6 +680,59 @@ class RoutedChoiceTests(ChoiceTestCase):
         self.assertTrue(asyncio.run(FarmTask().maintain_inventory(client)))
         self.assertEqual(client.applied, [4])
 
+    def test_an_examine_override_applies_with_the_model_off(self):
+        from .equipment import GearExaminer
+        store = choices.OverrideStore()
+        client = types.SimpleNamespace(state=None, choices=choices.ChoiceBroker(
+            overrides=store, clock=self.clock))
+        items = [Item(5, item_type=c.TYPE_BOOTS, name="boots"),
+                 Item(6, item_type=c.TYPE_RING, name="ring")]
+        store.add(choices.OwnerOverride("examine", scope="next", pick="6",
+                                        expires_at=self.now + 60))
+        self.assertEqual(GearExaminer()._routed_examine(client, items).tag, 6)
+
+    def test_the_build_choice_through_the_circuit(self):
+        from . import builds
+        from .navigation import FarmCircuitTask
+        circuit = FarmCircuitTask.__new__(FarmCircuitTask)
+        circuit._build_name = "melee"
+        ratings = {"melee": rated(100, 0.95), "aoe": rated(130, 0.97),
+                   "bow": rated(200, 0.5)}
+        choice = builds.Choice("aoe", reason="safest she can field")
+        client = types.SimpleNamespace(state=None, choices=self.broker())
+        # Asked; she keeps melee (allowed) for the wait.
+        kept = circuit._routed_build(client, "/spot", ratings, choice, 0.0)
+        self.assertEqual((kept.build, kept.reason.startswith("kept while")), ("melee", True))
+        client.choices.step()
+        shown = json.loads(self.calls[-1][2]["messages"][1]["content"])
+        # The warned bow is never offered.
+        self.assertEqual({o["id"] for o in shown["options"]}, {"melee", "aoe"})
+        self.replies.append((200, choice_answer("melee", "no swap trip")))
+        client.choices = self.broker()
+        circuit._routed_build(client, "/spot", ratings, choice, 0.0)
+        client.choices.step()
+        picked = circuit._routed_build(client, "/spot", ratings, choice, 0.0)
+        self.assertEqual((picked.build, picked.reason),
+                         ("melee", "model's pick of the builds she can field: no swap trip"))
+        # Within the hold her rules keep melee, and the others are bound:
+        # no question.
+        held = self.broker()
+        client.choices = held
+        import time as clock
+        kept = builds.Choice("melee", reason="kept")
+        self.assertIs(circuit._routed_build(client, "/spot", ratings, kept, clock.time()), kept)
+        self.assertEqual(held.status()["queue"], 0)
+        # The operator's own choice is never routed.
+        operator = builds.Choice("bow", "bow", "operator's choice")
+        self.assertIs(circuit._routed_build(client, "/spot", ratings, operator, 0.0), operator)
+        # The owner may name the warned bow.
+        store = choices.OverrideStore()
+        client.choices = choices.ChoiceBroker(overrides=store, clock=self.clock)
+        store.add(choices.OwnerOverride("build", scope="/spot", pick="bow",
+                                        expires_at=self.now + 60))
+        self.assertEqual(circuit._routed_build(client, "/spot", ratings, choice, 0.0).build,
+                         "bow")
+
     def test_examine_order_and_farm_and_build_choices(self):
         from . import builds
         from .equipment import GearExaminer
@@ -549,6 +765,20 @@ class RoutedChoiceTests(ChoiceTestCase):
         self.assertIs(routed_farm_choice(other, None, spots[0], list(spots),
                                          current_legs=spots[0][1], settled=True), spots[0])
         self.assertEqual(other.choices.status()["queue"], 0)   # one option left: none
+        # An owner's one-shot pick holds while she farms that circuit, and
+        # ends when she leaves it.
+        store = choices.OverrideStore()
+        owner = types.SimpleNamespace(state=None, choices=choices.ChoiceBroker(
+            overrides=store, clock=self.clock))
+        store.add(choices.OwnerOverride("farm", scope="next", pick="xp:/b", once=True,
+                                        expires_at=self.now + 600))
+        self.assertIs(routed_farm_choice(owner, None, spots[0], list(spots)), spots[1])
+        self.assertEqual(store.list(self.now), [])
+        self.assertIs(routed_farm_choice(owner, None, spots[0], list(spots),
+                                         current_legs=spots[1][1], settled=True), spots[1])
+        self.assertIs(routed_farm_choice(owner, None, spots[0], list(spots),
+                                         current_legs=spots[0][1], settled=True), spots[0])
+        self.assertIsNone(owner.farm_choice_pick)
         # Build: warned and held builds are bound; the operator's choice is
         # never routed.
         choice = builds.Choice("melee")

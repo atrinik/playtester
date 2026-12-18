@@ -1367,7 +1367,7 @@ class GearExaminer:
         order), or the one the model picked among them; None while asked."""
         from . import choices
         broker = choices.broker(client)
-        if not broker.active and not broker.has_overrides("examine"):
+        if not broker.active and not broker.has_overrides("examine", "next"):
             return candidates[0]
         options = [choices.Option(str(item.tag), item.name, {
             "type": GEAR_LABELS.get(item.item_type, "Container"),
@@ -1448,14 +1448,23 @@ class GearExaminer:
             if decision is None:
                 continue
             self.concluding.pop(tag, None)
-            if decision.source == "rules":
+            rules, pick = request.rules_pick, decision.pick
+            # Only a verdict that changes her rules is written: keeping
+            # identified junk they would sell ("equip" keeps it too), or an
+            # override's sale of an item they would keep. Agreement, and
+            # "equip" for an item kept anyway, leave her rules alone.
+            if rules == "sell" and pick in ("keep", "equip"):
+                verdict = "keep"
+            elif rules == "keep" and pick == "sell" and decision.overridden:
+                verdict = "sell"
+            else:
                 item.extra.pop("choice_verdict", None)
                 continue
-            item.extra["choice_verdict"] = {"verdict": decision.pick,
+            item.extra["choice_verdict"] = {"verdict": verdict,
                                             "source": decision.source,
                                             "name": item.name,
                                             "overridden": decision.overridden}
-            broker.done(decision, f"{decision.pick}: {item.name}")
+            broker.done(decision, f"{verdict}: {item.name}")
 
     def shadow(self, client: Any, *, force: bool = False) -> None:
         """Log where the old name score would choose differently from
