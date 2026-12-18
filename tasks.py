@@ -10734,8 +10734,10 @@ class FarmTask(BotTask):
             excluded: set[tuple[int, int]] | None = None, *,
             held: frozenset[tuple[int, int]] = frozenset()) -> int:
         """Find one authored-map step without crossing a coordinate seam,
-        round ``excluded``, the map's occupied squares and ``held`` (squares
-        passers-by stand on; unlike the others they may close the goal)."""
+        round ``excluded``, the map's occupied squares, its walk-on exits
+        (but the goal: one teleports her off the patrol) and ``held``
+        (squares passers-by stand on; unlike the others they may close the
+        goal)."""
         if self.map_node is None or start == goal:
             return 0
         width = self.map_node.width
@@ -10743,7 +10745,8 @@ class FarmTask(BotTask):
         if not all(0 <= x < width and 0 <= y < height
                    for x, y in (start, goal)):
             return 0
-        blocked = set(excluded or ()) | set(self.map_node.occupied)
+        blocked = (set(excluded or ()) | set(self.map_node.occupied) |
+                   set(self.map_node.automatic_exits))
         blocked.discard(start)
         blocked.discard(goal)
         blocked |= set(held) - {start}
@@ -11782,15 +11785,8 @@ class FarmTask(BotTask):
                     self.engage_blocker(client, x, y, obj)
                     self._last_action = now
                     return
-                elif position != (path, from_x, from_y):
-                    # Live on 2026-12-18 a step left pending while she
-                    # fought and fled at Torathog's outpost was taken for a
-                    # blocked square once she stood elsewhere; such learned
-                    # blocks cut every way to her one patrol square. Off
-                    # the square she stepped from for another reason, the
-                    # step says nothing about the square it went to.
-                    self._patrol_step_attempt = None
-                elif now - sent_at >= movement_ack_timeout(client):
+                elif (position != (path, from_x, from_y) or
+                      now - sent_at >= movement_ack_timeout(client)):
                     self._patrol_blocked.add((path, to_x, to_y))
                     self._patrol_step_attempt = None
                 else:
@@ -11870,8 +11866,10 @@ class FarmTask(BotTask):
                         await client.move_to_view(cx + dx, cy + dy)
                 else:
                     # No step to it: she holds where she stands, noted at
-                    # most once a minute so a long hold shows.
-                    if now - self._patrol_hold_noted_at >= 60.0:
+                    # most once a minute so a long hold shows. On it (one
+                    # patrol square: a wait for respawns) she does not.
+                    if (here != goal and
+                            now - self._patrol_hold_noted_at >= 60.0):
                         self._patrol_hold_noted_at = now
                         recorder = getattr(client, "record_action", None)
                         if recorder is not None:

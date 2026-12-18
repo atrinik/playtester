@@ -7341,23 +7341,20 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task.map_node, task.map_bounds = node, (12, 14)
         return task
 
-    def test_farm_patrol_step_cut_short_by_a_fight_blocks_nothing(self):
-        # Live on 2026-12-18 a step left pending while she fought and fled
-        # at Torathog's outpost marked its square blocked once she stood
-        # elsewhere; such marks cut every way to her one patrol square.
+    def test_farm_patrol_never_steps_through_a_walk_on_exit(self):
+        # A walk-on exit on her way teleports her off the patrol: her step
+        # goes no further than it. One that is her goal she steps onto.
         client = self._combat_client()
-        task = self._patrol_farm(client)
+        task = self._patrol_farm(client, at=(1, 5), goal=(5, 5))
+        # One row, its third square a walk-on exit.
+        task.map_node.terrain = {(x, 5): 1 for x in range(12)}
+        task.map_node.automatic_exits = {(2, 5)}
+        self.assertEqual(task.patrol_step_direction((1, 5), (5, 5)), 0)
+        east = next(direction for direction, delta in
+                    c.DIRECTION_DELTAS.items() if delta == (1, 0))
+        self.assertEqual(task.patrol_step_direction((1, 5), (2, 5)), east)
         asyncio.run(task.tick(client))
-        self.assertEqual(len(client.direct_moves), 1)
-        # She fights and flees meanwhile, and stands elsewhere.
-        client.state.map.world_x, client.state.map.world_y = 1, 13
-        task._last_action = 0
-        asyncio.run(task.tick(client))
-        self.assertEqual(task._patrol_blocked, set())
-        self.assertEqual(len(client.direct_moves), 2)
-        dx, dy = c.DIRECTION_DELTAS[client.direct_moves[1][0]]
-        self.assertLess(max(abs(7 - (1 + dx)), abs(9 - (13 + dy))),
-                        max(abs(7 - 1), abs(9 - 13)))
+        self.assertEqual(client.direct_moves, [])
 
     def test_farm_patrol_forgets_learned_blocks_that_cut_its_way(self):
         client = self._combat_client()
@@ -7420,6 +7417,16 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task._last_action = 0
         asyncio.run(task.tick(client))
         self.assertEqual(len(holds()), 2)
+        # On her one patrol square (a wait for respawns) she notes nothing,
+        # minute after minute.
+        client = self._combat_client()
+        task = self._patrol_farm(client, at=(7, 9))
+        for _ in range(5):
+            task._patrol_hold_noted_at -= 61.0
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+        self.assertEqual(client.direct_moves, [])
+        self.assertEqual(holds(), [])
 
     def test_farm_patrol_holds_between_neighbouring_squares(self):
         # Live on 2026-12-11 she paced between two neighbouring patrol
@@ -17259,6 +17266,10 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             return client, task
 
         def run(client, task, clock, at):
+            # Her ticks come at most 20 s apart.
+            while clock[0] + 20.0 < at:
+                clock[0] += 20.0
+                asyncio.run(task.tick(client))
             clock[0] = at
             asyncio.run(task.tick(client))
 
@@ -17274,8 +17285,9 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             self.assertEqual(task.status, TaskStatus.RUNNING)
             run(client, task, clock, 1000.0 + QUEST_KILL_IDLE_SECONDS)
             self.assertEqual(task.status, TaskStatus.FAILED)
-            self.assertIn("kill step idle 10 min: Torathog not seen",
-                          task.error)
+            self.assertIn(
+                "kill step idle 10 min: no progress toward Torathog",
+                task.error)
             self.assertLess(QUEST_KILL_IDLE_SECONDS, task.max_seconds / 2)
             # Torathog in view, or a move of hers, is progress.
             client, task = errand(clock)
@@ -17289,6 +17301,20 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             run(client, task, clock, 1000.0 + 2 * QUEST_KILL_IDLE_SECONDS)
             self.assertEqual(task.status, TaskStatus.RUNNING)
             run(client, task, clock, 1000.0 + 3 * QUEST_KILL_IDLE_SECONDS)
+            self.assertEqual(task.status, TaskStatus.FAILED)
+            # A gap in her ticks (a reconnect onto the same square) is no
+            # idle time.
+            client, task = errand(clock)
+            clock[0] = 1000.0
+            run(client, task, clock, 1000.0)
+            run(client, task, clock, 1000.0 + QUEST_KILL_IDLE_SECONDS - 60)
+            clock[0] += QUEST_KILL_IDLE_SECONDS
+            asyncio.run(task.tick(client))
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            run(client, task, clock,
+                clock[0] + QUEST_KILL_IDLE_SECONDS - 20)
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            run(client, task, clock, clock[0] + 20)
             self.assertEqual(task.status, TaskStatus.FAILED)
 
     def test_gandyld_report_routes_back_out_of_the_old_outpost(self):

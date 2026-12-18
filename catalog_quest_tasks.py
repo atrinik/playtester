@@ -1028,8 +1028,10 @@ class BuyItemTask(BotTask):
         self.fail(f"could not buy {self.item}; check money and merchant stock")
 
 
-# A quest kill step with no progress this long fails (QuestKillTask.idle).
+# A quest kill step with no progress this long fails (QuestKillTask.idle);
+# a longer gap between its looks counts as progress.
 QUEST_KILL_IDLE_SECONDS = 10 * 60
+QUEST_KILL_IDLE_GAP_SECONDS = 30.0
 
 
 class QuestKillTask(FarmTask):
@@ -1037,29 +1039,38 @@ class QuestKillTask(FarmTask):
 
     Live on 2026-12-18 Galann's Revenge's kill step stood silent for 46
     minutes at Torathog's outpost until the errand's time cap failed it.
-    Now the step fails itself after QUEST_KILL_IDLE_SECONDS with no
-    progress (idle), so her errand fails within minutes.
+    Now every quest kill step (an errand's, all formal quests', the CLI's)
+    fails itself after QUEST_KILL_IDLE_SECONDS with no progress (idle),
+    so her errand fails within minutes. A target she sees but never
+    fights keeps it alive: an errand's time cap bounds that.
     """
 
     def __init__(self, quest: str, part: str, **kwargs):
         super().__init__(**kwargs)
         self.quest, self.part = quest, part
+        self.target_name = str(kwargs.get("target", "") or "")
         self.last_request = 0.0
         # Her last progress: when, and the quest counter and her square
-        # then.
+        # then; and when idle last looked.
         self._progress_at = 0.0
         self._progress_mark: tuple | None = None
+        self._idle_checked_at = 0.0
 
     def idle(self, client: AtrinikClient, counter: int | None) -> bool:
         """Whether she has made no progress for QUEST_KILL_IDLE_SECONDS.
 
         Progress is the quest counter rising, her moving (a patrol step,
         a pull, a flight), a fight (an engaged target), a rest (mana or
-        between pulls) or the target in view."""
+        between pulls) or the target in view. So is a gap of over
+        QUEST_KILL_IDLE_GAP_SECONDS since it last looked (a reconnect, a
+        trip away that ends on the same square): the step was not idle,
+        it was not running."""
         now = time.monotonic()
+        gap = now - self._idle_checked_at > QUEST_KILL_IDLE_GAP_SECONDS
+        self._idle_checked_at = now
         m = client.state.map
         mark = (counter, m.path, m.world_x, m.world_y)
-        if (not self._progress_at or mark != self._progress_mark or
+        if (not self._progress_at or gap or mark != self._progress_mark or
                 self._engaged_target is not None or
                 self.training_rest_active() or self.pull_rest_active() or
                 self.target_in_view(client)):
@@ -1083,10 +1094,9 @@ class QuestKillTask(FarmTask):
             self.complete()
             return
         if self.idle(client, live.current):
-            target = (self.target_pattern.pattern
-                      if self.target_pattern is not None else "target")
             self.fail(f"kill step idle {QUEST_KILL_IDLE_SECONDS // 60} "
-                      f"min: {target} not seen")
+                      f"min: no progress toward "
+                      f"{self.target_name or self.part}")
             return
         if time.monotonic() - self.last_request > 2.0:
             await client.request_quests()
