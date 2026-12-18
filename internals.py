@@ -24,7 +24,7 @@ from . import planner, route_shadow, route_variety
 from .alerts import LOOP_STALL_ACTION, stall_source
 from .client import map_object_visual_name
 from .navigation import (FarmCircuitTask, NavigateTask, NavigateThenTask,
-                         WorldGraph, effective_farm_objective)
+                         RecoveryTask, WorldGraph, effective_farm_objective)
 from .tasks import POTION_FIRST_HEALTH, BotTask, FarmTask, TaskStatus
 
 log = logging.getLogger(__name__)
@@ -98,11 +98,13 @@ LIVE = (TaskStatus.READY, TaskStatus.RUNNING)
 
 def _children(task: BotTask) -> list[BotTask]:
     """The live tasks ``task`` holds. A farm circuit on a service trip
-    (FarmCircuitTask.SERVICE_ATTRIBUTES) keeps its farm walk as ``child``
-    but does not tick it then: only the service counts."""
+    (FarmCircuitTask.SERVICE_ATTRIBUTES) or walking back from an expedition
+    (``_expedition_return``) keeps its farm walk as ``child`` but does not
+    tick it then: only that trip counts."""
     held = vars(task)
     if isinstance(task, FarmCircuitTask):
-        services = [held.get(attribute) for attribute in task.SERVICE_ATTRIBUTES]
+        services = [held.get(attribute) for attribute in
+                    ("_expedition_return", *task.SERVICE_ATTRIBUTES)]
         services = [value for value in services
                     if isinstance(value, BotTask) and value.status in LIVE]
         if services:
@@ -190,7 +192,11 @@ def plan(client: Any, engine: Any, now: float | None = None) -> dict[str, Any]:
     tasks = task_tree(engine)
     root = tasks[0] if tasks else None
     navigation = _first(tasks, NavigateTask)
-    circuit = _first(tasks, FarmCircuitTask)
+    # A recovery's service holder is a circuit too, of no farm spot.
+    holders = {id(getattr(task, "services", None)) for task in tasks
+               if isinstance(task, RecoveryTask)}
+    circuit = next((task for task in tasks if isinstance(task, FarmCircuitTask)
+                    and id(task) not in holders), None)
     farm = None
     if circuit is not None:
         spot = getattr(circuit, "spot", None) or {}

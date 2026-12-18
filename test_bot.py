@@ -60991,7 +60991,8 @@ class InternalsTests(unittest.TestCase):
                                        worst=[("/m3", 900.0)]),
             budget=600.0, reason="over budget", candidate=[object()] * 3)
         trip._edge_exclusions = {("/a", "/b"): time.monotonic() + 60,
-                                 ("/a", "/c"): time.monotonic() - 1}
+                                 ("/a", "/c"): time.monotonic() - 1,
+                                 ("/a", "/d", 3, 4): time.monotonic() + 60}
         self.engine.task = trip
         state = self.client.state
         state.farm_zone_quarantine = {"/hot": now + 600, "/cold": now - 5}
@@ -61008,7 +61009,8 @@ class InternalsTests(unittest.TestCase):
                           nav["learned_plan"]["candidate_edges"],
                           nav["learned_plan"]["cost"]["worst"]),
                          ("declined", 600, 3, [["/m3", 900]]))
-        self.assertEqual([row["edge"] for row in nav["excluded_edges"]], ["/a > /b"])
+        self.assertEqual([row["edge"] for row in nav["excluded_edges"]],
+                         ["/a > /b", "/a > /d at 3,4"])
         self.assertEqual({(row["kind"], row["subject"]) for row in plan["blocked"]},
                          {("farm quarantine", "/hot"), ("out of league", "lich")})
         self.assertEqual([row["action"] for row in plan["reasons"]], ["route-variety"])
@@ -61079,8 +61081,18 @@ class InternalsTests(unittest.TestCase):
         self.assertEqual((plan["farm"]["leg_count"], plan["farm"]["objective"]),
                          (1, "xp"))
         resupply.status = TaskStatus.COMPLETE
+        # Walking back from an expedition: that walk, not the farm's.
+        circuit._expedition_return = NavigateTask(self.graph, "/home")
+        self.assertEqual(internals.plan(self.client, self.engine)["navigation"]["destination"],
+                         "/home")
+        circuit._expedition_return.status = TaskStatus.COMPLETE
         walk.navigation.status = TaskStatus.COMPLETE
         self.assertIsNone(internals.plan(self.client, self.engine)["navigation"])
+        # A recovery's service holder is no farm spot.
+        from .navigation import RecoveryTask
+        recovery = RecoveryTask(self.graph)
+        self.engine.task = recovery
+        self.assertIsNone(internals.plan(self.client, self.engine)["farm"])
 
     def test_threats_are_rated_outclassed_and_out_of_league_as_she_rates_them(self):
         from . import internals
@@ -61098,6 +61110,16 @@ class InternalsTests(unittest.TestCase):
         ratings = {t["name"]: t["rating"] for t in
                    internals.combat(self.client, self.engine, self.graph)["threats"]}
         self.assertEqual(ratings, {"kobold": "outclassed", "Rat giant": "out of league"})
+        # A pack counts whole: OUTCLASSED_PACK kobolds within 4 tiles are
+        # none of them outclassed, even with the nearest THREATS shown.
+        state.map.tiles.clear()
+        for index in range(internals.THREATS + 3):
+            x, y = (8 + index % 3, 8) if index < 3 else (index % 17, 16)
+            state.map.tiles[(x, y)] = Tile(objects={5: MapObject(
+                5, 1, 0, 0, name="kobold", target_id=100 + index)})
+        threats = internals.combat(self.client, self.engine, self.graph)["threats"]
+        self.assertEqual(len(threats), internals.THREATS)
+        self.assertEqual({t["rating"] for t in threats[:3]}, {"in reach"})
         # Reading never prunes her marks.
         self.client.out_of_league_kinds["old"] = time.monotonic() - 1
         internals.combat(self.client, self.engine, self.graph)
