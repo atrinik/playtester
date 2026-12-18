@@ -94,11 +94,17 @@ let lastAlertsSig = "";
 function renderAlerts() {
   // The region is aria-live: rewrite it only when the alerts change.
   const html = (live.alerts || []).map(a =>
-    `<span class="alert ${esc(a.level)}" data-id="${esc(a.id)}" title="${esc(a.text)}">${esc(a.text)}</span>`).join("");
+    `<button type="button" class="alert ${esc(a.level)}" data-id="${esc(a.id)}" title="${esc(a.text)}">${esc(a.text)}</button>`).join("");
   if (html === lastAlertsSig) return;
   lastAlertsSig = html;
   $("#alerts").innerHTML = html;
 }
+// An alert is cut to one line in the top bar: a tap, click or Enter shows
+// its full text (touch screens and keyboards get no tooltip).
+$("#alerts").addEventListener("click", e => {
+  const alert = e.target.closest(".alert");
+  if (alert) toast(alert.title);
+});
 function renderHeader() {
   const s = live.stats || {}, lp = live.level_progress || {}, m = live.map || {};
   const on = live.phase === "playing";
