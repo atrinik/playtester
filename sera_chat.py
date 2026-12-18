@@ -344,15 +344,17 @@ class _Capture:
 
 class InProcessDashboard:
     """A controls backend that calls the running dashboard's own route
-    handler on its event loop: the routes and validation the dashboard's
-    buttons use, and only those in ``controls.LoopbackDashboard.ROUTES``."""
+    handler on its event loop, as the owner-only controls socket does
+    (``controls=True``): the routes and validation the dashboard's buttons
+    use, and only those in ``controls.ROUTES``. It is in-process, so it
+    never crosses the TCP listener the lab proxy reaches."""
 
     def __init__(self, server: Any):
         self.server = server
 
     async def __call__(self, method: str, path: str, *, query: dict[str, Any] | None = None,
                        data: dict[str, Any] | None = None) -> tuple[int, str, bytes]:
-        if (method, path) not in controls.LoopbackDashboard.ROUTES:
+        if (method, path) not in controls.ROUTES:
             raise controls.ToolError(f"{method} {path} is not a controls route")
         from urllib.parse import urlencode
         body = b"" if data is None else json.dumps(data).encode()
@@ -360,7 +362,8 @@ class InProcessDashboard:
         try:
             await self.server._route(capture, method, path, body, urlencode(query or {}),
                                      {"host": "localhost",
-                                      "content-type": "application/json"})
+                                      "content-type": "application/json"},
+                                     controls=True)
         except (ValueError, KeyError, TypeError) as error:
             return 400, "application/json", json.dumps({"error": str(error)}).encode()
         head, _, payload = bytes(capture.data).partition(b"\r\n\r\n")

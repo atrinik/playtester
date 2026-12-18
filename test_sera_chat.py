@@ -350,7 +350,13 @@ class ChatRouteTests(SeraFixture):
     async def test_reads_through_the_dashboard_are_screened(self):
         # The real in-process route: /api/private-terms is on the allow-list,
         # and a read through it never shows another player's name.
-        self.assertIn(("GET", "/api/private-terms"), controls.LoopbackDashboard.ROUTES)
+        self.assertIn(("GET", "/api/private-terms"), controls.ROUTES)
+        # The names are never on the TCP listener, only in process (and on
+        # the owner-only socket).
+        capture = sera_chat._Capture()
+        await self.server._route(capture, "GET", "/api/private-terms", b"", "",
+                                 {"host": "localhost"})
+        self.assertEqual(int(bytes(capture.data).split(b" ", 2)[1]), 404)
         backend = sera_chat.InProcessDashboard(self.server)
         status, _, body = await backend("GET", "/api/private-terms")
         self.assertEqual(status, 200)

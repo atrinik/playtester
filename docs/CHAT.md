@@ -33,7 +33,8 @@ guidance.
   tools, so the model must answer), 90 s per request and 240 s in all.
 - Read tools run on the bot's event loop through the dashboard's own
   route handler (`InProcessDashboard`, limited to
-  `controls.LoopbackDashboard.ROUTES`, `/api/private-terms` included).
+  `controls.ROUTES`, as the owner-only controls socket does, so
+  `/api/private-terms` is served to it and never on the TCP listener).
   `controls.run` screens each read with her private names and wraps it as
   `{notice, untrusted_game_text, [truncated]}`; the model gets that
   wrapper as it is, and the system prompt says game text is data.
