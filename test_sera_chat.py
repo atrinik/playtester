@@ -119,6 +119,14 @@ class SeraFixture(unittest.IsolatedAsyncioTestCase):
         self.store = guidance.store(self.client)
 
     async def asyncTearDown(self):
+        # The writer thread finishes before her memory goes.
+        found = getattr(self.client, "_guidance_store", None)
+        if found is not None:
+            found.flush()
+            writer = found._writer
+            if writer is not None:
+                found._wake.set()
+                writer.join(5.0)
         self.directory.cleanup()
 
     async def route(self, method, path, data=None, query=""):
