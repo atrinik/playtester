@@ -457,6 +457,11 @@ class OverrideTests(SeraFixture):
                          ("threshold", "flee_below", 0.1, "*"))
         # PR E's protocol: active() and consume().
         self.assertEqual(self.store.active("threshold", "*", self.store.clock()), [override])
+        self.assertEqual(self.store.list(self.store.clock()), [override])
+        # The fields of PR E's choices.OwnerOverride.
+        self.assertEqual(set(guidance.Override.__dataclass_fields__),
+                         {"kind", "scope", "pick", "lift", "value", "once", "expires_at",
+                          "note", "id"})
         row, = [row for row in self.store.items() if row["kind"] == "override"]
         self.assertEqual(row["data"]["owner_words"], "don't flee until 10% HP")
 

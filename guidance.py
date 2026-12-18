@@ -480,6 +480,11 @@ class GuidanceStore:
         """Live overrides covering this decision, newest first."""
         return [item for item in reversed(self.overrides(now)) if item.covers(kind, key)]
 
+    def list(self, now: float) -> list[Override]:
+        """Live overrides, oldest first (PR E's ``OverrideStore.list``, which
+        its broker's status counts)."""
+        return self.overrides(now)
+
     def consume(self, override_id: str) -> None:
         """A ``once`` override was used: it ends."""
         with self._lock:
