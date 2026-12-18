@@ -60640,7 +60640,10 @@ class InterpreterTests(unittest.TestCase):
         # Only the dashboard and the lock-trial ranking (F7, which passes
         # them to rank_candidates alone) ask for hypotheses: no module that
         # opens a route, files feedback, fights or judges reads them, and
-        # the interpreter imports none of those.
+        # the interpreter imports none of those. MCP and chat agents read
+        # them only through the dashboard's /api/knowledge, labelled
+        # (controls.get_knowledge; owner decision, 2026-12-18; see
+        # test_knowledge_keeps_hypotheses_labelled).
         root = Path(__file__).resolve().parent
         readers = {path.name for path in root.glob("*.py")
                    if not path.name.startswith("test_") and re.search(
@@ -60933,7 +60936,7 @@ from .test_lock_trials import (LockMemoryTests, LockTrialClientTests,  # noqa: E
                                LockTrialResolutionTests)
 # The controls registry and the MCP server (controls.py, mcp_server.py).
 from .test_controls import (ControlsDashboardTests, ControlsRegistryTests,  # noqa: E402,F401
-                            McpServerTests)
+                            McpServerTests, ScreenTests)
 
 
 if __name__ == "__main__":

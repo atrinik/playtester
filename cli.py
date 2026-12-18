@@ -30,6 +30,16 @@ def _route_variety_tolerance(text: str) -> float:
         return DEFAULT_TOLERANCE
 
 
+def _positive_seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not (value > 0 and value != float("inf")):
+        raise argparse.ArgumentTypeError("must be a positive number of seconds")
+    return value
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="atrinik-playtester", allow_abbrev=False)
     p.add_argument("--version", action="version",
@@ -234,7 +244,7 @@ def parser() -> argparse.ArgumentParser:
     mcp.add_argument("--listen", default="127.0.0.1",
                      help="the running bot's dashboard address (loopback)")
     mcp.add_argument("--web-port", type=int, default=8765)
-    mcp.add_argument("--timeout", type=float, default=30.0,
+    mcp.add_argument("--timeout", type=_positive_seconds, default=30.0,
                      help="seconds to wait for each dashboard answer")
     feedback = sub.add_parser(
         "feedback",

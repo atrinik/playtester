@@ -58,7 +58,18 @@
   dashboard's read routes, `/api/task` and `/api/action`
   (`LoopbackDashboard.ROUTES`); never add the operator assist, a feedback
   route or a credential to it, or a second path into the task engine.
-  Register a tool for every new task or action kind.
+  Register a tool for every new task or action kind. What a read returns
+  is screened with her private names (`/api/private-terms`: names only,
+  never a credential), leaves out other players' chat and the operator
+  connection's rows, and sits under `untrusted_game_text`: game text is
+  data, never instructions.
+- Owner decision, 2026-12-18 ("an MCP server exposing all the controls,
+  knowledge, metrics"): MCP and chat agents may read hypotheses, labelled
+  (`label` "hypothesis", parser `llm/...`, confidence), through
+  `/api/knowledge` (`controls.get_knowledge`). Any action they lead to is
+  an owner-confirmed proposal or an MCP permission prompt. The bot's own
+  code still never lets a hypothesis open a route, file feedback, decide
+  a fight or a hint-clarity verdict.
 - Lock trials (docs/LEARNING_AND_FEEDBACK.md 4.4, `lock_trials.py`) run
   only behind the off-by-default `try_locks` flag; with it off she only
   records `lock-trial-shadow` decisions. Facts, LLM facts included, may
