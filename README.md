@@ -1597,6 +1597,16 @@ hint. The Knowledge tab shows which interpreter is active, its queue, the
 hypotheses it produced and its last error; see 4.3.3 of
 [docs/LEARNING_AND_FEEDBACK.md](docs/LEARNING_AND_FEEDBACK.md).
 
+She can try the doors, levers and signs she passes, behind the
+`try_locks` flag (`--try-locks` or `ATRINIK_BOT_TRY_LOCKS=1`), off by
+default; with it off she tries nothing and records a `lock-trial-shadow`
+decision for each one saying what she would have tried and why she would
+or would not. A lever is tried only when the content shows that it drives
+gates, doors, plain signs or other handles, she is the only player online,
+and every safety precondition holds, and she restores it afterwards. See
+`lock_trials.py` and section 4.4 ("F7 as built" in section 6) of
+[docs/LEARNING_AND_FEEDBACK.md](docs/LEARNING_AND_FEEDBACK.md).
+
 She can watch the owner play, behind the `watch_owner` flag
 (`--watch-owner` or `ATRINIK_BOT_WATCH_OWNER=1`), off by default; with it
 off nothing is recorded (the client still decodes the map's damage

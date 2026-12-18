@@ -229,6 +229,12 @@ class ClientConfig:
     # Off (the default) nothing is recorded; the client still decodes tile
     # animations into a bounded ring and keeps the operator's vitals.
     watch_owner: bool = False
+    # docs/LEARNING_AND_FEEDBACK.md 4.4, phase F7: try doors, levers, signs
+    # and other objects she passes, within every safety rule of
+    # lock_trials.py. Off (the default) she tries nothing and logs a
+    # lock-trial-shadow decision for each; the owner turns it on after a
+    # supervised session.
+    try_locks: bool = False
     # Whether food still matters (hunger.food_obsolete): "on", "off" or
     # "auto". Off (the default here) keeps the hunger rules; the command
     # line defaults to on, for the live server (Classic 5.119.0 and later).

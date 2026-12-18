@@ -38,6 +38,20 @@ OBSERVATION_REFERENCES = (("facts", "observation_id"),
 # Facts (4.2, phase F2): at most this many a character, the least recently
 # updated candidates evicted first, then confirmed ones.
 FACT_ROW_LIMIT = 20_000
+# Locks and trials (lock_trials.py, 4.2): one lock row an object met, the
+# least recently seen dropped over the cap; trial steps, oldest dropped.
+LOCK_ROW_LIMIT = 20_000
+LOCK_SAVE_TIMEOUT = 0.25
+LOCK_STATES = frozenset({"unknown", "refused", "opened", "toggled", "suspected-unopenable",
+                         "forbidden", "trapped"})
+LOCK_COLUMNS = ("source_key", "kind", "first_seen", "last_seen", "hint_observation_id", "hint",
+                "state", "opened_with", "attempts", "refusals", "last_attempt",
+                "hypotheses_json", "clarity")
+INTERACTION_ROW_LIMIT = 20_000
+INTERACTION_PRUNE_EVERY = 100
+INTERACTION_COLUMNS = ("id", "at", "map", "x", "y", "source_key", "action",
+                       "preconditions_json", "resolved_targets_json", "outcome",
+                       "effects_json", "observation_ids")
 FACT_PRUNE_EVERY = 100
 FACT_SAVE_TIMEOUT = OBSERVATION_SAVE_TIMEOUT
 # Fights by terrain (4.2 and 4.7, phase F10, terrain.py): at most this many
@@ -513,11 +527,56 @@ class BotMemory:
             db.execute(
                 """CREATE INDEX IF NOT EXISTS feedback_filings_by_age
                    ON feedback_filings (at)""")
+            # One row a lock-like object she met, and each deliberate trial
+            # of one (lock_trials.py, docs/LEARNING_AND_FEEDBACK.md 4.2, F7).
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS locks (
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       source_key TEXT NOT NULL,
+                       kind TEXT NOT NULL,
+                       first_seen REAL NOT NULL,
+                       last_seen REAL NOT NULL,
+                       hint_observation_id INTEGER,
+                       hint TEXT,
+                       state TEXT NOT NULL DEFAULT 'unknown',
+                       opened_with TEXT,
+                       attempts INTEGER NOT NULL DEFAULT 0,
+                       refusals INTEGER NOT NULL DEFAULT 0,
+                       last_attempt REAL,
+                       hypotheses_json TEXT,
+                       clarity TEXT,
+                       PRIMARY KEY (server, account, character, source_key)
+                   )""")
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS locks_by_age
+                   ON locks (server, account, character, last_seen)""")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS interactions (
+                       id INTEGER PRIMARY KEY,
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       at REAL NOT NULL,
+                       map TEXT, x INTEGER, y INTEGER,
+                       source_key TEXT NOT NULL,
+                       action TEXT NOT NULL,
+                       preconditions_json TEXT,
+                       resolved_targets_json TEXT,
+                       outcome TEXT,
+                       effects_json TEXT,
+                       observation_ids TEXT
+                   )""")
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS interactions_by_age
+                   ON interactions (server, account, character, at)""")
         self._chat_appends = 0
         self._observation_inserts = 0
         self._fact_inserts = 0
         self._fight_inserts = 0
         self._owner_observation_inserts = 0
+        self._interaction_inserts = 0
 
     @classmethod
     def open_read_only(cls, path: Path, *, server: str, account: str) -> "BotMemory":
@@ -1647,6 +1706,118 @@ class BotMemory:
                    GROUP BY sender ORDER BY max(at) DESC LIMIT ?""",
                 (self.server, self.account, max(1, int(limit)))).fetchall()
         return [str(sender) for (sender,) in rows if sender]
+
+    # Locks and trials (lock_trials.py).
+
+    def upsert_lock(self, character: str, row: dict[str, Any], *,
+                    timeout: float = LOCK_SAVE_TIMEOUT) -> None:
+        """Create or refresh one ``locks`` row. ``row``: ``source_key``,
+        ``kind``, ``at``; optional ``state`` (None keeps the stored one),
+        ``opened_with``, ``hint`` (her refusal text), ``hypotheses_json``,
+        ``attempt``/``refusal`` (count one more) and ``settle`` (stamp
+        ``last_attempt`` without counting an attempt)."""
+        folded = character.casefold()
+        at = float(row["at"])
+        attempt = 1 if row.get("attempt") else 0
+        refusal = 1 if row.get("refusal") else 0
+        state = row.get("state")
+        if state is not None and state not in LOCK_STATES:
+            raise ValueError(f"unknown lock state {state!r}")
+        with self._connect(timeout) as db:
+            db.execute(
+                """INSERT INTO locks
+                       (server, account, character, source_key, kind, first_seen,
+                        last_seen, hint, state, opened_with, attempts, refusals,
+                        last_attempt, hypotheses_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(server, account, character, source_key) DO UPDATE SET
+                       last_seen = max(last_seen, excluded.last_seen),
+                       hint = coalesce(excluded.hint, hint),
+                       state = CASE WHEN ? THEN excluded.state ELSE state END,
+                       opened_with = coalesce(excluded.opened_with, opened_with),
+                       attempts = attempts + excluded.attempts,
+                       refusals = refusals + excluded.refusals,
+                       last_attempt = coalesce(excluded.last_attempt, last_attempt),
+                       hypotheses_json = coalesce(excluded.hypotheses_json,
+                                                  hypotheses_json)""",
+                (self.server, self.account, folded, str(row["source_key"]),
+                 str(row["kind"]), at, at,
+                 str(row["hint"])[:OBSERVATION_TEXT_LIMIT] if row.get("hint") else None,
+                 state or "unknown", row.get("opened_with"), attempt, refusal,
+                 at if attempt or row.get("settle") else None, row.get("hypotheses_json"),
+                 int(state is not None)))
+            (count,) = db.execute(
+                """SELECT count(*) FROM locks
+                   WHERE server = ? AND account = ? AND character = ?""",
+                (self.server, self.account, folded)).fetchone()
+            if count > LOCK_ROW_LIMIT:
+                db.execute(
+                    """DELETE FROM locks WHERE rowid IN (
+                           SELECT rowid FROM locks
+                           WHERE server = ? AND account = ? AND character = ?
+                           ORDER BY last_seen LIMIT ?)""",
+                    (self.server, self.account, folded, count - LOCK_ROW_LIMIT))
+
+    def locks(self, character: str, *, keys: Iterable[str] | None = None, limit: int = 200,
+              timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Her lock rows, most recently seen first; with ``keys`` only those
+        (at most 500)."""
+        query = f"""SELECT {", ".join(LOCK_COLUMNS)} FROM locks
+                    WHERE server = ? AND account = ? AND character = ?"""
+        params: list[Any] = [self.server, self.account, character.casefold()]
+        if keys is not None:
+            wanted = sorted({str(key) for key in keys if key})[:500]
+            if not wanted:
+                return []
+            query += f" AND source_key IN ({', '.join('?' for _ in wanted)})"
+            params.extend(wanted)
+        query += " ORDER BY last_seen DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 1000)))
+        with self._connect(timeout) as db:
+            rows = db.execute(query, params).fetchall()
+        return [dict(zip(LOCK_COLUMNS, row)) for row in rows]
+
+    def record_interaction(self, character: str, row: dict[str, Any], *,
+                           timeout: float = LOCK_SAVE_TIMEOUT) -> int:
+        """Append one ``interactions`` row (a trial's step); the oldest go
+        over INTERACTION_ROW_LIMIT."""
+        folded = character.casefold()
+        with self._connect(timeout) as db:
+            cursor = db.execute(
+                f"""INSERT INTO interactions
+                        (server, account, character, {", ".join(INTERACTION_COLUMNS[1:])})
+                    VALUES (?, ?, ?, {", ".join("?" for _ in INTERACTION_COLUMNS[1:])})""",
+                (self.server, self.account, folded,
+                 *(row.get(column) for column in INTERACTION_COLUMNS[1:])))
+            self._interaction_inserts = getattr(self, "_interaction_inserts", 0) + 1
+            if self._interaction_inserts % INTERACTION_PRUNE_EVERY == 0:
+                (count,) = db.execute(
+                    """SELECT count(*) FROM interactions
+                       WHERE server = ? AND account = ? AND character = ?""",
+                    (self.server, self.account, folded)).fetchone()
+                if count > INTERACTION_ROW_LIMIT:
+                    db.execute(
+                        """DELETE FROM interactions WHERE id IN (
+                               SELECT id FROM interactions
+                               WHERE server = ? AND account = ? AND character = ?
+                               ORDER BY at, id LIMIT ?)""",
+                        (self.server, self.account, folded, count - INTERACTION_ROW_LIMIT))
+            return int(cursor.lastrowid)
+
+    def interactions(self, character: str, *, source_key: str = "", limit: int = 100,
+                     timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Her trial steps, newest first."""
+        query = f"""SELECT {", ".join(INTERACTION_COLUMNS)} FROM interactions
+                    WHERE server = ? AND account = ? AND character = ?"""
+        params: list[Any] = [self.server, self.account, character.casefold()]
+        if source_key:
+            query += " AND source_key = ?"
+            params.append(source_key)
+        query += " ORDER BY at DESC, id DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 1000)))
+        with self._connect(timeout) as db:
+            rows = db.execute(query, params).fetchall()
+        return [dict(zip(INTERACTION_COLUMNS, row)) for row in rows]
 
     def set_route_block(self, character: str, subject: str, *, created_at: float,
                         until: float, note: str = "", timeout: float = 10.0) -> None:

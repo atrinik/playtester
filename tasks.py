@@ -11159,6 +11159,10 @@ class FarmTask(BotTask):
                 client.state.map.path + " " + client.state.map.region).casefold():
             self.fail(f"outside requested zone {self.zone!r}; a route is required")
             return
+        if not self.under_hostile_contact(client):
+            # The objects she passes (lock_trials.py), as on a trip.
+            from . import lock_trials
+            lock_trials.offer(client, "farming")
         now = time.monotonic()
         cone_cast_due = False
         if self.cone_caster_spell(client) is not None:
@@ -14408,6 +14412,12 @@ class TaskEngine:
         return f"{text} ({context})" if context else text
 
     def set_task(self, task: BotTask | None) -> None:
+        if task is not self.task:
+            # A lock trial belongs to the task that offered it: a Stop or a
+            # new task drops it (and records a lever left pulled).
+            from . import lock_trials
+            if lock_trials.pending(self.client) is not None:
+                lock_trials.abandon(self.client, "task stopped")
         self.task = task
         if task is not None:
             recorder = getattr(self.client, "record_action", None)
@@ -14668,7 +14678,43 @@ class TaskEngine:
             # arrives before the first MAP2, so do not plan against the
             # empty map that login just reset either.
             return
+        if await self._tick_lock_trial(task):
+            return
         await self._tick_task(task)
+
+    async def _tick_lock_trial(self, task: BotTask) -> bool:
+        """A lock trial a trip or farm of ``task`` offered (lock_trials.py,
+        behind try_locks): ticked instead of ``task`` until it ends, then
+        ``task`` goes on. Whether this tick ran it."""
+        from . import lock_trials
+        trial = lock_trials.pending(self.client)
+        if trial is None:
+            return False
+        owner = getattr(trial, "engine_task", None)
+        if owner is None:
+            trial.engine_task = owner = task
+        if owner is not task:
+            # Stopped or replaced meanwhile: the trial goes with it (an
+            # unrestored lever is recorded).
+            lock_trials.abandon(self.client, "task stopped")
+            return False
+        self.client.action_context = trial.name
+        try:
+            await trial.tick(self.client)
+        except ConnectionError as exc:
+            # The server went away: the trial is dropped, never resumed.
+            log.warning("lock trial %s dropped: connection lost (%s)", trial.name, exc)
+            lock_trials.abandon(self.client, "connection lost")
+            trial.fail(str(exc))
+        except Exception as exc:
+            log.exception("lock trial %s failed", trial.name)
+            lock_trials.abandon(self.client, f"error: {exc}")
+            trial.fail(str(exc))
+        finally:
+            self.client.action_context = ""
+        if trial.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
+            lock_trials.finished(self.client)
+        return True
 
     def _report_step_error(self, exc: Exception) -> None:
         """Log an engine step error: a new one in full, a repeat counted."""

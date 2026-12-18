@@ -39432,13 +39432,14 @@ class ObservationTests(unittest.TestCase):
                 patch.object(memory_module, "OBSERVATION_PRUNE_EVERY", 1):
             first = store.record_observation("Sera", row(0))
             # A fact still cites the oldest row (F2's real facts table); a
-            # later phase's locks table without the column is skipped, not
-            # an error.
+            # locks table without the column (an older shape) is skipped,
+            # not an error.
             store.record_fact("Sera", {
                 "kind": "tile-property", "subject": "tile:/m:0,0", "value": "no_magic",
                 "confidence": 1.0, "status": "confirmed", "parser": "tile-property/1",
                 "observation_id": first, "at": 1000.0})
             with store._connect() as db:
+                db.execute("DROP TABLE locks")
                 db.execute("CREATE TABLE locks (source_key TEXT)")
             for index in range(1, 6):
                 store.record_observation("Sera", row(index))
@@ -60636,14 +60637,15 @@ class InterpreterTests(unittest.TestCase):
         self.assertIs(generic(site, days=DAYS, rows=[], facts=llm_rows), True)
         self.assertIs(generic(site, days=DAYS, rows=[], facts=[
             {**llm_rows[0], "parser": "key-name/1"}]), False)
-        # Only the dashboard asks for hypotheses: no module that opens a
-        # route, files feedback, fights or judges reads them, and the
-        # interpreter imports none of those.
+        # Only the dashboard and the lock-trial ranking (F7, which passes
+        # them to rank_candidates alone) ask for hypotheses: no module that
+        # opens a route, files feedback, fights or judges reads them, and
+        # the interpreter imports none of those.
         root = Path(__file__).resolve().parent
         readers = {path.name for path in root.glob("*.py")
                    if not path.name.startswith("test_") and re.search(
                        r"include_hypotheses\s*=\s*True|\.hypotheses\(", path.read_text())}
-        self.assertEqual(readers, {"web_server.py"})
+        self.assertEqual(readers, {"web_server.py", "lock_trials.py"})
         source = (root / "interpreter.py").read_text()
         imports = set(re.findall(r"^\s*from \.(\w*) import|^\s*from \. import (\w+)",
                                  source, re.M))
@@ -60924,6 +60926,11 @@ class InterpreterTests(unittest.TestCase):
                     "quest-part", f"book:{index}", "kobold", 0.5, tag).row(at=100 + index))
         self.assertEqual(self.store.fact_counts("Sera"), {"key-name": 2, "key-holder": 1})
         self.assertEqual(self.store.fact_counts("Sera", hypotheses=True), {"quest-part": 2})
+
+# Lock, lever and sign trials (lock_trials.py) live in their own module.
+from .test_lock_trials import (LockMemoryTests, LockTrialClientTests,  # noqa: E402,F401
+                               LockTrialPreconditionTests, LockTrialRankingTests,
+                               LockTrialResolutionTests)
 
 
 if __name__ == "__main__":

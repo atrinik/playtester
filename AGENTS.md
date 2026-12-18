@@ -52,6 +52,11 @@
   them open a route, file feedback, decide a fight or a hint-clarity
   verdict. The endpoint key comes only from an owner-only key file and is
   never logged, shown or stored.
+- Lock trials (docs/LEARNING_AND_FEEDBACK.md 4.4, `lock_trials.py`) run
+  only behind the off-by-default `try_locks` flag; with it off she only
+  records `lock-trial-shadow` decisions. Facts, LLM facts included, may
+  only order candidates (`rank_candidates`); never let a fact make a trial
+  safe, open a route edge, count as a clear hint or file feedback.
 - Her connection, safety, combat and every task tick share one asyncio
   event loop. Never run a whole-world route search or a ranking of many
   routes on it: run it on the planner worker (`planner.py`,

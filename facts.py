@@ -30,7 +30,7 @@ from .observations import MARKUP, normalize
 # Fact kinds (4.2), and the dashboard's order.
 KINDS = ("tile-property", "key-name", "key-holder", "lock-colour", "npc-key",
          "password", "direction", "trap-warning", "weakness", "immunity",
-         "quest-gate", "quest-part", "unopenable", "generic-lock")
+         "quest-gate", "quest-part", "unopenable", "generic-lock", "lever-opens")
 STATUSES = ("candidate", "confirmed", "refuted", "expired")
 
 # Sources whose text is a lock's own hint, and sources she reads.
