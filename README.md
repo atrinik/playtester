@@ -462,6 +462,50 @@ carries: what she wears and the best candidate, with both scores, the
 effective stats, per-stat differences and notes such as "+2 on a cape adds
 no AC", and the recent shadow log.
 
+The dashboard's read-only **Internals** tab (`internals.py`, the slow
+poll's `internals` key) shows state she already keeps for her own use, in
+four sections. Nothing there plans a route, reads her memory database or
+changes what she does; every list is bounded, and a section that fails
+shows an error without breaking `/api/state`.
+
+- **Plan and route reasoning.** Her task chain and autoplay phase; the trip
+  she walks (destination, kind, the next 40 maps, edges left, edges this
+  trip excludes, background plans) and its learned plan (outcome, cost
+  parts, budget, care and, for a declined trip, the cheaper route's
+  length); the farm spot, objective and legs; the shadow planner's last
+  costs and farm score; farm and XP quarantines and out-of-league kinds;
+  and the decision ledger's last route and farm reasons (`route-variety`,
+  `route-declined`, `farm-spot-selected` and others) and refusals
+  (`cure-route-refused`, `hostile-route-abort`, `planner-timeout` and
+  others). Route alternatives are not kept after planning, so no other
+  alternative is shown.
+- **Combat and safety.** Her heal, flee and potion-first lines (from the
+  running farm's, walk's or idle safety policy), HP and SP, the SP she
+  keeps for three heals and her spell ledger, the farm's and the walk's
+  cone state (casts, futile casts and targets, the split reason), the
+  hostiles her walk weighs (set-aside actors, objects across a seam,
+  peaceful kinds and a farm's unreachable targets left out, as her walk
+  leaves them out), rated in her order: dangerous (an authored level four
+  or more above hers), out of league, outclassed (a pack within four
+  tiles is not, unless her cone cannot hurt any of it), else in reach.
+  Hostile players are counted, never named or rated. The cone test is read
+  without her writes, so it skips her melee-fallback check. Then her
+  last offensive casts, and the ledger's last casts, splits and flights
+  (`farm-pack-cast`, `navigation-pack-split`, `navigation-cornered-cast`,
+  `emergency-recall` and others).
+- **Memory and learning.** Her five costliest learned route subjects
+  (all of them: Tasks tab), voyage refusals, farm XP strikes, and the
+  interpreter's queue, counters and last 20 answered readings: what each
+  kept (kind and name), how many facts were new and how many were
+  discarded, never the text.
+- **Loop and worker health.** The event-loop watchdog's last and worst lag
+  and stall count, the planner worker's generation, running job time,
+  queued and outstanding jobs, the background plans of her running tasks
+  (route, ranking, recall-first, checkout and temple-food plans),
+  the shadow planner's jobs, and event-loop stalls per hour over the
+  ledger's last 24 hours by source (the loop-stall alert's labels; the
+  ledger keeps 2000 decisions, so a busy day may reach back less far).
+
 ## Combat builds per spot
 
 She fields one of four builds on her farm spot (`builds.py`; COMBAT.md,

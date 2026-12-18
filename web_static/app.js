@@ -17,7 +17,7 @@ function applyStyles(root) {
 }
 
 const LIVE_KEYS = "phase,connected,character,stats,level_progress,target,current_action,task,last_task,map,inventory,inventory_ready,ground,messages,interface,economy,conditions,protections,skills,party,alerts,engine_error";
-const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,farm_spots,navigation_spots,unlocks,key_hunts,equipment,route_blocks,route_learned,dialogue_edges,route_shadow,interpreter,choices";
+const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,farm_spots,navigation_spots,unlocks,key_hunts,equipment,route_blocks,route_learned,dialogue_edges,route_shadow,interpreter,choices,internals";
 // Server inventory also carries objects the real client keeps out of the bag.
 const HIDDEN_TYPES = new Set([29, 43, 105, 114]); // spell, skill, poisoning, force
 const CATEGORIES = [
@@ -812,6 +812,7 @@ $$(".tabs button").forEach(b => (b.onclick = () => {
   if (b.dataset.tab === "equipment") renderEquipment();
   if (b.dataset.tab === "farming") { pollTerrain(); pollOwnerWatch(); }
   if (b.dataset.tab === "feedback") pollFeedback();
+  if (b.dataset.tab === "internals") renderInternals();
 }));
 
 // ---------- knowledge (read-only) ----------
@@ -986,6 +987,142 @@ function renderShadow() {
   }
   rows.push(node("small", "muted", `${(d.in_flight || []).length} in flight · ${d.skipped || 0} skipped by the throttle · ${d.dropped || 0} dropped · model v${d.model_version || 0}`));
   $("#route-shadow").replaceChildren(...rows);
+}
+// ---------- internals (read-only; internals.py, docs/ROUTING.md 4.8) ----------
+// Four sections from state she already keeps. Built with node() and
+// textContent only.
+const ratioPct = v => (v == null ? "?" : `${Math.round(v * 100)}%`);
+const agoText = t => (t ? new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "");
+function internalsRow(title, flag, flagClass, note) {
+  const row = node("div", "quest");
+  row.append(node("strong", "", title), node("span", `flag${flagClass ? ` ${flagClass}` : ""}`, flag ?? ""));
+  if (note) row.append(node("small", "internals-route", note));
+  return row;
+}
+function decisionRows(list, empty) {
+  if (!(list || []).length) return [node("span", "muted", empty)];
+  return list.map(d => internalsRow(d.action, `${agoText(d.time)}${d.count > 1 ? ` ×${d.count}` : ""}`, "", `${d.detail || ""}${d.map ? ` · ${d.map.split("/").pop()}` : ""}`));
+}
+function internalsPlan(p) {
+  const rows = [];
+  if (p.error) return [node("span", "muted", p.error)];
+  rows.push(internalsRow(p.chain.length ? p.chain[0] : "Idle", p.phase || "", "", p.chain.length > 1 ? `chain: ${p.chain.join(" › ")}` : ""));
+  const n = p.navigation;
+  if (n) {
+    const where = `${n.destination}${n.destination_xy ? ` ${n.destination_xy.join(",")}` : ""}`;
+    const notes = [`${n.edges} edges left`, n.trip ? `${n.trip} trip` : "", n.essential ? `essential: ${n.essential}` : "", n.strict ? "strict" : "", n.planning ? `planning (${n.planning})` : ""].filter(Boolean);
+    if (n.maps.length) notes.push(`via ${n.maps.map(m => m.split("/").pop()).join(" › ")}${n.edges > n.maps.length ? " …" : ""}`);
+    rows.push(internalsRow(`Trip to ${where}`, n.trip || "trip", "", notes.join(" · ")));
+    const l = n.learned_plan;
+    if (l) {
+      const c = l.cost ? `${learnedCost(l.cost.time)} travel, ${learnedCost(l.cost.prior)} prior, ${learnedCost(l.cost.learned)} learned${l.cost.worst.length ? `; worst ${l.cost.worst.map(([s, v]) => `${s} ${learnedCost(v)}`).join(", ")}` : ""}` : "no cost";
+      const extra = [l.budget != null ? `budget ${learnedCost(l.budget)}` : "", l.care ? `care: ${l.care}` : "", l.crossed.length ? `crosses ${l.crossed.join(", ")}` : "", l.candidate_edges ? `cheaper route not taken: ${l.candidate_edges} edges` : "", l.strict_relaxed ? "strict plan relaxed" : "", l.reason].filter(Boolean);
+      rows.push(internalsRow("Learned plan", l.outcome, l.outcome === "planned" ? "good" : "warn", [c, ...extra].join(" · ")));
+    }
+    for (const e of n.excluded_edges) rows.push(internalsRow(`Excluded edge ${e.edge}`, blockSpan(e.remaining_seconds), "warn", "this trip's routes avoid it"));
+    if (n.background_plans.length) rows.push(node("small", "muted", `Background plans: ${n.background_plans.join(", ")}`));
+  }
+  if (p.farm) rows.push(internalsRow(`Farm: ${p.farm.spot || "unknown spot"}`, p.farm.objective || "", "", `${p.farm.analyzer_driven ? "chosen by the analyzer" : "chosen by hand"} · leg ${p.farm.leg + 1} of ${p.farm.leg_count}${p.farm.legs.length ? `: ${p.farm.legs.map(m => m.split("/").pop()).join(", ")}` : ""}`));
+  const sc = p.shadow_cost || {};
+  if (Object.keys(sc).length) rows.push(internalsRow("Last shadow cost", "", "", Object.entries(sc).map(([k, v]) => `${k} ${learnedCost(v)}`).join(", ")));
+  if (p.shadow_farm) {
+    const f = p.shadow_farm;
+    const paused = Object.entries(f.paused || {}).map(([k, v]) => `${k}: ${v}`).join("; ");
+    rows.push(internalsRow("Shadow farm score", f.result || "", f.result === "agreed" ? "good" : "warn", `live ${f.live || "none"} · shadow ${f.shadow || "none"}${paused ? ` · paused ${paused}` : ""}`));
+  }
+  rows.push(node("h3", "", "Why: route and farm reasons"), ...decisionRows(p.reasons, "No route or farm reasons in the ledger yet."));
+  rows.push(node("h3", "", "Blocked, forbidden and refused"));
+  for (const b of p.blocked) rows.push(internalsRow(b.subject, b.kind, "warn", `${blockSpan(b.remaining_seconds)} left${b.note ? ` · ${b.note}` : ""}`));
+  if (!p.blocked.length) rows.push(node("span", "muted", "No quarantine or out-of-league mark (owner blocks: Tasks tab)."));
+  rows.push(...decisionRows(p.refusals, "No refusal in the ledger."));
+  return rows;
+}
+function castLine(c) {
+  if (!c) return "none";
+  const parts = [`${c.casts} cast${c.casts === 1 ? "" : "s"}`];
+  if (c.last_cast_ago != null) parts.push(`last ${Math.round(c.last_cast_ago)} s ago`);
+  if (c.waiting_answer) parts.push("waiting for its answer");
+  if (c.covered) parts.push(`last covered ${c.covered}`);
+  if (c.futile_casts) parts.push(`${c.futile_casts} futile in a row`);
+  if (c.futile_targets) parts.push(`${c.futile_targets} futile target${c.futile_targets === 1 ? "" : "s"}`);
+  if (c.futile_lines) parts.push(`${c.futile_lines} futile line${c.futile_lines === 1 ? "" : "s"}`);
+  if (c.split_reason) parts.push(`split: ${c.split_reason}`);
+  if (c.caster_dry) parts.push("out of mana: weapon");
+  if (c.storm) parts.push("storm pull under way");
+  return parts.join(" · ");
+}
+function internalsCombat(k) {
+  if (k.error) return [node("span", "muted", k.error)];
+  const rows = [];
+  const hp = k.maxhp ? k.hp / k.maxhp : null;
+  if (k.lines) rows.push(internalsRow("Heal and flee lines", k.lines.source, "", `heals below ${ratioPct(k.lines.heal_below)} · flees below ${ratioPct(k.lines.flee_below)} · potions first below ${ratioPct(k.lines.potion_first)} · HP now ${ratioPct(hp)}`));
+  const spare = k.sp - k.heal_reserve_sp;
+  rows.push(internalsRow("SP budget", `${k.sp}/${k.maxsp}`, spare < 0 ? "bad" : "", `keeps ${k.heal_reserve_sp} SP for three heals · ${Math.max(0, spare)} spare${k.spell_budget_sp != null ? ` · spell ledger ${k.spell_budget_sp} SP` : ""}`));
+  if (k.farm_cone) rows.push(internalsRow("Farm cone", "", "", castLine(k.farm_cone)));
+  if (k.walk_cone) rows.push(internalsRow("Walk cone", k.walk_cone.holding ? "holding" : "", "", `${k.walk_cone.split ? `split ${k.walk_cone.split.targets}: ${k.walk_cone.split.reason} · ` : ""}${castLine(k.walk_cone.helper)}`));
+  rows.push(node("h3", "", "Threats in view"));
+  const flagClass = { dangerous: "bad", "out of league": "bad", outclassed: "good", "in reach": "warn" };
+  for (const t of k.threats) rows.push(internalsRow(`${t.name}${t.target ? " (target)" : ""}`, t.rating, flagClass[t.rating] || "", `${t.distance} tile${t.distance === 1 ? "" : "s"} · level ${t.level ?? "unknown"}`));
+  if (!k.threats.length) rows.push(node("span", "muted", "No hostile in view."));
+  if (k.players_in_view) rows.push(node("small", "muted", `${k.players_in_view} hostile player${k.players_in_view === 1 ? "" : "s"} in view (never rated or named)`));
+  if (k.casts.length) rows.push(node("small", "muted", `Last casts: ${k.casts.map(c => `${c.spell} ${agoText(c.time)}`).join(", ")}`));
+  rows.push(node("h3", "", "Casts, splits and flights"), ...decisionRows(k.decisions, "No cast, split or flight in the ledger yet."));
+  return rows;
+}
+function internalsLearning(l, i, r) {
+  const rows = [];
+  if (l.error) rows.push(node("span", "muted", l.error));
+  if (r && r.character_loaded) {
+    const top = (r.subjects || []).slice(0, 5);
+    rows.push(internalsRow("Learned route costs", `${r.learned || 0} subjects`, "", top.length ? top.map(s => `${s.subject} ${learnedCost(s.cost_seconds)}`).join(", ") : "nothing learned yet (all of them: Tasks tab)"));
+  }
+  for (const v of l.voyage_refusals || []) rows.push(internalsRow(v.subject, "voyage refused", "warn", `${blockSpan(v.remaining_seconds)} left, unless her unlocks changed · ${v.reason}`));
+  for (const s of l.xp_strikes || []) rows.push(internalsRow(s.spot, `${s.strikes} XP strike${s.strikes === 1 ? "" : "s"}`, "warn", s.ratio != null ? `last ${ratioPct(s.ratio)} of the predicted XP` : ""));
+  if (!(l.voyage_refusals || []).length && !(l.xp_strikes || []).length) rows.push(node("span", "muted", "No voyage refusal or XP strike."));
+  rows.push(node("h3", "", "Interpreter"));
+  if (!i || !i.active) rows.push(node("span", "muted", "Interpreter off: nothing is read by a model."));
+  else {
+    rows.push(internalsRow(i.model, `${i.queue}/${i.queue_limit} queued`, "", `${i.sent} sent · ${i.answered} answered · ${i.facts} kept · ${i.discarded} discarded · ${i.dropped} dropped${i.backoff_until ? ` · backing off until ${agoText(i.backoff_until)}` : ""}`));
+    const why = { kept: "kept", rejected: "no fact validated", skipped: "refused too often: skipped", none: "no fact in the answer" };
+    for (const e of i.recent || []) rows.push(internalsRow(`${e.source}${e.name ? `: ${e.name}` : ""}`, e.outcome, e.outcome === "kept" ? "good" : e.outcome === "none" ? "" : "warn", `${agoText(e.at)} · ${why[e.outcome] || e.outcome}${e.kept.length ? ` · ${e.kept.join("; ")}` : ""}${e.new !== e.kept.length && e.kept.length ? ` (${e.new} new)` : ""}${e.discarded && e.outcome !== "skipped" ? ` · ${e.discarded} discarded (not named in the text, unknown to her or not a hypothesis kind)` : ""}`));
+    if (!(i.recent || []).length) rows.push(node("span", "muted", "No reading answered since start."));
+  }
+  return rows;
+}
+function internalsHealth(h) {
+  if (h.error) return [node("span", "muted", h.error)];
+  const rows = [];
+  const l = h.loop;
+  rows.push(l ? internalsRow("Event loop", `${l.stalls} stall${l.stalls === 1 ? "" : "s"}`, l.stalls ? "warn" : "good", `last lag ${Math.round(l.last * 1000)} ms · worst ${l.worst.toFixed(1)} s · checked every ${l.interval} s, a stall is over ${l.threshold} s`) : node("span", "muted", "Loop watchdog not running."));
+  const p = h.planner;
+  rows.push(internalsRow(`Planner worker ${p.generation || "—"}`, p.running_seconds != null ? "running" : p.alive ? "idle" : "not started", p.running_seconds != null && p.running_seconds > 30 ? "warn" : "", `${p.running_seconds != null ? `job running ${p.running_seconds} s · ` : ""}${p.queued} queued · ${p.outstanding} outstanding`));
+  for (const b of h.background_plans) rows.push(internalsRow(`${b.plan}`, b.done ? "done" : "planning", "", `${b.task}${b.running_seconds != null ? ` · ${b.running_seconds} s` : ""}`));
+  if (h.shadow_jobs.length) rows.push(node("small", "muted", `Shadow jobs: ${h.shadow_jobs.join(", ")}`));
+  rows.push(node("h3", "", "Stalls per hour (ledger)"));
+  const most = Math.max(1, ...h.stalls.map(s => s.total));
+  for (const s of h.stalls) {
+    const row = node("div", "stall-hour"), bar = node("span", "stall-bar");
+    bar.style.width = `${Math.round(s.total / most * 100)}%`;
+    row.append(node("time", "", new Date(s.hour * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })), bar, node("small", "", `${s.total}: ${Object.entries(s.sources).map(([k, n]) => `${n} ${k}`).join(", ")}`));
+    rows.push(row);
+  }
+  if (!h.stalls.length) rows.push(node("span", "muted", "No stall in the ledger's last 24 hours."));
+  return rows;
+}
+let lastInternalsSig = "";
+function renderInternals() {
+  const d = slow.internals;
+  const sig = JSON.stringify([d ?? null, slow.interpreter ?? null, (slow.route_learned || {}).learned]);
+  if (sig === lastInternalsSig) return;
+  lastInternalsSig = sig;
+  if (!d || d.error) {
+    for (const id of ["plan", "combat", "learning", "health"]) $(`#internals-${id}`).replaceChildren(node("span", "muted", d ? d.error : "Not available."));
+    return;
+  }
+  $("#internals-plan").replaceChildren(...internalsPlan(d.plan));
+  $("#internals-combat").replaceChildren(...internalsCombat(d.combat));
+  $("#internals-learning").replaceChildren(...internalsLearning(d.learning, slow.interpreter, slow.route_learned));
+  $("#internals-health").replaceChildren(...internalsHealth(d.health));
 }
 // ---------- voyages (read-only; docs/ROUTING.md P4) ----------
 // NPC voyages and quest-gated exits, built with node() and text only.
@@ -1250,7 +1387,7 @@ async function pollSlow() {
   slowBusy = true;
   try {
     const r = await fetch(`/api/state?include=${SLOW_KEYS}`, { cache: "no-store" });
-    if (r.ok) { slow = await r.json(); renderBuild(); renderFarming(); renderCombatBuild(); renderDeaths(); renderKeyHunts(); renderTrends(); renderSlowLists(); renderEquipment(); renderUnlocks(); renderVoyages(); renderBlocks(); renderLearned(); renderShadow(); if ($("#tab-activity").classList.contains("active")) renderActivity(); }
+    if (r.ok) { slow = await r.json(); renderBuild(); renderFarming(); renderCombatBuild(); renderDeaths(); renderKeyHunts(); renderTrends(); renderSlowLists(); renderEquipment(); renderUnlocks(); renderVoyages(); renderBlocks(); renderLearned(); renderShadow(); if ($("#tab-internals").classList.contains("active")) renderInternals(); if ($("#tab-activity").classList.contains("active")) renderActivity(); }
     if ($("#tab-knowledge").classList.contains("active")) pollKnowledge();
     if ($("#tab-farming").classList.contains("active")) { pollTerrain(); pollOwnerWatch(); }
     if ($("#tab-feedback").classList.contains("active")) pollFeedback();
