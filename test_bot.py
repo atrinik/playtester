@@ -59877,6 +59877,19 @@ class InterpreterTests(unittest.TestCase):
         interpreter.offer("Sera", third)
         interpreter.step()
         self.assertEqual(interpreter._refusals[("Sera", third)], 1)
+        # Once the endpoint is known good, an answer always cut at the
+        # token limit is that reading's refusal: skipped after three tries.
+        cut = self.reading("The troll sleeps below the lake.")
+        self.now = interpreter.backoff_until or self.now
+        for _ in range(2):
+            self.assertEqual(attempt((200, length), cut), "answer cut at the token limit")
+        self.replies.append((200, length))
+        interpreter.offer("Sera", cut)
+        interpreter.step()
+        self.assertEqual(interpreter.last_error, "answer cut at the token limit: reading skipped")
+        self.assertNotIn(cut, self.store.interpretation_candidates(
+            "Sera", interpreter.tag, ("book",)))
+        self.assertEqual(self.store.hypotheses("Sera"), [])
 
     def test_a_truncated_answer_and_a_public_endpoint(self):
         from . import interpreter as interp

@@ -20,9 +20,11 @@ the owner configures (``POST {base}/v1/chat/completions``):
   empty the thread fills it from her memory (``BACKLOG_SECONDS``), so a
   dropped or failed reading is tried later. Errors that say more about the
   endpoint than the reading (no connection, a broken response, a timeout,
-  401/403/404/405/408/415/429, 3xx, 5xx, a 200 that is no chat completion,
-  an answer cut at the token limit) back off exponentially up to
-  ``BACKOFF_MAX`` and leave the reading unanswered. Every database call goes through her ``BotMemory``,
+  401/403/404/405/408/415/429, 3xx, 5xx, a 200 that is no chat completion)
+  back off exponentially up to ``BACKOFF_MAX`` and leave the reading
+  unanswered. Another 4xx, or an answer cut at the token limit, is a
+  refusal of that reading: it backs off too, and once some reading was
+  answered through the endpoint, a third refusal skips the reading. Every database call goes through her ``BotMemory``,
   one connection per call.
 - **Output.** Strict JSON (``response_format`` with a JSON schema, then
   validation here). A fact is kept only if its kind is one of
@@ -84,7 +86,8 @@ BACKOFF_MAX = 600.0
 # How often an empty queue is filled from her memory.
 BACKLOG_SECONDS = 60.0
 # A reading the endpoint refuses (HTTP 4xx other than 401, 403, 404, 405,
-# 408, 415 and 429) this many times is marked answered, so it never blocks
+# 408, 415 and 429, or an answer cut at the token limit) this many times is
+# marked answered, so it never blocks
 # the rest; only once some reading was answered through this endpoint since
 # start, so a 400 for a request field it refuses never skips readings.
 REFUSALS_PER_READING = 3
@@ -567,22 +570,11 @@ class LocalInterpreter:
             # The URL or the endpoint is wrong, not this reading.
             raise RetryableError(f"HTTP {status}: check the interpreter URL")
         if status >= 400:
-            key = (character, int(observation["id"]))
-            refusals = self._refusals.get(key, 0) + 1
-            if not self._endpoint_ok or refusals < REFUSALS_PER_READING:
-                # Before any answer, a 400 is likely the endpoint refusing
-                # a request field (think, response_format): never a reason
-                # to skip readings. Bounded: at most a few queues' worth.
-                if len(self._refusals) >= self.queue_limit * 4:
-                    self._refusals.clear()
-                self._refusals[key] = refusals
-                raise RetryableError(f"HTTP {status}")
-            self._error(f"HTTP {status}: reading skipped", backoff=False)
-            return [], 1, False
+            return self._refused(character, observation, f"HTTP {status}")
         try:
             answer = answer_text(reply)
         except TruncatedAnswer:
-            raise RetryableError("answer cut at the token limit") from None
+            return self._refused(character, observation, "answer cut at the token limit")
         except (ValueError, KeyError, IndexError, TypeError, AttributeError,
                 UnicodeDecodeError, RecursionError):
             raise RetryableError("answer was not a chat completion") from None
@@ -590,6 +582,24 @@ class LocalInterpreter:
         if discarded and not found:
             self._error("answer did not validate", backoff=False)
         return found, discarded, True
+
+    def _refused(self, character: str, observation: dict[str, Any], reason: str
+                 ) -> tuple[list[fact_parsers.Fact], int, bool]:
+        """One refusal of this reading (another 4xx, or an answer cut at the
+        token limit): a back-off, or after REFUSALS_PER_READING of them, once
+        the endpoint is known good, the reading skipped as answered. Before
+        any answer, a refusal likely means the endpoint refuses a request
+        field (think, response_format): never a reason to skip readings."""
+        key = (character, int(observation["id"]))
+        refusals = self._refusals.get(key, 0) + 1
+        if not self._endpoint_ok or refusals < REFUSALS_PER_READING:
+            # Bounded: at most a few queues' worth.
+            if len(self._refusals) >= self.queue_limit * 4:
+                self._refusals.clear()
+            self._refusals[key] = refusals
+            raise RetryableError(reason)
+        self._error(f"{reason}: reading skipped", backoff=False)
+        return [], 1, False
 
     def _error(self, message: str, *, backoff: bool = True) -> None:
         self.errors += 1

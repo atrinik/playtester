@@ -700,12 +700,12 @@ monologues, quest descriptions. It is **optional and off by default**:
 - **Retries.** Anything that says more about the endpoint than about the
   reading backs off from 15 s, doubling, to 10 minutes, and leaves the
   reading unanswered: no connection, a timeout, a broken HTTP response,
-  any 3xx, HTTP 401, 403, 404, 405, 408, 415, 429 or 5xx, a 200 that is
-  not a chat completion, and an answer cut at the token limit
-  (`finish_reason` "length"). Another 4xx (a 400, say) backs off too.
-  Only once some reading has been answered through this endpoint since
-  start does a reading refused with such a 4xx three times count as
-  answered, so a gateway that refuses `think`, `response_format` or the
+  any 3xx, HTTP 401, 403, 404, 405, 408, 415, 429 or 5xx, and a 200 that
+  is not a chat completion. Another 4xx (a 400, say) and an answer cut at
+  the token limit (`finish_reason` "length") are refusals of that reading:
+  they back off too. Only once some reading has been answered through this
+  endpoint since start does a reading refused three times count as
+  answered (skipped), so a gateway that refuses `think`, `response_format` or the
   schema only backs off and never burns her backlog. Refusals count per
   character and reading. The back-off resets only on a real answer.
 - **Output.** The request sends `"think": false` (Qwen3 thinks by
