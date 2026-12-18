@@ -74,11 +74,13 @@ _STALL_FRAME = re.compile(r"^(\S+?):\d+ (\S+)$")
 # lambda's "<string>") are what her code called, not who called it.
 _PROJECT_FILES = frozenset(path.name for path in Path(__file__).parent.glob("*.py")
                            if path.name != "__init__.py")
-# Only file names are sampled, and asyncio's tasks.py, constants.py or
-# http's client.py share hers: a fallback label skips their frames, which
-# look like these (a dunder or name-mangled method, the loop's own).
-_LOOP_FUNCTIONS = frozenset(("_run_once", "_run", "run_forever", "run_until_complete",
-                             "_step", "_wakeup"))
+# Only file names are sampled, and asyncio's tasks.py shares hers: a
+# fallback label skips the event loop's own frames, by file and function
+# (her own _run or _step, in other files, are kept).
+_LOOP_FRAMES = frozenset((
+    ("tasks.py", "__step"), ("tasks.py", "__wakeup"), ("tasks.py", "__step_run_and_handle_result"),
+    ("base_events.py", "_run_once"), ("base_events.py", "run_forever"),
+    ("base_events.py", "run_until_complete"), ("events.py", "_run")))
 
 
 
@@ -151,9 +153,9 @@ def stall_source(detail: str) -> str:
     """A short label for what held the loop in one event-loop-stall
     record: the STALL_SOURCES label of its innermost project frames, else
     the innermost project frame as "file:function" (any frame without
-    one; a dunder or event-loop function, _LOOP_FUNCTIONS, only when no
-    other frame is left), else "gc" for a stall with only collection
-    time, else "unsampled"."""
+    one; the event loop's own frames, _LOOP_FRAMES, only when no other
+    frame is left), else "gc" for a stall with only collection time,
+    else "unsampled"."""
     detail = str(detail or "")
     stack = _STALL_STACK.search(detail)
     parts = [part.strip() for part in stack.group(1).split(" < ")] if stack else []
@@ -170,10 +172,9 @@ def stall_source(detail: str) -> str:
                for name, function in own[:STALL_SOURCE_FRAMES]):
             return label
     def named(found):
-        return [frame for frame in found
-                if not frame[1].startswith("__") and frame[1] not in _LOOP_FUNCTIONS]
+        return [frame for frame in found if frame not in _LOOP_FRAMES]
 
-    fallback = named(own) or named(frames) or frames
+    fallback = named(own) or own or named(frames) or frames
     if fallback:
         return "{}:{}".format(*fallback[0])
     return "gc" if "; gc " in detail else "unsampled"

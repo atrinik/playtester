@@ -387,6 +387,10 @@ class DashboardState:
                             ended_at=float(record.get("time", 0.0) or 0.0))
         running = self._running_key_hunt()
         if running is not None:
+            if running._started_wall:
+                # Its start closes an earlier unfinished hunt's window even
+                # when its own start record is missing.
+                starts.append(float(running._started_wall))
             carrier = running.carrier
             hunt = hunts.setdefault(running.lock_id, self._key_hunt_row(running.lock_id))
             hunt["attempts"] = max(1, hunt["attempts"])

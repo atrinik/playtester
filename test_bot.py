@@ -51742,6 +51742,10 @@ class PlanningOffLoopTests(unittest.TestCase):
         self.assertEqual(alerts.stall_source(
             "1.4s late in idle; blocked in tasks.py:293 __step < "
             "base_events.py:1936 _run_once (3/4 samples)"), "tasks.py:__step")
+        # Her own _run (another file) is kept over a standard-library frame.
+        self.assertEqual(alerts.stall_source(
+            "1.4s late in idle; blocked in decoder.py:353 raw_decode < "
+            "farm_analyzer.py:2030 _run (3/4 samples)"), "farm_analyzer.py:_run")
         self.assertEqual(alerts.stall_source("1.2s late in idle"), "unsampled")
         # A coalesced record counts each of its stalls; one past the window
         # none.
