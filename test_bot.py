@@ -36593,7 +36593,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=40", page)
+        self.assertIn(b"/app.js?v=41", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -51527,6 +51527,60 @@ class PlanningOffLoopTests(unittest.TestCase):
                               autoplay_started_at=None,
                               now=time.time() + alerts.LOOP_STALL_ALERT_SECONDS + 1)
         self.assertEqual(later, [])
+
+    def test_the_stall_alert_groups_stalls_by_their_source(self):
+        from . import alerts
+
+        now = 1_000_000.0
+        route = ("1.1s late in autoplay:level-115 > farm-circuit:underground_city_2_1; "
+                 "blocked in pathfinding.py:56 grid_search < navigation.py:1808 "
+                 "local_path < navigation.py:2002 _transition (8/8 samples)")
+        lore = ("1.0s late in idle; blocked in model.py:120 inventory < "
+                "client.py:1614 _lore_attempt_signature < client.py:1630 "
+                "lore_book_attempted (5/6 samples)")
+        # A standard-library frame is skipped for her own code under it.
+        catalog = ("1.6s late in idle; blocked in _local.py:539 open < tasks.py:213 "
+                   "equipment_face_catalog < tasks.py:12100 _prototype (6/12 samples)")
+        other = ("1.3s late in idle; blocked in __init__.py:1100 emit < "
+                 "navigation.py:11100 _retry_unavoidable_return_route (3/4 samples)")
+        self.assertEqual(
+            [alerts.stall_source(detail) for detail in (route, lore, catalog, other)],
+            ["route checks", "lore books", "equipment",
+             "navigation.py:_retry_unavoidable_return_route"])
+        self.assertEqual(alerts.stall_source("2.0s late in idle; gc 1.9s"), "gc")
+        self.assertEqual(alerts.stall_source("1.2s late in idle"), "unsampled")
+        # A coalesced record counts each of its stalls; one past the window
+        # none.
+        decisions = [
+            {"action": "event-loop-stall", "time": now - 60, "detail": route, "count": 20},
+            {"action": "event-loop-stall", "time": now - 50, "detail": lore},
+            {"action": "event-loop-stall", "time": now - 40, "detail": lore},
+            {"action": "event-loop-stall", "time": now - 30, "detail": catalog},
+            {"action": "event-loop-stall", "time": now - 20, "detail": other},
+            {"action": "event-loop-stall",
+             "time": now - alerts.LOOP_STALL_ALERT_SECONDS - 1, "detail": lore},
+            {"action": "event-loop-stall", "time": now - 10, "detail": route},
+        ]
+        found = alerts.active(GameState(), decisions, alerts.ProgressWatch(now),
+                              autoplay_started_at=None, now=now)
+        self.assertEqual(found, [{
+            "id": "loop-stall", "level": "warn",
+            "text": "Event loop stalls: 21 route checks, 2 lore books, 2 other "
+                    "(last 1.1 s late)",
+            # The whole last stack stays with it.
+            "detail": route}])
+        # Up to three sources are each named.
+        text = alerts.loop_stall_text(decisions[:4], now)[0]
+        self.assertEqual(text, "Event loop stalls: 20 route checks, 2 lore books, "
+                               "1 equipment (last 1.6 s late)")
+        self.assertEqual(alerts.loop_stall_text(decisions[3:4], now),
+                         ("Event loop stalled: equipment (last 1.6 s late)", catalog))
+        self.assertIsNone(alerts.loop_stall_text(decisions[5:6], now))
+        # The top bar shows the text and keeps the detail for its tooltip
+        # and the toast a click opens.
+        script = (Path(__file__).resolve().parent / "web_static" / "app.js").read_text()
+        block = script[script.index("function renderAlerts"):script.index("function renderHeader")]
+        self.assertIn("a.detail", block)
 
     def test_a_stall_reports_its_garbage_collection_time(self):
         from .planner import LoopWatchdog

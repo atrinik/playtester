@@ -93,8 +93,9 @@ function bar(label, value, max, cls) {
 let lastAlertsSig = "";
 function renderAlerts() {
   // The region is aria-live: rewrite it only when the alerts change.
+  // An alert's detail (the loop stall's last stack) shows with its text.
   const html = (live.alerts || []).map(a =>
-    `<button type="button" class="alert ${esc(a.level)}" data-id="${esc(a.id)}" title="${esc(a.text)}">${esc(a.text)}</button>`).join("");
+    `<button type="button" class="alert ${esc(a.level)}" data-id="${esc(a.id)}" title="${esc(a.detail ? `${a.text}\n${a.detail}` : a.text)}">${esc(a.text)}</button>`).join("");
   if (html === lastAlertsSig) return;
   lastAlertsSig = html;
   $("#alerts").innerHTML = html;

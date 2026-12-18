@@ -158,7 +158,7 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-
 .form h2 { margin: 0; }
 .form label { color: var(--muted); font-size: 12px; display: flex; gap: .3rem; align-items: center; }
 
-#toast { position: fixed; right: 16px; bottom: 16px; background: #23302a; border: 1px solid #3f6a4c; border-radius: 8px; padding: .55rem .8rem; opacity: 0; transform: translateY(8px); transition: .2s; pointer-events: none; max-width: 420px; }
+#toast { position: fixed; right: 16px; bottom: 16px; background: #23302a; border: 1px solid #3f6a4c; border-radius: 8px; padding: .55rem .8rem; opacity: 0; transform: translateY(8px); transition: .2s; pointer-events: none; max-width: 420px; white-space: pre-line; overflow-wrap: anywhere; }
 #toast.show { opacity: 1; transform: none; }
 #toast.error { background: #3a2220; border-color: #6e3a34; }
 
