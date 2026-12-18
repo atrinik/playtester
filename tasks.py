@@ -4245,6 +4245,10 @@ class FarmTask(BotTask):
         # The farm map's seam neighbours (path, by direction), and until
         # when a step behind cover holds her there (monotonic).
         self._seam_cache: tuple[str, dict, frozenset] | None = None
+        # The terrain a walk's fight lends her (walk_terrain): map node,
+        # tiled neighbours by direction, their caster kinds; None outside
+        # one.
+        self.walk_terrain_lent: tuple[Any, dict, frozenset] | None = None
         self._cover_hold_until = 0.0
         # The aimed hit her last cover step answered (wall clock), and
         # when she last stepped across a seam (monotonic).
@@ -4477,15 +4481,37 @@ class FarmTask(BotTask):
         """Whether authored map/archetype data marks this monster as a caster.
 
         Without ``node``, the farm map's casters and those of the maps tiled
-        to it count (area_caster_identities).
+        to it count (area_caster_identities), and in a walk's fight those
+        of the map she stands on and the maps tiled to it too
+        (walk_terrain).
         """
         identities = (node.caster_identities if node is not None else
                       self.seam_neighbours(client, casters=True))
+        if node is None:
+            identities = identities | self._walk_casters(client)
         if not identities:
             return False
         semantic = map_object_semantic(client, obj).casefold()
         return any(_same_semantic_identity(identity, semantic)
                    for identity in identities)
+
+    def walk_terrain(self, client: AtrinikClient):
+        """The terrain a walk's fight lends this task (NavigateThenTask,
+        _defend_while_navigating, for the length of that call): the map
+        she stands on, the maps tiled to it by direction and their
+        authored caster kinds, or None. Only a walk sets it, so the farm's
+        own tick, a seam retreat's included, judges by the farm map as
+        before."""
+        terrain = self.walk_terrain_lent
+        if terrain is None or terrain[0].path != client.state.map.path:
+            return None
+        return terrain
+
+    def _walk_casters(self, client: AtrinikClient) -> frozenset[str]:
+        """The authored caster kinds of the map a walk's fight is on and
+        of the maps tiled to it (walk_terrain); empty otherwise."""
+        terrain = self.walk_terrain(client)
+        return terrain[2] if terrain is not None else frozenset()
 
     def seam_neighbours(self, client: AtrinikClient, *, casters=False):
         """The world-graph maps tiled to the farm map, by direction; with
@@ -5022,13 +5048,22 @@ class FarmTask(BotTask):
     def _ray_blocked_by_terrain(self, client: AtrinikClient,
                                 origin: tuple[int, int],
                                 cell: tuple[int, int]) -> bool:
-        """Whether a wall or door stands at view cell (origin + offset)."""
-        node = self._current_map_node(client)
-        if node is None:
-            return False
+        """Whether a wall or door stands at view cell (origin + offset): on
+        the farm map, or in a walk's fight on the map she stands on and,
+        across its seams, the maps tiled to it (walk_terrain)."""
         m = client.state.map
         world = (m.world_x + origin[0] + cell[0] - m.width // 2,
                  m.world_y + origin[1] + cell[1] - m.height // 2)
+        terrain = self.walk_terrain(client)
+        if terrain is not None:
+            found = seam_square(terrain[0], terrain[1], *world)
+            if found is None:
+                return False
+            other, x, y = found
+            return (x, y) in other.blocked or (x, y) in other.doors
+        node = self._current_map_node(client)
+        if node is None:
+            return False
         return world in node.blocked or world in node.doors
 
     def _ray_split(self, client: AtrinikClient, x: int, y: int,
@@ -6256,7 +6291,8 @@ class FarmTask(BotTask):
         return len(hit)
 
     async def pack_cast(self, client: AtrinikClient, pack: list,
-                        fight_ids: set[int] | None = None) -> bool:
+                        fight_ids: set[int] | None = None, *,
+                        min_covered: int = 1) -> bool:
         """Cast at a pack of two or more instead of running from it.
 
         Damage the target does not absorb (a kill, a block, protection)
@@ -6268,7 +6304,8 @@ class FarmTask(BotTask):
         which keeps her distance. The caller has already checked her health
         against the pack flee threshold. A fielded cone caster casts by the
         cone rules instead (cone_pack_cast); ``fight_ids`` are the hostiles
-        already in the fight, the pack's ids by default.
+        already in the fight, the pack's ids by default, and its shot covers
+        at least ``min_covered`` of them (a walk's: two).
         """
         self._pack_split_reason = ""
         if not self.spell_only_training(client):
@@ -6278,7 +6315,8 @@ class FarmTask(BotTask):
             return await self.cone_pack_cast(
                 client, pack, spell,
                 fight_ids if fight_ids is not None else
-                {entry[3].target_id for entry in pack})
+                {entry[3].target_id for entry in pack},
+                min_covered=min_covered)
         if not aimed_projectile_spell(spell) or not self.spell_ready(
                 client, spell):
             return False
@@ -6433,14 +6471,15 @@ class FarmTask(BotTask):
         return shot
 
     def best_cone_shot(self, client: AtrinikClient, candidates,
-                       fight_ids, *, bystanders: bool = False
-                       ) -> ConeShot | None:
+                       fight_ids, *, bystanders: bool = False,
+                       min_covered: int = 1) -> ConeShot | None:
         """The cone shot worth the most among ``candidates`` (entries ending
         in view x, y, object): the most hits, then an aligned (wider) cone,
         then the nearer target ring, then the most wounded target. Only
         shots worth a finisher cast (the hits of ring CONE_MAX_RANGE)
         count, none that would wake an authored caster or an out-of-league
-        kind, and, unless ``bystanders``, none that would wake anyone."""
+        kind, unless ``bystanders`` none that would wake anyone, and none
+        covering fewer than ``min_covered`` fighters."""
         m = client.state.map
         origin = (m.width // 2, m.height // 2)
         worth = cone_hits(self.CONE_MAX_RANGE)
@@ -6451,7 +6490,8 @@ class FarmTask(BotTask):
                 continue
             shot = self.cone_shot(client, x, y, obj.target_id, fight_ids)
             if (shot is None or shot.hits < worth or shot.dangerous or
-                    (shot.bystanders and not bystanders)):
+                    (shot.bystanders and not bystanders) or
+                    len(shot.covered) < min_covered):
                 continue
             shots.append(((shot.hits, shot.aligned, -shot.ring,
                            -int(getattr(obj, "target_hp", 0) or 100),
@@ -6760,14 +6800,16 @@ class FarmTask(BotTask):
         return ""
 
     async def cone_pack_cast(self, client: AtrinikClient, pack: list,
-                             spell: Item, fight_ids: set[int]) -> bool:
+                             spell: Item, fight_ids: set[int], *,
+                             min_covered: int = 1) -> bool:
         """A fielded cone caster's cast at a pack of two or more.
 
         Unless the pack is hopeless (cone_pack_hopeless), she draws on the
         mana crystal when the cast is not affordable, then, once the server
         takes a cast (cast_timer_ready), casts the shot worth the most
         (best_cone_shot: any pack member within the cone's reach as the
-        target, no bystander woken). True when she cast or drew. False
+        target, no bystander woken, at least ``min_covered`` fighters
+        covered). True when she cast or drew. False
         otherwise, with _pack_split_reason saying why the pack should be
         split; "" means she waits for her timer (cone_pack_hold).
         """
@@ -6786,7 +6828,8 @@ class FarmTask(BotTask):
             return False
         candidates = [entry for entry in pack
                       if entry[0] <= self.CONE_MAX_RANGE]
-        shot = self.best_cone_shot(client, candidates, fight_ids)
+        shot = self.best_cone_shot(client, candidates, fight_ids,
+                                   min_covered=min_covered)
         if shot is None:
             self._pack_split_reason = "no-shot"
             return False
@@ -6806,16 +6849,19 @@ class FarmTask(BotTask):
                 f"sp={stats.get('sp', 0)}")
         return True
 
-    async def cone_pack_hold(self, client: AtrinikClient, pack: list) -> bool:
+    async def cone_pack_hold(self, client: AtrinikClient, pack: list,
+                             step=None) -> bool:
         """Between a fielded cone caster's pack casts: step back once from
-        an adjacent pack member (the farm retreat's step), so the pack
-        stays at the cone's one to two tiles without melee contact, and
-        otherwise hold her square. False when the pack is to be split
-        (_pack_split_reason) or the cone rules do not apply."""
+        an adjacent pack member (the farm retreat's step, or ``step``, a
+        coroutine function of the client: a walk's own retreat step, as the
+        farm's knows only the farm map), so the pack stays at the cone's
+        one to two tiles without melee contact, and otherwise hold her
+        square. False when the pack is to be split (_pack_split_reason) or
+        the cone rules do not apply."""
         if self._pack_split_reason or self.cone_caster_spell(client) is None:
             return False
         if any(entry[0] <= 1 for entry in pack):
-            await self.low_health_retreat(client)
+            await (step or self.low_health_retreat)(client)
         self._last_action = time.monotonic()
         return True
 
@@ -8603,6 +8649,71 @@ class FarmTask(BotTask):
             self.aggressive_detection_ranges.items()
             if identity and identity in semantic
         ), default=4)
+
+    def is_active_threat(self, client: AtrinikClient, entry,
+                         safety_threats, proven_attackers) -> bool:
+        """Whether a threat (distance, x, y, object) is in the fight: her
+        engaged target, a storm pull's chaser, one hitting her by the hit
+        text (``proven_attackers``; ``safety_threats``: every hostile in
+        view), or an aggressive one within its detection radius
+        (detection_radius). The farm tick's active-threat test; a walk's
+        cone fight on the farm map uses it too."""
+        obj = entry[3]
+        semantic = map_object_semantic(client, obj).casefold()
+        direct_detection = entry[0] <= self.detection_radius(client, obj)
+        current_engaged = (
+            self._engaged_target[0] if self._engaged_target else 0)
+        if obj.target_id == current_engaged:
+            return True
+        if self.storm_chaser(obj.target_id):
+            # It chases her in a storm pull, however far it trails.
+            return True
+        matched = [
+            name for name in proven_attackers
+            if _same_semantic_identity(name, semantic)
+        ]
+        if matched:
+            # Every hostile in view, passers-by too: who is active
+            # feeds the safety counts as before (safety_threats).
+            engaged_semantic = next((
+                map_object_semantic(client, candidate[3]).casefold()
+                for candidate in safety_threats
+                if candidate[3].target_id == current_engaged), "")
+            if engaged_semantic and any(
+                    _same_semantic_identity(name, engaged_semantic)
+                    for name in matched):
+                return bool(
+                    not self.neutral_targets and
+                    not self.authored_peaceful(client, obj) and
+                    direct_detection)
+            if self.neutral_targets:
+                # Combat messages provide a species name, not an object
+                # ID. If the committed neutral briefly leaves the viewport,
+                # never attribute one same-species hit to every visible
+                # bystander. Select one representative per ambiguous name;
+                # differently named adds still become separate threats.
+                candidates = [
+                    candidate for candidate in safety_threats
+                    if any(_same_semantic_identity(
+                        name, map_object_semantic(
+                            client, candidate[3]).casefold())
+                        for name in matched)
+                ]
+                representative = min(
+                    candidates,
+                    key=lambda candidate: (
+                        candidate[3].target_id != getattr(
+                            client.state, "target_id", 0),
+                        candidate[0]),
+                    default=None)
+                return bool(
+                    representative and
+                    obj.target_id == representative[3].target_id)
+            return True
+        if self.neutral_targets:
+            return False
+        return (not self.authored_peaceful(client, obj) and
+                direct_detection)
 
     def neighbour_radius(self, client: AtrinikClient, obj) -> int:
         """How far a monster joins a fight: detection, 6+ for ranged ones."""
@@ -11113,66 +11224,9 @@ class FarmTask(BotTask):
         proven_attackers = recent_hostile_attackers(client)
         self.note_trail(client)
 
-        def detection_radius(obj: MapObject) -> int:
-            return self.detection_radius(client, obj)
-
         def active_threat(entry) -> bool:
-            obj = entry[3]
-            semantic = map_object_semantic(client, obj).casefold()
-            direct_detection = entry[0] <= detection_radius(obj)
-            current_engaged = (
-                self._engaged_target[0] if self._engaged_target else 0)
-            if obj.target_id == current_engaged:
-                return True
-            if self.storm_chaser(obj.target_id):
-                # It chases her in a storm pull, however far it trails.
-                return True
-            matched = [
-                name for name in proven_attackers
-                if _same_semantic_identity(name, semantic)
-            ]
-            if matched:
-                # Every hostile in view, passers-by too: who is active
-                # feeds the safety counts as before (safety_threats).
-                engaged_semantic = next((
-                    map_object_semantic(client, candidate[3]).casefold()
-                    for candidate in safety_threats
-                    if candidate[3].target_id == current_engaged), "")
-                if engaged_semantic and any(
-                        _same_semantic_identity(name, engaged_semantic)
-                        for name in matched):
-                    return bool(
-                        not self.neutral_targets and
-                        not self.authored_peaceful(client, obj) and
-                        direct_detection)
-                if self.neutral_targets:
-                    # Combat messages provide a species name, not an object
-                    # ID. If the committed neutral briefly leaves the viewport,
-                    # never attribute one same-species hit to every visible
-                    # bystander. Select one representative per ambiguous name;
-                    # differently named adds still become separate threats.
-                    candidates = [
-                        candidate for candidate in safety_threats
-                        if any(_same_semantic_identity(
-                            name, map_object_semantic(
-                                client, candidate[3]).casefold())
-                            for name in matched)
-                    ]
-                    representative = min(
-                        candidates,
-                        key=lambda candidate: (
-                            candidate[3].target_id != getattr(
-                                client.state, "target_id", 0),
-                            candidate[0]),
-                        default=None)
-                    return bool(
-                        representative and
-                        obj.target_id == representative[3].target_id)
-                return True
-            if self.neutral_targets:
-                return False
-            return (not self.authored_peaceful(client, obj) and
-                    direct_detection)
+            return self.is_active_threat(
+                client, entry, safety_threats, proven_attackers)
 
         if not hostile_contact and not safety_threats:
             self.remember_safe_position(client)
