@@ -26,7 +26,7 @@ from . import self_improvement
 from .client import AtrinikClient, map_object_visual_name
 from .equipment import equipment_report
 from .feedback import (KINDS as FEEDBACK_KINDS, REPOS as FEEDBACK_REPOS,
-                       screen as screen_feedback, short_fingerprint)
+                       private_terms, screen as screen_feedback, short_fingerprint)
 from .face_images import FaceImages
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .alerts import active as active_alerts
@@ -40,6 +40,7 @@ from . import terrain
 from . import route_events, route_shadow, storage
 from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
+from .observations import is_player, plain
 from .dialogue_edges import dialogue_summary
 from .unlocks import gate_counts, unlock_state
 from .operator_assist import (KEY_HEADER, MAX_GOLD_PER_RUN, OperatorAssist,
@@ -807,6 +808,8 @@ class DashboardState:
     def map(self) -> dict[str, Any]:
         state, game_map = self.client.state, self.client.state.map
         cx, cy = game_map.width // 2, game_map.height // 2
+        own = plain(state.player_name)
+        content = getattr(self.client, "authored_content", None)
         tiles = []
         for y in range(game_map.height):
             for x in range(game_map.width):
@@ -825,6 +828,9 @@ class DashboardState:
                             "target_id": obj.target_id,
                             "friendly": obj.is_friend,
                             "hp": obj.target_hp,
+                            # Another player (observations.is_player): the
+                            # controls tools never name one.
+                            "is_player": is_player(obj, own, content),
                         })
                 tiles.append({
                     "x": x, "y": y,
@@ -1559,6 +1565,15 @@ class WebControlServer:
                 "items": items, "counts": counts, "busy": busy, "read_only": True,
                 "kinds": list(FEEDBACK_KINDS), "repos": list(FEEDBACK_REPOS)}))
             return
+        if method == "GET" and path == "/api/private-terms":
+            # The names the controls tools (controls.py) screen out of what
+            # they read: her account, character and party, the names in
+            # feedback_private_names, and the other players she has seen.
+            # Names only: never the password, the invite code or any other
+            # credential. Loopback only, like every route here.
+            status, result = self._private_terms()
+            await self._reply(writer, status, _json_bytes(result))
+            return
         if method == "GET" and path.startswith("/api/face/"):
             image = self.face_images.png(path[len("/api/face/"):])
             if image is None:
@@ -1633,6 +1648,20 @@ class WebControlServer:
             await self._reply(writer, 200, (STATIC / filename).read_bytes(), content_type)
             return
         await self._reply(writer, 404, _json_bytes({"error": "not found"}))
+
+    def _private_terms(self) -> tuple[int, dict[str, Any]]:
+        """(HTTP status, {"terms": [...]}) for /api/private-terms."""
+        client, config = self.client, self.client.config
+        try:
+            others = client._feedback_other_names()
+        except Exception as error:
+            # Without every name nothing is screened: the tools refuse.
+            log.warning("private terms unavailable: %s", error)
+            return 503, {"error": "her memory database is busy; try again"}
+        names = [config.account, config.character, config.party_name,
+                 client.state.player_name, client.state.party_name,
+                 *getattr(client, "feedback_private_names", ()), *others]
+        return 200, {"terms": private_terms(names)}
 
     def _terrain(self, params: dict[str, list[str]]) -> dict[str, Any]:
         """The Terrain panel: recent fights and the learned rates."""
