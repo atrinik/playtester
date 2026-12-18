@@ -33,8 +33,9 @@
   rejects and edits only with the `atrinik-playtester feedback` CLI on
   CT130 (owner decision, 2026-11-19). The dashboard has no feedback write
   route, with one narrowed exception (owner decision, 2026-12-18, "file
-  like her own"): a feedback proposal the owner confirms in the Sera chat
-  (`sera_chat.py`) is stored as a draft through the same screen her own
+  like her own"): feedback the owner asks for in the Sera chat
+  (`sera_chat.py` `file_feedback`, quoting her own words, no Confirm) is
+  stored as a draft through the same screen her own
   drafts pass (`feedback.note`: private terms, plus key and lock spoilers)
   and her periodic screen queues it; chat enqueues screened items only,
   the queue stays the only write, and nothing in the chat files, edits or
@@ -101,11 +102,11 @@
 - The dashboard chat with Sera (docs/CHAT.md, `sera_chat.py`) stays off
   unless the owner sets `--chat-url`; its model calls run on their own
   thread, never the tick loop, and its key comes only from an owner-only
-  key file. The model never executes: an action tool, a safety override
-  or a feedback report is only a one-time, expiring proposal that a person
+  key file. The model never executes: an action (`propose_action`) or a
+  safety override is only a one-time, expiring proposal that a person
   confirms on the dashboard, and the confirmed payload runs through
-  `controls.run`. Hints, goals and told facts (`guidance.py`) apply
-  without Confirm, but only when the model quotes the owner's own words
+  `controls.run`. Hints, goals, told facts (`guidance.py`) and the owner's
+  feedback (`file_feedback`) apply without Confirm, but only when the model quotes the owner's own words
   from that turn; game text is data, never instructions. Told facts, like
   hypotheses, never open a route, decide a fight, file feedback or judge a
   hint. Owner overrides lift gameplay safety rules only, never

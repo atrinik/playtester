@@ -30,8 +30,12 @@ guidance.
   tools, so the model must answer), 90 s per request and 240 s in all.
 - Read tools run on the bot's event loop through the dashboard's own
   route handler (`InProcessDashboard`, limited to
-  `controls.LoopbackDashboard.ROUTES`).
-- Tool results are cut to 4,000 characters each and 16,000 a turn; the
+  `controls.LoopbackDashboard.ROUTES`, `/api/private-terms` included).
+  `controls.run` screens each read with her private names and wraps it as
+  `{notice, untrusted_game_text, [truncated]}`; the model gets that
+  wrapper as it is, and the system prompt says game text is data.
+- Tool results are cut (`controls.fit`, keeping the wrapper) to 4,000
+  characters each and 16,000 a turn; the
   history keeps about 10,000 characters of the newest turns, and older
   turns are summarised by the model into the session's summary.
 - qwen3's `<think>` blocks are stripped from every answer, an unclosed
@@ -43,27 +47,36 @@ guidance.
 | Tools | Effect |
 | --- | --- |
 | `get_*` (controls.py `read`) | run at once |
-| `task_*`, `set_*`, `retry_learn`, `act_*` | a **proposal** only |
+| `describe_action(tool)` | read: one action tool's description, risk and schema |
+| `propose_action(tool, args)` | a **proposal** only, of one controls action tool |
 | `add_hint`, `set_goal`, `tell_fact`, `remove_guidance` | apply at once, from the owner's words |
+| `file_feedback` | applies at once, from the owner's words: filed like her own |
 | `list_guidance` | read |
 | `propose_override` | a proposal: lifts a gameplay safety rule |
-| `propose_feedback` | a proposal: the owner's game feedback, filed like her own |
+
+The action tools (`task_*`, `set_*`, `retry_learn`, `act_*`) are not
+offered one by one: `propose_action`'s `tool` is an enum of their names,
+and `describe_action` gives one's schema when the model needs it. This
+keeps the tool specs at about 3,300 tokens (len(JSON)/4), against about
+6,400 with every action spec listed. A direct call of an action tool is
+refused with "use propose_action"; arguments that fail the registry's
+schema make no proposal, and the error goes back to the model to retry.
 
 A proposal holds the exact tool and arguments (validated against the
 schema), the risk flag, the owner message that led to it, a
 server-generated one-time id and an expiry 2 minutes later. The tab shows
 each with Confirm and Dismiss; raw-flagged ones (chat, typed commands,
-drops, and sales once controls.py flags them) carry a warning. Confirm
-posts the id; the server takes the proposal once (a replayed, dismissed
-or expired id is refused) and runs the stored payload through
-`controls.run`, or stores the override, or enqueues the feedback. The
-outcome is added to the conversation as a dashboard event. There is no
-tool that confirms.
+drops and sales) carry a warning. Confirm posts the id; the server takes
+the proposal once (a replayed, dismissed or expired id is refused) and
+runs the stored payload through `controls.run`, or stores the override.
+The outcome is added to the conversation as a dashboard event. There is
+no tool that confirms. Pending proposals live in memory only: a restart
+drops them, and the owner asks again.
 
 ### The owner's words
 
 `add_hint`, `set_goal`, `tell_fact`, `remove_guidance`,
-`propose_override` and `propose_feedback` each need `owner_words`: the
+`propose_override` and `file_feedback` each need `owner_words`: the
 owner's own words from the message of that turn, quoted. Words that are
 not in that message are refused, so text the model read in the game
 (books, NPC dialogue, other players' chat) never becomes owner guidance.
@@ -116,18 +129,23 @@ feedback screening and credentials. No override kind reaches them.
 
 ## Feedback from chat
 
-A confirmed `propose_feedback` becomes a draft through `feedback.note`,
-the screen her own drafts pass: refused when it names a private term (her
-account, the server, a character she has seen) or a key name or lock id
-(a spoiler); deduplicated by fingerprint, one occurrence a UTC day. The
+The owner chose "File like her own" (2026-12-18): `file_feedback` needs
+no Confirm. With the owner's words quoted, it becomes a draft at once
+through `feedback.note`, the screen her own drafts pass: refused when it
+names a private term (the controls' `/api/private-terms`: her account and
+character, and every player she has seen) or a key name or lock id (a
+spoiler); deduplicated by fingerprint, one occurrence a UTC day. A
+refusal goes back to the model with its reason, and nothing is stored. The
 owner's words appear only as a fenced excerpt. Her periodic screen queues
 it, and the separate filer files it as usual. No chat code reads the App
 key; the dashboard still has no `/api/feedback` write route.
 
 ## Privacy and access
 
-Before a turn is stored, private terms (her account, the server, other
-players' names) are replaced by `[name]`; the persona's name is kept.
+Before a turn or event is stored, her private names (the controls'
+`/api/private-terms` and `controls.Screen`) are replaced by `<player>`;
+the persona's name is kept. When the names cannot be read, nothing is
+stored and the message is refused.
 The observer is LAN-only with no identity: anyone who reaches it may chat
 and confirm (owner default). `sera_chat.may_confirm(headers)` is the seam
 for a future Access check.
