@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Atrinik Observer</title>
-  <link rel="stylesheet" href="/style.css?v=19">
+  <link rel="stylesheet" href="/style.css?v=20">
 </head>
 <body>
   <header class="topbar">
@@ -82,6 +82,7 @@
         <button data-tab="knowledge">Knowledge</button>
         <button data-tab="equipment">Equipment</button>
         <button data-tab="feedback">Feedback</button>
+        <button data-tab="internals">Internals</button>
         <button data-tab="tasks">Tasks</button>
       </nav>
 
@@ -172,6 +173,18 @@
         <p class="muted small">What she found confusing or broken, deduplicated, with the exact body that would be filed. Drafts hold only authored text and her own state: never chat, other players' names, her account or the server's address. Nothing is filed or searched from here; approval and filing come later, and only with the owner's approval. Read-only.</p>
       </div>
 
+      <div id="tab-internals" class="tab scroll">
+        <h2>Plan and route reasoning</h2>
+        <div id="internals-plan" class="list"><span class="muted">Loading…</span></div>
+        <h2>Combat and safety</h2>
+        <div id="internals-combat" class="list"><span class="muted">Loading…</span></div>
+        <h2>Memory and learning</h2>
+        <div id="internals-learning" class="list"><span class="muted">Loading…</span></div>
+        <h2>Loop and worker health</h2>
+        <div id="internals-health" class="list"><span class="muted">Loading…</span></div>
+        <p class="muted small">What she already keeps for her own use, shown as it is: her running tasks, the trip she walks and its learned plan, her heal and flee lines and spell budget, the hostiles in view and how she rates them, the decision ledger's last reasons, refusals, casts and splits, her interpreter's last readings, and the event loop's lag, the planner worker and stalls per hour. Route alternatives are not kept after planning, so only a declined trip's cheaper route and the shadow comparison show. Nothing here plans, reads her memory database or changes what she does. Read-only.</p>
+      </div>
+
       <div id="tab-tasks" class="tab scroll">
         <p class="muted small">Starting any of these replaces autoplay until it finishes; use <b>Start autoplay</b> to return to the campaign.</p>
         <section class="form">
@@ -230,6 +243,6 @@
     </section>
   </main>
   <div id="toast" role="status"></div>
-  <script src="/app.js?v=44"></script>
+  <script src="/app.js?v=45"></script>
 </body>
 </html>

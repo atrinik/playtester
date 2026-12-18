@@ -945,8 +945,10 @@ async def main_async(args: argparse.Namespace) -> None:
     screening = asyncio.create_task(client.screen_feedback_periodically())
     # Records every event-loop stall over a second, with what was running
     # (planner.LoopWatchdog, docs/ROUTING.md 1.12).
-    watching = asyncio.create_task(
-        LoopWatchdog(client, describe=engine.running_context).run())
+    watchdog = LoopWatchdog(client, describe=engine.running_context)
+    # Read by the dashboard's Internals tab (its status()).
+    client.loop_watchdog = watchdog
+    watching = asyncio.create_task(watchdog.run())
     if client.farm_analyzer is not None:
         tasks.append(asyncio.create_task(
             run_periodically(client.farm_analyzer, client)))

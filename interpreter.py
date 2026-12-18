@@ -95,6 +95,10 @@ REFUSALS_PER_READING = 3
 ENDPOINT_ERRORS = frozenset({404, 405, 415})
 KEY_FILE_LIMIT = 4096
 ERROR_LIMIT = 160
+# The dashboard's recent readings: what each answer kept and discarded.
+RECENT_LIMIT = 20
+RECENT_FACTS = 5
+RECENT_NAME_CHARACTERS = 80
 _MODEL_TAG = re.compile(r"[^A-Za-z0-9._:-]+")
 _THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
@@ -166,7 +170,7 @@ class NullInterpreter:
                 "discarded": 0, "rejected": 0, "discard_reasons": {},
                 "last_reject": "", "last_reject_at": None, "dropped": 0,
                 "errors": 0, "last_error": "", "last_error_at": None,
-                "backoff_until": None}
+                "backoff_until": None, "recent": []}
 
 
 class InterpreterConfigError(ValueError):
@@ -451,6 +455,16 @@ def _fact(item: Any, text: str, plain: str, subject: str,
     return fact_parsers.Fact(kind, subject, spelled, confidence, tag, detail), ""
 
 
+def _fact_label(fact: fact_parsers.Fact) -> str:
+    """A kept fact as the dashboard lists it: its kind and name (and a
+    weakness's or immunity's attack type)."""
+    if fact.kind in ("weakness", "immunity"):
+        label = f"{fact.kind}: {fact.subject} ({fact.value})"
+    else:
+        label = f"{fact.kind}: {fact.value}"
+    return label[:RECENT_NAME_CHARACTERS]
+
+
 class LocalInterpreter:
     """The local-model adapter on its own daemon thread (module docstring)."""
 
@@ -491,6 +505,9 @@ class LocalInterpreter:
         self.discard_reasons: collections.Counter[str] = collections.Counter()
         self.last_reject, self.last_reject_at = "", None
         self.backoff_until: float | None = None
+        # The last answered readings, newest last (status()["recent"]).
+        self._recent: collections.deque[dict[str, Any]] = collections.deque(
+            maxlen=RECENT_LIMIT)
         if public_host(self.url):
             log.warning("interpreter endpoint is a public address: readings will "
                         "leave the machine; point it at a local or lab host")
@@ -515,6 +532,7 @@ class LocalInterpreter:
     def status(self) -> dict[str, Any]:
         with self._lock:
             queued = len(self._queue)
+            recent = list(self._recent)
             reasons = dict(self.discard_reasons.most_common())
             rejected, last_reject, last_reject_at = (
                 self.rejected, self.last_reject, self.last_reject_at)
@@ -525,7 +543,9 @@ class LocalInterpreter:
                 "discard_reasons": reasons, "last_reject": last_reject,
                 "last_reject_at": last_reject_at, "dropped": self.dropped,
                 "errors": self.errors, "last_error": self.last_error,
-                "last_error_at": self.last_error_at, "backoff_until": self.backoff_until}
+                "last_error_at": self.last_error_at, "backoff_until": self.backoff_until,
+                "recent": [dict(entry, kept=list(entry["kept"]))
+                           for entry in reversed(recent)]}
 
     def start(self) -> None:
         if self._thread is None or not self._thread.is_alive():
@@ -594,8 +614,10 @@ class LocalInterpreter:
             self._failures = 0
             self.backoff_until = None
         self.answered += 1
-        self.produced += sum(1 for _, created in stored if created)
+        created = sum(1 for _, made in stored if made)
+        self.produced += created
         self.discarded += discarded
+        self._remember(observation, found, discarded, created, parsed)
         # Counted once the reading is stored: a store failure re-sends it.
         rejected = bool(parsed and discarded and not found)
         with self._lock:   # status() reads them from the dashboard's thread
@@ -609,6 +631,24 @@ class LocalInterpreter:
         if rejected:
             log.info("interpreter: answer kept nothing: %s", self.last_reject)
         return 0.0
+
+    def _remember(self, observation: dict[str, Any], found: list[fact_parsers.Fact],
+                  discarded: int, created: int, parsed: bool) -> None:
+        """One answered reading for the dashboard: its source, the facts
+        kept (at most RECENT_FACTS, as kind and name), how many were new
+        and how many discarded, and the outcome: kept, rejected (no fact
+        validated), skipped (refused too often) or none (an empty answer).
+        Authored readings only; never the text. Counts nothing."""
+        name = normalize(MARKUP.sub("", str(observation.get("source_name") or "")))
+        outcome = ("kept" if found else "skipped" if not parsed
+                   else "rejected" if discarded else "none")
+        entry = {"at": self.clock(), "id": int(observation.get("id") or 0),
+                 "source": str(observation.get("source_kind") or ""),
+                 "name": name[:RECENT_NAME_CHARACTERS], "outcome": outcome,
+                 "kept": [_fact_label(fact) for fact in found[:RECENT_FACTS]],
+                 "new": created, "discarded": discarded}
+        with self._lock:
+            self._recent.append(entry)
 
     def _fill(self) -> None:
         character = self.character()

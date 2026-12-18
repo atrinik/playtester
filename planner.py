@@ -150,7 +150,9 @@ class _Worker:
             if not future.set_running_or_notify_cancel():
                 _settle(future)
                 continue
-            self.future, self.started_at = future, time.monotonic()
+            # Its start first: status() reads the future, then the start.
+            self.started_at = time.monotonic()
+            self.future = future
             try:
                 result = fn(*args, **kwargs)
             except BaseException as exc:  # handed to whoever polls it
@@ -231,6 +233,26 @@ def busy() -> bool:
     waiting about a second behind one beats planning on the loop."""
     with _outstanding_lock:
         return any(not future.cancelled() for future in _outstanding)
+
+
+def status() -> dict[str, Any]:
+    """The dashboard's read of the planner worker, with no side effect
+    (it never starts one): its generation, whether it is alive, how long
+    its job has run, the jobs queued (cancelled ones still queued
+    included) and the outstanding ones (busy)."""
+    current = _worker
+    running = None
+    # The future before its start (_Worker._run sets the start first), so
+    # a new job never shows the last one's start.
+    job = current.future if current is not None else None
+    if job is not None:
+        running = round(max(0.0, time.monotonic() - current.started_at), 1)
+    with _outstanding_lock:
+        outstanding = sum(1 for future in _outstanding if not future.cancelled())
+    return {"generation": current.generation if current is not None else 0,
+            "alive": bool(current is not None and current.thread.is_alive()),
+            "running_seconds": running, "queued": _jobs.qsize(),
+            "outstanding": outstanding, "busy": outstanding > 0}
 
 
 def submit(fn: Callable[..., Any], /, *args: Any,
@@ -567,6 +589,13 @@ class LoopWatchdog:
             except Exception:
                 log.exception("event loop stall not recorded")
         return True
+
+    def status(self) -> dict[str, Any]:
+        """The dashboard's read: the last and worst lag, the stalls
+        counted since start, and the interval and threshold."""
+        return {"last": round(self.last, 3), "worst": round(self.worst, 3),
+                "stalls": self.stalls, "interval": self.interval,
+                "threshold": self.threshold}
 
     async def run(self) -> None:
         self.sampler.start(threading.get_ident())
