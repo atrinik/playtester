@@ -77,6 +77,21 @@
   an owner-confirmed proposal or an MCP permission prompt. The bot's own
   code still never lets a hypothesis open a route, file feedback, decide
   a fight or a hint-clarity verdict.
+- Model-made choices (docs/LEARNING_AND_FEEDBACK.md 4.15, `choices.py`;
+  owner decision, 2026-12-18, "Decides within safe bounds") stay off
+  unless the owner sets `--choices-url` or `--choices-enabled`. Her rules
+  produce each allowed set (gear, farm spots, builds, examinations and
+  their conclusions) and the model only picks one of it, from its own
+  thread, never the tick loop; no answer, an invalid one or a down
+  endpoint means her rules' pick. Never let the model's answer reach
+  safety (heal, flee, recall, food, selling or dropping worn or protected
+  items, fighting past her limits) or pick outside the set. Only an owner
+  override (Revision 3, `OwnerOverride`: explicit, scoped, expiring,
+  recorded) may pick an excluded option or lift a gameplay bound; the
+  model never sets one, and none relaxes ordinary-player-only, operator
+  assist, feedback screening or credentials. Choices never read
+  hypotheses. The endpoint client (`local_model.py`) is shared with the
+  interpreter and imports nothing of the game.
 - Lock trials (docs/LEARNING_AND_FEEDBACK.md 4.4, `lock_trials.py`) run
   only behind the off-by-default `try_locks` flag; with it off she only
   records `lock-trial-shadow` decisions. Facts, LLM facts included, may

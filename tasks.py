@@ -2098,6 +2098,9 @@ class SafetyPolicy:
     # When the last heal that landed was sent (heal_landed): the cooldown
     # and the out-healed heal gap count from it, never from a dropped cast.
     _last_heal: float = field(default=0.0, init=False, repr=False)
+    # Her own (heal_below, flee_below) while an owner override sets them
+    # (choices.apply_threshold_overrides, Revision 3); None otherwise.
+    owner_base: tuple[float, float] | None = field(default=None, init=False, repr=False)
     # When enforce last spent a tick on a heal: sent one, or readied a heal
     # device. Callers compare it before and after enforce to tell whether
     # the tick was a heal's.
@@ -8451,9 +8454,11 @@ class FarmTask(BotTask):
         # One scale per family, as GearScorer.compare compares.
         score_item = scorer.order
 
-        for candidate in sorted(
-                client.state.inventory,
-                key=score_item, reverse=True):
+        def bound_of(candidate: Item) -> str | None:
+            """Why her rules would not equip ``candidate`` now: "" when it is
+            a clear upgrade, a safety bound name (an owner override may lift
+            it, choices.py), or None when it is never an option (worn,
+            unpaid, above her level, not gear, not this build's launcher)."""
             # The owning circuit decides whether launchers belong to this
             # build.  Do not let the generic optimizer briefly ready an
             # incidental bow from loot or a restored inventory: on the live
@@ -8462,21 +8467,18 @@ class FarmTask(BotTask):
             # ranged tasks retain normal launcher upgrade behavior.
             if (not self.allow_launchers and
                     candidate.item_type in (c.TYPE_BOW, c.TYPE_ARROW)):
-                continue
-            if (candidate.tag in self._upgrade_attempts or
-                    not self.inventory_policy.identified(candidate) or
-                    candidate.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID |
-                                       c.ITEM_CURSED | c.ITEM_DAMNED) or
-                    candidate.required_level > level):
-                continue
-            if candidate.item_type not in self.inventory_policy.equipment_types:
-                continue
-            slots = self.inventory_policy.equipment_slots.get(
-                candidate.item_type, ())
-            current = [equipped_by_tag[tag]
-                       for slot in slots
-                       if (tag := client.state.equipment.get(slot))
-                       in equipped_by_tag]
+                return None
+            if (candidate.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID) or
+                    candidate.required_level > level or
+                    candidate.item_type not in self.inventory_policy.equipment_types):
+                return None
+            if candidate.tag in self._upgrade_attempts:
+                return "tried"
+            if not self.inventory_policy.identified(candidate):
+                return "unidentified"
+            if candidate.flags & (c.ITEM_CURSED | c.ITEM_DAMNED):
+                return "cursed"
+            current = current_of(candidate)
             # Weapon-school concentration is more valuable than a modest
             # generic score increase. Never switch the trained weapon or
             # launcher family as an incidental inventory-maintenance action.
@@ -8485,24 +8487,101 @@ class FarmTask(BotTask):
                     any(item.required_skill_tag and
                         item.required_skill_tag != candidate.required_skill_tag
                         for item in current)):
-                continue
+                return "school-switch"
             # One scale for both: effective stats when all were examined,
             # else the name score (GearScorer.beats).
-            upgrade, worst = scorer.beats(candidate, current, len(slots))
-            if not upgrade:
+            upgrade, _ = scorer.beats(candidate, current, len(slots_of(candidate)))
+            return "" if upgrade else "not-upgrade"
+
+        def slots_of(candidate: Item) -> tuple[int, ...]:
+            return self.inventory_policy.equipment_slots.get(candidate.item_type, ())
+
+        def current_of(candidate: Item) -> list[Item]:
+            return [equipped_by_tag[tag] for slot in slots_of(candidate)
+                    if (tag := client.state.equipment.get(slot)) in equipped_by_tag]
+
+        def displaced(candidate: Item) -> Item | None:
+            """With both ring slots full, the ring to take off first: the
+            server would take off the one that comes later in inventory
+            order, which may be the better one."""
+            slots, current = slots_of(candidate), current_of(candidate)
+            if not len(current) >= len(slots) > 1:
+                return None
+            # Full slots: beats names the weakest worn ring.
+            return scorer.beats(candidate, current, len(slots))[1]
+
+        def stuck(candidate: Item) -> bool:
+            # A cursed ring she cannot take off blocks that upgrade only.
+            worst = displaced(candidate)
+            return worst is not None and bool(worst.flags & (c.ITEM_CURSED | c.ITEM_DAMNED))
+
+        ranked = sorted(client.state.inventory, key=score_item, reverse=True)
+        first = next((candidate for candidate in ranked
+                      if bound_of(candidate) == "" and not stuck(candidate)), None)
+        if first is None:
+            return False
+        routed = self._routed_gear(client, first, ranked, bound_of, scorer)
+        if routed is None:
+            # Her choice among close upgrades is still being asked
+            # (GEAR_CHOICE_WAIT): nothing is worn meanwhile.
+            return False
+        candidate, decision = routed
+        if stuck(candidate):
+            candidate = first
+        elif decision is not None:
+            # Applied: what she did (and a one-shot override used up).
+            from . import choices as model_choices
+            model_choices.broker(client).done(decision, f"equipped {candidate.name}")
+        worst = displaced(candidate)
+        if worst is not None:
+            await client.apply(worst.tag)
+        await client.apply(candidate.tag)
+        self._upgrade_attempts.add(candidate.tag)
+        self._last_action = time.monotonic()
+        return True
+
+    # How long the equip loop waits for her choice among close upgrades
+    # (choices.py): gear is never urgent, and nothing is worn meanwhile.
+    GEAR_CHOICE_WAIT = 15.0
+
+    def _routed_gear(self, client: AtrinikClient, first: Item, ranked: list[Item],
+                     bound_of: Callable[[Item], str | None], scorer: Any
+                     ) -> tuple[Item, Any] | None:
+        """The item to wear in ``first``'s slot family: her rules' pick
+        (``first``, the best-scored clear upgrade), or one the model picked
+        among the clear upgrades of the same family (choices.py), or one
+        an owner override picked, with its decision (None for her rules'
+        own pick); None while the choice waits."""
+        from . import choices as model_choices
+        from .equipment import stat_lines
+        broker = model_choices.broker(client)
+        if not broker.active and not broker.has_overrides("gear", str(first.item_type)):
+            return first, None
+        options = []
+        for item in ranked:
+            if item.item_type != first.item_type:
                 continue
-            if worst is not None and len(current) >= len(slots) > 1:
-                # Both ring slots are full. The server would take off the
-                # ring that comes later in inventory order, which may be the
-                # better one: take off the weakest first.
-                if worst.flags & (c.ITEM_CURSED | c.ITEM_DAMNED):
-                    continue
-                await client.apply(worst.tag)
-            await client.apply(candidate.tag)
-            self._upgrade_attempts.add(candidate.tag)
-            self._last_action = time.monotonic()
-            return True
-        return False
+            bound = bound_of(item)
+            if bound is None:
+                continue
+            stats = scorer.effective(item)
+            facts: dict[str, Any] = {"score": scorer.order(item),
+                                     "level": item.required_level}
+            if stats is not None:
+                facts.update((label, value) for label, value in stat_lines(stats)[:8])
+            options.append(model_choices.Option(str(item.tag), item.name, facts, bound))
+        worn = [item.name for item in client.state.inventory
+                if item.flags & c.ITEM_APPLIED and item.item_type == first.item_type]
+        situation_key = str(first.item_type)
+        request = model_choices.request(client, "gear", situation_key, options, str(first.tag))
+        if worn:
+            request = model_choices.replace(request, situation={
+                **request.situation, "wears": worn[:2]})
+        decision = broker.decide(request, wait=self.GEAR_CHOICE_WAIT)
+        if decision is None:
+            return None
+        chosen = next((item for item in ranked if str(item.tag) == decision.pick), first)
+        return chosen, (decision if chosen is not first else None)
 
     def _item_count(self, client: AtrinikClient) -> int:
         if self.item_pattern is None:
@@ -13218,6 +13297,16 @@ class JunkPolicy:
             return False
         if not InventoryPolicy().identified(item):
             return False
+        # What an examination concluded (choices.py, GearExaminer), written
+        # only where it differs from her rules: an owner's "sell" (an
+        # override) sells an item they would keep; a "keep" only spares
+        # identified junk (the sell_identified_junk branch below), never a
+        # sale named by sell_tags, tags, patterns or the operator.
+        verdict = item.extra.get("choice_verdict")
+        if not (isinstance(verdict, dict) and verdict.get("name") == item.name):
+            verdict = {}
+        if verdict.get("verdict") == "sell" and verdict.get("overridden"):
+            return True
         if item.tag in self.keep_tags or item.item_type in (c.TYPE_RING, c.TYPE_AMULET):
             return False
         # A key ring is no key and no jewellery ring: neither keep pattern
@@ -13229,7 +13318,8 @@ class JunkPolicy:
         if item.tag in self.sell_tags:
             return True
         policy = InventoryPolicy(plus_n_effect=self.plus_n_effect)
-        if self.sell_identified_junk and policy.sellable_junk(item):
+        if (self.sell_identified_junk and policy.sellable_junk(item) and
+                verdict.get("verdict") != "keep"):
             return True
         if policy.preserve(item):
             return False
@@ -14767,6 +14857,9 @@ class TaskEngine:
             observe_fight(self.client)
             # The owner's fights, behind watch_owner (owner_watch.py): the same.
             owner_watch.observe_owner(self.client)
+            # An owner override of her heal and flee lines (choices.py,
+            # Revision 3) while it lasts; her own once it ends. Never raises.
+            self._apply_owner_thresholds()
             try:
                 await self._step()
             except ConnectionError as exc:
@@ -14801,6 +14894,21 @@ class TaskEngine:
             route_shadow.step(self.client)
             await asyncio.sleep(self.sleep_seconds())
         route_shadow.close(self.client)
+
+    def _apply_owner_thresholds(self) -> None:
+        from . import choices
+        broker = choices.broker(self.client)
+        try:
+            # The policies it changed are the engine's: each gets her own
+            # lines back when the override ends, in the tree or not.
+            import collections
+            changed = self.__dict__.setdefault("_owner_thresholds",
+                                               collections.OrderedDict())
+            choices.apply_threshold_overrides(
+                choices.task_policies(self.task), broker.overrides, broker.clock(),
+                changed)
+        except Exception:
+            log.exception("owner threshold overrides not applied")
 
     # The shortest pause between steps a wake request can ask for.
     MIN_WAKE_SECONDS = 0.02

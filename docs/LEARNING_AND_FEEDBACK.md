@@ -6,7 +6,8 @@ effective stats), F5 (the draft feedback queue), F6 (GitHub filing, automatic si
 F7 (safe lock and lever trials, behind a flag that is off by default), F9's
 key-door part (key doors that print only a default lock message, owner
 request 2026-12-17), F10 (fights by
-terrain), F17 (the optional offline interpreter, off unless configured)
+terrain), F17 (the optional offline interpreter, off unless configured),
+model-made choices within safe bounds (4.15, off unless configured)
 and W1 (watching the owner, recording only, behind a flag) are
 implemented; "F1 as built", "F2 as built", "F3 as built", "F4 as built", "F5 as built",
 "F6 as built", "F7 as built", "F9 as built", "F10 as built" and "W1 as built" in section 6, and
@@ -1677,6 +1678,119 @@ owner's own square with no monster next to it is taken as ranged.
 
   They become tie-breakers next to 4.7's (F11) and inputs to the farm
   spot choice, each shadow-logged before a flag turns it on.
+
+### 4.15 Model-made choices within safe bounds
+
+Owner decisions, 2026-12-18: "Decides within safe bounds", then
+Revision 3 ("the chat should be able to control all her decisions, even
+if they violate the safe constraints"). `choices.py` (with the endpoint
+client it shares with the interpreter, `local_model.py`) is off unless
+the owner configures an endpoint, and then a small local model (the
+gateway's `medium` group, qwen3:4b, 16k context) makes some of her
+choices. **Her rules produce the allowed set; the model picks one item
+in it.** Safety never yields to the model: heal, flee, recall, food,
+never selling or dropping a worn or protected item, never fighting past
+her limits, and every existing refusal are her rules', before and after
+any choice, and no model answer outside the allowed set is taken.
+
+**The choices routed**, each with its call site, where its allowed set
+comes from, and how its latency is handled:
+
+| Kind | Call site | Allowed set | Latency |
+| --- | --- | --- | --- |
+| `examine` | `GearExaminer._routed_examine` (`equipment.py`) | the items `GearExaminer.wanted` would examine now, at most 8, worn first (her rules' pick) | waits up to 10 s; nothing is examined meanwhile, and the examiner only runs on quiet farm ticks |
+| `conclusion` | `GearExaminer._ask_conclusion`, `settle_conclusions`; read by `tasks.JunkPolicy.junk` | keep (always), sell only when `sellable_junk` already sells it (bound `protected-item` when `preserve` or `should_lock` keeps it, `not-junk` otherwise), keep as an equip candidate only for gear she could wear; nothing for a worn or unpaid item. A verdict is written only where it changes her rules: a keep of identified junk spares it from the `sell_identified_junk` branch alone, never from `sell_tags`, `tags`, patterns or an operator's sale; an override's sell sells an item she would keep | asked when the examine answer is read, settled up to 120 s later; it only matters at her next sale, so her rules hold until it lands (a prefetch) |
+| `gear` | `FarmTask._routed_gear` in `maintain_inventory` (`tasks.py`) | the clear upgrades of the slot family of her rules' best upgrade (`GearScorer.beats`, the same filters as before); `tried`, `unidentified`, `cursed`, `school-switch` and `not-upgrade` items are bound | waits up to 15 s; nothing is worn meanwhile |
+| `farm` | `routed_farm_choice` (`navigation.py`) from `FarmCircuitTask._upgrade_progression` and autoplay's `analyzer_farm_selection` | `_analyzer_farm_choice`'s equals of its pick: same objective, safe approach and spot, passing the encounter verdict, no recent failure, comparable by measure (`travel`), at most 6; none on the cure-funding farm, the encounter fallback or while depleted | never waited for: asked when the choice is made and applied while she is still on her way (before `_farm_started_at`), never mid-fight or mid-loot; once she farms a comparable circuit her rules keep it and the choice without it is asked ahead (`prefetch`); a model's pick stays hers for the same spots, and an owner's pick holds while she farms that circuit, after a one-shot is used up, until she leaves it or the override's expiry passes, whichever comes first, then her rules' choice applies; while it holds, the spot is read from the current ranking (the held copy if it dropped out) (`farm_choice_pick`) |
+| `build` | `FarmCircuitTask._routed_build` from `_choose_build` (`navigation.py`), `builds.choice_options` | on auto only: the builds she can field that the analyzer rated without a warning; within `HOLD_SECONDS` of a switch the others are bound `build-hold`; warned and unrated builds are bound; the operator's dashboard choice is never routed | she keeps the build she fields up to 30 s while asked if it is allowed, else takes her rules' pick at once |
+
+**What the model sees** (`choices.build_request`): the kind, her level,
+stats (hp, sp, Str to Pow, wc, ac, dam), fielded build and current task
+(`TaskEngine.running_context`), her rules' pick, the allowed options
+(ids, names and the stats her scorer used: score, required level,
+effective stat lines; a spot's XP, money, danger and safety; a build's
+XP and encounter safety), and the owner's active goals (`goals`, from
+`client.owner_goals`: empty until the chat guidance store feeds it). It
+answers `{"pick": id, "reason": text}` under a strict JSON schema whose
+`pick` is an enum of the allowed ids, with `"think": false`, temperature
+0 and 200 tokens; the answer is validated again (an id outside the set
+is "out-of-set", anything else "invalid").
+
+**Off the tick loop.** `ChoiceBroker.decide` is a dictionary lookup and a
+deque append under a lock. One daemon thread (`sera-choices`) sends one
+request at a time (20 s timeout) from a queue of 8 (the oldest dropped
+and asked again later), drops a question older than 2 minutes as stale,
+and backs off from 15 s, doubling, to 10 minutes on what says the
+endpoint is wrong or down (as the interpreter, `local_model.send`); in
+the back-off every new decision is her rules' at once ("endpoint-down").
+An answer is reused for the same decision (kind, key, options, rules'
+pick) for 30 minutes. A call site's wait counts from the first time that
+decision was seen: a question asked again (dropped, stale, refused, the
+endpoint back) never restarts it.
+
+**Fallback causes** (`choices.CAUSES`): `off`, `kind-off`, `pending`
+(asked, applied next time), `timeout` (the call site's wait ended),
+`invalid`, `out-of-set`, `refused`, `endpoint-down`, `dropped`, `stale`.
+
+**Owner overrides** (Revision 3, `OwnerOverride`, the `OwnerOverrides`
+protocol; `NoOverrides` until the chat PR's store supplies one through
+`client.choices.overrides`; `OverrideStore` is a small in-memory one).
+An override is explicit and scoped: a kind, a decision key or `*`, an
+expiry, optionally one-shot. A one-shot pick or lift is used up only when
+a call site applies a decision it changed (`ChoiceBroker.done`): a pick
+equal to her rules' pick, or one the call site could not apply, leaves
+it. It either picks an option id, which may be
+an option her rules exclude (a bound option: the cursed boots, a refused
+farm spot, a warned build, selling a protected item), or lifts a bound,
+which widens the set the model picks from. A `threshold` override sets
+her heal or flee line (`heal_below`, `flee_below`, clamped to 0 to 0.95)
+on the task and its children each engine step while it lasts, and her
+own lines return when it ends on every policy it changed, in the task
+tree then or not, line by line: an ended flee override restores flee
+while a live heal override keeps heal (`apply_threshold_overrides`, the
+engine's record of the policies changed). A worn item
+is still never sold (the server takes no worn item) and a locked one
+needs its lock lifted first. Overrides relax gameplay safety only, never
+ordinary-player-only, operator assist, the feedback screening or the
+credentials, none of which a choice reaches. The model never sets one:
+its answer has only `pick` and `reason`. Every overridden decision is
+recorded as such.
+
+**Records.** Each settled choice (kind, key, options with their bounds,
+her rules' pick, the model's pick and reason, the pick and its source,
+what she did, the answer's latency, the fallback cause, whether and by
+which override it was overridden) goes to a ring of 200 in memory and,
+with an endpoint, to the `choices` table of memory.sqlite3 (5,000 rows a
+character, the oldest dropped), written only by the choices thread; a
+memory that cannot be written never stops the answers. The same outcome
+of the same decision is recorded once. A kind switched off is only
+counted (`causes`), never recorded.
+
+**Configuration** (off unless set):
+
+| Flag | Environment | Default |
+| --- | --- | --- |
+| `--choices-url` | `ATRINIK_BOT_CHOICES_URL` | empty: off |
+| `--choices-enabled` | `ATRINIK_BOT_CHOICES_ENABLED` | off; on, with no URL, uses the interpreter's URL and key file |
+| `--choices-model` | `ATRINIK_BOT_CHOICES_MODEL` | `medium` |
+| `--choices-key-file` | `ATRINIK_BOT_CHOICES_KEY_FILE` | none (with `--choices-enabled`, the interpreter's) |
+| `--choices-kinds` | `ATRINIK_BOT_CHOICES_KINDS` | `all`; a comma list of `examine`, `conclusion`, `gear`, `farm`, `build` |
+
+The key file follows the interpreter's rules (an owner-only regular
+file, mode 0600 or 0400, one key, never logged, shown or stored; no
+proxy, no redirect). A bad URL, key file or kind list leaves the choices
+off with one error line.
+
+**Dashboard.** `/api/state` has `choices` in the slow poll: `active`,
+`model`, `kinds`, `queue`, `queue_limit`, `sent`, `answered`, `errors`,
+`dropped`, `last_error`, `last_error_at`, `backoff_until`, `counts` (per
+kind and source), `causes` (per kind and fallback cause), `overrides`
+(live ones) and `recent` (the 20 newest records). The Knowledge tab shows
+one line under the interpreter's. That line is the only readout for now;
+the Internals tab does not show choices yet.
+
+Interpreter hypotheses (`BotMemory.hypotheses`) are never read by a
+choice.
 
 ## 5. Concrete examples from the content
 

@@ -152,6 +152,39 @@ def parser() -> argparse.ArgumentParser:
              "key; never pass the key itself (default: no key)",
     )
     p.add_argument(
+        "--choices-url",
+        default=os.getenv("ATRINIK_BOT_CHOICES_URL", ""),
+        help="an OpenAI-compatible local model endpoint that picks among the "
+             "options her safety rules allow (gear, farm spots, builds, item "
+             "examinations); her rules' pick on no answer (default: empty, off)",
+    )
+    p.add_argument(
+        "--choices-enabled", action="store_true",
+        default=os.getenv("ATRINIK_BOT_CHOICES_ENABLED", "").strip().casefold()
+        in ("1", "true", "yes", "on"),
+        help="turn model-made choices on with the interpreter's endpoint and key "
+             "file when --choices-url is empty (default: off)",
+    )
+    p.add_argument(
+        "--choices-model",
+        default=os.getenv("ATRINIK_BOT_CHOICES_MODEL", "") or "medium",
+        help="the model the choices endpoint is asked for (default: %(default)s)",
+    )
+    p.add_argument(
+        "--choices-key-file", type=Path,
+        default=(Path(os.environ["ATRINIK_BOT_CHOICES_KEY_FILE"])
+                 if os.getenv("ATRINIK_BOT_CHOICES_KEY_FILE") else None),
+        help="owner-only (0600) file holding the choices endpoint's bearer key; "
+             "never pass the key itself (default: none, or the interpreter's "
+             "with --choices-enabled)",
+    )
+    p.add_argument(
+        "--choices-kinds",
+        default=os.getenv("ATRINIK_BOT_CHOICES_KINDS", "") or "all",
+        help="the choices the model may make, a comma list of examine, "
+             "conclusion, gear, farm and build (default: %(default)s)",
+    )
+    p.add_argument(
         "--food-obsolete", choices=hunger.SETTINGS,
         default=hunger.parse_setting(os.getenv("ATRINIK_BOT_FOOD_OBSOLETE", "")),
         help="whether food never drains on the server: on (the default, "
@@ -786,6 +819,47 @@ def start_interpreter(client: Any, args: argparse.Namespace) -> None:
     logging.getLogger(__name__).info("interpreter on: %s", client.interpreter.tag)
 
 
+def choices_endpoint(args: argparse.Namespace) -> tuple[str, Path | None]:
+    """The choices endpoint and key file: its own, else with
+    --choices-enabled the interpreter's; ("", None) when off."""
+    url = str(getattr(args, "choices_url", "") or "").strip()
+    key_file = getattr(args, "choices_key_file", None)
+    if not url and getattr(args, "choices_enabled", False):
+        url = str(getattr(args, "interpreter_url", "") or "").strip()
+        key_file = key_file or getattr(args, "interpreter_key_file", None)
+    return url, (key_file if url else None)
+
+
+def start_choices(client: Any, args: argparse.Namespace, engine: Any = None) -> None:
+    """Start model-made choices (choices.py) when the owner configured an
+    endpoint; otherwise the client keeps the off broker (her rules' picks).
+    A bad URL, key file or kind list leaves them off with an error, and the
+    game goes on."""
+    from . import choices
+
+    if engine is not None:
+        # Her current task, for the model: read on the loop, no I/O.
+        client.choice_goal = lambda: engine.running_context()
+    url, key_file = choices_endpoint(args)
+    if not url:
+        return
+    try:
+        kinds = choices.parse_kinds(str(getattr(args, "choices_kinds", "") or ""))
+        overrides = client.choices.overrides
+        client.choices = choices.build(
+            url, model=str(getattr(args, "choices_model", "") or choices.DEFAULT_MODEL),
+            key_file=key_file, kinds=kinds, store=client._memory_store,
+            character=lambda: getattr(client, "_memory_character", "") or "")
+        client.choices.overrides = overrides
+    except (choices.ChoiceConfigError, ValueError) as error:
+        logging.getLogger(__name__).error("model choices off: %s", error)
+        return
+    client.choices.start()
+    logging.getLogger(__name__).info("model choices on: %s (%s)", client.choices.model,
+                                     ", ".join(kind for kind, on in client.choices.kinds.items()
+                                               if on))
+
+
 async def main_async(args: argparse.Namespace) -> None:
     from .autoplay import AutoplayTask, IdleSurvival
     from .catalog_quest_tasks import (AllFormalQuestsTask, CatalogQuestTask,
@@ -927,6 +1001,7 @@ async def main_async(args: argparse.Namespace) -> None:
                 logging.getLogger(__name__).error(
                     "operator assist unavailable: %s", error)
         start_interpreter(client, args)
+        start_choices(client, args, engine)
         from .controls import controls_socket_path
 
         web_server = WebControlServer(
@@ -986,6 +1061,8 @@ async def main_async(args: argparse.Namespace) -> None:
         watching.cancel()
         if hasattr(getattr(client, "interpreter", None), "stop"):
             client.interpreter.stop()
+        if hasattr(getattr(client, "choices", None), "stop"):
+            client.choices.stop()
         if client.farm_analyzer is not None:
             await client.farm_analyzer.close()
         if web_server is not None:
