@@ -48,6 +48,15 @@ TILE_FACT_SECONDS = 7 * 24 * 3600.0
 # The longest a tile-fact decision waits to save the decision ledger.
 TILE_DECISION_SAVE_SECONDS = 0.25
 
+# Facts the optional interpreter (interpreter.py, 4.3.3) proposed: their
+# parser is "llm/<model>/<prompt version>" and their confidence at most
+# HYPOTHESIS_CONFIDENCE. They are hypotheses only: BotMemory.facts leaves
+# them out unless asked (include_hypotheses), BotMemory.hypotheses reads
+# them, and nothing that opens a route, files feedback, fights or judges a
+# hint's clarity reads them.
+HYPOTHESIS_PREFIX = "llm/"
+HYPOTHESIS_CONFIDENCE = 0.5
+
 # Characters kept of a fact's value and of the sentence it came from.
 VALUE_LIMIT = 120
 DETAIL_LIMIT = 300
@@ -187,12 +196,23 @@ class Fact:
 
     def row(self, *, at: float, observation_id: int | None = None, inputs: str = "",
             expires_at: float | None = None) -> dict[str, Any]:
+        hypothesis = is_hypothesis(self)
+        ceiling = HYPOTHESIS_CONFIDENCE if hypothesis else 1.0
         return {"kind": self.kind, "subject": self.subject[:VALUE_LIMIT * 2],
                 "value": self.value[:VALUE_LIMIT],
-                "confidence": max(0.0, min(1.0, float(self.confidence))),
-                "status": self.status, "parser": self.parser,
+                "confidence": max(0.0, min(ceiling, float(self.confidence))),
+                # A hypothesis is never confirmed by the text that proposed it.
+                "status": "candidate" if hypothesis else self.status,
+                "parser": self.parser,
                 "detail": self.detail[:DETAIL_LIMIT], "observation_id": observation_id,
                 "inputs": inputs, "expires_at": expires_at, "at": float(at)}
+
+
+def is_hypothesis(fact: "Fact | dict[str, Any]") -> bool:
+    """Whether a fact (a ``Fact`` or a stored row) came from the
+    interpreter: a hypothesis, never evidence (HYPOTHESIS_PREFIX)."""
+    parser = fact.parser if isinstance(fact, Fact) else (fact or {}).get("parser")
+    return str(parser or "").startswith(HYPOTHESIS_PREFIX)
 
 
 def tile_subject(map_path: str, x: int, y: int) -> str:
