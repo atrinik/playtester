@@ -31913,6 +31913,83 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual((hunt.status, hunt.error),
                          (TaskStatus.FAILED, "the fight ended without the key"))
 
+    def test_a_key_hunt_walk_without_a_pack_free_route_retries_with_care(self):
+        # Live, every way to Vlassa's map crossed the pack on world_5_65,
+        # and both hunts failed on their first plan; her farm walks there
+        # took the careful-clear retry (_retry_unavoidable_return_route).
+        from . import navigation
+
+        def no_safe_route(nav, calls):
+            async def tick(client):
+                calls.append(nav.allow_ranged_hazard_fallback)
+                if nav.allow_ranged_hazard_fallback:
+                    nav.status = TaskStatus.COMPLETE
+                else:
+                    nav.fail(f"no component route from /a (1, 1) to "
+                             f"{nav.destination} []; excluded edges: []")
+            return tick
+
+        for label, level, error in (
+                ("retried", 60, None),
+                ("below level 18", 17, "no component route"),
+                ("another failure", 60, "movement stalled")):
+            client, circuit, carrier, verdict = self.hunt_circuit()
+            client.state.stats["level"] = level
+            circuit._combat_progression_level = lambda client: level
+            with patch.object(navigation, "key_hunt_verdict", verdict):
+                asyncio.run(circuit.tick(client))
+            hunt = circuit._key_hunt
+            self.assertIsNotNone(hunt, label)
+            nav, calls = hunt.navigation, []
+            nav.status, nav.allow_ranged_hazard_fallback = TaskStatus.READY, False
+            if error == "movement stalled":
+                async def stalled(client, nav=nav):
+                    calls.append(nav.allow_ranged_hazard_fallback)
+                    nav.fail("movement stalled")
+                nav.tick = stalled
+            else:
+                nav.tick = no_safe_route(nav, calls)
+            asyncio.run(circuit.tick(client))
+            if error is None:
+                # The hunt goes on, its walk planned again with the clear.
+                self.assertIs(circuit._key_hunt, hunt, label)
+                self.assertEqual(hunt.status, TaskStatus.RUNNING, label)
+                self.assertTrue(nav.allow_ranged_hazard_fallback, label)
+                self.assertIn("key-hunt-threat-fallback", self.actions(client))
+                self.assertNotIn("key-hunt-failed", self.actions(client))
+                asyncio.run(circuit.tick(client))
+                self.assertEqual(calls, [False, True], label)
+                # Only once: a careful walk that fails too ends the hunt.
+                nav.status, calls[:] = TaskStatus.READY, []
+                async def still_none(client, nav=nav):
+                    calls.append(nav.allow_ranged_hazard_fallback)
+                    nav.fail("no component route from /a (1, 1) to /b []")
+                nav.tick = still_none
+                asyncio.run(circuit.tick(client))
+                self.assertEqual(calls, [True], label)
+            self.assertIsNone(circuit._key_hunt, label)
+            self.assertIn("key-hunt-failed", self.actions(client), label)
+            self.assertEqual(self.actions(client).count("key-hunt-threat-fallback"),
+                             1 if error is None else 0, label)
+
+        # A hunt that failed otherwise is never revived, even while its
+        # walk, failed under fire, still reads "no component route".
+        client, circuit, carrier, verdict = self.hunt_circuit()
+        circuit._combat_progression_level = lambda client: 60
+        with patch.object(navigation, "key_hunt_verdict", verdict):
+            asyncio.run(circuit.tick(client))
+        hunt = circuit._key_hunt
+        nav = hunt.navigation
+        nav.status, nav.allow_ranged_hazard_fallback = TaskStatus.READY, False
+        nav.fail(f"no component route from /a (1, 1) to {nav.destination} []")
+        client.decision_history.append({"time": time.time() + 1, "action": "death",
+                                        "map": carrier.map_path})
+        asyncio.run(circuit.tick(client))
+        self.assertIsNone(circuit._key_hunt)
+        self.assertEqual(hunt.error, "she died on the hunt")
+        self.assertFalse(nav.allow_ranged_hazard_fallback)
+        self.assertNotIn("key-hunt-threat-fallback", self.actions(client))
+
     def test_a_key_hunt_at_its_cap_finishes_a_fight_first(self):
         from .navigation import KeyHuntTask
 
