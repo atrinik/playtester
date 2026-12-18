@@ -2,13 +2,14 @@
 
 Status: design proposal. Phases F1 (the observation ledger), F2 (fact
 parsers and tile facts), F3 (effective item stats), F4 (scoring gear by
-effective stats), F5 (the draft feedback queue), F6 (GitHub filing, automatic since 2026-12-11), F9's
+effective stats), F5 (the draft feedback queue), F6 (GitHub filing, automatic since 2026-12-11),
+F7 (safe lock and lever trials, behind a flag that is off by default), F9's
 key-door part (key doors that print only a default lock message, owner
 request 2026-12-17), F10 (fights by
 terrain), F17 (the optional offline interpreter, off unless configured)
 and W1 (watching the owner, recording only, behind a flag) are
 implemented; "F1 as built", "F2 as built", "F3 as built", "F4 as built", "F5 as built",
-"F6 as built", "F9 as built", "F10 as built" and "W1 as built" in section 6, and
+"F6 as built", "F7 as built", "F9 as built", "F10 as built" and "W1 as built" in section 6, and
 "F17 as built" in 4.3.3, record where they differ from this text. Nothing else here is
 implemented, and nothing here changes behaviour until the phased pull
 requests at the end land.
@@ -2645,6 +2646,85 @@ appliable object is applied only when its examine text or a hint states
 that its only effect is opening or closing a gate or door, or showing
 text, and an unread world book is never read for a hint; the
 owner turns the flag on after a supervised session.
+
+*F7 as built* (`lock_trials.py`, `WorldGraph.trial_sites`, the `locks` and
+`interactions` tables in `memory.py`, `TaskEngine._tick_lock_trial`, the
+flag `try_locks`: `--try-locks` or `ATRINIK_BOT_TRY_LOCKS=1`, off by
+default). Where the code differs from 4.4:
+
+- **Offers.** `NavigateTask` (except essential or critical trips and
+  while it plans) and `FarmTask` (while nothing is on her) offer the
+  objects within 3 squares on each new square. Each is decided at once.
+  With the flag off, each decision is a `lock-trial-shadow` action (once a
+  subject and verdict a UTC day) saying what she would try and why she
+  would or would not, and nothing is sent. With it on, the first allowed
+  one becomes a `LockTrialTask`, which the engine ticks instead of the
+  trip or farm until it ends; a Stop or a new task drops it. The trip's
+  own timers keep running meanwhile, so the supervised session should
+  watch for a stall right after a trial.
+- **Candidates.** Doors with a lock id (`slaying`), handles, signs that
+  are not magic mouths, and other root objects with a connection or an
+  event script, of a type that is not a receiver or a walk-on or drop
+  trigger (`lock_trials.NOT_APPLIED`). Magic mouths and checkers are never
+  candidates. In the content: 152 doors, 52 levers, 239 signs and 25 other
+  objects (all of them scripted, so all refused).
+- **Resolution.** A lever's targets are every root object on its map with
+  the same `connected` value. A lever is refused, and marked `forbidden`,
+  when any target is not a gate, door, plain sign or handle, or carries an
+  event script; when it has a script itself, is one-shot (`exp -1`), or
+  has `path_repelled` set (its connection reaches tiled maps, which the
+  map-local resolution cannot see). All reasons are listed, targets
+  first: the Altar of Loki is refused for its spawn points. A map whose
+  difficulty, or a hostile monster on it, is above her level refuses
+  levers and other objects without marking them, since that changes as she
+  levels. Doors and signs are not refused for level: the danger
+  precondition covers them, and towns' high-level guards are peaceful.
+- **Preconditions.** All of 4.4.3. Danger is the learned danger
+  (`route_costs.learned_model`) of her map, and of her cell and the
+  object's cell, against `PROBE_MAX_DANGER_SECONDS`; unknown danger
+  refuses. A hostile is "near" within 4 squares of her or of the object,
+  or 6 for a ranged kind (`tasks._lone_target`'s radii), unless it is
+  authored peaceful on that map. The recall source must be ready now
+  (`FarmTask.emergency_recall_candidates`). Player housing is any map
+  whose path or region names an apartment or house, her own included.
+  Every precondition is checked again right before the bump or pull.
+- **The shared budget** (`ProbeBudget`, her memory's `probe_budget`
+  state): 3 a UTC day across trials and, once P10 lands, ROUTING's probes,
+  once a subject a day, and stopped for the day by a spawn, damage, a trap
+  or a map change. Signs count too. A door's refusal does not stop it.
+- **Traps.** Before the first trial of a door or lever she fires Find
+  Traps when she has the skill. Only "You can't detect any trap here."
+  lets the trial go on; trap signs or no answer mark the object `trapped`
+  and she leaves it. She never uses Remove Traps: she cannot know the
+  trap's level.
+- **Other objects.** She examines the object and reads the stored texts
+  of the plain signs within 8 squares and of the books she has read. It
+  is applied only when one of them says it opens or closes a gate or door,
+  or shows text, and none names any other effect (summoning, traps,
+  teleports, fire, guards and the like: `states_only_safe_effect`). She
+  never applies or examines a book on the ground for it.
+- **Watching and restoring.** For 10 s after a pull she watches for a new
+  hostile within 8 squares, any HP loss and a map change. A spawn or
+  damage ends the trial at once: the lever is `forbidden`, the day's trials
+  stop, `lock-trial-retreat` is recorded, and the trip or farm that
+  offered it takes over with its own retreat and recall. Tiles changed are
+  read only on the lever's connected squares in view. A changed tile
+  makes the lever `toggled` and a candidate `lever-opens` fact. A lever
+  with `exp 0` is pulled again (`restore`); one she cannot restore is
+  recorded as `lock-trial-unrestored`.
+- **Facts only order candidates** (`rank_candidates(sites, facts, *,
+  origin=None)`): a deterministic fact about the site weighs its
+  confidence (twice when confirmed), an LLM fact (`parser` "llm/...")
+  at most 0.2 of a confidence capped at 0.5, and all of a site's LLM
+  facts together at most 0.1, then the nearest first. No fact enters the
+  resolution, the preconditions or the other-object rule, and
+  `lock_clarity.generic` ignores LLM facts, so an LLM fact never counts as
+  a clear hint. F7 writes no `route_requirements` row (F8) and drafts no
+  feedback.
+- **Not built:** the dashboard's Knowledge tab and the `locks_known`
+  gauge, `suspected-unopenable` (it needs the candidate keys she held on
+  three days), and `hint_observation_id` (the hint's text is stored in a
+  `hint` column instead).
 
 **F8. `feat(navigation)`: learned unlocks into routing.** Trial outcomes
 write `route_requirements` rows for `lock:` subjects, `UnlockState` gains

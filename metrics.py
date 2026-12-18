@@ -358,6 +358,17 @@ class BotMetrics:
             "feature", "outcome")
         self.fight_features = LabelLimit(8)
         self.fight_outcomes = LabelLimit(8)
+        # Lock, lever and sign trials (lock_trials.py, 4.12): steps tried by
+        # kind and outcome, and refusals by 4.4.1 reason.
+        self.lock_trials = counter(
+            "lock_trials_total", "Doors, levers and signs tried, by kind and outcome.",
+            "kind", "outcome")
+        self.lock_trials_refused = counter(
+            "lock_trials_refused_total", "Trials refused by content resolution, by reason.",
+            "reason")
+        self.lock_trial_kinds = LabelLimit(8)
+        self.lock_trial_outcomes = LabelLimit(16)
+        self.lock_refusal_reasons = LabelLimit(16)
         # Her route events (route_events.py), by signal: a code-defined set.
         self.route_events = counter(
             "route_events_total", "Route events recorded in transit, by signal.", "signal")
@@ -570,6 +581,15 @@ class BotMetrics:
     @_never_raises
     def fact(self, kind: str, status: str) -> None:
         self.facts.inc((*self.base(), self.fact_kinds(kind), self.fact_statuses(status)))
+
+    @_never_raises
+    def lock_trial(self, kind: str, outcome: str) -> None:
+        self.lock_trials.inc((*self.base(), self.lock_trial_kinds(kind),
+                              self.lock_trial_outcomes(outcome)))
+
+    @_never_raises
+    def lock_trial_refused(self, reason: str) -> None:
+        self.lock_trials_refused.inc((*self.base(), self.lock_refusal_reasons(reason)))
 
     @_never_raises
     def fight_position(self, feature: str, outcome: str) -> None:

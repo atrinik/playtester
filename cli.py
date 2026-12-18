@@ -108,6 +108,13 @@ def parser() -> argparse.ArgumentParser:
              "share more than the best one (default 0.15; 0 turns it off)",
     )
     p.add_argument(
+        "--try-locks", action="store_true",
+        default=os.getenv("ATRINIK_BOT_TRY_LOCKS", "").strip().casefold()
+        in ("1", "true", "yes", "on"),
+        help="try doors, levers and signs she passes, within the trial safety "
+             "rules (default: off; she logs lock-trial-shadow decisions only)",
+    )
+    p.add_argument(
         "--watch-owner", action="store_true",
         default=os.getenv("ATRINIK_BOT_WATCH_OWNER", "").strip().casefold()
         in ("1", "true", "yes", "on"),
@@ -788,6 +795,7 @@ async def main_async(args: argparse.Namespace) -> None:
         route_variety_tolerance=args.route_variety_tolerance,
         operator_character=args.operator_character.strip(),
         watch_owner=args.watch_owner,
+        try_locks=args.try_locks,
         food_obsolete=args.food_obsolete,
         register=args.register, create_character=args.create_character,
         character_archetype=args.archetype,

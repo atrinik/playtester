@@ -40,6 +40,7 @@ except ModuleNotFoundError:
 
 from . import constants as c
 from . import dialogue_edges
+from . import lock_trials
 from . import requirements as req
 from . import route_blocks
 from . import route_costs
@@ -711,6 +712,8 @@ class WorldGraph:
         # message the server prints (door.c) when her key does not match.
         self.loose_keys: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
         self.key_doors: dict[tuple[str, int, int], str] = {}
+        # map path -> the objects she could try there (lock_trials.collect_sites).
+        self.trial_sites: dict[str, list[lock_trials.TrialSite]] = {}
         # Monsters that carry a key to a lock that gates a tile, by lock id
         # (_monster_key_carriers): what a key hunt (key_hunt_verdict) kills.
         self.key_carriers: dict[str, list[KeyCarrier]] = {}
@@ -882,6 +885,11 @@ class WorldGraph:
             self._add_coordinate_tiles(node)
             objects = list(flatten(parsed["objects"]))
             parent_of = {id(child): holder for child, holder in objects}
+            # Doors, levers, signs and other objects she could try, resolved
+            # from this map's content (lock_trials.py, 4.4.1).
+            sites = lock_trials.collect_sites(source, node, objects, archetypes, one)
+            if sites:
+                self.trial_sites[source] = sites
             for lock_id, carrier in _monster_key_carriers(
                     source, parsed["objects"], archetypes):
                 self.key_carriers.setdefault(lock_id, []).append(carrier)
@@ -5708,6 +5716,10 @@ class NavigateTask(BotTask):
         if self.status != TaskStatus.RUNNING or client.state.phase != "playing":
             return
         self._record_progress(client)
+        if not self._urgent() and not self._planning:
+            # The objects she passes (lock_trials.py): a shadow decision, or
+            # with try_locks a trial the engine runs before her next step.
+            lock_trials.offer(client, "navigation")
         if self._planning:
             # Her route is being planned on the worker: she stands still
             # (her trip's defence goes on) until it is done.
