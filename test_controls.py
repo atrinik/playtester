@@ -272,6 +272,12 @@ class ControlsRegistryTests(unittest.TestCase):
                 controls.LoopbackDashboard(timeout=timeout)
         with self.assertRaisesRegex(controls.ToolError, "controls socket"):
             asyncio.run(dashboard("GET", "/api/state"))
+        # Only a socket its own user owns: a planted file is refused.
+        with tempfile.TemporaryDirectory() as directory:
+            planted = Path(directory) / "controls.sock"
+            planted.write_text("")
+            with self.assertRaisesRegex(controls.ToolError, "service user"):
+                asyncio.run(controls.LoopbackDashboard(socket_path=planted)("GET", "/api/state"))
         # Neither module imports the operator assist, its key, or the filer.
         for module in ("controls", "mcp_server"):
             source = (ROOT / f"{module}.py").read_text()
