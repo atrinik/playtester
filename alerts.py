@@ -12,7 +12,9 @@ alerts on every live poll.
 
 from __future__ import annotations
 
+import re
 import time
+from pathlib import Path
 from typing import Any, Iterable
 
 from .hunger import food_obsolete
@@ -37,6 +39,48 @@ ENGINE_ERROR_CRITICAL_SECONDS = 10 * 60.0
 # safety or the connection) stays alerted this long.
 LOOP_STALL_ACTION = "event-loop-stall"
 LOOP_STALL_ALERT_SECONDS = 15 * 60.0
+# The alert groups the window's stalls by a short source label
+# (stall_source) in at most this many parts, the last perhaps "other".
+LOOP_STALL_GROUPS = 3
+# What held the loop, by the innermost STALL_SOURCE_FRAMES project frames
+# of a stall's "blocked in" stack (LoopWatchdog): the first rule, in this
+# order, that one of them matches. (file, function prefix or "", label).
+STALL_SOURCE_FRAMES = 3
+STALL_SOURCES = (
+    ("client.py", "_lore", "lore books"),
+    ("client.py", "lore_", "lore books"),
+    ("pathfinding.py", "", "route checks"),
+    ("navigation.py", "local_path", "route checks"),
+    ("navigation.py", "_transition", "route checks"),
+    ("navigation.py", "_expand_component_states", "route checks"),
+    ("navigation.py", "_component_states", "route checks"),
+    ("memory.py", "route_", "route memory"),
+    ("route_costs.py", "", "route memory"),
+    ("route_events.py", "", "route memory"),
+    ("route_shadow.py", "", "route memory"),
+    ("equipment.py", "", "equipment"),
+    ("tasks.py", "equipment", "equipment"),
+    ("model.py", "inventory", "inventory"),
+    ("unlocks.py", "carried_objects", "inventory"),
+    ("client.py", "_handle_map", "map updates"),
+    ("web_server.py", "", "dashboard"),
+)
+_STALL_LAG = re.compile(r"^(\d+(?:\.\d+)?)s late")
+# The stack is the record's last cause (LoopWatchdog.observe); a record cut
+# at its DETAIL_LIMIT has no samples suffix and perhaps half a last frame.
+_STALL_STACK = re.compile(r"; blocked in (.+?)( \(\d+/\d+ samples\))?$")
+_STALL_FRAME = re.compile(r"^(\S+?):\d+ (\S+)$")
+# Her own modules: a stack's other frames (the standard library's, a
+# lambda's "<string>") are what her code called, not who called it.
+_PROJECT_FILES = frozenset(path.name for path in Path(__file__).parent.glob("*.py")
+                           if path.name != "__init__.py")
+# Only file names are sampled, and asyncio's tasks.py shares hers: a
+# fallback label skips the event loop's own frames, by file and function
+# (her own _run or _step, in other files, are kept).
+_LOOP_FRAMES = frozenset((
+    ("tasks.py", "__step"), ("tasks.py", "__wakeup"), ("tasks.py", "__step_run_and_handle_result"),
+    ("base_events.py", "_run_once"), ("base_events.py", "run_forever"),
+    ("base_events.py", "run_until_complete"), ("events.py", "_run")))
 
 
 
@@ -105,18 +149,68 @@ def idle_food_failure(decisions: Iterable[dict], now: float) -> dict | None:
     return latest
 
 
-def loop_stall(decisions: Iterable[dict], now: float) -> tuple[dict | None, int]:
-    """The latest event-loop stall within LOOP_STALL_ALERT_SECONDS (or
-    None), and how many there were in that window."""
-    latest, count = None, 0
+def stall_source(detail: str) -> str:
+    """A short label for what held the loop in one event-loop-stall
+    record: the STALL_SOURCES label of its innermost project frames, else
+    the innermost project frame as "file:function" (any frame without
+    one; the event loop's own frames, _LOOP_FRAMES, only when no other
+    frame is left), else "gc" for a stall with only collection time,
+    else "unsampled"."""
+    detail = str(detail or "")
+    stack = _STALL_STACK.search(detail)
+    parts = [part.strip() for part in stack.group(1).split(" < ")] if stack else []
+    if stack and not stack.group(2):
+        parts = parts[:-1]   # cut at the record's limit: perhaps half a name
+    frames = []
+    for part in parts:
+        match = _STALL_FRAME.match(part)
+        if match is not None:
+            frames.append((match.group(1), match.group(2)))
+    own = [frame for frame in frames if frame[0] in _PROJECT_FILES]
+    for file, prefix, label in STALL_SOURCES:
+        if any(name == file and function.startswith(prefix)
+               for name, function in own[:STALL_SOURCE_FRAMES]):
+            return label
+    def named(found):
+        return [frame for frame in found if frame not in _LOOP_FRAMES]
+
+    fallback = named(own) or own or named(frames) or frames
+    if fallback:
+        return "{}:{}".format(*fallback[0])
+    return "gc" if "; gc " in detail else "unsampled"
+
+
+def loop_stall_text(decisions: Iterable[dict], now: float) -> tuple[str, str] | None:
+    """The loop-stall alert's text and detail, or None without a stall in
+    LOOP_STALL_ALERT_SECONDS: the window's stalls grouped by stall_source,
+    largest first, the last stall's lag; the detail is the last stall's
+    whole record."""
+    latest, groups = None, {}
     for record in decisions:
         if (isinstance(record, dict) and record.get("action") == LOOP_STALL_ACTION and
                 now - float(record.get("time", 0.0) or 0.0) < LOOP_STALL_ALERT_SECONDS):
-            count += max(1, int(record.get("count", 1) or 1))
+            label = stall_source(record.get("detail", ""))
+            groups[label] = groups.get(label, 0) + max(1, int(record.get("count", 1) or 1))
             if (latest is None or float(record.get("time", 0.0) or 0.0) >=
                     float(latest.get("time", 0.0) or 0.0)):
                 latest = record
-    return latest, count
+    if latest is None:
+        return None
+    detail = str(latest.get("detail", ""))
+    lag = _STALL_LAG.match(detail)
+    last = f"last {lag.group(1)} s late" if lag else "last just now"
+    ranked = sorted(groups.items(), key=lambda item: (-item[1], item[0]))
+    total = sum(groups.values())
+    if total == 1:
+        return f"Event loop stalled: {ranked[0][0]} ({last})", detail
+    # At most LOOP_STALL_GROUPS parts, "other" being the last of them.
+    shown = (ranked if len(ranked) <= LOOP_STALL_GROUPS
+             else ranked[:LOOP_STALL_GROUPS - 1])
+    parts = [f"{count} {label}" for label, count in shown]
+    rest = total - sum(count for _, count in shown)
+    if rest:
+        parts.append(f"{rest} other")
+    return f"Event loop stalls: {', '.join(parts)} ({last})", detail
 
 
 def active(state: Any, decisions: Iterable[dict], watch: ProgressWatch, *,
@@ -175,12 +269,11 @@ def active(state: Any, decisions: Iterable[dict], watch: ProgressWatch, *,
         alerts.append({"id": "idle-food", "level": "critical",
                        "text": "Idle and cannot reach food: "
                                f"{failure.get('detail', '')}"})
-    stall, stalls = loop_stall(decisions, now)
+    stall = loop_stall_text(decisions, now)
     if stall is not None:
+        # The top bar shows the grouped text; the last stack is its detail.
         alerts.append({"id": "loop-stall", "level": "warn",
-                       "text": "Event loop stalled" +
-                               (f" {stalls} times in 15 min, last" if stalls > 1 else "") +
-                               f": {stall.get('detail', '')}"})
+                       "text": stall[0], "detail": stall[1]})
     if autoplay_started_at is not None and getattr(state, "phase", "") == "playing":
         # Inactivity before this autoplay run started is not being stuck.
         since = max(watch.exp_changed_at, watch.moved_at, autoplay_started_at)
