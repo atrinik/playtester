@@ -25,11 +25,13 @@ header (interpreter.py's transport: no proxy, no redirect).
   expired id is refused) and runs the stored payload through
   ``controls.run``. The outcome is added to the conversation.
 - Guidance tools (guidance.py) apply without Confirm: hints, goals and
-  told facts, and their removal. Every content word of what the model
-  asks for (a goal's text, a hint's map and note, a fact's text, subject
-  and map, the item it removes) must be in the owner's message of this
-  turn (``uncovered``): the model may reword the owner, never bring in
-  words from game text.
+  told facts, and their removal. Every field of what the model asks for
+  must come from the owner's message of this turn (``owner_problems``):
+  the content words of a goal's text, a hint's note, a fact's text and
+  subject, kept negations, the map, tile and hour numbers, a goal's
+  objective, the item a removal ends. The model may reword the owner,
+  never bring in words from game text; text the owner pastes counts as
+  the owner's.
 - ``file_feedback`` files the owner's message itself, screened, like her
   own reports and at once (owner decision, "File like her own"): the model
   gives only the kind, the repo and a title made of the message's words.
@@ -110,6 +112,8 @@ FEEDBACK_PER_TURN = 1
 FEEDBACK_PER_DAY = 5
 # A report needs some substance: content words in the owner's message.
 FEEDBACK_MIN_WORDS = 3
+# Goals and told facts too: "Sera" alone is no goal.
+GUIDANCE_MIN_WORDS = 3
 DATA_CHARS = 8_000
 ERROR_LIMIT = 160
 _THINK = re.compile(r"<think>.*?(?:</think>|\Z)", re.S | re.I)
@@ -205,8 +209,8 @@ def screen_for(server: Any, *, persona: bool = False) -> controls.Screen:
 # The words a request may add to the owner's: function words, and the
 # words of the tools themselves. Never a noun of the game.
 STOP_WORDS = frozenset("""
-the and for but not you your yours she her hers him his they them their our
-ours its this that these those with without from into onto over under about
+the and for but you your yours she her hers him his they them their our
+ours its this that these those with from into onto over under about
 above below after before then than there here when where while what which who
 whom whose why how all any some each every more most less few many much very
 just also only too again once can could should would will shall may might must
@@ -236,10 +240,98 @@ def uncovered(message: str, *texts: Any) -> list[str]:
     return missing
 
 
-def not_the_owners(missing: list[str]) -> Refused:
-    return Refused("refused: " + ", ".join(repr(word) for word in missing[:6]) +
-                   " not in the owner's message. Guidance and feedback use only the "
-                   "owner's own words from this message, never words from game text")
+# A negation the owner's words carry must stay, and none may be added.
+_NEGATION = re.compile(r"\b(?:not|no|never|nor|without|cannot|dont)\b|n't\b")
+_CLAUSE = re.compile(r"[.;:!?,\n]+|\bbut\b|\band\b")
+_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+# How the owner names a farming objective (farm_analyzer.OBJECTIVES).
+OBJECTIVE_WORDS = {
+    "xp": {"xp", "exp", "experience", "level", "levels", "leveling", "levelling"},
+    "money": {"money", "gold", "coin", "coins", "cash"},
+    "loot": {"loot", "drops", "items"},
+    "balanced": {"balanced", "balance", "mix", "mixed"},
+    "safety": {"safety", "safe", "safely", "careful", "carefully"},
+}
+
+
+def _folded(text: Any) -> str:
+    folded = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    return folded.replace("\u2019", "'").replace("\u2018", "'")
+
+
+def negated(text: Any) -> bool:
+    return _NEGATION.search(_folded(text)) is not None
+
+
+def owner_problems(message: str, texts: tuple[Any, ...] = (), *, place: Any = None,
+                   numbers: tuple[Any, ...] = (), objective: str = "",
+                   min_words: int = 0, negation: bool = True) -> list[str]:
+    """Why a request is not made of the owner's ``message``: empty when it
+    is. ``texts`` are the request's free text (each content word must be
+    the owner's, and a negation is kept as the owner said it: a text
+    whose words come from a negated clause must be negated, and a text
+    may not negate what the owner did not); ``place`` is ``(path, name)``
+    of an authored map, named in the message by its name or its path (or,
+    with no content word in either, its exact path) and never in a
+    negated clause; ``numbers`` (tile x and y, hours) must each appear in
+    the message; ``objective`` must be named (``OBJECTIVE_WORDS``);
+    ``min_words`` is the fewest content words ``texts`` need."""
+    problems: list[str] = []
+    missing = uncovered(message, *texts)
+    clauses = [clause for clause in _CLAUSE.split(_folded(message)) if clause.strip()]
+    if place is not None:
+        path, name = (str(value or "") for value in place)
+        named = [value for value in (name, path) if content_words(value)]
+        if not named:
+            if path.casefold() not in _folded(message):
+                problems.append(f"the map {path} is not named in the owner's message")
+        else:
+            fits = [uncovered(message, value) for value in named]
+            if all(fits):
+                missing += [word for word in min(fits, key=len) if word not in missing]
+            else:
+                words = set(content_words(named[[bool(fit) for fit in fits].index(False)]))
+                if any(words <= set(_WORD.findall(clause)) and negated(clause)
+                       for clause in clauses):
+                    problems.append("the owner's message says not to go there")
+    if missing:
+        problems.append(", ".join(repr(word) for word in missing[:6]) +
+                        " not in the owner's message")
+    if min_words and len(set(word for text in texts for word in content_words(text))) \
+            < min_words:
+        problems.append(f"it needs at least {min_words} of the owner's content words")
+    if negation:
+        for text in texts:
+            words = set(content_words(text))
+            if not words:
+                continue
+            from_negated = any(negated(clause) and words & set(_WORD.findall(clause))
+                               for clause in clauses)
+            if negated(text) and not negated(message):
+                problems.append("it adds a negation the owner's message does not have")
+            elif from_negated and not negated(text):
+                problems.append("it drops the owner's negation")
+    said = {float(value) for value in _NUMBER.findall(_folded(message))}
+    for value in numbers:
+        if value is not None and float(value) not in said:
+            problems.append(f"the number {value:g} is not in the owner's message")
+    if objective:
+        tokens = set(re.findall(r"[^\W\d_]+", _folded(message)))
+        if not tokens & OBJECTIVE_WORDS.get(objective, {objective}):
+            problems.append(f"the owner's message does not ask for {objective}")
+    return problems
+
+
+def said_hours(args: dict[str, Any], default: float) -> float | None:
+    """A request's ``hours`` the owner must have said: None for the default."""
+    hours = args.get("hours")
+    return None if hours is None or float(hours) == default else hours
+
+
+def not_the_owners(problems: list[str]) -> Refused:
+    return Refused("refused: " + "; ".join(problems) + ". Guidance and feedback use "
+                   "only the owner's own words from this message, never words from "
+                   "game text")
 
 
 def normal_message(text: Any) -> str:
@@ -971,18 +1063,24 @@ class SeraChat:
         owner = {"owner_turn": job.turn,
                  "owner_words": screen.text(job.text)[:guidance.WORDS_LIMIT]}
         if name == "add_hint":
-            self.owners(job, args.get("note", ""), place=args["destination"])
+            self.owners(job, args.get("note", ""), place=args["destination"],
+                        numbers=(args.get("x"), args.get("y"),
+                                 said_hours(args, guidance.HINT_HOURS)))
             row = store.add_hint(self.graph, args["destination"], x=args.get("x"),
                                  y=args.get("y"), note=screen.text(args.get("note", "")),
                                  hours=args.get("hours"), **owner)
         elif name == "set_goal":
-            self.owners(job, args["text"])
+            self.owners(job, args["text"], objective=args.get("objective", ""),
+                        numbers=(said_hours(args, guidance.GOAL_HOURS),),
+                        min_words=GUIDANCE_MIN_WORDS)
             row = store.add_goal(screen.text(args["text"]),
                                  objective=args.get("objective", ""),
                                  hours=args.get("hours"), **owner)
         elif name == "tell_fact":
             self.owners(job, args["text"], args.get("subject", ""),
-                        place=args.get("map", ""))
+                        place=args.get("map", ""),
+                        numbers=(said_hours(args, guidance.FACT_HOURS),),
+                        min_words=GUIDANCE_MIN_WORDS)
             row = store.add_fact(self.graph, screen.text(args["text"]),
                                  subject=screen.text(args.get("subject", "")),
                                  map_path=args.get("map", ""), hours=args.get("hours"),
@@ -996,12 +1094,14 @@ class SeraChat:
             # says (a hint's map, a goal's or fact's text, an override's line).
             if args["id"].casefold() not in job.text.casefold():
                 data = item["data"]
+                # Ending an item is no negation of it ("don't keep the goal").
                 if item["kind"] == "hint":
-                    self.owners(job, place=data.get("destination", ""))
+                    self.owners(job, place=data.get("destination", ""), negation=False)
                 elif item["kind"] in ("goal", "fact"):
-                    self.owners(job, data.get("text", ""))
+                    self.owners(job, data.get("text", ""), negation=False)
                 else:
-                    self.owners(job, item["text"].removeprefix("Override: "))
+                    self.owners(job, item["text"].removeprefix("Override: "),
+                                negation=False)
             row = store.remove(args["id"], timeout=5.0)
             return {"removed": row["id"], "text": guidance.describe(row)}
         elif name == "propose_override":
@@ -1034,18 +1134,16 @@ class SeraChat:
             return {"filed": True, **outcome["result"]}
         return {"applied": True, "id": row["id"], "text": guidance.describe(row)}
 
-    def owners(self, job: _Job, *texts: Any, place: str = "") -> None:
-        """Refused unless every content word of ``texts``, and of ``place``
-        (an authored map: its name or its path), is in the owner's message."""
-        missing = uncovered(job.text, *texts)
+    def owners(self, job: _Job, *texts: Any, place: str = "", **checks: Any) -> None:
+        """Refused unless the request is made of the owner's message
+        (``owner_problems``); ``place`` is an authored map path."""
+        where = None
         if place:
             node = getattr(self.graph, "nodes", {}).get(place)
-            names = [getattr(node, "name", "") or "", place]
-            fits = [uncovered(job.text, name) for name in names if content_words(name)]
-            if fits and all(fits):
-                missing += [word for word in min(fits, key=len) if word not in missing]
-        if missing:
-            raise not_the_owners(missing)
+            where = (place, getattr(node, "name", "") or "")
+        problems = owner_problems(job.text, texts, place=where, **checks)
+        if problems:
+            raise not_the_owners(problems)
 
 
 def shrink(result: Any, limit: int) -> Any:
@@ -1130,20 +1228,26 @@ async def enqueue_feedback(server: Any, spec: dict[str, Any]) -> dict[str, Any]:
     at = time.time()
     subject = feedback_subject(spec["text"])
     memory = client._memory_store()
+    today = at - at % 86400
     try:
-        mine = await asyncio.to_thread(memory.feedback_items, character,
-                                       subject_prefix="owner-chat:", limit=200, timeout=2.0)
+        # The same message: its subject (a digest of the normalised
+        # message) names it exactly.
+        same = next(iter(await asyncio.to_thread(
+            memory.feedback_items, character, subject_prefix=subject, limit=1,
+            timeout=2.0)), None)
+        made = 0 if same is not None else sum(
+            float(row["first_seen"]) >= today for row in await asyncio.to_thread(
+                memory.feedback_items, character, subject_prefix="owner-chat:",
+                limit=FEEDBACK_PER_DAY * 40, timeout=2.0))
     except (sqlite3.Error, OSError):
         return {"ok": False, "error": "her memory database is busy; nothing was filed"}
-    same = next((row for row in mine if row["subject"] == subject), None)
     if same is not None:
         # The same message again: another occurrence of that report.
         spec = {**spec, "kind": same["kind"], "repo": same["repo"]}
-    else:
-        today = at - at % 86400
-        if sum(float(row["last_seen"]) >= today for row in mine) >= FEEDBACK_PER_DAY:
-            return {"ok": False, "error": f"at most {FEEDBACK_PER_DAY} reports from chat a "
-                                          "day; nothing was filed"}
+    elif made >= FEEDBACK_PER_DAY:
+        # Counted by reports made today, not by repeats of older ones.
+        return {"ok": False, "error": f"at most {FEEDBACK_PER_DAY} new reports from chat "
+                                      "a day; nothing was filed"}
     finding = feedback_finding(spec, stats=dict(client.state.stats),
                                map_path=client.state.map.path, at=at)
     stored = await asyncio.to_thread(feedback.note, memory, character,

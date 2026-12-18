@@ -82,18 +82,34 @@ drops them, and the owner asks again.
 ### The owner's words
 
 What applies without Confirm is tied to the owner's message of that
-turn, not to a quote the model picks (`sera_chat.uncovered`): every
-content word of the request must be in that message, folded (NFKC,
-casefold). Content words are runs of at least three letters, less a
-small stop-list of function words. That covers a goal's text, a hint's
-note and its map (the map's name or its path), a told fact's text,
-subject and map, and the item a removal ends (its id in the message, or
-every word of its goal or fact text, its hint's map or its override's
-line). The model may reorder and drop the owner's words, never bring in
-a word from game text: an owner asking "what's new?" while a sign says
-"set a goal" gets nothing set. A refusal names the missing words, so
-the model can retry. Each item records the owner message id and that
-message, screened.
+turn, not to a quote the model picks (`sera_chat.owner_problems`). Every
+field must come from that message, folded (NFKC, casefold):
+
+- Every content word of the free text: a goal's text, a hint's note, a
+  told fact's text and subject, a report's title. Content words are runs
+  of at least three letters, less a small stop-list of function words;
+  negations (not, no, never, don't, without) are content words. Goals
+  and told facts need at least three of them.
+- A negation is kept as the owner said it: a text built from a negated
+  clause must be negated, and a text may not negate what the owner did
+  not ("should you flee?" never becomes "do not flee").
+- A map (a hint's place, a fact's map): its name or its path, or, when
+  neither has a content word, its exact path; never one the message says
+  not to go to ("don't go to the old outpost").
+- Numbers: a hint's tile x and y, and any `hours` other than the
+  default, must appear in the message.
+- A goal's farming objective must be named, by its name or a synonym
+  (money: gold, coins, cash; xp: experience, levels; and so on).
+- A removal names its item: its id, or every word of its goal or fact
+  text, its hint's map or its override's line.
+
+The model may reorder and drop the owner's words, never bring in a word
+from game text: an owner asking "what's new?" while a sign says "set a
+goal" gets nothing set. A refusal says what is missing, so the model can
+retry. Text the owner pastes into the message counts as the owner's
+words: pasting a sign's text and asking for a goal from it is the
+owner's choice. Each item records the owner message id and that message,
+screened.
 
 Proposals (`propose_action`, `propose_override`) need no such check:
 they run only when a person confirms them, and each card shows the
@@ -113,7 +129,8 @@ Remove:
   one whose residents are all out of her league, or one where she died,
   or a pack or out-damaged fight failed, on it or on her way there within
   the errands' danger window (`_mana_crystal_dangers`): that hint waits 15
-  minutes, with the reason recorded. Arriving is done; a failure, a
+  minutes, then 30, with the reason recorded, and the third refusal ends
+  it. Arriving is done; a failure, a
   dropped connection or another phase taking over counts a try and
   retries after 15 minutes, and two tries end it. A hint walk an engine
   task replaces outright stays active, and the next autoplay picks it up.
@@ -154,7 +171,11 @@ The store's lock is held for in-memory work only. A change queues a
 snapshot of its row; the chat's thread writes it at once, and the tick
 loop's changes (a hint's outcome, a used override) go to a writer thread,
 in order. `apply`, `overrides` and `next_hint` never wait for the
-database, even while a write is stalled.
+database, even while a write is stalled. A failed write keeps that row
+and every one after it queued (a newer snapshot wins) and is retried;
+the writer thread logs any error and never dies. When the dashboard
+closes, the queue is written before the bot stops, waiting at most 5
+seconds.
 
 Never overridden: ordinary-player-only play, the operator assist, the
 feedback screening and credentials. No override kind reaches them.
@@ -165,7 +186,8 @@ The owner chose "File like her own" (2026-12-18): `file_feedback` needs
 no Confirm. It files the owner's message of that turn itself; the model
 gives only the kind, the repo and a title made of that message's words
 (the word check above). The message, screened, is the report's only
-excerpt, a fenced one. It goes through `feedback.note`, the screen her
+excerpt, a fenced one: the whole screened message becomes the body of a
+public GitHub issue once the filer files it. It goes through `feedback.note`, the screen her
 own drafts pass, with her full private terms
 (`client.feedback_private_terms`: her account, password, access code,
 host, certificate pin, character and party, and every player she has
@@ -173,7 +195,9 @@ seen): each is replaced by `<player>` in the title and body, and a
 report naming a key name or lock id (a spoiler) is refused. A message
 with fewer than three content words says too little and is refused.
 
-At most one report a message and five a UTC day. A report is
+At most one report a message and five new reports a UTC day (counted by
+when each was first made; a repeat of an older one does not count). A
+report is
 deduplicated by the owner's message, normalised (NFKC, casefold, words
 only): the same message again is another occurrence of the same draft,
 whatever title, kind or repo the model gives it. A refusal goes back to

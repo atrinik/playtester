@@ -27,7 +27,7 @@ from .autoplay import AutoplayTask
 from .build_info import build_info
 from .farm_analyzer import (DEFAULT_OBJECTIVE, OBJECTIVES, SUMMARY_FIELDS,
                             encounter_warning, risky_approach, risky_spot)
-from . import self_improvement
+from . import guidance, self_improvement
 from .client import AtrinikClient, map_object_visual_name
 from .equipment import equipment_report
 from .feedback import (KINDS as FEEDBACK_KINDS, REPOS as FEEDBACK_REPOS,
@@ -1409,6 +1409,8 @@ class WebControlServer:
 
     async def close(self) -> None:
         self.sera.stop()
+        # Her owner guidance reaches her memory before the bot stops.
+        await guidance.close(self.client)
         if self.server:
             self.server.close()
             await self.server.wait_closed()

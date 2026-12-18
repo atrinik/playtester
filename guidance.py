@@ -76,6 +76,8 @@ FACT_HOURS, FACT_MAX_HOURS = 7 * 24.0, 30 * 24.0
 TOLD_CONFIDENCE = 0.5
 HINT_TRIES = 2
 HINT_RETRY_SECONDS = 15 * 60.0
+# A hint refused as dangerous waits 15, then 30 minutes; the third ends it.
+HINT_WAITS = 3
 ACTIVE_LIMIT = 30
 # The longest a write from the tick loop or a request waits for a locked
 # database (seconds); the chat thread waits longer.
@@ -266,7 +268,10 @@ class GuidanceStore:
         while True:
             self._wake.wait(30.0)
             self._wake.clear()
-            self.flush(THREAD_TIMEOUT)
+            try:
+                self.flush(THREAD_TIMEOUT)
+            except Exception:   # the writer never dies; flush keeps the rows
+                log.exception("owner guidance writer failed; retrying")
             with self._lock:
                 if not self._pending:
                     # Idle: the next change starts a new writer.
@@ -275,22 +280,25 @@ class GuidanceStore:
 
     def flush(self, timeout: float = THREAD_TIMEOUT) -> bool:
         """Write every queued snapshot, in order, outside the store lock;
-        whether all were written. Waits for another flush in progress."""
+        whether all were written. Waits for another flush in progress. A
+        failed write keeps that snapshot and every one after it queued
+        (unless a newer snapshot of the row is queued meanwhile): retried
+        with the next change, or by the writer thread."""
         with self._write_lock:
             while True:
                 with self._lock:
                     batch, self._pending = self._pending, {}
                 if not batch:
                     return True
-                for item_id, (character, row) in batch.items():
+                items = list(batch.items())
+                for index, (item_id, (character, row)) in enumerate(items):
                     try:
                         self._memory().save_guidance(character, row, timeout=timeout)
-                    except (OSError, sqlite3.Error) as error:
+                    except Exception as error:
                         log.warning("owner guidance %s not saved: %s", item_id, error)
                         with self._lock:
-                            # Kept: retried with the next change, unless a
-                            # newer snapshot of the row is already queued.
-                            self._pending.setdefault(item_id, (character, row))
+                            for key, value in items[index:]:
+                                self._pending.setdefault(key, value)
                         return False
 
     def _expire(self, now: float) -> None:
@@ -502,6 +510,28 @@ class GuidanceStore:
             self._queue(row)
         self._kick()
 
+    def hint_waits(self, item_id: str, detail: str) -> None:
+        """A hint refused as dangerous (no try spent): it waits
+        HINT_RETRY_SECONDS, then twice that, and the HINT_WAITS-th refusal
+        ends it, with the reason."""
+        now = self.clock()
+        with self._lock:
+            row = self._rows.get(item_id)
+            if row is None or row["status"] != ACTIVE:
+                return
+            data = row["data"]
+            waits = int(data.get("waits", 0)) + 1
+            data["waits"] = waits
+            if waits >= HINT_WAITS:
+                row["status"] = FAILED
+                data["outcome"] = _text(f"given up after {waits} waits: {detail}", 200)
+            else:
+                data["outcome"] = _text(detail, 200)
+                data["retry_at"] = now + HINT_RETRY_SECONDS * 2 ** (waits - 1)
+            row["updated_at"] = now
+            self._queue(row)
+        self._kick()
+
     # -- told facts -------------------------------------------------------------
 
     def told_facts(self) -> list[dict[str, Any]]:
@@ -578,6 +608,22 @@ class GuidanceStore:
 
 
 _STORE_LOCK = threading.Lock()
+CLOSE_SECONDS = 5.0
+
+
+async def close(client: Any, seconds: float = CLOSE_SECONDS) -> bool:
+    """Write the client's queued guidance before the bot stops, waiting at
+    most ``seconds`` (the write runs on a thread; a stuck database never
+    holds the shutdown). Whether everything was written."""
+    import asyncio
+    found = getattr(client, "_guidance_store", None)
+    if not isinstance(found, GuidanceStore):
+        return True
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(found.flush, 2.0), seconds)
+    except asyncio.TimeoutError:
+        log.warning("owner guidance not all saved before the stop")
+        return False
 
 
 def store(client: Any) -> GuidanceStore | None:

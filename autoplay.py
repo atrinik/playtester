@@ -641,7 +641,7 @@ class AutoplayTask(BotTask):
         marked out of her league, and with no recent death or pack failure
         on it or on her way there (the mana-crystal errands' route check,
         _mana_crystal_dangers). A dangerous one waits HINT_RETRY_SECONDS,
-        recorded on the hint."""
+        recorded on the hint, and longer each time (GuidanceStore.hint_waits)."""
         path = str(row["data"].get("destination") or "")
         if path not in self.graph.nodes:
             return False
@@ -659,9 +659,8 @@ class AutoplayTask(BotTask):
         if dangers:
             found = guidance.store(client)
             if found is not None:
-                found.hint_finished(row["id"], False,
-                                    f"waits: {max(dangers)[1]} within "
-                                    f"{self.MANA_CRYSTAL_DANGER_SECONDS // 86400} days")
+                found.hint_waits(row["id"], f"{max(dangers)[1]} within "
+                                 f"{self.MANA_CRYSTAL_DANGER_SECONDS // 86400} days")
             return False
         return True
 

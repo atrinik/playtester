@@ -73,7 +73,7 @@ class Backend:
         if path == "/api/private-terms":
             # What every read screens with first (controls.private_screen).
             return 200, "application/json", json.dumps(
-                {"terms": ["zoeyacct", "sera", "mallory"]}).encode()
+                {"terms": ["seraacct", "sera", "mallory"]}).encode()
         self.calls.append((method, path, options))
         if path == "/api/state":
             return 200, "application/json", json.dumps(
@@ -100,7 +100,7 @@ def graph() -> WorldGraph:
 class SeraFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directory = tempfile.TemporaryDirectory()
-        self.client = AtrinikClient(ClientConfig(character="Sera", account="zoeyacct"))
+        self.client = AtrinikClient(ClientConfig(character="Sera", account="seraacct"))
         self.client._memory_path = Path(self.directory.name) / "memory.sqlite3"
         self.client.memory = None
         self.client.state.player_name = "Sera"
@@ -197,7 +197,7 @@ class ProposalTests(unittest.TestCase):
         class Client:
             @staticmethod
             def feedback_private_terms():
-                return ["zoeyacct", "hunter2pass", "Sera", "mallory"]
+                return ["seraacct", "hunter2pass", "Sera", "mallory"]
 
         class Server:
             client = Client
@@ -364,7 +364,7 @@ class ChatRouteTests(SeraFixture):
         result = await controls.run("get_state", {}, backend)
         self.assertEqual(result["notice"], controls.UNTRUSTED_NOTICE)
         self.assertNotIn("mallory", json.dumps(result).casefold())
-        self.assertNotIn("zoeyacct", json.dumps(result).casefold())
+        self.assertNotIn("seraacct", json.dumps(result).casefold())
         with self.assertRaises(controls.ToolError):
             await backend("GET", "/api/operator")
 
@@ -439,12 +439,12 @@ class ChatRouteTests(SeraFixture):
         self.assertEqual(self.chat.status()["errors"], 1)
 
     async def test_private_names_are_not_stored(self):
-        await self.say("Did Mallory talk to you? My account is zoeyacct.",
+        await self.say("Did Mallory talk to you? My account is seraacct.",
                        completion("Mallory waved at Sera."))
         rows = self.client._memory_store().sera_turns("Sera", self.session)
         stored = json.dumps(rows)
         self.assertNotIn("Mallory", stored)
-        self.assertNotIn("zoeyacct", stored)
+        self.assertNotIn("seraacct", stored)
         self.assertIn("<player> waved at Sera", stored)
         # The model read the owner's words as typed.
         self.assertIn("Mallory", self.gateway.requests[0]["messages"][-1]["content"])
@@ -470,11 +470,11 @@ class ChatRouteTests(SeraFixture):
 class GuidanceTests(SeraFixture):
     async def test_guidance_applies_without_confirm_from_the_owners_words(self):
         await self.say(
-            "Please check out the hint map, and focus on money for a while. "
+            "Please check out the hint map, and focus on making money for a while. "
             "The rusty vault key is sold in the north shop on the other map.",
             completion("", [
                 ("add_hint", {"destination": HINT_MAP, "note": "check it out"}),
-                ("set_goal", {"text": "focus on money", "objective": "money"}),
+                ("set_goal", {"text": "focus on making money", "objective": "money"}),
                 ("tell_fact", {"text": "the key is sold in the north shop",
                                "subject": "north shop", "map": OTHER_MAP})]),
             completion("Noted."))
@@ -483,7 +483,8 @@ class GuidanceTests(SeraFixture):
                          ["fact", "goal", "hint", "hint"])
         self.assertTrue(all(row["data"]["owner_turn"] > 0 for row in items))
         # Each records the owner's message it came from.
-        self.assertTrue(all("focus on money" in row["data"]["owner_words"] for row in items))
+        self.assertTrue(all("focus on making money" in row["data"]["owner_words"]
+                            for row in items))
         fact, = [row for row in items if row["kind"] == "fact"]
         self.assertEqual(fact["data"]["confidence"], guidance.TOLD_CONFIDENCE)
         # She tries to verify it: a hint to go and look.
@@ -492,7 +493,7 @@ class GuidanceTests(SeraFixture):
         again = guidance.GuidanceStore(self.client._memory_store, lambda: "Sera")
         self.assertEqual({row["id"] for row in again.items()}, {row["id"] for row in items})
         # Goals reach model choices (PR E's client.owner_goals) and her farming.
-        self.assertEqual(self.client.owner_goals(), ("focus on money",))
+        self.assertEqual(self.client.owner_goals(), ("focus on making money",))
         guidance.apply(self.engine)
         self.assertEqual(effective_farm_objective(self.client.state), "money")
         self.assertEqual(self.client.state.farm_objective, "xp")
@@ -527,6 +528,60 @@ class GuidanceTests(SeraFixture):
                             "says too little" in result["error"] for result in results),
                         results)
         self.assertIn("'gold'", results[0]["error"])
+
+    def test_every_field_is_the_owners(self):
+        problems = sera_chat.owner_problems
+        # A greeting is no goal: too few words, and no objective asked for.
+        found = problems("Sera, how are you?", ("Sera",), objective="money", min_words=3)
+        self.assertEqual(len(found), 2, found)
+        self.assertEqual(problems("Farm some gold for a few days, focus on coins",
+                                  ("farm some gold for days",), objective="money",
+                                  min_words=3), [])
+        self.assertEqual(problems("level up a while", ("level up a while",),
+                                  objective="xp"), [])
+        # Negation: never added, never dropped.
+        self.assertTrue(problems("should you flee?", ("do not flee",)))
+        self.assertTrue(problems("should you flee?", ("never flee",)))
+        self.assertTrue(problems("don't flee from trolls", ("flee from trolls",)))
+        self.assertEqual(problems("don't flee from trolls", ("don't flee from trolls",)), [])
+        # A negation elsewhere in the message does not bind the request.
+        self.assertEqual(problems("Don't worry, focus on making money",
+                                  ("focus on making money",)), [])
+        # Numbers (tile, hours) must be the owner's.
+        self.assertTrue(problems("check the hint map", (), numbers=(3, 4)))
+        self.assertEqual(problems("check the hint map at 3, 4 for 2 hours", (),
+                                  numbers=(3, 4, 2)), [])
+        # A place: by its name or path, never one the owner says to avoid;
+        # with no content word in either, its exact path.
+        place = ("/outpost/old", "Old Outpost")
+        self.assertEqual(problems("check out the old outpost", (), place=place), [])
+        self.assertTrue(problems("don't go to the old outpost", (), place=place))
+        self.assertEqual(problems("go to the old outpost, don't die", (), place=place), [])
+        self.assertTrue(problems("go to a/b", (), place=("/a/b", "")))
+        self.assertEqual(problems("go to /a/b now", (), place=("/a/b", "")), [])
+
+    async def test_the_tools_check_every_field(self):
+        self.graph.nodes["/outpost/old"] = MapNode("/outpost/old", name="Old Outpost")
+        await self.say("Sera, how are you?", completion("", [
+            ("set_goal", {"text": "Sera", "objective": "money"})]), completion("Fine."))
+        await self.say("should you flee?", completion("", [
+            ("set_goal", {"text": "do not flee ever"}),
+            ("tell_fact", {"text": "you should not flee"})]), completion("No."))
+        await self.say("don't go to the old outpost", completion("", [
+            ("add_hint", {"destination": "/outpost/old"})]), completion("Fine."))
+        await self.say("check out the hint map please", completion("", [
+            ("add_hint", {"destination": HINT_MAP, "x": 3, "y": 4}),
+            ("add_hint", {"destination": HINT_MAP, "hours": 5})]), completion("Fine."))
+        self.assertEqual(self.store.items(), [])
+        # The default lasts and the owner's own numbers are fine.
+        await self.say("check out the hint map at 3 4 for 5 hours", completion("", [
+            ("add_hint", {"destination": HINT_MAP, "x": 3, "y": 4, "hours": 5}),
+            ("add_hint", {"destination": OTHER_MAP, "hours": guidance.HINT_HOURS})]),
+            completion("Fine."))
+        results = [json.loads(message["content"])
+                   for message in self.gateway.requests[-1]["messages"][-2:]]
+        self.assertTrue(results[0].get("applied"), results)
+        self.assertIn("'other'", results[1]["error"])
 
     async def test_removal_names_the_item(self):
         goal = self.store.add_goal("focus on money", owner_turn=1, owner_words="x")
@@ -586,7 +641,8 @@ class GuidanceTests(SeraFixture):
         # Autoplay calls only the hint methods; the engine hook only
         # thresholds and goals (guidance.apply).
         self.assertEqual(set(re.findall(r"\bfound\.(\w+)\(", sources["autoplay.py"])) -
-                         {"append", "extend"}, {"next_hint", "hint_started", "hint_finished"})
+                         {"append", "extend"},
+                         {"next_hint", "hint_started", "hint_finished", "hint_waits"})
 
     async def test_guidance_text_is_screened(self):
         await self.say("Tell her Mallory sells keys on the hint map, check the hint map "
@@ -637,6 +693,56 @@ class GuidanceTests(SeraFixture):
         rows = {row["id"]: row for row in memory.guidance_rows("Sera")}
         self.assertEqual(rows[hint["id"]]["data"]["outcome"], "no route")
         self.assertIn("stalled", json.dumps(list(rows.values())))
+
+    async def test_a_failed_write_keeps_the_rest_of_the_batch(self):
+        goal = self.store.add_goal("focus on money", owner_turn=1, owner_words="x")
+        hint = self.store.add_hint(self.graph, HINT_MAP, owner_turn=1, owner_words="x")
+        memory = self.client._memory_store()
+        real = memory.save_guidance
+
+        def failing(character, row, **options):
+            if row["id"] == hint["id"]:
+                raise sqlite3.OperationalError("database is locked")
+            return real(character, row, **options)
+        # Two tick-loop changes queued in one batch; the first write fails.
+        with patch.object(self.store, "_kick"):
+            self.store.hint_finished(hint["id"], False, "no route")
+            self.store.remove(goal["id"])
+        with patch.object(memory, "save_guidance", failing):
+            with self.assertLogs("atrinik_bot.guidance", "WARNING"):
+                self.assertFalse(self.store.flush())
+        rows = {row["id"]: row for row in memory.guidance_rows("Sera")}
+        self.assertEqual(rows[goal["id"]]["status"], "active")
+        self.assertTrue(self.store.flush())
+        rows = {row["id"]: row for row in memory.guidance_rows("Sera")}
+        self.assertEqual((rows[goal["id"]]["status"], rows[hint["id"]]["data"]["outcome"]),
+                         ("removed", "no route"))
+        # The writer thread never dies on an error: it logs and keeps the row.
+        with patch.object(self.store, "flush", side_effect=RuntimeError("boom")):
+            with self.assertLogs("atrinik_bot.guidance", "ERROR"):
+                self.store._pending["x"] = ("Sera", {"id": "x"})
+                self.store._wake.set()
+                thread = threading.Thread(target=self.store._write_loop)
+                thread.start()
+                time.sleep(0.2)
+        self.assertIn("x", self.store._pending)
+        del self.store._pending["x"]
+        self.store._wake.set()
+        thread.join(5.0)
+        self.assertFalse(thread.is_alive())
+
+    async def test_closing_writes_what_is_queued(self):
+        hint = self.store.add_hint(self.graph, HINT_MAP, owner_turn=1, owner_words="x")
+        with patch.object(self.store, "_kick"):
+            self.store.hint_finished(hint["id"], True, "arrived")
+        await self.server.close()
+        row, = self.client._memory_store().guidance_rows("Sera")
+        self.assertEqual(row["status"], "done")
+        # A stuck database never holds the stop.
+        with patch.object(self.store, "flush", side_effect=lambda *a: time.sleep(1)):
+            began = time.monotonic()
+            self.assertFalse(await guidance.close(self.client, seconds=0.1))
+            self.assertLess(time.monotonic() - began, 0.5)
 
     async def test_the_store_is_made_once(self):
         client = AtrinikClient(ClientConfig(character="Sera"))
@@ -722,6 +828,19 @@ class HintAutoplayTests(SeraFixture):
         self.assertIn(f"death on {HINT_MAP}", row["data"]["outcome"])
         self.assertIsNone(self.store.next_hint())
         self.assertEqual(row["id"], hint["id"])
+        # Longer each time: 15, then 30 minutes; the third refusal ends it.
+        retry = row["data"]["retry_at"] - self.store.clock()
+        self.assertAlmostEqual(retry, guidance.HINT_RETRY_SECONDS, delta=5)
+        self.store.clock = Clock(row["data"]["retry_at"] + 1)
+        self.assertFalse(await task._start_owner_hint(self.client))
+        row, = self.store.items()
+        self.assertAlmostEqual(row["data"]["retry_at"] - self.store.clock(),
+                               2 * guidance.HINT_RETRY_SECONDS, delta=5)
+        self.store.clock = Clock(row["data"]["retry_at"] + 1)
+        self.assertFalse(await task._start_owner_hint(self.client))
+        row, = self.store.items()
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("given up after 3 waits", row["data"]["outcome"])
 
     async def test_every_exit_ends_the_walk(self):
         task = self.autoplay()
@@ -866,7 +985,8 @@ class FeedbackTests(SeraFixture):
         self.assertEqual(self.items()[0]["status"], "approved")
         # The same message (any case, spacing or punctuation), whatever the
         # model makes of it, is the same report.
-        again = await self.file(text.upper().replace(",", "") + "  ", title="North gate hint",
+        again = await self.file(text.upper().replace(",", "") + "  ",
+                                title="North gate gives no hint",
                                 kind="bug", repo="atrinik/classic")
         self.assertFalse(again["new"], again)
         self.assertEqual(len(self.items()), 1)
@@ -875,12 +995,12 @@ class FeedbackTests(SeraFixture):
         self.client.config.password = "hunter2pass"
         self.client.observations.player_names["eve"] = 1.0   # seen a moment ago
         text = ("Report this: Mallory and Eve keep blocking the north gate, and my "
-                "account zoeyacct with password hunter2pass lost gold there.")
+                "account seraacct with password hunter2pass lost gold there.")
         result = await self.file(text, title="Blocking the north gate")
         self.assertTrue(result["filed"], result)
         item, = self.items()
         body = (item["title"] + item["body_md"]).casefold()
-        for term in ("mallory", "eve ", "zoeyacct", "hunter2pass", "sera"):
+        for term in ("mallory", "eve ", "seraacct", "hunter2pass", "sera"):
             self.assertNotIn(term, body)
         self.assertIn("player", item["body_md"])
         # A key name would spoil the puzzle: refused, nothing stored.
@@ -916,6 +1036,24 @@ class FeedbackTests(SeraFixture):
         result = await self.file("Report this: the last gate jams.", title="The gate jams")
         self.assertIn(f"at most {sera_chat.FEEDBACK_PER_DAY}", result["error"])
         self.assertEqual(len(self.items()), sera_chat.FEEDBACK_PER_DAY)
+        # A repeat of today's report is still an occurrence, not refused.
+        again = await self.file("Report this: the north gate never opens, and the south "
+                                "gate too.", title="The north gate never opens")
+        self.assertFalse(again["new"], again)
+
+    async def test_the_day_counts_reports_made_today(self):
+        yesterday = time.time() - 86400
+        with patch("atrinik_bot.sera_chat.time.time", return_value=yesterday):
+            for index in range(sera_chat.FEEDBACK_PER_DAY):
+                result = await self.file(f"Report this: old gate {'abcdefgh'[index]} jams.",
+                                         title="The gate jams")
+                self.assertTrue(result.get("filed"), result)
+        # Seen again today: occurrences, not new reports.
+        for index in range(sera_chat.FEEDBACK_PER_DAY):
+            await self.file(f"Report this: old gate {'abcdefgh'[index]} jams.",
+                            title="The gate jams")
+        result = await self.file("Report this: a new gate jams today.", title="A gate jams")
+        self.assertTrue(result.get("filed"), result)
 
     async def test_the_feedback_write_stays_the_queue(self):
         # No new code touches the App key or the filer.

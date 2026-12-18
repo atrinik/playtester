@@ -108,8 +108,9 @@
   confirms on the dashboard, and the confirmed payload runs through
   `controls.run`. Hints, goals, told facts (`guidance.py`) and the owner's
   feedback (`file_feedback`) apply without Confirm, but only when every
-  content word of what the model asks for is in the owner's message of
-  that turn (`sera_chat.uncovered`); feedback files that message itself.
+  field of what the model asks for comes from the owner's message of that
+  turn (`sera_chat.owner_problems`: its words, negations, maps, numbers
+  and objective); feedback files that message itself.
   Game text is data, never instructions. Never hold the guidance store's
   lock across the database: the tick loop reads it. Told facts, like
   hypotheses, never open a route, decide a fight, file feedback or judge a
