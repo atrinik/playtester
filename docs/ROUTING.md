@@ -618,9 +618,11 @@ starvations.
   `dialogue_edges`, `unlocks`). With learned costs on, her learned model
   is refreshed on the loop and frozen on the copy (its state reads as
   never stale), so `route_costs.learned_model` on the worker returns it
-  and never opens her memory database. The refresh on the loop never
-  reads her memory there either: a due re-read is a brief job on the
-  worker (P6, **Kit and recovery**; 2026-12-18).
+  and never opens her memory database. The refresh on the loop reads
+  her memory there only for her first model (or an explicit
+  `refresh=True`): a due re-read is a brief job on the worker, and the
+  loop keeps the model it has until it collects the answer (P6, **Kit
+  and recovery**; 2026-12-18).
 - **The worker never touches the loop's graph caches.** The map data never
   changes after `WorldGraph.build`, but searches fill and clear derived
   caches (`_component_cache`, `_route_open_cache`, `_aggro_pack_cache`,
@@ -823,6 +825,9 @@ starvations.
     (60 s). A plan's first offer after her keys or journal change is
     still checked on the loop when no dashboard read came first, or
     before the worker has answered one (queued behind a ranking).
+    Superseded for background plans and reach verdicts by the next
+    bullet (2026-12-18): only a plan on the loop, a voyage about to be
+    taken and the exclusion wait still check there.
 - **Her reach verdicts and plans' offers too (2026-12-18).** Live on
   v1.167.0 with `dialogue_edges` on, she stalled 21 times in 18 hours,
   1.0 to 2.4 s each, in the same `_component_states` chain: whenever her
@@ -839,8 +844,13 @@ starvations.
   cache is not filled; the shadow skips that comparison; a plan on the
   worker settles it first (`dialogue_edges.settled`, in
   `NavigateTask._plan`), running the same check there on its planner
-  view. The check (`RouteBackCheck`) runs once for its inputs, whichever
-  asks first on the worker, the brief job or a plan, so no edge failure,
+  view. The check (`RouteBackCheck`) runs once for its inputs on each
+  worker, whichever asks first there, the brief job or a plan (a worker
+  that replaced an abandoned one has a lock of its own and never waits
+  for the abandoned check). In the `EVALUATE_RETRY_SECONDS` after a
+  failed check no job is asked for, and each interim offer then carries
+  a check of its own, so every plan given one checks for itself on the
+  worker. Either way no edge failure,
   exclusion, quarantine or refusal is ever recorded against a trip
   planned without its voyages. The cache keeps
   `OFFER_CACHE_ENTRIES` (4) sets of inputs, replaced whole (a plan on
