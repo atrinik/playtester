@@ -11807,6 +11807,11 @@ def farm_shadow_snapshot(client: AtrinikClient, graph: "WorldGraph",
     origin = route_death_origin(client, graph)
     if origin is None:
         return None
+    # While the worker checks her new inputs' routes back, no comparison,
+    # and none of its work.
+    offer = dialogue_edges.dialogue_offer(client, graph, wait=False)
+    if offer is not None and offer.pending is not None:
+        return None
     chosen = getattr(client.state, "farm_objective", DEFAULT_OBJECTIVE)
     quarantine = getattr(client.state, "farm_zone_quarantine", {}) or {}
     now = time.time()
@@ -11844,10 +11849,6 @@ def farm_shadow_snapshot(client: AtrinikClient, graph: "WorldGraph",
     free = frozenset(path for path in (origin[0], getattr(client.state, "savebed_map", "") or "")
                      if path)
     live_key = farm_spot_key(live[0], live[2]) if live else ""
-    # While the worker checks her new inputs' routes back, no comparison.
-    offer = dialogue_edges.dialogue_offer(client, graph, wait=False)
-    if offer is not None and offer.pending is not None:
-        return None
     return FarmShadowSnapshot(
         graph, origin[0], origin[1], free,
         NavigateTask(graph, origin[0])._allow_locked(client),
