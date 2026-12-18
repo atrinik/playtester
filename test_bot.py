@@ -36939,7 +36939,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=46", page)
+        self.assertIn(b"/app.js?v=47", page)
         self.assertIn(b"/style.css?v=20", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
@@ -61676,6 +61676,10 @@ from .test_controls import (ControlsDashboardTests, ControlsRegistryTests,  # no
 # Model-made choices within safe bounds (choices.py) live in their own module.
 from .test_choices import (ChoiceBrokerTests, ChoiceSaleTests, ChoiceSafetyTests,  # noqa: E402,F401
                            OwnerOverrideTests, RoutedChoiceTests)
+# The dashboard chat with Sera and her guidance (sera_chat.py, guidance.py).
+from .test_sera_chat import (ChatRouteTests, FeedbackTests, GuidanceTests,  # noqa: E402,F401
+                             HintAutoplayTests, OverrideTests, ProposalTests,
+                             SeraTabTests)
 
 
 if __name__ == "__main__":

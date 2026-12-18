@@ -813,6 +813,7 @@ $$(".tabs button").forEach(b => (b.onclick = () => {
   if (b.dataset.tab === "farming") { pollTerrain(); pollOwnerWatch(); }
   if (b.dataset.tab === "feedback") pollFeedback();
   if (b.dataset.tab === "internals") renderInternals();
+  if (b.dataset.tab === "sera") pollSera();
 }));
 
 // ---------- knowledge (read-only) ----------
@@ -1367,6 +1368,98 @@ function renderFeedback(f) {
 $("#feedback-kind").onchange = pollFeedback;
 $("#feedback-repo").onchange = pollFeedback;
 
+// ---------- Sera (the owner's chat with her) ----------
+// Text nodes only: chat, proposals and guidance are shown with node() and
+// textContent, never as HTML. Nothing runs until Confirm is pressed.
+const sera = { session: "", sig: "", busy: false };
+const SERA_KIND_LABELS = { hint: "Hint", goal: "Goal", fact: "Told fact", override: "Override" };
+async function pollSera() {
+  if (sera.busy) return;
+  sera.busy = true;
+  try {
+    const r = await fetch(`/api/sera${sera.session ? `?session=${encodeURIComponent(sera.session)}` : ""}`, { cache: "no-store" });
+    if (r.ok) renderSera(await r.json());
+  } catch { /* offline: the next poll retries */ } finally { sera.busy = false; }
+}
+function seraPost(path, data, label) {
+  return post(path, { session: sera.session, ...data })
+    .then(out => { if (label) toast(label); pollSera(); return out; })
+    .catch(e => { toast(`${label || "Sera"} failed: ${e.message}`, true); pollSera(); return null; });
+}
+function renderSera(s) {
+  const sig = JSON.stringify([s, Math.floor(Date.now() / 5000)]);
+  if (sig === sera.sig) return;
+  sera.sig = sig;
+  if (!sera.session && s.session) sera.session = s.session;
+  const st = s.status || {};
+  $("#sera-status").textContent = s.enabled
+    ? `Model ${st.model}${st.busy || st.queue ? " · thinking…" : ""}${st.last_error ? ` · last error: ${st.last_error}` : ""}${s.busy ? " · the database is busy" : ""}`
+    : "The chat is off (the owner sets --chat-url). Her guidance is listed below.";
+  $("#sera-form").hidden = !s.enabled;
+  $("#sera-new").hidden = !s.enabled;
+  const box = $("#sera-turns"), atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  const turns = (s.turns || []).map(t => {
+    const row = node("div", `sera-turn ${t.role}`);
+    if (t.role === "owner") row.append(node("b", "", "You: "));
+    else if (t.role === "sera") row.append(node("b", "", "Sera: "));
+    row.append(document.createTextNode(clean(t.text)));
+    return row;
+  });
+  box.replaceChildren(...(turns.length ? turns : [node("span", "muted", s.enabled ? "Ask her anything about her game, or tell her what to check out." : "")]));
+  if (atEnd) box.scrollTop = box.scrollHeight;
+  const now = Date.now() / 1000;
+  const turnText = new Map((s.turns || []).map(t => [t.id, t.text]));
+  const cards = (s.proposals || []).map(p => {
+    const card = node("div", `sera-proposal${p.flagged ? " flagged" : ""}`);
+    const head = node("div", "reading-head");
+    head.append(node("b", "", p.kind === "action" ? "Proposed action" : p.kind === "override" ? "Proposed safety override" : "Proposed feedback"),
+      node("span", `flag ${p.flagged ? "bad" : "warn"}`, p.risk), node("span", "flag", `expires in ${Math.max(0, Math.round(p.expires_at - now))}s`));
+    card.append(head, node("span", "", p.summary));
+    if (p.warning) card.append(node("span", "warning", p.warning));
+    card.append(node("small", "", `Tool ${p.tool} with:`), node("pre", "", JSON.stringify(p.args, null, 2)));
+    card.append(node("small", "", `From your message: “${clean(turnText.get(p.owner_turn) || p.owner_text)}”`));
+    const buttons = node("div", "row");
+    const yes = node("button", p.flagged ? "danger" : "", "Confirm"), no = node("button", "secondary", "Dismiss");
+    yes.onclick = () => { yes.disabled = no.disabled = true; seraPost("/api/sera/confirm", { id: p.id }, `Confirmed ${p.tool}`); };
+    no.onclick = () => { yes.disabled = no.disabled = true; seraPost("/api/sera/dismiss", { id: p.id }, "Dismissed"); };
+    buttons.append(yes, no);
+    card.append(buttons);
+    return card;
+  });
+  $("#sera-proposals").replaceChildren(...cards);
+  $("#sera-badge").textContent = cards.length ? String(cards.length) : "";
+  const items = (s.guidance || []).map(g => {
+    const row = node("div", "sera-guidance");
+    const text = node("div");
+    text.append(node("span", `flag ${g.kind === "override" ? "bad" : ""}`.trim(), SERA_KIND_LABELS[g.kind] || g.kind), node("span", "", g.text));
+    const ends = g.expires_at ? ` · until ${new Date(g.expires_at * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}` : "";
+    const outcome = g.data && g.data.outcome ? ` · ${g.data.outcome}` : "";
+    text.append(node("br"), node("small", "", `${g.status}${ends}${outcome}${g.data && g.data.owner_words ? ` · your words: “${g.data.owner_words}”` : ""}`));
+    row.append(text);
+    if (g.status === "active") {
+      const remove = node("button", "secondary small", "Remove");
+      remove.onclick = () => { remove.disabled = true; seraPost("/api/sera/guidance", { action: "remove", id: g.id }, "Removed"); };
+      row.append(remove);
+    }
+    return row;
+  });
+  $("#sera-guidance").replaceChildren(...(items.length ? items : [node("span", "muted", "No guidance yet.")]));
+}
+$("#sera-form").addEventListener("submit", e => {
+  e.preventDefault();
+  const input = $("#sera-input"), text = input.value.trim();
+  if (!text) return;
+  input.disabled = true;
+  post("/api/sera/message", { session: sera.session, text })
+    .then(out => { sera.session = out.session; input.value = ""; pollSera(); })
+    .catch(err => toast(`Sera: ${err.message}`, true))
+    .finally(() => { input.disabled = false; input.focus(); });
+});
+$("#sera-new").onclick = () => post("/api/sera/session", {})
+  .then(out => { sera.session = out.session; sera.sig = ""; pollSera(); })
+  .catch(err => toast(`New conversation failed: ${err.message}`, true));
+setInterval(() => { if ($("#tab-sera").classList.contains("active")) pollSera(); }, 2000);
+
 // ---------- polling ----------
 let liveBusy = false, slowBusy = false;
 async function pollLive() {
@@ -1391,6 +1484,8 @@ async function pollSlow() {
     if ($("#tab-knowledge").classList.contains("active")) pollKnowledge();
     if ($("#tab-farming").classList.contains("active")) { pollTerrain(); pollOwnerWatch(); }
     if ($("#tab-feedback").classList.contains("active")) pollFeedback();
+    // The proposal badge shows on every tab.
+    if (!$("#tab-sera").classList.contains("active")) pollSera();
   } finally { slowBusy = false; }
 }
 pollLive(); pollSlow();
