@@ -60650,7 +60650,12 @@ class InterpreterTests(unittest.TestCase):
         imports = set(re.findall(r"^\s*from \.(\w*) import|^\s*from \. import (\w+)",
                                  source, re.M))
         modules = {name for pair in imports for name in pair if name}
-        self.assertLessEqual(modules, {"facts", "observations", "planner"})
+        self.assertLessEqual(modules, {"facts", "observations", "planner", "local_model"})
+        # The shared endpoint client (local_model.py, also choices.py's)
+        # imports nothing of the game.
+        shared = (root / "local_model.py").read_text()
+        self.assertEqual(re.findall(r"^\s*from \.(\w*) import|^\s*from \. import (\w+)",
+                                    shared, re.M), [])
 
     def test_the_dashboard_shows_the_interpreter(self):
         client = AtrinikClient(ClientConfig(character="Sera"))
