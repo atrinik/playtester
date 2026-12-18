@@ -1786,8 +1786,8 @@ off with one error line.
 `dropped`, `last_error`, `last_error_at`, `backoff_until`, `counts` (per
 kind and source), `causes` (per kind and fallback cause), `overrides`
 (live ones) and `recent` (the 20 newest records). The Knowledge tab shows
-one line under the interpreter's; the internals panel (a parallel PR) is
-where the full readout belongs, next to the plan and route reasoning.
+one line under the interpreter's. That line is the only readout for now;
+the Internals tab does not show choices yet.
 
 Interpreter hypotheses (`BotMemory.hypotheses`) are never read by a
 choice.

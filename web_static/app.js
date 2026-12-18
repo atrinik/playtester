@@ -899,8 +899,8 @@ function renderInterpreter() {
   line.title = reasons.length ? "Claims discarded by validation: " + reasons.map(([why, n]) => `${why} ${n}`).join(", ") : "";
 }
 // Her model-made choices within safe bounds (choices.py): a one-line
-// readout under the interpreter's. The internals panel shows the full
-// slow.choices (counts, causes, recent). textContent only.
+// readout under the interpreter's, for now the only one (the full
+// slow.choices is in /api/state). textContent only.
 function renderChoices() {
   const c = slow.choices;
   if (!c) { $("#choices-summary").textContent = ""; return; }
