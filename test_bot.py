@@ -48421,6 +48421,29 @@ class DialogueEdgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(offer(self.client, self.graph, wait=False).edges), 1)
             self.assertEqual((searched_on, len(jobs)), ([True], 1))
 
+    def test_a_fresh_worker_never_waits_for_an_abandoned_route_back_check(self):
+        """A worker abandoned mid-check (planner.unstick) holds its lock for
+        ever: a plan on its successor checks for itself."""
+        voyages, status, candidates, closed, savebed, access = \
+            self.dialogue_edges._candidates(self.client, self.graph)
+        check = self.dialogue_edges.RouteBackCheck(
+            self.graph, candidates, closed, savebed, access)
+        held = threading.Lock()
+        held.acquire()
+        self.addCleanup(held.release)
+        check._locks[1] = held
+        answers = []
+
+        def plan():
+            with patch("atrinik_bot.planner.worker_generation", lambda: 2):
+                answers.append(check.run()[0])
+
+        thread = threading.Thread(target=plan, daemon=True)
+        thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(answers[0].edges), 1)
+
     def test_savebed_and_unmet_voyages_are_never_offered(self):
         for graph, expected in (
                 (voyage_graph(savebed=True), "never: moves her savebed"),

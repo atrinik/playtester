@@ -767,24 +767,32 @@ def _cached(client: Any, graph: Any, *,
 
 class RouteBackCheck:
     """The route-back checks (_routable) for one set of her inputs, from
-    the values read on the loop (_candidates): run once, on the planner
-    worker's own view of the graph, by whichever asks first there, the
-    brief job (_check_on_worker) or a plan given the interim offer
-    (settled)."""
+    the values read on the loop (_candidates): run once per worker, on
+    its own view of the graph, by whichever asks first there, the brief
+    job (_check_on_worker) or a plan given the interim offer (settled).
+    Each worker generation has a lock of its own: a worker that replaces
+    an abandoned one (planner.unstick) never waits for its check, and
+    checks for itself unless an answer is already in."""
 
     def __init__(self, graph: Any, candidates: list, closed: frozenset,
                  savebed: str, access: Any):
         self.graph = graph
         self.closed = closed
         self._args = (candidates, closed, savebed, access)
-        self._lock = threading.Lock()
+        self._locks: dict[int | None, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
         self._result: tuple[DialogueOffer, list, dict[int, str]] | None = None
 
     def run(self) -> tuple[DialogueOffer, list, dict[int, str]]:
         """_routable on this worker's planner view (_routable_on_worker),
-        once: a second caller gets the first one's answer. A failure is
-        raised and not kept, so the next caller checks again."""
-        with self._lock:
+        once: a second caller on the same worker, or any caller once an
+        answer is in, gets the first answer. A failure is raised and not
+        kept, so the next caller checks again."""
+        from . import planner
+        generation = planner.worker_generation()
+        with self._locks_guard:
+            lock = self._locks.setdefault(generation, threading.Lock())
+        with lock:
             if self._result is None:
                 self._result = _routable_on_worker(self.graph, *self._args)
             return self._result
