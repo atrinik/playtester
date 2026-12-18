@@ -2047,13 +2047,20 @@ farm choice only ever found no route there.
   hunt becomes `_key_hunt`, a `KeyHuntTask`: a `NavigateThenTask` to the
   carrier's map with an errand's route budget (not a farm's), fighting
   the carrier by name with the circuit's own farm (`_farm_trip`: build,
-  spawn plan, margins). It completes once the lock is in her access. It
-  fails on a death after it started, when its walk fails, when its fight
-  ends without the key, or after 15 minutes without the key: the walk from
-  a nearby farm plus a respawn wait, well under autoplay's 20-minute stall
-  watch, which would quarantine the carrier's map. At the cap a fight or
-  loot under way is finished first, for at most 3 minutes more. A failure
-  backs that lock off for 6 hours. Its end clears her actions and combat.
+  spawn plan, margins). Its walk ends on the square the farm pulls the
+  carrier from (the spawn plan's `pull_squares`), or beside the carrier's
+  spawn when it has none: the farm's patrol never steps inside another
+  resident's pull range, and live (2026-12-18) it found no step from the
+  west edge of Vlassa's map to Vlassa's corner, so she held there until
+  the cap. It completes once the lock is in her access. It fails on a
+  death after it started, when its walk fails, when its fight ends
+  without the key, after 15 minutes on the carrier's map without the key
+  (from her first arrival there: a respawn wait, well under autoplay's
+  20-minute stall watch, which would quarantine the carrier's map), or
+  after 30 minutes in all. The map cap used to count from the start, and
+  live the careful-clear walk to Vlassa took 11.5 of its 15 minutes. At
+  either cap a fight or loot under way is finished first, for at most 3
+  minutes more. A failure backs that lock off for 6 hours. Its end clears her actions and combat.
   It is a maintenance trip (`SERVICE_ATTRIBUTES`), dropped at a handover
   like other discretionary trips (`key-hunt-dropped`); a hunt lost with its
   circuit or a restart waits an hour from its start. A death or emergency
