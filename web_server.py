@@ -1107,7 +1107,7 @@ class DashboardState:
 
     def interpreter(self) -> dict[str, Any]:
         """The optional interpreter's indicator (interpreter.py): off or the
-        model, its queue, facts produced and the last error. In-memory
+        model, its queue, facts produced, rejects with reasons and the last error. In-memory
         counters only; never the endpoint or its key."""
         try:
             return dict(self.client.interpreter.status())
