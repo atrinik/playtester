@@ -62,7 +62,7 @@ guidance.
 The action tools (`task_*`, `set_*`, `retry_learn`, `act_*`) are not
 offered one by one: `propose_action`'s `tool` is an enum of their names,
 and `describe_action` gives one's schema when the model needs it. This
-keeps the tool specs at about 3,300 tokens (len(JSON)/4), against about
+keeps the tool specs at about 3,000 tokens (len(JSON)/4), against about
 6,400 with every action spec listed. A direct call of an action tool is
 refused with "use propose_action"; arguments that fail the registry's
 schema make no proposal, and the error goes back to the model to retry.
