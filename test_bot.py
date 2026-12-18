@@ -58471,6 +58471,48 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.assertEqual(len(client.direct_moves), 1)
         self.assertIsNone(walk._cone_helper)
 
+    def test_a_walk_cone_waits_for_the_heal_of_the_walks_safety_now(self):
+        """A recovery's careful walk replaces the walk's safety mid-walk
+        (RecoveryTask._careful): the cone helper fights with the safety the
+        walk has now, so a heal that one has in flight holds the cone."""
+        client, _, walk = self.walk((9, 8), (10, 8), errand="aoe")
+        self.assertTrue(self.defend(client, walk))
+        self.assertEqual(len(self.casts(client)), 1)
+        self.wait(client, walk._cone_helper, damage=12)
+        walk.safety = SafetyPolicy()
+        walk.safety._heal_pending = (time.monotonic(), 0, self.HEAL,
+                                     c.TYPE_SPELL, 1)
+        self.defend(client, walk)
+        self.assertEqual(len(self.casts(client)), 1)
+        self.assertIs(walk._cone_helper.safety, walk.safety)
+
+    def test_a_walk_cone_is_settled_before_a_sword_swing(self):
+        """Her cone kills one of two: the cone case ends with the cast
+        still unsettled, and she fights the other with her sword. The
+        cone's own answer settles it on the next walk tick, so the swing's
+        timer later is not read as that cone dropped: no cast-dropped, no
+        silent refusal (with its SP refund), when a pack comes again."""
+        client, _, walk = self.walk((9, 8), (10, 8), errand="aoe")
+        client.state.stats["weapon_speed"] = self.SWING_TIME
+        self.assertTrue(self.defend(client, walk))
+        helper = walk._cone_helper
+        self.assertIsNotNone(helper._cone_cast_sent)
+        client.state.map.tile(10, 8).objects.clear()  # it died
+        self.wait(client, helper, damage=12)
+        walk._last_defense_action = 0.0
+        self.assertTrue(self.defend(client, walk))
+        self.assertIsNone(helper._cone_cast_sent)
+        self.assertEqual(client.combat[-1], True)
+        self.assertEqual(client.swings, [100])
+        # A pack again, after the swing's timer.
+        client.state.map.tile(10, 8).objects[3] = MapObject(
+            3, 1, 0, 0, name="kobold", target_id=101, target_hp=100)
+        self.wait(client, helper, seconds=4.0)
+        self.assertTrue(self.defend(client, walk))
+        self.assertEqual(len(self.casts(client)), 2)
+        self.assertNotIn("cast-dropped", self.actions(client))
+        self.assertEqual(client.refusals, [])
+
     def test_a_walk_holding_its_square_holds_between_casts(self):
         """An approach stand holding a defensible square (holding): between
         casts she does not step off it from the kobold beside her. Entering

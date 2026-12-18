@@ -6739,6 +6739,11 @@ class NavigateThenTask(BotTask):
                 # Made mid-call: lent the walk's terrain as from the start.
                 helper.walk_terrain_lent = self._walk_terrain(client)
                 self._cone_helper = helper
+        if self._cone_helper is not None:
+            # The walk's safety as it is now: a recovery's careful walk
+            # replaces it mid-walk (RecoveryTask._careful), and a cone must
+            # see the heal that safety has in flight (cast_timer_ready).
+            self._cone_helper.safety = self.safety
         return self._cone_helper
 
     @staticmethod
@@ -7550,8 +7555,16 @@ class NavigateThenTask(BotTask):
             self.task if isinstance(self.task, FarmTask) else None,
             self._cone_helper) if task is not None]
         terrain = self._walk_terrain(client)
+        now = time.monotonic()
         for task in lent:
             task.walk_terrain_lent = terrain
+            if task._cone_cast_sent is not None:
+                # A cone of this walk's still unanswered is settled first,
+                # every tick, by the answer it got (cast_timer_ready): left
+                # until the next cone fight, a sword swing's timer in
+                # between would read as that cone dropped (a false
+                # cast-dropped, silent refusal and SP refund).
+                task.cast_timer_ready(client, now)
         try:
             return await self._defend_walk(client, own_walk=own_walk,
                                            passers=passers)
