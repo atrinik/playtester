@@ -60936,6 +60936,9 @@ class InterpreterTests(unittest.TestCase):
 from .test_lock_trials import (LockMemoryTests, LockTrialClientTests,  # noqa: E402,F401
                                LockTrialPreconditionTests, LockTrialRankingTests,
                                LockTrialResolutionTests)
+# Model-made choices within safe bounds (choices.py) live in their own module.
+from .test_choices import (ChoiceBrokerTests, ChoiceSafetyTests,  # noqa: E402,F401
+                           OwnerOverrideTests, RoutedChoiceTests)
 
 
 if __name__ == "__main__":

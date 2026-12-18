@@ -32,6 +32,7 @@ from .alerts import ProgressWatch
 from .memory import FEEDBACK_RENDER_STATUSES, FEEDBACK_SYNC_STATUSES, BotMemory
 from .metrics import BotMetrics
 from . import facts as fact_parsers
+from .choices import ChoiceBroker
 from .interpreter import NullInterpreter, SOURCES as _INTERPRETER_SOURCES
 from . import feedback
 from . import feedback_producers
@@ -432,6 +433,15 @@ class AtrinikClient:
         # no-op) unless the owner configures an endpoint; ``_observe`` only
         # offers it readings, it never waits on it.
         self.interpreter = NullInterpreter()
+        # Her model-made choices within safe bounds (choices.py, 4.15): off
+        # (her rules' picks, no thread) unless the owner configures an
+        # endpoint. Owner overrides reach it through ``choices.overrides``
+        # (the chat store); the active owner goals through ``owner_goals``
+        # (a callable or a list of strings), her current task through
+        # ``choice_goal`` (set by the CLI).
+        self.choices = ChoiceBroker()
+        self.owner_goals: Any = None
+        self.choice_goal: Any = None
         # Her own readings (observations.py), kept in memory's observations
         # table. The authored-text index is loaded by the CLI at start-up;
         # without it only unattributed fact lines are kept.

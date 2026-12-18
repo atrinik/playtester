@@ -1213,6 +1213,8 @@ class GearExaminer:
         self.paused_until = float("-inf")
         self.old_score: Callable[[Item], int] | None = None
         self.recall = True
+        # Conclusions asked of the model, by item tag (choices.py).
+        self.concluding: dict[int, Any] = {}
 
     @staticmethod
     def wanted(item: Item, policy: Any) -> bool:
@@ -1274,6 +1276,7 @@ class GearExaminer:
                     "base": base_to_json(parse_description(shown) or BaseStats()),
                     "at": time.time()}
                 item.extra.pop("gear_examine_attempts", None)
+                self._ask_conclusion(client, item, text)
             self.pending = None
             return True
         if self.clock() - sent_at <= self.ANSWER_TIMEOUT:
@@ -1320,6 +1323,8 @@ class GearExaminer:
             # this answer goes next, not her next gear item.
             return False
         now = self.clock()
+        if self.concluding:
+            self.settle_conclusions(client)
         self.shadow(client)
         # The "+N with no effect" feedback producer reads the same gear
         # (AtrinikClient.note_equipment_feedback); it only writes a draft.
@@ -1332,18 +1337,125 @@ class GearExaminer:
                 not getattr(client.state, "inventory_replay_complete", True) or
                 self.other_examine_pending(client)):
             return False
-        item = next((item for item in sorted(
+        candidates = [item for item in sorted(
             client.state.inventory,
             # What she wears first: the panel compares against it.
             key=lambda item: not item.flags & c.ITEM_APPLIED)
             if self.wanted(item, policy) and
-            now >= float(item.extra.get("gear_examine_retry_at", 0.0) or 0.0)), None)
+            now >= float(item.extra.get("gear_examine_retry_at", 0.0) or 0.0)]
+        if not candidates:
+            return False
+        item = self._routed_examine(client, candidates)
         if item is None:
+            # Which one is still being asked (EXAMINE_CHOICE_WAIT).
             return False
         self.pending = (item.tag, item.name, client.state.message_count, now)
         self.last_sent = now
         await examine(item.tag)
         return True
+
+    # Model-made choices (choices.py): which item to examine next waits at
+    # most this long (nothing is examined meanwhile); what an examination
+    # concludes is asked when its answer is read and matters only at her
+    # next sale, so it may take longer (her rules hold until then).
+    EXAMINE_CHOICE_WAIT = 10.0
+    CONCLUSION_WAIT = 120.0
+    CONCLUSIONS = ("keep", "sell", "equip")
+
+    def _routed_examine(self, client: Any, candidates: list[Item]) -> Item | None:
+        """Her rules' next item (what she wears first, then inventory
+        order), or the one the model picked among them; None while asked."""
+        from . import choices
+        broker = choices.broker(client)
+        if not broker.active and not broker.has_overrides("examine"):
+            return candidates[0]
+        options = [choices.Option(str(item.tag), item.name, {
+            "type": GEAR_LABELS.get(item.item_type, "Container"),
+            "worn": bool(item.flags & c.ITEM_APPLIED), "level": item.required_level,
+            "tries": int(item.extra.get("gear_examine_attempts", 0) or 0)})
+            for item in candidates[:choices.MAX_OPTIONS]]
+        decision = broker.decide(
+            choices.request(client, "examine", "next", options, str(candidates[0].tag)),
+            wait=self.EXAMINE_CHOICE_WAIT)
+        if decision is None:
+            return None
+        chosen = next((item for item in candidates if str(item.tag) == decision.pick),
+                      candidates[0])
+        broker.done(decision, f"examined {chosen.name}")
+        return chosen
+
+    def rules_conclusion(self, client: Any, item: Item) -> tuple[str, dict[str, str]]:
+        """Her rules' conclusion about an examined item and the bound that
+        keeps each other conclusion out ("" when allowed): an item she wears
+        is only kept (no option); a protected one (InventoryPolicy.preserve
+        or should_lock) is kept, and selling it is bound "protected-item";
+        identified junk (sellable_junk) is sold, and keeping it is allowed;
+        anything else is kept, selling it bound "not-junk". Keeping it as a
+        candidate to equip is allowed for gear she could wear."""
+        policy = self.policy
+        if policy is None or item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID):
+            return "keep", {}
+        level = int((getattr(client.state, "stats", None) or {}).get("level", 0) or 0)
+        wearable = (item.item_type in GEAR_LABELS and policy.identified(item) and
+                    not item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED) and
+                    item.required_level <= level)
+        if policy.sellable_junk(item):
+            rules, sell = "sell", ""
+        elif policy.preserve(item) or policy.should_lock(item):
+            rules, sell = "keep", "protected-item"
+        else:
+            rules, sell = "keep", "not-junk"
+        return rules, {"keep": "", "sell": sell,
+                       "equip": "" if wearable else "not-wearable"}
+
+    def _ask_conclusion(self, client: Any, item: Item, text: str) -> None:
+        from . import choices
+        broker = choices.broker(client)
+        if not broker.active and not broker.has_overrides("conclusion", str(item.tag)):
+            return
+        rules, bounds = self.rules_conclusion(client, item)
+        if not bounds:
+            return
+        stats = None
+        try:
+            stats = item_effective_stats(client, item)
+        except Exception:   # a description she cannot read changes nothing
+            stats = None
+        facts: dict[str, Any] = {"item": item.name, "examined": text[:120],
+                                 "worn": bool(item.flags & c.ITEM_APPLIED)}
+        if stats is not None:
+            facts.update((label, value) for label, value in stat_lines(stats)[:8])
+        labels = {"keep": "keep it", "sell": "sell it at her next shop visit",
+                  "equip": "keep it as a candidate to equip"}
+        options = [choices.Option(name, labels[name], facts if name == rules else {},
+                                  bounds[name]) for name in self.CONCLUSIONS]
+        self.concluding[item.tag] = choices.request(
+            client, "conclusion", str(item.tag), options, rules)
+        self.settle_conclusions(client)
+
+    def settle_conclusions(self, client: Any) -> None:
+        """Write each answered conclusion to its item (``choice_verdict``,
+        read by tasks.JunkPolicy at her next sale); her rules hold until
+        then, and for an item gone or renamed."""
+        from . import choices
+        broker = choices.broker(client)
+        for tag, request in list(self.concluding.items()):
+            item = client.state.items.get(tag)
+            if item is None:
+                self.concluding.pop(tag, None)
+                continue
+            decision = broker.decide(request, wait=self.CONCLUSION_WAIT)
+            if decision is None:
+                continue
+            self.concluding.pop(tag, None)
+            if decision.source == "rules":
+                item.extra.pop("choice_verdict", None)
+                continue
+            item.extra["choice_verdict"] = {"verdict": decision.pick,
+                                            "source": decision.source,
+                                            "name": item.name,
+                                            "overridden": decision.overridden}
+            broker.done(decision, f"{decision.pick}: {item.name}")
 
     def shadow(self, client: Any, *, force: bool = False) -> None:
         """Log where the old name score would choose differently from

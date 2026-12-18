@@ -17,7 +17,7 @@ function applyStyles(root) {
 }
 
 const LIVE_KEYS = "phase,connected,character,stats,level_progress,target,current_action,task,last_task,map,inventory,inventory_ready,ground,messages,interface,economy,conditions,protections,skills,party,alerts,engine_error";
-const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,farm_spots,navigation_spots,unlocks,key_hunts,equipment,route_blocks,route_learned,dialogue_edges,route_shadow,interpreter";
+const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,farm_spots,navigation_spots,unlocks,key_hunts,equipment,route_blocks,route_learned,dialogue_edges,route_shadow,choices,interpreter";
 // Server inventory also carries objects the real client keeps out of the bag.
 const HIDDEN_TYPES = new Set([29, 43, 105, 114]); // spell, skill, poisoning, force
 const CATEGORIES = [
@@ -867,6 +867,7 @@ function renderFacts(k) {
     (k.persist_tile_facts ? "put a potion before a spell there (persist_tile_facts on)" : "are recorded only (persist_tile_facts off)");
   const when = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
   renderInterpreter();
+  renderChoices();
   const rows = (k.facts || []).map(f => {
     const row = node("div", "reading fact");
     const head = node("div", "reading-head");
@@ -890,6 +891,19 @@ function renderInterpreter() {
   $("#interpreter-summary").textContent = !i.active ? "Interpreter: off (no endpoint configured; no text leaves her)" :
     `Interpreter: ${i.model} · ${i.queue}/${i.queue_limit} queued · ${i.facts} hypothes${i.facts === 1 ? "is" : "es"} · ${i.answered} read` +
     (i.last_error ? ` · last error: ${i.last_error}` : "");
+}
+// Her model-made choices within safe bounds (choices.py): a one-line
+// readout under the interpreter's. The internals panel shows the full
+// slow.choices (counts, causes, recent). textContent only.
+function renderChoices() {
+  const c = slow.choices;
+  if (!c) { $("#choices-summary").textContent = ""; return; }
+  if (!c.active) { $("#choices-summary").textContent = "Model choices: off (her rules decide)" + (c.overrides ? ` · ${c.overrides} owner override(s)` : ""); return; }
+  const total = k => Object.values(c.counts || {}).reduce((n, v) => n + (v[k] || 0), 0);
+  const last = (c.recent || [])[0];
+  $("#choices-summary").textContent = `Model choices: ${c.model} · ${total("model")} by the model, ${total("rules")} by her rules, ${total("owner")} by the owner` +
+    (last ? ` · last: ${last.kind} ${last.pick}${last.cause ? ` (${last.cause})` : ""}` : "") +
+    (c.last_error ? ` · last error: ${c.last_error}` : "");
 }
 // ---------- learned route subjects (read-only; docs/ROUTING.md 4.4, 4.8) ----------
 // Built with node() and textContent only. route_costs.py reads the same rows.
