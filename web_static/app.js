@@ -35,12 +35,12 @@ let live = {}, slow = {}, selectedTag = null, unreadChat = 0, lastMessageTime = 
 
 // ---------- feedback ----------
 let toastTimer = 0;
-function toast(text, error = false) {
+function toast(text, error = false, ms = 3200) {
   const el = $("#toast");
   el.textContent = text;
   el.className = error ? "show error" : "show";
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (el.className = ""), 3200);
+  toastTimer = setTimeout(() => (el.className = ""), ms);
 }
 async function post(path, data) {
   const r = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data) });
@@ -103,7 +103,8 @@ function renderAlerts() {
 // its full text (touch screens and keyboards get no tooltip).
 $("#alerts").addEventListener("click", e => {
   const alert = e.target.closest(".alert");
-  if (alert) toast(alert.title);
+  // Long alerts stay long enough to read: 60 ms a character, 3.2 to 15 s.
+  if (alert) toast(alert.title, false, Math.min(15000, Math.max(3200, 60 * alert.title.length)));
 });
 function renderHeader() {
   const s = live.stats || {}, lp = live.level_progress || {}, m = live.map || {};

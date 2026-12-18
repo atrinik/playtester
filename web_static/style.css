@@ -183,7 +183,7 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-
 .where { min-width: 6rem; }
 .brand, .status { flex-shrink: 0; }
 .alert { font-size: 12px; padding: .1rem .5rem; border-radius: 999px; border: 1px solid currentColor;
-  flex: 0 1 auto; min-width: 3rem; max-width: 28rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; line-height: inherit; }
+  flex: 0 1 auto; min-width: 3rem; max-width: 28rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .alert.critical { color: #ff8a8a; background: #3a1d1d; }
 .alert.warn { color: #f3c969; background: #33291a; }
 .alert.info { color: #9cc8ff; background: #1b2a3d; }
