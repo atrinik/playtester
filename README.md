@@ -1582,7 +1582,9 @@ them. An event-loop stall over a second is logged, recorded as
 
 An optional offline interpreter reads authored books and quest texts that
 no fixed parser explained through an OpenAI-compatible local endpoint the
-owner configures, and stores what it finds as hypotheses (confidence at
+owner configures (point it at a local or lab host: that host receives her
+readings and the key; a public IP literal logs a warning, and no proxy is
+used), and stores what it finds as hypotheses (confidence at
 most 0.5, parser `llm/<model>/<prompt version>`). It is off by default:
 without `--interpreter-url` (`ATRINIK_BOT_INTERPRETER_URL`) nothing runs
 and no text leaves the process. `--interpreter-model`

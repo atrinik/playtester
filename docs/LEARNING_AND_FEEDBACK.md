@@ -662,6 +662,10 @@ monologues, quest descriptions. It is **optional and off by default**:
   ends in `/v1` or in `/chat/completions` is kept), with
   `Authorization: Bearer <key>` when a key file is given. It runs only in
   the `web` and `autoplay` modes, which load the authored-text index.
+- **Local only, by configuration.** The owner must point the URL at a
+  local or lab host: whatever host it names receives her readings and the
+  key. The bot does not resolve names to check this (resolution varies),
+  but a URL whose host is a public IP literal logs a warning at start.
 - **Configuration** (CLI flag, or the environment variable as its
   default):
 
@@ -674,8 +678,9 @@ monologues, quest descriptions. It is **optional and off by default**:
   The key is never taken on the command line. The key file must be a
   regular file the bot's user owns, mode 0600 or 0400, of at most 4 KiB,
   holding one key; it is read once at start, sent only in the header, and
-  never logged, shown or stored. No redirect is followed, so the key never
-  reaches another host. A bad URL or key file leaves the interpreter off
+  never logged, shown or stored. No proxy is used (the environment's
+  `http_proxy` and `https_proxy` are ignored) and no redirect is followed,
+  so the key never reaches another host. A bad URL or key file leaves the interpreter off
   with one error line, and play goes on.
 - **Input.** Her stored readings that are `authored = 1`, of the reading
   kinds (`book`, `scroll`, `npc`, `journal`: books, NPC talk and quest
@@ -691,10 +696,18 @@ monologues, quest descriptions. It is **optional and off by default**:
   writes through `BotMemory`, one connection per call. The queue holds 50
   ids and drops the oldest; when it is empty the thread refills it from
   her memory at most once a minute, so a dropped or failed reading comes
-  back. Errors (no connection, timeout, HTTP 401/403/408/429/5xx) back
-  off from 15 s, doubling, to 10 minutes, and leave the reading unanswered.
-  A reading the endpoint refuses with another 4xx three times in a row is
-  marked answered.
+  back.
+- **Retries.** Anything that says more about the endpoint than about the
+  reading backs off from 15 s, doubling, to 10 minutes, and leaves the
+  reading unanswered: no connection, a timeout, a broken HTTP response,
+  any 3xx, HTTP 401, 403, 404, 405, 408, 415, 429 or 5xx, a 200 that is
+  not a chat completion, and an answer cut at the token limit
+  (`finish_reason` "length"). Another 4xx (a 400, say) backs off too.
+  Only once some reading has been answered through this endpoint since
+  start does a reading refused with such a 4xx three times count as
+  answered, so a gateway that refuses `think`, `response_format` or the
+  schema only backs off and never burns her backlog. Refusals count per
+  character and reading. The back-off resets only on a real answer.
 - **Output.** The request sends `"think": false` (Qwen3 thinks by
   default), `temperature` 0 and `response_format` with a strict JSON
   schema: `{"facts": [{"kind", "name", "attack", "quote", "confidence"}]}`.
@@ -702,8 +715,12 @@ monologues, quest descriptions. It is **optional and off by default**:
   stripped first). A fact is kept only if its kind is `key-name`,
   `key-holder`, `weakness`, `immunity` or `quest-part`, its name appears in
   the text and is one she knows (the names `facts.parse` matches,
-  `AuthoredContent.names`; a plural counts), and a weakness or immunity
-  names an attack type the server knows. Its detail is the quote only when
+  `AuthoredContent.names`), it is not a generic name (`key`, `special key`,
+  `door`, `gate`, `lever`, `lock` and their plurals), and a weakness or
+  immunity names an attack type the server knows. A plural names its
+  singular: the last word's `-ies`, `-ves`, `-es` and `-s` endings and a
+  few irregular plurals (`men`, `children`, `mice`, `teeth`, ...) are
+  tried. The value stored is that known name, casefolded and singular. Its detail is the quote only when
   the quote is in the text. At most ten a reading. Everything else is
   discarded and counted. Kept facts have
   `parser = "llm/<model>/p1"`, status `candidate` and confidence at most
@@ -711,7 +728,11 @@ monologues, quest descriptions. It is **optional and off by default**:
 - **Hypotheses, enforced in code.** `facts.is_hypothesis` and
   `facts.HYPOTHESIS_PREFIX` name them. The store caps them at 0.5, never
   confirms one, never lets one relabel a fact a deterministic parser
-  stated, and lets a deterministic fact replace one. `BotMemory.facts`
+  stated (checked before the write and again inside the SQL upsert), and
+  lets a deterministic fact replace one's confidence, source and detail.
+  Over the fact cap, hypotheses are evicted before any deterministic
+  candidate. `fact_counts` counts deterministic facts unless asked for
+  hypotheses, and the Knowledge tab counts the two apart. `BotMemory.facts`
   leaves them out unless `include_hypotheses=True` (only the dashboard
   asks), `tile_facts` never returns one and `lock_clarity.generic` skips
   them. `BotMemory.hypotheses(character, kind=, subject=)` is the reader
