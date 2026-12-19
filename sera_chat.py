@@ -91,7 +91,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs
 
-from . import controls, embeddings, feedback, guidance
+from . import controls, embeddings, feedback, guidance, local_model
 from .feedback_producers import public_map, state_parts, versions
 from .farm_analyzer import OBJECTIVES
 from .interpreter import (InterpreterConfigError, Transport, endpoint_url, public_host,
@@ -104,8 +104,13 @@ MAX_TOOL_CALLS = 6
 REQUEST_TIMEOUT = 90.0
 TURN_SECONDS = 240.0
 TOOL_TIMEOUT = 30.0
-MAX_TOKENS = 1024
-SUMMARY_TOKENS = 400
+# qwen3 reasons before every answer or tool call (some 300 to 1,500
+# tokens; the gateway cannot turn it off), so each budget leaves room for
+# that. A request cut at its budget with no answer and no tool call is
+# asked once more with RETRY_TOKENS and BRIEF_NUDGE.
+MAX_TOKENS = 2048
+RETRY_TOKENS = 3072
+SUMMARY_TOKENS = 1536
 TEMPERATURE = 0.3
 # The model's context is 16k tokens: about 5k go to the tool specs, so the
 # history, the summary and one turn's tool results share the rest.
@@ -138,7 +143,12 @@ RECALL_SECONDS = 3.0
 FEEDBACK_CHECK_SECONDS = 5.0
 TITLE_CHARS = 100
 ERROR_LIMIT = 160
-_THINK = re.compile(r"<think>.*?(?:</think>|\Z)", re.S | re.I)
+# The model's reasoning kept with a Sera turn, for the tab's Thinking toggle.
+REASONING_CHARS = 4_000
+NO_ANSWER = "the model gave no answer"
+OUT_OF_ROOM = "she ran out of room thinking; try a narrower question"
+BRIEF_NUDGE = ("Your last attempt ran out of room while thinking. Think briefly, then "
+               "answer in a few plain sentences or call one tool.")
 # The persona's own name is never redacted, even when it is the character's.
 PERSONA = "Sera"
 
@@ -189,9 +199,66 @@ class Refused(Exception):
 
 
 def strip_think(text: Any) -> str:
-    """The answer without qwen3's ``<think>`` blocks (an unclosed one, cut
-    at the token limit, is dropped to the end)."""
-    return _THINK.sub("", str(text or "")).strip()
+    """The answer without qwen3's reasoning (local_model.split_think: a
+    paired or unclosed ``<think>`` block, or reasoning that only a
+    ``</think>`` ends)."""
+    return local_model.split_think(text)[0]
+
+
+BAD_ARGUMENTS = ("arguments are not valid JSON (cut off?); call the tool again with "
+                 "complete, shorter arguments")
+
+
+def echo_call(call: Any, index: int) -> tuple[dict[str, Any], Any]:
+    """A requested tool call as it goes back into the conversation, and its
+    raw arguments for ``call_tool``. Arguments that do not parse (a call
+    cut at the token limit) are echoed as ``{}``; ``call_tool`` gives the
+    model the error."""
+    call = call if isinstance(call, dict) else {}
+    function = call.get("function")
+    function = function if isinstance(function, dict) else {}
+    raw = function.get("arguments")
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        echoed = json.dumps(parsed if isinstance(parsed, dict) else {},
+                            ensure_ascii=False)
+    except (ValueError, TypeError, RecursionError):
+        echoed = "{}"
+    return {"id": str(call.get("id") or f"call{index}"), "type": "function",
+            "function": {"name": str(function.get("name") or ""),
+                         "arguments": echoed}}, raw
+
+
+def done_note(job: Any, data: dict[str, Any]) -> str:
+    """What a turn that ended without an answer had already done, so its
+    error never reads as if nothing happened: ``""`` when nothing."""
+    done = []
+    if job.reports:
+        numbers = [f"#{item}" for item in job.reports if item is not None]
+        done.append("queued feedback" + (f" {', '.join(numbers)}" if numbers else ""))
+    proposed = len(data.get("proposals") or [])
+    if proposed:
+        done.append(f"proposed {proposed} card{'s' if proposed != 1 else ''} above")
+    if job.applied:
+        done.append(f"applied {job.applied} guidance item{'s' if job.applied != 1 else ''}")
+    return f", but she {' and '.join(done)}" if done else ""
+
+
+def _fit_reasoning(data: dict[str, Any]) -> dict[str, Any]:
+    """``data`` with its (screened) ``reasoning`` cut to REASONING_CHARS,
+    and shorter still if the whole would not fit DATA_CHARS, so the
+    reasoning never costs the turn its tools and proposals."""
+    reasoning = data.pop("reasoning", None)
+    if not isinstance(reasoning, str) or not reasoning:
+        return data
+    limit = REASONING_CHARS
+    while limit >= 100:
+        cut = reasoning if len(reasoning) <= limit else reasoning[:limit].rstrip() + "\u2026"
+        fitted = {**data, "reasoning": cut}
+        if len(json.dumps(fitted, ensure_ascii=False, default=str)) <= DATA_CHARS:
+            return fitted
+        limit //= 2
+    return data
 
 
 def may_confirm(headers: dict[str, str] | None) -> bool:
@@ -611,6 +678,8 @@ class _Job:
     turn: int
     text: str
     filed: int = 0          # file_feedback calls that reached the screen
+    reports: list[Any] = field(default_factory=list)   # feedback ids queued
+    applied: int = 0        # guidance applied at once
 
 
 class SeraChat:
@@ -748,7 +817,9 @@ class SeraChat:
     def record(self, character: str, session: str, role: str, text: str,
                data: dict[str, Any] | None = None) -> int:
         screen = self.screen()
-        clean, _ = controls.fit(screen.value(data or {}), DATA_CHARS)
+        # The reasoning is screened like the text, and only then cut, so a
+        # cut never leaves part of a private name.
+        clean, _ = controls.fit(_fit_reasoning(screen.value(data or {})), DATA_CHARS)
         return self.memory().append_sera_turn(character, session, role,
                                               screen.text(text), clean,
                                               at=self.clock(), timeout=5.0)
@@ -757,7 +828,15 @@ class SeraChat:
         """One owner message: the model's answer, its proposals and guidance."""
         try:
             text, data = self.turn(job)
-            self.record(job.character, job.session, "sera", text or "(no answer)", data)
+            if not text:
+                # Only reasoning (or nothing): an error turn, never an
+                # empty bubble. Its reasoning stays behind the toggle.
+                why = OUT_OF_ROOM if data.pop("out_of_room", False) else NO_ANSWER
+                self._error(why)
+                self.record(job.character, job.session, "error",
+                            f"Sera could not answer: {why}{done_note(job, data)}", data)
+                return
+            self.record(job.character, job.session, "sera", text, data)
             self.answered += 1
         except Exception as error:   # every failure is an error turn
             known = isinstance(error, (Refused, controls.ToolError, sqlite3.Error,
@@ -806,9 +885,13 @@ class SeraChat:
             window.update(int(turn["id"]) for turn in kept)
         older = turns[:len(turns) - len(kept)]
         if older:
-            summary = self.summarise(summary, older)
-            memory.set_sera_summary(character, session, summary, older[-1]["id"],
-                                    timeout=5.0)
+            made = self.summarise(summary, older)
+            if made is not None:
+                summary = made
+                memory.set_sera_summary(character, session, summary, older[-1]["id"],
+                                        timeout=5.0)
+            # A failed or cut summary keeps summary_through: those turns stay
+            # unsummarised and are tried again next time.
         messages = []
         if summary:
             # A note in the conversation, never a system instruction: the
@@ -875,26 +958,41 @@ class SeraChat:
             return {"role": "assistant", "content": turn["text"]}
         return {"role": "user", "content": f"[dashboard] {turn['text']}"}
 
-    def summarise(self, summary: str, turns: list[dict[str, Any]]) -> str:
+    def summarise(self, summary: str, turns: list[dict[str, Any]]) -> str | None:
+        """The new summary of ``summary`` and ``turns``; None when it failed
+        or was cut (the caller keeps the old one and its turns)."""
         lines = [f"{turn['role']}: {turn['text']}" for turn in turns]
-        text = ("Earlier summary:\n" + summary + "\n\n" if summary else "") + \
-            "\n".join(lines)
+        # The earlier summary is always kept whole; only the newest turns
+        # are cut to the budget (from the front), so failed summaries that
+        # leave turns unsummarised never push the earlier summary out.
+        head = "Earlier summary:\n" + summary + "\n\n" if summary else ""
+        text = head + "\n".join(lines)[-max(0, SUMMARY_INPUT_CHARS - len(head)):]
         try:
-            reply = self.complete([{"role": "system", "content": SUMMARY_PROMPT},
-                                   {"role": "user", "content": text[-SUMMARY_INPUT_CHARS:]}],
-                                  tools=None, max_tokens=SUMMARY_TOKENS)
-            made = strip_think(reply.get("content"))
+            reply, finish = self.complete(
+                [{"role": "system", "content": SUMMARY_PROMPT},
+                 {"role": "user", "content": text}],
+                tools=None, max_tokens=SUMMARY_TOKENS)
+            if finish == "length":
+                # Cut: a partial summary, or reasoning leaked untagged into
+                # the content. Never stored; the previous one stays.
+                raise Refused("the summary was cut at the token limit")
+            # The answer only: the reasoning is never part of a summary.
+            made = local_model.split_message(reply)[0]
+            if not made:
+                raise Refused("no summary in the answer")
         except Refused as error:
-            log.info("chat: summary failed (%s); older turns dropped", error)
-            made = summary
+            log.info("chat: summary failed (%s); its turns are tried again next time",
+                     error)
+            return None
         return made[:SUMMARY_CHARS]
 
     # -- the gateway --
 
     def complete(self, messages: list[dict[str, Any]], *, tools: list | None,
                  max_tokens: int = MAX_TOKENS, deadline: float | None = None
-                 ) -> dict[str, Any]:
-        """One chat completion; its message. Refused for any failure."""
+                 ) -> tuple[dict[str, Any], str]:
+        """One chat completion; its message and finish_reason. Refused for
+        any failure."""
         timeout = self.timeout
         if deadline is not None:
             timeout = min(timeout, deadline - time.monotonic())
@@ -902,7 +1000,9 @@ class SeraChat:
                 raise Refused("the turn ran out of time")
         body: dict[str, Any] = {"model": self.model, "messages": messages,
                                 "temperature": TEMPERATURE, "max_tokens": max_tokens,
-                                "stream": False, "think": False}
+                                "stream": False}
+        # No "think" field: through the gateway "think": false only moves
+        # qwen3's reasoning into the content (local_model).
         if tools:
             body.update(tools=tools, tool_choice="auto")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -924,12 +1024,13 @@ class SeraChat:
             raise Refused(f"the model answered HTTP {status}")
         try:
             reply = json.loads(raw.decode("utf-8"))
-            message = reply["choices"][0]["message"]
+            choice = reply["choices"][0]
+            message = choice["message"]
             if not isinstance(message, dict):
                 raise TypeError
         except (ValueError, KeyError, IndexError, TypeError, UnicodeDecodeError):
             raise Refused("the model's answer was not a chat completion") from None
-        return message
+        return message, str(choice.get("finish_reason") or "")
 
     # -- one turn --
 
@@ -945,19 +1046,55 @@ class SeraChat:
         calls, budget = 0, TURN_TOOL_CHARS
         used: list[str] = []
         made: list[str] = []
+        # The model's reasoning, for the tab only: never sent back to it,
+        # summarised, or used as guidance or feedback text.
+        thought: list[str] = []
+        retried = False
         while True:
             last = calls >= MAX_TOOL_CALLS
-            message = self.complete(messages, tools=None if last else specs,
-                                    deadline=deadline)
+            # After a cut, the rest of the turn has more room and a nudge
+            # at the end of the system prompt (one system message, first).
+            sent = messages if not retried else [
+                {"role": "system", "content": f"{SYSTEM_PROMPT}\n\n{BRIEF_NUDGE}"},
+                *messages[1:]]
+            message, finish = self.complete(
+                sent, tools=None if last else specs, deadline=deadline,
+                max_tokens=RETRY_TOKENS if retried else MAX_TOKENS)
+            answer, reasoning = local_model.split_message(message)
+            if reasoning:
+                thought.append(reasoning)
             requested = [] if last else list(message.get("tool_calls") or [])
+            # Cut at the budget with no tool call: reasoning took it (a few
+            # plain sentences never fill it), even when it leaked untagged.
+            cut = finish == "length" and not requested
+            if cut:
+                # Whatever it wrote is partial reasoning, shown only behind
+                # the toggle.
+                if answer:
+                    thought.append(answer)
+                answer = ""
+                if not retried:
+                    # Once more, with more room and a nudge to be brief.
+                    # The cut message is not kept.
+                    retried = True
+                    continue
             if not requested:
-                return strip_think(message.get("content")), {
-                    "tools": used, "proposals": made}
-            messages.append({"role": "assistant", "content": message.get("content") or "",
-                             "tool_calls": requested})
-            for call in requested:
-                function = call.get("function") or {}
-                name = str(function.get("name") or "")
+                data: dict[str, Any] = {"tools": used, "proposals": made}
+                if thought:
+                    data["reasoning"] = "\n\n".join(thought)
+                if cut:
+                    data["out_of_room"] = True
+                return answer, data
+            # Fallback ids count every call of the turn, so they never repeat.
+            requested = [echo_call(call, calls + index)
+                         for index, call in enumerate(requested)]
+            # Echoed with arguments that parse: a gateway refuses a history
+            # whose tool call it cannot read, which would end the turn.
+            messages.append({"role": "assistant", "content": answer,
+                             "tool_calls": [call for call, _ in requested]})
+            for call, raw in requested:
+                function = call["function"]
+                name = function["name"]
                 calls += 1
                 if calls > MAX_TOOL_CALLS:
                     result: Any = {"error": f"at most {MAX_TOOL_CALLS} tool calls a turn; "
@@ -966,13 +1103,13 @@ class SeraChat:
                     result = {"error": "no room for more tool results; answer with what "
                                        "you have"}
                 else:
-                    result = self.call_tool(name, function.get("arguments"), job, made)
+                    result = self.call_tool(name, raw, job, made)
                     used.append(name)
                 content = json.dumps(
                     shrink(result, min(TOOL_RESULT_CHARS, max(400, budget))),
                     ensure_ascii=False, default=str)
                 budget -= len(content)
-                messages.append({"role": "tool", "tool_call_id": str(call.get("id") or ""),
+                messages.append({"role": "tool", "tool_call_id": call["id"],
                                  "name": name, "content": content})
 
     def call_tool(self, name: str, raw: Any, job: _Job, made: list[str]) -> Any:
@@ -992,8 +1129,9 @@ class SeraChat:
             return self._on_loop(controls.run(name, args, self.backend))
         except (controls.ToolError, guidance.GuidanceError, Refused) as error:
             return {"error": str(error)}
-        except ValueError:
-            return {"error": "arguments are not valid JSON"}
+        except (ValueError, RecursionError):
+            # A tool call cut at the token limit lands here too.
+            return {"error": BAD_ARGUMENTS}
 
     def propose(self, name: str, args: Any, job: _Job, made: list[str]) -> Any:
         """A proposal of one action tool, its args checked against the
@@ -1112,6 +1250,7 @@ class SeraChat:
             outcome = self._on_loop(enqueue_feedback(self.server, spec))
             if not outcome.get("ok"):
                 raise Refused(f"not filed: {outcome.get('error')}")
+            job.reports.append(outcome["result"].get("feedback"))
             result = {"filed": True, **outcome["result"]}
             service = embeddings.service(self.client)
             if service.active and outcome["result"].get("new"):
@@ -1126,6 +1265,7 @@ class SeraChat:
                                        f"{verdict[2]:.2f}), an open issue; it is filed "
                                        "anyway, as the owner asked")
             return result
+        job.applied += 1
         return {"applied": True, "id": row["id"], "text": guidance.describe(row)}
 
     def redirect(self, tool: str, spec: dict[str, Any], summary: str, job: _Job,

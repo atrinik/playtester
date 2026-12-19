@@ -18,13 +18,19 @@ the owner configures (``POST {base}/v1/chat/completions``):
   (``QUEUE_LIMIT``, the oldest dropped). ``offer`` is the only call the
   game makes: a lock and a deque append, never I/O. When the queue is
   empty the thread fills it from her memory (``BACKLOG_SECONDS``), so a
-  dropped or failed reading is tried later. Errors that say more about the
+  dropped or failed reading is tried later. Live readings go first; after
+  each backlog reading it answers, the next backlog reading waits
+  ``BACKLOG_PACE_SECONDS``, so a long backlog never holds the gateway the
+  chat and choices share. Errors that say more about the
   endpoint than the reading (no connection, a broken response, a timeout,
   401/403/404/405/408/415/429, 3xx, 5xx, a 200 that is no chat completion)
   back off exponentially up to ``BACKOFF_MAX`` and leave the reading
   unanswered. Another 4xx, or an answer cut at the token limit, is a
   refusal of that reading: it backs off too, and once some reading was
-  answered through the endpoint, a third refusal skips the reading. Every database call goes through her ``BotMemory``,
+  answered through the endpoint, a third refusal skips the reading. An
+  answer that is reasoning only, cut at the token limit
+  (``local_model.NoAnswer``), answers the reading with nothing
+  (``NO_ANSWER``): no back-off, no error. Every database call goes through her ``BotMemory``,
   one connection per call.
 - **Output.** Strict JSON (``response_format`` with a JSON schema, then
   validation here). A fact is kept only if its kind is one of
@@ -66,7 +72,10 @@ from .observations import MARKUP, normalize
 
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "p1"
+# p2 (the larger MAX_TOKENS and no "think" field): every reading is read
+# once more, so those the old budget cut and skipped as answered under p1
+# get a real answer.
+PROMPT_VERSION = "p2"
 DEFAULT_MODEL = "medium"
 # Reading kinds sent (facts.READING_SOURCES): books, scrolls, NPC talk and
 # quest descriptions. Lock texts are short and the parsers cover them.
@@ -78,12 +87,20 @@ REQUEST_TIMEOUT = 120.0
 # The model's context is 16k tokens: about 12k characters of text fit with
 # the prompt and the answer.
 INPUT_CHARACTERS = 12_000
-MAX_TOKENS = 1024
+# The answer (at most FACTS_PER_READING claims, about 1k tokens) and
+# qwen3's reasoning before it (some 300 to 1,500 tokens: the gateway
+# cannot turn it off), within the 16k context and REQUEST_TIMEOUT.
+MAX_TOKENS = 2560
 FACTS_PER_READING = 10
 BACKOFF_START = 15.0
 BACKOFF_MAX = 600.0
 # How often an empty queue is filled from her memory.
 BACKLOG_SECONDS = 60.0
+# After answering a backlog reading (one _fill queued, not a live offer),
+# the next backlog reading waits this long: a backlog (the p2 re-read is
+# her whole one) never holds the gateway and model, which choices and the
+# chat share, for hours back to back. Live readings go first, at once.
+BACKLOG_PACE_SECONDS = 5.0
 # A reading the endpoint refuses (HTTP 4xx other than 401, 403, 404, 405,
 # 408, 415 and 429, or an answer cut at the token limit) this many times is
 # marked answered, so it never blocks
@@ -164,8 +181,9 @@ class NullInterpreter:
 
     def status(self) -> dict[str, Any]:
         return {"active": False, "model": "", "parser": "", "queue": 0,
-                "queue_limit": 0, "sent": 0, "answered": 0, "facts": 0,
-                "discarded": 0, "rejected": 0, "discard_reasons": {},
+                "queue_limit": 0, "backlog_queued": 0, "backlog_pace": 0.0,
+                "paced_until": None, "sent": 0, "answered": 0, "facts": 0,
+                "discarded": 0, "rejected": 0, "discard_reasons": {}, "no_answer": 0,
                 "last_reject": "", "last_reject_at": None, "dropped": 0,
                 "errors": 0, "last_error": "", "last_error_at": None,
                 "backoff_until": None, "recent": []}
@@ -220,8 +238,9 @@ def build_request(model: str, observation: dict[str, Any],
         "temperature": 0,
         "max_tokens": MAX_TOKENS,
         "stream": False,
-        # Qwen3 thinks by default; a clean JSON answer is wanted.
-        "think": False,
+        # No "think" field: through the gateway "think": false only moves
+        # qwen3's reasoning into the content (local_model); without it the
+        # reasoning comes apart, in reasoning_content.
         "response_format": {"type": "json_schema", "json_schema": {
             "name": "facts", "strict": True, "schema": RESPONSE_SCHEMA}},
     }
@@ -326,6 +345,10 @@ def _spelling(plain: str, text: str, start: int, found: str, known: str) -> str:
     "her names not loaded", "reading has no subject",
     # Not validation: a reading refused too often, skipped as answered.
     "reading skipped after refusals")
+# Not a discard and not an error: the model reasoned until the token
+# limit (or gave reasoning only) and no answer, so the reading is answered
+# with nothing. Counted in ``no_answer``, never in discard_reasons.
+NO_ANSWER = "no answer: reasoning took the token budget"
 
 
 def _fact(item: Any, text: str, plain: str, subject: str,
@@ -402,7 +425,8 @@ class LocalInterpreter:
                  transport: Transport = urllib_transport,
                  clock: Callable[[], float] = time.time,
                  queue_limit: int = QUEUE_LIMIT, timeout: float = REQUEST_TIMEOUT,
-                 backlog_seconds: float = BACKLOG_SECONDS):
+                 backlog_seconds: float = BACKLOG_SECONDS,
+                 backlog_pace: float = BACKLOG_PACE_SECONDS):
         self.url = endpoint_url(url)
         self.model = model.strip() or DEFAULT_MODEL
         self.tag = parser_tag(self.model)
@@ -410,6 +434,11 @@ class LocalInterpreter:
         self.store, self.names, self.character = store, names, character
         self.transport, self.clock = transport, clock
         self.timeout, self.backlog_seconds = timeout, backlog_seconds
+        self.backlog_pace = backlog_pace
+        # Queued entries that came from _fill, and when the next of them
+        # may go (BACKLOG_PACE_SECONDS).
+        self._backlog: set[tuple[str, int]] = set()
+        self.paced_until: float | None = None
         self.queue_limit = max(1, int(queue_limit))
         self._queue: collections.deque[tuple[str, int]] = collections.deque()
         self._lock = threading.Lock()
@@ -428,6 +457,7 @@ class LocalInterpreter:
         # Answers that kept nothing: validation working, not an error of
         # the endpoint (errors are only failures to get an answer).
         self.rejected = 0
+        self.no_answer = 0
         self.discard_reasons: collections.Counter[str] = collections.Counter()
         self.last_reject, self.last_reject_at = "", None
         self.backoff_until: float | None = None
@@ -447,15 +477,23 @@ class LocalInterpreter:
     # The game's side: no I/O.
 
     def offer(self, character: str, observation_id: int) -> None:
-        """Queue a reading; the oldest is dropped when the queue is full."""
+        """Queue a live reading; the oldest is dropped when the queue is
+        full. It goes before any backlog reading, unpaced."""
+        self._offer(character, observation_id, backlog=False)
+
+    def _offer(self, character: str, observation_id: int, *, backlog: bool) -> None:
         entry = (str(character), int(observation_id))
         with self._lock:
             if entry in self._queue:
+                if not backlog:
+                    self._backlog.discard(entry)   # offered live: no longer paced
                 return
             if len(self._queue) >= self.queue_limit:
-                self._queue.popleft()
+                self._backlog.discard(self._queue.popleft())
                 self.dropped += 1
             self._queue.append(entry)
+            if backlog:
+                self._backlog.add(entry)
         self._wake.set()
 
     def status(self) -> dict[str, Any]:
@@ -465,11 +503,16 @@ class LocalInterpreter:
             reasons = dict(self.discard_reasons.most_common())
             rejected, last_reject, last_reject_at = (
                 self.rejected, self.last_reject, self.last_reject_at)
+            no_answer = self.no_answer
+            backlog = len(self._backlog)
         return {"active": True, "model": self.model, "parser": self.tag,
-                "queue": queued, "queue_limit": self.queue_limit, "sent": self.sent,
+                "queue": queued, "queue_limit": self.queue_limit,
+                "backlog_queued": backlog, "backlog_pace": self.backlog_pace,
+                "paced_until": self.paced_until, "sent": self.sent,
                 "answered": self.answered, "facts": self.produced,
                 "discarded": self.discarded, "rejected": rejected,
-                "discard_reasons": reasons, "last_reject": last_reject,
+                "discard_reasons": reasons, "no_answer": no_answer,
+                "last_reject": last_reject,
                 "last_reject_at": last_reject_at, "dropped": self.dropped,
                 "errors": self.errors, "last_error": self.last_error,
                 "last_error_at": self.last_error_at, "backoff_until": self.backoff_until,
@@ -505,22 +548,39 @@ class LocalInterpreter:
                 self._wake.wait(waited)
                 self._wake.clear()
 
-    def _pop(self) -> tuple[str, int] | None:
+    def _pop(self, now: float) -> tuple[tuple[str, int] | None, bool]:
+        """The next reading and whether it is a backlog one: live readings
+        first; a backlog one only once its pace allows (else ``(None,
+        True)``)."""
         with self._lock:
-            return self._queue.popleft() if self._queue else None
+            for entry in self._queue:
+                if entry not in self._backlog:
+                    self._queue.remove(entry)
+                    return entry, False
+            if not self._queue:
+                return None, False
+            if self.paced_until is not None and now < self.paced_until:
+                return None, True
+            entry = self._queue.popleft()
+            self._backlog.discard(entry)
+            return entry, True
 
     def step(self) -> float:
         """Do one piece of work; how long to wait before the next (0: none)."""
         now = self.clock()
         if self.backoff_until is not None and now < self.backoff_until:
             return self.backoff_until - now
-        entry = self._pop()
+        entry, backlog = self._pop(now)
+        if entry is None and backlog:
+            return self.paced_until - now
         if entry is None:
             if now - self._backlog_at < self.backlog_seconds:
                 return self.backlog_seconds - (now - self._backlog_at)
             self._backlog_at = now
             self._fill()
-            entry = self._pop()
+            entry, backlog = self._pop(now)
+            if entry is None and backlog:
+                return self.paced_until - now
             if entry is None:
                 return self.backlog_seconds
         character, observation_id = entry
@@ -546,11 +606,14 @@ class LocalInterpreter:
         created = sum(1 for _, made in stored if made)
         self.produced += created
         self.discarded += discarded
-        self._remember(observation, found, discarded, created, parsed)
+        no_answer = reasons.pop(NO_ANSWER, 0) > 0
+        self._remember(observation, found, discarded, created, parsed,
+                       no_answer=no_answer)
         # Counted once the reading is stored: a store failure re-sends it.
         rejected = bool(parsed and discarded and not found)
         with self._lock:   # status() reads them from the dashboard's thread
             self.discard_reasons.update(reasons)
+            self.no_answer += no_answer
             if rejected:
                 self.rejected += 1
                 self.last_reject = ", ".join(
@@ -559,18 +622,25 @@ class LocalInterpreter:
                 self.last_reject_at = self.clock()
         if rejected:
             log.info("interpreter: answer kept nothing: %s", self.last_reject)
+        if backlog and self.backlog_pace > 0:
+            # A live offer wakes the thread and goes first meanwhile.
+            self.paced_until = self.clock() + self.backlog_pace
+            return self.backlog_pace
         return 0.0
 
     def _remember(self, observation: dict[str, Any], found: list[fact_parsers.Fact],
-                  discarded: int, created: int, parsed: bool) -> None:
+                  discarded: int, created: int, parsed: bool, *,
+                  no_answer: bool = False) -> None:
         """One answered reading for the dashboard: its source, the facts
         kept (at most RECENT_FACTS, as kind and name), how many were new
         and how many discarded, and the outcome: kept, rejected (no fact
-        validated), skipped (refused too often) or none (an empty answer).
+        validated), skipped (refused too often), no-answer (reasoning took the
+        token budget) or none (an empty answer).
         Authored readings only; never the text. Counts nothing."""
         name = normalize(MARKUP.sub("", str(observation.get("source_name") or "")))
         outcome = ("kept" if found else "skipped" if not parsed
-                   else "rejected" if discarded else "none")
+                   else "rejected" if discarded else "no-answer" if no_answer
+                   else "none")
         entry = {"at": self.clock(), "id": int(observation.get("id") or 0),
                  "source": str(observation.get("source_kind") or ""),
                  "name": name[:RECENT_NAME_CHARACTERS], "outcome": outcome,
@@ -585,7 +655,7 @@ class LocalInterpreter:
             return
         for observation_id in reversed(self.store().interpretation_candidates(
                 character, self.tag, SOURCES, limit=self.queue_limit)):
-            self.offer(character, observation_id)
+            self._offer(character, observation_id, backlog=True)
 
     def _interpret(self, character: str, observation: dict[str, Any]
                    ) -> tuple[list[fact_parsers.Fact], int, bool, "collections.Counter[str]"]:
@@ -600,6 +670,11 @@ class LocalInterpreter:
                                       self.timeout, label="interpreter")
         except Refused as refusal:
             return self._refused(character, observation, str(refusal))
+        except local_model.NoAnswer:
+            # The endpoint answered, with reasoning only: the reading is
+            # answered with nothing, no back-off and no error.
+            log.info("interpreter: %s", NO_ANSWER)
+            return [], 0, True, collections.Counter({NO_ANSWER: 1})
         reasons: collections.Counter[str] = collections.Counter()
         found, discarded = validate(answer, observation, self.names(), self.tag, reasons)
         return found, discarded, True, reasons

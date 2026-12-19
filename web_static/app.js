@@ -1083,8 +1083,8 @@ function internalsLearning(l, i, r) {
   rows.push(node("h3", "", "Interpreter"));
   if (!i || !i.active) rows.push(node("span", "muted", "Interpreter off: nothing is read by a model."));
   else {
-    rows.push(internalsRow(i.model, `${i.queue}/${i.queue_limit} queued`, "", `${i.sent} sent · ${i.answered} answered · ${i.facts} kept · ${i.discarded} discarded · ${i.dropped} dropped${i.backoff_until ? ` · backing off until ${agoText(i.backoff_until)}` : ""}`));
-    const why = { kept: "kept", rejected: "no fact validated", skipped: "refused too often: skipped", none: "no fact in the answer" };
+    rows.push(internalsRow(i.model, `${i.queue}/${i.queue_limit} queued`, "", `${i.sent} sent · ${i.answered} answered · ${i.facts} kept · ${i.discarded} discarded${i.no_answer ? ` · ${i.no_answer} no answer` : ""} · ${i.dropped} dropped${i.backoff_until ? ` · backing off until ${agoText(i.backoff_until)}` : ""}`));
+    const why = { kept: "kept", rejected: "no fact validated", skipped: "refused too often: skipped", "no-answer": "no answer: reasoning took the token budget", none: "no fact in the answer" };
     for (const e of i.recent || []) rows.push(internalsRow(`${e.source}${e.name ? `: ${e.name}` : ""}`, e.outcome, e.outcome === "kept" ? "good" : e.outcome === "none" ? "" : "warn", `${agoText(e.at)} · ${why[e.outcome] || e.outcome}${e.kept.length ? ` · ${e.kept.join("; ")}` : ""}${e.new !== e.kept.length && e.kept.length ? ` (${e.new} new)` : ""}${e.discarded && e.outcome !== "skipped" ? ` · ${e.discarded} discarded (not named in the text, unknown to her or not a hypothesis kind)` : ""}`));
     if (!(i.recent || []).length) rows.push(node("span", "muted", "No reading answered since start."));
   }
@@ -1390,7 +1390,7 @@ $("#feedback-repo").onchange = pollFeedback;
 // ---------- Sera (the owner's chat with her) ----------
 // Text nodes only: chat, proposals and guidance are shown with node() and
 // textContent, never as HTML. Nothing runs until Confirm is pressed.
-const sera = { session: "", sig: "", busy: false, cards: new Map() };
+const sera = { session: "", sig: "", busy: false, cards: new Map(), open: new Set() };
 function seraCard(p, turnText) {
   const card = node("div", `sera-proposal${p.flagged ? " flagged" : ""}`);
   const head = node("div", "reading-head"), expiry = node("span", "flag", "");
@@ -1439,6 +1439,16 @@ function renderSera(s) {
   const box = $("#sera-turns"), atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   const turns = (s.turns || []).map(t => {
     const row = node("div", `sera-turn ${t.role}`);
+    // The model's reasoning, collapsed above its answer (text only). The
+    // tab redraws every few seconds, so an opened toggle is remembered.
+    const thought = t.role !== "owner" && t.data && typeof t.data.reasoning === "string" ? clean(t.data.reasoning) : "";
+    if (thought) {
+      const fold = node("details", "sera-think");
+      fold.append(node("summary", "", "Thinking"), node("div", "sera-think-text", thought));
+      fold.open = sera.open.has(t.id);
+      fold.ontoggle = () => { if (fold.open) sera.open.add(t.id); else sera.open.delete(t.id); };
+      row.append(fold);
+    }
     if (t.role === "owner") row.append(node("b", "", "You: "));
     else if (t.role === "sera") row.append(node("b", "", "Sera: "));
     row.append(document.createTextNode(clean(t.text)));

@@ -19,7 +19,15 @@ through it.
   about the endpoint than about the request (no connection, a timeout, a
   broken HTTP response, 3xx, 401/403/404/405/408/415/429, 5xx, a 200 that
   is no chat completion) and ``Refused`` for another 4xx or an answer cut
-  at the token limit. Each user decides what a refusal means.
+  at the token limit, and ``NoAnswer`` when the model reasoned until the
+  token limit and gave no answer at all. Each user decides what a refusal
+  or no answer means.
+- **Reasoning.** Requests send no ``think`` field: through the owner's
+  gateway (LiteLLM in front of Ollama) ``"think": false`` does not stop
+  qwen3 thinking, it only moves the reasoning into ``content`` with a bare
+  ``</think>``; without it the reasoning comes in ``reasoning_content``.
+  ``split_message`` keeps any reasoning out of the answer either way, so
+  each caller's ``max_tokens`` leaves room for it.
 """
 
 from __future__ import annotations
@@ -39,7 +47,14 @@ from typing import Any, Callable
 KEY_FILE_LIMIT = 4096
 # Answers that say the URL or the endpoint is wrong, whatever the request.
 ENDPOINT_ERRORS = frozenset({404, 405, 415})
-_THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
+# A reasoning block: a paired one, or an unclosed one cut at the token
+# limit (dropped to the end).
+_THINK = re.compile(r"<think>(.*?)(?:</think>|\Z)", re.S | re.I)
+_THINK_OPEN = re.compile(r"<think>", re.I)
+_THINK_CLOSE = re.compile(r"</think>", re.I)
+# Fields some OpenAI-compatible servers split the reasoning into: never
+# the answer.
+REASONING_FIELDS = ("reasoning_content", "reasoning")
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
 
 
@@ -53,6 +68,12 @@ class RetryableError(Exception):
 
 class TruncatedAnswer(ValueError):
     """The model stopped at its token limit (finish_reason "length")."""
+
+
+class NoAnswer(Exception):
+    """The model spent its whole token budget reasoning (finish_reason
+    "length" with no answer): no answer this time, and nothing wrong with
+    the endpoint or the request."""
 
 
 class Refused(Exception):
@@ -136,17 +157,88 @@ def public_host(url: str) -> bool:
         return False
 
 
+def split_think(content: Any) -> tuple[str, str]:
+    """``(answer, reasoning)`` of a model's text: qwen3's reasoning taken
+    out of the answer.
+
+    - A ``</think>`` with no ``<think>`` before it ends a block that began
+      at the start of the content (qwen3 asked for ``think: false`` may
+      skip the opening tag and still close it).
+    - Paired ``<think>`` blocks, and an unclosed one (cut at the token
+      limit, dropped to the end), are taken out wherever they are.
+    - A stray ``</think>`` left after that is removed."""
+    text = str(content or "")
+    parts: list[str] = []
+    close, opening = _THINK_CLOSE.search(text), _THINK_OPEN.search(text)
+    if close is not None and (opening is None or close.start() < opening.start()):
+        parts.append(text[:close.start()])
+        text = text[close.end():]
+
+    def take(match: re.Match[str]) -> str:
+        parts.append(match.group(1))
+        return ""
+    answer = _THINK_CLOSE.sub("", _THINK.sub(take, text)).strip()
+    return answer, "\n\n".join(part.strip() for part in parts if part.strip())
+
+
+def split_message(message: Any) -> tuple[str, str]:
+    """``(answer, reasoning)`` of a chat-completions message. Only
+    ``content`` can be the answer: a server's separate ``reasoning_content``
+    or ``reasoning`` field is reasoning, even when ``content`` is empty.
+    With such a field the server has split the reasoning out itself, so
+    only a leftover is taken from ``content``: a leading ``<think>`` block,
+    or a single ``</think>`` (no ``<think>``) that ends its line, with the
+    text before it. Any other literal tag is the answer's own text ("Use
+    the </think> tag to close."). Without a field, ``split_think`` takes
+    leaked reasoning out of ``content``."""
+    if not isinstance(message, dict):
+        return "", ""
+    content = message.get("content")
+    text = content if isinstance(content, str) else ""
+    split = [str(message[name]).strip() for name in REASONING_FIELDS
+             if isinstance(message.get(name), str) and message[name].strip()]
+    if split:
+        answer, leftover = _leftover_think(text)
+        return answer, "\n\n".join([*split, *([leftover] if leftover else [])])
+    return split_think(text)
+
+
+def _leftover_think(text: str) -> tuple[str, str]:
+    """``(answer, reasoning)`` of content whose reasoning a server already
+    split out (split_message): only a leading block or a line-ending
+    orphan ``</think>`` is reasoning."""
+    lead = re.match(r"\s*<think>(.*?)</think>", text, re.S | re.I)
+    if lead is not None:
+        return text[lead.end():].strip(), lead.group(1).strip()
+    closes = list(_THINK_CLOSE.finditer(text))
+    if (len(closes) == 1 and _THINK_OPEN.search(text) is None
+            and re.match(r"[ \t]*(?:\n|\Z)", text[closes[0].end():])):
+        return text[closes[0].end():].strip(), text[:closes[0].start()].strip()
+    return text.strip(), ""
+
+
 def answer_text(body: bytes) -> str:
-    """The assistant message of a chat-completions response, a ``<think>``
-    block and a code fence stripped."""
+    """The assistant message of a chat-completions response, its reasoning
+    (split_message) and a code fence stripped."""
     reply = json.loads(body.decode("utf-8"))
     choice = reply["choices"][0]
-    if choice.get("finish_reason") == "length":
-        raise TruncatedAnswer("answer cut at the token limit")
     content = choice["message"]["content"]
+    if choice.get("finish_reason") == "length":
+        answer, _ = split_message(choice["message"])
+        if not _FENCE.sub("", answer).strip().startswith(("{", "[")):
+            # Reasoning took the whole budget (none left, or untagged
+            # reasoning in the content): no answer, not a refusal. A cut
+            # JSON answer is a refusal.
+            raise NoAnswer("the model reasoned until the token limit")
+        raise TruncatedAnswer("answer cut at the token limit")
+    answer, reasoning = split_message(choice["message"])
+    if not answer and reasoning:
+        # Reasoning only (content null or empty): the model answered with
+        # nothing, which says nothing about the endpoint.
+        raise NoAnswer("the model gave reasoning only")
     if not isinstance(content, str):
         raise ValueError("no text content")
-    return _FENCE.sub("", _THINK.sub("", content).strip()).strip()
+    return _FENCE.sub("", answer).strip()
 
 
 def headers(key: str) -> dict[str, str]:
@@ -188,7 +280,8 @@ def send(transport: Transport, url: str, key: str, request: dict[str, Any],
          timeout: float, *, label: str = "model") -> str:
     """POST one chat-completions ``request``; the answer's text.
     RetryableError for anything that says more about the endpoint than
-    about this request; Refused for another 4xx or a truncated answer."""
+    about this request; Refused for another 4xx or a truncated answer;
+    NoAnswer when reasoning took the whole token budget."""
     reply = post(transport, url, key, request, timeout, label=label)
     try:
         return answer_text(reply)
