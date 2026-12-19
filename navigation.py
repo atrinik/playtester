@@ -6870,8 +6870,8 @@ class NavigateThenTask(BotTask):
 
     @classmethod
     def outclassed_in(cls, client: AtrinikClient, threats, *, graph,
-                      futile: Callable[[Any], bool] | None = None
-                      ) -> set[int]:
+                      futile: Callable[[Any], bool] | None = None,
+                      packs: bool = True) -> set[int]:
         """Threats far below her level, by the authored levels of ``graph``.
 
         One is outclassed when its authored level (the world graph's, for
@@ -6883,6 +6883,9 @@ class NavigateThenTask(BotTask):
         again: none is outclassed then, unless ``futile`` (her spell cannot
         hurt it) holds for every one of them (owner decision, 2026-12-11:
         a pack her spell cannot hurt is passed as its members are).
+        With ``packs`` False, that pack rule is skipped: each is judged
+        alone (the emergency recall's FarmTask.weak_threat_count, where
+        the damage she takes judges a pack).
         Live (2026-11-24, the Old Outpost): Sera at level 37 shuffled for
         14 minutes between two squares beside four level 16 lava golems,
         and stood boxed in beside two level 17 stone giants, combat off,
@@ -6912,7 +6915,7 @@ class NavigateThenTask(BotTask):
                 outclassed.add(obj.target_id)
         pack = [threat for threat in threats
                 if threat[0] <= 4 and threat[3].target_id in outclassed]
-        if len(pack) >= cls.OUTCLASSED_PACK and not (
+        if packs and len(pack) >= cls.OUTCLASSED_PACK and not (
                 futile is not None and
                 all(futile(threat[3]) for threat in pack)):
             return set()
@@ -13784,6 +13787,18 @@ class FarmCircuitTask(BotTask):
         if not path:
             return False
         what = "combat death" if failure.get("action") == "death" else "emergency recall"
+        if (self._analyzer_safety and failure.get("action") == "emergency-recall" and
+                "trigger=margin" in str(failure.get("detail", ""))):
+            # Only the lines this spot's lessons raised called it (no real
+            # damage, nothing below the base lines): learning from it
+            # would raise them again, and the next recall come sooner.
+            # Live, on 2026-12-18, that loop held her at level 4.
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder("farm-failure-review-skipped",
+                         f"{what} at {(self.spot or {}).get('name', self._spot_key())}: "
+                         "called by the raised margins alone")
+            return False
         if self._analyzer_safety:
             # Analyzer spots are kept: review what happened and adapt.
             return self._learn_from_failure(client, failure, path, what,
@@ -13794,6 +13809,7 @@ class FarmCircuitTask(BotTask):
 
     RECALL_STATE = ("_emergency_recall_source", "_emergency_recall_apply_at",
                     "_emergency_recall_cast_at", "_emergency_recall_origin",
+                    "_emergency_recall_trigger",
                     "_emergency_recall_sent_at", "_emergency_recall_feedback",
                     "_recall_wand_fired")
 
@@ -15130,7 +15146,9 @@ class FarmCircuitTask(BotTask):
         emergency-recall decision. It is asked every transit tick except
         beside her savebed: it acts only on hostile contact at a critical
         ratio, or to finish a recall it already started. Threats are
-        counted as FarmTask counts them (FarmTask.transit_threat_count).
+        counted as FarmTask counts them (FarmTask.transit_threats); those
+        clearly weaker than her count only by the damage they do
+        (FarmTask.weak_threat_count).
         """
         path = client.state.map.path
         # Recall leads to the savebed: pointless beside the bed itself. The
@@ -15145,13 +15163,17 @@ class FarmCircuitTask(BotTask):
             return False
         hp = int(client.state.stats.get("hp", 0) or 0)
         maxhp = max(1, int(client.state.stats.get("maxhp", 1) or 1))
-        nearby_count = farm.transit_threat_count(
-            client, self.graph.nodes.get(path))
+        threats = farm.transit_threats(client, self.graph.nodes.get(path))
         hostile_contact = unresolved_hostile_contact(client, seconds=10.0)
+        # Creatures clearly weaker than her call no recall on their own:
+        # only the damage they do (FarmTask.emergency_recall), which lets
+        # her fight out of weak blockers (passers-by) instead.
         if await farm.emergency_recall(
-                client, ratio=hp / maxhp, nearby_count=nearby_count,
+                client, ratio=hp / maxhp, nearby_count=len(threats),
                 hostile_contact=hostile_contact,
-                healing_outpaced=hostile_contact and healing_outpaced(client)):
+                healing_outpaced=hostile_contact and healing_outpaced(client),
+                weak_count=(farm.weak_threat_count(client, threats)
+                            if hostile_contact else 0)):
             farm._last_action = time.monotonic()
             return True
         return False
@@ -15251,8 +15273,12 @@ class FarmCircuitTask(BotTask):
             flee, heal = (self.AGGRESSIVE_SAFETY if aggressive else
                           self.PASSIVE_SAFETY)
             # Each lesson learned at this spot tightens its recovery margins.
-            level = 0 if hunt else int(
-                (self._adaptations.get(self._spot_key()) or {}).get("level", 0) or 0)
+            # A clean stretch there lowers it again (effective_level).
+            level = 0 if hunt else self_improvement.effective_level(
+                self._adaptations.get(self._spot_key()))
+            # The lines before any lesson: a recall only the raised lines
+            # call teaches nothing (FarmTask.emergency_recall's margin).
+            farm.margin_base = (flee, heal)
             flee, heal = self_improvement.margins(level, flee, heal)
             farm.safety.flee_below = flee
             farm.safety.heal_below = heal
@@ -15263,6 +15289,9 @@ class FarmCircuitTask(BotTask):
             # create separation before the following weapon cycle.
             farm.safety.flee_below = max(farm.safety.flee_below, 0.72)
             farm.safety.heal_below = max(farm.safety.heal_below, 0.88)
+            if farm.margin_base is not None:
+                farm.margin_base = (max(farm.margin_base[0], 0.72),
+                                    max(farm.margin_base[1], 0.88))
         carrier = hunt[0] if hunt else None
         # A hunt's walk ends on the square its farm pulls the carrier from
         # alone: the farm's patrol never steps inside another resident's

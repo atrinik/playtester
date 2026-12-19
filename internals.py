@@ -69,6 +69,7 @@ COMBAT_ACTIONS = frozenset({
     "pursued-stand", "pursued-stand-cast", "pursued-stand-declined",
     "pack-cast", "cone-futile", "cast-dropped", "navigation-danger-avoid",
     "navigation-pack-avoid", "emergency-disengage", "emergency-recall",
+    "emergency-recall-held",
     "out-healed-disengage", "healing-outpaced", "heal-failed",
     "heal-unconfirmed", "heal-lost-to-swing", "heal-went-to-target",
     "caster-out-of-mana", "storm-pull-cast", "storm-pull-abort",

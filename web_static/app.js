@@ -232,7 +232,7 @@ function renderFarming() {
   const bedText = bed ? `<small class="muted">Respawns at the savebed on ${esc(bed.map.replace(/^.*\//, ""))} (${bed.x}, ${bed.y}).</small>` : "";
   $("#fa-learning").innerHTML = bedText + ((learning.spots || []).map(s => `
     <div class="spot">
-      <div class="spot-head"><b>${esc(s.spot.split("|")[0].replace(/^.*\//, ""))}</b><span class="flag">adaptation ${s.level}/${s.max_level}</span></div>
+      <div class="spot-head"><b>${esc(s.spot.split("|")[0].replace(/^.*\//, ""))}</b><span class="flag">adaptation ${s.effective_level ?? s.level}/${s.max_level}</span></div>
       ${(s.reviews || []).slice().reverse().map(r => `<small>${new Date(r.time * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })} · ${esc(r.kind)} · <b>${esc(r.cause)}</b>: ${esc(r.detail)}${(r.remedies || []).length ? ` → ${esc(r.remedies.join(", "))}` : ""}</small>`).join("")}
     </div>`).join("") + (goalText ? `<small class="muted">Improvement goals: ${esc(goalText)}</small>` : ""))
     || '<span class="muted">No deaths or emergency recalls to learn from yet.</span>';

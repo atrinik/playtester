@@ -1048,6 +1048,22 @@ def healing_outpaced(client: AtrinikClient, seconds: float = 8.0) -> bool:
     return damage >= sum(amount for _, amount in heals[1:])
 
 
+def recent_damage_taken(client: AtrinikClient, seconds: float) -> int:
+    """The damage creatures' hits did to her in the last ``seconds`` (wall
+    clock): the "<who> hit you for N" lines, newest first."""
+    cutoff = time.time() - seconds
+    damage = 0
+    for entry in reversed(getattr(client.state, "messages", ())):
+        if float(entry[0]) < cutoff:
+            break
+        if not self_improvement.from_server(entry):
+            continue
+        hit = self_improvement.parse_hit(str(entry[-1]))
+        if hit:
+            damage += hit[1]
+    return damage
+
+
 def heals_losing(client: AtrinikClient, ceiling: float,
                  seconds: float = 12.0, losing_heals: int = 3,
                  stalled_heals: int = 4) -> bool:
@@ -4224,6 +4240,16 @@ class FarmTask(BotTask):
         self._emergency_recall_apply_at = 0.0
         self._emergency_recall_cast_at = 0.0
         self._emergency_recall_origin = ""
+        # What called the emergency recall under way (emergency_recall's
+        # trigger: floor, damage, threat or margin), recorded with it.
+        self._emergency_recall_trigger = ""
+        # When a held recall was last recorded (monotonic).
+        self._recall_held_noted_at = 0.0
+        # The flee and heal lines before a spot's lessons raised them, set
+        # by the farm circuit (None: no lessons apply). A recall that only
+        # the raised lines called is a ``margin`` recall, which teaches
+        # nothing (FarmCircuitTask._observe_farm_death).
+        self.margin_base: tuple[float, float] | None = None
         # A recall fire sent but not yet answered (monotonic), and the
         # message position from which its answer is read.
         self._emergency_recall_sent_at = 0.0
@@ -10108,7 +10134,13 @@ class FarmTask(BotTask):
             client.state.last_recall_shop_check_at = 0.0
 
     def transit_threat_count(self, client: AtrinikClient, node=None) -> int:
-        """Active threats within 4 tiles of her, as tick counts them.
+        """Active threats within 4 tiles of her, as tick counts them
+        (transit_threats)."""
+        return len(self.transit_threats(client, node))
+
+    def transit_threats(self, client: AtrinikClient, node=None) -> list:
+        """Active threats within 4 tiles of her, as tick counts them:
+        (distance, view x, view y, object).
 
         For the circuit's recall decision on a transit map (where the farm's
         own target, zone and neutral handling do not apply): the engaged
@@ -10119,7 +10151,7 @@ class FarmTask(BotTask):
         cx, cy = m.width // 2, m.height // 2
         attackers = recent_hostile_attackers(client)
         engaged = self._engaged_target[0] if self._engaged_target else 0
-        count = 0
+        threats = []
         for x, y, obj in m.targets(friendly=False):
             distance = max(abs(x - cx), abs(y - cy))
             if distance > 4:
@@ -10130,14 +10162,56 @@ class FarmTask(BotTask):
                         for name in attackers) or
                     (not self.authored_peaceful(client, obj, node) and
                      distance <= self.detection_radius(client, obj))):
-                count += 1
-        return count
+                threats.append((distance, x, y, obj))
+        return threats
+
+    # Health at or below this share always recalls under hostile contact.
+    RECALL_HARD_FLOOR = 0.35
+    # The damage rate a recall judges is measured over this window, and
+    # projected over this horizon: a level-17 wand's force takes about 9 s
+    # to land, after her action timer allows the fire.
+    RECALL_DAMAGE_WINDOW_SECONDS = 8.0
+    RECALL_DAMAGE_HORIZON_SECONDS = 12.0
+    # A held recall is recorded at most this often.
+    RECALL_HELD_NOTE_SECONDS = 10.0
+
+    def weak_threat_count(self, client: AtrinikClient, threats) -> int:
+        """How many of ``threats`` (distance, view x, view y, object; the
+        ones a recall counts) are clearly weaker than her: outclassed by
+        their authored level (NavigateThenTask.outclassed_in) one by one,
+        with no pack rule, since the damage she takes judges a weak pack
+        (emergency_recall). An unknown or rerolled level, or a caster of
+        the map, is never weaker; without the world graph's levels
+        (outclassed_ids unset) none is."""
+        threats = list(threats)
+        if self.outclassed_ids is None or not threats:
+            return 0
+        weak = self.outclassed_ids(client, threats, packs=False)
+        return sum(entry[3].target_id in weak for entry in threats)
 
     async def emergency_recall(self, client: AtrinikClient, *, ratio: float,
                                nearby_count: int,
                                hostile_contact: bool,
-                               healing_outpaced: bool = False) -> bool:
+                               healing_outpaced: bool = False,
+                               weak_count: int = 0) -> bool:
         """Start Word of Recall during a likely-fatal retreat.
+
+        Critical, under hostile contact, is health at or below
+        RECALL_HARD_FLOOR, always; or, when the danger is real, health at
+        or below the flee line with ``nearby_count`` (two or more) threats
+        near or no mana for the next heal, or at or below the heal line
+        with ``healing_outpaced``. The danger is real when the damage she
+        took in the last RECALL_DAMAGE_WINDOW_SECONDS, kept up for
+        RECALL_DAMAGE_HORIZON_SECONDS with no heal at all, would take her
+        to the hard floor, or when not every nearby threat is clearly
+        weaker than her (``weak_count`` of them are: weak_threat_count).
+        Live, on 2026-12-18, she recalled at 87% health in the Underground
+        City, blocked by creatures well below her level that barely hurt
+        her: her lessons had raised the flee line to 87%, and nothing
+        asked whether they could hurt her. Each recall records its
+        trigger: ``floor``, ``damage`` (the rate alone), ``threat``, or
+        ``margin`` when only the lines a spot's lessons raised
+        (``margin_base``) called it; a margin recall teaches nothing.
 
         The server's recall force keeps building while the player moves and
         takes damage, so subsequent ticks continue normal retreat instead of
@@ -10231,14 +10305,44 @@ class FarmTask(BotTask):
         healing_exhausted = bool(next_heal and sp < next_heal)
         # Healing that no longer keeps up recalls at the heal threshold
         # rather than after chaining heals down to the flee threshold.
-        critical = (
-            ratio <= 0.35 or
-            nearby_count >= 2 and ratio <= self.safety.flee_below or
-            healing_exhausted and ratio <= self.safety.flee_below or
-            healing_outpaced and ratio <= self.safety.heal_below
-        )
-        if not critical:
+        def lines_call(flee: float, heal: float) -> bool:
+            return (nearby_count >= 2 and ratio <= flee or
+                    healing_exhausted and ratio <= flee or
+                    healing_outpaced and ratio <= heal)
+
+        floor = ratio <= self.RECALL_HARD_FLOOR
+        called = lines_call(self.safety.flee_below, self.safety.heal_below)
+        if not floor and not called:
             return False
+        # Whether the danger is real: the damage rate (raw hits, no heal
+        # counted) would reach the hard floor before the recall lands, or
+        # a threat near her is not clearly weaker. Weak creatures never
+        # hold back a recall while she is losing health that fast.
+        maxhp = max(1, int(client.state.stats.get("maxhp", 1) or 1))
+        damage = recent_damage_taken(client, self.RECALL_DAMAGE_WINDOW_SECONDS)
+        projected = ratio - (damage / maxhp * self.RECALL_DAMAGE_HORIZON_SECONDS /
+                             self.RECALL_DAMAGE_WINDOW_SECONDS)
+        fast = projected <= self.RECALL_HARD_FLOOR
+        all_weak = 0 < nearby_count <= weak_count
+        if not floor and not fast and all_weak:
+            if now - self._recall_held_noted_at >= self.RECALL_HELD_NOTE_SECONDS:
+                self._recall_held_noted_at = now
+                recorder = getattr(client, "record_action", None)
+                if recorder is not None:
+                    recorder("emergency-recall-held",
+                             f"hp={ratio:.0%} nearby={nearby_count} "
+                             f"weak={weak_count} damage={damage}/{maxhp} "
+                             f"in {self.RECALL_DAMAGE_WINDOW_SECONDS:.0f} s")
+            return False
+        if floor:
+            trigger = "floor"
+        elif fast:
+            trigger = "damage"
+        elif (self.margin_base is not None and
+              not lines_call(*self.margin_base)):
+            trigger = "margin"
+        else:
+            trigger = "threat"
         candidates = self.emergency_recall_candidates(client)
         # Every recall source is magic: none works where magic is blocked.
         if not candidates or spell_blocked_here(client):
@@ -10249,6 +10353,7 @@ class FarmTask(BotTask):
         # count as the emergency it is.
         self._abandon_recall_home(client, "an emergency recall took over")
         self._emergency_recall_source = source.tag
+        self._emergency_recall_trigger = trigger
         await client.clear_actions()
         await client.set_combat(False)
         if (source.item_type in (c.TYPE_ROD, c.TYPE_WAND) and
@@ -10361,7 +10466,9 @@ class FarmTask(BotTask):
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("emergency-recall",
-                     f"via {source.name if source is not None else 'recall'}")
+                     f"via {source.name if source is not None else 'recall'}" +
+                     (f" trigger={self._emergency_recall_trigger}"
+                      if self._emergency_recall_trigger else ""))
 
     def _drop_recall(self, client: AtrinikClient, reason: str) -> None:
         """No recall is coming from the sent fire: allow another at once.
@@ -11265,14 +11372,16 @@ class FarmTask(BotTask):
             # target scan. Commit it before emergency healing preempts combat.
             self.remember_engagement(client, x, y, obj.target_id)
         engaged_id = self._engaged_target[0] if self._engaged_target else 0
-        nearby_count = sum(
-            entry[0] <= 4 and active_threat(entry)
-            for entry in safety_threats)
+        nearby_threats = [entry for entry in safety_threats
+                          if entry[0] <= 4 and active_threat(entry)]
+        nearby_count = len(nearby_threats)
         outpaced = hostile_contact and healing_outpaced(client)
         out_healed = self.out_healed(client, ratio, hostile_contact)
         if await self.emergency_recall(
                 client, ratio=ratio, nearby_count=nearby_count,
-                hostile_contact=hostile_contact, healing_outpaced=outpaced):
+                hostile_contact=hostile_contact, healing_outpaced=outpaced,
+                weak_count=(self.weak_threat_count(client, nearby_threats)
+                            if hostile_contact else 0)):
             self._last_action = time.monotonic()
             return
         if await self.recall_pending_step(client):
