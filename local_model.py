@@ -28,6 +28,15 @@ through it.
   ``</think>``; without it the reasoning comes in ``reasoning_content``.
   ``split_message`` keeps any reasoning out of the answer either way, so
   each caller's ``max_tokens`` leaves room for it.
+- **Streaming** (opt-in, ``stream_completion``; only the Sera chat uses
+  it): the same request with ``"stream": true``, read as server-sent
+  events (``data: {chunk}`` lines, ``data: [DONE]``). Each reasoning or
+  content piece goes to a callback as it comes; the result is the message
+  the non-streaming path returns (content, reasoning_content, tool_calls
+  merged by index) and its finish_reason, so ``split_message`` treats
+  both alike. ``StreamUnavailable`` (a
+  ``RetryableError``) means nothing arrived: the caller may send the
+  request once more without streaming.
 """
 
 from __future__ import annotations
@@ -38,11 +47,12 @@ import json
 import os
 import re
 import stat
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 KEY_FILE_LIMIT = 4096
 # Answers that say the URL or the endpoint is wrong, whatever the request.
@@ -290,3 +300,180 @@ def send(transport: Transport, url: str, key: str, request: dict[str, Any],
     except (ValueError, KeyError, IndexError, TypeError, AttributeError,
             UnicodeDecodeError, RecursionError):
         raise RetryableError("answer was not a chat completion") from None
+
+
+# -- Streaming (opt-in) ---------------------------------------------------------
+
+StreamTransport = Callable[[str, dict[str, str], bytes, float],
+                           tuple[int, Iterable[bytes]]]
+# How long a stream may wait for its first chunk, and between two chunks.
+STREAM_IDLE_SECONDS = 30.0
+# At most this much in one line, and in a whole stream (urllib_transport
+# reads 1 MB at most; a stream's framing costs a few times its text).
+STREAM_LINE_BYTES = 1 << 20
+STREAM_BYTES = 4 << 20
+
+
+class StreamUnavailable(RetryableError):
+    """The stream failed before any chunk arrived: nothing was shown, so
+    the same request may be sent once without streaming."""
+
+
+def urllib_stream_transport(url: str, headers: dict[str, str], body: bytes,
+                            idle: float) -> tuple[int, Iterable[bytes]]:
+    """POST ``body`` for a stream; (HTTP status, its lines). ``idle`` is the
+    socket timeout: for the connection, the first byte and between reads.
+    No proxy, no redirect (``urllib_transport``)."""
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    try:
+        response = opener.open(request, timeout=idle)
+    except urllib.error.HTTPError as failure:
+        failure.close()
+        return int(failure.code), iter(())
+
+    def lines():
+        with response:
+            while True:
+                line = response.readline(1 << 20)
+                if not line:
+                    return
+                yield line
+    return int(response.status), lines()
+
+
+def _merge_calls(calls: list[dict[str, Any]], deltas: Any) -> None:
+    """Tool-call deltas merged by index: the name and the arguments are
+    joined from their pieces, the id and type taken once."""
+    for delta in deltas if isinstance(deltas, list) else ():
+        if not isinstance(delta, dict):
+            continue
+        index = delta.get("index")
+        index = index if isinstance(index, int) and 0 <= index < 64 else len(calls)
+        while len(calls) <= index:
+            calls.append({"id": "", "type": "function",
+                          "function": {"name": "", "arguments": ""}})
+        call = calls[index]
+        if delta.get("id") and not call["id"]:
+            call["id"] = str(delta["id"])
+        if delta.get("type"):
+            call["type"] = str(delta["type"])
+        function = delta.get("function") if isinstance(delta.get("function"), dict) else {}
+        for key in ("name", "arguments"):
+            if isinstance(function.get(key), str):
+                call["function"][key] += function[key]
+
+
+def stream_completion(transport: StreamTransport, url: str, key: str,
+                      request: dict[str, Any], *, timeout: float,
+                      idle: float = STREAM_IDLE_SECONDS,
+                      on_delta: Callable[[str, str], None] | None = None,
+                      clock: Callable[[], float] = time.monotonic,
+                      label: str = "model") -> tuple[dict[str, Any], str]:
+    """One chat completion, streamed: ``(message, finish_reason)`` as the
+    whole response would give them. ``on_delta(kind, text)`` gets each
+    piece, ``kind`` "reasoning" or "content", as it arrives. ``idle``
+    bounds the wait for the first chunk and between chunks, ``timeout``
+    the whole request.
+
+    StreamUnavailable when it failed before any chunk (no connection, a
+    timeout, any HTTP status but 200, an error chunk first);
+    RetryableError when it failed after one (a stall, a drop, an error
+    chunk, a stream that ended without a finish_reason, a chunk that is
+    not JSON)."""
+    body = json.dumps({**request, "stream": True}).encode("utf-8")
+    values = {**headers(key), "Accept": "text/event-stream"}
+    deadline = clock() + timeout
+    try:
+        status, lines = transport(url, values, body, min(idle, timeout))
+    except TimeoutError:
+        raise StreamUnavailable("timeout") from None
+    except (http.client.HTTPException, OSError, ValueError) as failure:
+        reason = getattr(failure, "reason", None)
+        raise StreamUnavailable(
+            f"connection failed ({type(reason or failure).__name__})") from None
+    if status != 200:
+        raise StreamUnavailable(f"HTTP {status}")
+    content: list[str] = []
+    reasoning: list[str] = []
+    calls: list[dict[str, Any]] = []
+    finish = ""
+    started = False
+    pieces = iter(lines)
+    pending = b""
+    received = 0
+
+    def failed(why: str) -> RetryableError:
+        return (RetryableError if started else StreamUnavailable)(why)
+
+    def next_line() -> bytes | None:
+        # Whole lines, whatever pieces the transport reads them in.
+        nonlocal pending, received
+        while b"\n" not in pending:
+            try:
+                piece = next(pieces)
+            except StopIteration:
+                line, pending = pending, b""
+                return line or None
+            except TimeoutError:
+                raise failed("the stream stalled") from None
+            except (http.client.HTTPException, OSError, ValueError):
+                raise failed("the stream broke off") from None
+            if clock() > deadline:
+                raise failed("timeout")
+            piece = piece if isinstance(piece, bytes) else b""
+            received += len(piece)
+            pending += piece
+            if len(pending) > STREAM_LINE_BYTES or received > STREAM_BYTES:
+                raise failed(f"the {label} sent too much")
+        line, pending = pending.split(b"\n", 1)
+        return line
+    while True:
+        raw = next_line()
+        if raw is None:
+            break
+        if clock() > deadline:
+            raise failed("timeout")
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue   # blank lines, comments, event names
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            raise failed(f"the {label} sent a stream chunk that is not JSON") from None
+        if not isinstance(chunk, dict) or chunk.get("error") is not None:
+            raise failed(f"the {label} stream failed")
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            continue   # a usage chunk
+        started = True
+        choice = choices[0]
+        delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+        for name in REASONING_FIELDS:
+            piece = delta.get(name)
+            if isinstance(piece, str) and piece:
+                reasoning.append(piece)
+                if on_delta is not None:
+                    on_delta("reasoning", piece)
+        piece = delta.get("content")
+        if isinstance(piece, str) and piece:
+            content.append(piece)
+            if on_delta is not None:
+                on_delta("content", piece)
+        _merge_calls(calls, delta.get("tool_calls"))
+        if choice.get("finish_reason"):
+            finish = str(choice["finish_reason"])
+    if not started:
+        raise StreamUnavailable(f"the {label} sent no stream chunks")
+    if not finish:
+        raise RetryableError(f"the {label} stream ended before it finished")
+    message: dict[str, Any] = {"role": "assistant", "content": "".join(content)}
+    if reasoning:
+        message["reasoning_content"] = "".join(reasoning)
+    if calls:
+        message["tool_calls"] = calls
+    return message, finish
+
