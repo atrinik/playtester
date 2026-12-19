@@ -117,14 +117,41 @@ MAX_TOKENS = 2048
 RETRY_TOKENS = 3072
 SUMMARY_TOKENS = 1536
 TEMPERATURE = 0.3
-# The model's context is 16k tokens: about 5k go to the tool specs, so the
-# history, the summary and one turn's tool results share the rest.
+# Sized for a 16k-token context (SIZED_FOR_CONTEXT): about 5k go to the
+# tool specs, so the history, the summary and one turn's tool results share
+# the rest. A smaller context is handled below (MODEL_CONTEXT).
 HISTORY_CHARS = 10_000
 SUMMARY_CHARS = 1_500
 SUMMARY_INPUT_CHARS = 12_000
 TOOL_RESULT_CHARS = 4_000
 TURN_TOOL_CHARS = 16_000
 MESSAGE_CHARS = 2_000
+# The model's context in tokens, by gateway group: the gateway's num_ctx
+# (docs/CHAT.md, "Context"). The limits above were sized for
+# SIZED_FOR_CONTEXT. With less, a turn's tool budget shrinks in proportion,
+# and each of the turn's requests is fitted before it is sent
+# (SeraChat.fit_context): the oldest history goes first. An unknown name
+# gets UNKNOWN_CONTEXT, the smallest.
+MODEL_CONTEXT = {"large": 8192, "medium": 16384, "small": 16384,
+                 "qwen3:14b": 8192, "qwen3:8b": 8192, "qwen3:4b": 16384,
+                 "qwen3:1.7b": 16384}
+SIZED_FOR_CONTEXT = 16384
+UNKNOWN_CONTEXT = 8192
+# A request's tokens are estimated from its characters: CHARS_PER_TOKEN at
+# first, then the ratio the last turn request without tool results showed,
+# kept within CHARS_PER_TOKEN_RANGE (measured 4.2 to 4.7). Tool results are
+# escaped JSON, far denser (measured 2.7): they always count
+# TOOL_CHARS_PER_TOKEN.
+CHARS_PER_TOKEN = 4.0
+CHARS_PER_TOKEN_RANGE = (2.5, 5.0)
+TOOL_CHARS_PER_TOKEN = 2.5
+# Kept free beyond a request's max_tokens: the estimate's error, the chat
+# template and a retry's nudge.
+CONTEXT_MARGIN = 512
+# A reply whose prompt and output tokens come within CONTEXT_SLACK of the
+# context filled it: the model may have dropped the oldest messages or
+# been cut. That is an error, never a quiet answer.
+CONTEXT_SLACK = 64
 QUEUE_LIMIT = 4
 PROPOSAL_SECONDS = 120.0
 PROPOSAL_LIMIT = 20
@@ -894,7 +921,8 @@ class NullChat:
 
     def status(self) -> dict[str, Any]:
         return {"active": False, "model": "", "busy": False, "queue": 0, "sent": 0,
-                "answered": 0, "errors": 0, "last_error": "", "stage": "",
+                "answered": 0, "errors": 0, "last_error": "", "context": 0,
+                "trimmed": 0, "overflows": 0, "last_usage": {}, "stage": "",
                 "stage_session": "", "stage_since": 0.0, "live_session": "", "live": []}
 
 
@@ -1108,7 +1136,8 @@ class SeraChat:
                  client: Any, graph: Any, transport: Transport = urllib_transport,
                  stream_transport: Any = DEFAULT_STREAM,
                  clock: Callable[[], float] = time.time,
-                 timeout: float = REQUEST_TIMEOUT, turn_seconds: float = TURN_SECONDS):
+                 timeout: float = REQUEST_TIMEOUT, turn_seconds: float = TURN_SECONDS,
+                 context: int | None = None):
         self.url = endpoint_url(url)
         # Streams the chat's requests (local_model.stream_completion): the
         # urllib one with the default transport, none (whole answers only)
@@ -1119,6 +1148,15 @@ class SeraChat:
         self.stream_transport = stream_transport
         self.sleep: Callable[[float], None] = time.sleep
         self.model = model.strip() or DEFAULT_MODEL
+        self.context = int(context) if context else MODEL_CONTEXT.get(self.model,
+                                                                    UNKNOWN_CONTEXT)
+        self.chars_per_token = CHARS_PER_TOKEN
+        # Requests that had older messages left out to fit, and requests
+        # that filled the context (or could not be fitted): both counted
+        # in status(), the second also an error.
+        self.trimmed = self.overflows = 0
+        # The last reply's token counts, when the gateway sent them.
+        self._usage: dict[str, int] = {}
         self.__key = key
         self.client, self.graph = client, graph
         self.transport, self.clock = transport, clock
@@ -1193,6 +1231,8 @@ class SeraChat:
         return {"active": True, "model": self.model, "busy": self.busy,
                 "queue": self.pending(), "sent": self.sent, "answered": self.answered,
                 "errors": self.errors, "last_error": self.last_error,
+                "context": self.context, "trimmed": self.trimmed,
+                "overflows": self.overflows, "last_usage": dict(self._usage),
                 "stage": stage, "stage_session": session, "stage_since": since,
                 "live_session": live_session, "live": list(live)}
 
@@ -1502,6 +1542,7 @@ class SeraChat:
                   max_tokens: int, deadline: float | None,
                   live: Callable[[str, str], None] | None) -> tuple[dict[str, Any], str]:
         timeout = self.timeout
+        self._usage = {}
         if deadline is not None:
             timeout = min(timeout, deadline - time.monotonic())
             if timeout <= 1:
@@ -1516,10 +1557,13 @@ class SeraChat:
         if live is not None and self.stream_transport is not None:
             self.sent += 1
             started = time.monotonic()
+            usage: dict[str, Any] = {}
             try:
-                return local_model.stream_completion(
+                streamed = local_model.stream_completion(
                     self.stream_transport, self.url, self.__key, body, timeout=timeout,
-                    idle=min(STREAM_IDLE_SECONDS, timeout), on_delta=live)
+                    idle=min(STREAM_IDLE_SECONDS, timeout), on_delta=live, usage=usage)
+                self.check_context(usage)
+                return streamed
             except local_model.StreamBusy as error:
                 raise _Busy("the model answered HTTP 429", error.retry_after) from None
             except local_model.StreamUnavailable as error:
@@ -1556,7 +1600,87 @@ class SeraChat:
                 raise TypeError
         except (ValueError, KeyError, IndexError, TypeError, UnicodeDecodeError):
             raise Refused("the model's answer was not a chat completion") from None
+        self.check_context(reply.get("usage"))
         return message, str(choice.get("finish_reason") or "")
+
+    def check_context(self, usage: Any) -> None:
+        """Keep a reply's token counts, and Refuse a reply that filled the
+        model's context (within CONTEXT_SLACK): the model may have dropped
+        the oldest messages or been cut, so its answer is not trusted."""
+        if not isinstance(usage, dict):
+            return
+        try:
+            prompt = int(usage.get("prompt_tokens") or 0)
+            output = int(usage.get("completion_tokens") or 0)
+        except (TypeError, ValueError):
+            return
+        if prompt <= 0:
+            return
+        self._usage = {"prompt": prompt, "output": output}
+        if prompt + output >= self.context - CONTEXT_SLACK:
+            self.overflows += 1
+            raise Refused(f"the request filled the model's {self.context:,}-token context "
+                          f"({prompt:,} in, {output:,} out); older messages may have been "
+                          "dropped or the reply cut")
+
+    def request_chars(self, messages: list[dict[str, Any]], tools: list | None) -> int:
+        """A request's size as sent (its messages and tool specs)."""
+        return len(json.dumps(messages, default=str)) + (len(json.dumps(tools)) if tools
+                                                         else 0)
+
+    def estimate_tokens(self, messages: list[dict[str, Any]], tools: list | None) -> int:
+        """A request's tokens, estimated: its tool results at
+        TOOL_CHARS_PER_TOKEN, the rest at the learned ratio."""
+        results = sum(len(json.dumps(message, default=str)) for message in messages
+                      if message.get("role") == "tool")
+        rest = self.request_chars(messages, tools) - results
+        return math.ceil(rest / self.chars_per_token + results / TOOL_CHARS_PER_TOKEN)
+
+    def fit_context(self, messages: list[dict[str, Any]], older: dict[str, int],
+                    tools: list | None, max_tokens: int) -> int:
+        """Leave out older messages until the request's estimated tokens leave
+        ``max_tokens`` and CONTEXT_MARGIN free in the model's context; how
+        many were left out. ``messages`` is the system prompt, then
+        ``older["recalled"]`` recalled messages, then ``older["history"]``
+        history messages, then the turn: the oldest history goes first,
+        then the recalled ones (the counts are updated). Refused when even
+        with none of them it does not fit."""
+        limit = self.context - max_tokens - CONTEXT_MARGIN
+
+        def tokens() -> int:
+            return self.estimate_tokens(messages, tools)
+
+        dropped = 0
+        for region in ("history", "recalled"):
+            start = 1 + (older["recalled"] if region == "history" else 0)
+            cut = 0
+            while older[region] and tokens() > limit:
+                del messages[start]
+                older[region] -= 1
+                cut += 1
+            # A history that starts with her answer reads as if she spoke
+            # first: an answer whose question was left out goes too.
+            while cut and older[region] and messages[start]["role"] == "assistant":
+                del messages[start]
+                older[region] -= 1
+                cut += 1
+            dropped += cut
+        need = tokens()
+        if need > limit:
+            self.overflows += 1
+            raise Refused(f"her context is full: this request needs about {need:,} of the "
+                          f"model's {self.context:,} tokens ({max_tokens:,} kept for the "
+                          "reply); ask a narrower question")
+        if dropped:
+            self.trimmed += 1
+            log.info("chat: left out %d older messages to fit the %d-token context",
+                     dropped, self.context)
+        return dropped
+
+    def tool_budget(self) -> int:
+        """A turn's tool-result characters: TURN_TOOL_CHARS, in proportion
+        to the model's context when it is under SIZED_FOR_CONTEXT."""
+        return int(TURN_TOOL_CHARS * min(1.0, self.context / SIZED_FOR_CONTEXT))
 
     # -- one turn --
 
@@ -1588,11 +1712,14 @@ class SeraChat:
                                        if message["role"] != "user" or
                                        message["content"].startswith("[dashboard]")])
         menu = tool_menu(embedded)
-        calls, budget = 0, TURN_TOOL_CHARS
+        # The messages after the system prompt fit_context may leave out.
+        older = {"recalled": len(recalled), "history": len(history)}
+        calls, budget = 0, self.tool_budget()
         used: list[str] = []
         made: list[str] = []
         picked: list[str] = []
         condensed: set[str] = set()
+        left_out_any = False
         # The turn's stages for the tab, live and then stored, with the
         # model's reasoning: never sent back to it, summarised, or used as
         # guidance or feedback text.
@@ -1608,20 +1735,28 @@ class SeraChat:
                 specs = tool_menu(embedded, picked)
             label = ANSWERING if picked else PLANNING
             self._stage(label)
+            budget_tokens = RETRY_TOKENS if retried else MAX_TOKENS
+            left_out = self.fit_context(messages, older, specs, budget_tokens)
+            left_out_any = left_out_any or bool(left_out)
             # After a cut, the rest of the turn has more room and a nudge
             # at the end of the system prompt (one system message, first).
             sent = messages if not retried else [
                 {"role": "system", "content": f"{SYSTEM_PROMPT}\n\n{BRIEF_NUDGE}"},
                 *messages[1:]]
+            # Only a request without tool results teaches the ratio.
+            chars = (self.request_chars(sent, specs)
+                     if not any(message.get("role") == "tool" for message in sent) else 0)
             item = stages.begin(label)
             try:
                 message, finish = self.complete(
-                    sent, tools=specs, deadline=deadline,
-                    max_tokens=RETRY_TOKENS if retried else MAX_TOKENS,
+                    sent, tools=specs, deadline=deadline, max_tokens=budget_tokens,
                     live=stages.feed(item))
             except Refused:
                 stages.end(item, "failed", failed=True)
                 raise
+            if chars and self._usage.get("prompt", 0) >= 500:
+                low, high = CHARS_PER_TOKEN_RANGE
+                self.chars_per_token = min(high, max(low, chars / self._usage["prompt"]))
             answer, reasoning = local_model.split_message(message)
             requested = [] if last else list(message.get("tool_calls") or [])
             # Cut at the budget with no tool call: reasoning took it (a few
@@ -1636,9 +1771,11 @@ class SeraChat:
                      for call in requested if isinstance(call, dict)]
             if not requested and answer:
                 item["label"] = ANSWERING   # the plan answered it itself
-            stages.end(item, "cut at its budget" if cut else
-                       f"called {', '.join(names)}" if names else "",
-                       reasoning=reasoning, content=answer)
+            note = "; ".join(part for part in (
+                "cut at its budget" if cut else
+                f"called {', '.join(names)}" if names else "",
+                f"left out {left_out} older messages to fit" if left_out else "") if part)
+            stages.end(item, note, reasoning=reasoning, content=answer)
             if cut and not retried:
                 # Once more, with more room and a nudge to be brief. The
                 # cut message is not kept.
@@ -1647,7 +1784,10 @@ class SeraChat:
             if not requested:
                 data: dict[str, Any] = {"tools": used, "proposals": made}
                 kept_stages = stages.stored()
-                if any(stage["reasoning"] for stage in kept_stages) or len(kept_stages) > 1:
+                # Kept when they say more than the answer: reasoning, more
+                # than one stage, or older messages left out to fit.
+                if (any(stage["reasoning"] for stage in kept_stages) or len(kept_stages) > 1
+                        or left_out_any):
                     data["stages"] = kept_stages
                 if cut:
                     data["out_of_room"] = True

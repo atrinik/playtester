@@ -432,12 +432,14 @@ def stream_completion(transport: StreamTransport, url: str, key: str,
                       idle: float = STREAM_IDLE_SECONDS,
                       on_delta: Callable[[str, str], None] | None = None,
                       clock: Callable[[], float] = time.monotonic,
-                      label: str = "model") -> tuple[dict[str, Any], str]:
+                      label: str = "model",
+                      usage: dict[str, Any] | None = None) -> tuple[dict[str, Any], str]:
     """One chat completion, streamed: ``(message, finish_reason)`` as the
     whole response would give them. ``on_delta(kind, text)`` gets each
     piece, ``kind`` "reasoning" or "content", as it arrives. ``idle``
     bounds the wait for the first chunk and between chunks, ``timeout``
-    the whole request.
+    the whole request. ``usage``, when given, gets the stream's token
+    counts (the gateway's usage chunk), if it sends any.
 
     StreamUnavailable when it failed before any chunk (no connection, a
     timeout, any HTTP status but 200, an error chunk first), StreamBusy
@@ -445,7 +447,9 @@ def stream_completion(transport: StreamTransport, url: str, key: str,
     RetryableError when it failed after one (a stall, a drop, an error
     chunk, a stream that ended without a finish_reason, a chunk that is
     not JSON)."""
-    body = json.dumps({**request, "stream": True}).encode("utf-8")
+    # Usage is asked for: a server sends a stream's token counts only then.
+    body = json.dumps({**request, "stream": True,
+                       "stream_options": {"include_usage": True}}).encode("utf-8")
     values = {**headers(key), "Accept": "text/event-stream"}
     deadline = clock() + timeout
     try:
@@ -461,7 +465,7 @@ def stream_completion(transport: StreamTransport, url: str, key: str,
             raise StreamBusy("HTTP 429", retry_after(status))
         if status != 200:
             raise StreamUnavailable(f"HTTP {status}")
-        return _read_stream(lines, deadline, on_delta, clock, label)
+        return _read_stream(lines, deadline, on_delta, clock, label, usage)
     finally:
         # Closed whatever happened: a stream left open may keep the
         # gateway generating (and its one chat slot busy).
@@ -484,7 +488,8 @@ def _busy(error: Any) -> StreamBusy | None:
 
 def _read_stream(lines: Iterable[bytes], deadline: float,
                  on_delta: Callable[[str, str], None] | None,
-                 clock: Callable[[], float], label: str) -> tuple[dict[str, Any], str]:
+                 clock: Callable[[], float], label: str,
+                 usage: dict[str, Any] | None = None) -> tuple[dict[str, Any], str]:
     content: list[str] = []
     reasoning: list[str] = []
     calls: list[dict[str, Any]] = []
@@ -539,6 +544,8 @@ def _read_stream(lines: Iterable[bytes], deadline: float,
         if not isinstance(chunk, dict) or chunk.get("error") is not None:
             busy = None if started or not isinstance(chunk, dict) else _busy(chunk["error"])
             raise busy or failed(f"the {label} stream failed")
+        if usage is not None and isinstance(chunk.get("usage"), dict):
+            usage.update(chunk["usage"])
         choices = chunk.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             continue   # a usage chunk

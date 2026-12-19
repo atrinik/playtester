@@ -11,7 +11,7 @@ owner guidance).
 | Option | Environment | Default |
 | --- | --- | --- |
 | `--chat-url` | `ATRINIK_BOT_CHAT_URL` | empty: the chat is off |
-| `--chat-model` | `ATRINIK_BOT_CHAT_MODEL` | `medium` (qwen3:4b, 16k context) |
+| `--chat-model` | `ATRINIK_BOT_CHAT_MODEL` | `medium` (qwen3:4b, 16k context); its context comes from `MODEL_CONTEXT` ([Context](#context)) |
 | `--chat-key-file` | `ATRINIK_BOT_CHAT_KEY_FILE` | none |
 
 The endpoint is OpenAI-compatible with tool calling
@@ -184,6 +184,58 @@ request is larger than before. The total can grow a little (the
 state-and-inventory turn without recall): the cost is one condense
 request per long read: some 300 to 600 tokens of reasoning and 100 of
 notes, about 4 to 6 s each at 117 tokens a second.
+
+### Context
+
+The limits above (`HISTORY_CHARS`, `TURN_TOOL_CHARS` and the rest) were
+sized for a 16k-token context. The gateway gives each model group its own
+context (its `num_ctx`). `MODEL_CONTEXT` names them: `medium`, `small`,
+`qwen3:4b` and `qwen3:1.7b` 16,384 tokens; `large`, `qwen3:14b` and
+`qwen3:8b` 8,192. An unknown name
+gets 8,192, and `SeraChat(context=...)` overrides it. With a smaller
+context:
+
+- **The tool budget shrinks.** A turn's tool results get `TURN_TOOL_CHARS`
+  in proportion: 8,000 characters at 8k.
+- **Each request is fitted before it is sent** (`fit_context`):
+  - Its tokens are estimated from its characters. Tool results are
+    escaped JSON, much denser, so they always count
+    `TOOL_CHARS_PER_TOKEN` (2.5). The rest uses `CHARS_PER_TOKEN` (4.0) at
+    first. After that, the ratio comes from the last turn request without
+    tool results whose real usage was 500 prompt tokens or more, kept
+    between 2.5 and 5.0.
+  - The estimate must leave the request's `max_tokens` and
+    `CONTEXT_MARGIN` (512) free.
+  - When it does not, the oldest history goes first, then the recalled
+    messages. An answer whose question went goes with it.
+  - The stage's summary says "left out N older messages to fit", and the
+    stages are kept with the stored turn.
+  - If even the turn alone does not fit, the turn is an error: "her
+    context is full: …".
+- **Every reply's usage is checked** (`check_context`). This covers whole
+  replies and the stream's usage chunk (streams ask for it with
+  `stream_options.include_usage`), for every request: plan, answer,
+  condense and summary. A reply that comes without usage is not checked,
+  and `last_usage` stays empty.
+  - When the prompt and output tokens come within `CONTEXT_SLACK` (64) of
+    the context, the model may have dropped the oldest messages or been
+    cut. The request is Refused, so a turn becomes an error turn: "the
+    request filled the model's 8,192-token context (… in, … out); older
+    messages may have been dropped or the reply cut".
+  - A filled condense or summary fails as either does: the trimmed read
+    is used, or the summary is tried again later.
+- **`status()` adds:**
+  - `context`;
+  - `trimmed`: requests that had older messages left out;
+  - `overflows`: requests that filled the context or could not be fitted;
+  - `last_usage`: the last reply's prompt and output tokens, when the
+    gateway sent them. This shows the counts arrive.
+- **The tab shows** the model's context, and either count when it is not
+  zero, on the chat's status line.
+
+Replayed to `large` (synthetic data, v1.181.0), the sampled turns peaked
+at 4,714 prompt tokens. Only a long turn needs fitting: full history,
+recall down, a long message and several reads.
 
 ### Live progress
 

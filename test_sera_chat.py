@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import re
 import sqlite3
 import tempfile
@@ -2679,6 +2680,228 @@ class SeraTabTests(unittest.TestCase):
             with self.assertRaises(sqlite3.OperationalError):
                 with memory._connect() as db:
                     db.execute("SELECT nothing FROM sera_guidance")
+
+
+
+def with_usage(raw: bytes, prompt: int, output: int) -> bytes:
+    """A whole chat completion with the gateway's token counts."""
+    reply = json.loads(raw)
+    reply["usage"] = {"prompt_tokens": prompt, "completion_tokens": output,
+                      "total_tokens": prompt + output}
+    return json.dumps(reply).encode()
+
+
+class ContextTests(SeraFixture):
+    """Each request fits the model's context, or the turn says it did not."""
+
+    def chat_for(self, model: str, **options) -> sera_chat.SeraChat:
+        return sera_chat.SeraChat("http://gateway.test", model=model, client=self.client,
+                                  graph=self.graph, transport=self.gateway, **options)
+
+    def test_the_context_follows_the_model_and_shrinks_the_tool_budget(self):
+        self.assertEqual(self.chat_for("large").context, 8192)
+        self.assertEqual(self.chat_for("medium").context, 16384)
+        # An unknown name gets the smallest; an explicit size wins.
+        self.assertEqual(self.chat_for("someone-elses-model").context, 8192)
+        self.assertEqual(self.chat_for("large", context=12000).context, 12000)
+        self.assertEqual(self.chat_for("large").tool_budget(), sera_chat.TURN_TOOL_CHARS // 2)
+        self.assertEqual(self.chat_for("medium").tool_budget(), sera_chat.TURN_TOOL_CHARS)
+        self.assertEqual(self.chat_for("large").status()["context"], 8192)
+
+    def test_the_oldest_history_goes_first_then_recall(self):
+        chat = self.chat_for("large")
+        chat.chars_per_token = 1.0
+        text = "x" * 400
+
+        def build():
+            return [{"role": "system", "content": "s" * 100},
+                    {"role": "user", "content": "recalled " + text},
+                    {"role": "user", "content": "h1 " + text},
+                    {"role": "assistant", "content": "h2 " + text},
+                    {"role": "user", "content": "h3 " + text},
+                    {"role": "assistant", "content": "h4 " + text},
+                    {"role": "user", "content": "now " + text}]
+
+        whole = chat.request_chars(build(), None)
+        # Room for all but about one history message: h1 goes, and h2 (her
+        # answer to it) with it.
+        chat.context = whole - 300 + sera_chat.MAX_TOKENS + sera_chat.CONTEXT_MARGIN
+        messages, older = build(), {"recalled": 1, "history": 4}
+        self.assertEqual(chat.fit_context(messages, older, None, sera_chat.MAX_TOKENS), 2)
+        self.assertEqual(older, {"recalled": 1, "history": 2})
+        self.assertEqual([message["content"][:3] for message in messages],
+                         ["sss", "rec", "h3 ", "h4 ", "now"])
+        self.assertEqual((chat.trimmed, chat.overflows), (1, 0))
+        # With room for the turn alone, the history goes and then recall.
+        chat.context = (chat.request_chars([build()[0], build()[-1]], None) + 10
+                        + sera_chat.MAX_TOKENS + sera_chat.CONTEXT_MARGIN)
+        messages, older = build(), {"recalled": 1, "history": 4}
+        self.assertEqual(chat.fit_context(messages, older, None, sera_chat.MAX_TOKENS), 5)
+        self.assertEqual(older, {"recalled": 0, "history": 0})
+        self.assertEqual(len(messages), 2)
+        # With no room even for that: Refused, and counted.
+        chat.context -= 100
+        with self.assertRaisesRegex(sera_chat.Refused, "her context is full"):
+            chat.fit_context(build(), {"recalled": 1, "history": 4}, None,
+                             sera_chat.MAX_TOKENS)
+        self.assertEqual(chat.overflows, 1)
+
+    async def test_a_turn_leaves_out_its_oldest_history_and_says_so(self):
+        await self.say("hello", completion("Hi."))
+        memory = self.client._memory_store()
+        for index in range(12):
+            memory.append_sera_turn("Sera", self.session, "owner" if index % 2 == 0 else "sera",
+                                    f"old{index:02d} " + "about her farming, " * 25, {},
+                                    at=50.0 + index)
+        base = self.chat.request_chars(
+            [{"role": "system", "content": sera_chat.SYSTEM_PROMPT},
+             {"role": "user", "content": "Where is she?"}], sera_chat.tool_menu(False))
+        # Room for the turn and about 2,400 characters of history.
+        self.chat.context = (math.ceil(base / sera_chat.CHARS_PER_TOKEN) + 600
+                             + sera_chat.MAX_TOKENS + sera_chat.CONTEXT_MARGIN)
+        await self.say("Where is she?", completion("At home."))
+        sent = json.dumps(self.gateway.requests[-1]["messages"])
+        self.assertNotIn("old00", sent)
+        self.assertIn("old11", sent)
+        self.assertLessEqual(math.ceil(self.chat.request_chars(
+            self.gateway.requests[-1]["messages"], self.gateway.requests[-1]["tools"])
+            / sera_chat.CHARS_PER_TOKEN),
+            self.chat.context - sera_chat.MAX_TOKENS - sera_chat.CONTEXT_MARGIN)
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual(row["text"], "At home.")
+        self.assertRegex(row["data"]["stages"][0]["summary"],
+                         r"left out \d+ older messages to fit")
+        status = self.chat.status()
+        self.assertEqual((status["trimmed"], status["overflows"], status["errors"]), (1, 0, 0))
+
+    async def test_a_turn_that_cannot_fit_is_an_error_turn(self):
+        self.chat.context = 3000
+        await self.say("Where is she?")
+        self.assertEqual(self.gateway.requests, [])
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual(row["role"], "error")
+        self.assertIn("her context is full", row["text"])
+        status = self.chat.status()
+        self.assertEqual((status["overflows"], status["errors"]), (1, 1))
+
+    async def test_a_reply_that_filled_the_context_is_an_error_turn(self):
+        await self.say("Where is she?", with_usage(completion("At home."), 16_200, 200))
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual((row["role"], row["text"]),
+                         ("error", "Sera could not answer: the request filled the model's "
+                                   "16,384-token context (16,200 in, 200 out); older "
+                                   "messages may have been dropped or the reply cut"))
+        status = self.chat.status()
+        self.assertEqual((status["overflows"], status["errors"]), (1, 1))
+
+    async def test_a_reply_with_room_left_teaches_the_estimate(self):
+        await self.say("Where is she?", with_usage(completion("At home."), 1_000, 50))
+        request = self.gateway.requests[-1]
+        chars = self.chat.request_chars(request["messages"], request["tools"])
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual(row["text"], "At home.")
+        low, high = sera_chat.CHARS_PER_TOKEN_RANGE
+        self.assertEqual(self.chat.chars_per_token, min(high, max(low, chars / 1_000)))
+        self.assertEqual(self.chat.status()["overflows"], 0)
+        self.assertEqual(self.chat.status()["last_usage"], {"prompt": 1_000, "output": 50})
+        # A small reply (a summary, a short prompt) teaches nothing.
+        self.chat.chars_per_token = 3.3
+        await self.say("And now?", with_usage(completion("Still home."), 400, 5))
+        self.assertEqual(self.chat.chars_per_token, 3.3)
+
+    def test_tool_results_count_as_dense_json(self):
+        chat = self.chat_for("large")
+        chat.chars_per_token = 5.0
+        result = {"role": "tool", "tool_call_id": "c0", "name": "get_state",
+                  "content": json.dumps({"rows": ["x" * 40] * 100})}
+        prose = [{"role": "system", "content": "s" * 1000}]
+        tool_chars = len(json.dumps(result))
+        self.assertEqual(chat.estimate_tokens(prose + [result], None),
+                         math.ceil(chat.request_chars(prose, None) / 5.0
+                                   + tool_chars / sera_chat.TOOL_CHARS_PER_TOKEN))
+
+    async def test_a_later_round_trims_history_and_keeps_its_tool_results(self):
+        await self.say("hello", completion("Hi."))
+        memory = self.client._memory_store()
+        for index in range(12):
+            memory.append_sera_turn("Sera", self.session, "owner" if index % 2 == 0 else "sera",
+                                    f"old{index:02d} " + "about her farming, " * 25, {},
+                                    at=50.0 + index)
+        # Room for the whole plan, but not for the answer round as well.
+        self.chat.context = 16384
+        await self.say("Where is she?", completion("", [("get_state", {})]),
+                       with_usage(completion("At home."), 400, 5))
+        plan, answer = self.gateway.requests[-2:]
+        self.assertIn("old00", json.dumps(plan["messages"]))
+        self.chat.context = (self.chat.estimate_tokens(answer["messages"], answer["tools"])
+                             - 300 + sera_chat.MAX_TOKENS + sera_chat.CONTEXT_MARGIN)
+        await self.say("Where is she now?", completion("", [("get_state", {})]),
+                       completion("Still home."))
+        answer = self.gateway.requests[-1]
+        roles = [message["role"] for message in answer["messages"]]
+        self.assertNotIn("old00", json.dumps(answer["messages"]))
+        # The call and its result stay together, after the owner's message.
+        self.assertEqual(roles[-3:], ["user", "assistant", "tool"])
+        self.assertEqual(answer["messages"][-2]["tool_calls"][0]["id"],
+                         answer["messages"][-1]["tool_call_id"])
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual(row["text"], "Still home.")
+        self.assertGreaterEqual(self.chat.status()["trimmed"], 1)
+
+    async def test_a_request_with_tool_results_does_not_teach_the_estimate(self):
+        self.chat.chars_per_token = 3.3
+        await self.say("Where is she?", completion("", [("get_state", {})]),
+                       with_usage(completion("At home."), 4_000, 50))
+        self.assertEqual(self.chat.chars_per_token, 3.3)
+
+
+def usage_line(prompt: int, output: int) -> bytes:
+    """The gateway's usage chunk at the end of a stream (no choices)."""
+    return ("data: " + json.dumps({"choices": [], "usage": {
+        "prompt_tokens": prompt, "completion_tokens": output,
+        "total_tokens": prompt + output}}) + "\n\n").encode()
+
+
+class StreamedContextTests(SeraFixture):
+    """A streamed reply's usage chunk is checked like a whole reply's."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.stream = StreamGateway()
+        self.chat.stream_transport = self.stream
+
+    def test_the_usage_chunk_is_handed_back(self):
+        usage: dict = {}
+        lines = sse({"content": "In Town."})
+        local_model.stream_completion(
+            StreamGateway([*lines[:-1], usage_line(1234, 56), lines[-1]]),
+            "http://gateway.test/v1/chat/completions", "", {"model": "m"}, timeout=30,
+            usage=usage)
+        self.assertEqual((usage["prompt_tokens"], usage["completion_tokens"]), (1234, 56))
+
+    def test_a_stream_asks_for_its_usage(self):
+        gateway = StreamGateway(sse({"content": "Hi."}))
+        local_model.stream_completion(gateway, "http://gateway.test/v1/chat/completions", "",
+                                      {"model": "m"}, timeout=30)
+        self.assertEqual(gateway.requests[0]["stream_options"], {"include_usage": True})
+
+    async def test_a_streamed_reply_keeps_its_usage(self):
+        lines = sse({"content": "In Town."})
+        self.stream.scripts.append([*lines[:-1], usage_line(2345, 67), lines[-1]])
+        await self.say("Where is she?")
+        self.assertEqual(self.chat.status()["last_usage"], {"prompt": 2345, "output": 67})
+
+    async def test_a_streamed_reply_that_filled_the_context_is_an_error_turn(self):
+        self.chat.context = 8192
+        lines = sse({"content": "In Town."})
+        self.stream.scripts.append([*lines[:-1], usage_line(8000, 150), lines[-1]])
+        await self.say("Where is she?")
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual(row["role"], "error")
+        self.assertIn("filled the model's 8,192-token context (8,000 in, 150 out)", row["text"])
+        self.assertEqual(self.chat.status()["overflows"], 1)
+        # Not sent again without streaming: the answer came, it is not trusted.
+        self.assertEqual((len(self.stream.requests), self.gateway.requests), (1, []))
 
 
 if __name__ == "__main__":
