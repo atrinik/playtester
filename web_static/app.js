@@ -1459,7 +1459,7 @@ function renderSera(s) {
   const st = s.status || {};
   sera.running = !!(st.busy || st.stage || st.queue);
   $("#sera-status").textContent = s.enabled
-    ? `Model ${st.model}${st.stage ? ` · ${st.stage}…` : st.busy || st.queue ? " · thinking…" : ""}${st.last_error ? ` · last error: ${st.last_error}` : ""}${s.busy ? " · the database is busy" : ""}`
+    ? `Model ${st.model}${st.context ? ` (${Math.round(st.context / 1024)}k context)` : ""}${st.stage ? ` · ${st.stage}…` : st.busy || st.queue ? " · thinking…" : ""}${st.overflows ? ` · context full ${st.overflows}×` : ""}${st.trimmed ? ` · older messages left out ${st.trimmed}×` : ""}${st.last_error ? ` · last error: ${st.last_error}` : ""}${s.busy ? " · the database is busy" : ""}`
     : "The chat is off (the owner sets --chat-url). Her guidance is listed below.";
   $("#sera-form").hidden = !s.enabled;
   $("#sera-new").hidden = !s.enabled;
