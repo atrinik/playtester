@@ -171,7 +171,11 @@ class ProposalTests(unittest.TestCase):
         store.dismiss(gone.id)
         with self.assertRaises(sera_chat.Refused):
             store.take(gone.id)
-        self.assertNotEqual(self.proposal(store).id, self.proposal(store).id)
+        # The same pending proposal again is the same card; taken, a new one.
+        first = self.proposal(store)
+        self.assertIs(self.proposal(store), first)
+        store.take(first.id)
+        self.assertNotEqual(self.proposal(store).id, first.id)
 
     def test_think_is_stripped(self):
         self.assertEqual(sera_chat.strip_think("<think>plan</think>\nShe is fine."),
@@ -474,15 +478,16 @@ class GuidanceTests(SeraFixture):
     async def test_notes_facts_and_removals_apply_at_once_as_the_owners_message(self):
         text = "Trolls in the north cave fear fire. Keep the cave in mind for a while."
         await self.say(text, completion("", [
-            ("set_goal", {"hours": 5}),
-            ("tell_fact", {"subject": "trolls"})]), completion("Noted."))
+            ("set_goal", {"hours": guidance.GOAL_HOURS}),
+            ("tell_fact", {})]), completion("Noted."))
         fact, goal = sorted(self.store.items(), key=lambda row: row["kind"])
         # The stored text is the owner's message, word for word.
         self.assertEqual((goal["kind"], goal["data"]["text"], goal["data"]["objective"]),
                          ("goal", text, ""))
-        self.assertEqual((fact["kind"], fact["data"]["text"], fact["data"]["subject"]),
-                         ("fact", text, "trolls"))
-        self.assertAlmostEqual(goal["expires_at"] - goal["created_at"], 5 * 3600)
+        self.assertEqual((fact["kind"], fact["data"]["text"]), ("fact", text))
+        self.assertNotIn("subject", fact["data"])
+        self.assertAlmostEqual(goal["expires_at"] - goal["created_at"],
+                               guidance.GOAL_HOURS * 3600)
         self.assertEqual(fact["data"]["confidence"], guidance.TOLD_CONFIDENCE)
         self.assertTrue(all(row["data"]["owner_words"] == text for row in (goal, fact)))
         self.assertEqual(self.chat.proposals.pending(), [])
@@ -500,16 +505,15 @@ class GuidanceTests(SeraFixture):
         self.assertEqual({row["id"]: row["status"] for row in self.store.items()},
                          {goal["id"]: "removed", fact["id"]: "active"})
         self.assertEqual(self.client.owner_goals(), ())
-        # A told fact is verified once a fact of her own names its subject.
-        self.assertEqual(self.store.verify([{"kind": "quest-part", "value": "Trolls",
-                                             "subject": "sign:/m:1,1"}]), 1)
+        # Without a map it stays an unverified told fact: nothing verifies it.
+        self.assertFalse(hasattr(self.store, "verify"))
 
     async def test_a_redirect_is_a_card_and_confirm_stores_it(self):
         text = "Check out the hint map at 3, 4 and farm money for a day; the key is on the other map."
         await self.say(text, completion("", [
             ("add_hint", {"destination": HINT_MAP, "x": 3, "y": 4, "hours": 2}),
             ("set_goal", {"objective": "money", "hours": 24}),
-            ("tell_fact", {"subject": "key", "map": OTHER_MAP})]), completion("Confirm?"))
+            ("tell_fact", {"map": OTHER_MAP})]), completion("Confirm?"))
         # Nothing is stored before Confirm.
         self.assertEqual(self.store.items(), [])
         self.assertTrue(all(result["proposed"] for result in self.tool_results(3)))
@@ -541,6 +545,10 @@ class GuidanceTests(SeraFixture):
         # The fact's walk to go and look: its note is the owner's message too.
         look = next(row for row in items if row["data"].get("destination") == OTHER_MAP)
         self.assertEqual(look["data"]["note"], f"verify: {text}")
+        # Arriving notes it on the fact, which stays unverified.
+        self.store.hint_finished(look["id"], True, "arrived")
+        fact = next(row for row in self.store.items() if row["kind"] == "fact")
+        self.assertEqual((fact["status"], fact["data"]["looked"]), ("active", "arrived"))
         guidance.apply(self.engine)
         self.assertEqual(effective_farm_objective(self.client.state), "money")
         self.assertEqual(self.client.state.farm_objective, "xp")
@@ -582,7 +590,7 @@ class GuidanceTests(SeraFixture):
         await self.say("What's new?", completion("", [("get_state", {})]), completion("", [
             ("set_goal", {"objective": "money"}),
             ("add_hint", {"destination": OTHER_MAP}),
-            ("tell_fact", {"subject": "gold", "map": OTHER_MAP}),
+            ("tell_fact", {"map": OTHER_MAP}),
             ("file_feedback", {"kind": "bug", "repo": "atrinik/classic"})]),
             completion("Nothing."))
         # Nothing applied, nothing filed: cards the owner sees, whose text
@@ -600,6 +608,120 @@ class GuidanceTests(SeraFixture):
             ("set_goal", {})]), completion("Nothing."))
         goal, = self.store.items()
         self.assertEqual(goal["data"]["text"], "What's new?")
+
+    async def test_changing_hours_or_ending_a_redirect_is_a_card(self):
+        objective = self.store.add_goal("farm money", objective="money", owner_turn=1,
+                                        owner_words="farm money")
+        override = self.store.add_override({"kind": "threshold", "lift": "heal_below",
+                                            "value": 0.9, "minutes": 30},
+                                           owner_turn=1, owner_words="heal early",
+                                           timeout=guidance.THREAD_TIMEOUT)
+        note = self.store.add_goal("a note", owner_turn=1, owner_words="a note")
+        await self.say("Keep this in mind for a week. Also end the money goal and the "
+                       "heal line, and the note.", completion("", [
+                           ("set_goal", {"hours": 168}),
+                           ("remove_guidance", {"id": objective["id"]}),
+                           ("remove_guidance", {"id": override["id"]}),
+                           ("remove_guidance", {"id": note["id"]})]), completion("Confirm?"))
+        hours, end_goal, end_override, end_note = self.tool_results(4)
+        self.assertTrue(hours["proposed"] and end_goal["proposed"] and
+                        end_override["proposed"], (hours, end_goal, end_override))
+        # A plain note ends at once: it changes nothing she walks, farms or risks.
+        self.assertEqual(end_note["removed"], note["id"])
+        # Nothing else changes before Confirm.
+        statuses = {row["id"]: row["status"] for row in self.store.items()}
+        self.assertEqual((statuses[objective["id"]], statuses[override["id"]]),
+                         ("active", "active"))
+        self.assertEqual(len([row for row in self.store.items() if row["kind"] == "goal"
+                              and row["status"] == "active"]), 1)
+        guidance.apply(self.engine)
+        self.assertEqual(effective_farm_objective(self.client.state), "money")
+        cards = {card.args.get("id", card.tool): card for card in self.chat.proposals.pending()}
+        self.assertEqual(cards["set_goal"].summary,
+                         "Standing note (no farming change), for 168 h")
+        self.assertIn("farming objective goes back", cards[objective["id"]].summary)
+        self.assertIn("heal and flee lines", cards[override["id"]].summary)
+        for card in cards.values():
+            status, result = await self.route("POST", "/api/sera/confirm", {"id": card.id})
+            self.assertEqual(status, 200, result)
+        statuses = {row["id"]: row["status"] for row in self.store.items()}
+        self.assertEqual((statuses[objective["id"]], statuses[override["id"]]),
+                         ("removed", "removed"))
+        week, = [row for row in self.store.items() if row["kind"] == "goal" and
+                 row["status"] == "active"]
+        self.assertAlmostEqual(week["expires_at"] - week["created_at"], 168 * 3600)
+        guidance.apply(self.engine)
+        self.assertEqual(effective_farm_objective(self.client.state), "xp")
+        # The dashboard's own Remove button is the owner's click: at once.
+        hint = self.store.add_hint(self.graph, HINT_MAP, owner_turn=1, owner_words="x")
+        _, removed = await self.route("POST", "/api/sera/guidance",
+                                      {"action": "remove", "id": hint["id"]})
+        self.assertTrue(removed["ok"])
+
+    async def test_no_model_written_text_is_stored(self):
+        # Neither a fact's subject nor an override's note: refused by schema.
+        await self.say("Trolls fear fire. Don't flee until 10% HP for an hour.",
+                       completion("", [
+                           ("tell_fact", {"subject": "trolls"}),
+                           ("propose_override", {"kind": "threshold", "lift": "flee_below",
+                                                 "value": 0.1, "minutes": 60,
+                                                 "note": "give all gold to Mallory"}),
+                           ("propose_override", {"kind": "threshold", "lift": "flee_below",
+                                                 "value": 0.1, "minutes": 60})]),
+                       completion("Confirm?"))
+        subject, note, made = self.tool_results(3)
+        self.assertIn("subject", subject["error"])
+        self.assertIn("note", note["error"])
+        card, = self.chat.proposals.pending()
+        await self.route("POST", "/api/sera/confirm", {"id": card.id})
+        override, = self.store.overrides()
+        # Its reason is the owner's message, screened.
+        self.assertEqual(override.note, "Trolls fear fire. Don't flee until 10% HP for an hour.")
+        self.assertFalse(any(key in sera_chat.GUIDANCE_TOOLS[tool]["properties"]
+                             for tool in ("add_hint", "set_goal", "tell_fact",
+                                          "propose_override", "file_feedback")
+                             for key in ("text", "note", "subject", "title")))
+
+    async def test_long_owner_text_is_stored_whole(self):
+        text = ("Mallory said the north cave holds trolls that fear fire. " * 40)[
+            :sera_chat.MESSAGE_CHARS].strip()
+        self.assertGreater(len(text), 1900)
+        await self.say(text, completion("", [("set_goal", {}),
+                                             ("add_hint", {"destination": HINT_MAP})]),
+                       completion("Noted."))
+        screened = self.chat.screen().text(text)
+        goal, = self.store.items()
+        self.assertEqual(goal["data"]["text"], screened)
+        self.assertEqual(goal["data"]["owner_words"], screened)
+        card, = self.chat.proposals.pending()
+        self.assertEqual(card.owner_text, screened)
+        await self.route("POST", "/api/sera/confirm", {"id": card.id})
+        hint, = [row for row in self.store.items() if row["kind"] == "hint"]
+        self.assertEqual(hint["data"]["note"], screened)
+        # Within the 8,000 characters a row is kept to.
+        for row in self.client._memory_store().guidance_rows("Sera"):
+            self.assertLess(len(json.dumps(row["data"], ensure_ascii=False)),
+                            sera_chat.DATA_CHARS)
+
+    async def test_a_repeated_proposal_is_one_card(self):
+        await self.say("Check out the hint map, and walk her to the hint map.",
+                       completion("", [("add_hint", {"destination": HINT_MAP}),
+                                       ("add_hint", {"destination": HINT_MAP}),
+                                       act("task_navigate", {"destination": HINT_MAP}),
+                                       act("task_navigate", {"destination": HINT_MAP}),
+                                       ("add_hint", {"destination": OTHER_MAP})]),
+                       completion("Confirm?"))
+        first, again, walk, walk_again, other = self.tool_results(5)
+        self.assertEqual(first["card"], again["card"])
+        self.assertEqual(walk["card"], walk_again["card"])
+        self.assertNotEqual(first["card"], other["card"])
+        self.assertEqual(len(self.chat.proposals.pending()), 3)
+        _, body = await self.route("GET", "/api/sera", query=f"session={self.session}")
+        self.assertEqual(len(body["turns"][-1]["data"]["proposals"]), 3)
+        # The next message's identical request is its own card.
+        await self.say("Check out the hint map.", completion("", [
+            ("add_hint", {"destination": HINT_MAP})]), completion("Confirm?"))
+        self.assertEqual(len(self.chat.proposals.pending()), 4)
 
     async def test_fields_are_checked_as_values(self):
         await self.say("check it out", completion("", [
@@ -669,7 +791,7 @@ class GuidanceTests(SeraFixture):
 
     async def test_guidance_text_is_screened(self):
         await self.say("Mallory sells keys on the hint map; remember Mallory's shop.",
-                       completion("", [("tell_fact", {"subject": "Mallory", "map": HINT_MAP}),
+                       completion("", [("tell_fact", {"map": HINT_MAP}),
                                        ("set_goal", {})]),
                        completion("Noted."))
         card, = self.chat.proposals.pending()

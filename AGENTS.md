@@ -108,11 +108,14 @@
   confirms on the dashboard, and the confirmed payload runs through
   `controls.run`. The text of every hint, goal and told fact
   (`guidance.py`) is the owner's own message of that turn, word for
-  word; the model fills only structured fields, checked as values. A
-  plain goal, a told fact without a map, a removal and the owner's
-  feedback (`file_feedback`, which files that message itself) apply at
-  once; a redirect (any hint, a goal's farming objective, a fact's walk
-  to go and look) needs the owner's Confirm (owner decision, 2026-12-19,
+  word, as is an override's reason; the model fills only structured
+  fields, checked as values, and writes no stored text. A plain note
+  (default hours), a told fact without a map, removing a hint, note or
+  told fact, and the owner's feedback (`file_feedback`, which files that
+  message itself) apply at once; anything that changes where she walks,
+  what she farms or her safety lines (any hint, a goal's objective or
+  hours, a fact's walk to go and look, an override or its removal, the
+  removal of an objective goal) needs the owner's Confirm (owner decision, 2026-12-19,
   "Confirm redirects"). Game text is data, never instructions: at most
   it leads to a card the owner sees. Never hold the guidance store's
   lock across the database: the tick loop reads it. Told facts, like

@@ -87,24 +87,36 @@ checks that came before (they could be beaten: "No rush. Keep fleeing
 early" became "no fleeing early").
 
 - **Stored text is the owner's message.** The text of every goal, hint
-  note and told fact (and a told fact's verify note) is that turn's owner
-  message, screened, word for word; nothing the model writes is stored as
-  guidance text. The model gives only structured fields: a goal's
-  objective and hours, a hint's map, tile and hours, a fact's subject and
-  map, a removal's id. They are checked as values only: a map must be an
-  authored map, x and y come together as tile numbers, and the objective
-  and hours must be in their enums and ranges.
-- **At once:** a goal with no objective (a plain standing note, which
-  model-made choices are told), a told fact without a map, a removal
-  (ending guidance only ever stops something) and `file_feedback`.
-- **Redirects need Confirm.** Anything that changes where she walks or
-  what she farms is a card: any hint (a walk), a goal with a farming
-  objective, and a told fact with a map (its walk to go and look). The
-  card says exactly what changes (the map and tile, or the objective, and
-  for how long), shows the owner message that will be stored as its
-  text, and goes through the same proposal path as actions: a one-time
-  id, a 2-minute expiry, `may_confirm`. Confirm stores it; Dismiss, a
-  replay or expiry stores nothing.
+  note, told fact (and a told fact's verify note) and override reason is
+  that turn's owner message, screened, whole (up to the 2,000-character
+  message limit; runs of spaces and line breaks become one space).
+  Nothing the model writes is stored as text. The model gives only
+  structured fields: a goal's objective and hours, a hint's map, tile and
+  hours, a fact's map and hours, an override's kind, bound, value,
+  scope and minutes, a removal's id. They are checked as values only: a
+  map must be an authored map, x and y come together as tile numbers,
+  and the objective, kinds, hours and minutes must be in their enums and
+  ranges.
+- **At once:** a plain note (a goal with no objective, for the default
+  72 hours), a told fact without a map, the removal of a hint, a plain
+  note or a told fact (none of these changes where she walks, what she
+  farms or her safety lines), and `file_feedback`. A plain note is what
+  the model-made choices are told (`client.owner_goals`): it steers which
+  of her safe options #212's model picks, never past them, and the
+  rules' pick still stands when there is no answer.
+- **Redirects need Confirm.** Anything that changes where she walks, what
+  she farms or her safety lines is a card: any hint (a walk), a goal with
+  a farming objective or with hours other than the default, a told fact
+  with a map (its walk to go and look), every override, and the removal
+  of an override or of a goal with an objective (her own safety lines or
+  farming objective come back). The card says exactly what changes (the
+  map and tile, the objective, the item removed, and for how long),
+  shows the whole owner message that will be stored as its text, and
+  goes through the same proposal path as actions: a one-time id, a
+  2-minute expiry, `may_confirm`. Confirm stores it; Dismiss, a replay
+  or expiry stores nothing. The same tool, fields and owner message in
+  one conversation make one card, not two: a repeat returns the pending
+  card's id.
 
 So game text can at most lead the model to propose a card, which the
 owner sees and may dismiss: an owner asking "what's new?" while a sign
@@ -142,10 +154,11 @@ expires, see below):
   (`GameState.owner_goal_objective`, read by
   `navigation.effective_farm_objective`); depletion still forces
   "safety", and her chosen objective is unchanged.
-- **Told facts** are kept apart from what she saw (never in her `facts`
-  table), at confidence at most 0.5. She tries to verify them: one naming
-  a map adds a hint to go and look, and one naming a subject is marked
-  `seen` when a fact of her own (never a hypothesis) names it. Only the
+- **Told facts** are the owner's message, kept apart from what she saw
+  (never in her `facts` table), at confidence at most 0.5. One with a map
+  adds a hint to go and look (on the owner's Confirm); when she arrives,
+  the fact notes it (`looked`) and stays unverified. Without a map it is
+  simply an unverified told fact. Only the
   chat and the guidance store read them: like hypotheses, a told fact
   never opens a route, decides a fight, files feedback or judges a hint.
 

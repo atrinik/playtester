@@ -19,9 +19,10 @@ Remove button, on the dashboard's Sera tab:
 ``fact``
     A *told* fact: something the owner says is true. Kept apart from what
     she saw (her ``facts`` table never holds one), at confidence at most
-    ``TOLD_CONFIDENCE``. She tries to verify it: one naming an authored
-    map adds a hint to go and look, and one naming a subject is marked
-    ``seen`` once a fact of her own names it (``verify``). Like the
+    ``TOLD_CONFIDENCE``. Its text is the owner's message; one with an
+    authored map adds a hint to go and look (confirmed by the owner, like
+    every walk), and the walk's outcome is noted on the fact (``looked``).
+    It stays unverified: nothing marks it true. Like the
     interpreter's hypotheses, nothing that plans a route, fights, files
     feedback or judges a hint reads told facts.
 ``override``
@@ -39,13 +40,16 @@ Remove button, on the dashboard's Sera tab:
 
 Every item records the owner chat message it came from (``owner_turn``)
 and that message, screened (``owner_words``), and the text of every goal,
-hint note and told fact *is* that message, word for word (owner decision,
+hint note, told fact and override reason *is* that message, word for word (owner decision,
 2026-12-19, "Confirm redirects"): the model only fills structured fields,
 checked here as values (``validate_hint``, ``validate_goal``,
 ``validate_fact``). A redirect (a hint's walk, a goal's farming
 objective, a fact's walk to go and look) is stored only when the owner
-confirms its card (sera_chat); a plain goal, a told fact without a map
-and a removal are stored at once.
+confirms its card (sera_chat), and so is a plain note with hours other
+than the default and the removal of an override or of a goal with an
+objective (either can change her safety lines or her farming); a plain
+note, a told fact without a map and any other removal are stored at
+once.
 
 The store keeps every row in memory under a lock that is held for
 in-memory work only, never across the database: a change queues a
@@ -60,21 +64,25 @@ from __future__ import annotations
 
 import copy
 import logging
-import re
 import secrets
 import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable
+from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 
 KINDS = ("hint", "goal", "fact", "override")
 ACTIVE, DONE, FAILED, REMOVED, EXPIRED, USED, SEEN = (
     "active", "done", "failed", "removed", "expired", "used", "seen")
-TEXT_LIMIT = 300
-WORDS_LIMIT = 300
+# The owner's message is stored whole: up to sera_chat.MESSAGE_CHARS
+# (2,000), with room for screening to lengthen it ("<player>" for a name).
+# A row holds it at most three times (text, owner_words, a hint's note),
+# within the 8,000 characters a chat row is cut to.
+TEXT_LIMIT = 2_500
+WORDS_LIMIT = 2_500
+NOTE_LIMIT = TEXT_LIMIT + 20
 HINT_HOURS, HINT_MAX_HOURS = 24.0, 7 * 24.0
 GOAL_HOURS, GOAL_MAX_HOURS = 72.0, 30 * 24.0
 FACT_HOURS, FACT_MAX_HOURS = 7 * 24.0, 30 * 24.0
@@ -184,7 +192,8 @@ def validate_override(spec: dict[str, Any]) -> dict[str, Any]:
         raise GuidanceError(f"minutes must be above 0 and at most {limit:g}: every "
                             "override ends")
     return {"kind": kind, "scope": scope, "pick": pick, "lift": lift, "value": value,
-            "once": once, "minutes": float(minutes), "note": _text(spec.get("note"), 200)}
+            "once": once, "minutes": float(minutes),
+            "note": _text(spec.get("note"), WORDS_LIMIT)}
 
 
 def validate_hint(graph: Any, destination: Any, *, x: Any = None, y: Any = None,
@@ -213,18 +222,22 @@ def validate_goal(*, objective: Any = "", hours: Any = None) -> dict[str, Any]:
     return {"objective": objective, "hours": _hours(hours, GOAL_HOURS, GOAL_MAX_HOURS)}
 
 
-def validate_fact(graph: Any, *, subject: Any = "", map_path: Any = "",
-                  hours: Any = None) -> dict[str, Any]:
+def validate_fact(graph: Any, *, map_path: Any = "", hours: Any = None) -> dict[str, Any]:
     map_path = str(map_path or "").strip()
     if map_path and map_path not in getattr(graph, "nodes", {}):
         raise GuidanceError(f"{map_path} is not an authored map path")
-    return {"subject": _text(subject, 80), "map": map_path,
+    return {"map": map_path,
             "hours": _hours(hours, FACT_HOURS, FACT_MAX_HOURS)}
 
 
 def describe_redirect(tool: str, spec: dict[str, Any]) -> str:
     """What a redirect card changes, exactly: the walk or the objective,
     and for how long."""
+    if tool == "remove_guidance":
+        return f"Remove: {spec['describe']}" + (
+            " (her own heal and flee lines, or her choices, apply again)"
+            if spec.get("kind") == "override" else
+            " (her farming objective goes back to her own)")
     hours = f"for {float(spec['hours']):g} h"
     if tool == "add_hint":
         where = spec["destination"]
@@ -232,7 +245,9 @@ def describe_redirect(tool: str, spec: dict[str, Any]) -> str:
             where += f" ({spec['x']}, {spec['y']})"
         return f"Walk: check out {where} when an optional trip is safe, {hours}"
     if tool == "set_goal":
-        return f"Farming objective: {spec['objective']}, {hours}"
+        if spec.get("objective"):
+            return f"Farming objective: {spec['objective']}, {hours}"
+        return f"Standing note (no farming change), {hours}"
     return (f"Walk: check out {spec['map']} to verify a told fact, "
             f"{min(float(spec['hours']), HINT_MAX_HOURS):g} h; the fact is kept "
             f"{float(spec['hours']):g} h")
@@ -402,7 +417,7 @@ class GuidanceStore:
                  because: str = "", timeout: float = THREAD_TIMEOUT) -> dict[str, Any]:
         spec = validate_hint(graph, destination, x=x, y=y, hours=hours)
         data = {"destination": spec["destination"], "x": spec["x"], "y": spec["y"],
-                "note": _text(note), "tries": 0, "outcome": ""}
+                "note": _text(note, NOTE_LIMIT), "tries": 0, "outcome": ""}
         if because:
             data["because"] = because
         return self._add("hint", data, spec["hours"],
@@ -419,13 +434,13 @@ class GuidanceStore:
                          spec["hours"],
                          owner_turn=owner_turn, owner_words=owner_words, timeout=timeout)
 
-    def add_fact(self, graph: Any, text: Any, *, subject: Any = "", map_path: Any = "",
+    def add_fact(self, graph: Any, text: Any, *, map_path: Any = "",
                  confidence: Any = TOLD_CONFIDENCE, hours: Any = None, owner_turn: int,
                  owner_words: str, timeout: float = THREAD_TIMEOUT) -> dict[str, Any]:
         text = _text(text)
         if not text:
             raise GuidanceError("a told fact needs its text")
-        spec = validate_fact(graph, subject=subject, map_path=map_path, hours=hours)
+        spec = validate_fact(graph, map_path=map_path, hours=hours)
         map_path = spec["map"]
         try:
             sure = float(confidence)
@@ -435,8 +450,8 @@ class GuidanceStore:
             sure = 0.0
         sure = max(0.0, min(TOLD_CONFIDENCE, sure))
         hours = spec["hours"]
-        row = self._add("fact", {"text": text, "subject": spec["subject"].casefold(),
-                                 "map": map_path, "confidence": sure, "seen": ""},
+        row = self._add("fact", {"text": text, "map": map_path, "confidence": sure,
+                                 "looked": ""},
                         hours, owner_turn=owner_turn, owner_words=owner_words,
                         timeout=timeout)
         if map_path:
@@ -555,6 +570,12 @@ class GuidanceStore:
                 return
             data = row["data"]
             data["outcome"] = _text(detail or ("arrived" if ok else "failed"), 200)
+            fact = self._rows.get(str(data.get("because") or ""))
+            if ok and fact is not None and fact["status"] == ACTIVE:
+                # She went and looked; the fact stays unverified.
+                fact["data"]["looked"] = data["outcome"]
+                fact["updated_at"] = now
+                self._queue(fact)
             if ok:
                 row["status"] = DONE
             elif int(data.get("tries", 0)) >= HINT_TRIES:
@@ -592,40 +613,6 @@ class GuidanceStore:
     def told_facts(self) -> list[dict[str, Any]]:
         """Active told facts, for the chat and the dashboard only."""
         return self._active("fact", self.clock())
-
-    def verify(self, own_facts: Iterable[dict[str, Any]],
-               timeout: float = THREAD_TIMEOUT) -> int:
-        """Mark told facts whose subject a fact of her own names as seen:
-        ``own_facts`` are her deterministic facts (``BotMemory.facts``,
-        which leaves the interpreter's hypotheses out). How many changed."""
-        values = {}
-        for fact in own_facts:
-            for key in ("value", "subject"):
-                text = " ".join(str(fact.get(key) or "").casefold().split())
-                if text:
-                    values.setdefault(text, fact)
-        changed = 0
-        for told in self._active("fact", self.clock()):
-            subject = told["data"].get("subject") or ""
-            if len(subject) < 3:
-                continue
-            pattern = re.compile(rf"(?<!\w){re.escape(subject)}(?!\w)")
-            found = next((fact for text, fact in values.items()
-                          if pattern.search(text)), None)
-            if found is None:
-                continue
-            with self._lock:
-                row = self._rows.get(told["id"])
-                if row is None or row["status"] != ACTIVE:
-                    continue
-                row["status"] = SEEN
-                row["data"]["seen"] = _text(
-                    f"{found.get('kind', '')}: {found.get('value', '')}", 120)
-                row["updated_at"] = self.clock()
-                self._queue(row)
-            changed += 1
-        self._settle(timeout)
-        return changed
 
     # -- overrides (PR E's choices.OwnerOverrides protocol) ------------------------
 

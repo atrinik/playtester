@@ -26,16 +26,19 @@ header (interpreter.py's transport: no proxy, no redirect).
   ``controls.run``. The outcome is added to the conversation.
 - Guidance tools (guidance.py) store the owner's message itself (owner
   decision, 2026-12-19, "Confirm redirects"): the text of every goal,
-  hint note and told fact is this turn's owner message, screened, word
-  for word. The model supplies only structured fields (a goal's
-  objective and hours, a hint's map, tile and hours, a fact's subject and
-  map, a removal's id), checked as values only: a map must be an
-  authored map, and enums and ranges hold. A plain goal (no objective), a
-  told fact without a map and a removal apply at once: none of them
-  changes where she walks or what she farms. A **redirect** (any hint, a
-  goal that sets a farming objective, a fact whose map adds a walk to go
-  and look) is a proposal (``kind`` "guidance"): its card shows exactly
-  what changes, and Confirm stores it.
+  hint note, told fact and override reason is this turn's owner message,
+  screened, whole. The model supplies only structured fields (a goal's
+  objective and hours, a hint's map, tile and hours, a fact's map and
+  hours, a removal's id), checked as values only: a map must be an
+  authored map, and enums and ranges hold. A plain note (no objective,
+  default hours), a told fact without a map and the removal of a hint, a
+  plain note or a told fact apply at once: none of them changes where
+  she walks, what she farms or her safety lines. A **redirect** (any
+  hint, a goal with an objective or other hours, a fact whose map adds a
+  walk to go and look, the removal of an override or of an objective
+  goal) is a proposal (``kind`` "guidance"): its card shows exactly what
+  changes, and Confirm stores it. An identical pending proposal from the
+  same owner message is one card.
 - ``file_feedback`` files the owner's message itself, screened, like her
   own reports and at once (owner decision, "File like her own"): the model
   gives only the kind and the repo, and the title is the message's first
@@ -118,7 +121,6 @@ FEEDBACK_PER_TURN = 1
 FEEDBACK_PER_DAY = 5
 # A report needs some substance: content words in the owner's message.
 FEEDBACK_MIN_WORDS = 3
-# Goals and told facts too: "Sera" alone is no goal.
 DATA_CHARS = 8_000
 TITLE_CHARS = 100
 ERROR_LIMIT = 160
@@ -147,9 +149,9 @@ dashboard. Say that it is waiting for Confirm; never say it happened.
 players or cannot be undone: propose them only when the owner asks for exactly that.
 - set_goal, tell_fact and add_hint store the owner's message itself as the text: give \
 only their fields. set_goal without an objective and tell_fact without a map apply at \
-once. add_hint, set_goal with an objective and tell_fact with a map change where she \
-walks or what she farms: they wait for the owner's Confirm. remove_guidance ends one \
-item by id, at once.
+once. add_hint, set_goal with an objective or hours, and tell_fact with a map change \
+where she walks or what she farms: they wait for the owner's Confirm. remove_guidance \
+ends one item by id: at once, except an override or an objective goal (a Confirm).
 - propose_override only when the owner explicitly asks to lift one of her safety \
 rules (heal or flee thresholds, her gear or farming limits); never on your own idea.
 - file_feedback, only when the owner asks you to report something: it files the \
@@ -287,10 +289,18 @@ class Proposals:
         self._lock = threading.Lock()
 
     def create(self, **fields: Any) -> Proposal:
+        """A new proposal, or the pending one with the same tool, args,
+        owner turn and session (a model that repeats itself makes no second
+        card)."""
         now = self.clock()
         proposal = Proposal(created_at=now, expires_at=now + self.ttl, **fields)
+        key = (proposal.kind, proposal.tool, proposal.args, proposal.owner_turn,
+               proposal.session)
         with self._lock:
             self._prune(now)
+            for item in self._items.values():
+                if (item.kind, item.tool, item.args, item.owner_turn, item.session) == key:
+                    return item
             self._items[proposal.id] = proposal
             while len(self._items) > PROPOSAL_LIMIT:
                 self._items.popitem(last=False)
@@ -475,8 +485,8 @@ GUIDANCE_TOOLS: dict[str, dict[str, Any]] = {
         "required": ["destination"]},
     "set_goal": {
         "description": "Keep the owner's message as standing guidance her choices weigh "
-                       "(at once). With a farming objective, her farming follows it while "
-                       "it lasts: that waits for the owner's Confirm.",
+                       "(at once, for the default hours). With a farming objective, or "
+                       "other hours, it waits for the owner's Confirm.",
         "properties": {"objective": {"type": "string", "enum": list(OBJECTIVES),
                                      "description": "Optional farming objective."},
                        "hours": HOURS},
@@ -484,11 +494,9 @@ GUIDANCE_TOOLS: dict[str, dict[str, Any]] = {
     "tell_fact": {
         "description": "Keep the owner's message as something the owner says is true "
                        "about the game, apart from what she saw, unverified (at most 50% "
-                       "sure); she tries to verify it. At once; with a map, a walk to go "
-                       "and look waits for the owner's Confirm.",
-        "properties": {"subject": _string("The item, creature or place it is about, "
-                                          "as the game names it.", maxLength=80),
-                       "map": _string("Optional authored map path where it can be "
+                       "sure). At once; with a map, a walk to go and look waits for the "
+                       "owner's Confirm.",
+        "properties": {"map": _string("Optional authored map path where it can be "
                                       "checked.", pattern="^(/|$)"),
                        "hours": HOURS},
         "required": []},
@@ -497,7 +505,8 @@ GUIDANCE_TOOLS: dict[str, dict[str, Any]] = {
         "properties": {}, "required": []},
     "remove_guidance": {
         "description": "End one hint, goal, told fact or override by id (from "
-                       "list_guidance), at once.",
+                       "list_guidance): at once, except an override or a goal with a "
+                       "farming objective, which wait for the owner's Confirm.",
         "properties": {"id": _string("The item id.", minLength=1, maxLength=40)},
         "required": ["id"]},
     "propose_override": {
@@ -517,8 +526,7 @@ GUIDANCE_TOOLS: dict[str, dict[str, Any]] = {
                                         maxLength=120),
                        "once": {"type": "boolean", "description": "One decision only."},
                        "minutes": {"type": "number", "minimum": 1, "maximum": 10080,
-                                   "description": "When it ends (default 60)."},
-                       "note": _string("Why, in the owner's terms.", maxLength=200)},
+                                   "description": "When it ends (default 60)."}},
         "required": ["kind"]},
     "file_feedback": {
         "description": "File the owner's message of this turn as game feedback, like her "
@@ -745,23 +753,11 @@ class SeraChat:
                             f"Sera could not answer: {self.last_error}")
             except Exception as again:
                 log.warning("chat: error turn not stored: %s", again)
-        try:
-            self.verify_told_facts(job.character)
-        except Exception as error:
-            log.info("chat: told facts not verified: %s", error)
 
     def _error(self, message: str) -> None:
         self.errors += 1
         self.last_error = message[:ERROR_LIMIT]
         log.warning("chat: %s", self.last_error)
-
-    def verify_told_facts(self, character: str) -> None:
-        store = guidance.store(self.client)
-        if store is None or not store.told_facts():
-            return
-        # Her own facts only: BotMemory.facts leaves the interpreter's
-        # hypotheses out.
-        store.verify(self.memory().facts(character, limit=500, timeout=5.0))
 
     # -- context --
 
@@ -941,8 +937,9 @@ class SeraChat:
             kind="action", tool=name, args=args, risk=item.risk, session=job.session,
             owner_turn=job.turn, owner_text=self.screen().text(job.text),
             summary=f"{item.title}: {json.dumps(args, ensure_ascii=False)}")
-        made.append(proposal.id)
-        return {"proposed": True, "tool": name, "risk": item.risk,
+        if proposal.id not in made:
+            made.append(proposal.id)
+        return {"proposed": True, "card": proposal.id, "tool": name, "risk": item.risk,
                 "status": "waiting for the owner's Confirm on the dashboard; it has "
                           "not run",
                 **({"warning": FLAG_WARNING} if item.risk == controls.RAW_FLAGGED
@@ -978,30 +975,41 @@ class SeraChat:
         if name == "set_goal":
             spec = guidance.validate_goal(objective=args.get("objective", ""),
                                           hours=args.get("hours"))
-            if spec["objective"]:
-                # A farming objective changes what she farms: a card.
+            if spec["objective"] or spec["hours"] != guidance.GOAL_HOURS:
+                # A farming objective changes what she farms, and other
+                # hours how long a note steers her: a card.
                 return self.redirect(name, spec, guidance.describe_redirect(name, spec),
                                      job, words, made)
             row = store.add_goal(words, hours=spec["hours"], **owner)
         elif name == "tell_fact":
-            spec = guidance.validate_fact(self.graph, subject=args.get("subject", ""),
-                                          map_path=args.get("map", ""),
+            spec = guidance.validate_fact(self.graph, map_path=args.get("map", ""),
                                           hours=args.get("hours"))
-            spec["subject"] = screen.text(spec["subject"])
             if spec["map"]:
                 # Its map adds a walk to go and look: a card.
                 return self.redirect(name, spec, guidance.describe_redirect(name, spec),
                                      job, words, made)
-            row = store.add_fact(self.graph, words, subject=spec["subject"],
-                                 hours=spec["hours"], **owner)
+            row = store.add_fact(self.graph, words, hours=spec["hours"], **owner)
         elif name == "remove_guidance":
-            # Ending guidance only ever stops something: at once, by id.
+            item = next((row for row in store.items(timeout=5.0)
+                         if row["id"] == args["id"] and row["removable"]), None)
+            if item is None:
+                raise Refused("no active guidance item has that id")
+            if item["kind"] == "override" or (item["kind"] == "goal" and
+                                              item["data"].get("objective")):
+                # Ending an override can lower her safety lines, and ending
+                # an objective goal switches what she farms: a card.
+                spec = {"id": item["id"], "kind": item["kind"],
+                        "describe": guidance.describe(item)}
+                return self.redirect(name, spec, guidance.describe_redirect(name, spec),
+                                     job, words, made)
+            # A hint, a plain note or a told fact: ending it changes nothing
+            # she walks, farms or risks, so it is at once.
             row = store.remove(args["id"], timeout=5.0)
             return {"removed": row["id"], "text": guidance.describe(row)}
         elif name == "propose_override":
             # A proposal: the owner's Confirm guards it.
-            clean = guidance.validate_override({**args, "note": screen.text(
-                args.get("note", ""))})
+            # Its reason is the owner's message, never the model's words.
+            clean = guidance.validate_override({**args, "note": words})
             proposal = self.proposals.create(
                 kind="override", tool=name,
                 args={**clean, "owner_words": owner["owner_words"]}, risk="override",
@@ -1010,8 +1018,10 @@ class SeraChat:
                 summary=guidance.describe({"kind": "override",
                                            "data": {"override": clean}}) +
                 f", for {clean['minutes']:g} min")
-            made.append(proposal.id)
-            return {"proposed": True, "status": "waiting for the owner's Confirm"}
+            if proposal.id not in made:
+                made.append(proposal.id)
+            return {"proposed": True, "card": proposal.id,
+                    "status": "waiting for the owner's Confirm"}
         else:   # file_feedback: at once, like her own (owner decision)
             if job.filed >= FEEDBACK_PER_TURN:
                 raise Refused(f"at most {FEEDBACK_PER_TURN} report a message")
@@ -1029,15 +1039,18 @@ class SeraChat:
 
     def redirect(self, tool: str, spec: dict[str, Any], summary: str, job: _Job,
                  words: str, made: list[str]) -> dict[str, Any]:
-        """A redirect (a walk, or what she farms) as a card: the owner's
-        Confirm stores it, with the owner's message as its text."""
+        """A redirect (a walk, what she farms, or her safety lines) as a
+        card: the owner's Confirm stores it, with the owner's message as its
+        text."""
         proposal = self.proposals.create(
             kind="guidance", tool=tool, args={**spec, "owner_words": words},
             risk="redirect", session=job.session, owner_turn=job.turn,
             owner_text=words, summary=summary)
-        made.append(proposal.id)
-        return {"proposed": True, "status": "waiting for the owner's Confirm on the "
-                                            "dashboard; nothing is stored yet",
+        if proposal.id not in made:
+            made.append(proposal.id)
+        return {"proposed": True, "card": proposal.id,
+                "status": "waiting for the owner's Confirm on the dashboard; "
+                          "nothing is stored yet",
                 "change": summary}
 
 
@@ -1122,9 +1135,10 @@ def _store_redirect(store: guidance.GuidanceStore, graph: Any,
             row = store.add_goal(words, objective=args.get("objective", ""),
                                  hours=args.get("hours"), **owner)
         elif proposal.tool == "tell_fact":
-            row = store.add_fact(graph, words, subject=args.get("subject", ""),
-                                 map_path=args.get("map", ""), hours=args.get("hours"),
-                                 **owner)
+            row = store.add_fact(graph, words, map_path=args.get("map", ""),
+                                 hours=args.get("hours"), **owner)
+        elif proposal.tool == "remove_guidance":
+            row = store.remove(args["id"], timeout=guidance.THREAD_TIMEOUT)
         else:
             return {"ok": False, "error": "unknown guidance"}
     except guidance.GuidanceError as error:
