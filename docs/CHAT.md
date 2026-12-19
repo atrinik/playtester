@@ -220,13 +220,19 @@ line for 3 to 20 s.
   left) bounds the whole. A stream that fails before its first chunk
   (no connection, an HTTP error, a timeout) is sent once more without
   streaming; one that fails after it is an error turn, as a failed
-  request was. 1 MB a line and 4 MB a stream at most.
+  request was. 1 MB a line and 4 MB a stream at most. The stream is
+  closed whatever happened. Tool calls: checked live (medium and large),
+  the gateway streams each call whole, with its own id, at its own index
+  (0, 1, 2); a delta with another id at an index already used still
+  starts a new call, as a cheap defence.
 - **A busy gateway.** The chat's gateway key has one parallel request.
   A condense given up on after 30 s may still hold that slot upstream
   (the gateway need not cancel a whole-answer request its client left),
   so the next request can get HTTP 429. Any chat request (streamed or
-  not) that gets a 429 is asked once more after its Retry-After, 15 s at
-  most, or 5 s without one, when the turn has the time; a second 429 is
+  not) that gets a 429 (its status, or a stream whose first chunk is an
+  error with code 429) is asked once more, the same way, after its
+  Retry-After, 15 s at most, or 5 s without one, when the turn has the
+  time (a summary's too, within the turn's deadline); a second 429 is
   the error it was. A condense that still fails leaves the trimmed read,
   as before. Streaming should also help here: a stream the client closes
   is likelier to stop the generation upstream than an abandoned whole
@@ -236,25 +242,35 @@ line for 3 to 20 s.
   (`sera_chat.TurnStages`): its label, tool and arguments, its reasoning
   and content as far as they came, and a one-line result ("called
   get_state", "read", "read, condensed to notes", "6 lines of notes",
-  "a card is waiting for your Confirm"; never a read's text). Only the
+  "a card is waiting for your Confirm"; never a read's text). A tool's
+  or a condense's content (notes made from game text) is never kept or
+  shown, only its reasoning: `/api/sera` is readable on the LAN. Only the
   chat thread writes it. At most every 0.3 s it screens each record's
   whole text (not each piece, so a private term split across two pieces
-  is still caught), holds back the last characters of a running one
-  (the length of the longest private term, which the next piece may
-  complete), caps it at 4,000 and 2,000 characters, and swaps the copy
-  into `status()` (`live`, `live_session`) whole: no new locks, and
-  `/api/sera` only reads it. Content with a `<think>` or `</think>` is
+  is still caught), holds back the end of a running or failed one
+  (twice the longest private term plus 32 characters, at least 64: a
+  term's words may be split by any run of spaces or by markup, which the
+  next piece may complete), caps it at 4,000 and 2,000 characters, and
+  swaps the copy into `status()` (`live`, `live_session`) whole: no new
+  locks, and `/api/sera` only reads it. The screen is the last good one,
+  read again only when a stage begins or ends, never while a stream
+  runs, and not again that turn once it failed; with none, `live` is
+  empty, never unscreened. Content with a `<think>` or `</think>` is
   shown as reasoning until the assembled message is split. The live copy
-  is cleared when the turn ends, as the stage line is.
+  is cleared when her turn is stored (so the tab never shows the answer
+  twice) and when the turn ends.
 - **The tab.** While a turn runs it polls every 700 ms (2 s otherwise).
   Each stage is a collapsed `<details>` bubble, "Planning…", "Checking
   her state…", "Condensing her inventory…", "Answering…", then "Checked
   her state · read"; opened, it shows the tool, its arguments and the
-  stage's reasoning, growing while it is open. The reply is the turn's
+  stage's reasoning, growing while it is open; its scroll is kept across
+  redraws, and follows the end while it is there. The reply is the turn's
   main bubble and streams in. Done stages stay until the stored turn
   replaces them; the stored turn keeps the same stages (label, tool,
   arguments, result, reasoning within the budget below), so the bubbles
-  look the same afterwards. Text nodes only.
+  look the same afterwards; a turn still too big to store loses its
+  reasoning, then its oldest stages, never the answer's stage or its
+  proposals. Text nodes only.
 
 Why it was left out before, and what changed: a streamed answer could
 show reasoning as if it were the answer, when the v1.177.0 leak put it
