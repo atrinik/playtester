@@ -1432,7 +1432,7 @@ function renderSera(s) {
   if (!sera.session && s.session) sera.session = s.session;
   const st = s.status || {};
   $("#sera-status").textContent = s.enabled
-    ? `Model ${st.model}${st.busy || st.queue ? " · thinking…" : ""}${st.last_error ? ` · last error: ${st.last_error}` : ""}${s.busy ? " · the database is busy" : ""}`
+    ? `Model ${st.model}${st.stage ? ` · ${st.stage}…` : st.busy || st.queue ? " · thinking…" : ""}${st.last_error ? ` · last error: ${st.last_error}` : ""}${s.busy ? " · the database is busy" : ""}`
     : "The chat is off (the owner sets --chat-url). Her guidance is listed below.";
   $("#sera-form").hidden = !s.enabled;
   $("#sera-new").hidden = !s.enabled;
@@ -1454,6 +1454,12 @@ function renderSera(s) {
     row.append(document.createTextNode(clean(t.text)));
     return row;
   });
+  // What the running turn of this conversation does now (planning,
+  // checking her state, condensing, answering…), below its last message.
+  if (st.stage && st.stage_session && st.stage_session === sera.session) {
+    const since = st.stage_since ? Math.max(0, Math.round(Date.now() / 1000 - st.stage_since)) : 0;
+    turns.push(node("div", "sera-turn event sera-progress", `Sera is ${st.stage}…${since >= 5 ? ` (${since}s)` : ""}`));
+  }
   box.replaceChildren(...(turns.length ? turns : [node("span", "muted", s.enabled ? "Ask her anything about her game, or tell her what to check out." : "")]));
   if (atEnd) box.scrollTop = box.scrollHeight;
   const now = Date.now() / 1000;
