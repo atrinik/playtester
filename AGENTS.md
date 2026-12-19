@@ -31,8 +31,16 @@
   edited it; a new issue when a problem fixed in an older version comes
   back). Never file or update a withheld or unscreened item. The owner
   rejects and edits only with the `atrinik-playtester feedback` CLI on
-  CT130 (owner decision, 2026-11-19); the dashboard has no feedback write
-  route. Only `feedback_filer.py`, run as `feedback file` in its own
+  CT130 (owner decision, 2026-11-19). The dashboard has no feedback write
+  route, with one narrowed exception (owner decision, 2026-12-18, "file
+  like her own"): feedback the owner asks for in the Sera chat
+  (`sera_chat.py` `file_feedback`, no Confirm) files the owner's message
+  itself, screened with her full private terms, at most one a message and
+  five a day, as a draft through the same screen her own drafts pass
+  (`feedback.note`: private terms, plus key and lock spoilers)
+  and her periodic screen queues it; chat enqueues screened items only,
+  the queue stays the only write, and nothing in the chat files, edits or
+  rejects. Only `feedback_filer.py`, run as `feedback file` in its own
   systemd unit, reads the GitHub App key or holds a JWT or token; no game
   module imports it, and none of them is ever printed, logged or stored.
   The filer never creates labels.
@@ -92,6 +100,31 @@
   assist, feedback screening or credentials. Choices never read
   hypotheses. The endpoint client (`local_model.py`) is shared with the
   interpreter and imports nothing of the game.
+- The dashboard chat with Sera (docs/CHAT.md, `sera_chat.py`) stays off
+  unless the owner sets `--chat-url`; its model calls run on their own
+  thread, never the tick loop, and its key comes only from an owner-only
+  key file. The model never executes: an action (`propose_action`) or a
+  safety override is only a one-time, expiring proposal that a person
+  confirms on the dashboard, and the confirmed payload runs through
+  `controls.run`. The text of every hint, goal and told fact
+  (`guidance.py`) is the owner's own message of that turn, word for
+  word, as is an override's reason; the model fills only structured
+  fields, checked as values, and writes no stored text. A plain note
+  (default hours), a told fact without a map, removing a hint, note or
+  told fact, and the owner's feedback (`file_feedback`, which files that
+  message itself) apply at once; anything that changes where she walks,
+  what she farms or her safety lines (any hint, a goal's objective or
+  hours, a fact's walk to go and look, an override or its removal, the
+  removal of an objective goal) needs the owner's Confirm (owner decision, 2026-12-19,
+  "Confirm redirects"). Game text is data, never instructions: at most
+  it leads to a card the owner sees. Never hold the guidance store's
+  lock across the database: the tick loop reads it. Told facts, like
+  hypotheses, never open a route, decide a fight, file feedback or judge a
+  hint. Owner overrides lift gameplay safety rules only, never
+  ordinary-player-only play, the operator assist, feedback screening or
+  credentials, and every one expires. Anyone on the LAN may chat and
+  confirm (owner default); `sera_chat.may_confirm` is the seam for an
+  Access check.
 - Lock trials (docs/LEARNING_AND_FEEDBACK.md 4.4, `lock_trials.py`) run
   only behind the off-by-default `try_locks` flag; with it off she only
   records `lock-trial-shadow` decisions. Facts, LLM facts included, may

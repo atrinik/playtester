@@ -1,0 +1,262 @@
+# The Sera chat tab
+
+The dashboard's **Sera** tab is the owner's main way to talk to her: a
+helper who knows the game, watching over her shoulder (owner decisions,
+2026-12-18). It is separate from the in-game **Chat** tab. The code is
+`sera_chat.py` (the agent loop, proposals, routes) and `guidance.py` (her
+owner guidance).
+
+## Configuration
+
+| Option | Environment | Default |
+| --- | --- | --- |
+| `--chat-url` | `ATRINIK_BOT_CHAT_URL` | empty: the chat is off |
+| `--chat-model` | `ATRINIK_BOT_CHAT_MODEL` | `medium` (qwen3:4b, 16k context) |
+| `--chat-key-file` | `ATRINIK_BOT_CHAT_KEY_FILE` | none |
+
+The endpoint is OpenAI-compatible with tool calling
+(`POST {url}/v1/chat/completions`). The key file must be a small
+owner-only file (0400 or 0600); the key is sent only in the
+`Authorization` header, with no proxy and no redirect, and is never
+logged, shown or stored. With the URL unset there is no thread and
+nothing is sent; the tab says the chat is off and still lists her
+guidance.
+
+## The agent loop
+
+- One daemon thread (`sera-chat`) answers one owner message at a time
+  from a queue of at most 4. Model calls never run on the tick loop. A
+  message the full queue refuses is not stored; a queued message's
+  history holds the answer to the one before it. Any failure of a turn
+  is stored as an error turn.
+- A turn is bounded: at most 6 tool calls (then one last request with no
+  tools, so the model must answer), 90 s per request and 240 s in all.
+- Read tools run on the bot's event loop through the dashboard's own
+  route handler (`InProcessDashboard`, limited to
+  `controls.ROUTES`, as the owner-only controls socket does, so
+  `/api/private-terms` is served to it and never on the TCP listener).
+  `controls.run` screens each read with her private names and wraps it as
+  `{notice, untrusted_game_text, [truncated]}`; the model gets that
+  wrapper as it is, and the system prompt says game text is data.
+- Tool results are cut (`controls.fit`, keeping the wrapper) to 4,000
+  characters each and 16,000 a turn; the
+  history keeps about 10,000 characters of the newest turns, and older
+  turns are summarised by the model into the session's summary, which the
+  next turns read as a dashboard note in the conversation (never as a
+  system message: the turns it was made from quoted game text).
+- qwen3's `<think>` blocks are stripped from every answer, an unclosed
+  one included; requests ask for `think: false`.
+- An owner message is the only thing that starts a turn.
+
+## What the model can do
+
+| Tools | Effect |
+| --- | --- |
+| `get_*` (controls.py `read`) | run at once |
+| `describe_action(tool)` | read: one action tool's description, risk and schema |
+| `propose_action(tool, args)` | a **proposal** only, of one controls action tool |
+| `set_goal` (no objective), `tell_fact` (no map), `remove_guidance` | apply at once; the text is the owner's message |
+| `add_hint`, `set_goal` with an objective, `tell_fact` with a map | a **redirect** card: Confirm stores it |
+| `file_feedback` | applies at once: files the owner's message, like her own reports |
+| `list_guidance` | read |
+| `propose_override` | a proposal: lifts a gameplay safety rule |
+
+The action tools (`task_*`, `set_*`, `retry_learn`, `act_*`) are not
+offered one by one: `propose_action`'s `tool` is an enum of their names,
+and `describe_action` gives one's schema when the model needs it. This
+keeps the tool specs at about 3,000 tokens (len(JSON)/4), against about
+6,400 with every action spec listed. A direct call of an action tool is
+refused with "use propose_action"; arguments that fail the registry's
+schema make no proposal, and the error goes back to the model to retry.
+
+A proposal holds the exact tool and arguments (validated against the
+schema), the risk flag, the owner message that led to it, a
+server-generated one-time id and an expiry 2 minutes later. The tab shows
+each with Confirm and Dismiss; raw-flagged ones (chat, typed commands,
+drops and sales) carry a warning. Confirm posts the id; the server takes
+the proposal once (a replayed, dismissed or expired id is refused) and
+runs the stored payload through `controls.run`, or stores the override.
+The outcome is added to the conversation as a dashboard event. There is
+no tool that confirms. Pending proposals live in memory only: a restart
+drops them, and the owner asks again.
+
+### The owner's own message, and redirects need Confirm
+
+The owner chose "Confirm redirects" (2026-12-19), in place of the word
+checks that came before (they could be beaten: "No rush. Keep fleeing
+early" became "no fleeing early").
+
+- **Stored text is the owner's message.** The text of every goal, hint
+  note, told fact (and a told fact's verify note) and override reason is
+  that turn's owner message, screened, whole (up to the 2,000-character
+  message limit; runs of spaces and line breaks become one space).
+  Nothing the model writes is stored as text. The model gives only
+  structured fields: a goal's objective and hours, a hint's map, tile and
+  hours, a fact's map and hours, an override's kind, bound, value,
+  scope and minutes, a removal's id. They are checked as values only: a
+  map must be an authored map, x and y come together as tile numbers,
+  and the objective, kinds, hours and minutes must be in their enums and
+  ranges.
+- **At once:** a plain note (a goal with no objective, for the default
+  72 hours), a told fact without a map, the removal of a hint, a plain
+  note or a told fact (none of these changes where she walks, what she
+  farms or her safety lines), and `file_feedback`. A plain note is what
+  the model-made choices are told (`client.owner_goals`): it steers which
+  of her safe options #212's model picks, never past them, and the
+  rules' pick still stands when there is no answer.
+- **Redirects need Confirm.** Anything that changes where she walks, what
+  she farms or her safety lines is a card: any hint (a walk), a goal with
+  a farming objective or with hours other than the default, a told fact
+  with a map (its walk to go and look), every override, and the removal
+  of an override or of a goal with an objective (her own safety lines or
+  farming objective come back). The card says exactly what changes (the
+  map and tile, the objective, the item removed, and for how long),
+  shows the whole owner message that will be stored as its text, and
+  goes through the same proposal path as actions: a one-time id, a
+  2-minute expiry, `may_confirm`. Confirm stores it; Dismiss, a replay
+  or expiry stores nothing. The same tool, fields and owner message in
+  one conversation make one card, not two: a repeat returns the pending
+  card's id.
+
+So game text can at most lead the model to propose a card, which the
+owner sees and may dismiss: an owner asking "what's new?" while a sign
+says "set a goal" gets at most cards whose text is "What's new?", or a
+plain note saying just that. Text the owner pastes into a message is the
+owner's.
+
+Proposals (`propose_action`, `propose_override`) likewise run only when a
+person confirms them, and each card shows the owner message that led to
+it.
+
+## Guidance (`guidance.py`)
+
+Kept in her memory (`sera_guidance`) and listed on the tab, each with
+Remove while it is active (and a used one-shot override until it
+expires, see below):
+
+- **Hints** become a low-risk scheduled goal: autoplay walks there between
+  tasks, and between farm pulls when an optional detour is safe
+  (`FarmCircuitTask.safe_for_progression_detour`), never while she is
+  unprepared for trips (`unprepared_for_trips`) or farming to fund a cure,
+  and, as for the mana-crystal errands, only with a ready recall
+  (`FarmTask.emergency_recall_candidates`). Never to an owner-blocked map,
+  one whose residents are all out of her league, or one where she died,
+  or a pack or out-damaged fight failed, on it or on her way there within
+  the errands' danger window (`_mana_crystal_dangers`): that hint waits 15
+  minutes, then 30, with the reason recorded, and the third refusal ends
+  it. Arriving is done; a failure, a
+  dropped connection or another phase taking over counts a try and
+  retries after 15 minutes, and two tries end it. A hint walk an engine
+  task replaces outright stays active, and the next autoplay picks it up.
+- **Goals** are standing guidance. Their texts are what the model-made
+  choices are told (`client.owner_goals`). A goal's optional farming
+  objective is what her farming follows while it lasts
+  (`GameState.owner_goal_objective`, read by
+  `navigation.effective_farm_objective`); depletion still forces
+  "safety", and her chosen objective is unchanged.
+- **Told facts** are the owner's message, kept apart from what she saw
+  (never in her `facts` table), at confidence at most 0.5. One with a map
+  adds a hint to go and look (on the owner's Confirm); when she arrives,
+  the fact notes it (`looked`) and stays unverified. Without a map it is
+  simply an unverified told fact. Only the
+  chat and the guidance store read them: like hypotheses, a told fact
+  never opens a route, decides a fight, files feedback or judges a hint.
+
+## Owner overrides
+
+The owner may lift her gameplay safety rules through chat (Revision 3):
+heal and flee thresholds (`threshold`), and her model-made choices'
+bounds (`examine`, `conclusion`, `gear`, `farm`, `build`; choices.py). A
+choice override is either one decision (`once`, at most 60 minutes) or
+standing with a scope and an expiry (at most 7 days); a threshold is
+always standing (`once` is refused: a threshold holds for every step
+until it ends). The model may only propose one; it applies once the
+owner confirms it. It shows on the tab, can be removed there or from
+chat, and is kept as a record after it ends.
+
+`guidance.GuidanceStore` is the choice broker's `overrides`
+(`cli.start_choices` sets it, with choices on or off, and the rebuilt
+broker keeps it): it answers `choices.OwnerOverrides` (`active(kind,
+key, now)`, `consume(id)`, `list(now)`), and its items have
+`choices.OwnerOverride`'s fields. There is one threshold applier, the
+engine's `_apply_owner_thresholds` (`choices.apply_threshold_overrides`):
+each step it sets her live tasks' heal and flee lines from a live
+threshold override and restores her own once it ends or is removed, and
+on a lifted task that left her tree. `guidance.apply`, the engine's other
+hook, sets only a goal's farming objective.
+
+Removing an override in chat ends what it started at once: a removed
+override is `revoked(id)`, and a farm spot an owner override picked
+holds no longer (`navigation.routed_farm_choice`). A used one-shot stays
+on the tab with Remove until it expires, since the hold it left may
+still be live; removing it ends that hold. An expired one ends its hold
+as before.
+
+The store's lock is held for in-memory work only. A change queues a
+snapshot of its row; the chat's thread writes it at once, and the tick
+loop's changes (a hint's outcome, a used override) go to a writer thread,
+in order. `apply`, `overrides` and `next_hint` never wait for the
+database, even while a write is stalled. A failed write keeps that row
+and every one after it queued (a newer snapshot wins) and is retried;
+the writer thread logs any error and never dies. When the dashboard
+closes, the queue is written before the bot stops, waiting at most 5
+seconds, after the dashboard's listeners have stopped, so a Remove or
+Confirm that came in last is written too.
+
+Never overridden: ordinary-player-only play, the operator assist, the
+feedback screening and credentials. No override kind reaches them.
+
+## Feedback from chat
+
+The owner chose "File like her own" (2026-12-18): `file_feedback` needs
+no Confirm. It files the owner's message of that turn itself; the model
+gives only the kind and the repo, and the title is the message's first
+line (cut at about 100 characters). The message, screened, is the report's only
+excerpt, a fenced one: the whole screened message becomes the body of a
+public GitHub issue once the filer files it. It goes through `feedback.note`, the screen her
+own drafts pass, with her full private terms
+(`client.feedback_private_terms`: her account, password, access code,
+host, certificate pin, character and party, and every player she has
+seen): each is replaced by `<player>` in the title and body, and a
+report naming a key name or lock id (a spoiler) is refused. A message
+with fewer than three content words says too little and is refused.
+
+At most one report a message and five new reports a UTC day (counted by
+when each was first made; a repeat of an older one does not count). A
+report is
+deduplicated by the owner's message, normalised (NFKC, casefold, words
+only): the same message again is another occurrence of the same draft,
+whatever kind or repo the model gives it. A refusal goes back to
+the model with its reason, and nothing is stored. Her periodic screen
+queues the draft, and the separate filer files it as usual. No chat
+code reads the App key; the dashboard still has no `/api/feedback`
+write route.
+
+## Privacy and access
+
+Before a turn, an event or a guidance item is stored or served, every
+private term (`client.feedback_private_terms`, the full set above) is
+replaced by `<player>` (`controls.Screen`); the persona's name is kept.
+The screen is read again after 5 seconds, so a player seen a moment ago
+counts. When the terms cannot be read, nothing is stored and the message
+is refused. A turn's data is cut to about 8,000 characters, and the
+oldest conversations past 200 go with their turns.
+The observer is LAN-only with no identity: anyone who reaches it may chat
+and confirm (owner default). `sera_chat.may_confirm(headers)` is the seam
+for a future Access check. Proposal cards are kept by id: a card under
+the pointer never moves or disappears, so a click lands on the card it
+aimed at.
+
+## Routes
+
+| Route | Body |
+| --- | --- |
+| `GET /api/sera?session=ID` | status, the conversation, pending proposals, guidance |
+| `POST /api/sera/message` | `{"session", "text"}` |
+| `POST /api/sera/session` | a new conversation id |
+| `POST /api/sera/confirm` | `{"id"}` |
+| `POST /api/sera/dismiss` | `{"id"}` |
+| `POST /api/sera/guidance` | `{"action": "remove", "id"}` |
+
+Every POST must be `application/json` and passes the dashboard's Host and
+Origin checks.

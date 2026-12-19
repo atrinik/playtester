@@ -9469,11 +9469,16 @@ def depleted_for_temple(state) -> bool:
 def effective_farm_objective(state) -> str:
     """The objective farming follows right now.
 
-    While depletion is at the temple-service threshold, its lowered stats
+    An active owner goal with a farming objective (guidance.py) replaces
+    her chosen one while it lasts. While depletion is at the temple-service
+    threshold, its lowered stats
     make the chosen objective's spots deadly, so farming prefers the safest
     spots until the temple removes it; then the choice applies again.
     """
-    chosen = getattr(state, "farm_objective", DEFAULT_OBJECTIVE)
+    # An active owner goal's objective (guidance.py) is weighed first; it
+    # never lifts the depletion rule.
+    chosen = (getattr(state, "owner_goal_objective", "") or
+              getattr(state, "farm_objective", DEFAULT_OBJECTIVE))
     return "safety" if depleted_for_temple(state) else chosen
 
 
@@ -12241,15 +12246,18 @@ def routed_farm_choice(
     ``settled``) the rules keep it, and the choice she would make without
     it is asked ahead (prefetch). An owner's pick holds while she farms
     that circuit, after a one-shot override is used up, until she leaves
-    it or the override's expiry passes, whichever comes first
+    it, the override's expiry passes or the owner removes the override
+    (``revoked``, the chat's guidance store), whichever comes first
     (``farm_choice_pick``); then her rules' choice applies again."""
     from . import choices as model_choices
     broker = model_choices.broker(client)
     sticky = getattr(client, "farm_choice_pick", None)
-    if isinstance(sticky, tuple) and len(sticky) == 4 and sticky[0] == "owner":
-        _, held_key, held, expires_at = sticky
+    if isinstance(sticky, tuple) and len(sticky) == 5 and sticky[0] == "owner":
+        _, held_key, held, expires_at, override_id = sticky
+        revoked = getattr(broker.overrides, "revoked", None)
         if (current_legs is not None and tuple(held[1]) == tuple(current_legs) and
-                (expires_at is None or broker.clock() < expires_at)):
+                (expires_at is None or broker.clock() < expires_at) and
+                not (override_id and callable(revoked) and revoked(override_id))):
             # The spot as the current ranking rates it, the held copy if
             # it has dropped out.
             analyzer = getattr(client, "farm_analyzer", None)
@@ -12258,7 +12266,8 @@ def routed_farm_choice(
                          if farm_spot_key(held[0], spot) == held_key), None)
             if spot is not None:
                 held = (held[0], held[1], spot)
-                client.farm_choice_pick = ("owner", held_key, held, expires_at)
+                client.farm_choice_pick = ("owner", held_key, held, expires_at,
+                                           override_id)
             return held
         client.farm_choice_pick = None
     elif isinstance(sticky, tuple) and sticky and sticky[0] == "owner":
@@ -12304,7 +12313,8 @@ def routed_farm_choice(
     if decision is None or decision.pick == rules_key or decision.pick not in entries:
         return choice
     picked = entries[decision.pick]
-    client.farm_choice_pick = (("owner", decision.pick, picked, decision.expires_at)
+    client.farm_choice_pick = (("owner", decision.pick, picked, decision.expires_at,
+                                decision.override_id)
                                if decision.source == "owner" else (ids, decision.pick))
     broker.done(decision, f"farming {picked[2].get('name', '?')}")
     return picked

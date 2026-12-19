@@ -27,7 +27,7 @@ from .autoplay import AutoplayTask
 from .build_info import build_info
 from .farm_analyzer import (DEFAULT_OBJECTIVE, OBJECTIVES, SUMMARY_FIELDS,
                             encounter_warning, risky_approach, risky_spot)
-from . import self_improvement
+from . import guidance, self_improvement
 from .client import AtrinikClient, map_object_visual_name
 from .equipment import equipment_report
 from .feedback import (KINDS as FEEDBACK_KINDS, REPOS as FEEDBACK_REPOS,
@@ -42,7 +42,7 @@ from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_far
                          ShopUpgradeSweepTask, WorldGraph, key_hunt_retry_at)
 from . import route_blocks
 from . import terrain
-from . import internals, route_events, route_shadow, storage
+from . import internals, route_events, route_shadow, sera_chat, storage
 from .choices import ChoiceBroker
 from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
@@ -1332,7 +1332,8 @@ class WebControlServer:
                  host: str = "127.0.0.1", port: int = 8765, *,
                  operator_character: str = "",
                  operator_assist: OperatorAssist | None = None,
-                 operator_key: str = "", controls_socket: Path | str | None = None):
+                 operator_key: str = "", controls_socket: Path | str | None = None,
+                 sera: Any = None):
         if not self._is_loopback_host(host):
             raise ValueError("the operator dashboard may only listen on loopback")
         # The owner-only Unix socket the controls tools use (controls.py,
@@ -1361,6 +1362,8 @@ class WebControlServer:
         self._unkept_stop_warned = False
         self._key_refusals_unlogged = 0
         client.metrics.attach(engine)
+        # The Sera tab's chat (sera_chat.py): off unless the owner set --chat-url.
+        self.sera = sera if sera is not None else sera_chat.NullChat()
         self.face_images = FaceImages(
             getattr(client, "_runtime_content_root", Path(".")))
         self.server: asyncio.Server | None = None
@@ -1400,12 +1403,14 @@ class WebControlServer:
         if self.controls_socket is not None:
             await self._open_controls_socket()
         self.server = await asyncio.start_server(self._handle, self.host, self.port)
+        self.sera.start(asyncio.get_running_loop(), self)
         addresses = ", ".join(str(sock.getsockname()) for sock in self.server.sockets or [])
         log.info("web dashboard listening on http://%s", addresses)
         async with self.server:
             await self.server.serve_forever()
 
     async def close(self) -> None:
+        self.sera.stop()
         if self.server:
             self.server.close()
             await self.server.wait_closed()
@@ -1418,6 +1423,9 @@ class WebControlServer:
                 info = self.controls_socket.lstat()
                 if (info.st_dev, info.st_ino) == self._controls_identity:
                     self.controls_socket.unlink()
+        # Her owner guidance reaches her memory before the bot stops: after
+        # the listeners, so a removal or Confirm that came in last is in it.
+        await guidance.close(self.client)
 
     async def _open_controls_socket(self) -> None:
         """Listen on the controls socket, mode 0600, replacing a stale one.
@@ -1758,6 +1766,14 @@ class WebControlServer:
             if not isinstance(data, dict):
                 raise ValueError("expected a JSON object")
             status, result = self._route_block_write(data)
+            await self._reply(writer, status, _json_bytes(result))
+            return
+        if path == "/api/sera" or path.startswith("/api/sera/"):
+            # The Sera tab (sera_chat.py): chat, proposals, Confirm and her
+            # guidance. A confirmed action runs through controls.run, the
+            # same /api/task and /api/action handlers below.
+            status, result = await sera_chat.handle(self, method, path, query, body,
+                                                    headers or {})
             await self._reply(writer, status, _json_bytes(result))
             return
         if method == "POST" and path in ("/api/task", "/api/action"):
