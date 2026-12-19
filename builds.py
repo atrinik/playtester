@@ -315,6 +315,49 @@ def choose(state: Any, spot: str, ratings: Mapping[str, Mapping[str, Any] | None
     return Choice(best, chosen, reason, missing, chosen != AUTO, wanted)
 
 
+def choice_options(ratings: Mapping[str, Mapping[str, Any] | None], choice: Choice | None,
+                   *, warn: Any = lambda rating: False, rated: Any = bool,
+                   current: str = "melee", held: bool = False
+                   ) -> list[tuple[str, str, dict[str, Any]]]:
+    """The builds a model may pick among on auto (choices.py), as (name,
+    bound, facts): ``choose``'s pick always, every other build she can
+    field that the analyzer rated without a warning unless ``held`` (then
+    bound "build-hold", as choose holds), and the rest bound "warned-build"
+    or "unrated". On the operator's choice, or with no pick, none: the
+    operator's choice is never routed."""
+    if choice is None or choice.chosen != AUTO:
+        return []
+    options = []
+    for name in BUILD_NAMES:
+        if name in choice.gaps:
+            continue
+        rating = ratings.get(name)
+        scored = bool(rating) and bool(rated(rating))
+        warned = scored and bool(warn(rating))
+        facts: dict[str, Any] = {"routine": BUILDS[name].routine}
+        if scored:
+            facts.update(xp_hour=round(float(rating.get("xp_hour") or 0.0)),
+                         encounter_safety=round(
+                             float(rating.get("encounter_safety") or 0.0), 2),
+                         warning=warned)
+        if name == choice.build:
+            bound = ""
+        elif not scored:
+            bound = "unrated"
+        elif warned:
+            bound = "warned-build"
+        elif held and name != current:
+            bound = "build-hold"
+        else:
+            bound = ""
+        options.append((name, bound, facts))
+    if choice.build not in {name for name, _, _ in options}:
+        # Her rules' pick is always an allowed option.
+        options.insert(0, (choice.build, "", {"routine": BUILDS[choice.build].routine}
+                           if choice.build in BUILDS else {}))
+    return options
+
+
 # What her memory keeps of her spell samples (FarmAnalyzer.observe_spells).
 MAX_SAMPLED_SPELLS = 20
 MAX_SPELL_SAMPLES = 30
