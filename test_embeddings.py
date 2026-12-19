@@ -229,6 +229,24 @@ class EmbeddingUnitTests(unittest.TestCase):
         self.assertEqual(other.sweep(), 3)
         self.assertEqual(other.sweep(), 3)
 
+    def test_the_cap_prunes_another_models_rows_first_then_the_oldest(self):
+        memory = BotMemory(self.path, server="test", account="seraacct")
+        vector = embeddings.pack(embeddings.normalised([1.0, 0.0]))
+
+        def row(ref, model, at):
+            return {"kind": embeddings.NPC, "ref": ref, "model": model, "text_hash": ref,
+                    "at": at, "dims": 2, "vector": vector, "text": ref}
+        caps = {embeddings.NPC: 3}
+        memory.store_embeddings("Sera", [row("old-model-new", "old", 100.0)],
+                                model="old", caps=caps)
+        memory.store_embeddings("Sera", [row(f"n{index}", "new", float(index))
+                                         for index in range(4)], model="new", caps=caps)
+        refs = {item["ref"] for item in memory.embedding_candidates(
+            "Sera", "new", [embeddings.NPC], limit=10)}
+        self.assertEqual(refs, {"n1", "n2", "n3"})
+        self.assertEqual(memory.embedding_counts("Sera", "new")[embeddings.NPC],
+                         {"current": 3, "stale": 0})
+
     def test_a_model_change_reembeds_and_unchanged_text_is_never_sent_twice(self):
         memory = BotMemory(self.path, server="test", account="seraacct")
         book(memory, "The lighthouse keeper keeps the silver key under the third stair.")
@@ -261,10 +279,16 @@ class EmbeddingUnitTests(unittest.TestCase):
         second.sweep()
         self.assertEqual(len(moved.inputs()), 3)
         # Searches read only the current model's vectors.
-        self.assertTrue(all(row["text"] for row in memory.embedding_candidates(
-            "Sera", "other-embedder", [embeddings.LORE], limit=10)))
+        self.assertEqual(len(memory.embedding_candidates(
+            "Sera", "other-embedder", [embeddings.LORE], limit=10)), 3)
         self.assertEqual(memory.embedding_candidates(
             "Sera", "missing-model", [embeddings.LORE], limit=10), [])
+        # Another model that is sent the same input text re-embeds it too.
+        third_endpoint = FakeEndpoint()
+        third = service(self.path, third_endpoint, model="third-embedder")
+        third.sweep()
+        self.assertEqual(len(third_endpoint.inputs()), 3)
+        self.assertEqual(set(third_endpoint.inputs()), set(moved.inputs()))
 
     def test_search_over_a_full_kind_is_fast_enough_off_the_loop(self):
         memory = BotMemory(self.path, server="test", account="seraacct")
