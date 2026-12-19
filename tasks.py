@@ -10318,8 +10318,8 @@ class FarmTask(BotTask):
         her: her lessons had raised the flee line to 87%, and nothing
         asked whether they could hurt her. Each recall records its
         trigger: ``floor``, ``damage`` (the rate alone), ``threat``, or
-        ``margin`` when only the lines a spot's lessons raised
-        (``margin_base``) called it; a margin recall is no spot lesson
+        ``margin`` when only lines above the spot's base
+        (``margin_base``: raised by lessons or an owner override) called it; a margin recall is no spot lesson
         (it is judged again when the server confirms it).
 
         The server's recall force keeps building while the player moves and

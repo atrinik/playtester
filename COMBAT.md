@@ -2692,9 +2692,12 @@ shared by the farm map and the walk's recall):
   (`_farm_trip`): a level that decays during a trip applies from the
   next one. Each
   emergency recall records its trigger (`emergency-recall` detail
-  `trigger=`): `floor`, `damage`, `threat`, or `margin` when only the
-  lines her lessons raised called it (above the spot's base lines,
-  `FarmTask.margin_base`, with no fast damage). The trigger is judged
+  `trigger=`): `floor`, `damage`, `threat`, or `margin` when only
+  lines above the spot's base lines (`FarmTask.margin_base`) called it,
+  with no fast damage: lines her lessons raised, or an owner threshold
+  override from chat that raised them. Either way it was a precaution,
+  not the spot's danger, so it teaches nothing; an owner-lowered line
+  only means fewer recalls, and the base lines still class the rest. The trigger is judged
   again when the server confirms the recall: fast damage taken while she
   waited to fire makes a `margin` recall a `damage` one. A `margin`
   recall skips only the spot lesson (`farm-failure-review-skipped`; the
@@ -2722,7 +2725,10 @@ and a death there is still learned; three or
 more outclassed creatures within 4 tiles remain a pack for the walk's
 held fire and pack avoidance, so a crowd of weak blockers is still
 avoided rather than fought, though it calls no recall unless it hurts
-her.
+her; the weak-blocker retreat skip also applies below an owner-raised
+flee line, so with only weak creatures hurting her, no fast damage and
+health above the floor she fights the blocker even when the owner asked
+for more caution (the floor and the fast-damage gate still hold).
 
 ## Operator assist: a held, idle square (owner decision, 2026-11-16)
 
