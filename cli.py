@@ -185,6 +185,25 @@ def parser() -> argparse.ArgumentParser:
              "conclusion, gear, farm and build (default: %(default)s)",
     )
     p.add_argument(
+        "--chat-url",
+        default=os.getenv("ATRINIK_BOT_CHAT_URL", ""),
+        help="an OpenAI-compatible model endpoint with tool calling for the "
+             "dashboard's Sera tab: the owner chats with her there, and every "
+             "action it proposes waits for Confirm (default: empty, off)",
+    )
+    p.add_argument(
+        "--chat-model",
+        default=os.getenv("ATRINIK_BOT_CHAT_MODEL", "") or "medium",
+        help="the model the chat endpoint is asked for (default: %(default)s)",
+    )
+    p.add_argument(
+        "--chat-key-file", type=Path,
+        default=(Path(os.environ["ATRINIK_BOT_CHAT_KEY_FILE"])
+                 if os.getenv("ATRINIK_BOT_CHAT_KEY_FILE") else None),
+        help="owner-only (0600) file holding the chat endpoint's bearer key; "
+             "never pass the key itself (default: no key)",
+    )
+    p.add_argument(
         "--food-obsolete", choices=hunger.SETTINGS,
         default=hunger.parse_setting(os.getenv("ATRINIK_BOT_FOOD_OBSOLETE", "")),
         help="whether food never drains on the server: on (the default, "
@@ -835,8 +854,14 @@ def start_choices(client: Any, args: argparse.Namespace, engine: Any = None) -> 
     endpoint; otherwise the client keeps the off broker (her rules' picks).
     A bad URL, key file or kind list leaves them off with an error, and the
     game goes on."""
-    from . import choices
+    from . import choices, guidance
 
+    # The owner's overrides from the Sera chat (guidance.py) are the
+    # broker's, on or off: her threshold applier and her choices read them,
+    # and the rebuilt broker below keeps them.
+    found = guidance.store(client)
+    if found is not None:
+        client.choices.overrides = found
     if engine is not None:
         # Her current task, for the model: read on the loop, no I/O.
         client.choice_goal = lambda: engine.running_context()
@@ -858,6 +883,24 @@ def start_choices(client: Any, args: argparse.Namespace, engine: Any = None) -> 
     logging.getLogger(__name__).info("model choices on: %s (%s)", client.choices.model,
                                      ", ".join(kind for kind, on in client.choices.kinds.items()
                                                if on))
+
+
+def build_chat(client: Any, graph: Any, args: argparse.Namespace) -> Any:
+    """The dashboard's Sera chat (sera_chat.py): off without --chat-url. A
+    bad URL or key file leaves it off with an error, and the game goes on."""
+    from . import sera_chat
+
+    url = str(getattr(args, "chat_url", "") or "")
+    try:
+        chat = sera_chat.build(
+            url, model=str(getattr(args, "chat_model", "") or sera_chat.DEFAULT_MODEL),
+            key_file=getattr(args, "chat_key_file", None), client=client, graph=graph)
+    except sera_chat.ChatConfigError as error:
+        logging.getLogger(__name__).error("chat off: %s", error)
+        return sera_chat.NullChat()
+    if chat.active:
+        logging.getLogger(__name__).info("chat on: %s", chat.model)
+    return chat
 
 
 async def main_async(args: argparse.Namespace) -> None:
@@ -1009,7 +1052,8 @@ async def main_async(args: argparse.Namespace) -> None:
             operator_character=args.operator_character,
             operator_key=operator_key,
             # The owner-only socket the controls tools use (docs/MCP.md).
-            controls_socket=controls_socket_path(args.runtime_state))
+            controls_socket=controls_socket_path(args.runtime_state),
+            sera=build_chat(client, graph, args))
 
     async def report(event):
         if event.kind in ("playing", "characters", "map", "quests", "message"):

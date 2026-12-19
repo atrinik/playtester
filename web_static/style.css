@@ -245,3 +245,17 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-
 #tab-internals .quest strong { overflow-wrap: anywhere; min-width: 0; }
 .stall-bar { display: block; height: 8px; border-radius: 4px; background: var(--gold); min-width: 2px; }
 .internals-route { overflow-wrap: anywhere; }
+/* The Sera tab: the owner's chat with her, proposals and guidance. */
+#tab-sera.active { display: flex; flex-direction: column; gap: .4rem; }
+.sera-turns { flex: 1; min-height: 12rem; display: grid; align-content: start; gap: .3rem; font-size: 12px; }
+.sera-turn { border-radius: 6px; padding: .35rem .5rem; white-space: pre-wrap; overflow-wrap: anywhere; background: #121719; }
+.sera-turn.owner { background: var(--panel2); justify-self: end; max-width: 85%; }
+.sera-turn.event { color: var(--muted); font-size: 11px; }
+.sera-turn.error { color: var(--red); font-size: 11px; }
+.sera-proposal { background: #121719; border: 1px solid var(--gold); border-radius: 6px; padding: .45rem .55rem; display: grid; gap: .25rem; font-size: 12px; }
+.sera-proposal.flagged { border-color: var(--red); }
+.sera-proposal .warning { color: var(--red); font-weight: 600; }
+.sera-proposal.ended { opacity: .45; }
+.sera-proposal pre { margin: 0; padding: .3rem; background: var(--panel2); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
+.sera-proposal small, .sera-guidance small { color: var(--muted); overflow-wrap: anywhere; }
+.sera-guidance { display: flex; gap: .4rem; align-items: center; justify-content: space-between; font-size: 12px; }
