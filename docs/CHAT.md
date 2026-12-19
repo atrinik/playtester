@@ -55,7 +55,8 @@ guidance.
 | `get_*` (controls.py `read`) | run at once |
 | `describe_action(tool)` | read: one action tool's description, risk and schema |
 | `propose_action(tool, args)` | a **proposal** only, of one controls action tool |
-| `add_hint`, `set_goal`, `tell_fact`, `remove_guidance` | apply at once, made of the owner's words |
+| `set_goal` (no objective), `tell_fact` (no map), `remove_guidance` | apply at once; the text is the owner's message |
+| `add_hint`, `set_goal` with an objective, `tell_fact` with a map | a **redirect** card: Confirm stores it |
 | `file_feedback` | applies at once: files the owner's message, like her own reports |
 | `list_guidance` | read |
 | `propose_override` | a proposal: lifts a gameplay safety rule |
@@ -79,46 +80,47 @@ The outcome is added to the conversation as a dashboard event. There is
 no tool that confirms. Pending proposals live in memory only: a restart
 drops them, and the owner asks again.
 
-### The owner's words
+### The owner's own message, and redirects need Confirm
 
-What applies without Confirm is tied to the owner's message of that
-turn, not to a quote the model picks (`sera_chat.owner_problems`). Every
-field must come from that message, folded (NFKC, casefold):
+The owner chose "Confirm redirects" (2026-12-19), in place of the word
+checks that came before (they could be beaten: "No rush. Keep fleeing
+early" became "no fleeing early").
 
-- Every content word of the free text: a goal's text, a hint's note, a
-  told fact's text and subject, a report's title. Content words are runs
-  of at least three letters, less a small stop-list of function words;
-  negations (not, no, never, don't, without) are content words. Goals
-  and told facts need at least three of them.
-- A negation is kept as the owner said it: a text built from a negated
-  clause must be negated, and a text may not negate what the owner did
-  not ("should you flee?" never becomes "do not flee").
-- A map (a hint's place, a fact's map): its name or its path, or, when
-  neither has a content word, its exact path; never one the message says
-  not to go to ("don't go to the old outpost").
-- Numbers: a hint's tile x and y, and any `hours` other than the
-  default, must appear in the message.
-- A goal's farming objective must be named, by its name or a synonym
-  (money: gold, coins, cash; xp: experience, levels; and so on).
-- A removal names its item: its id, or every word of its goal or fact
-  text, its hint's map or its override's line.
+- **Stored text is the owner's message.** The text of every goal, hint
+  note and told fact (and a told fact's verify note) is that turn's owner
+  message, screened, word for word; nothing the model writes is stored as
+  guidance text. The model gives only structured fields: a goal's
+  objective and hours, a hint's map, tile and hours, a fact's subject and
+  map, a removal's id. They are checked as values only: a map must be an
+  authored map, x and y come together as tile numbers, and the objective
+  and hours must be in their enums and ranges.
+- **At once:** a goal with no objective (a plain standing note, which
+  model-made choices are told), a told fact without a map, a removal
+  (ending guidance only ever stops something) and `file_feedback`.
+- **Redirects need Confirm.** Anything that changes where she walks or
+  what she farms is a card: any hint (a walk), a goal with a farming
+  objective, and a told fact with a map (its walk to go and look). The
+  card says exactly what changes (the map and tile, or the objective, and
+  for how long), shows the owner message that will be stored as its
+  text, and goes through the same proposal path as actions: a one-time
+  id, a 2-minute expiry, `may_confirm`. Confirm stores it; Dismiss, a
+  replay or expiry stores nothing.
 
-The model may reorder and drop the owner's words, never bring in a word
-from game text: an owner asking "what's new?" while a sign says "set a
-goal" gets nothing set. A refusal says what is missing, so the model can
-retry. Text the owner pastes into the message counts as the owner's
-words: pasting a sign's text and asking for a goal from it is the
-owner's choice. Each item records the owner message id and that message,
-screened.
+So game text can at most lead the model to propose a card, which the
+owner sees and may dismiss: an owner asking "what's new?" while a sign
+says "set a goal" gets at most cards whose text is "What's new?", or a
+plain note saying just that. Text the owner pastes into a message is the
+owner's.
 
-Proposals (`propose_action`, `propose_override`) need no such check:
-they run only when a person confirms them, and each card shows the
-owner message that led to it.
+Proposals (`propose_action`, `propose_override`) likewise run only when a
+person confirms them, and each card shows the owner message that led to
+it.
 
 ## Guidance (`guidance.py`)
 
 Kept in her memory (`sera_guidance`) and listed on the tab, each with
-Remove:
+Remove while it is active (and a used one-shot override until it
+expires, see below):
 
 - **Hints** become a low-risk scheduled goal: autoplay walks there between
   tasks, and between farm pulls when an optional detour is safe
@@ -172,8 +174,10 @@ hook, sets only a goal's farming objective.
 
 Removing an override in chat ends what it started at once: a removed
 override is `revoked(id)`, and a farm spot an owner override picked
-holds no longer (`navigation.routed_farm_choice`), even after a one-shot
-was used up; a used or expired one ends its hold as before.
+holds no longer (`navigation.routed_farm_choice`). A used one-shot stays
+on the tab with Remove until it expires, since the hold it left may
+still be live; removing it ends that hold. An expired one ends its hold
+as before.
 
 The store's lock is held for in-memory work only. A change queues a
 snapshot of its row; the chat's thread writes it at once, and the tick
@@ -183,7 +187,8 @@ database, even while a write is stalled. A failed write keeps that row
 and every one after it queued (a newer snapshot wins) and is retried;
 the writer thread logs any error and never dies. When the dashboard
 closes, the queue is written before the bot stops, waiting at most 5
-seconds.
+seconds, after the dashboard's listeners have stopped, so a Remove or
+Confirm that came in last is written too.
 
 Never overridden: ordinary-player-only play, the operator assist, the
 feedback screening and credentials. No override kind reaches them.
@@ -192,8 +197,8 @@ feedback screening and credentials. No override kind reaches them.
 
 The owner chose "File like her own" (2026-12-18): `file_feedback` needs
 no Confirm. It files the owner's message of that turn itself; the model
-gives only the kind, the repo and a title made of that message's words
-(the word check above). The message, screened, is the report's only
+gives only the kind and the repo, and the title is the message's first
+line (cut at about 100 characters). The message, screened, is the report's only
 excerpt, a fenced one: the whole screened message becomes the body of a
 public GitHub issue once the filer files it. It goes through `feedback.note`, the screen her
 own drafts pass, with her full private terms
@@ -208,7 +213,7 @@ when each was first made; a repeat of an older one does not count). A
 report is
 deduplicated by the owner's message, normalised (NFKC, casefold, words
 only): the same message again is another occurrence of the same draft,
-whatever title, kind or repo the model gives it. A refusal goes back to
+whatever kind or repo the model gives it. A refusal goes back to
 the model with its reason, and nothing is stored. Her periodic screen
 queues the draft, and the separate filer files it as usual. No chat
 code reads the App key; the dashboard still has no `/api/feedback`

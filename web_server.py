@@ -1409,8 +1409,6 @@ class WebControlServer:
 
     async def close(self) -> None:
         self.sera.stop()
-        # Her owner guidance reaches her memory before the bot stops.
-        await guidance.close(self.client)
         if self.server:
             self.server.close()
             await self.server.wait_closed()
@@ -1423,6 +1421,9 @@ class WebControlServer:
                 info = self.controls_socket.lstat()
                 if (info.st_dev, info.st_ino) == self._controls_identity:
                     self.controls_socket.unlink()
+        # Her owner guidance reaches her memory before the bot stops: after
+        # the listeners, so a removal or Confirm that came in last is in it.
+        await guidance.close(self.client)
 
     async def _open_controls_socket(self) -> None:
         """Listen on the controls socket, mode 0600, replacing a stale one.

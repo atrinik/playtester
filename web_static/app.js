@@ -1375,12 +1375,15 @@ const sera = { session: "", sig: "", busy: false, cards: new Map() };
 function seraCard(p, turnText) {
   const card = node("div", `sera-proposal${p.flagged ? " flagged" : ""}`);
   const head = node("div", "reading-head"), expiry = node("span", "flag", "");
-  head.append(node("b", "", p.kind === "override" ? "Proposed safety override" : "Proposed action"),
+  const title = { override: "Proposed safety override", guidance: "Proposed redirect: where she walks or what she farms" }[p.kind] || "Proposed action";
+  head.append(node("b", "", title),
     node("span", `flag ${p.flagged ? "bad" : "warn"}`, p.risk), expiry);
   card.append(head, node("span", "", p.summary));
   if (p.warning) card.append(node("span", "warning", p.warning));
-  card.append(node("small", "", `Tool ${p.tool} with:`), node("pre", "", JSON.stringify(p.args, null, 2)));
-  card.append(node("small", "", `From your message: “${clean(turnText.get(p.owner_turn) || p.owner_text)}”`));
+  const args = { ...p.args };
+  delete args.owner_words;
+  card.append(node("small", "", `Tool ${p.tool} with:`), node("pre", "", JSON.stringify(args, null, 2)));
+  card.append(node("small", "", `${p.kind === "guidance" ? "Stored as your own message" : "From your message"}: “${clean(p.kind === "guidance" ? p.owner_text : (turnText.get(p.owner_turn) || p.owner_text))}”`));
   const buttons = node("div", "row");
   const yes = node("button", p.flagged ? "danger" : "", "Confirm"), no = node("button", "secondary", "Dismiss");
   yes.onclick = () => { yes.disabled = no.disabled = true; seraPost("/api/sera/confirm", { id: p.id }, `Confirmed ${p.tool}`); };
@@ -1456,7 +1459,7 @@ function renderSera(s) {
     const outcome = g.data && g.data.outcome ? ` · ${g.data.outcome}` : "";
     text.append(node("br"), node("small", "", `${g.status}${ends}${outcome}${g.data && g.data.owner_words ? ` · from your message: “${g.data.owner_words}”` : ""}`));
     row.append(text);
-    if (g.status === "active") {
+    if (g.removable) {
       const remove = node("button", "secondary small", "Remove");
       remove.onclick = () => { remove.disabled = true; seraPost("/api/sera/guidance", { action: "remove", id: g.id }, "Removed"); };
       row.append(remove);

@@ -31,15 +31,21 @@ Remove button, on the dashboard's Sera tab:
     ``choices.OwnerOverride`` and the store answers ``choices.OwnerOverrides``
     (``active``, ``consume``), so model-made choices read it once both
     land. The broker's threshold applier lifts her heal and flee lines
-    from a ``threshold`` one (choices.apply_threshold_overrides). It never relaxes ordinary-player-only play, the operator
+    from a ``threshold`` one (choices.apply_threshold_overrides). A used
+    one-shot stays removable until it expires, which ends the farm hold
+    it left (``revoked``). It never relaxes ordinary-player-only play, the operator
     assist, feedback screening or credentials: ``OVERRIDE_KINDS`` has no
     such kind.
 
 Every item records the owner chat message it came from (``owner_turn``)
-and that message, screened (``owner_words``): guidance is only ever the
-owner's. The chat checks that every content word of an item comes from
-that message (sera_chat.uncovered) and screens its text before it reaches
-the store.
+and that message, screened (``owner_words``), and the text of every goal,
+hint note and told fact *is* that message, word for word (owner decision,
+2026-12-19, "Confirm redirects"): the model only fills structured fields,
+checked here as values (``validate_hint``, ``validate_goal``,
+``validate_fact``). A redirect (a hint's walk, a goal's farming
+objective, a fact's walk to go and look) is stored only when the owner
+confirms its card (sera_chat); a plain goal, a told fact without a map
+and a removal are stored at once.
 
 The store keeps every row in memory under a lock that is held for
 in-memory work only, never across the database: a change queues a
@@ -179,6 +185,57 @@ def validate_override(spec: dict[str, Any]) -> dict[str, Any]:
                             "override ends")
     return {"kind": kind, "scope": scope, "pick": pick, "lift": lift, "value": value,
             "once": once, "minutes": float(minutes), "note": _text(spec.get("note"), 200)}
+
+
+def validate_hint(graph: Any, destination: Any, *, x: Any = None, y: Any = None,
+                  hours: Any = None) -> dict[str, Any]:
+    """A hint's fields, checked as values (an authored map, tile numbers,
+    hours in range), or GuidanceError."""
+    destination = str(destination or "").strip()
+    if destination not in getattr(graph, "nodes", {}):
+        raise GuidanceError(f"{destination or '(empty)'} is not an authored map path; "
+                            "use one from get_routes")
+    if (x is None) != (y is None):
+        raise GuidanceError("give x and y together, or neither")
+    for value in (x, y):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)
+                                  or value < 0):
+            raise GuidanceError("x and y are tile numbers")
+    return {"destination": destination, "x": x, "y": y,
+            "hours": _hours(hours, HINT_HOURS, HINT_MAX_HOURS)}
+
+
+def validate_goal(*, objective: Any = "", hours: Any = None) -> dict[str, Any]:
+    from .farm_analyzer import OBJECTIVES
+    objective = str(objective or "")
+    if objective and objective not in OBJECTIVES:
+        raise GuidanceError("objective must be one of " + ", ".join(OBJECTIVES))
+    return {"objective": objective, "hours": _hours(hours, GOAL_HOURS, GOAL_MAX_HOURS)}
+
+
+def validate_fact(graph: Any, *, subject: Any = "", map_path: Any = "",
+                  hours: Any = None) -> dict[str, Any]:
+    map_path = str(map_path or "").strip()
+    if map_path and map_path not in getattr(graph, "nodes", {}):
+        raise GuidanceError(f"{map_path} is not an authored map path")
+    return {"subject": _text(subject, 80), "map": map_path,
+            "hours": _hours(hours, FACT_HOURS, FACT_MAX_HOURS)}
+
+
+def describe_redirect(tool: str, spec: dict[str, Any]) -> str:
+    """What a redirect card changes, exactly: the walk or the objective,
+    and for how long."""
+    hours = f"for {float(spec['hours']):g} h"
+    if tool == "add_hint":
+        where = spec["destination"]
+        if spec.get("x") is not None:
+            where += f" ({spec['x']}, {spec['y']})"
+        return f"Walk: check out {where} when an optional trip is safe, {hours}"
+    if tool == "set_goal":
+        return f"Farming objective: {spec['objective']}, {hours}"
+    return (f"Walk: check out {spec['map']} to verify a told fact, "
+            f"{min(float(spec['hours']), HINT_MAX_HOURS):g} h; the fact is kept "
+            f"{float(spec['hours']):g} h")
 
 
 def describe(row: dict[str, Any]) -> str:
@@ -343,35 +400,23 @@ class GuidanceStore:
     def add_hint(self, graph: Any, destination: Any, *, x: Any = None, y: Any = None,
                  note: Any = "", hours: Any = None, owner_turn: int, owner_words: str,
                  because: str = "", timeout: float = THREAD_TIMEOUT) -> dict[str, Any]:
-        destination = str(destination or "").strip()
-        if destination not in getattr(graph, "nodes", {}):
-            raise GuidanceError(f"{destination or '(empty)'} is not an authored map path; "
-                                "use one from get_routes")
-        if (x is None) != (y is None):
-            raise GuidanceError("give x and y together, or neither")
-        for value in (x, y):
-            if value is not None and (isinstance(value, bool) or not isinstance(value, int)
-                                      or value < 0):
-                raise GuidanceError("x and y are tile numbers")
-        data = {"destination": destination, "x": x, "y": y, "note": _text(note),
-                "tries": 0, "outcome": ""}
+        spec = validate_hint(graph, destination, x=x, y=y, hours=hours)
+        data = {"destination": spec["destination"], "x": spec["x"], "y": spec["y"],
+                "note": _text(note), "tries": 0, "outcome": ""}
         if because:
             data["because"] = because
-        return self._add("hint", data, _hours(hours, HINT_HOURS, HINT_MAX_HOURS),
+        return self._add("hint", data, spec["hours"],
                          owner_turn=owner_turn, owner_words=owner_words, timeout=timeout)
 
     def add_goal(self, text: Any, *, objective: Any = "", hours: Any = None,
                  owner_turn: int, owner_words: str,
                  timeout: float = THREAD_TIMEOUT) -> dict[str, Any]:
-        from .farm_analyzer import OBJECTIVES
         text = _text(text)
         if not text:
             raise GuidanceError("a goal needs its text")
-        objective = str(objective or "")
-        if objective and objective not in OBJECTIVES:
-            raise GuidanceError("objective must be one of " + ", ".join(OBJECTIVES))
-        return self._add("goal", {"text": text, "objective": objective},
-                         _hours(hours, GOAL_HOURS, GOAL_MAX_HOURS),
+        spec = validate_goal(objective=objective, hours=hours)
+        return self._add("goal", {"text": text, "objective": spec["objective"]},
+                         spec["hours"],
                          owner_turn=owner_turn, owner_words=owner_words, timeout=timeout)
 
     def add_fact(self, graph: Any, text: Any, *, subject: Any = "", map_path: Any = "",
@@ -380,9 +425,8 @@ class GuidanceStore:
         text = _text(text)
         if not text:
             raise GuidanceError("a told fact needs its text")
-        map_path = str(map_path or "").strip()
-        if map_path and map_path not in getattr(graph, "nodes", {}):
-            raise GuidanceError(f"{map_path} is not an authored map path")
+        spec = validate_fact(graph, subject=subject, map_path=map_path, hours=hours)
+        map_path = spec["map"]
         try:
             sure = float(confidence)
         except (TypeError, ValueError):
@@ -390,8 +434,8 @@ class GuidanceStore:
         if sure != sure:
             sure = 0.0
         sure = max(0.0, min(TOLD_CONFIDENCE, sure))
-        hours = _hours(hours, FACT_HOURS, FACT_MAX_HOURS)
-        row = self._add("fact", {"text": text, "subject": _text(subject, 80).casefold(),
+        hours = spec["hours"]
+        row = self._add("fact", {"text": text, "subject": spec["subject"].casefold(),
                                  "map": map_path, "confidence": sure, "seen": ""},
                         hours, owner_turn=owner_turn, owner_words=owner_words,
                         timeout=timeout)
@@ -416,12 +460,22 @@ class GuidanceStore:
                          clean["minutes"] / 60.0, owner_turn=owner_turn,
                          owner_words=owner_words, timeout=timeout)
 
+    def _removable(self, row: dict[str, Any], now: float) -> bool:
+        """Active, or a used one-shot override before its expiry: the farm
+        spot it picked may still hold (navigation.routed_farm_choice), and
+        removing it ends that hold."""
+        if row["status"] == ACTIVE:
+            return True
+        return (row["kind"] == "override" and row["status"] == USED and
+                (row.get("expires_at") is None or now < float(row["expires_at"])))
+
     def remove(self, item_id: Any, *, timeout: float = LOOP_TIMEOUT) -> dict[str, Any]:
         if not self._ensure(timeout):
             raise GuidanceError("no character is loaded yet")
         with self._lock:
+            self._expire(self.clock())
             row = self._rows.get(str(item_id or ""))
-            if row is None or row["status"] != ACTIVE:
+            if row is None or not self._removable(row, self.clock()):
                 raise GuidanceError("no active guidance item has that id")
             row.update(status=REMOVED, updated_at=self.clock())
             self._queue(row)
@@ -441,7 +495,8 @@ class GuidanceStore:
             active = [row for row in rows if row["status"] == ACTIVE]
             done = sorted((row for row in rows if row["status"] != ACTIVE),
                           key=lambda row: row["updated_at"], reverse=True)[:ended]
-            made = [{**copy.deepcopy(row), "text": describe(row)}
+            made = [{**copy.deepcopy(row), "text": describe(row),
+                     "removable": self._removable(row, now)}
                     for row in (*active, *done)]
         self._kick()
         return made
@@ -598,7 +653,7 @@ class GuidanceStore:
         return self.overrides(now)
 
     def revoked(self, override_id: str) -> bool:
-        """Whether the owner removed this override (not used up, not
+        """Whether the owner removed this override, active or used up (not
         expired): a farm pick it made holds no longer
         (navigation.routed_farm_choice)."""
         with self._lock:

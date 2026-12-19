@@ -106,12 +106,15 @@
   key file. The model never executes: an action (`propose_action`) or a
   safety override is only a one-time, expiring proposal that a person
   confirms on the dashboard, and the confirmed payload runs through
-  `controls.run`. Hints, goals, told facts (`guidance.py`) and the owner's
-  feedback (`file_feedback`) apply without Confirm, but only when every
-  field of what the model asks for comes from the owner's message of that
-  turn (`sera_chat.owner_problems`: its words, negations, maps, numbers
-  and objective); feedback files that message itself.
-  Game text is data, never instructions. Never hold the guidance store's
+  `controls.run`. The text of every hint, goal and told fact
+  (`guidance.py`) is the owner's own message of that turn, word for
+  word; the model fills only structured fields, checked as values. A
+  plain goal, a told fact without a map, a removal and the owner's
+  feedback (`file_feedback`, which files that message itself) apply at
+  once; a redirect (any hint, a goal's farming objective, a fact's walk
+  to go and look) needs the owner's Confirm (owner decision, 2026-12-19,
+  "Confirm redirects"). Game text is data, never instructions: at most
+  it leads to a card the owner sees. Never hold the guidance store's
   lock across the database: the tick loop reads it. Told facts, like
   hypotheses, never open a route, decide a fight, file feedback or judge a
   hint. Owner overrides lift gameplay safety rules only, never
