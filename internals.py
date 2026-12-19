@@ -5,8 +5,10 @@ and safety, memory and learning, and loop and worker health. Every value
 comes from state the bot already holds for its own use: the running task
 tree's attributes, her client's in-memory dictionaries, the decision
 ledger (``client.decision_history``, at most 2000 records), the planner
-worker (``planner.status``) and the event-loop watchdog
-(``LoopWatchdog.status``). Nothing here plans a route, opens her memory
+worker (``planner.status``), the event-loop watchdog
+(``LoopWatchdog.status``) and the embedding worker (``embeddings.status``,
+and its similar past situations, ``watch_situation``, which only queues a
+lookup). Nothing here plans a route, opens her memory
 database or changes a task: it runs on the event loop for the dashboard's
 slow poll, so each list is bounded and each read is a plain attribute or a
 pass over the ledger. A section that fails answers with an ``error`` and
@@ -20,7 +22,7 @@ import logging
 import time
 from typing import Any, Callable, Iterable
 
-from . import planner, route_shadow, route_variety
+from . import embeddings, planner, route_shadow, route_variety
 from .alerts import LOOP_STALL_ACTION, stall_source
 from .client import map_object_visual_name
 from .navigation import (FarmCircuitTask, NavigateTask, NavigateThenTask,
@@ -525,12 +527,14 @@ def combat(client: Any, engine: Any, graph: Any) -> dict[str, Any]:
 
 # ---------- memory and learning ----------
 
-def learning(client: Any, now: float | None = None) -> dict[str, Any]:
+def learning(client: Any, now: float | None = None, engine: Any = None) -> dict[str, Any]:
     """What she keeps learning apart from her route costs (the route_learned
     key) and the interpreter (the interpreter key): her voyage refusals
     still within their 24 hours (a changed unlock state lifts them too,
-    which is not checked here) and her farm spots' XP strikes. The cure
-    route refusals are the plan section's (its ledger refusals)."""
+    which is not checked here), her farm spots' XP strikes, and with
+    embeddings on, her past situations most like the one now (read only:
+    nothing decides a fight from them). The cure route refusals are the
+    plan section's (its ledger refusals)."""
     now = time.time() if now is None else now
     refusals = getattr(client, "_dialogue_refusals", None)
     voyages = [{"subject": str(subject), "reason": str(row.get("reason", ""))[:200],
@@ -543,7 +547,11 @@ def learning(client: Any, now: float | None = None) -> dict[str, Any]:
             strikes.append({"spot": str(path), "strikes": int(record.get("strikes", 0) or 0),
                             "ratio": record.get("ratio")})
     strikes.sort(key=lambda row: -row["strikes"])
-    return {"voyage_refusals": voyages, "xp_strikes": strikes[:REFUSALS]}
+    service = embeddings.service(client)
+    situations = (service.watch_situation(embeddings.current_situation(client, engine))
+                  if service.active else {})
+    return {"voyage_refusals": voyages, "xp_strikes": strikes[:REFUSALS],
+            "similar_situations": situations}
 
 
 # ---------- loop and worker health ----------
@@ -632,5 +640,5 @@ def summary(client: Any, engine: Any, graph: WorldGraph | None) -> dict[str, Any
     now = time.time()
     return {"plan": _guard("plan", lambda: plan(client, engine, now)),
             "combat": _guard("combat", lambda: combat(client, engine, graph)),
-            "learning": _guard("learning", lambda: learning(client, now)),
+            "learning": _guard("learning", lambda: learning(client, now, engine)),
             "health": _guard("health", lambda: health(client, engine, now))}

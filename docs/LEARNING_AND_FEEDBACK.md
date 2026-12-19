@@ -7,7 +7,8 @@ F7 (safe lock and lever trials, behind a flag that is off by default), F9's
 key-door part (key doors that print only a default lock message, owner
 request 2026-12-17), F10 (fights by
 terrain), F17 (the optional offline interpreter, off unless configured),
-model-made choices within safe bounds (4.15, off unless configured)
+model-made choices within safe bounds (4.15, off unless configured),
+text embeddings (4.16, off unless configured)
 and W1 (watching the owner, recording only, behind a flag) are
 implemented; "F1 as built", "F2 as built", "F3 as built", "F4 as built", "F5 as built",
 "F6 as built", "F7 as built", "F9 as built", "F10 as built" and "W1 as built" in section 6, and
@@ -1226,6 +1227,11 @@ itself (section 2's starvation loop, futile casts) go to
   issue, which the filer updates with new occurrences (4.10.6). The local
   record of filed items (`issue_url`) is the authoritative dedup source, so
   remote search is a second check only.
+- **By meaning, with embeddings only** (4.16). Before her screen queues
+  a draft, it is compared with the open queued and filed reports of the
+  same repository. A near-duplicate (similarity 0.92 or more) is marked
+  `duplicate`, with the matched item's id in its `error`. Without
+  `--embed-url` this step does nothing.
 - **Remote, once queued only.** Nothing is searched before the running bot
   has screened and queued an item (principle 6). Then the filer searches
   the target repo, with its installation token, for the fingerprint and
@@ -1794,6 +1800,113 @@ the Internals tab does not show choices yet.
 
 Interpreter hypotheses (`BotMemory.hypotheses`) are never read by a
 choice.
+
+### 4.16 Text embeddings: recall, search, dedupe and similar situations
+
+`embeddings.py` is off unless the owner sets `--embed-url`. Then one
+worker turns her text into vectors through a local OpenAI-compatible
+endpoint (`POST {url}/v1/embeddings`, default model
+`nomic-embed-text:v1.5`). It uses the same HTTP client as the interpreter
+and the choices (`local_model.post`: no proxy, no redirect, the key only
+in the `Authorization` header). Four features read the vectors. **Without
+a URL each of them behaves exactly as it did before**: no thread starts,
+nothing is sent, no request changes, and every draft is queued as before.
+
+| Feature | What is embedded | Where it is read |
+| --- | --- | --- |
+| Chat memory recall | her chat turns (owner, Sera, events), active guidance, candidate and confirmed facts (never `password` facts or hypotheses) | each Sera chat turn: up to 6 related earlier notes (similarity 0.5 or more, 2,000 characters in all, at most 8 s of waiting), as a `[dashboard] Related notes` message under the untrusted-text notice, beside the rolling summary; turns already in the history and the current turn are left out |
+| Lore and NPC search | authored book, scroll and journal readings (up to 4 pieces of 1,500 characters each), and dialog text from NPCs she talked to (captured live when a dialog with a title opens) | the `search_knowledge(query)` read tool (chat and MCP), and up to 3 related texts in an interpreter request and a choice request (context only: the interpreter still lists facts only from the reading itself, and a choice's pick is still an enum of the allowed ids) |
+| Feedback dedupe | each report's title and evidence excerpts (never the body) | her screen (`client.screen_feedback_queue`) before it queues a draft, and the chat's `file_feedback` result |
+| Similar situations | her fights, her deaths, emergency recalls and disengages (the `decisions` ledger), and route failures (`route_events` signals `death`, `recall`, `blocked`, `crossing_failed`), from the last 60 days | the `find_similar_situations` read tool (chat and MCP) and the Internals tab; **read and inform only**: nothing that plays reads it |
+
+**Off the tick loop.** The loop only queues work and reads results that
+are ready. It calls `offer` (an NPC text), `submit` and `search_async` (a
+query, awaited with a timeout), `feedback_verdicts`, `watch_situation`
+and `status`. None of them waits on the endpoint or the database. The
+blocking calls (`search`, `related`, `check_feedback`) refuse to run on a
+loop thread. One daemon thread (`sera-embeddings`) answers queries first
+(a queue of 16, the oldest dropped), then feedback checks, then a sweep
+every 60 s. A sweep sends at most 256 new texts in batches of 32, with a
+30 s timeout per request (10 s for a query). An endpoint error backs off
+from 15 s, doubling, to 10 minutes. While it backs off, every query
+answers None at once, and each feature does what it did without
+embeddings.
+
+**Storage.** Vectors live in the `embeddings` table of memory.sqlite3 as
+normalised float32 blobs, one row per (character, kind, item). Each row
+keeps the model, the hash of the exact text sent, and the screened text.
+Each kind has a row cap: chat 3,000, guidance 500, fact 2,000, lore
+3,000, npc 2,000, feedback 2,000, situation 3,000. The cap prunes another
+model's rows first, then the oldest. A search is pure Python: cosine over
+at most 3,000 of the newest current-model rows of the kinds asked for.
+
+**Re-embedding** is keyed by model and content hash. A row whose model
+and hash match is never sent again. Text already embedded under another
+item reuses its vector. A model change re-embeds each row once. Searches
+read only the current model's rows. A text the endpoint refused is not
+sent again in that run.
+
+**Privacy.** Before any text is embedded, stored or used as a query, it
+is screened with her full private-term set
+(`client.feedback_private_terms`: account, password, access code, host,
+certificate pin, character, party and every player she has seen; read
+again every 5 s). Each term becomes `<player>`, as in `controls.Screen`,
+but the persona "Sera" is kept. The endpoint key is screened too. Any run
+of 32 or more key-like characters with 4 digits and 4 letters becomes
+`<secret>`. A text the screen cannot clean, or one shorter than 12
+characters, is never embedded. When the terms cannot be read, nothing is
+sent. Search results are screened again and returned under
+`untrusted_game_text`.
+
+**Feedback dedupe.** Each `draft` or `needs-review` report is compared
+with the reports of the same repository that are `approved`, `checking`,
+`filing`, `filed` or `filed-unlabelled`, and with the drafts judged
+before it in the same pass. A fixed or closed report is not compared, so
+a recurrence is still filed. Two reports from one producer of hers (the
+same subject family, for example two `typo:` reports) are never compared:
+their templated titles look alike but their subjects already tell them
+apart exactly. Two owner-chat reports are compared. At similarity 0.92 or
+more the draft is skipped. Its status becomes `duplicate`, `decided_via`
+becomes `embedding`, its `error` names the matched item (`near-duplicate
+of feedback #N (similarity S, model)`), and the matched issue's URL is
+copied onto it. The Internals tab lists the 20 newest skips. The exact
+fingerprint dedupe is unchanged and runs first: the same report again is
+another occurrence. A draft with no verdict yet waits for its check (at
+most 600 s), and then it is queued. A down endpoint never holds a draft.
+The chat's `file_feedback` waits up to 10 s for the check and tells the
+model `near_duplicate_of` and the similarity.
+
+**Dashboard.** `/api/state` has `embeddings` in the slow poll: `active`,
+`model`, `queue`, `checks`, `offers`, `sent`, `embedded`, `reused`,
+`searches`, `withheld`, `dropped`, `errors`, `duplicates`, `last_error`,
+`backoff_until`, `last_sweep_at`, `counts` (current and stale rows per
+kind), `caps`, `threshold` and `skips`. It never shows the URL or the
+key. The Internals tab shows that status and the situations most like
+her current one. The current situation is looked up again when it
+changes, or every 5 minutes, and never awaited. `GET /api/search?scope=
+knowledge|situations&query=...&limit=...` is a read route: on the controls
+socket, it is in `controls.ROUTES`.
+
+**Configuration** (off unless set):
+
+| Flag | Environment | Default |
+| --- | --- | --- |
+| `--embed-url` | `ATRINIK_BOT_EMBED_URL` | empty: off |
+| `--embed-model` | `ATRINIK_BOT_EMBED_MODEL` | `nomic-embed-text:v1.5` |
+| `--embed-key-file` | `ATRINIK_BOT_EMBED_KEY_FILE` | none |
+
+The key file follows the interpreter's rules: an owner-only regular file
+(mode 0600 or 0400), at most 4 KiB, holding one key that is never logged,
+shown or stored. A bad URL or key file leaves embeddings off and logs one
+error line. With an `nomic-embed` model, documents are sent with the
+`search_document: ` prefix and queries with `search_query: `; other
+models get the text as it is.
+
+**Uncertain, to tune with real data.** The thresholds (0.92 for a
+duplicate, 0.5 for recall, 0.3 for related texts) are untested against
+the real model. Situation texts are templated, so the map dominates
+their similarity. NPC dialogue is captured only from the dialogs she
+opens while embeddings are on.
 
 ## 5. Concrete examples from the content
 

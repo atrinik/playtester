@@ -53,7 +53,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Collection, Protocol
+from typing import Any, Callable, Collection, Protocol, Sequence
 
 from . import facts as fact_parsers
 from . import local_model
@@ -91,6 +91,10 @@ BACKLOG_SECONDS = 60.0
 # start, so a 400 for a request field it refuses never skips readings.
 REFUSALS_PER_READING = 3
 ERROR_LIMIT = 160
+# Related texts (embeddings.py, when on) added to a prompt as context.
+RELATED_TEXTS = 3
+RELATED_CHARS = 400
+RELATED_QUERY_CHARS = 1000
 # The dashboard's recent readings: what each answer kept and discarded.
 RECENT_LIMIT = 20
 RECENT_FACTS = 5
@@ -192,12 +196,23 @@ def read_key_file(path: Path) -> str:
     return local_model.read_key_file(path, label="interpreter", error=InterpreterConfigError)
 
 
-def build_request(model: str, observation: dict[str, Any]) -> dict[str, Any]:
-    """The chat-completions body for one reading."""
+def build_request(model: str, observation: dict[str, Any],
+                  related: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
+    """The chat-completions body for one reading; ``related`` (other texts
+    she read, from embeddings.py) is context only: validation keeps only
+    names this reading's own text holds."""
     text = str(observation.get("text") or "")[:INPUT_CHARACTERS]
     source = str(observation.get("source_kind") or "")
     name = normalize(MARKUP.sub("", str(observation.get("source_name") or "")))[:200]
     user = f"Source: {source}" + (f" ({name})" if name else "") + f"\n\nText:\n{text}"
+    if related:
+        context = "\n".join(
+            f"- {item.get('source', '')}"
+            + (f" ({str(item.get('name'))[:80]})" if item.get("name") else "")
+            + f": {str(item.get('text') or '')[:RELATED_CHARS]}"
+            for item in list(related)[:RELATED_TEXTS])
+        user += ("\n\nRelated texts she read before (context only; list facts only "
+                 f"from Text above):\n{context}")
     return {
         "model": model,
         "messages": [{"role": "system", "content": SYSTEM_PROMPT},
@@ -416,6 +431,9 @@ class LocalInterpreter:
         self.discard_reasons: collections.Counter[str] = collections.Counter()
         self.last_reject, self.last_reject_at = "", None
         self.backoff_until: float | None = None
+        # Lore and NPC text related to a reading (embeddings.Embeddings.
+        # related, set when embeddings are on): context in the prompt only.
+        self.related: Callable[..., list[dict[str, Any]]] | None = None
         # The last answered readings, newest last (status()["recent"]).
         self._recent: collections.deque[dict[str, Any]] = collections.deque(
             maxlen=RECENT_LIMIT)
@@ -574,16 +592,31 @@ class LocalInterpreter:
         """The facts of one answer, how many were discarded, and whether the
         endpoint gave a real chat completion. RetryableError for anything
         that says more about the endpoint than about this reading."""
+        related = self._related(observation)
         self.sent += 1
         try:
             answer = local_model.send(self.transport, self.url, self.__key,
-                                      build_request(self.model, observation),
+                                      build_request(self.model, observation, related),
                                       self.timeout, label="interpreter")
         except Refused as refusal:
             return self._refused(character, observation, str(refusal))
         reasons: collections.Counter[str] = collections.Counter()
         found, discarded = validate(answer, observation, self.names(), self.tag, reasons)
         return found, discarded, True, reasons
+
+    def _related(self, observation: dict[str, Any]) -> list[dict[str, Any]]:
+        """Other texts she read that relate to this one (embeddings on), or
+        []; never this reading's own pieces."""
+        if self.related is None:
+            return []
+        own = int(observation.get("id") or 0)
+        try:
+            found = self.related(str(observation.get("text") or "")[:RELATED_QUERY_CHARS],
+                                 limit=RELATED_TEXTS + 2,
+                                 exclude={("lore", f"{own}:{index}") for index in range(8)})
+        except Exception:   # context only: never fails a reading
+            return []
+        return list(found or [])[:RELATED_TEXTS]
 
     def _refused(self, character: str, observation: dict[str, Any], reason: str
                  ) -> tuple[list[fact_parsers.Fact], int, bool, "collections.Counter[str]"]:

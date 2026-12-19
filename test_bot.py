@@ -61996,6 +61996,12 @@ from .test_sera_chat import (ChatRouteTests, FeedbackTests, GuidanceTests,  # no
                              HintAutoplayTests, OverrideTests, ProposalTests,
                              SeraTabTests)
 
+# Her text embeddings (embeddings.py) and the four features that read them.
+from .test_embeddings import (ChatOffParityTests, ChatRecallTests,  # noqa: E402,F401
+                              DashboardTests, EmbeddingUnitTests, FeedbackDedupeTests,
+                              FeedbackOffParityTests, KnowledgeSearchTests, LoopTests,
+                              SituationTests)
+
 
 if __name__ == "__main__":
     unittest.main()

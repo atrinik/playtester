@@ -17,7 +17,7 @@ function applyStyles(root) {
 }
 
 const LIVE_KEYS = "phase,connected,character,stats,level_progress,target,current_action,task,last_task,map,inventory,inventory_ready,ground,messages,interface,economy,conditions,protections,skills,party,alerts,engine_error";
-const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,farm_spots,navigation_spots,unlocks,key_hunts,equipment,route_blocks,route_learned,dialogue_edges,route_shadow,interpreter,choices,internals";
+const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,farm_spots,navigation_spots,unlocks,key_hunts,equipment,route_blocks,route_learned,dialogue_edges,route_shadow,interpreter,choices,embeddings,internals";
 // Server inventory also carries objects the real client keeps out of the bag.
 const HIDDEN_TYPES = new Set([29, 43, 105, 114]); // spell, skill, poisoning, force
 const CATEGORIES = [
@@ -1090,6 +1090,25 @@ function internalsLearning(l, i, r) {
   }
   return rows;
 }
+// Her text embeddings (embeddings.py), read-only: on or off, the worker's
+// queues, vectors per kind, skipped near-duplicate reports, errors, and her
+// past situations most like the one now (information only: nothing decides
+// a fight from them). Built with node() and textContent only.
+function internalsEmbeddings(e, situations) {
+  const rows = [node("h3", "", "Embeddings")];
+  if (!e || !e.active) { rows.push(node("span", "muted", "Embeddings off: no text is embedded (the owner sets --embed-url); every feature works as without them.")); return rows; }
+  const counts = Object.entries(e.counts || {}).map(([k, n]) => `${k} ${n.current}${n.stale ? ` (+${n.stale} of another model)` : ""}`).join(", ");
+  rows.push(internalsRow(e.model, `${e.queue}/${e.queue_limit} queued`, e.backoff_until ? "warn" : "good", `${e.sent} requests · ${e.embedded} texts embedded · ${e.reused} reused · ${e.searches} searches · ${e.checks} reports to judge · ${e.offers} dialogs waiting${e.withheld ? ` · ${e.withheld} withheld by the screen` : ""}${e.dropped ? ` · ${e.dropped} dropped` : ""}${e.backoff_until ? ` · backing off until ${agoText(e.backoff_until)}` : ""}`));
+  rows.push(node("small", "muted", `Vectors: ${counts || "none yet"}${e.last_sweep_at ? ` · last sweep ${agoText(e.last_sweep_at)}` : ""}`));
+  if (e.errors) rows.push(node("small", "muted", `${e.errors} error${e.errors === 1 ? "" : "s"}, last: ${e.last_error}${e.last_error_at ? ` (${agoText(e.last_error_at)})` : ""}`));
+  for (const s of e.skips || []) rows.push(internalsRow(`Report #${s.item}`, "near-duplicate", "warn", `of #${s.matched} · similarity ${s.similarity} · ${agoText(s.at)}`));
+  rows.push(node("h3", "", "Similar past situations"));
+  const hits = (situations && situations.hits) || [];
+  for (const h of hits) rows.push(internalsRow((h.meta && h.meta.what) || h.kind, `${Math.round(h.similarity * 100)}%`, "", `${agoText(h.at)} · ${h.text}`));
+  if (!hits.length) rows.push(node("span", "muted", situations && situations.pending ? "Looking up…" : "None found yet."));
+  if (situations && situations.text) rows.push(node("small", "muted", `Now: ${situations.text} (information only: nothing decides a fight from these)`));
+  return rows;
+}
 function internalsHealth(h) {
   if (h.error) return [node("span", "muted", h.error)];
   const rows = [];
@@ -1113,7 +1132,7 @@ function internalsHealth(h) {
 let lastInternalsSig = "";
 function renderInternals() {
   const d = slow.internals;
-  const sig = JSON.stringify([d ?? null, slow.interpreter ?? null, (slow.route_learned || {}).learned]);
+  const sig = JSON.stringify([d ?? null, slow.interpreter ?? null, slow.embeddings ?? null, (slow.route_learned || {}).learned]);
   if (sig === lastInternalsSig) return;
   lastInternalsSig = sig;
   if (!d || d.error) {
@@ -1122,7 +1141,7 @@ function renderInternals() {
   }
   $("#internals-plan").replaceChildren(...internalsPlan(d.plan));
   $("#internals-combat").replaceChildren(...internalsCombat(d.combat));
-  $("#internals-learning").replaceChildren(...internalsLearning(d.learning, slow.interpreter, slow.route_learned));
+  $("#internals-learning").replaceChildren(...internalsLearning(d.learning, slow.interpreter, slow.route_learned), ...internalsEmbeddings(slow.embeddings, d.learning.similar_situations));
   $("#internals-health").replaceChildren(...internalsHealth(d.health));
 }
 // ---------- voyages (read-only; docs/ROUTING.md P4) ----------

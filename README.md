@@ -1657,6 +1657,26 @@ hint. The Knowledge tab shows which interpreter is active, its queue, the
 hypotheses it produced and its last error; see 4.3.3 of
 [docs/LEARNING_AND_FEEDBACK.md](docs/LEARNING_AND_FEEDBACK.md).
 
+Optional text embeddings let her search by meaning. They use a local
+OpenAI-compatible `/v1/embeddings` endpoint that the owner configures.
+They give the Sera chat related earlier notes, find lore and NPC text she
+has read (`search_knowledge`), skip near-duplicate feedback reports, and
+look up past fights, deaths and route failures like her current situation
+(`find_similar_situations`, read and inform only). They are off by
+default. Without a URL nothing runs, no text leaves the process, and each
+of these features behaves as before:
+
+| Option | Environment | Default |
+| --- | --- | --- |
+| `--embed-url` | `ATRINIK_BOT_EMBED_URL` | empty: off |
+| `--embed-model` | `ATRINIK_BOT_EMBED_MODEL` | `nomic-embed-text:v1.5` |
+| `--embed-key-file` | `ATRINIK_BOT_EMBED_KEY_FILE` | none; an owner-only (0600 or 0400) file of at most 4 KiB |
+
+Every text is screened with her private names before it is sent or
+stored. The work runs on its own thread, never in the tick loop. The
+Internals tab shows the status. See 4.16 of
+[docs/LEARNING_AND_FEEDBACK.md](docs/LEARNING_AND_FEEDBACK.md).
+
 She can try the doors, levers and signs she passes, behind the
 `try_locks` flag (`--try-locks` or `ATRINIK_BOT_TRY_LOCKS=1`), off by
 default; with it off she tries nothing and records a `lock-trial-shadow`

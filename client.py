@@ -33,6 +33,7 @@ from .memory import FEEDBACK_RENDER_STATUSES, FEEDBACK_SYNC_STATUSES, BotMemory
 from .metrics import BotMetrics
 from . import facts as fact_parsers
 from .choices import ChoiceBroker
+from . import embeddings
 from .interpreter import NullInterpreter, SOURCES as _INTERPRETER_SOURCES
 from . import feedback
 from . import feedback_producers
@@ -3436,9 +3437,13 @@ class AtrinikClient:
             memory.mark_feedback_screened(character, [int(item["id"]) for item in clean],
                                           versions=versions, refresh=True, at=read_at,
                                           timeout=FEEDBACK_READ_TIMEOUT)
+            # The meaning dedupe (embeddings.py; {} when it is off): a
+            # near-duplicate of a queued or filed report is skipped, and a
+            # draft whose verdict is not in yet waits a pass or two.
+            queue = self._dedupe_feedback(memory, character, clean, read_at)
             # A per-map strict draft left unmerged is never queued on its
             # own (BotMemory.queue_feedback refuses it).
-            memory.queue_feedback(character, clean, at=read_at,
+            memory.queue_feedback(character, queue, at=read_at,
                                   timeout=FEEDBACK_READ_TIMEOUT)
             self.feedback_attention = memory.feedback_attention(
                 character, timeout=FEEDBACK_READ_TIMEOUT)
@@ -3446,6 +3451,47 @@ class AtrinikClient:
             log.warning("feedback queue not screened: %s", error)
             return 0
         return len(clean)
+
+    def _dedupe_feedback(self, memory: BotMemory, character: str,
+                         items: list[dict[str, Any]], at: float) -> list[dict[str, Any]]:
+        """The screened items to queue: without the near-duplicates the
+        embedding worker found (each marked ``duplicate``, decided via
+        "embedding", the matched item in its ``error``) and the drafts it
+        has not judged yet. Never waits: the verdicts are the worker's."""
+        service = embeddings.service(self)
+        verdicts = service.feedback_verdicts(items, at)
+        if not verdicts:
+            return items
+        matched_urls = {}
+        duplicates = {item_id: verdict for item_id, verdict in verdicts.items()
+                      if verdict[0] == "duplicate"}
+        if duplicates:
+            for row in memory.feedback_dedupe_rows(
+                    character, ids={verdict[1] for verdict in duplicates.values()},
+                    timeout=FEEDBACK_READ_TIMEOUT):
+                matched_urls[int(row["id"])] = str(row.get("issue_url") or "")
+        out = []
+        for item in items:
+            verdict = verdicts.get(int(item["id"]))
+            if verdict is None or verdict[0] not in ("duplicate", "hold"):
+                out.append(item)
+                continue
+            if verdict[0] == "hold":
+                continue
+            _, matched, score = verdict
+            if memory.update_feedback(
+                    character, int(item["id"]), expect_status=(item["status"],),
+                    updated_at=item["updated_at"],
+                    fields={"status": "duplicate", "decided_at": at,
+                            "decided_via": "embedding",
+                            "issue_url": matched_urls.get(int(matched), ""),
+                            "error": f"near-duplicate of feedback #{matched} "
+                                     f"(similarity {score:.2f}, {service.model})"},
+                    timeout=FEEDBACK_READ_TIMEOUT):
+                log.info("feedback item %s skipped: a near-duplicate of #%s (%.2f)",
+                         item["id"], matched, score)
+                service.note_skip(int(item["id"]), int(matched), float(score))
+        return out
 
     def merge_strict_drafts(self, character: str) -> int:
         """Merge the per-map strict-route drafts of before into the one
@@ -4323,9 +4369,21 @@ class AtrinikClient:
                 raise ProtocolError(f"unknown interface field {kind}")
         interface.text = "".join(texts)
         self.state.interface = interface
+        self._offer_dialogue(interface)
         if update_bank_balance(self.state, interface.text):
             self.set_bank_balance(self.state.bank_balance)
         await self.emit("interface", interface)
+
+    def _offer_dialogue(self, interface: InterfaceState) -> None:
+        """An NPC's dialog for her embedding index (embeddings.py): a deque
+        append, a no-op when embeddings are off. The worker screens it."""
+        service = embeddings.service(self)
+        if not service.active or not interface.title or not interface.text.strip():
+            return
+        title = interface.title.strip()
+        digest = text_hash(f"{title}\n{interface.text}")
+        service.offer(embeddings.NPC, f"npc:{digest}", f"{title}: {interface.text}",
+                      {"source": "npc", "name": title, "map": self.state.map.path})
 
     async def _handle_book(self, cur: Cursor, raw: bytes) -> None:
         self.state.books.append(raw)

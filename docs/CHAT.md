@@ -44,6 +44,14 @@ guidance.
   turns are summarised by the model into the session's summary, which the
   next turns read as a dashboard note in the conversation (never as a
   system message: the turns it was made from quoted game text).
+- With embeddings on (`--embed-url`, docs/LEARNING_AND_FEEDBACK.md 4.16),
+  each turn also reads up to 6 related earlier notes, chosen by meaning:
+  earlier turns, active guidance and facts. They come as a
+  `[dashboard] Related notes` message under the untrusted-text notice,
+  beside the summary and before the history. Turns already in the
+  history are left out. With embeddings off, or the endpoint down, a turn
+  is exactly as before, and the `search_knowledge` and
+  `find_similar_situations` tools are not offered.
 - qwen3's `<think>` blocks are stripped from every answer, an unclosed
   one included; requests ask for `think: false`.
 - An owner message is the only thing that starts a turn.
@@ -227,7 +235,10 @@ report is
 deduplicated by the owner's message, normalised (NFKC, casefold, words
 only): the same message again is another occurrence of the same draft,
 whatever kind or repo the model gives it. A refusal goes back to
-the model with its reason, and nothing is stored. Her periodic screen
+the model with its reason, and nothing is stored. With embeddings on, a
+new report is also compared by meaning with her queued and filed reports
+(4.16): the result names `near_duplicate_of` and the similarity, and her
+screen marks the report `duplicate` instead of queueing it. Her periodic screen
 queues the draft, and the separate filer files it as usual. No chat
 code reads the App key; the dashboard still has no `/api/feedback`
 write route.
