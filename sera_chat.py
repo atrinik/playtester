@@ -894,12 +894,15 @@ class SeraChat:
         """The new summary of ``summary`` and ``turns``; None when it failed
         or was cut (the caller keeps the old one and its turns)."""
         lines = [f"{turn['role']}: {turn['text']}" for turn in turns]
-        text = ("Earlier summary:\n" + summary + "\n\n" if summary else "") + \
-            "\n".join(lines)
+        # The earlier summary is always kept whole; only the newest turns
+        # are cut to the budget (from the front), so failed summaries that
+        # leave turns unsummarised never push the earlier summary out.
+        head = "Earlier summary:\n" + summary + "\n\n" if summary else ""
+        text = head + "\n".join(lines)[-max(0, SUMMARY_INPUT_CHARS - len(head)):]
         try:
             reply, finish = self.complete(
                 [{"role": "system", "content": SUMMARY_PROMPT},
-                 {"role": "user", "content": text[-SUMMARY_INPUT_CHARS:]}],
+                 {"role": "user", "content": text}],
                 tools=None, max_tokens=SUMMARY_TOKENS)
             if finish == "length":
                 # Cut: a partial summary, or reasoning leaked untagged into

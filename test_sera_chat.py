@@ -637,6 +637,21 @@ class ChatRouteTests(SeraFixture):
         self.assertEqual(info["summary"], "SUMMARY TWO")
         self.assertGreater(info["summary_through"], through)
 
+    def test_the_earlier_summary_is_never_cut_from_the_summary_input(self):
+        # Unsummarised turns past the budget (after failed summaries) are
+        # cut from the front; the earlier summary always stays whole.
+        sent = []
+        def complete(messages, **kwargs):
+            sent.append(messages[-1]["content"])
+            return {"role": "assistant", "content": "NEW"}, "stop"
+        turns = [{"role": "owner", "text": "x" * 500 + f" turn {i}"} for i in range(60)]
+        with patch.object(self.chat, "complete", side_effect=complete):
+            self.assertEqual(self.chat.summarise("EARLIER SUMMARY", turns), "NEW")
+        self.assertTrue(sent[0].startswith("Earlier summary:\nEARLIER SUMMARY\n\n"), sent[0][:60])
+        self.assertLessEqual(len(sent[0]), sera_chat.SUMMARY_INPUT_CHARS)
+        self.assertIn("turn 59", sent[0])
+        self.assertNotIn("turn 0\n", sent[0])
+
     async def test_any_failure_is_recorded(self):
         with patch.object(self.chat, "turn", side_effect=KeyError("boom")):
             with self.assertLogs("atrinik_bot.sera_chat", "ERROR"):
