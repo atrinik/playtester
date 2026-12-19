@@ -62092,7 +62092,7 @@ from .test_choices import (ChoiceBrokerTests, ChoiceSaleTests, ChoiceSafetyTests
 from .test_sera_chat import (ChatRouteTests, FeedbackTests, GameTextTests,  # noqa: E402,F401
                              GuidanceTests, HintAutoplayTests, LeanContextTests, OverrideTests,
                              ProposalTests, SeraTabTests, StagedTurnTests,
-                             StreamingChatTests, StreamParsingTests)
+                             StreamingChatTests, StreamParsingTests, BusyTests)
 
 # Her text embeddings (embeddings.py) and the four features that read them.
 from .test_embeddings import (ChatOffParityTests, ChatRecallTests,  # noqa: E402,F401

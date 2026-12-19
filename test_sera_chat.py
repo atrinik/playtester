@@ -73,7 +73,9 @@ class Gateway:
         self.requests.append(json.loads(body))
         if not self.answers:
             return 200, completion("Done.")
-        return 200, self.answers.pop(0)
+        answer = self.answers.pop(0)
+        # (status, body) as it is, e.g. a 429 with its Retry-After.
+        return answer if isinstance(answer, tuple) else (200, answer)
 
 
 class Backend:
@@ -2051,6 +2053,8 @@ class StreamGateway:
         script = self.scripts.pop(0)
         if isinstance(script, BaseException):
             raise script
+        if isinstance(script, int):
+            return script, iter(())   # an HTTP error status
 
         def lines():
             for item in script:
@@ -2146,6 +2150,11 @@ class StreamParsingTests(unittest.TestCase):
                     self.send_response(500)
                     self.end_headers()
                     return
+                if self.path.endswith("/busy"):
+                    self.send_response(429)
+                    self.send_header("Retry-After", "3")
+                    self.end_headers()
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -2165,9 +2174,17 @@ class StreamParsingTests(unittest.TestCase):
             {"model": "m"}, timeout=10, idle=5)
         self.assertEqual((message["content"], message["reasoning_content"], finish),
                          ("Hi.", "Hm.", "stop"))
-        with self.assertRaises(local_model.StreamUnavailable):
+        with self.assertRaises(local_model.StreamUnavailable) as raised:
             local_model.stream_completion(local_model.urllib_stream_transport,
                                           f"{base}/bad", "k", {}, timeout=10, idle=5)
+        self.assertNotIsInstance(raised.exception, local_model.StreamBusy)
+        with self.assertRaises(local_model.StreamBusy) as raised:
+            local_model.stream_completion(local_model.urllib_stream_transport,
+                                          f"{base}/busy", "k", {}, timeout=10, idle=5)
+        self.assertEqual(raised.exception.retry_after, 3.0)
+        # The whole-answer transport carries it too.
+        status, _ = local_model.urllib_transport(f"{base}/busy", {}, b"{}", 5)
+        self.assertEqual((status, local_model.retry_after(status)), (429, 3.0))
 
     def test_a_think_tag_in_the_content_splits_as_the_whole_answer_does(self):
         lines = sse({"content": "Mull it over.\n</thi"}, {"content": "nk>\n\nIn Town."})
@@ -2304,6 +2321,66 @@ class StreamingChatTests(SeraFixture):
         feed("reasoning", "!")
         self.assertIsNot(self.chat._live, first)
         self.assertTrue(self.chat._live[1][0]["reasoning"].startswith("aaaaa"))
+
+
+class BusyTests(SeraFixture):
+    """An HTTP 429 (the gateway's one chat slot still busy, as with a
+    condense given up on) is asked once more after a short wait."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.backend = BigBackend()
+        self.chat.backend = self.backend
+        self.waits: list[float] = []
+        self.chat.sleep = self.waits.append
+
+    def busy(self, retry_after=None):
+        return local_model.Status(429, retry_after), b""
+
+    async def test_a_429_is_asked_again_once_after_its_retry_after(self):
+        await self.say("Hi?", self.busy("2"), completion("Hello."))
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual((row["role"], row["text"]), ("sera", "Hello."))
+        self.assertEqual(len(self.gateway.requests), 2)
+        self.assertEqual(self.waits, [2.0])
+        # No Retry-After: about 5 s; a long one: 15 s at most.
+        await self.say("Hi?", self.busy(), completion("Hello."))
+        await self.say("Hi?", self.busy("600"), completion("Hello."))
+        self.assertEqual(self.waits, [2.0, sera_chat.BUSY_WAIT, sera_chat.BUSY_MAX_WAIT])
+
+    async def test_a_second_429_fails_as_before(self):
+        await self.say("Hi?", self.busy(), self.busy(), completion("never"))
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual(row["role"], "error")
+        self.assertIn("HTTP 429", row["text"])
+        self.assertEqual(len(self.gateway.requests), 2)
+
+    async def test_no_wait_past_the_turns_deadline(self):
+        self.chat.turn_seconds = 5
+        await self.say("Hi?", self.busy("10"), completion("never"))
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual(row["role"], "error")
+        self.assertEqual((self.waits, len(self.gateway.requests)), ([], 1))
+
+    async def test_a_429_streamed_is_streamed_again(self):
+        stream = StreamGateway(local_model.Status(429, "1"), sse({"content": "Hello."}))
+        self.chat.stream_transport = stream
+        await self.say("Hi?")
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual((row["role"], row["text"]), ("sera", "Hello."))
+        self.assertEqual((len(stream.requests), self.gateway.requests, self.waits),
+                         (2, [], [1.0]))
+
+    async def test_a_condense_busy_twice_falls_back_to_the_trimmed_read(self):
+        await self.say("What is she carrying?",
+                       completion("", [("get_inventory", {})]),
+                       self.busy(), self.busy(),
+                       completion("She carries daggers."))
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual((row["role"], row["text"]), ("sera", "She carries daggers."))
+        answer = self.gateway.requests[-1]
+        self.assertNotIn("condensed", answer["messages"][-1]["content"])
+        self.assertEqual(len(self.gateway.requests), 4)
 
 
 class SeraTabTests(unittest.TestCase):

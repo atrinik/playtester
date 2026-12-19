@@ -241,6 +241,18 @@ SUMMARY_PROMPT = ("Summarise this conversation between the owner and Sera's help
 
 
 DEFAULT_STREAM = object()
+# An HTTP 429 is asked once more after its Retry-After, at most
+# BUSY_MAX_WAIT seconds, or BUSY_WAIT without one (SeraChat.complete).
+BUSY_WAIT = 5.0
+BUSY_MAX_WAIT = 15.0
+
+
+class _Busy(Exception):
+    """HTTP 429 from the chat's endpoint (SeraChat.complete asks again once)."""
+
+    def __init__(self, why: str, retry_after: float | None):
+        super().__init__(why)
+        self.retry_after = retry_after
 
 
 class ChatConfigError(ValueError):
@@ -1076,6 +1088,7 @@ class SeraChat:
             stream_transport = (local_model.urllib_stream_transport
                                 if transport is urllib_transport else None)
         self.stream_transport = stream_transport
+        self.sleep: Callable[[float], None] = time.sleep
         self.model = model.strip() or DEFAULT_MODEL
         self.__key = key
         self.client, self.graph = client, graph
@@ -1431,7 +1444,29 @@ class SeraChat:
         any failure. With ``live`` (and a stream transport) it is streamed
         (local_model.stream_completion) and ``live(kind, text)`` gets each
         piece; a stream that fails before its first chunk is sent once
-        more without streaming."""
+        more without streaming. An HTTP 429 (the gateway's one slot still
+        busy, as with a request given up on) is asked once more after
+        min(Retry-After, BUSY_MAX_WAIT) seconds (BUSY_WAIT without one),
+        when the deadline leaves room; a second 429 is Refused."""
+        try:
+            return self._complete(messages, tools=tools, max_tokens=max_tokens,
+                                  deadline=deadline, live=live)
+        except _Busy as busy:
+            wait = min(BUSY_WAIT if busy.retry_after is None else busy.retry_after,
+                       BUSY_MAX_WAIT)
+            if deadline is not None and deadline - time.monotonic() - wait <= 1:
+                raise Refused(str(busy)) from None
+            log.info("chat: the model is busy (HTTP 429); asking again in %.0f s", wait)
+            self.sleep(wait)
+        try:
+            return self._complete(messages, tools=tools, max_tokens=max_tokens,
+                                  deadline=deadline, live=live)
+        except _Busy as busy:
+            raise Refused(str(busy)) from None
+
+    def _complete(self, messages: list[dict[str, Any]], *, tools: list | None,
+                  max_tokens: int, deadline: float | None,
+                  live: Callable[[str, str], None] | None) -> tuple[dict[str, Any], str]:
         timeout = self.timeout
         if deadline is not None:
             timeout = min(timeout, deadline - time.monotonic())
@@ -1451,6 +1486,8 @@ class SeraChat:
                 return local_model.stream_completion(
                     self.stream_transport, self.url, self.__key, body, timeout=timeout,
                     idle=min(STREAM_IDLE_SECONDS, timeout), on_delta=live)
+            except local_model.StreamBusy as error:
+                raise _Busy("the model answered HTTP 429", error.retry_after) from None
             except local_model.StreamUnavailable as error:
                 log.info("chat: stream unavailable (%s); asking once without it", error)
                 timeout -= time.monotonic() - started
@@ -1473,6 +1510,8 @@ class SeraChat:
                           ) from None
         if status in (401, 403):
             raise Refused(f"HTTP {status}: check the chat key file")
+        if status == 429:
+            raise _Busy("the model answered HTTP 429", local_model.retry_after(status))
         if status != 200:
             raise Refused(f"the model answered HTTP {status}")
         try:

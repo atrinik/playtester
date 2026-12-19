@@ -138,6 +138,28 @@ def read_key_file(path: Path, *, label: str = "model",
 Transport = Callable[[str, dict[str, str], bytes, float], tuple[int, bytes]]
 
 
+class Status(int):
+    """An HTTP status that also carries its Retry-After seconds (None when
+    it sent none, or one that is not a number of seconds); an int to every
+    caller that does not ask."""
+
+    retry_after: float | None
+
+    def __new__(cls, code: int, retry_after: Any = None) -> "Status":
+        status = super().__new__(cls, code)
+        try:
+            seconds = float(retry_after)
+        except (TypeError, ValueError):
+            seconds = None
+        status.retry_after = seconds if seconds is not None and 0 <= seconds < 1e6 else None
+        return status
+
+
+def retry_after(status: Any) -> float | None:
+    """The Retry-After seconds a transport's status carries, if any."""
+    return getattr(status, "retry_after", None)
+
+
 def urllib_transport(url: str, headers: dict[str, str], body: bytes,
                      timeout: float) -> tuple[int, bytes]:
     """POST ``body``; (HTTP status, response body). No proxy is used (the
@@ -149,7 +171,9 @@ def urllib_transport(url: str, headers: dict[str, str], body: bytes,
         with opener.open(request, timeout=timeout) as response:
             return int(response.status), response.read(1 << 20)
     except urllib.error.HTTPError as failure:
-        return int(failure.code), b""
+        code = Status(int(failure.code), failure.headers.get("Retry-After"))
+        failure.close()
+        return code, b""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -319,6 +343,15 @@ class StreamUnavailable(RetryableError):
     the same request may be sent once without streaming."""
 
 
+class StreamBusy(StreamUnavailable):
+    """HTTP 429 before any chunk: the endpoint is busy (``retry_after``
+    seconds, or None), so sending it again at once would be refused too."""
+
+    def __init__(self, why: str, retry_after: float | None = None):
+        super().__init__(why)
+        self.retry_after = retry_after
+
+
 def urllib_stream_transport(url: str, headers: dict[str, str], body: bytes,
                             idle: float) -> tuple[int, Iterable[bytes]]:
     """POST ``body`` for a stream; (HTTP status, its lines). ``idle`` is the
@@ -329,8 +362,9 @@ def urllib_stream_transport(url: str, headers: dict[str, str], body: bytes,
     try:
         response = opener.open(request, timeout=idle)
     except urllib.error.HTTPError as failure:
+        code = Status(int(failure.code), failure.headers.get("Retry-After"))
         failure.close()
-        return int(failure.code), iter(())
+        return code, iter(())
 
     def lines():
         with response:
@@ -392,6 +426,8 @@ def stream_completion(transport: StreamTransport, url: str, key: str,
         reason = getattr(failure, "reason", None)
         raise StreamUnavailable(
             f"connection failed ({type(reason or failure).__name__})") from None
+    if status == 429:
+        raise StreamBusy("HTTP 429", retry_after(status))
     if status != 200:
         raise StreamUnavailable(f"HTTP {status}")
     content: list[str] = []

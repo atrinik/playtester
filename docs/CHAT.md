@@ -221,6 +221,16 @@ line for 3 to 20 s.
   (no connection, an HTTP error, a timeout) is sent once more without
   streaming; one that fails after it is an error turn, as a failed
   request was. 1 MB a line and 4 MB a stream at most.
+- **A busy gateway.** The chat's gateway key has one parallel request.
+  A condense given up on after 30 s may still hold that slot upstream
+  (the gateway need not cancel a whole-answer request its client left),
+  so the next request can get HTTP 429. Any chat request (streamed or
+  not) that gets a 429 is asked once more after its Retry-After, 15 s at
+  most, or 5 s without one, when the turn has the time; a second 429 is
+  the error it was. A condense that still fails leaves the trimmed read,
+  as before. Streaming should also help here: a stream the client closes
+  is likelier to stop the generation upstream than an abandoned whole
+  request, though that has not been verified on the gateway.
 - **The live copy.** Each turn keeps a record per request (the plan,
   each condense, the answer) and per tool call
   (`sera_chat.TurnStages`): its label, tool and arguments, its reasoning
