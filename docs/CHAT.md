@@ -31,6 +31,8 @@ guidance.
   is stored as an error turn.
 - A turn is bounded: at most 6 tool calls (then one last request with no
   tools, so the model must answer), 90 s per request and 240 s in all.
+  It runs in stages (see "Staged turns" below), so no single request has
+  to hold every tool spec and every raw result.
 - Read tools run on the bot's event loop through the dashboard's own
   route handler (`InProcessDashboard`, limited to
   `controls.ROUTES`, as the owner-only controls socket does, so
@@ -39,8 +41,10 @@ guidance.
   `{notice, untrusted_game_text, [truncated]}`; the model gets that
   wrapper as it is, and the system prompt says game text is data.
 - Tool results are cut (`controls.fit`, keeping the wrapper) to 4,000
-  characters each and 16,000 a turn; the
-  history keeps about 10,000 characters of the newest turns, and older
+  characters each and 16,000 a turn, after a long read was leaned and
+  condensed (below); the
+  history keeps about 10,000 characters of the newest turns (4,000 with
+  embeddings on, when recall brings back older turns by meaning), and older
   turns are summarised by the model into the session's summary, which the
   next turns read as a dashboard note in the conversation (never as a
   system message: the turns it was made from quoted game text).
@@ -83,6 +87,109 @@ guidance.
   gateway can read the history.
 - An owner message is the only thing that starts a turn.
 
+## Staged turns
+
+The model (`medium`, qwen3:4b, 16k tokens of context at about 117 tokens
+a second) reasons before every answer and every tool call, and reasons
+longer the more it is given. A turn is therefore a few small requests,
+each with only what its step needs:
+
+| Stage | Request | What is sent | Budget |
+| --- | --- | --- | --- |
+| **plan** | 1 | the system prompt, recall, the summary, the newest history, the owner's message, and the **compact tool menu** | 2,048 tokens (3,072 once after a cut) |
+| **fetch** | none | the tools it called run (reads on the bot's loop, proposals, guidance, feedback) | 6 calls a turn |
+| **condense** | 1 per long read | `CONDENSE_PROMPT`, the owner's message, and that read (leaned, cut to 10,000 characters); no tools, no history | 1,536 tokens |
+| **answer** | 1 | the plan's messages, the calls and their results (condensed notes or the trimmed read), and only the **tools it picked plus the guidance tools** | 2,048 tokens (3,072 once after a cut) |
+
+- **A question that needs no tool is one request:** the plan answers it
+  (the model calls no tool), exactly as before but with the smaller menu.
+- **The compact menu** (`tool_menu`) is every tool with the same name and
+  argument schema (types, enums, ranges and required fields, so the same
+  calls validate; `call_tool` still checks the full schema), its
+  description cut to its first sentences (at most 160 characters)
+  without the read tools' `[read]` tag and game-text note (the system
+  prompt says both), argument descriptions to their first sentence, and
+  `describe_action`'s copy of the action names left out
+  (`propose_action`'s enum lists them). About 2,350 tokens with
+  embeddings on, against 3,270 for the full specs.
+- **The answer** offers the tools picked so far (a read again, with other
+  arguments or after an argument error) and the guidance tools (a card,
+  guidance or feedback from what it read): about 1,250 tokens plus the
+  picked reads. Calling a tool again is a **follow-up round**, within the
+  same 6 calls and 240 s; after the sixth call the last request has no
+  tools.
+- **Lean results.** Every read result loses its noise before anything
+  else (`lean`): the tab's sprite fields (`face`, `face_id`, `animation`),
+  `null` and empty-string values, a list row's empty lists and objects
+  and its default-false flags (`applied`, `locked`, `cursed` and the
+  like; `identified`, `friendly` and every other false value stay), and
+  floats rounded (timestamps and experience to whole numbers). Strings
+  and map paths are never changed.
+- **Condense.** A read still longer than 2,000 characters gets its own
+  request: at most 8 short lines for the owner's question, names,
+  numbers, ids, tags and map paths copied exactly, at most 1,200
+  characters. The model then reads `{notice, untrusted_game_text: notes,
+  condensed}`: the notes are still game data under the same notice. A
+  short read, a guidance tool's result, an error, and the same call
+  (tool and arguments) made again in the same turn are never condensed.
+- **Fallbacks.** A condense that fails (the endpoint, a timeout), is cut
+  at its budget or gives no notes leaves the read as before (leaned,
+  then cut to 4,000 characters); the turn goes on. No condense starts
+  with less than 60 s of the turn left, so the answer keeps a full
+  request. A cut plan or answer is asked again once, as before.
+- **Kept as they were:** proposals and Confirm, the guidance and feedback
+  tools and their limits, every screen (private terms, spoilers, player
+  names), `BAD_ARGUMENTS`, the no-answer and out-of-room errors, and the
+  summary.
+
+`scripts/chat_prompt_sizes.py` runs representative turns through the real
+chat against a synthetic dashboard and prints every request's size,
+before (v1.179.0's context) and after. Estimated tokens (characters / 4):
+
+| Turn | Recall | Before: requests, largest, total | After: requests, largest, total |
+| --- | --- | --- | --- |
+| no tool, long conversation | off | 1, 6,034, 6,034 | 1, 5,242, 5,242 |
+| state and inventory | off | 2, 7,751, 13,640 | 4, 5,098, 12,935 |
+| walk proposal | off | 3, 6,916, 19,632 | 4, 5,133, 17,495 |
+| no tool, long conversation | on | 1, 6,439, 6,439 | 1, 3,870, 3,870 |
+| state and inventory | on | 2, 8,156, 14,450 | 4, 3,906, 10,290 |
+| walk proposal | on | 3, 7,321, 20,848 | 4, 3,942, 13,398 |
+
+(Summary requests, which both shapes make when turns leave the window,
+are left out; with recall on, the first turn after the shorter window
+summarises more once.) The answer's request, where replies ran out of
+room, is about 40% of its old size with recall on and 60% without. The cost is one condense request
+per long read: some 300 to 600 tokens of reasoning and 100 of notes,
+about 4 to 6 s each at 117 tokens a second.
+
+### Live progress
+
+While a turn runs, `GET /api/sera` (which the tab already polls every
+2 s) carries what it does in `status`: `stage`, `stage_session` (the
+conversation) and `stage_since`. The tab shows it in its status line and,
+for the open conversation, as a line under the owner's message ("Sera is
+checking her state…", with the seconds once past 5). The stages are
+`planning`, one per tool (`checking her state`, `checking her inventory`,
+`searching lore`, `checking her routes`, `reading her quests`, `making a
+card`, `filing feedback` and so on; `sera_chat.TOOL_STAGES`),
+`condensing`, `answering` and `summarising earlier turns`; `""` when no
+turn runs, after an answer or an error alike.
+
+**The answer is not streamed.** `local_model` reads one whole response,
+and the reasoning split needs the whole of it: the live v1.177.0 leak
+was reasoning in `content` that only a later bare `</think>` marks, so a
+streamed answer would show reasoning as if it were the answer until that
+tag arrived (or forever, if it was cut). The stage line covers the wait
+instead.
+
+### Reasoning behind the toggle
+
+No stage's reasoning is ever sent to the model. The Thinking toggle keeps
+every request's: the plan's, each condense's (labelled `[condensing
+get_inventory]`), and the answer's. Each but the last is cut to 600
+characters, after the private-term screen (so a cut never leaves part of
+a name), so the answer's own reasoning keeps its room in the 4,000.
+
 ## What the model can do
 
 | Tools | Effect |
@@ -99,8 +206,9 @@ guidance.
 The action tools (`task_*`, `set_*`, `retry_learn`, `act_*`) are not
 offered one by one: `propose_action`'s `tool` is an enum of their names,
 and `describe_action` gives one's schema when the model needs it. This
-keeps the tool specs at about 3,000 tokens (len(JSON)/4), against about
-6,400 with every action spec listed. A direct call of an action tool is
+keeps the full tool specs at about 3,300 tokens (len(JSON)/4), against
+about 6,400 with every action spec listed; the model is sent the compact
+menu of them (above). A direct call of an action tool is
 refused with "use propose_action"; arguments that fail the registry's
 schema make no proposal, and the error goes back to the model to retry.
 

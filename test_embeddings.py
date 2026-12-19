@@ -692,6 +692,30 @@ class ChatRecallTests(EmbeddingFixture):
         await self.sweep()
         self.assertEqual(count(), 0)
 
+    async def test_with_recall_the_history_window_is_shorter(self):
+        session = "0123456789abcdef"
+        for index in range(12):
+            self.memory.append_sera_turn("Sera", session, "owner" if index % 2 == 0 else
+                                         "sera", f"turn {index} " + "w" * 900, {},
+                                         at=10.0 + index)
+        self.session = session
+        self.gateway.answers.extend([completion("SUMMARY"), completion("Ok.")])
+        await self.say("Anything new?")
+        history = [message for message in self.gateway.requests[-1]["messages"][1:-1]
+                   if message["content"].startswith("turn ")]
+        self.assertTrue(history)
+        self.assertLessEqual(sum(len(message["content"]) + 20 for message in history),
+                             sera_chat.HISTORY_RECALL_CHARS)
+        self.assertIn("turn 11", history[-1]["content"])
+        # Backed off, it keeps the long window again.
+        self.endpoint.status = 500
+        await self.say("Still there?")
+        self.assertTrue(self.service.down())
+        with patch.object(sera_chat.SeraChat, "history",
+                          wraps=self.chat.history) as history_call:
+            await self.say("And now?")
+        self.assertEqual(history_call.call_args.kwargs["chars"], sera_chat.HISTORY_CHARS)
+
     async def test_a_down_endpoint_leaves_the_turn_as_before(self):
         self.endpoint.status = 500
         await self.say("Which goblins drop silver rings near the river?")
@@ -717,13 +741,14 @@ class ChatOffParityTests(EmbeddingFixture):
             {"role": "system", "content": sera_chat.SYSTEM_PROMPT},
             {"role": "user", "content": "Which goblins drop silver rings near the river?"}])
         self.assertEqual(self.endpoint.requests, [])
-        # The tools that need embeddings are not offered: the specs are the
-        # ones from before them.
+        # The tools that need embeddings are not offered: the menu is the
+        # one without them.
         names = {spec["function"]["name"] for spec in request["tools"]}
         self.assertFalse(names & controls.EMBEDDING_TOOLS)
         self.assertEqual(request["tools"], [
-            spec for spec in sera_chat.tool_specs()
+            spec for spec in sera_chat.tool_menu()
             if spec["function"]["name"] not in controls.EMBEDDING_TOOLS])
+        self.assertEqual(request["tools"], sera_chat.tool_menu(False))
         # The registry (and so the MCP server) has them, answering "off".
         found = await controls.run("search_knowledge", {"query": "silver rings"},
                                    sera_chat.InProcessDashboard(self.server))
