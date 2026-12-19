@@ -4246,8 +4246,13 @@ class FarmTask(BotTask):
         # What called the emergency recall under way (emergency_recall's
         # trigger: floor, damage, threat or margin), recorded with it.
         self._emergency_recall_trigger = ""
-        # When a held recall was last recorded (monotonic).
+        # When a held recall was last recorded (monotonic), and whether
+        # the last emergency_recall held one: only creatures clearly
+        # weaker than her near, no fast damage, above the hard floor. The
+        # circuit's walk then skips the low-health retreat, so the walk's
+        # passer-by fight can clear the one in her way.
         self._recall_held_noted_at = 0.0
+        self.recall_held = False
         # The flee and heal lines before a spot's lessons raised them, set
         # by the farm circuit (None: no lessons apply). A recall that only
         # the raised lines called is a ``margin`` recall, which teaches
@@ -10254,6 +10259,18 @@ class FarmTask(BotTask):
     # A held recall is recorded at most this often.
     RECALL_HELD_NOTE_SECONDS = 10.0
 
+    def fast_damage(self, client: AtrinikClient,
+                    ratio: float) -> tuple[bool, int, int]:
+        """Whether the hits of the last RECALL_DAMAGE_WINDOW_SECONDS, kept
+        up for RECALL_DAMAGE_HORIZON_SECONDS with no heal counted, would
+        take her from ``ratio`` to RECALL_HARD_FLOOR; with that damage and
+        her maximum health."""
+        maxhp = max(1, int(client.state.stats.get("maxhp", 1) or 1))
+        damage = recent_damage_taken(client, self.RECALL_DAMAGE_WINDOW_SECONDS)
+        projected = ratio - (damage / maxhp * self.RECALL_DAMAGE_HORIZON_SECONDS /
+                             self.RECALL_DAMAGE_WINDOW_SECONDS)
+        return projected <= self.RECALL_HARD_FLOOR, damage, maxhp
+
     def weak_threat_count(self, client: AtrinikClient, threats) -> int:
         """How many of ``threats`` (distance, view x, view y, object; the
         ones a recall counts) are clearly weaker than her: outclassed by
@@ -10290,7 +10307,8 @@ class FarmTask(BotTask):
         asked whether they could hurt her. Each recall records its
         trigger: ``floor``, ``damage`` (the rate alone), ``threat``, or
         ``margin`` when only the lines a spot's lessons raised
-        (``margin_base``) called it; a margin recall teaches nothing.
+        (``margin_base``) called it; a margin recall is no spot lesson
+        (it is judged again when the server confirms it).
 
         The server's recall force keeps building while the player moves and
         takes damage, so subsequent ticks continue normal retreat instead of
@@ -10313,6 +10331,7 @@ class FarmTask(BotTask):
         waits for the timer her last fire set.
         """
         now = time.monotonic()
+        self.recall_held = False
         if self._recall_wand_fired is not None:
             tag, fired_at = self._recall_wand_fired
             if observe_wand_feedback(client, tag, fired_at):
@@ -10397,13 +10416,10 @@ class FarmTask(BotTask):
         # counted) would reach the hard floor before the recall lands, or
         # a threat near her is not clearly weaker. Weak creatures never
         # hold back a recall while she is losing health that fast.
-        maxhp = max(1, int(client.state.stats.get("maxhp", 1) or 1))
-        damage = recent_damage_taken(client, self.RECALL_DAMAGE_WINDOW_SECONDS)
-        projected = ratio - (damage / maxhp * self.RECALL_DAMAGE_HORIZON_SECONDS /
-                             self.RECALL_DAMAGE_WINDOW_SECONDS)
-        fast = projected <= self.RECALL_HARD_FLOOR
+        fast, damage, maxhp = self.fast_damage(client, ratio)
         all_weak = 0 < nearby_count <= weak_count
         if not floor and not fast and all_weak:
+            self.recall_held = True
             if now - self._recall_held_noted_at >= self.RECALL_HELD_NOTE_SECONDS:
                 self._recall_held_noted_at = now
                 recorder = getattr(client, "record_action", None)
@@ -10542,6 +10558,14 @@ class FarmTask(BotTask):
             log.info("recall home via %s is building",
                      source.name if source is not None else "recall")
             return
+        if self._emergency_recall_trigger == "margin":
+            # Judged again once the force builds: fast damage that came
+            # while she waited to fire makes it a real one.
+            stats = client.state.stats
+            ratio = (int(stats.get("hp", 0) or 0) /
+                     max(1, int(stats.get("maxhp", 1) or 1)))
+            if self.fast_damage(client, ratio)[0]:
+                self._emergency_recall_trigger = "damage"
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("emergency-recall",

@@ -27962,6 +27962,116 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(client.applied, [77])
         self.assertEqual(farm._emergency_recall_trigger, "damage")
 
+    def test_a_held_recall_fights_the_weak_blocker_instead_of_retreating(self):
+        """Held for weak blockers at 80%, under her lesson-raised flee
+        line, the walk's tick skips the low-health retreat and reaches the
+        walk's defence (its passer-by fight) instead."""
+        client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4)
+        self.assertGreater(farm.safety.flee_below, 0.80)
+        calls = []
+
+        async def retreat(client):
+            calls.append("retreat")
+            return True
+
+        async def defend(client, *args, **kwargs):
+            calls.append("defend")
+            return True
+
+        async def no(*args, **kwargs):
+            return False
+
+        async def healed_nothing(client):
+            return True
+
+        circuit.status = TaskStatus.RUNNING
+        circuit.server_clock.sync = no
+        for name in dir(circuit):
+            if name.startswith("_needs_"):
+                setattr(circuit, name, lambda *args, **kwargs: False)
+        farm.low_health_retreat = retreat
+        circuit.child._defend_while_navigating = defend
+        patcher = patch.object(type(circuit.child.safety), "enforce",
+                               lambda self, client: healed_nothing(client))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        circuit._hold_for_route_death_verdict = no
+        circuit._await_recall_wand_charges = no
+        asyncio.run(circuit.tick(client))
+        self.assertIn("emergency-recall-held", self.recall_actions(client))
+        self.assertEqual(client.applied, [])
+        self.assertEqual(calls, ["defend"])
+        # Not held (a threat that is not weaker): the retreat runs as before.
+        client, circuit, farm, wand = self.blocked_by_weak(0.80, level=4, weak=False)
+        self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        self.assertFalse(farm.recall_held)
+
+    def test_fast_damage_while_the_force_builds_records_a_damage_recall(self):
+        client, circuit, farm, wand = self.blocked_by_weak(0.77, level=2, weak=False)
+        self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        self.assertEqual(farm._emergency_recall_trigger, "margin")
+        wand.flags |= c.ITEM_APPLIED
+        self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        for _ in range(3):
+            client.state.add_message(
+                2, "ff0000", "brown cave pudding hit you for 40 (-40) acid damage.")
+        client.state.add_message(
+            0, "ffffff", "You feel a force starting to build up inside you.")
+        self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        detail = next(entry["detail"] for entry in client.decision_history
+                      if entry["action"] == "emergency-recall")
+        self.assertIn("trigger=damage", detail)
+
+    def test_three_weak_blockers_doing_little_damage_call_no_recall(self):
+        """The walk's pack rule (three outclassed count again) does not
+        apply to the recall: their damage judges them (packs=False)."""
+        client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4)
+        m = client.state.map
+        m.tile(m.width // 2 - 1, m.height // 2).objects[3] = MapObject(
+            3, 3, 0, 0, name="brown cave pudding", target_id=102, target_hp=100)
+        threats = farm.transit_threats(client)
+        self.assertEqual((len(threats), farm.weak_threat_count(client, threats)),
+                         (3, 3))
+        self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        self.assertEqual(client.applied, [])
+
+    def test_outpaced_heals_beside_a_threat_not_weaker_call_a_recall(self):
+        """Low damage, but heals outpaced and a threat not clearly weaker:
+        the outpaced rule calls it at the heal line, as before."""
+        client, circuit, farm, _ = self.blocked_by_weak(0.80, hits=(), weak=False)
+        m = client.state.map
+        del m.tile(m.width // 2, m.height // 2 + 1).objects[3]
+        now = time.time()
+        client.state.messages[:] = [
+            (now - 6.0, 2, "", "The spell heals you for 3 hp!"),
+            (now - 5.0, 2, "", "brown cave pudding hit you for 4 (-4) acid damage."),
+            (now - 4.0, 2, "", "The spell heals you for 3 hp!"),
+            (now - 3.0, 2, "", "brown cave pudding hit you for 4 (-4) acid damage."),
+            (now - 2.0, 2, "", "The spell heals you for 3 hp!"),
+        ]
+        self.assertGreater(0.80, farm.safety.flee_below)
+        self.assertLessEqual(0.80, farm.safety.heal_below)
+        self.assertFalse(farm.fast_damage(client, 0.80)[0])
+        self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        self.assertEqual(client.applied, [77])
+        self.assertEqual(farm._emergency_recall_trigger, "threat")
+
+    def test_an_unknown_level_beside_a_weak_blocker_is_not_held(self):
+        client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4)
+        m = client.state.map
+        m.tile(m.width // 2, m.height // 2 + 1).objects[3].name = "shadow"
+        patcher = patch.object(
+            circuit.graph, "monster_level",
+            side_effect=lambda *names, map_path="": (
+                5 if any("pudding" in name for name in names) else 0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        threats = farm.transit_threats(client)
+        self.assertEqual((len(threats), farm.weak_threat_count(client, threats)),
+                         (2, 1))
+        self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        self.assertEqual(client.applied, [77])
+
     def test_a_spots_adaptation_decays_after_a_clean_stretch(self):
         from . import self_improvement as si
 
@@ -42798,6 +42908,18 @@ class RouteEventTests(unittest.TestCase):
         self.tick(task, self.route_events.RECALL_REPEAT_SECONDS)
         self.client.record_action("emergency-recall", "via rod")
         self.assertEqual(len(self.events()), 4)
+
+    def test_a_margin_recall_is_no_route_signal(self):
+        """Only a spot's raised lines called it, with no fast damage
+        (FarmTask.emergency_recall's margin trigger): no recall event."""
+        task = self.trip()
+        self.into_hall(task)
+        self.at(self.client, "/hall", 2, 4)
+        self.client.record_action("emergency-recall", "via rod trigger=margin")
+        self.assertEqual(self.events(), [])
+        self.client.record_action("emergency-recall", "via rod trigger=threat")
+        self.assertEqual(sorted(self.events()), [
+            ("recall", "cell:/hall:0,0", 1.0), ("recall", "map:/hall", 1.0)])
 
     def test_a_death_while_a_recall_builds_is_still_recorded(self):
         task = self.trip()

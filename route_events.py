@@ -571,6 +571,11 @@ class RouteRecorder:
         if transit is None:
             return
         if signal == RECALL:
+            if (action == "emergency-recall" and
+                    "trigger=margin" in str(record.get("detail", ""))):
+                # Only a spot's raised lines called it, with no fast
+                # damage (FarmTask.emergency_recall): no route signal.
+                return
             now = self.clock()
             if now - transit.recalled_at < RECALL_REPEAT_SECONDS:
                 return

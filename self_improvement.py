@@ -17,7 +17,9 @@ margins used there. A clean stretch lowers it again: one level for every
 DECAY_SECONDS since the spot's last lesson (effective_level), so the
 margins do not ratchet up for good. An emergency recall that only the
 raised margins called (FarmTask.emergency_recall's ``margin`` trigger)
-teaches nothing and leaves the level as it is. It also records longer-term goals that equipment and spell
+is no lesson: the level stays as it is.
+
+Each failure also records longer-term goals that equipment and spell
 choices can act on (protection against a damage type, more offence, area
 spells for packs). Only when every tactic is already at its maximum and the
 character still fails repeatedly does the spot get a short pause.

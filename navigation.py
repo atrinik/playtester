@@ -15327,6 +15327,8 @@ class FarmCircuitTask(BotTask):
         clearly weaker than her count only by the damage they do
         (FarmTask.weak_threat_count).
         """
+        # Judged afresh each tick (emergency_recall sets it when it holds).
+        farm.recall_held = False
         path = client.state.map.path
         # Recall leads to the savebed: pointless beside the bed itself. The
         # rest of an outdoor savebed map is ordinary road (the live bed is
@@ -15454,7 +15456,7 @@ class FarmCircuitTask(BotTask):
             level = 0 if hunt else self_improvement.effective_level(
                 self._adaptations.get(self._spot_key()))
             # The lines before any lesson: a recall only the raised lines
-            # call teaches nothing (FarmTask.emergency_recall's margin).
+            # call is no spot lesson (FarmTask.emergency_recall's margin).
             farm.margin_base = (flee, heal)
             flee, heal = self_improvement.margins(level, flee, heal)
             farm.safety.flee_below = flee
@@ -20168,7 +20170,13 @@ class FarmCircuitTask(BotTask):
                 if self.child.safety._heal_action != heal_action:
                     return
                 farm = self.child.task
-                if (isinstance(farm, FarmTask) and
+                # A recall held for weak blockers (FarmTask.recall_held:
+                # only creatures clearly weaker than her near, no fast
+                # damage, above the hard floor) is no reason to run: the
+                # walk's defence below fights the one in her way. Live,
+                # on 2026-12-18, the lesson-raised flee line (87%) would
+                # otherwise keep her shuffling between heals and retreat.
+                if (isinstance(farm, FarmTask) and not farm.recall_held and
                         await farm.low_health_retreat(client)):
                     return
             elif not await self.child.safety.enforce(client):
