@@ -3438,7 +3438,7 @@ class AtrinikClient:
                                           versions=versions, refresh=True, at=read_at,
                                           timeout=FEEDBACK_READ_TIMEOUT)
             # The meaning dedupe (embeddings.py; {} when it is off): a
-            # near-duplicate of a queued or filed report is skipped, and a
+            # draft of hers like an open public issue is held, and a
             # draft whose verdict is not in yet waits a pass or two.
             queue = self._dedupe_feedback(memory, character, clean, read_at)
             # A per-map strict draft left unmerged is never queued on its
@@ -3454,43 +3454,54 @@ class AtrinikClient:
 
     def _dedupe_feedback(self, memory: BotMemory, character: str,
                          items: list[dict[str, Any]], at: float) -> list[dict[str, Any]]:
-        """The screened items to queue: without the near-duplicates the
-        embedding worker found (each marked ``duplicate``, decided via
-        "embedding", the matched item in its ``error``) and the drafts it
-        has not judged yet. Never waits: the verdicts are the worker's."""
+        """The screened items to queue: without the drafts of hers the
+        embedding worker found near-duplicates of an open public issue
+        (each held as a draft, the matched item in its ``error``) and the
+        drafts it has not judged yet. A held draft whose match is no
+        longer an open filed issue is judged again, and queued when nothing
+        open matches. The owner's chat reports are never held. Never
+        waits: the verdicts are the worker's."""
         service = embeddings.service(self)
         verdicts = service.feedback_verdicts(items, at)
         if not verdicts:
             return items
-        matched_urls = {}
         duplicates = {item_id: verdict for item_id, verdict in verdicts.items()
                       if verdict[0] == "duplicate"}
+        matches: dict[int, dict[str, Any]] = {}
         if duplicates:
             for row in memory.feedback_dedupe_rows(
                     character, ids={verdict[1] for verdict in duplicates.values()},
                     timeout=FEEDBACK_READ_TIMEOUT):
-                matched_urls[int(row["id"])] = str(row.get("issue_url") or "")
+                matches[int(row["id"])] = row
         out = []
         for item in items:
             verdict = verdicts.get(int(item["id"]))
             if verdict is None or verdict[0] not in ("duplicate", "hold"):
+                if str(item.get("error") or "").startswith(embeddings.HELD_NOTE):
+                    service.note_release(int(item["id"]))
+                    log.info("feedback item %s released: no open issue matches it now",
+                             item["id"])
                 out.append(item)
                 continue
             if verdict[0] == "hold":
                 continue
             _, matched, score = verdict
-            if memory.update_feedback(
+            match = matches.get(int(matched))
+            if match is None or not embeddings.open_issue(match):
+                # Its match was closed, fixed or never filed after all: judged
+                # again (held until then, as any draft waiting for one).
+                service.forget_verdict(item, at)
+                continue
+            note = (f"{embeddings.HELD_NOTE}{matched} ({match.get('issue_url')}, "
+                    f"similarity {score:.2f}, {service.model}); queued once that issue "
+                    "is no longer open")
+            if item.get("error") != note and memory.update_feedback(
                     character, int(item["id"]), expect_status=(item["status"],),
-                    updated_at=item["updated_at"],
-                    fields={"status": "duplicate", "decided_at": at,
-                            "decided_via": "embedding",
-                            "issue_url": matched_urls.get(int(matched), ""),
-                            "error": f"near-duplicate of feedback #{matched} "
-                                     f"(similarity {score:.2f}, {service.model})"},
+                    updated_at=item["updated_at"], fields={"error": note},
                     timeout=FEEDBACK_READ_TIMEOUT):
-                log.info("feedback item %s skipped: a near-duplicate of #%s (%.2f)",
+                log.info("feedback item %s held: a near-duplicate of #%s (%.2f)",
                          item["id"], matched, score)
-                service.note_skip(int(item["id"]), int(matched), float(score))
+            service.note_hold(int(item["id"]), int(matched), float(score))
         return out
 
     def merge_strict_drafts(self, character: str) -> int:

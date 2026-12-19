@@ -1130,7 +1130,7 @@ class DashboardState:
 
     def embeddings(self) -> dict[str, Any]:
         """Her embedding worker's readout (embeddings.py): on or off, the
-        model, its queues, counts per kind, the skipped near-duplicate
+        model, its queues, counts per kind, the held near-duplicate
         reports and errors. In-memory only; never the endpoint or its key."""
         try:
             return embeddings.service(self.client).status()

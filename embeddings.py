@@ -15,12 +15,15 @@ text into vectors. Four features read them, each only when the owner sets
    too), the interpreter's prompt and her model-made choices look up
    related text. Results sit under the untrusted-game-text wrapper.
 3. **Feedback dedupe** (client.screen_feedback_queue): before the screen
-   queues a draft for the filer (her own reports and the owner's chat
-   reports alike) it is compared by meaning with the reports already
-   queued or filed in the same repository; one at least
-   ``DUPLICATE_SIMILARITY`` alike becomes ``duplicate`` with the matched
-   item's id in its ``error`` and ``decided_via`` "embedding". The exact
-   fingerprint dedupe (feedback.note) is unchanged.
+   queues a draft of one of her producers for the filer, it is compared
+   by meaning with the public issues still open (filed, with an issue
+   URL) in the same repository and of the same kind, made by another
+   producer (feedback.producer_key). A draft at least
+   ``DUPLICATE_SIMILARITY`` alike is held as a draft, with the matched
+   item in its ``error``, and judged again each pass: once its match is
+   no longer an open filed issue it is queued as usual. The owner's own
+   chat reports are never held (the chat only tells the model about a
+   match). The exact fingerprint dedupe (feedback.note) is unchanged.
 4. **Similar situations**: her fights, deaths and route failures (the
    fight, decision and route-event records) are embedded, so the
    Internals tab and the ``find_similar_situations`` read tool can show
@@ -131,15 +134,19 @@ DIMS_LIMIT = 8192
 # Terms are read on the event loop at most this often for queries; each
 # sweep reads them afresh.
 TERMS_SECONDS = 5.0
-# Feedback dedupe: the similarity at which a draft is a near-duplicate,
-# the statuses it is compared with (queued or filed and open), and how
-# long the screen holds a draft for its verdict before queueing it anyway.
+# Feedback dedupe: the similarity at which a draft is a near-duplicate
+# (untuned: a guess to check against the real model), the statuses of the
+# open public issues it is compared with, and how long the screen waits
+# for a verdict before queueing a draft anyway.
 DUPLICATE_SIMILARITY = 0.92
-DUPLICATE_STATUSES = frozenset({"approved", "checking", "filing", "filed", "filed-unlabelled"})
+OPEN_ISSUE_STATUSES = frozenset({"filed", "filed-unlabelled"})
 DEDUPE_STATUSES = frozenset({"draft", "needs-review"})
 HOLD_SECONDS = 600.0
 VERDICTS_KEPT = 4000
-OWNER_CHAT_FAMILY = "owner-chat"
+# The owner's chat reports (sera_chat.feedback_subject): never held.
+OWNER_CHAT_SUBJECT = "owner-chat:"
+# What a held draft's error says, so a pass knows its own note.
+HELD_NOTE = "held: near-duplicate of feedback #"
 # The Internals tab's similar situations: looked up again when her
 # situation's text changes, or this long after the last lookup.
 SITUATION_REFRESH = 300.0
@@ -306,6 +313,17 @@ class Screen:
         screened = scrub(screened)[:limit].strip()
         return screened if len(screened) >= MIN_TEXT else None
 
+    def name(self, text: Any, limit: int = 120) -> str:
+        """A short label (an NPC's or a book's name), screened: "" when the
+        screen cannot clean it."""
+        from .controls import WITHHELD
+
+        value = plain(text)
+        if not value:
+            return ""
+        screened = self.screen.text(value)
+        return "" if WITHHELD in screened else scrub(screened)[:limit].strip()
+
 
 @dataclass(frozen=True)
 class Doc:
@@ -382,27 +400,36 @@ def feedback_text(item: dict[str, Any]) -> str:
     return "\n".join([str(item.get("title") or ""), *lines])[:TEXT_CHARS * 2]
 
 
-def family(subject: Any) -> str:
-    """A report's producer: its subject up to the first colon."""
-    return str(subject or "").split(":", 1)[0]
+def owner_report(item: dict[str, Any]) -> bool:
+    """Whether a report is the owner's own, from the chat."""
+    return str(item.get("subject") or "").startswith(OWNER_CHAT_SUBJECT)
 
 
-def comparable(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    """Whether two reports may be near-duplicates: the same repository,
-    and not two of one producer of hers, whose structured subjects (a
-    book, a map, a pattern) already tell them apart exactly; two owner
-    chat reports are compared."""
-    if a.get("repo") != b.get("repo"):
-        return False
-    first, second = family(a.get("subject")), family(b.get("subject"))
-    return first != second or first == OWNER_CHAT_FAMILY
+def open_issue(item: dict[str, Any]) -> bool:
+    """A public issue still open: filed, with its URL, not withheld."""
+    return (item.get("status") in OPEN_ISSUE_STATUSES and bool(item.get("issue_url"))
+            and not item.get("withheld"))
+
+
+def comparable(draft: dict[str, Any], issue: dict[str, Any]) -> bool:
+    """Whether ``draft`` may be a near-duplicate of ``issue``: an open
+    issue of the same repository and kind, from another producer (their
+    producer keys, feedback.producer_key, both known and different). One
+    producer's two reports are never compared: their subjects (a sign, a
+    door, a region) already tell them apart exactly, and their templated
+    titles look alike."""
+    mine, theirs = str(draft.get("producer") or ""), str(issue.get("producer") or "")
+    return (int(draft["id"]) != int(issue["id"]) and open_issue(issue)
+            and draft.get("repo") == issue.get("repo")
+            and draft.get("kind") == issue.get("kind")
+            and bool(mine) and bool(theirs) and mine != theirs)
 
 
 def feedback_doc(item: dict[str, Any]) -> Doc:
     return Doc(FEEDBACK, str(item["id"]), feedback_text(item),
                float(item.get("last_seen") or item.get("updated_at") or 0.0),
                {"repo": str(item.get("repo") or ""), "status": str(item.get("status") or ""),
-                "subject_family": family(item.get("subject"))})
+                "kind": str(item.get("kind") or "")})
 
 
 def feedback_docs(memory: Any, character: str) -> list[Doc]:
@@ -462,8 +489,9 @@ def situation_docs(memory: Any, character: str, now: float) -> list[Doc]:
 
 
 def current_situation(client: Any, engine: Any = None) -> str:
-    """Her situation now, in the words her fight records use: read from
-    her state on the event loop, no I/O."""
+    """Her situation now, in the words her fight records use: the map, the
+    creatures in view and her task, read from her state on the event loop,
+    no I/O."""
     state = getattr(client, "state", None)
     if state is None:
         return ""
@@ -471,28 +499,19 @@ def current_situation(client: Any, engine: Any = None) -> str:
     path = str(getattr(game_map, "path", "") or "")
     if not path:
         return ""
-    stats = getattr(state, "stats", None) or {}
-    hp, maxhp = stats.get("hp"), stats.get("maxhp")
-    health = (f"HP {round(100 * float(hp) / float(maxhp))}%"
-              if isinstance(hp, (int, float)) and isinstance(maxhp, (int, float)) and maxhp
-              else "")
     try:
         creatures = len(game_map.targets)
     except Exception:
         creatures = 0
-    target = str(getattr(state, "target_name", "") or "")
     task = ""
     if engine is not None:
         try:
             task = str(engine.running_context())
         except Exception:
             task = ""
-    parts = [f"{creatures} creatures in view"]
-    if target:
-        parts.append(f"target {target}")
-    if health:
-        parts.append(health)
-    return (f"Fight on {path}: " + ", ".join(parts) +
+    # Only what changes slowly (map, crowd, task): her health and target
+    # would make every look a new lookup.
+    return (f"Fight on {path}: {creatures} creatures in view" +
             (f"; while {task}" if task else "") + ".")
 
 
@@ -508,11 +527,18 @@ class _Query:
     exclude: frozenset
     future: concurrent.futures.Future
     asked_at: float
+    # After this (clock) its caller has stopped waiting: never sent.
+    deadline: float = float("inf")
 
 
 def _done(future: concurrent.futures.Future, value: Any) -> None:
+    """Resolve ``future``. Its callbacks run here, so never call it while
+    holding the service's lock."""
     if not future.done():
-        future.set_result(value)
+        try:
+            future.set_result(value)
+        except concurrent.futures.InvalidStateError:
+            pass   # cancelled by its caller meanwhile
 
 
 class Embeddings:
@@ -537,7 +563,10 @@ class Embeddings:
         self.transport, self.clock, self.timeout = transport, clock, timeout
         self.batch = max(1, int(batch))
         self.sweep_seconds, self.sweep_budget = sweep_seconds, max(1, int(sweep_budget))
+        # Never held while a future is resolved (``_done`` runs its
+        # callbacks) or while the situation lock is held.
         self._lock = threading.Lock()
+        self._situation_lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -550,6 +579,7 @@ class Embeddings:
         self._asked: collections.OrderedDict[tuple, float] = collections.OrderedDict()
         self._query_cache: collections.OrderedDict[str, array.array] = collections.OrderedDict()
         self._refused: set[str] = set()
+        self._held: set[tuple[int, int]] = set()
         self._screen: tuple[float, Screen | None] = (float("-inf"), None)
         self._situation: dict[str, Any] = {}
         self._situation_pending = False
@@ -613,22 +643,29 @@ class Embeddings:
 
     def submit(self, text: str, kinds: Iterable[str], *, limit: int = 8,
                role: str = "query", min_score: float = 0.0,
-               exclude: Iterable[tuple[str, str]] = ()) -> concurrent.futures.Future:
+               exclude: Iterable[tuple[str, str]] = (),
+               timeout: float | None = None) -> concurrent.futures.Future:
         """Queue one search; its future gets the hits, or None (off, down,
-        a full queue, a refused text or an endpoint error)."""
+        a full queue, a refused text or an endpoint error). After
+        ``timeout`` the query is dropped unsent: its caller stopped
+        waiting."""
         future: concurrent.futures.Future = concurrent.futures.Future()
         wanted = tuple(kind for kind in KINDS if kind in set(kinds))
         if not self.active or not str(text or "").strip() or not wanted or self.down():
             _done(future, None)
             return future
+        now = self.clock()
+        deadline = now + timeout if timeout is not None else float("inf")
+        dropped: list[_Query] = []
         with self._lock:
-            if len(self._queries) >= QUERY_LIMIT:
-                dropped = self._queries.popleft()
+            while len(self._queries) >= QUERY_LIMIT:
+                dropped.append(self._queries.popleft())
                 self.dropped += 1
-                _done(dropped.future, None)
             self._queries.append(_Query(str(text), wanted, max(1, min(int(limit), 50)),
                                         role, float(min_score), frozenset(exclude), future,
-                                        self.clock()))
+                                        now, deadline))
+        for query in dropped:
+            _done(query.future, None)
         self._wake.set()
         return future
 
@@ -636,10 +673,12 @@ class Embeddings:
                            role: str = "query", min_score: float = 0.0,
                            timeout: float = QUERY_TIMEOUT) -> list[dict[str, Any]] | None:
         """``submit``, awaited on the event loop at most ``timeout``."""
-        future = self.submit(text, kinds, limit=limit, role=role, min_score=min_score)
+        future = self.submit(text, kinds, limit=limit, role=role, min_score=min_score,
+                             timeout=timeout)
         try:
             return await asyncio.wait_for(asyncio.wrap_future(future), timeout)
         except (asyncio.TimeoutError, concurrent.futures.CancelledError):
+            future.cancel()
             return None
 
     def search(self, text: str, kinds: Iterable[str], *, limit: int = 8, role: str = "query",
@@ -652,10 +691,11 @@ class Embeddings:
         if not self.active:
             return None
         future = self.submit(text, kinds, limit=limit, role=role, min_score=min_score,
-                             exclude=exclude)
+                             exclude=exclude, timeout=timeout)
         try:
             return future.result(timeout)
         except (concurrent.futures.TimeoutError, concurrent.futures.CancelledError):
+            future.cancel()
             return None
 
     def related(self, text: str, *, limit: int = 3, exclude: Iterable[tuple[str, str]] = (),
@@ -672,19 +712,22 @@ class Embeddings:
 
     def feedback_verdicts(self, items: Iterable[dict[str, Any]], now: float | None = None
                           ) -> dict[int, tuple[str, int | None, float | None]]:
-        """The meaning dedupe's verdict for each draft the screen would
-        queue: ("duplicate", matched id, similarity), ("unique", ...), or
-        ("hold", None, None) while the worker has not judged it (queued
-        here; at most HOLD_SECONDS, then it passes as "timeout"). An
-        endpoint that is down passes everything. {} when off."""
+        """The meaning dedupe's verdict for each draft of hers the screen
+        would queue: ("duplicate", matched id, similarity), ("unique",
+        ...), or ("hold", None, None) while the worker has not judged it
+        (queued here; at most HOLD_SECONDS, then it passes as "timeout").
+        The owner's chat reports get none. An endpoint that is down passes
+        everything. {} when off."""
         if not self.active:
             return {}
         now = self.clock() if now is None else now
         out: dict[int, tuple[str, int | None, float | None]] = {}
         down = self.down(now)
+        dropped: list = []
         with self._lock:
             for item in items:
-                if item.get("status") not in DEDUPE_STATUSES or item.get("withheld"):
+                if (item.get("status") not in DEDUPE_STATUSES or item.get("withheld")
+                        or owner_report(item)):
                     continue
                 item_id = int(item["id"])
                 key = (item_id, hashlib.sha256(feedback_text(item).encode()).hexdigest())
@@ -701,21 +744,35 @@ class Embeddings:
                 if now - first >= HOLD_SECONDS:
                     out[item_id] = ("timeout", None, None)
                     continue
-                self._check_locked(item_id, None)
+                dropped += self._check_locked(item_id, None)
                 out[item_id] = ("hold", None, None)
+        for waiting in dropped:
+            _done(waiting, None)
         self._wake.set()
         return out
 
-    def _check_locked(self, item_id: int, future: concurrent.futures.Future | None) -> None:
+    def forget_verdict(self, item: dict[str, Any], now: float | None = None) -> None:
+        """Judge ``item`` afresh (its match is no longer an open issue): its
+        cached verdict goes, and its wait starts again."""
+        key = (int(item["id"]), hashlib.sha256(feedback_text(item).encode()).hexdigest())
+        with self._lock:
+            self._verdicts.pop(key, None)
+            self._asked[key] = self.clock() if now is None else now
+
+    def _check_locked(self, item_id: int, future: concurrent.futures.Future | None
+                      ) -> list[concurrent.futures.Future]:
+        """Queue a check (the lock held); returns the futures of the checks
+        it dropped, to resolve once the lock is released."""
         futures = self._checks.setdefault(item_id, [])
         if future is not None:
             futures.append(future)
         self._checks.move_to_end(item_id)
+        dropped: list[concurrent.futures.Future] = []
         while len(self._checks) > CHECK_LIMIT:
             _, old = self._checks.popitem(last=False)
             self.dropped += 1
-            for waiting in old:
-                _done(waiting, None)
+            dropped += old
+        return dropped
 
     def check_feedback(self, item_id: int, *, timeout: float = QUERY_TIMEOUT
                        ) -> tuple[str, int | None, float | None] | None:
@@ -727,19 +784,35 @@ class Embeddings:
             return None
         future: concurrent.futures.Future = concurrent.futures.Future()
         with self._lock:
-            self._check_locked(int(item_id), future)
+            dropped = self._check_locked(int(item_id), future)
+        for waiting in dropped:
+            _done(waiting, None)
         self._wake.set()
         try:
             return future.result(timeout)
         except (concurrent.futures.TimeoutError, concurrent.futures.CancelledError):
+            future.cancel()
             return None
 
-    def note_skip(self, item_id: int, matched: int, score: float) -> None:
-        """A draft the screen marked a near-duplicate (for the dashboard)."""
+    def note_hold(self, item_id: int, matched: int, score: float) -> bool:
+        """A draft the screen holds as a near-duplicate (for the
+        dashboard); whether this hold is new."""
+        key = (int(item_id), int(matched))
         with self._lock:
+            if key in self._held:
+                return False
+            self._held.add(key)
+            if len(self._held) > VERDICTS_KEPT:
+                self._held.clear()
             self.duplicates += 1
             self.skips.append({"at": self.clock(), "item": int(item_id),
                                "matched": int(matched), "similarity": round(score, 3)})
+            return True
+
+    def note_release(self, item_id: int) -> None:
+        """A held draft went back to its normal path."""
+        with self._lock:
+            self._held = {key for key in self._held if key[0] != int(item_id)}
 
     def watch_situation(self, text: str) -> dict[str, Any]:
         """The Internals tab's similar past situations for ``text`` (her
@@ -748,7 +821,7 @@ class Embeddings:
         if not self.active:
             return {}
         now = self.clock()
-        with self._lock:
+        with self._situation_lock:
             last = dict(self._situation)
             stale = (last.get("text") != text or
                      now - float(last.get("at") or 0.0) >= SITUATION_REFRESH)
@@ -757,17 +830,20 @@ class Embeddings:
                 self._situation_pending = True
         if ask:
             future = self.submit(text, SITUATION_KINDS, limit=SITUATION_HITS + 1,
-                                 role="document")
+                                 role="document", timeout=QUERY_TIMEOUT)
 
             def settle(done: concurrent.futures.Future) -> None:
+                # Runs wherever the future is resolved: only the situation
+                # lock, never the service's.
                 hits = done.result() if not done.cancelled() else None
-                with self._lock:
+                with self._situation_lock:
                     self._situation_pending = False
                     if hits is not None:
                         self._situation = {"text": text, "at": self.clock(),
                                            "hits": hits[:SITUATION_HITS]}
             future.add_done_callback(settle)
-        return {**last, "pending": self._situation_pending}
+        with self._situation_lock:
+            return {**last, "pending": self._situation_pending}
 
     def status(self) -> dict[str, Any]:
         """The dashboard's readout, in memory only (never the URL or key)."""
@@ -777,8 +853,9 @@ class Embeddings:
                     "dropped": 0, "errors": 0, "duplicates": 0, "last_error": "",
                     "last_error_at": None, "backoff_until": None, "last_sweep_at": None,
                     "counts": {}, "caps": dict(CAPS), "skips": [], "situation": {}}
+        with self._situation_lock:
+            situation = {**self._situation, "pending": self._situation_pending}
         with self._lock:
-            situation = dict(self._situation)
             return {"active": True, "model": self.model, "queue": len(self._queries),
                     "queue_limit": QUERY_LIMIT, "checks": len(self._checks),
                     "offers": len(self._offers), "sent": self.sent,
@@ -792,7 +869,7 @@ class Embeddings:
                     "counts": {kind: dict(value) for kind, value in self.counts.items()},
                     "caps": dict(CAPS), "threshold": DUPLICATE_SIMILARITY,
                     "skips": list(reversed(self.skips)),
-                    "situation": {**situation, "pending": self._situation_pending}}
+                    "situation": situation}
 
     # -- the thread's side --
 
@@ -895,11 +972,24 @@ class Embeddings:
     # queries
 
     def _answer_queries(self) -> bool:
+        now = self.clock()
         with self._lock:
-            queries = [self._queries.popleft() for _ in range(min(len(self._queries),
-                                                                  self.batch))]
-        if not queries:
+            taken = [self._queries.popleft() for _ in range(min(len(self._queries),
+                                                                self.batch))]
+        # A query its caller stopped waiting for (cancelled, or past its
+        # deadline) is never sent.
+        queries = [query for query in taken
+                   if not query.future.done() and now < query.deadline]
+        late = [query for query in taken if query not in queries]
+        if late:
+            with self._lock:
+                self.dropped += len(late)
+            for query in late:
+                _done(query.future, None)
+        if not taken:
             return False
+        if not queries:
+            return True
         try:
             self._answer(queries)
         except (RetryableError, Refused) as error:
@@ -946,7 +1036,23 @@ class Embeddings:
             self.searches += 1
             hits = self._score(memory, character, vector, query.kinds, query.limit,
                                query.min_score, query.exclude)
-            _done(query.future, hits)
+            _done(query.future, self._rescreen(hits, screen))
+
+    @staticmethod
+    def _rescreen(hits: list[dict[str, Any]], screen: Screen) -> list[dict[str, Any]]:
+        """Hits screened again with her current terms (a player seen since
+        a text was stored): a text that no longer screens clean is left
+        out, a name that does not is blanked."""
+        out = []
+        for hit in hits:
+            text = screen.clean(hit["text"], limit=TEXT_CHARS * 2)
+            if text is None:
+                continue
+            meta = dict(hit.get("meta") or {})
+            if meta.get("name"):
+                meta["name"] = screen.name(meta["name"])
+            out.append({**hit, "text": text, "meta": meta})
+        return out
 
     def _score(self, memory: Any, character: str, vector: array.array, kinds: Sequence[str],
                limit: int, min_score: float, exclude: frozenset,
@@ -992,43 +1098,37 @@ class Embeddings:
         return True
 
     def judge(self, item_ids: Sequence[int]) -> dict[int, tuple[str, int | None, float | None]]:
-        """Verdicts for drafts (thread): each compared with the open queued
-        and filed reports of its repository and with the drafts before it
-        in this batch found unique (``comparable``)."""
+        """Verdicts for drafts (thread): each compared only with the open
+        public issues it is ``comparable`` with; never with queued items or
+        other drafts."""
         memory = self.store() if self.store is not None else None
         character = self.character() if memory is not None else ""
         if not character:
             return {}
-        rows = memory.feedback_dedupe_rows(character, limit=CAPS[FEEDBACK], timeout=5.0)
-        by_id = {int(row["id"]): row for row in rows}
-        wanted = [by_id[item_id] for item_id in sorted(set(item_ids)) if item_id in by_id]
-        others = [row for row in rows if row["status"] in DUPLICATE_STATUSES
-                  and not row["withheld"]]
-        vectors = self.index([feedback_doc(row) for row in (*wanted, *others)],
+        wanted = memory.feedback_dedupe_rows(character, ids=item_ids, timeout=5.0)
+        issues = [row for row in memory.feedback_dedupe_rows(
+            character, statuses=OPEN_ISSUE_STATUSES, limit=CAPS[FEEDBACK], timeout=5.0)
+            if open_issue(row)]
+        vectors = self.index([feedback_doc(row) for row in (*wanted, *issues)],
                              budget=None)
         verdicts: dict[int, tuple[str, int | None, float | None]] = {}
-        accepted: list[dict[str, Any]] = []
         for row in wanted:
             item_id = int(row["id"])
             key = (item_id, hashlib.sha256(feedback_text(row).encode()).hexdigest())
             mine = vectors.get(str(item_id))
-            if row["status"] not in DEDUPE_STATUSES or row["withheld"] or mine is None:
-                verdict: tuple = ("unique", None, None)
-            else:
+            verdict: tuple = ("unique", None, None)
+            if row["status"] in DEDUPE_STATUSES and not row["withheld"] and mine is not None:
                 best, matched = 0.0, None
-                for other in (*others, *accepted):
-                    other_id = int(other["id"])
-                    theirs = vectors.get(str(other_id))
-                    if other_id == item_id or theirs is None or not comparable(row, other):
+                for issue in issues:
+                    theirs = vectors.get(str(issue["id"]))
+                    if theirs is None or not comparable(row, issue):
                         continue
                     score = similarity(mine, theirs)
                     if score > best:
-                        best, matched = score, other_id
-                if matched is not None and best >= DUPLICATE_SIMILARITY:
-                    verdict = ("duplicate", matched, round(best, 4))
-                else:
-                    verdict = ("unique", matched, round(best, 4) if matched else None)
-                    accepted.append(row)
+                        best, matched = score, int(issue["id"])
+                if matched is not None:
+                    verdict = ("duplicate" if best >= DUPLICATE_SIMILARITY else "unique",
+                               matched, round(best, 4))
             verdicts[item_id] = verdict
             with self._lock:
                 self._verdicts[key] = verdict
@@ -1087,20 +1187,11 @@ class Embeddings:
                     # A query waits for at most one batch.
                     self._answer_queries()
                 part = to_send[start:start + self.batch]
-                try:
-                    made = self.embed([sent for _, _, sent, _ in part])
-                except Refused as refusal:
-                    # This text, not the endpoint: never sent again this run.
-                    self._refused.update(digest for *_, digest in part)
-                    if len(self._refused) > VERDICTS_KEPT:
-                        self._refused.clear()
-                    self._error(str(refusal), backoff=False)
-                    continue
-                self._ok()
-                for (doc, clean, _, digest), vector in zip(part, made):
-                    seen[digest] = vector
-                    rows.append(self._row(doc, clean, digest, vector))
-                    vectors[doc.ref] = vector
+                for piece, made in self._embed_part(part):
+                    for (doc, clean, _, digest), vector in zip(piece, made):
+                        seen[digest] = vector
+                        rows.append(self._row(doc, clean, digest, vector))
+                        vectors[doc.ref] = vector
         finally:
             # A text two docs share is sent once; what was embedded before
             # an endpoint error is kept.
@@ -1118,27 +1209,66 @@ class Embeddings:
                 vectors.setdefault(row["ref"], unpack(row["vector"]))
         return vectors
 
+    def _embed_part(self, part: list[tuple[Doc, str, str, str]]
+                    ) -> list[tuple[list, list[array.array]]]:
+        """One batch's vectors, as (entries, vectors) pieces. A batch the
+        endpoint refuses is tried again one text at a time, once: only the
+        texts it refuses alone are never sent again this run."""
+        try:
+            made = self.embed([sent for _, _, sent, _ in part])
+        except Refused as refusal:
+            self._error(str(refusal), backoff=False)
+            if len(part) == 1:
+                self._refuse(part)
+                return []
+            out = []
+            for entry in part:
+                try:
+                    out.append(([entry], self.embed([entry[2]])))
+                except Refused:
+                    self._refuse([entry])
+            if out:
+                self._ok()
+            return out
+        self._ok()
+        return [(part, made)]
+
+    def _refuse(self, entries: list[tuple[Doc, str, str, str]]) -> None:
+        # This text, not the endpoint: never sent again this run.
+        self._refused.update(digest for *_, digest in entries)
+        if len(self._refused) > VERDICTS_KEPT:
+            self._refused.clear()
+
     def _row(self, doc: Doc, clean: str, digest: str, vector: array.array) -> dict[str, Any]:
+        meta = dict(doc.meta)
+        if meta.get("name"):
+            # An NPC's or a book's name is screened like its text.
+            meta["name"] = self.screen().name(meta["name"])
         return {"kind": doc.kind, "ref": doc.ref, "model": self.model, "text_hash": digest,
                 "at": doc.at, "dims": len(vector), "vector": pack(vector), "text": clean,
-                "meta": doc.meta}
+                "meta": meta}
 
-    def sources(self, memory: Any, character: str) -> list[list[Doc]]:
-        """Every source, in the order the sweep's budget serves them."""
-        with self._lock:
-            offers, self._offers = list(self._offers), collections.deque(maxlen=OFFER_LIMIT)
-        lists: list[list[Doc]] = [[doc for doc in offers if doc.kind == NPC]]
-        readers: list[Callable[[], list[Doc]]] = [
-            lambda: feedback_docs(memory, character),
-            lambda: guidance_docs(self.guidance()),
-            lambda: chat_docs(memory, character),
-            lambda: fact_docs(memory, character),
-            lambda: situation_docs(memory, character, self.clock()),
-            lambda: lore_docs(memory, character),
+    def sources(self, memory: Any, character: str,
+                offers: list[Doc]) -> list[tuple[str, list[Doc]]]:
+        """Every source as (kind, docs), in the order the sweep's budget
+        serves them; the live NPC offers first. A source that fails is left
+        out (and so never pruned)."""
+        lists: list[tuple[str, list[Doc]]] = [(NPC, [doc for doc in offers
+                                                     if doc.kind == NPC])]
+        readers: list[tuple[str, Callable[[], list[Doc]]]] = [
+            (FEEDBACK, lambda: feedback_docs(memory, character)),
+            (CHAT, lambda: chat_docs(memory, character)),
+            (FACT, lambda: fact_docs(memory, character)),
+            (SITUATION, lambda: situation_docs(memory, character, self.clock())),
+            (LORE, lambda: lore_docs(memory, character)),
         ]
-        for read in readers:
+        store = self.guidance()
+        if store is not None:
+            # No guidance store (the chat off): its rows are left alone.
+            readers.insert(1, (GUIDANCE, lambda: guidance_docs(store)))
+        for kind, read in readers:
             try:
-                lists.append(read())
+                lists.append((kind, read()))
             except sqlite3.Error:
                 raise
             except Exception:
@@ -1158,23 +1288,38 @@ class Embeddings:
             self._error(str(error), backoff=False)
             return 0
         before = self.embedded
-        lists = self.sources(memory, character)
+        with self._lock:
+            offers, self._offers = list(self._offers), collections.deque(maxlen=OFFER_LIMIT)
+        offered = False
         try:
-            for position, docs in enumerate(lists):
+            lists = self.sources(memory, character, offers)
+            for kind, docs in lists:
+                # Rows whose source is gone (a deleted fact, ended
+                # guidance, a reading or fight past its window) go, so
+                # they never evict current ones. NPC text has no source
+                # but the live offers: kept to its cap.
+                if kind != NPC:
+                    memory.prune_embeddings(character, kind,
+                                            [doc.ref for doc in docs[:CAPS[kind]]],
+                                            timeout=5.0)
+            for kind, docs in lists:
                 left = self.sweep_budget - (self.embedded - before)
                 if left <= 0 or self.down():
                     break
-                for kind in sorted({doc.kind for doc in docs}):
-                    # Newest first, never more than the kind keeps: what
-                    # the cap prunes is never sent again.
-                    self.index([doc for doc in docs if doc.kind == kind][:CAPS[kind]],
-                               budget=left)
+                # Newest first, never more than the kind keeps: what the
+                # cap prunes is never sent again.
+                self.index(docs[:CAPS[kind]], budget=left)
+                offered = offered or kind == NPC
         except (RetryableError, Refused) as error:
             self._error(str(error), backoff=isinstance(error, RetryableError))
-            if position == 0:
-                # The live NPC offers are tried again at the next sweep.
+        finally:
+            if not offered and offers:
+                # The live NPC offers are tried again at the next sweep
+                # (an endpoint error, or her memory unavailable).
                 with self._lock:
-                    self._offers.extendleft(reversed(lists[0]))
+                    for doc in reversed(offers):
+                        if len(self._offers) < OFFER_LIMIT:
+                            self._offers.appendleft(doc)
         self.last_sweep_at = self.clock()
         counts = memory.embedding_counts(character, self.model, timeout=5.0)
         with self._lock:

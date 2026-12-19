@@ -133,8 +133,9 @@ RECALL_LIMIT = 6
 RECALL_SIMILARITY = 0.5
 RECALL_CHARS = 2_000
 RECALL_ITEM_CHARS = 400
-RECALL_SECONDS = 8.0
-FEEDBACK_CHECK_SECONDS = 10.0
+RECALL_SECONDS = 3.0
+# How long file_feedback waits to tell the model of a near-duplicate.
+FEEDBACK_CHECK_SECONDS = 5.0
 TITLE_CHARS = 100
 ERROR_LIMIT = 160
 _THINK = re.compile(r"<think>.*?(?:</think>|\Z)", re.S | re.I)
@@ -939,7 +940,8 @@ class SeraChat:
         messages = [{"role": "system", "content": SYSTEM_PROMPT},
                     *self.recall(job, kept), *history,
                     {"role": "user", "content": job.text}]
-        specs = tool_specs(embeddings.service(self.client).active)
+        service = embeddings.service(self.client)
+        specs = tool_specs(service.active and not service.down())
         calls, budget = 0, TURN_TOOL_CHARS
         used: list[str] = []
         made: list[str] = []
@@ -1113,14 +1115,16 @@ class SeraChat:
             result = {"filed": True, **outcome["result"]}
             service = embeddings.service(self.client)
             if service.active and outcome["result"].get("new"):
-                # The meaning dedupe her screen applies: said now, so the
-                # owner hears it (the screen reuses this verdict).
+                # Only said, never applied: the owner's own report is
+                # filed as she asked, and the reply can say it looks like
+                # an open issue.
                 verdict = service.check_feedback(outcome["result"]["feedback"],
                                                  timeout=FEEDBACK_CHECK_SECONDS)
                 if verdict is not None and verdict[0] == "duplicate":
                     result.update(near_duplicate_of=verdict[1], similarity=verdict[2],
-                                  status=f"a near-duplicate of report #{verdict[1]}: her "
-                                         "screen skips it rather than filing it again")
+                                  note=f"this looks like report #{verdict[1]} (similarity "
+                                       f"{verdict[2]:.2f}), an open issue; it is filed "
+                                       "anyway, as the owner asked")
             return result
         return {"applied": True, "id": row["id"], "text": guidance.describe(row)}
 

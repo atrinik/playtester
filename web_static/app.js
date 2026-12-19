@@ -1101,7 +1101,7 @@ function internalsEmbeddings(e, situations) {
   rows.push(internalsRow(e.model, `${e.queue}/${e.queue_limit} queued`, e.backoff_until ? "warn" : "good", `${e.sent} requests · ${e.embedded} texts embedded · ${e.reused} reused · ${e.searches} searches · ${e.checks} reports to judge · ${e.offers} dialogs waiting${e.withheld ? ` · ${e.withheld} withheld by the screen` : ""}${e.dropped ? ` · ${e.dropped} dropped` : ""}${e.backoff_until ? ` · backing off until ${agoText(e.backoff_until)}` : ""}`));
   rows.push(node("small", "muted", `Vectors: ${counts || "none yet"}${e.last_sweep_at ? ` · last sweep ${agoText(e.last_sweep_at)}` : ""}`));
   if (e.errors) rows.push(node("small", "muted", `${e.errors} error${e.errors === 1 ? "" : "s"}, last: ${e.last_error}${e.last_error_at ? ` (${agoText(e.last_error_at)})` : ""}`));
-  for (const s of e.skips || []) rows.push(internalsRow(`Report #${s.item}`, "near-duplicate", "warn", `of #${s.matched} · similarity ${s.similarity} · ${agoText(s.at)}`));
+  for (const s of e.skips || []) rows.push(internalsRow(`Report #${s.item}`, "held", "warn", `near-duplicate of open issue #${s.matched} · similarity ${s.similarity} · ${agoText(s.at)}`));
   rows.push(node("h3", "", "Similar past situations"));
   const hits = (situations && situations.hits) || [];
   for (const h of hits) rows.push(internalsRow((h.meta && h.meta.what) || h.kind, `${Math.round(h.similarity * 100)}%`, "", `${agoText(h.at)} · ${h.text}`));

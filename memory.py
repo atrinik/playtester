@@ -500,6 +500,10 @@ class BotMemory:
             _add_column(db, "feedback_items", "synced_version TEXT")
             _add_column(db, "feedback_items", "issue_body_sha TEXT")
             _add_column(db, "feedback_items", "previous_issue_url TEXT")
+            # The meaning dedupe (embeddings.py): a hash of an item's kind,
+            # repo and claim, which each of her producers fixes, so two
+            # reports of one producer are never compared by meaning.
+            _add_column(db, "feedback_items", "producer TEXT NOT NULL DEFAULT ''")
             _add_column(db, "feedback_items", "fixed_version TEXT")
             # A draft that came back after its issue was fixed: the version it
             # was fixed in, so pattern producers count only newer events as
@@ -2520,6 +2524,19 @@ class BotMemory:
                                 "meta": decoded if isinstance(decoded, dict) else {}})
         return out
 
+    def prune_embeddings(self, character: str, kind: str, keep: Iterable[str], *,
+                         timeout: float = 10.0) -> int:
+        """Delete the ``kind`` rows whose item is no longer among ``keep``
+        (its source is gone: a deleted fact, ended guidance); returns how
+        many went."""
+        refs = json.dumps(sorted({str(ref) for ref in keep}))
+        with self._connect(timeout) as db:
+            return db.execute(
+                """DELETE FROM embeddings
+                   WHERE server = ? AND account = ? AND character = ? AND kind = ?
+                     AND ref NOT IN (SELECT value FROM json_each(?))""",
+                (self.server, self.account, character.casefold(), kind, refs)).rowcount
+
     def embedding_counts(self, character: str, model: str, *,
                          timeout: float = 10.0) -> dict[str, dict[str, int]]:
         """Stored vectors per kind: ``current`` (made with ``model``) and
@@ -2572,15 +2589,28 @@ class BotMemory:
                  max(1, min(int(limit), OBSERVATION_ROW_LIMIT)))).fetchall()
         return [dict(zip(columns, row)) for row in rows]
 
+    def set_feedback_producer(self, character: str, item_id: int, producer: str, *,
+                              timeout: float = FEEDBACK_SAVE_TIMEOUT) -> None:
+        """Record an item's producer key (feedback.producer_key) once."""
+        with self._connect(timeout) as db:
+            db.execute(
+                """UPDATE feedback_items SET producer = ?
+                   WHERE server = ? AND account = ? AND character = ? AND id = ?
+                     AND producer = ''""",
+                (str(producer), self.server, self.account, character.casefold(),
+                 int(item_id)))
+
     def feedback_dedupe_rows(self, character: str, *, ids: Iterable[int] | None = None,
+                             statuses: Iterable[str] | None = None,
                              limit: int = 2000, timeout: float = 10.0
                              ) -> list[dict[str, Any]]:
         """What the meaning dedupe (embeddings.py) compares: each item's id,
-        repo, kind, subject, title, status, issue URL, withheld flag, text
-        version and evidence, most recently seen first; with ``ids``, only
-        those. Never the body."""
-        columns = ("id", "repo", "kind", "subject", "title", "status", "issue_url",
-                   "withheld", "updated_at", "last_seen", "evidence_json")
+        repo, kind, subject, producer key, title, status, issue URL, withheld
+        flag, error, text version and evidence, most recently seen first;
+        with ``ids`` or ``statuses``, only those. Never the body."""
+        columns = ("id", "repo", "kind", "subject", "producer", "title", "status",
+                   "issue_url", "withheld", "error", "updated_at", "last_seen",
+                   "evidence_json")
         query = f"""SELECT {", ".join(columns)} FROM feedback_items
                     WHERE server = ? AND account = ? AND character = ?"""
         params: list[Any] = [self.server, self.account, character.casefold()]
@@ -2590,6 +2620,12 @@ class BotMemory:
                 return []
             query += f" AND id IN ({', '.join('?' * len(wanted))})"
             params += wanted
+        if statuses is not None:
+            states = sorted({str(status) for status in statuses})
+            if not states:
+                return []
+            query += f" AND status IN ({', '.join('?' * len(states))})"
+            params += states
         query += " ORDER BY last_seen DESC, id DESC LIMIT ?"
         params.append(max(1, min(int(limit), 5000)))
         with self._connect(timeout) as db:
