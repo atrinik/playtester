@@ -731,7 +731,13 @@ monologues, quest descriptions. It is **optional and off by default**:
   counted in `no_answer`, not as a discard), with no back-off and no
   error. Prompt version `p2` came with this budget: every reading is read
   once more, so those the old 1,024-token budget cut and skipped as
-  answered under `p1` get a real answer (GPU time is plentiful, owner). A fact is kept only if its kind is `key-name`,
+  answered under `p1` get a real answer (GPU time is plentiful, owner).
+  The backlog is paced: after each backlog reading it answers (one the
+  thread queued from her memory, not a live offer), the next backlog
+  reading waits 5 s (`BACKLOG_PACE_SECONDS`), so the re-read never holds
+  the gateway and model the chat and choices share for hours back to
+  back. Live readings go before backlog ones, at once. The status shows
+  `backlog_queued`, `backlog_pace` and `paced_until`. A fact is kept only if its kind is `key-name`,
   `key-holder`, `weakness`, `immunity` or `quest-part`, its name appears in
   the text and is one she knows (the names `facts.parse` matches,
   `AuthoredContent.names`), it is not a generic name (`key`, `special key`,

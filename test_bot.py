@@ -61386,6 +61386,41 @@ class InterpreterTests(unittest.TestCase):
             interp.answer_text(json.dumps({"choices": [{"finish_reason": "length",
                 "message": {"content": "Hmm.</think>{\"facts\": ["}}]}).encode())
 
+    def test_the_backlog_is_paced_and_live_readings_go_first(self):
+        from .interpreter import BACKLOG_PACE_SECONDS
+        backlog = [self.reading(f"Trolls live in the hills, verse {index}.")
+                   for index in range(3)]
+        interpreter = self.interpreter()
+        # The empty queue fills from her memory: one backlog reading, then
+        # the pace.
+        self.assertEqual(interpreter.step(), BACKLOG_PACE_SECONDS)
+        self.assertEqual(len(self.calls), 1)
+        status = interpreter.status()
+        self.assertEqual((status["backlog_queued"], status["backlog_pace"],
+                          status["paced_until"]),
+                         (2, BACKLOG_PACE_SECONDS, self.now + BACKLOG_PACE_SECONDS))
+        # Within the pace nothing more of the backlog is sent.
+        self.now += 2.0
+        self.assertEqual(interpreter.step(), BACKLOG_PACE_SECONDS - 2.0)
+        self.assertEqual(len(self.calls), 1)
+        # A live reading goes at once, before the backlog, and sets no pace.
+        live = self.reading("The kobold king carries the brass key, the bard says.")
+        interpreter.offer("Sera", live)
+        self.assertEqual(interpreter.step(), 0.0)
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("kobold king", self.calls[-1][2]["messages"][1]["content"])
+        self.assertEqual(interpreter.step(), BACKLOG_PACE_SECONDS - 2.0)
+        # A backlog reading offered live is no longer paced.
+        interpreter.offer("Sera", backlog[2])
+        self.assertEqual((interpreter.step(), len(self.calls)), (0.0, 3))
+        self.assertEqual(interpreter.status()["backlog_queued"], 1)
+        # Once the pace is over, the next backlog reading goes.
+        self.now += 3.0
+        self.assertEqual(interpreter.step(), BACKLOG_PACE_SECONDS)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(interpreter.status()["backlog_queued"], 0)
+        self.assertEqual(len({call[2]["messages"][1]["content"] for call in self.calls}), 4)
+
     def test_a_truncated_answer_and_a_public_endpoint(self):
         from . import interpreter as interp
         with self.assertRaises(interp.TruncatedAnswer):

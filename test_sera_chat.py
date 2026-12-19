@@ -221,6 +221,21 @@ class ProposalTests(unittest.TestCase):
         self.assertEqual(message({"content": "Write <think>x</think> then go.",
                                   "reasoning": "hmm"}),
                          ("Write <think>x</think> then go.", "hmm"))
+        # A leftover with a field present: a leading block, or a single
+        # orphan </think> that ends its line, with the text before it.
+        self.assertEqual(message({"content": "Okay so the user</think>\n\nAnswer",
+                                  "reasoning_content": "hmm"}),
+                         ("Answer", "hmm\n\nOkay so the user"))
+        self.assertEqual(message({"content": "Okay so the user</think>",
+                                  "reasoning_content": "hmm"}),
+                         ("", "hmm\n\nOkay so the user"))
+        self.assertEqual(message({"content": "  <think>left</think>\nAnswer, <think>",
+                                  "reasoning_content": "hmm"}),
+                         ("Answer, <think>", "hmm\n\nleft"))
+        # Two closes, or one inside a line: the answer's own text.
+        self.assertEqual(message({"content": "a</think>\nb</think>\nc",
+                                  "reasoning": "hmm"}),
+                         ("a</think>\nb</think>\nc", "hmm"))
         # Without one, the orphan rule applies.
         self.assertEqual(message({"content": "Use the </think> tag to close."}),
                          ("tag to close.", "Use the"))
@@ -576,6 +591,17 @@ class ChatRouteTests(SeraFixture):
         # Echoed with arguments that parse; the model reads the error.
         self.assertEqual(second[-2]["tool_calls"][0]["function"]["arguments"], "{}")
         self.assertEqual(json.loads(second[-1]["content"]), {"error": sera_chat.BAD_ARGUMENTS})
+        # Fallback ids never repeat across rounds.
+        no_id = {"type": "function", "function": {"name": "get_state", "arguments": "{}"}}
+        await self.say("Look twice.", reply(tool_calls=[no_id]), reply(tool_calls=[no_id]),
+                       completion("Town."))
+        ids = [message["tool_call_id"] for message in self.gateway.requests[-1]["messages"]
+               if message["role"] == "tool"]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(len(set(ids)), 2)
+        # A report with no number is named without one.
+        job = sera_chat._Job("Sera", "s", 1, "x", reports=[None])
+        self.assertEqual(sera_chat.done_note(job, {}), ", but she queued feedback")
         # A call that is not even an object is echoed safely too.
         self.assertEqual(sera_chat.echo_call("junk", 3)[0],
                          {"id": "call3", "type": "function",
@@ -589,13 +615,27 @@ class ChatRouteTests(SeraFixture):
             await self.say("Second message.")
             self.assertEqual(memory.sera_session("Sera", self.session)["summary"],
                              "SUMMARY ONE")
+            through = memory.sera_session("Sera", self.session)["summary_through"]
             # Cut, with no tags (leaked reasoning or a partial summary).
             self.gateway.answers.extend([
                 reply("length", content="Okay, let's see. The owner asked"),
                 completion("Ok again.")])
             await self.say("Third message.")
-        self.assertEqual(memory.sera_session("Sera", self.session)["summary"], "SUMMARY ONE")
+        info = memory.sera_session("Sera", self.session)
+        self.assertEqual(info["summary"], "SUMMARY ONE")
         self.assertNotIn("let's see", json.dumps(self.gateway.requests[-1]["messages"]))
+        # Its turns were not marked summarised: the next summary covers them.
+        self.assertEqual(info["summary_through"], through)
+        with patch.object(sera_chat, "HISTORY_CHARS", 10):
+            self.gateway.answers.extend([completion("SUMMARY TWO"), completion("Ok.")])
+            await self.say("Fourth message.")
+        summary_input = self.gateway.requests[-2]["messages"][-1]["content"]
+        self.assertIn("SUMMARY ONE", summary_input)
+        self.assertIn("Second message.", summary_input)
+        self.assertIn("Third message.", summary_input)
+        info = memory.sera_session("Sera", self.session)
+        self.assertEqual(info["summary"], "SUMMARY TWO")
+        self.assertGreater(info["summary_through"], through)
 
     async def test_any_failure_is_recorded(self):
         with patch.object(self.chat, "turn", side_effect=KeyError("boom")):

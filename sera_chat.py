@@ -220,7 +220,8 @@ def done_note(job: Any, data: dict[str, Any]) -> str:
     error never reads as if nothing happened: ``""`` when nothing."""
     done = []
     if job.reports:
-        done.append("queued feedback " + ", ".join(f"#{item}" for item in job.reports))
+        numbers = [f"#{item}" for item in job.reports if item is not None]
+        done.append("queued feedback" + (f" {', '.join(numbers)}" if numbers else ""))
     proposed = len(data.get("proposals") or [])
     if proposed:
         done.append(f"proposed {proposed} card{'s' if proposed != 1 else ''} above")
@@ -862,9 +863,13 @@ class SeraChat:
         kept.reverse()
         older = turns[:len(turns) - len(kept)]
         if older:
-            summary = self.summarise(summary, older)
-            memory.set_sera_summary(character, session, summary, older[-1]["id"],
-                                    timeout=5.0)
+            made = self.summarise(summary, older)
+            if made is not None:
+                summary = made
+                memory.set_sera_summary(character, session, summary, older[-1]["id"],
+                                        timeout=5.0)
+            # A failed or cut summary keeps summary_through: those turns stay
+            # unsummarised and are tried again next time.
         messages = []
         if summary:
             # A note in the conversation, never a system instruction: the
@@ -885,7 +890,9 @@ class SeraChat:
             return {"role": "assistant", "content": turn["text"]}
         return {"role": "user", "content": f"[dashboard] {turn['text']}"}
 
-    def summarise(self, summary: str, turns: list[dict[str, Any]]) -> str:
+    def summarise(self, summary: str, turns: list[dict[str, Any]]) -> str | None:
+        """The new summary of ``summary`` and ``turns``; None when it failed
+        or was cut (the caller keeps the old one and its turns)."""
         lines = [f"{turn['role']}: {turn['text']}" for turn in turns]
         text = ("Earlier summary:\n" + summary + "\n\n" if summary else "") + \
             "\n".join(lines)
@@ -903,8 +910,9 @@ class SeraChat:
             if not made:
                 raise Refused("no summary in the answer")
         except Refused as error:
-            log.info("chat: summary failed (%s); older turns dropped", error)
-            made = summary
+            log.info("chat: summary failed (%s); its turns are tried again next time",
+                     error)
+            return None
         return made[:SUMMARY_CHARS]
 
     # -- the gateway --
@@ -1003,7 +1011,9 @@ class SeraChat:
                 if cut:
                     data["out_of_room"] = True
                 return answer, data
-            requested = [echo_call(call, index) for index, call in enumerate(requested)]
+            # Fallback ids count every call of the turn, so they never repeat.
+            requested = [echo_call(call, calls + index)
+                         for index, call in enumerate(requested)]
             # Echoed with arguments that parse: a gateway refuses a history
             # whose tool call it cannot read, which would end the turn.
             messages.append({"role": "assistant", "content": answer,

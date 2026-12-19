@@ -63,8 +63,9 @@ guidance.
   what it wrote behind the toggle. An answer that is reasoning only is
   the error "the model gave no answer", never an empty bubble. Either
   error says what the turn already did ("..., but she queued feedback #N
-  and proposed 2 cards above"). A summary cut at its budget is never
-  stored: the previous one stays.
+  and proposed 2 cards above"). A summary that fails or is cut at its
+  budget is never stored: the previous one stays, and the turns it
+  would have covered stay unsummarised and are tried again next time.
 - With a `reasoning_content` or `reasoning` field, `content` is the
   answer whole: a literal `<think>` or `</think>` in it stays.
 - A tool call whose arguments do not parse (cut at the budget) goes back

@@ -183,8 +183,10 @@ def split_message(message: Any) -> tuple[str, str]:
     ``content`` can be the answer: a server's separate ``reasoning_content``
     or ``reasoning`` field is reasoning, even when ``content`` is empty.
     With such a field the server has split the reasoning out itself, so
-    ``content`` is the answer whole: a literal ``<think>`` or ``</think>``
-    in it is the answer's own text. Without one, ``split_think`` takes
+    only a leftover is taken from ``content``: a leading ``<think>`` block,
+    or a single ``</think>`` (no ``<think>``) that ends its line, with the
+    text before it. Any other literal tag is the answer's own text ("Use
+    the </think> tag to close."). Without a field, ``split_think`` takes
     leaked reasoning out of ``content``."""
     if not isinstance(message, dict):
         return "", ""
@@ -193,8 +195,23 @@ def split_message(message: Any) -> tuple[str, str]:
     split = [str(message[name]).strip() for name in REASONING_FIELDS
              if isinstance(message.get(name), str) and message[name].strip()]
     if split:
-        return text.strip(), "\n\n".join(split)
+        answer, leftover = _leftover_think(text)
+        return answer, "\n\n".join([*split, *([leftover] if leftover else [])])
     return split_think(text)
+
+
+def _leftover_think(text: str) -> tuple[str, str]:
+    """``(answer, reasoning)`` of content whose reasoning a server already
+    split out (split_message): only a leading block or a line-ending
+    orphan ``</think>`` is reasoning."""
+    lead = re.match(r"\s*<think>(.*?)</think>", text, re.S | re.I)
+    if lead is not None:
+        return text[lead.end():].strip(), lead.group(1).strip()
+    closes = list(_THINK_CLOSE.finditer(text))
+    if (len(closes) == 1 and _THINK_OPEN.search(text) is None
+            and re.match(r"[ \t]*(?:\n|\Z)", text[closes[0].end():])):
+        return text[closes[0].end():].strip(), text[:closes[0].start()].strip()
+    return text.strip(), ""
 
 
 def answer_text(body: bytes) -> str:
