@@ -24,7 +24,10 @@ the owner configures (``POST {base}/v1/chat/completions``):
   back off exponentially up to ``BACKOFF_MAX`` and leave the reading
   unanswered. Another 4xx, or an answer cut at the token limit, is a
   refusal of that reading: it backs off too, and once some reading was
-  answered through the endpoint, a third refusal skips the reading. Every database call goes through her ``BotMemory``,
+  answered through the endpoint, a third refusal skips the reading. An
+  answer that is reasoning only, cut at the token limit
+  (``local_model.NoAnswer``), answers the reading with nothing
+  (``NO_ANSWER``): no back-off, no error. Every database call goes through her ``BotMemory``,
   one connection per call.
 - **Output.** Strict JSON (``response_format`` with a JSON schema, then
   validation here). A fact is kept only if its kind is one of
@@ -78,7 +81,10 @@ REQUEST_TIMEOUT = 120.0
 # The model's context is 16k tokens: about 12k characters of text fit with
 # the prompt and the answer.
 INPUT_CHARACTERS = 12_000
-MAX_TOKENS = 1024
+# The answer (at most FACTS_PER_READING claims, about 1k tokens) and
+# qwen3's reasoning before it (some 300 to 1,500 tokens: the gateway
+# cannot turn it off), within the 16k context and REQUEST_TIMEOUT.
+MAX_TOKENS = 2560
 FACTS_PER_READING = 10
 BACKOFF_START = 15.0
 BACKOFF_MAX = 600.0
@@ -205,8 +211,9 @@ def build_request(model: str, observation: dict[str, Any]) -> dict[str, Any]:
         "temperature": 0,
         "max_tokens": MAX_TOKENS,
         "stream": False,
-        # Qwen3 thinks by default; a clean JSON answer is wanted.
-        "think": False,
+        # No "think" field: through the gateway "think": false only moves
+        # qwen3's reasoning into the content (local_model); without it the
+        # reasoning comes apart, in reasoning_content.
         "response_format": {"type": "json_schema", "json_schema": {
             "name": "facts", "strict": True, "schema": RESPONSE_SCHEMA}},
     }
@@ -311,6 +318,9 @@ def _spelling(plain: str, text: str, start: int, found: str, known: str) -> str:
     "her names not loaded", "reading has no subject",
     # Not validation: a reading refused too often, skipped as answered.
     "reading skipped after refusals")
+# Not a discard and not an error: the model reasoned until the token
+# limit and gave no answer, so the reading is answered with nothing.
+NO_ANSWER = "no answer: reasoning took the token budget"
 
 
 def _fact(item: Any, text: str, plain: str, subject: str,
@@ -528,7 +538,8 @@ class LocalInterpreter:
         created = sum(1 for _, made in stored if made)
         self.produced += created
         self.discarded += discarded
-        self._remember(observation, found, discarded, created, parsed)
+        self._remember(observation, found, discarded, created, parsed,
+                       no_answer=NO_ANSWER in reasons)
         # Counted once the reading is stored: a store failure re-sends it.
         rejected = bool(parsed and discarded and not found)
         with self._lock:   # status() reads them from the dashboard's thread
@@ -544,15 +555,18 @@ class LocalInterpreter:
         return 0.0
 
     def _remember(self, observation: dict[str, Any], found: list[fact_parsers.Fact],
-                  discarded: int, created: int, parsed: bool) -> None:
+                  discarded: int, created: int, parsed: bool, *,
+                  no_answer: bool = False) -> None:
         """One answered reading for the dashboard: its source, the facts
         kept (at most RECENT_FACTS, as kind and name), how many were new
         and how many discarded, and the outcome: kept, rejected (no fact
-        validated), skipped (refused too often) or none (an empty answer).
+        validated), skipped (refused too often), no-answer (reasoning took the
+        token budget) or none (an empty answer).
         Authored readings only; never the text. Counts nothing."""
         name = normalize(MARKUP.sub("", str(observation.get("source_name") or "")))
         outcome = ("kept" if found else "skipped" if not parsed
-                   else "rejected" if discarded else "none")
+                   else "rejected" if discarded else "no-answer" if no_answer
+                   else "none")
         entry = {"at": self.clock(), "id": int(observation.get("id") or 0),
                  "source": str(observation.get("source_kind") or ""),
                  "name": name[:RECENT_NAME_CHARACTERS], "outcome": outcome,
@@ -581,6 +595,11 @@ class LocalInterpreter:
                                       self.timeout, label="interpreter")
         except Refused as refusal:
             return self._refused(character, observation, str(refusal))
+        except local_model.NoAnswer:
+            # The endpoint answered, with reasoning only: the reading is
+            # answered with nothing, no back-off and no error.
+            log.info("interpreter: %s", NO_ANSWER)
+            return [], 0, True, collections.Counter({NO_ANSWER: 1})
         reasons: collections.Counter[str] = collections.Counter()
         found, discarded = validate(answer, observation, self.names(), self.tag, reasons)
         return found, discarded, True, reasons

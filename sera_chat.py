@@ -88,7 +88,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs
 
-from . import controls, feedback, guidance
+from . import controls, feedback, guidance, local_model
 from .feedback_producers import public_map, state_parts, versions
 from .farm_analyzer import OBJECTIVES
 from .interpreter import (InterpreterConfigError, Transport, endpoint_url, public_host,
@@ -101,8 +101,13 @@ MAX_TOOL_CALLS = 6
 REQUEST_TIMEOUT = 90.0
 TURN_SECONDS = 240.0
 TOOL_TIMEOUT = 30.0
-MAX_TOKENS = 1024
-SUMMARY_TOKENS = 400
+# qwen3 reasons before every answer or tool call (some 300 to 1,500
+# tokens; the gateway cannot turn it off), so each budget leaves room for
+# that. A request cut at its budget with no answer and no tool call is
+# asked once more with RETRY_TOKENS and BRIEF_NUDGE.
+MAX_TOKENS = 2048
+RETRY_TOKENS = 3072
+SUMMARY_TOKENS = 1536
 TEMPERATURE = 0.3
 # The model's context is 16k tokens: about 5k go to the tool specs, so the
 # history, the summary and one turn's tool results share the rest.
@@ -124,7 +129,12 @@ FEEDBACK_MIN_WORDS = 3
 DATA_CHARS = 8_000
 TITLE_CHARS = 100
 ERROR_LIMIT = 160
-_THINK = re.compile(r"<think>.*?(?:</think>|\Z)", re.S | re.I)
+# The model's reasoning kept with a Sera turn, for the tab's Thinking toggle.
+REASONING_CHARS = 4_000
+NO_ANSWER = "the model gave no answer"
+OUT_OF_ROOM = "she ran out of room thinking; try a narrower question"
+BRIEF_NUDGE = ("Your last attempt ran out of room while thinking. Think briefly, then "
+               "answer in a few plain sentences or call one tool.")
 # The persona's own name is never redacted, even when it is the character's.
 PERSONA = "Sera"
 
@@ -175,9 +185,27 @@ class Refused(Exception):
 
 
 def strip_think(text: Any) -> str:
-    """The answer without qwen3's ``<think>`` blocks (an unclosed one, cut
-    at the token limit, is dropped to the end)."""
-    return _THINK.sub("", str(text or "")).strip()
+    """The answer without qwen3's reasoning (local_model.split_think: a
+    paired or unclosed ``<think>`` block, or reasoning that only a
+    ``</think>`` ends)."""
+    return local_model.split_think(text)[0]
+
+
+def _fit_reasoning(data: dict[str, Any]) -> dict[str, Any]:
+    """``data`` with its (screened) ``reasoning`` cut to REASONING_CHARS,
+    and shorter still if the whole would not fit DATA_CHARS, so the
+    reasoning never costs the turn its tools and proposals."""
+    reasoning = data.pop("reasoning", None)
+    if not isinstance(reasoning, str) or not reasoning:
+        return data
+    limit = REASONING_CHARS
+    while limit >= 100:
+        cut = reasoning if len(reasoning) <= limit else reasoning[:limit].rstrip() + "\u2026"
+        fitted = {**data, "reasoning": cut}
+        if len(json.dumps(fitted, ensure_ascii=False, default=str)) <= DATA_CHARS:
+            return fitted
+        limit //= 2
+    return data
 
 
 def may_confirm(headers: dict[str, str] | None) -> bool:
@@ -731,7 +759,9 @@ class SeraChat:
     def record(self, character: str, session: str, role: str, text: str,
                data: dict[str, Any] | None = None) -> int:
         screen = self.screen()
-        clean, _ = controls.fit(screen.value(data or {}), DATA_CHARS)
+        # The reasoning is screened like the text, and only then cut, so a
+        # cut never leaves part of a private name.
+        clean, _ = controls.fit(_fit_reasoning(screen.value(data or {})), DATA_CHARS)
         return self.memory().append_sera_turn(character, session, role,
                                               screen.text(text), clean,
                                               at=self.clock(), timeout=5.0)
@@ -740,7 +770,15 @@ class SeraChat:
         """One owner message: the model's answer, its proposals and guidance."""
         try:
             text, data = self.turn(job)
-            self.record(job.character, job.session, "sera", text or "(no answer)", data)
+            if not text:
+                # Only reasoning (or nothing): an error turn, never an
+                # empty bubble. Its reasoning stays behind the toggle.
+                why = OUT_OF_ROOM if data.pop("out_of_room", False) else NO_ANSWER
+                self._error(why)
+                self.record(job.character, job.session, "error",
+                            f"Sera could not answer: {why}", data)
+                return
+            self.record(job.character, job.session, "sera", text, data)
             self.answered += 1
         except Exception as error:   # every failure is an error turn
             known = isinstance(error, (Refused, controls.ToolError, sqlite3.Error,
@@ -812,10 +850,14 @@ class SeraChat:
         text = ("Earlier summary:\n" + summary + "\n\n" if summary else "") + \
             "\n".join(lines)
         try:
-            reply = self.complete([{"role": "system", "content": SUMMARY_PROMPT},
-                                   {"role": "user", "content": text[-SUMMARY_INPUT_CHARS:]}],
-                                  tools=None, max_tokens=SUMMARY_TOKENS)
-            made = strip_think(reply.get("content"))
+            reply, _ = self.complete(
+                [{"role": "system", "content": SUMMARY_PROMPT},
+                 {"role": "user", "content": text[-SUMMARY_INPUT_CHARS:]}],
+                tools=None, max_tokens=SUMMARY_TOKENS)
+            # The answer only: the reasoning is never part of a summary.
+            made = local_model.split_message(reply)[0]
+            if not made:
+                raise Refused("no summary in the answer")
         except Refused as error:
             log.info("chat: summary failed (%s); older turns dropped", error)
             made = summary
@@ -825,8 +867,9 @@ class SeraChat:
 
     def complete(self, messages: list[dict[str, Any]], *, tools: list | None,
                  max_tokens: int = MAX_TOKENS, deadline: float | None = None
-                 ) -> dict[str, Any]:
-        """One chat completion; its message. Refused for any failure."""
+                 ) -> tuple[dict[str, Any], str]:
+        """One chat completion; its message and finish_reason. Refused for
+        any failure."""
         timeout = self.timeout
         if deadline is not None:
             timeout = min(timeout, deadline - time.monotonic())
@@ -834,7 +877,9 @@ class SeraChat:
                 raise Refused("the turn ran out of time")
         body: dict[str, Any] = {"model": self.model, "messages": messages,
                                 "temperature": TEMPERATURE, "max_tokens": max_tokens,
-                                "stream": False, "think": False}
+                                "stream": False}
+        # No "think" field: through the gateway "think": false only moves
+        # qwen3's reasoning into the content (local_model).
         if tools:
             body.update(tools=tools, tool_choice="auto")
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -856,12 +901,13 @@ class SeraChat:
             raise Refused(f"the model answered HTTP {status}")
         try:
             reply = json.loads(raw.decode("utf-8"))
-            message = reply["choices"][0]["message"]
+            choice = reply["choices"][0]
+            message = choice["message"]
             if not isinstance(message, dict):
                 raise TypeError
         except (ValueError, KeyError, IndexError, TypeError, UnicodeDecodeError):
             raise Refused("the model's answer was not a chat completion") from None
-        return message
+        return message, str(choice.get("finish_reason") or "")
 
     # -- one turn --
 
@@ -874,15 +920,46 @@ class SeraChat:
         calls, budget = 0, TURN_TOOL_CHARS
         used: list[str] = []
         made: list[str] = []
+        # The model's reasoning, for the tab only: never sent back to it,
+        # summarised, or used as guidance or feedback text.
+        thought: list[str] = []
+        retried = False
         while True:
             last = calls >= MAX_TOOL_CALLS
-            message = self.complete(messages, tools=None if last else specs,
-                                    deadline=deadline)
+            # After a cut, the rest of the turn has more room and a nudge
+            # at the end of the system prompt (one system message, first).
+            sent = messages if not retried else [
+                {"role": "system", "content": f"{SYSTEM_PROMPT}\n\n{BRIEF_NUDGE}"},
+                *messages[1:]]
+            message, finish = self.complete(
+                sent, tools=None if last else specs, deadline=deadline,
+                max_tokens=RETRY_TOKENS if retried else MAX_TOKENS)
+            answer, reasoning = local_model.split_message(message)
+            if reasoning:
+                thought.append(reasoning)
             requested = [] if last else list(message.get("tool_calls") or [])
+            # Cut at the budget with no tool call: reasoning took it (a few
+            # plain sentences never fill it), even when it leaked untagged.
+            cut = finish == "length" and not requested
+            if cut:
+                # Whatever it wrote is partial reasoning, shown only behind
+                # the toggle.
+                if answer:
+                    thought.append(answer)
+                answer = ""
+                if not retried:
+                    # Once more, with more room and a nudge to be brief.
+                    # The cut message is not kept.
+                    retried = True
+                    continue
             if not requested:
-                return strip_think(message.get("content")), {
-                    "tools": used, "proposals": made}
-            messages.append({"role": "assistant", "content": message.get("content") or "",
+                data: dict[str, Any] = {"tools": used, "proposals": made}
+                if thought:
+                    data["reasoning"] = "\n\n".join(thought)
+                if cut:
+                    data["out_of_room"] = True
+                return answer, data
+            messages.append({"role": "assistant", "content": answer,
                              "tool_calls": requested})
             for call in requested:
                 function = call.get("function") or {}

@@ -37241,8 +37241,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=48", page)
-        self.assertIn(b"/style.css?v=21", page)
+        self.assertIn(b"/app.js?v=49", page)
+        self.assertIn(b"/style.css?v=22", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -60857,11 +60857,15 @@ class InterpreterTests(unittest.TestCase):
         # Hypotheses are not facts to anything but the dashboard.
         self.assertEqual(self.store.facts("Sera"), [])
         self.assertEqual(len(self.store.facts("Sera", include_hypotheses=True)), 2)
-        # The request: one model, no thinking, strict JSON, bounded text.
+        # The request: one model, strict JSON, bounded text, no "think"
+        # field (it only moves the reasoning into the content), and room
+        # for the reasoning before the answer.
         url, headers, body, timeout = self.calls[0]
         self.assertEqual(url, "http://127.0.0.1:9/v1/chat/completions")
-        self.assertEqual((body["model"], body["think"], body["stream"], timeout),
-                         ("medium", False, False, 120.0))
+        self.assertEqual((body["model"], body["stream"], timeout),
+                         ("medium", False, 120.0))
+        self.assertNotIn("think", body)
+        self.assertGreaterEqual(body["max_tokens"], 2048)
         self.assertEqual(body["response_format"]["type"], "json_schema")
         self.assertTrue(body["response_format"]["json_schema"]["strict"])
         # Tried once per model and prompt version: never sent again.
@@ -61323,6 +61327,52 @@ class InterpreterTests(unittest.TestCase):
             "Sera", interpreter.tag, ("book",)))
         self.assertEqual(self.store.hypotheses("Sera"), [])
         self.assertFalse(interpreter._endpoint_ok)
+
+    def test_reasoning_is_never_the_answer_and_a_budget_spent_thinking_is_no_answer(self):
+        from . import interpreter as interp
+        facts = [{"kind": "key-name", "name": "Brass Key", "attack": "",
+                  "quote": "The kobold king carries the brass key around his neck",
+                  "confidence": 0.9}]
+        good = json.dumps({"facts": facts})
+        # The live shape: reasoning, a bare </think>, then the JSON.
+        orphan = json.dumps({"choices": [{"message": {"role": "assistant", "content":
+            "Okay, let's see. The text names a {key}.\n</think>\n\n" + good}}]}).encode()
+        # Reasoning in its own field: never the answer.
+        split = json.dumps({"choices": [{"message": {
+            "role": "assistant", "content": good,
+            "reasoning_content": "The user wants facts. {\"facts\": []}"}}]}).encode()
+        for reply in (orphan, split):
+            self.assertEqual(json.loads(interp.answer_text(reply)), {"facts": facts})
+        first = self.reading()
+        self.replies.append((200, orphan))
+        interpreter = self.interpreter()
+        interpreter.offer("Sera", first)
+        interpreter.step()
+        self.assertEqual({f["value"] for f in self.store.hypotheses("Sera")}, {"brass key"})
+        # Reasoning took the whole budget (none left in the content, or
+        # untagged reasoning there): no answer. The reading is answered with
+        # nothing, with no back-off and no error.
+        for index, message in enumerate((
+                {"content": "", "reasoning_content": "Let me think about the troll"},
+                {"content": "Okay, let's see. The user asked about the troll and"})):
+            reading = self.reading(f"Trolls live in the hills, verse {index}.")
+            self.replies.append((200, json.dumps({"choices": [{
+                "finish_reason": "length",
+                "message": {"role": "assistant", **message}}]}).encode()))
+            interpreter.offer("Sera", reading)
+            self.assertEqual(interpreter.step(), 0.0)
+            self.assertNotIn(reading, self.store.interpretation_candidates(
+                "Sera", interpreter.tag, ("book",)))
+        status = interpreter.status()
+        self.assertEqual((status["errors"], status["backoff_until"]), (0, None))
+        self.assertEqual(status["discard_reasons"], {interp.NO_ANSWER: 2})
+        self.assertEqual([entry["outcome"] for entry in status["recent"][:2]],
+                         ["no-answer", "no-answer"])
+        self.assertEqual(status["rejected"], 0)
+        # A JSON answer cut at the limit is still a refusal.
+        with self.assertRaises(interp.TruncatedAnswer):
+            interp.answer_text(json.dumps({"choices": [{"finish_reason": "length",
+                "message": {"content": "Hmm.</think>{\"facts\": ["}}]}).encode())
 
     def test_a_truncated_answer_and_a_public_endpoint(self):
         from . import interpreter as interp

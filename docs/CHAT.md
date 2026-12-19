@@ -44,8 +44,24 @@ guidance.
   turns are summarised by the model into the session's summary, which the
   next turns read as a dashboard note in the conversation (never as a
   system message: the turns it was made from quoted game text).
-- qwen3's `<think>` blocks are stripped from every answer, an unclosed
-  one included; requests ask for `think: false`.
+- **Reasoning** (`local_model.split_message`) never reaches the answer:
+  a `reasoning_content` or `reasoning` field, a paired or unclosed
+  `<think>` block, and text that only a bare `</think>` ends (the live
+  v1.177.0 leak: qwen3 asked for `think: false` skipped the opening tag).
+  Requests send no `think` field: through the gateway `"think": false`
+  only moved the reasoning into the content. The reasoning of a turn's
+  requests is kept with its Sera turn (`data.reasoning`), screened like
+  the text and cut to 4,000 characters, and shown above the answer as a
+  collapsed **Thinking** toggle. It is never sent back to the model (not
+  in the turn's own tool rounds, the history or the summary) and never
+  used as guidance or feedback text.
+- **Budgets.** 2,048 tokens a request and 1,536 for a summary, room for
+  some 300 to 1,500 tokens of reasoning. A request cut at its budget
+  with no tool call is asked once more with 3,072 tokens and a nudge to
+  be brief at the end of the system prompt; cut again, the turn is an
+  error, "she ran out of room thinking; try a narrower question", with
+  what it wrote behind the toggle. An answer that is reasoning only is
+  the error "the model gave no answer", never an empty bubble.
 - An owner message is the only thing that starts a turn.
 
 ## What the model can do

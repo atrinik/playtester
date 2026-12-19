@@ -714,11 +714,20 @@ monologues, quest descriptions. It is **optional and off by default**:
   schema only backs off and never burns her backlog. A skip clears that
   state again, so each skip needs a fresh real answer first. Refusals count per
   character and reading. The back-off resets only on a real answer.
-- **Output.** The request sends `"think": false` (Qwen3 thinks by
-  default), `temperature` 0 and `response_format` with a strict JSON
-  schema: `{"facts": [{"kind", "name", "attack", "quote", "confidence"}]}`.
-  The answer is validated anyway (a `<think>` block or a code fence is
-  stripped first). A fact is kept only if its kind is `key-name`,
+- **Output.** The request sends `temperature` 0, `max_tokens` 2,560 (the
+  answer plus room for qwen3's reasoning) and `response_format` with a
+  strict JSON schema:
+  `{"facts": [{"kind", "name", "attack", "quote", "confidence"}]}`. It
+  sends no `think` field: through the owner's gateway `"think": false`
+  does not stop qwen3 reasoning, it only moves the reasoning into the
+  content with a bare `</think>`; without it the reasoning comes in
+  `reasoning_content`. The answer is validated anyway: reasoning
+  (`local_model.split_message`: a `reasoning_content` or `reasoning`
+  field, a paired or unclosed `<think>` block, or text that only a
+  `</think>` ends) and a code fence are stripped first. An answer cut at
+  the token limit with no JSON in it (reasoning took the budget) is no
+  answer: the reading is answered with nothing (`no-answer` on the
+  dashboard), with no back-off and no error. A fact is kept only if its kind is `key-name`,
   `key-holder`, `weakness`, `immunity` or `quest-part`, its name appears in
   the text and is one she knows (the names `facts.parse` matches,
   `AuthoredContent.names`), it is not a generic name (`key`, `special key`,
@@ -1715,13 +1724,14 @@ effective stat lines; a spot's XP, money, danger and safety; a build's
 XP and encounter safety), and the owner's active goals (`goals`, from
 `client.owner_goals`: empty until the chat guidance store feeds it). It
 answers `{"pick": id, "reason": text}` under a strict JSON schema whose
-`pick` is an enum of the allowed ids, with `"think": false`, temperature
-0 and 200 tokens; the answer is validated again (an id outside the set
+`pick` is an enum of the allowed ids, with no `think` field (see the
+interpreter's output above), temperature 0 and 1,600 tokens (room for
+qwen3's reasoning before the short answer); the answer is validated again (an id outside the set
 is "out-of-set", anything else "invalid").
 
 **Off the tick loop.** `ChoiceBroker.decide` is a dictionary lookup and a
 deque append under a lock. One daemon thread (`sera-choices`) sends one
-request at a time (20 s timeout) from a queue of 8 (the oldest dropped
+request at a time (45 s timeout) from a queue of 8 (the oldest dropped
 and asked again later), drops a question older than 2 minutes as stale,
 and backs off from 15 s, doubling, to 10 minutes on what says the
 endpoint is wrong or down (as the interpreter, `local_model.send`); in
@@ -1733,7 +1743,9 @@ endpoint back) never restarts it.
 
 **Fallback causes** (`choices.CAUSES`): `off`, `kind-off`, `pending`
 (asked, applied next time), `timeout` (the call site's wait ended),
-`invalid`, `out-of-set`, `refused`, `endpoint-down`, `dropped`, `stale`.
+`invalid`, `out-of-set`, `refused`, `endpoint-down`, `dropped`, `stale`,
+`no-answer` (reasoning took the whole token budget: no back-off, no
+error, reused like an answer).
 
 **Owner overrides** (Revision 3, `OwnerOverride`, the `OwnerOverrides`
 protocol; `NoOverrides` until the chat PR's store supplies one through
