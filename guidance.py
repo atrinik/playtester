@@ -30,8 +30,8 @@ Remove button, on the dashboard's Sera tab:
     proposal on the dashboard, never by the model alone. It matches PR E's
     ``choices.OwnerOverride`` and the store answers ``choices.OwnerOverrides``
     (``active``, ``consume``), so model-made choices read it once both
-    land. Here it lifts her heal and flee thresholds (kind ``threshold``,
-    ``apply``). It never relaxes ordinary-player-only play, the operator
+    land. The broker's threshold applier lifts her heal and flee lines
+    from a ``threshold`` one (choices.apply_threshold_overrides). It never relaxes ordinary-player-only play, the operator
     assist, feedback screening or credentials: ``OVERRIDE_KINDS`` has no
     such kind.
 
@@ -597,6 +597,14 @@ class GuidanceStore:
         its broker's status counts)."""
         return self.overrides(now)
 
+    def revoked(self, override_id: str) -> bool:
+        """Whether the owner removed this override (not used up, not
+        expired): a farm pick it made holds no longer
+        (navigation.routed_farm_choice)."""
+        with self._lock:
+            row = self._rows.get(str(override_id or ""))
+            return row is not None and row["status"] == REMOVED
+
     def consume(self, override_id: str) -> None:
         """A ``once`` override was used: it ends."""
         with self._lock:
@@ -652,73 +660,18 @@ def store(client: Any) -> GuidanceStore | None:
 
 # -- The engine's per-step hook ------------------------------------------------
 
-def task_policies(task: Any) -> list[Any]:
-    """The SafetyPolicy of a task and of every task below it (``child``,
-    ``task`` and ``navigation``), bounded."""
-    found, seen, queue = [], set(), [task]
-    while queue and len(seen) < 16:
-        current = queue.pop(0)
-        if current is None or id(current) in seen:
-            continue
-        seen.add(id(current))
-        policy = getattr(current, "safety", None)
-        if policy is not None and hasattr(policy, "heal_below") and \
-                all(policy is not other for other in found):
-            found.append(policy)
-        queue.extend(getattr(current, name, None) for name in ("child", "task", "navigation"))
-    return found
-
-
-class ThresholdOverrides:
-    """Lifts heal_below and flee_below on her live tasks' policies while a
-    threshold override lasts, and restores her own lines once it ends:
-    safety resumes when the override ends. SafetyPolicy has slots, so her
-    own lines are kept here, by policy."""
-
-    def __init__(self) -> None:
-        self._bases: dict[int, tuple[Any, tuple[float, float]]] = {}
-
-    def apply(self, policies: list[Any], overrides: list[Override]) -> None:
-        live: dict[str, float] = {}
-        for item in reversed(overrides):   # newest first wins
-            if item.kind == THRESHOLD and item.lift in THRESHOLDS and \
-                    item.lift not in live and isinstance(item.value, (int, float)):
-                low, high = THRESHOLD_RANGE
-                live[item.lift] = max(low, min(high, float(item.value)))
-        current = {id(policy) for policy in policies}
-        for key in [key for key in self._bases if key not in current]:
-            # A policy that left her task tree while lifted: its own lines
-            # back, should its task run again.
-            policy, (heal, flee) = self._bases.pop(key)
-            policy.heal_below, policy.flee_below = heal, flee
-        for policy in policies:
-            entry = self._bases.get(id(policy))
-            if not live:
-                if entry is not None:
-                    policy.heal_below, policy.flee_below = entry[1]
-                    del self._bases[id(policy)]
-                continue
-            if entry is None:
-                entry = self._bases[id(policy)] = (
-                    policy, (policy.heal_below, policy.flee_below))
-            heal, flee = entry[1]
-            policy.heal_below = live.get("heal_below", heal)
-            policy.flee_below = live.get("flee_below", flee)
-
-
 def apply(engine: Any) -> None:
-    """The engine's step hook: owner threshold overrides on her tasks, and
-    the farming objective her owner goals ask for. Never raises."""
+    """The engine's step hook: the farming objective her owner goals ask
+    for. Threshold overrides are not applied here: the store is the choice
+    broker's ``overrides`` (cli.start_choices), and the engine's one
+    threshold applier, TaskEngine._apply_owner_thresholds
+    (choices.apply_threshold_overrides), reads them from there. Never
+    raises."""
     try:
         client = engine.client
         found = getattr(client, "_guidance_store", None)
         if not isinstance(found, GuidanceStore):
             found = store(client) if getattr(client, "_memory_character", "") else None
-        overrides = found.overrides() if found is not None else []
-        thresholds = getattr(engine, "_owner_thresholds", None)
-        if thresholds is None:
-            thresholds = engine._owner_thresholds = ThresholdOverrides()
-        thresholds.apply(task_policies(engine.task), overrides)
         state = getattr(client, "state", None)
         if state is not None and hasattr(state, "owner_goal_objective"):
             state.owner_goal_objective = found.goal_objective() if found is not None else ""

@@ -854,8 +854,14 @@ def start_choices(client: Any, args: argparse.Namespace, engine: Any = None) -> 
     endpoint; otherwise the client keeps the off broker (her rules' picks).
     A bad URL, key file or kind list leaves them off with an error, and the
     game goes on."""
-    from . import choices
+    from . import choices, guidance
 
+    # The owner's overrides from the Sera chat (guidance.py) are the
+    # broker's, on or off: her threshold applier and her choices read them,
+    # and the rebuilt broker below keeps them.
+    found = guidance.store(client)
+    if found is not None:
+        client.choices.overrides = found
     if engine is not None:
         # Her current task, for the model: read on the loop, no I/O.
         client.choice_goal = lambda: engine.running_context()

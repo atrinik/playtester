@@ -623,7 +623,10 @@ class GuidanceTests(SeraFixture):
         users = {name for name, text in sources.items()
                  if re.search(r"guidance\.store\(|_guidance_store|guidance_rows\(|"
                               r"sera_guidance|GuidanceStore", text)}
-        self.assertEqual(users, {"autoplay.py", "guidance.py", "memory.py", "sera_chat.py"})
+        self.assertEqual(users, {"autoplay.py", "cli.py", "guidance.py", "memory.py",
+                                 "sera_chat.py"})
+        # The CLI only hands the store to the choice broker.
+        self.assertNotRegex(sources["cli.py"], r"found\.\w+\(")
         # The raw rows: only the store and her memory.
         self.assertEqual({name for name, text in sources.items()
                           if "guidance_rows(" in text}, {"guidance.py", "memory.py"})
@@ -900,9 +903,17 @@ class OverrideTests(SeraFixture):
         # It records the owner's message it came from.
         self.assertIn("don't flee until 10% HP", row["data"]["owner_words"])
 
+    def glue(self, clock):
+        """The broker the bot runs with: cli.start_choices with choices off."""
+        from .cli import parser as build_parser, start_choices
+        start_choices(self.client, build_parser().parse_args(["web"]), self.engine)
+        self.assertIs(self.client.choices.overrides, self.store)
+        self.client.choices.clock = clock
+        self.store.clock = clock
+
     async def test_thresholds_follow_the_override_and_resume(self):
         clock = Clock()
-        self.store.clock = clock
+        self.glue(clock)
         policy = SafetyPolicy()
 
         class Leaf:
@@ -915,21 +926,86 @@ class OverrideTests(SeraFixture):
         self.engine.task = Root()
         self.store.add_override({"kind": "threshold", "lift": "heal_below", "value": 0.3,
                                  "minutes": 10}, owner_turn=1, owner_words="heal later")
-        guidance.apply(self.engine)
+        # The engine's one threshold applier (choices.apply_threshold_overrides)
+        # reads the chat's store through the broker.
+        self.engine._apply_owner_thresholds()
         self.assertEqual((policy.heal_below, policy.flee_below), (0.3, 0.55))
         self.assertEqual(Root.safety.heal_below, 0.3)
-        clock.now += 601
+        # guidance.apply leaves thresholds alone: one applier only.
         guidance.apply(self.engine)
+        self.assertEqual(policy.heal_below, 0.3)
+        clock.now += 601
+        self.engine._apply_owner_thresholds()
         self.assertEqual((policy.heal_below, policy.flee_below), (0.70, 0.55))
         self.assertEqual(Root.safety.heal_below, 0.70)
         # A task that leaves her tree while lifted gets its own lines back.
         self.store.add_override({"kind": "threshold", "lift": "flee_below", "value": 0.1,
                                  "minutes": 10}, owner_turn=1, owner_words="x")
-        guidance.apply(self.engine)
+        self.engine._apply_owner_thresholds()
         self.assertEqual(policy.flee_below, 0.1)
         Root.task = None
-        guidance.apply(self.engine)
+        clock.now += 601
+        self.engine._apply_owner_thresholds()
         self.assertEqual(policy.flee_below, 0.55)
+        # Removing it in chat ends it at the next step.
+        live = self.store.add_override({"kind": "threshold", "lift": "heal_below",
+                                        "value": 0.2, "minutes": 10},
+                                       owner_turn=1, owner_words="x")
+        Root.task = Leaf()
+        self.engine._apply_owner_thresholds()
+        self.assertEqual(policy.heal_below, 0.2)
+        self.store.remove(live["id"])
+        self.engine._apply_owner_thresholds()
+        self.assertEqual(policy.heal_below, 0.70)
+        # One applier in the engine, and none in guidance.
+        source = (ROOT / "tasks.py").read_text()
+        self.assertEqual(source.count("self._apply_owner_thresholds()"), 1)
+        self.assertFalse(hasattr(guidance, "ThresholdOverrides"))
+
+    async def test_the_rebuilt_broker_keeps_the_chat_store(self):
+        from .cli import parser as build_parser, start_choices
+        args = build_parser().parse_args(["--choices-url", "http://choices.test", "web"])
+        with patch("atrinik_bot.choices.ChoiceBroker.start"):
+            start_choices(self.client, args, self.engine)
+        self.assertTrue(self.client.choices.active)
+        self.assertIs(self.client.choices.overrides, self.store)
+        # A chat override reaches the model-made choices.
+        made = self.store.add_override({"kind": "gear", "scope": "body", "pick": "tag:7",
+                                        "minutes": 30}, owner_turn=1, owner_words="x")
+        self.assertTrue(self.client.choices.has_overrides("gear", "body"))
+        self.store.remove(made["id"])
+        self.assertFalse(self.client.choices.has_overrides("gear", "body"))
+
+    async def test_removing_the_override_ends_a_farm_hold(self):
+        from . import navigation
+        clock = Clock(time.time())
+        self.glue(clock)
+        made = self.store.add_override({"kind": "farm", "scope": "next", "pick": "xp:Risky",
+                                        "once": True, "minutes": 30},
+                                       owner_turn=1, owner_words="x")
+        legs = ((HINT_MAP, "a"),)
+        held = ("xp", legs, {"name": "Risky"})
+        rules = ("xp", ((OTHER_MAP, "b"),), {"name": "Safe"})
+        self.client.farm_analyzer = None
+        # Her pick holds while she farms it, after the one-shot is used up.
+        self.store.consume(made["id"])
+        self.client.farm_choice_pick = ("owner", "xp:Risky", held, clock() + 1800, made["id"])
+        self.assertIs(navigation.routed_farm_choice(self.client, self.graph, rules, [],
+                                                    current_legs=legs, settled=True), held)
+        self.assertFalse(self.store.revoked(made["id"]))
+        # A standing one the owner removes in chat ends the hold at once.
+        standing = self.store.add_override({"kind": "farm", "scope": "next",
+                                            "pick": "xp:Risky", "minutes": 30},
+                                           owner_turn=1, owner_words="x")
+        self.client.farm_choice_pick = ("owner", "xp:Risky", held, clock() + 1800,
+                                        standing["id"])
+        self.assertIs(navigation.routed_farm_choice(self.client, self.graph, rules, [],
+                                                    current_legs=legs, settled=True), held)
+        self.store.remove(standing["id"])
+        self.assertTrue(self.store.revoked(standing["id"]))
+        self.assertIs(navigation.routed_farm_choice(self.client, self.graph, rules, [],
+                                                    current_legs=legs, settled=True), rules)
+        self.assertIsNone(self.client.farm_choice_pick)
 
     async def test_scope_once_and_what_is_never_overridden(self):
         once = self.store.add_override({"kind": "gear", "scope": "body", "pick": "tag:7",

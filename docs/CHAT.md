@@ -150,22 +150,30 @@ Remove:
 ## Owner overrides
 
 The owner may lift her gameplay safety rules through chat (Revision 3):
-heal and flee thresholds (`threshold`, wired here), and her choices'
-bounds (`examine`, `conclusion`, `gear`, `farm`, `build`; PR E's model
-choices read them). A choice override is either one decision (`once`,
-at most 60 minutes) or standing with a scope and an expiry (at most 7
-days); a threshold is always standing (`once` is refused: a threshold
-holds for every step until it ends). The
-model may only propose one; it applies once the owner confirms it. It
-shows on the tab, can be removed there or from chat, and is kept as a
-record after it ends.
+heal and flee thresholds (`threshold`), and her model-made choices'
+bounds (`examine`, `conclusion`, `gear`, `farm`, `build`; choices.py). A
+choice override is either one decision (`once`, at most 60 minutes) or
+standing with a scope and an expiry (at most 7 days); a threshold is
+always standing (`once` is refused: a threshold holds for every step
+until it ends). The model may only propose one; it applies once the
+owner confirms it. It shows on the tab, can be removed there or from
+chat, and is kept as a record after it ends.
 
-`guidance.GuidanceStore` answers PR E's `choices.OwnerOverrides`
-(`active(kind, key, now)`, `consume(id)`), and its items have
-`choices.OwnerOverride`'s fields. The task engine's step hook
-(`guidance.apply`) sets each live task's SafetyPolicy heal and flee lines
-from a live threshold override and restores her own once it ends, or
-once a lifted task leaves her task tree.
+`guidance.GuidanceStore` is the choice broker's `overrides`
+(`cli.start_choices` sets it, with choices on or off, and the rebuilt
+broker keeps it): it answers `choices.OwnerOverrides` (`active(kind,
+key, now)`, `consume(id)`, `list(now)`), and its items have
+`choices.OwnerOverride`'s fields. There is one threshold applier, the
+engine's `_apply_owner_thresholds` (`choices.apply_threshold_overrides`):
+each step it sets her live tasks' heal and flee lines from a live
+threshold override and restores her own once it ends or is removed, and
+on a lifted task that left her tree. `guidance.apply`, the engine's other
+hook, sets only a goal's farming objective.
+
+Removing an override in chat ends what it started at once: a removed
+override is `revoked(id)`, and a farm spot an owner override picked
+holds no longer (`navigation.routed_farm_choice`), even after a one-shot
+was used up; a used or expired one ends its hold as before.
 
 The store's lock is held for in-memory work only. A change queues a
 snapshot of its row; the chat's thread writes it at once, and the tick

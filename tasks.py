@@ -14861,9 +14861,10 @@ class TaskEngine:
             # An owner override of her heal and flee lines (choices.py,
             # Revision 3) while it lasts; her own once it ends. Never raises.
             self._apply_owner_thresholds()
-            # The owner's chat guidance (guidance.py): a threshold override
-            # while it lasts, her own lines once it ends, and a goal's
-            # farming objective. Memory reads only; never raises.
+            # The owner's chat goals (guidance.py): a goal's farming
+            # objective. Its threshold overrides reach her through the
+            # applier above (the store is the broker's overrides). Never
+            # raises.
             guidance.apply(self)
             try:
                 await self._step()
