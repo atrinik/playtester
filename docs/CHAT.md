@@ -254,8 +254,8 @@ line for 3 to 20 s.
   swaps the copy into `status()` (`live`, `live_session`) whole: no new
   locks, and `/api/sera` only reads it. The screen is the last good one,
   read again only when a stage begins or ends, never while a stream
-  runs, and not again that turn once it failed; with none, `live` is
-  empty, never unscreened. Content with a `<think>` or `</think>` is
+  runs. Once a read fails there is no screen for the rest of the turn
+  (the old one is not trusted), so `live` is empty, never unscreened. Content with a `<think>` or `</think>` is
   shown as reasoning until the assembled message is split. The live copy
   is cleared when her turn is stored (so the tab never shows the answer
   twice) and when the turn ends.

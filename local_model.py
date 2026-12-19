@@ -400,7 +400,7 @@ def _merge_calls(calls: list[dict[str, Any]], slots: dict[int, int], deltas: Any
     id other than its index's call's starts a new call (an index used
     again); one with no usable index is a call of its own."""
     for delta in deltas if isinstance(deltas, list) else ():
-        if not isinstance(delta, dict) or len(calls) >= MAX_STREAM_CALLS:
+        if not isinstance(delta, dict):
             continue
         index = delta.get("index")
         index = index if isinstance(index, int) and not isinstance(index, bool) else None
@@ -409,6 +409,8 @@ def _merge_calls(calls: list[dict[str, Any]], slots: dict[int, int], deltas: Any
         if position is not None and named and calls[position]["id"] not in ("", named):
             position = None
         if position is None:
+            if len(calls) >= MAX_STREAM_CALLS:
+                continue  # no new call past the cap; fragments of known ones still merge
             calls.append({"id": "", "type": "function",
                           "function": {"name": "", "arguments": ""}})
             position = len(calls) - 1

@@ -1006,12 +1006,15 @@ class TurnStages:
 
     def screen(self, refresh: bool) -> Any:
         """The last good screen; read again (the chat's, kept TERMS_SECONDS)
-        only on ``refresh`` and while it has not failed this turn."""
+        only on ``refresh`` and while it has not failed this turn. Once a
+        read fails there is none for the rest of the turn, so ``live`` is
+        empty: a screen that cannot be read again is never trusted."""
         if refresh and not self._unreadable:
             try:
                 self._screen = self.chat.screen()
             except Exception:
                 self._unreadable = True
+                self._screen = None
         return self._screen
 
     def publish(self, force: bool = False) -> None:

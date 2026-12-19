@@ -2507,20 +2507,31 @@ class TurnStagesTests(unittest.TestCase):
         # Read when it began, never while the stream ran.
         self.assertEqual(chat.calls, 1)
         self.assertTrue(all("<player>" in shown and "Mal" not in shown for shown in seen))
-        # Unreadable when the stage ends: the last good one; read once only.
+        # Unreadable when the stage ends: nothing is shown for the rest of
+        # the turn (the old screen is not trusted), and it is read once only.
         stages = sera_chat.TurnStages(chat, "s", clock=Clock(0.0))
         stages._screen = controls.Screen(["Mal Lory"])
         item = stages.begin(sera_chat.PLANNING)
         stages.end(item, reasoning="Mal Lory is near. " * 10)
         stages.begin(sera_chat.ANSWERING)
         self.assertEqual(chat.calls, 2)
-        self.assertIn("<player>", json.dumps(chat._live[1]))
+        self.assertEqual(chat._live, ("s", ()))
         # None at all: nothing shown.
         chat = self.Chat(["Mal Lory"])
         chat.screens = [RuntimeError("loop wedged")]
         seen = self.snapshots(chat, ["Mal Lory is near. " * 10])
         self.assertEqual(seen, ["[]"])
         self.assertEqual(chat._live, ("s", ()))
+
+    def test_past_the_call_cap_known_calls_still_get_their_fragments(self):
+        calls, slots = [], {}
+        with patch.object(local_model, "MAX_STREAM_CALLS", 1):
+            local_model._merge_calls(calls, slots, [
+                {"index": 0, "id": "a", "function": {"name": "get_state", "arguments": "{"}}])
+            local_model._merge_calls(calls, slots, [
+                {"index": 1, "id": "b", "function": {"name": "get_inventory", "arguments": "{}"}},
+                {"index": 0, "function": {"arguments": "}"}}])
+        self.assertEqual([(c["id"], c["function"]["arguments"]) for c in calls], [("a", "{}")])
 
     def test_a_turn_too_big_to_store_keeps_its_answer_stage_and_proposals(self):
         stages = [{"label": "checked her state", "tool": "get_state",
