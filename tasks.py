@@ -4246,13 +4246,8 @@ class FarmTask(BotTask):
         # What called the emergency recall under way (emergency_recall's
         # trigger: floor, damage, threat or margin), recorded with it.
         self._emergency_recall_trigger = ""
-        # When a held recall was last recorded (monotonic), and whether
-        # the last emergency_recall held one: only creatures clearly
-        # weaker than her near, no fast damage, above the hard floor. The
-        # circuit's walk then skips the low-health retreat, so the walk's
-        # passer-by fight can clear the one in her way.
+        # When a held recall was last recorded (monotonic).
         self._recall_held_noted_at = 0.0
-        self.recall_held = False
         # The flee and heal lines before a spot's lessons raised them, set
         # by the farm circuit (None: no lessons apply). A recall that only
         # the raised lines called is a ``margin`` recall, which teaches
@@ -10271,6 +10266,22 @@ class FarmTask(BotTask):
                              self.RECALL_DAMAGE_WINDOW_SECONDS)
         return projected <= self.RECALL_HARD_FLOOR, damage, maxhp
 
+    def only_weak_blockers(self, client: AtrinikClient, threats, *,
+                           ratio: float, hostile_contact: bool) -> bool:
+        """Whether only creatures clearly weaker than her hurt her, and
+        not fast: hostile contact, health above RECALL_HARD_FLOOR, no
+        fast_damage, and every one of ``threats`` (at least one; the ones
+        a recall counts) weak (weak_threat_count). Then the walk's
+        low-health retreat is no answer: her lesson-raised flee line
+        would keep her stepping away from them between heals, and the
+        walk's defence fights the one in her way instead."""
+        threats = list(threats)
+        if (not hostile_contact or not threats or
+                ratio <= self.RECALL_HARD_FLOOR or
+                self.fast_damage(client, ratio)[0]):
+            return False
+        return self.weak_threat_count(client, threats) >= len(threats)
+
     def weak_threat_count(self, client: AtrinikClient, threats) -> int:
         """How many of ``threats`` (distance, view x, view y, object; the
         ones a recall counts) are clearly weaker than her: outclassed by
@@ -10331,7 +10342,6 @@ class FarmTask(BotTask):
         waits for the timer her last fire set.
         """
         now = time.monotonic()
-        self.recall_held = False
         if self._recall_wand_fired is not None:
             tag, fired_at = self._recall_wand_fired
             if observe_wand_feedback(client, tag, fired_at):
@@ -10419,7 +10429,6 @@ class FarmTask(BotTask):
         fast, damage, maxhp = self.fast_damage(client, ratio)
         all_weak = 0 < nearby_count <= weak_count
         if not floor and not fast and all_weak:
-            self.recall_held = True
             if now - self._recall_held_noted_at >= self.RECALL_HELD_NOTE_SECONDS:
                 self._recall_held_noted_at = now
                 recorder = getattr(client, "record_action", None)

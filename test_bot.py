@@ -27962,12 +27962,10 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(client.applied, [77])
         self.assertEqual(farm._emergency_recall_trigger, "damage")
 
-    def test_a_held_recall_fights_the_weak_blocker_instead_of_retreating(self):
-        """Held for weak blockers at 80%, under her lesson-raised flee
-        line, the walk's tick skips the low-health retreat and reaches the
-        walk's defence (its passer-by fight) instead."""
-        client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4)
-        self.assertGreater(farm.safety.flee_below, 0.80)
+    def transit_tick(self, client, circuit, farm):
+        """One circuit tick on the road with her heal, the route-death
+        hold and the recall-charge wait stubbed out: which of the
+        low-health retreat and the walk's defence it reached."""
         calls = []
 
         async def retreat(client):
@@ -27998,13 +27996,50 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         circuit._hold_for_route_death_verdict = no
         circuit._await_recall_wand_charges = no
         asyncio.run(circuit.tick(client))
+        return calls
+
+    def test_one_weak_blocker_is_fought_instead_of_fled(self):
+        """One weak blocker at 80%, under her lesson-raised flee line: no
+        recall line calls, and the walk's tick skips the low-health
+        retreat and reaches the walk's defence (its passer-by fight)."""
+        client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4)
+        m = client.state.map
+        del m.tile(m.width // 2, m.height // 2 + 1).objects[3]
+        self.assertGreater(farm.safety.flee_below, 0.80)
+        self.assertEqual(self.transit_tick(client, circuit, farm), ["defend"])
+        self.assertEqual(client.applied, [])
+
+    def test_two_weak_blockers_are_fought_instead_of_fled(self):
+        client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4)
+        self.assertEqual(self.transit_tick(client, circuit, farm), ["defend"])
         self.assertIn("emergency-recall-held", self.recall_actions(client))
         self.assertEqual(client.applied, [])
-        self.assertEqual(calls, ["defend"])
-        # Not held (a threat that is not weaker): the retreat runs as before.
-        client, circuit, farm, wand = self.blocked_by_weak(0.80, level=4, weak=False)
-        self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertFalse(farm.recall_held)
+
+    def test_a_threat_not_weaker_beside_a_weak_blocker_is_still_fled(self):
+        """An unknown level beside a weak blocker: with no recall source
+        left, the low-health retreat runs as before."""
+        client, circuit, farm, wand = self.blocked_by_weak(0.80, level=4)
+        client.state.remove_item(wand.tag)
+        m = client.state.map
+        m.tile(m.width // 2, m.height // 2 + 1).objects[3].name = "shadow"
+        patcher = patch.object(
+            circuit.graph, "monster_level",
+            side_effect=lambda *names, map_path="": (
+                5 if any("pudding" in name for name in names) else 0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.assertEqual(self.transit_tick(client, circuit, farm), ["retreat"])
+
+    def test_fast_damage_beside_weak_blockers_is_recalled_or_fled(self):
+        client, circuit, farm, wand = self.blocked_by_weak(
+            0.70, level=4, hits=(25, 25, 25))
+        calls = self.transit_tick(client, circuit, farm)
+        self.assertEqual((calls, client.applied), ([], [77]))
+        # With no recall source left, she retreats.
+        client, circuit, farm, wand = self.blocked_by_weak(
+            0.70, level=4, hits=(25, 25, 25))
+        client.state.remove_item(wand.tag)
+        self.assertEqual(self.transit_tick(client, circuit, farm), ["retreat"])
 
     def test_fast_damage_while_the_force_builds_records_a_damage_recall(self):
         client, circuit, farm, wand = self.blocked_by_weak(0.77, level=2, weak=False)

@@ -15327,8 +15327,6 @@ class FarmCircuitTask(BotTask):
         clearly weaker than her count only by the damage they do
         (FarmTask.weak_threat_count).
         """
-        # Judged afresh each tick (emergency_recall sets it when it holds).
-        farm.recall_held = False
         path = client.state.map.path
         # Recall leads to the savebed: pointless beside the bed itself. The
         # rest of an outdoor savebed map is ordinary road (the live bed is
@@ -20170,13 +20168,19 @@ class FarmCircuitTask(BotTask):
                 if self.child.safety._heal_action != heal_action:
                     return
                 farm = self.child.task
-                # A recall held for weak blockers (FarmTask.recall_held:
-                # only creatures clearly weaker than her near, no fast
-                # damage, above the hard floor) is no reason to run: the
+                # Only weak blockers hurting her, and not fast
+                # (FarmTask.only_weak_blockers), is no reason to run: the
                 # walk's defence below fights the one in her way. Live,
                 # on 2026-12-18, the lesson-raised flee line (87%) would
                 # otherwise keep her shuffling between heals and retreat.
-                if (isinstance(farm, FarmTask) and not farm.recall_held and
+                if (isinstance(farm, FarmTask) and
+                        not farm.only_weak_blockers(
+                            client, farm.transit_threats(
+                                client, self.graph.nodes.get(
+                                    client.state.map.path)),
+                            ratio=hp / maxhp,
+                            hostile_contact=unresolved_hostile_contact(
+                                client, seconds=10.0)) and
                         await farm.low_health_retreat(client)):
                     return
             elif not await self.child.safety.enforce(client):

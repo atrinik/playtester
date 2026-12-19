@@ -2674,11 +2674,15 @@ shared by the farm map and the walk's recall):
   A recall held this way is recorded as `emergency-recall-held` (at most
   every 10 s), with her health, the counts and the damage. Weak creatures
   never hold back a recall while she loses health that fast, so the
-  crossing deaths the transit recall was added for stay covered. On a
-  walk, a held recall (`FarmTask.recall_held`) also skips the low-health
-  retreat that tick: the lesson-raised flee line would otherwise keep her
-  stepping away from the blockers between heals. Heals still run, and
-  the walk's defence fights the one in her way.
+  crossing deaths the transit recall was added for stay covered.
+- **Weak blockers are fought, not fled.** On a walk, under hostile
+  contact, above the hard floor, with no fast damage, and with every
+  threat near her (at least one) clearly weaker
+  (`FarmTask.only_weak_blockers`, judged where the walk decides the
+  low-health retreat), the retreat is skipped that tick, whether or not
+  a recall line called: the lesson-raised flee line would otherwise keep
+  her stepping away from the blockers between heals. Heals still run,
+  and the walk's defence fights the one in her way.
 - **Lessons decay, and a margin recall is no spot lesson.** A spot's
   adaptation level drops by one for every `self_improvement.DECAY_SECONDS`
   (30 minutes) since its last lesson (`effective_level`, from the
@@ -2710,7 +2714,11 @@ hazards, which still count every failure; the damage rate is the raw
 hits, so a fight her heals win still recalls when the hits alone would
 reach the floor; a strong attacker she cannot see as a threat beside
 her (ranged from beyond 4 tiles, or out of view) next to a weak
-blocker is judged by its damage alone; three or
+blocker is judged by its damage alone, and, with the retreat skipped,
+is fought through until its damage counts as fast; the `margin`
+re-judge covers only the wait before the server confirms the recall,
+so damage during the force's build-up after that is not judged again,
+and a death there is still learned; three or
 more outclassed creatures within 4 tiles remain a pack for the walk's
 held fire and pack avoidance, so a crowd of weak blockers is still
 avoided rather than fought, though it calls no recall unless it hurts
