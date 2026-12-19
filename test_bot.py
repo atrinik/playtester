@@ -60795,13 +60795,13 @@ class InterpreterTests(unittest.TestCase):
         self.reading("Trolls are very vulnerable to fire.")          # a parser read it
         self.reading("Mind the brass key.", kind="sign", key="sign:/m:1,1")
         answered = self.reading("The brass key sleeps below the lake.")
-        tag = "llm/medium/p1"
+        tag = "llm/medium/p2"
         self.store.record_interpretation("Sera", answered, tag)
         self.assertEqual(self.store.interpretation_candidates("Sera", tag, SOURCES),
                          [unexplained])
         # Another model or prompt version may read it again.
         self.assertEqual(len(self.store.interpretation_candidates(
-            "Sera", "llm/medium/p2", SOURCES)), 2)
+            "Sera", "llm/medium/p1", SOURCES)), 2)
         # A reading the old parser set read waits for the new one.
         with patch.object(fact_parsers, "VERSION", "facts/2"), \
                 patch("atrinik_bot.memory.FACTS_VERSION", "facts/2"):
@@ -60850,7 +60850,7 @@ class InterpreterTests(unittest.TestCase):
         self.assertEqual(set(facts), {("key-name", "brass key"), ("key-holder", "kobold")})
         for fact in facts.values():
             self.assertEqual((fact["parser"], fact["status"], fact["observation_id"]),
-                             ("llm/medium/p1", "candidate", reading))
+                             ("llm/medium/p2", "candidate", reading))
             self.assertLessEqual(fact["confidence"], 0.5)
         self.assertEqual(facts[("key-name", "brass key")]["detail"],
                          "The kobold king carries the brass key around his neck")
@@ -60882,7 +60882,7 @@ class InterpreterTests(unittest.TestCase):
     def test_invalid_answers_and_unknown_names_are_discarded(self):
         from .interpreter import validate
         observation = {"text": INTERPRETER_TEXT, "source_key": "book:x"}
-        tag = "llm/medium/p1"
+        tag = "llm/medium/p2"
         for answer in ("not json", "[]", '{"facts": 3}', '{"other": []}', "{" * 5000):
             self.assertEqual(validate(answer, observation, self.NAMES, tag), ([], 1), answer[:20])
         bad = [
@@ -61033,7 +61033,7 @@ class InterpreterTests(unittest.TestCase):
         from . import facts as fact_parsers
         from .lock_clarity import LockSite, generic
         reading = self.reading()
-        tag = "llm/medium/p1"
+        tag = "llm/medium/p2"
         hypothesis = fact_parsers.Fact("key-name", "book:x", "brass key", 0.9, tag)
         # The row and the store cap it and keep it a candidate.
         self.assertEqual((hypothesis.row(at=1)["confidence"], hypothesis.row(at=1)["status"]),
@@ -61097,7 +61097,7 @@ class InterpreterTests(unittest.TestCase):
 
     def test_each_discard_names_its_reason(self):
         from . import interpreter as interp
-        tag = "llm/medium/p1"
+        tag = "llm/medium/p2"
 
         def reasons(answer, observation, names=self.NAMES):
             counted = collections.Counter()
@@ -61175,7 +61175,7 @@ class InterpreterTests(unittest.TestCase):
         client.interpreter.produced, client.interpreter.last_error = 3, "HTTP 500"
         on = asyncio.run(snapshot())
         self.assertEqual((on["active"], on["model"], on["parser"], on["queue"], on["facts"],
-                          on["last_error"]), (True, "medium", "llm/medium/p1", 1, 3, "HTTP 500"))
+                          on["last_error"]), (True, "medium", "llm/medium/p2", 1, 3, "HTTP 500"))
         # A broken interpreter never breaks the state endpoint.
         client.interpreter = Mock(status=Mock(side_effect=RuntimeError("x")))
         self.assertFalse(asyncio.run(snapshot())["active"])
@@ -61352,12 +61352,15 @@ class InterpreterTests(unittest.TestCase):
         # Reasoning took the whole budget (none left in the content, or
         # untagged reasoning there): no answer. The reading is answered with
         # nothing, with no back-off and no error.
-        for index, message in enumerate((
-                {"content": "", "reasoning_content": "Let me think about the troll"},
-                {"content": "Okay, let's see. The user asked about the troll and"})):
+        # Reasoning only with a "stop" is no answer too, not an endpoint
+        # error.
+        for index, (finish, message) in enumerate((
+                ("length", {"content": "", "reasoning_content": "Let me think about the troll"}),
+                ("length", {"content": "Okay, let's see. The user asked about the troll and"}),
+                ("stop", {"content": None, "reasoning_content": "Nothing to report."}))):
             reading = self.reading(f"Trolls live in the hills, verse {index}.")
             self.replies.append((200, json.dumps({"choices": [{
-                "finish_reason": "length",
+                "finish_reason": finish,
                 "message": {"role": "assistant", **message}}]}).encode()))
             interpreter.offer("Sera", reading)
             self.assertEqual(interpreter.step(), 0.0)
@@ -61365,10 +61368,19 @@ class InterpreterTests(unittest.TestCase):
                 "Sera", interpreter.tag, ("book",)))
         status = interpreter.status()
         self.assertEqual((status["errors"], status["backoff_until"]), (0, None))
-        self.assertEqual(status["discard_reasons"], {interp.NO_ANSWER: 2})
-        self.assertEqual([entry["outcome"] for entry in status["recent"][:2]],
-                         ["no-answer", "no-answer"])
+        # Counted on its own, never as a discard.
+        self.assertEqual((status["discard_reasons"], status["no_answer"],
+                          status["discarded"]), ({}, 3, 0))
+        self.assertEqual([entry["outcome"] for entry in status["recent"][:3]],
+                         ["no-answer"] * 3)
         self.assertEqual(status["rejected"], 0)
+        # Content null with no reasoning is still no chat completion.
+        with self.assertRaises(ValueError):
+            interp.answer_text(json.dumps({"choices": [{"message": {"content": None}}]}
+                                          ).encode())
+        # Prompt version p2 (the new budget) reads every reading once more.
+        self.assertEqual(interp.PROMPT_VERSION, "p2")
+        self.assertTrue(interpreter.tag.endswith("/p2"))
         # A JSON answer cut at the limit is still a refusal.
         with self.assertRaises(interp.TruncatedAnswer):
             interp.answer_text(json.dumps({"choices": [{"finish_reason": "length",
@@ -61401,7 +61413,7 @@ class InterpreterTests(unittest.TestCase):
             {"kind": "quest-part", "name": "dwarves"},
             {"kind": "quest-part", "name": "harpies"},
             {"kind": "weakness", "name": "Trolls", "attack": "fire"}]})
-        found, discarded = validate(answer, observation, names, "llm/medium/p1")
+        found, discarded = validate(answer, observation, names, "llm/medium/p2")
         self.assertEqual(discarded, 1)
         self.assertEqual({(f.kind, f.subject, f.value) for f in found}, {
             ("key-holder", "book:x", "wolf"), ("quest-part", "book:x", "man"),
@@ -61415,13 +61427,13 @@ class InterpreterTests(unittest.TestCase):
             {"kind": "quest-part", "name": "caves"}, {"kind": "quest-part", "name": "axes"},
             {"kind": "key-holder", "name": "wolves"}]}),
             {"text": "Beyond the Caves the axes of the Wolves wait.", "source_key": "book:y"},
-            both, "llm/medium/p1")
+            both, "llm/medium/p2")
         self.assertEqual([f.value for f in found], ["Cave", "axe", "Wolf"])
 
     def test_the_store_keeps_deterministic_facts_over_hypotheses(self):
         from . import facts as fact_parsers
         from . import memory as memory_module
-        tag = "llm/medium/p1"
+        tag = "llm/medium/p2"
         from .interpreter import validate
         reading = self.reading()
         door = "You need Brass Key to pass."

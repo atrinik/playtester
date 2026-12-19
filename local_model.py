@@ -181,14 +181,20 @@ def split_think(content: Any) -> tuple[str, str]:
 def split_message(message: Any) -> tuple[str, str]:
     """``(answer, reasoning)`` of a chat-completions message. Only
     ``content`` can be the answer: a server's separate ``reasoning_content``
-    or ``reasoning`` field is reasoning, even when ``content`` is empty."""
+    or ``reasoning`` field is reasoning, even when ``content`` is empty.
+    With such a field the server has split the reasoning out itself, so
+    ``content`` is the answer whole: a literal ``<think>`` or ``</think>``
+    in it is the answer's own text. Without one, ``split_think`` takes
+    leaked reasoning out of ``content``."""
     if not isinstance(message, dict):
         return "", ""
     content = message.get("content")
-    answer, reasoning = split_think(content if isinstance(content, str) else "")
+    text = content if isinstance(content, str) else ""
     split = [str(message[name]).strip() for name in REASONING_FIELDS
              if isinstance(message.get(name), str) and message[name].strip()]
-    return answer, "\n\n".join([*split, *([reasoning] if reasoning else [])])
+    if split:
+        return text.strip(), "\n\n".join(split)
+    return split_think(text)
 
 
 def answer_text(body: bytes) -> str:
@@ -205,9 +211,13 @@ def answer_text(body: bytes) -> str:
             # JSON answer is a refusal.
             raise NoAnswer("the model reasoned until the token limit")
         raise TruncatedAnswer("answer cut at the token limit")
+    answer, reasoning = split_message(choice["message"])
+    if not answer and reasoning:
+        # Reasoning only (content null or empty): the model answered with
+        # nothing, which says nothing about the endpoint.
+        raise NoAnswer("the model gave reasoning only")
     if not isinstance(content, str):
         raise ValueError("no text content")
-    answer, _ = split_message(choice["message"])
     return _FENCE.sub("", answer).strip()
 
 

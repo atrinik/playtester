@@ -213,8 +213,17 @@ class ProposalTests(unittest.TestCase):
         self.assertEqual(message({"content": "", "reasoning": "only thoughts"}),
                          ("", "only thoughts"))
         self.assertEqual(message({"content": None, "reasoning_content": "x"}), ("", "x"))
-        self.assertEqual(message({"content": LIVE_SHAPE, "reasoning_content": "first"}),
-                         ("She is farming wolves near Town.", f"first\n\n{LIVE_REASONING}"))
+        # With a separate reasoning field the content is the answer whole:
+        # literal tags in it are its own words.
+        self.assertEqual(message({"content": "Use the </think> tag to close.",
+                                  "reasoning_content": "hmm"}),
+                         ("Use the </think> tag to close.", "hmm"))
+        self.assertEqual(message({"content": "Write <think>x</think> then go.",
+                                  "reasoning": "hmm"}),
+                         ("Write <think>x</think> then go.", "hmm"))
+        # Without one, the orphan rule applies.
+        self.assertEqual(message({"content": "Use the </think> tag to close."}),
+                         ("tag to close.", "Use the"))
 
     def test_think_is_stripped(self):
         self.assertEqual(sera_chat.strip_think("<think>plan</think>\nShe is fine."),
@@ -527,6 +536,66 @@ class ChatRouteTests(SeraFixture):
             completion("Town."))
         _, body = await self.route("GET", "/api/sera", query=f"session={self.session}")
         self.assertEqual(body["turns"][-1]["text"], "Town.")
+
+    async def test_an_error_after_actions_says_what_was_done(self):
+        await self.say("Report this: the north gate gives no hint at all, walk her home.",
+                       completion("", [("file_feedback", {"kind": "hint",
+                                                          "repo": "atrinik/content"}),
+                                       act("task_navigate", {"destination": HINT_MAP})]),
+                       reply("length", content="", reasoning_content="So much to say"),
+                       reply("length", content="", reasoning_content="Still more"))
+        _, body = await self.route("GET", "/api/sera", query=f"session={self.session}")
+        turn = body["turns"][-1]
+        item, = self.client._memory_store().feedback_items("Sera")
+        self.assertEqual(turn["role"], "error")
+        self.assertEqual(turn["text"], f"Sera could not answer: {sera_chat.OUT_OF_ROOM}, "
+                         f"but she queued feedback #{item['id']} and proposed 1 card above")
+        # Nothing done: the plain error.
+        await self.say("Hm?", completion("<think>only this</think>"))
+        _, body = await self.route("GET", "/api/sera", query=f"session={self.session}")
+        self.assertEqual(body["turns"][-1]["text"],
+                         f"Sera could not answer: {sera_chat.NO_ANSWER}")
+        # A note applied at once counts too.
+        await self.say("Note: she likes the inn.", completion("", [("set_goal", {})]),
+                       completion("</think>"))
+        _, body = await self.route("GET", "/api/sera", query=f"session={self.session}")
+        self.assertTrue(body["turns"][-1]["text"].endswith(
+            ", but she applied 1 guidance item"), body["turns"][-1]["text"])
+
+    async def test_a_cut_tool_call_is_a_tool_error_not_a_failed_turn(self):
+        cut = reply("length", content="", tool_calls=[
+            {"id": "c0", "type": "function",
+             "function": {"name": "propose_action",
+                          "arguments": '{"tool": "task_navigate", "args": {"dest'}}])
+        await self.say("Walk her to the hint map.", cut, completion("Sorry, try again."))
+        _, body = await self.route("GET", "/api/sera", query=f"session={self.session}")
+        self.assertEqual((body["turns"][-1]["role"], body["turns"][-1]["text"]),
+                         ("sera", "Sorry, try again."))
+        self.assertEqual(body["proposals"], [])
+        second = self.gateway.requests[1]["messages"]
+        # Echoed with arguments that parse; the model reads the error.
+        self.assertEqual(second[-2]["tool_calls"][0]["function"]["arguments"], "{}")
+        self.assertEqual(json.loads(second[-1]["content"]), {"error": sera_chat.BAD_ARGUMENTS})
+        # A call that is not even an object is echoed safely too.
+        self.assertEqual(sera_chat.echo_call("junk", 3)[0],
+                         {"id": "call3", "type": "function",
+                          "function": {"name": "", "arguments": "{}"}})
+
+    async def test_a_cut_summary_is_never_stored(self):
+        memory = self.client._memory_store()
+        with patch.object(sera_chat, "HISTORY_CHARS", 10):
+            await self.say("First message here.", completion("First answer."))
+            self.gateway.answers.extend([completion("SUMMARY ONE"), completion("Ok.")])
+            await self.say("Second message.")
+            self.assertEqual(memory.sera_session("Sera", self.session)["summary"],
+                             "SUMMARY ONE")
+            # Cut, with no tags (leaked reasoning or a partial summary).
+            self.gateway.answers.extend([
+                reply("length", content="Okay, let's see. The owner asked"),
+                completion("Ok again.")])
+            await self.say("Third message.")
+        self.assertEqual(memory.sera_session("Sera", self.session)["summary"], "SUMMARY ONE")
+        self.assertNotIn("let's see", json.dumps(self.gateway.requests[-1]["messages"]))
 
     async def test_any_failure_is_recorded(self):
         with patch.object(self.chat, "turn", side_effect=KeyError("boom")):

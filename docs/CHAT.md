@@ -61,7 +61,15 @@ guidance.
   be brief at the end of the system prompt; cut again, the turn is an
   error, "she ran out of room thinking; try a narrower question", with
   what it wrote behind the toggle. An answer that is reasoning only is
-  the error "the model gave no answer", never an empty bubble.
+  the error "the model gave no answer", never an empty bubble. Either
+  error says what the turn already did ("..., but she queued feedback #N
+  and proposed 2 cards above"). A summary cut at its budget is never
+  stored: the previous one stays.
+- With a `reasoning_content` or `reasoning` field, `content` is the
+  answer whole: a literal `<think>` or `</think>` in it stays.
+- A tool call whose arguments do not parse (cut at the budget) goes back
+  to the model as that tool's error, echoed with `{}` arguments so the
+  gateway can read the history.
 - An owner message is the only thing that starts a turn.
 
 ## What the model can do

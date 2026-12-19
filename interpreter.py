@@ -69,7 +69,10 @@ from .observations import MARKUP, normalize
 
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "p1"
+# p2 (the larger MAX_TOKENS and no "think" field): every reading is read
+# once more, so those the old budget cut and skipped as answered under p1
+# get a real answer.
+PROMPT_VERSION = "p2"
 DEFAULT_MODEL = "medium"
 # Reading kinds sent (facts.READING_SOURCES): books, scrolls, NPC talk and
 # quest descriptions. Lock texts are short and the parsers cover them.
@@ -167,7 +170,7 @@ class NullInterpreter:
     def status(self) -> dict[str, Any]:
         return {"active": False, "model": "", "parser": "", "queue": 0,
                 "queue_limit": 0, "sent": 0, "answered": 0, "facts": 0,
-                "discarded": 0, "rejected": 0, "discard_reasons": {},
+                "discarded": 0, "rejected": 0, "discard_reasons": {}, "no_answer": 0,
                 "last_reject": "", "last_reject_at": None, "dropped": 0,
                 "errors": 0, "last_error": "", "last_error_at": None,
                 "backoff_until": None, "recent": []}
@@ -319,7 +322,8 @@ def _spelling(plain: str, text: str, start: int, found: str, known: str) -> str:
     # Not validation: a reading refused too often, skipped as answered.
     "reading skipped after refusals")
 # Not a discard and not an error: the model reasoned until the token
-# limit and gave no answer, so the reading is answered with nothing.
+# limit (or gave reasoning only) and no answer, so the reading is answered
+# with nothing. Counted in ``no_answer``, never in discard_reasons.
 NO_ANSWER = "no answer: reasoning took the token budget"
 
 
@@ -423,6 +427,7 @@ class LocalInterpreter:
         # Answers that kept nothing: validation working, not an error of
         # the endpoint (errors are only failures to get an answer).
         self.rejected = 0
+        self.no_answer = 0
         self.discard_reasons: collections.Counter[str] = collections.Counter()
         self.last_reject, self.last_reject_at = "", None
         self.backoff_until: float | None = None
@@ -457,11 +462,13 @@ class LocalInterpreter:
             reasons = dict(self.discard_reasons.most_common())
             rejected, last_reject, last_reject_at = (
                 self.rejected, self.last_reject, self.last_reject_at)
+            no_answer = self.no_answer
         return {"active": True, "model": self.model, "parser": self.tag,
                 "queue": queued, "queue_limit": self.queue_limit, "sent": self.sent,
                 "answered": self.answered, "facts": self.produced,
                 "discarded": self.discarded, "rejected": rejected,
-                "discard_reasons": reasons, "last_reject": last_reject,
+                "discard_reasons": reasons, "no_answer": no_answer,
+                "last_reject": last_reject,
                 "last_reject_at": last_reject_at, "dropped": self.dropped,
                 "errors": self.errors, "last_error": self.last_error,
                 "last_error_at": self.last_error_at, "backoff_until": self.backoff_until,
@@ -538,12 +545,14 @@ class LocalInterpreter:
         created = sum(1 for _, made in stored if made)
         self.produced += created
         self.discarded += discarded
+        no_answer = reasons.pop(NO_ANSWER, 0) > 0
         self._remember(observation, found, discarded, created, parsed,
-                       no_answer=NO_ANSWER in reasons)
+                       no_answer=no_answer)
         # Counted once the reading is stored: a store failure re-sends it.
         rejected = bool(parsed and discarded and not found)
         with self._lock:   # status() reads them from the dashboard's thread
             self.discard_reasons.update(reasons)
+            self.no_answer += no_answer
             if rejected:
                 self.rejected += 1
                 self.last_reject = ", ".join(

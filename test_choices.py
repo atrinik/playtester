@@ -300,13 +300,15 @@ class ChoiceBrokerTests(ChoiceTestCase):
         self.assertEqual(broker.decide(split).pick, "b")
         # Reasoning took the whole budget: her rules' pick, with its own
         # cause; no error and no back-off, and the next question is sent.
-        for index, message in enumerate((
-                {"content": "", "reasoning_content": "Let me weigh the boots"},
-                {"content": "Okay, let's see. The options are"})):
+        for index, (finish, message) in enumerate((
+                ("length", {"content": "", "reasoning_content": "Let me weigh the boots"}),
+                ("length", {"content": "Okay, let's see. The options are"}),
+                # Reasoning only with a "stop": no answer, not endpoint-down.
+                ("stop", {"content": None, "reasoning_content": "Hmm, the boots."}))):
             cut = self.request(key=f"cut-{index}")
             broker.decide(cut)
             self.replies.append((200, json.dumps({"choices": [{
-                "finish_reason": "length",
+                "finish_reason": finish,
                 "message": {"role": "assistant", **message}}]}).encode()))
             broker.step()
             decision = broker.decide(cut)

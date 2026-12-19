@@ -726,8 +726,12 @@ monologues, quest descriptions. It is **optional and off by default**:
   field, a paired or unclosed `<think>` block, or text that only a
   `</think>` ends) and a code fence are stripped first. An answer cut at
   the token limit with no JSON in it (reasoning took the budget) is no
-  answer: the reading is answered with nothing (`no-answer` on the
-  dashboard), with no back-off and no error. A fact is kept only if its kind is `key-name`,
+  answer, as is an answer with reasoning only (`content` null or empty):
+  the reading is answered with nothing (`no-answer` on the dashboard,
+  counted in `no_answer`, not as a discard), with no back-off and no
+  error. Prompt version `p2` came with this budget: every reading is read
+  once more, so those the old 1,024-token budget cut and skipped as
+  answered under `p1` get a real answer (GPU time is plentiful, owner). A fact is kept only if its kind is `key-name`,
   `key-holder`, `weakness`, `immunity` or `quest-part`, its name appears in
   the text and is one she knows (the names `facts.parse` matches,
   `AuthoredContent.names`), it is not a generic name (`key`, `special key`,
@@ -743,7 +747,7 @@ monologues, quest descriptions. It is **optional and off by default**:
   stores it. Its detail is the quote only when
   the quote is in the text. At most ten a reading. Everything else is
   discarded and counted. Kept facts have
-  `parser = "llm/<model>/p1"`, status `candidate` and confidence at most
+  `parser = "llm/<model>/p2"`, status `candidate` and confidence at most
   0.5.
 - **Hypotheses, enforced in code.** `facts.is_hypothesis` and
   `facts.HYPOTHESIS_PREFIX` name them. The store caps them at 0.5, never
@@ -1726,7 +1730,13 @@ XP and encounter safety), and the owner's active goals (`goals`, from
 answers `{"pick": id, "reason": text}` under a strict JSON schema whose
 `pick` is an enum of the allowed ids, with no `think` field (see the
 interpreter's output above), temperature 0 and 1,600 tokens (room for
-qwen3's reasoning before the short answer); the answer is validated again (an id outside the set
+qwen3's reasoning before the short answer). Measured on the owner's
+gateway (2026-12-18, model `medium`, about 117 tokens/s): with
+`"think": false` the answer was clean JSON in 98 tokens and 1 to 4 s but
+the wrong pick (a level-120 dragon spot for a level 61 fighter); with no
+`think` field it was clean JSON, the reasoning in `reasoning_content`,
+645 tokens in 5.5 s, and the right pick. So the reasoning stays on and
+the budget pays for it; the answer is validated again (an id outside the set
 is "out-of-set", anything else "invalid").
 
 **Off the tick loop.** `ChoiceBroker.decide` is a dictionary lookup and a
@@ -3193,7 +3203,7 @@ themselves.
 *As built* (4.3.3, "F17 as built"): `interpreter.py`, off unless
 `--interpreter-url` is set; one daemon thread, a 50-id drop-oldest queue,
 one request at a time, back-off to 10 minutes; hypotheses with parser
-`llm/<model>/p1`, read only by the dashboard and by F7's lock ranking
+`llm/<model>/p2`, read only by the dashboard and by F7's lock ranking
 through `BotMemory.hypotheses`.
 
 **W1. `feat(learning)`: watch the owner, passive.** The tile animation
