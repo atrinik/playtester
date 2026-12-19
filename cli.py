@@ -204,6 +204,26 @@ def parser() -> argparse.ArgumentParser:
              "never pass the key itself (default: no key)",
     )
     p.add_argument(
+        "--embed-url",
+        default=os.getenv("ATRINIK_BOT_EMBED_URL", ""),
+        help="an OpenAI-compatible embedding endpoint (POST {URL}/v1/embeddings) "
+             "for her memory by meaning: chat recall, lore and NPC search, "
+             "feedback near-duplicates and similar situations (default: "
+             "empty, off; nothing is sent)",
+    )
+    p.add_argument(
+        "--embed-model",
+        default=os.getenv("ATRINIK_BOT_EMBED_MODEL", "") or "nomic-embed-text:v1.5",
+        help="the embedding model the endpoint is asked for (default: %(default)s)",
+    )
+    p.add_argument(
+        "--embed-key-file", type=Path,
+        default=(Path(os.environ["ATRINIK_BOT_EMBED_KEY_FILE"])
+                 if os.getenv("ATRINIK_BOT_EMBED_KEY_FILE") else None),
+        help="owner-only (0600) file holding the embedding endpoint's bearer "
+             "key; never pass the key itself (default: no key)",
+    )
+    p.add_argument(
         "--food-obsolete", choices=hunger.SETTINGS,
         default=hunger.parse_setting(os.getenv("ATRINIK_BOT_FOOD_OBSOLETE", "")),
         help="whether food never drains on the server: on (the default, "
@@ -885,6 +905,39 @@ def start_choices(client: Any, args: argparse.Namespace, engine: Any = None) -> 
                                                if on))
 
 
+def start_embeddings(client: Any, args: argparse.Namespace,
+                     loop: asyncio.AbstractEventLoop) -> None:
+    """Start her text embeddings (embeddings.py) when the owner configured
+    an endpoint; otherwise the client keeps the off service and every
+    feature behaves as without it. A bad URL or key file leaves them off
+    with an error, and the game goes on. Run after the interpreter and
+    the choices start: their related-text lookups are set here."""
+    from . import embeddings, guidance
+
+    url = str(getattr(args, "embed_url", "") or "")
+    if not url.strip():
+        return
+    try:
+        service = embeddings.build(
+            url, model=str(getattr(args, "embed_model", "") or embeddings.DEFAULT_MODEL),
+            key_file=getattr(args, "embed_key_file", None), store=client._memory_store,
+            character=lambda: getattr(client, "_memory_character", "") or "",
+            terms=embeddings.loop_terms(client, loop),
+            guidance=lambda: guidance.store(client))
+    except embeddings.EmbeddingConfigError as error:
+        logging.getLogger(__name__).error("embeddings off: %s", error)
+        return
+    client.embeddings = service
+    for name in ("interpreter", "choices"):
+        # Lore and NPC text related to what each model reads (their own
+        # threads wait on it, never the loop).
+        user = getattr(client, name, None)
+        if getattr(user, "active", False) and hasattr(user, "related"):
+            user.related = service.related
+    service.start()
+    logging.getLogger(__name__).info("embeddings on: %s", service.model)
+
+
 def build_chat(client: Any, graph: Any, args: argparse.Namespace) -> Any:
     """The dashboard's Sera chat (sera_chat.py): off without --chat-url. A
     bad URL or key file leaves it off with an error, and the game goes on."""
@@ -1045,6 +1098,7 @@ async def main_async(args: argparse.Namespace) -> None:
                     "operator assist unavailable: %s", error)
         start_interpreter(client, args)
         start_choices(client, args, engine)
+        start_embeddings(client, args, asyncio.get_running_loop())
         from .controls import controls_socket_path
 
         web_server = WebControlServer(
@@ -1107,6 +1161,8 @@ async def main_async(args: argparse.Namespace) -> None:
             client.interpreter.stop()
         if hasattr(getattr(client, "choices", None), "stop"):
             client.choices.stop()
+        if hasattr(getattr(client, "embeddings", None), "stop"):
+            client.embeddings.stop()
         if client.farm_analyzer is not None:
             await client.farm_analyzer.close()
         if web_server is not None:

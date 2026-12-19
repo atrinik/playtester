@@ -42,7 +42,7 @@ from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_far
                          ShopUpgradeSweepTask, WorldGraph, key_hunt_retry_at)
 from . import route_blocks
 from . import terrain
-from . import internals, route_events, route_shadow, sera_chat, storage
+from . import embeddings, internals, route_events, route_shadow, sera_chat, storage
 from .choices import ChoiceBroker
 from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
@@ -68,6 +68,10 @@ STATIC = Path(__file__).with_name("web_static")
 # no plugins, no framing and no <base> rewriting.
 # The longest the Knowledge tab waits for a locked database (seconds).
 KNOWLEDGE_READ_TIMEOUT = 0.25
+# /api/search (embeddings.py): its scopes and the longest query.
+SEARCH_SCOPES = {"knowledge": embeddings.KNOWLEDGE_KINDS,
+                 "situations": embeddings.SITUATION_KINDS}
+SEARCH_QUERY_CHARS = 500
 CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; object-src 'none'; "
                            "frame-ancestors 'none'; base-uri 'none'")
 
@@ -1106,6 +1110,8 @@ class DashboardState:
             # Her model-made choices (choices.py): counts and recent ones.
             **({"choices": self.choices()}
                if include is None or "choices" in include else {}),
+            # Her text embeddings (embeddings.py): in-memory counters.
+            "embeddings": self.embeddings(),
             # The Internals tab (internals.py): the slow poll's too.
             **({"internals": self.internals()}
                if include is None or "internals" in include else {}),
@@ -1121,6 +1127,15 @@ class DashboardState:
         except Exception as error:   # never let the panel break /api/state
             log.warning("internals panel unavailable: %s", error)
             return {"error": "internals unavailable"}
+
+    def embeddings(self) -> dict[str, Any]:
+        """Her embedding worker's readout (embeddings.py): on or off, the
+        model, its queues, counts per kind, the held near-duplicate
+        reports and errors. In-memory only; never the endpoint or its key."""
+        try:
+            return embeddings.service(self.client).status()
+        except Exception:   # never let the readout break /api/state
+            return embeddings.OFF.status()
 
     def interpreter(self) -> dict[str, Any]:
         """The optional interpreter's indicator (interpreter.py): off or the
@@ -1619,6 +1634,15 @@ class WebControlServer:
                     self.client.config, "persist_tile_facts", False)),
                 "authored_index": getattr(self.client, "authored_content", None) is not None}))
             return
+        if method == "GET" and path == "/api/search":
+            # Her embedding index (embeddings.py), read-only:
+            # ?scope=knowledge|situations&query=TEXT&limit=N. The texts were
+            # screened with her full private terms when embedded; the
+            # controls tools screen them again. The lookup runs on the
+            # embedding worker: this awaits it, never blocks the loop.
+            status, result = await self._search(parse_qs(query))
+            await self._reply(writer, status, _json_bytes(result))
+            return
         if method == "GET" and path == "/api/terrain":
             # Her fights by terrain (terrain.py), read-only: the newest
             # ?limit=N (up to 200) and the decayed rates over all kept.
@@ -1826,6 +1850,38 @@ class WebControlServer:
             self._authored_key, self._authored_cache = key, names
             self._map_paths = sorted(getattr(self.graph, "nodes", {}))
         return self._authored_cache
+
+    async def _search(self, params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        """/api/search: lore and NPC text (scope "knowledge") or past
+        situations (scope "situations", her situation now when no query is
+        given), by meaning. Off without an embedding endpoint."""
+        scope = (params.get("scope") or ["knowledge"])[0]
+        if scope not in SEARCH_SCOPES:
+            return 400, {"error": "scope must be knowledge or situations"}
+        text = " ".join((params.get("query") or [""])[0].split())[:SEARCH_QUERY_CHARS]
+        try:
+            limit = max(1, min(int((params.get("limit") or ["8"])[0]), 20))
+        except ValueError:
+            return 400, {"error": "limit must be a number"}
+        service = embeddings.service(self.client)
+        if not service.active:
+            return 200, {"enabled": False, "scope": scope, "hits": [],
+                         "note": "embeddings are off: the owner sets --embed-url"}
+        role = "query"
+        if scope == "situations" and not text:
+            text, role = embeddings.current_situation(self.client, self.engine), "document"
+        if not text:
+            return 400, {"error": "say what to look for"}
+        hits = await service.search_async(text, SEARCH_SCOPES[scope], limit=limit, role=role)
+        result: dict[str, Any] = {"enabled": True, "scope": scope, "model": service.model,
+                                  "hits": [] if hits is None else hits}
+        if scope == "situations":
+            result["situation"] = text
+            result["note"] = "for information only: it never decides a fight"
+        if hits is None:
+            result["error"] = ("no answer from the embedding endpoint"
+                               + (f" ({service.last_error})" if service.last_error else ""))
+        return 200, result
 
     def _terrain(self, params: dict[str, list[str]]) -> dict[str, Any]:
         """The Terrain panel: recent fights and the learned rates."""

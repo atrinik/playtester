@@ -125,6 +125,25 @@
   credentials, and every one expires. Anyone on the LAN may chat and
   confirm (owner default); `sera_chat.may_confirm` is the seam for an
   Access check.
+- Text embeddings (docs/LEARNING_AND_FEEDBACK.md 4.16, `embeddings.py`)
+  stay off unless the owner sets `--embed-url`. Without it, chat turns,
+  interpreter and choice requests, the feedback screen and every read
+  must stay exactly as they were. Every text passes her full private-term
+  screen (`client.feedback_private_terms`, the endpoint key, long
+  key-like strings) before it is embedded, stored or used as a query.
+  Never embed a credential, a `password` fact or a report body. The tick
+  loop only queues work and reads results that are ready, and the
+  blocking calls refuse a loop thread. Similar situations read and inform
+  only: no task, route, fight or safety code may read embeddings. The
+  meaning dedupe matches only open public issues (filed, with a URL) of
+  another producer (`feedback.producer_key`, never subject prefixes). It
+  only holds one of her drafts, reversibly, with the matched id in its
+  `error`, never in a terminal status, and never holds the owner's chat
+  reports. The exact fingerprint dedupe still runs first. Never resolve
+  a future while holding the service's lock, and never take that lock in
+  a future callback.
+  `/api/search` (scope `knowledge` or `situations`) is a read route in
+  `controls.ROUTES`.
 - Lock trials (docs/LEARNING_AND_FEEDBACK.md 4.4, `lock_trials.py`) run
   only behind the off-by-default `try_locks` flag; with it off she only
   records `lock-trial-shadow` decisions. Facts, LLM facts included, may

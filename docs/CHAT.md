@@ -44,6 +44,16 @@ guidance.
   turns are summarised by the model into the session's summary, which the
   next turns read as a dashboard note in the conversation (never as a
   system message: the turns it was made from quoted game text).
+- With embeddings on (`--embed-url`, docs/LEARNING_AND_FEEDBACK.md 4.16),
+  each turn also reads up to 6 related earlier notes, chosen by meaning:
+  earlier turns, active guidance and facts. They come as a
+  `[dashboard] Related notes` message under the untrusted-text notice,
+  beside the summary and before the history. Turns already in the
+  history are left out. With embeddings off, or the endpoint backed off
+  after an error, a turn is exactly as before: no note, and the
+  `search_knowledge` and `find_similar_situations` tools are not offered.
+  A lookup that is only slow (more than 3 s) gives no note, but the tools
+  are still offered.
 - **Reasoning** (`local_model.split_message`) never reaches the answer:
   a `reasoning_content` or `reasoning` field, a paired or unclosed
   `<think>` block, and text that only a bare `</think>` ends (the live
@@ -252,7 +262,12 @@ report is
 deduplicated by the owner's message, normalised (NFKC, casefold, words
 only): the same message again is another occurrence of the same draft,
 whatever kind or repo the model gives it. A refusal goes back to
-the model with its reason, and nothing is stored. Her periodic screen
+the model with its reason, and nothing is stored. With embeddings on, a
+new report is also compared by meaning with the open public issues
+(4.16). The check waits at most 5 s. On a match the result names
+`near_duplicate_of`, the similarity and a note, so the reply can say "this
+looks like #N", and the report is still filed. The owner's own reports are
+never held. Her periodic screen
 queues the draft, and the separate filer files it as usual. No chat
 code reads the App key; the dashboard still has no `/api/feedback`
 write route.

@@ -37241,8 +37241,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=49", page)
-        self.assertIn(b"/style.css?v=22", page)
+        self.assertIn(b"/app.js?v=50", page)
+        self.assertIn(b"/style.css?v=23", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -62092,6 +62092,12 @@ from .test_choices import (ChoiceBrokerTests, ChoiceSaleTests, ChoiceSafetyTests
 from .test_sera_chat import (ChatRouteTests, FeedbackTests, GuidanceTests,  # noqa: E402,F401
                              HintAutoplayTests, OverrideTests, ProposalTests,
                              SeraTabTests)
+
+# Her text embeddings (embeddings.py) and the four features that read them.
+from .test_embeddings import (ChatOffParityTests, ChatRecallTests,  # noqa: E402,F401
+                              DashboardTests, EmbeddingUnitTests, FeedbackDedupeTests,
+                              FeedbackOffParityTests, KnowledgeSearchTests, LoopTests,
+                              SituationTests)
 
 
 if __name__ == "__main__":

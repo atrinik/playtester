@@ -500,6 +500,10 @@ class BotMemory:
             _add_column(db, "feedback_items", "synced_version TEXT")
             _add_column(db, "feedback_items", "issue_body_sha TEXT")
             _add_column(db, "feedback_items", "previous_issue_url TEXT")
+            # The meaning dedupe (embeddings.py): a hash of an item's kind,
+            # repo and claim, which each of her producers fixes, so two
+            # reports of one producer are never compared by meaning.
+            _add_column(db, "feedback_items", "producer TEXT NOT NULL DEFAULT ''")
             _add_column(db, "feedback_items", "fixed_version TEXT")
             # A draft that came back after its issue was fixed: the version it
             # was fixed in, so pattern producers count only newer events as
@@ -664,6 +668,33 @@ class BotMemory:
                        data_json TEXT NOT NULL,
                        PRIMARY KEY (server, account, character, id)
                    )""")
+            # Her text embeddings (embeddings.py): one vector a source item
+            # (kind, ref), keyed by the model and a hash of the text sent,
+            # stored as normalised little-endian float32. The text is the
+            # screened copy that was embedded. At most
+            # embeddings.CAPS[kind] rows a kind.
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS embeddings (
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       kind TEXT NOT NULL,
+                       ref TEXT NOT NULL,
+                       model TEXT NOT NULL,
+                       text_hash TEXT NOT NULL,
+                       at REAL NOT NULL,
+                       dims INTEGER NOT NULL,
+                       vector BLOB NOT NULL,
+                       text TEXT NOT NULL,
+                       meta_json TEXT NOT NULL DEFAULT '{}',
+                       PRIMARY KEY (server, account, character, kind, ref)
+                   )""")
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS embeddings_by_hash
+                   ON embeddings (server, account, character, model, text_hash)""")
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS embeddings_by_kind
+                   ON embeddings (server, account, character, kind, model, at)""")
         self._chat_appends = 0
         self._observation_inserts = 0
         self._fact_inserts = 0
@@ -2389,6 +2420,217 @@ class BotMemory:
                          AND status != 'active'
                        ORDER BY updated_at DESC LIMIT -1 OFFSET ?)""",
                 (*scope, *scope, GUIDANCE_ROW_LIMIT))
+
+    # -- Text embeddings (embeddings.py) --------------------------------------
+
+    def embedding_index(self, character: str, kind: str, refs: Iterable[str], *,
+                        timeout: float = 10.0) -> dict[str, tuple[str, str]]:
+        """(model, text_hash) of each stored ``ref`` of ``kind``."""
+        wanted = sorted({str(ref) for ref in refs})
+        found: dict[str, tuple[str, str]] = {}
+        with self._connect(timeout) as db:
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start:start + 500]
+                for ref, model, digest in db.execute(
+                        f"""SELECT ref, model, text_hash FROM embeddings
+                            WHERE server = ? AND account = ? AND character = ? AND kind = ?
+                              AND ref IN ({", ".join("?" * len(chunk))})""",
+                        (self.server, self.account, character.casefold(), kind, *chunk)):
+                    found[str(ref)] = (str(model), str(digest))
+        return found
+
+    def embedding_vectors_by_hash(self, character: str, model: str, hashes: Iterable[str], *,
+                                  timeout: float = 10.0) -> dict[str, bytes]:
+        """A stored vector for each text hash already embedded with ``model``
+        (under any kind or ref): unchanged text is never sent twice."""
+        wanted = sorted({str(digest) for digest in hashes})
+        found: dict[str, bytes] = {}
+        with self._connect(timeout) as db:
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start:start + 500]
+                for digest, vector in db.execute(
+                        f"""SELECT text_hash, vector FROM embeddings
+                            WHERE server = ? AND account = ? AND character = ? AND model = ?
+                              AND text_hash IN ({", ".join("?" * len(chunk))})""",
+                        (self.server, self.account, character.casefold(), model, *chunk)):
+                    found.setdefault(str(digest), bytes(vector))
+        return found
+
+    def store_embeddings(self, character: str, rows: Iterable[dict[str, Any]], *,
+                         model: str, caps: dict[str, int],
+                         timeout: float = 10.0) -> int:
+        """Insert or replace vectors (embeddings.py's rows), then keep at most
+        ``caps[kind]`` rows of each kind written: rows of another model go
+        first, then the oldest."""
+        folded = character.casefold()
+        kinds: set[str] = set()
+        written = 0
+        with self._connect(timeout) as db:
+            for row in rows:
+                kinds.add(str(row["kind"]))
+                db.execute(
+                    """INSERT INTO embeddings (server, account, character, kind, ref, model,
+                           text_hash, at, dims, vector, text, meta_json)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT (server, account, character, kind, ref) DO UPDATE SET
+                           model = excluded.model, text_hash = excluded.text_hash,
+                           at = excluded.at, dims = excluded.dims,
+                           vector = excluded.vector, text = excluded.text,
+                           meta_json = excluded.meta_json""",
+                    (self.server, self.account, folded, str(row["kind"]), str(row["ref"]),
+                     str(row["model"]), str(row["text_hash"]), float(row["at"]),
+                     int(row["dims"]), sqlite3.Binary(row["vector"]), str(row["text"]),
+                     json.dumps(row.get("meta") or {}, ensure_ascii=False,
+                                separators=(",", ":"), default=str)))
+                written += 1
+            for kind in kinds:
+                db.execute(
+                    """DELETE FROM embeddings WHERE rowid IN (
+                           SELECT rowid FROM embeddings
+                           WHERE server = ? AND account = ? AND character = ? AND kind = ?
+                           ORDER BY model = ? DESC, at DESC LIMIT -1 OFFSET ?)""",
+                    (self.server, self.account, folded, kind, model,
+                     max(0, int(caps.get(kind, 0)))))
+        return written
+
+    def embedding_candidates(self, character: str, model: str, kinds: Iterable[str], *,
+                             limit: int, refs: Iterable[str] | None = None,
+                             timeout: float = 10.0) -> list[dict[str, Any]]:
+        """The newest ``limit`` vectors of each kind made with ``model``
+        (with ``refs``, only those), for a search."""
+        out: list[dict[str, Any]] = []
+        wanted = None if refs is None else sorted({str(ref) for ref in refs})
+        with self._connect(timeout) as db:
+            for kind in kinds:
+                query = """SELECT kind, ref, at, vector, text, meta_json FROM embeddings
+                           WHERE server = ? AND account = ? AND character = ? AND kind = ?
+                             AND model = ?"""
+                params: list[Any] = [self.server, self.account, character.casefold(), kind,
+                                     model]
+                if wanted is not None:
+                    if not wanted:
+                        continue
+                    query += f" AND ref IN ({', '.join('?' * len(wanted[:2000]))})"
+                    params += wanted[:2000]
+                query += " ORDER BY at DESC LIMIT ?"
+                params.append(max(1, int(limit)))
+                for kind_, ref, at, vector, text, meta in db.execute(query, params):
+                    try:
+                        decoded = json.loads(meta or "{}")
+                    except ValueError:
+                        decoded = {}
+                    out.append({"kind": str(kind_), "ref": str(ref), "at": float(at),
+                                "vector": bytes(vector), "text": str(text),
+                                "meta": decoded if isinstance(decoded, dict) else {}})
+        return out
+
+    def prune_embeddings(self, character: str, kind: str, keep: Iterable[str], *,
+                         timeout: float = 10.0) -> int:
+        """Delete the ``kind`` rows whose item is no longer among ``keep``
+        (its source is gone: a deleted fact, ended guidance); returns how
+        many went."""
+        refs = json.dumps(sorted({str(ref) for ref in keep}))
+        with self._connect(timeout) as db:
+            return db.execute(
+                """DELETE FROM embeddings
+                   WHERE server = ? AND account = ? AND character = ? AND kind = ?
+                     AND ref NOT IN (SELECT value FROM json_each(?))""",
+                (self.server, self.account, character.casefold(), kind, refs)).rowcount
+
+    def embedding_counts(self, character: str, model: str, *,
+                         timeout: float = 10.0) -> dict[str, dict[str, int]]:
+        """Stored vectors per kind: ``current`` (made with ``model``) and
+        ``stale`` (another model's, re-embedded as the sweep reaches them)."""
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                """SELECT kind, model = ?, count(*) FROM embeddings
+                   WHERE server = ? AND account = ? AND character = ?
+                   GROUP BY kind, model = ?""",
+                (model, self.server, self.account, character.casefold(), model)).fetchall()
+        counts: dict[str, dict[str, int]] = {}
+        for kind, current, count in rows:
+            entry = counts.setdefault(str(kind), {"current": 0, "stale": 0})
+            entry["current" if current else "stale"] += int(count)
+        return counts
+
+    def sera_recent_turns(self, character: str, *, roles: Iterable[str] = ("owner", "sera"),
+                          limit: int = 1000, timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Her newest chat turns of these roles across every conversation,
+        newest first (embeddings.py indexes them)."""
+        wanted = sorted({str(role) for role in roles}) or ["owner"]
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                f"""SELECT id, session, at, role, text FROM sera_turns
+                    WHERE server = ? AND account = ? AND character = ?
+                      AND role IN ({", ".join("?" * len(wanted))})
+                    ORDER BY id DESC LIMIT ?""",
+                (self.server, self.account, character.casefold(), *wanted,
+                 max(1, min(int(limit), SERA_TURN_LIMIT)))).fetchall()
+        return [{"id": int(turn), "session": str(session), "at": float(at),
+                 "role": str(role), "text": str(text)}
+                for turn, session, at, role, text in rows]
+
+    def reading_observations(self, character: str, kinds: Iterable[str], *,
+                             limit: int = 1000, timeout: float = 10.0
+                             ) -> list[dict[str, Any]]:
+        """Her newest authored readings of these source kinds (books,
+        scrolls, quest texts), newest first (embeddings.py indexes them)."""
+        wanted = sorted({str(kind) for kind in kinds})
+        if not wanted:
+            return []
+        columns = ("id", "last_at", "map", "source_kind", "source_key", "source_name", "text")
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                f"""SELECT {", ".join(columns)} FROM observations
+                    WHERE server = ? AND account = ? AND character = ? AND authored = 1
+                      AND source_kind IN ({", ".join("?" * len(wanted))})
+                    ORDER BY last_at DESC, id DESC LIMIT ?""",
+                (self.server, self.account, character.casefold(), *wanted,
+                 max(1, min(int(limit), OBSERVATION_ROW_LIMIT)))).fetchall()
+        return [dict(zip(columns, row)) for row in rows]
+
+    def set_feedback_producer(self, character: str, item_id: int, producer: str, *,
+                              timeout: float = FEEDBACK_SAVE_TIMEOUT) -> None:
+        """Record an item's producer key (feedback.producer_key) once."""
+        with self._connect(timeout) as db:
+            db.execute(
+                """UPDATE feedback_items SET producer = ?
+                   WHERE server = ? AND account = ? AND character = ? AND id = ?
+                     AND producer = ''""",
+                (str(producer), self.server, self.account, character.casefold(),
+                 int(item_id)))
+
+    def feedback_dedupe_rows(self, character: str, *, ids: Iterable[int] | None = None,
+                             statuses: Iterable[str] | None = None,
+                             limit: int = 2000, timeout: float = 10.0
+                             ) -> list[dict[str, Any]]:
+        """What the meaning dedupe (embeddings.py) compares: each item's id,
+        repo, kind, subject, producer key, title, status, issue URL, withheld
+        flag, error, text version and evidence, most recently seen first;
+        with ``ids`` or ``statuses``, only those. Never the body."""
+        columns = ("id", "repo", "kind", "subject", "producer", "title", "status",
+                   "issue_url", "withheld", "error", "updated_at", "last_seen",
+                   "evidence_json")
+        query = f"""SELECT {", ".join(columns)} FROM feedback_items
+                    WHERE server = ? AND account = ? AND character = ?"""
+        params: list[Any] = [self.server, self.account, character.casefold()]
+        if ids is not None:
+            wanted = sorted({int(item) for item in ids})[:1000]
+            if not wanted:
+                return []
+            query += f" AND id IN ({', '.join('?' * len(wanted))})"
+            params += wanted
+        if statuses is not None:
+            states = sorted({str(status) for status in statuses})
+            if not states:
+                return []
+            query += f" AND status IN ({', '.join('?' * len(states))})"
+            params += states
+        query += " ORDER BY last_seen DESC, id DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 5000)))
+        with self._connect(timeout) as db:
+            rows = db.execute(query, params).fetchall()
+        return [dict(zip(columns, row)) for row in rows]
 
     def guidance_rows(self, character: str, *, timeout: float = 10.0
                       ) -> list[dict[str, Any]]:

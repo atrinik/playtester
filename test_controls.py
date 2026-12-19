@@ -157,7 +157,7 @@ class ControlsRegistryTests(unittest.TestCase):
         self.assertEqual(by_risk[controls.READ], {
             "get_state", "get_view", "get_inventory", "get_equipment", "get_quests",
             "get_knowledge", "get_metrics", "get_recent_activity", "get_farming",
-            "get_routes"})
+            "get_routes", "search_knowledge", "find_similar_situations"})
         self.assertTrue(all(name.startswith("act_") for name in by_risk[controls.RAW]))
         # The chat agent's filter (PR C): reads alone, or the proposals.
         reads = controls.openai_tools([controls.READ])
@@ -256,7 +256,8 @@ class ControlsRegistryTests(unittest.TestCase):
         # route is refused before a connection is made.
         self.assertEqual(controls.LoopbackDashboard.ROUTES, {
             ("GET", "/api/state"), ("GET", "/api/knowledge"), ("GET", "/metrics"),
-            ("GET", "/api/private-terms"), ("POST", "/api/task"), ("POST", "/api/action")})
+            ("GET", "/api/private-terms"), ("GET", "/api/search"), ("POST", "/api/task"),
+            ("POST", "/api/action")})
         dashboard = controls.LoopbackDashboard(socket_path="/nonexistent/controls.sock")
         for method, path in (("POST", "/api/operator-assist"), ("GET", "/api/feedback"),
                              ("POST", "/api/route-blocks"), ("GET", "/api/chat"),
@@ -369,6 +370,12 @@ class FakeDashboard:
                  "parser": "key-name/1", "confidence": 0.8, "status": "confirmed"},
                 {"kind": "key-holder", "subject": "book:x", "value": "kobold",
                  "parser": "llm/medium/p1", "confidence": 0.5, "status": "candidate"}]}
+        elif path == "/api/search":
+            # Embedded texts; a name in one is screened by the tool.
+            payload = {"enabled": True, "scope": "knowledge", "hits": [
+                {"kind": "lore", "ref": "1:0", "similarity": 0.8,
+                 "text": "Mallory keeps the brass key", "at": 1.0,
+                 "meta": {"source": "book", "name": "Opal Star's diary"}}]}
         elif path == "/metrics":
             content_type, payload = "text/plain", (
                 "# HELP atrinik_playtester_up Up.\n# TYPE atrinik_playtester_up gauge\n"
@@ -620,7 +627,8 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
                          ["You hit the kobold.", "Welcome, <player>."])
         for tool in controls.tools([controls.READ]):
             with self.subTest(tool.name):
-                text = json.dumps(await self.read(tool.name)).casefold()
+                args = {"query": "brass key"} if "query" in tool.required else {}
+                text = json.dumps(await self.read(tool.name, args)).casefold()
                 for name in TERMS:
                     self.assertNotIn(name.casefold(), text)
         # Without the names nothing is read.
@@ -723,7 +731,7 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
                    "text": "hi", "command": "/version", "name": "all",
                    "destination": "/m", "objective": "xp", "build": "auto",
                    "banker": "Bob", "container": "chest", "patterns": ["rat"],
-                   "tags": [1], "analyzer_spot": "/spot"}
+                   "tags": [1], "analyzer_spot": "/spot", "query": "brass key"}
         for tool in controls.TOOLS:
             args = {name: samples[name] for name in tool.required}
             if tool.name == "task_farm_circuit":
@@ -783,8 +791,9 @@ class ControlsDashboardTests(unittest.IsolatedAsyncioTestCase):
 
         for tool in controls.tools([controls.READ]):
             with self.subTest(tool.name):
-                result = await controls.run(tool.name, {"trends": True}
-                                            if tool.name == "get_metrics" else {}, recording)
+                args = ({"trends": True} if tool.name == "get_metrics" else
+                        {"query": "a key"} if tool.name == "search_knowledge" else {})
+                result = await controls.run(tool.name, args, recording)
                 self.assertIsInstance(result["untrusted_game_text"], dict)
         # Every section a tool asks for is a key the real /api/state sends.
         _, _, raw = await self.backend("GET", "/api/state")

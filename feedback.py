@@ -114,6 +114,15 @@ def fingerprint(kind: str, repo: str, subject: str, claim: str) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+def producer_key(kind: str, repo: str, claim: str) -> str:
+    """Which producer made a report: each of hers fixes its kind, repo and
+    claim (the owner chat's claim is the owner's message), so this hash
+    tells two producers apart without reading their subjects. The meaning
+    dedupe never compares two reports of one producer (embeddings.py)."""
+    material = "\n".join((kind, repo, " ".join(claim.split()).casefold()))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
 def short_fingerprint(digest: str) -> str:
     """The form drafts and issues show: ``pt-`` and 12 hex digits."""
     return f"pt-{digest[:12]}"
@@ -496,7 +505,7 @@ def note(memory: Any, character: str, finding: Finding, *, at: float | None = No
                 "issue_type": finding.issue_type}
 
     try:
-        return memory.record_feedback(
+        found = memory.record_feedback(
             character, fingerprint=digest, repo=finding.repo, kind=finding.kind,
             subject=finding.subject, at=at, occurrence=finding.occurrence,
             build=build, timeout=timeout,
@@ -512,6 +521,17 @@ def note(memory: Any, character: str, finding: Finding, *, at: float | None = No
         except Exception as error:
             log.warning("feedback draft %s not withheld: %s", short_fingerprint(digest), error)
         return None
+    # Its producer, for the meaning dedupe (embeddings.py): best effort,
+    # an item without one is never compared.
+    setter = getattr(memory, "set_feedback_producer", None)
+    if setter is not None:
+        try:
+            setter(character, found[0], producer_key(finding.kind, finding.repo,
+                                                     finding.claim), timeout=timeout)
+        except Exception as error:
+            log.info("feedback draft %s: producer not recorded: %s",
+                     short_fingerprint(digest), error)
+    return found
 
 
 WITHHELD_TITLE = "(withheld: it names a private term)"

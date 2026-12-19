@@ -33,6 +33,7 @@ from .memory import FEEDBACK_RENDER_STATUSES, FEEDBACK_SYNC_STATUSES, BotMemory
 from .metrics import BotMetrics
 from . import facts as fact_parsers
 from .choices import ChoiceBroker
+from . import embeddings
 from .interpreter import NullInterpreter, SOURCES as _INTERPRETER_SOURCES
 from . import feedback
 from . import feedback_producers
@@ -3436,9 +3437,13 @@ class AtrinikClient:
             memory.mark_feedback_screened(character, [int(item["id"]) for item in clean],
                                           versions=versions, refresh=True, at=read_at,
                                           timeout=FEEDBACK_READ_TIMEOUT)
+            # The meaning dedupe (embeddings.py; {} when it is off): a
+            # draft of hers like an open public issue is held, and a
+            # draft whose verdict is not in yet waits a pass or two.
+            queue = self._dedupe_feedback(memory, character, clean, read_at)
             # A per-map strict draft left unmerged is never queued on its
             # own (BotMemory.queue_feedback refuses it).
-            memory.queue_feedback(character, clean, at=read_at,
+            memory.queue_feedback(character, queue, at=read_at,
                                   timeout=FEEDBACK_READ_TIMEOUT)
             self.feedback_attention = memory.feedback_attention(
                 character, timeout=FEEDBACK_READ_TIMEOUT)
@@ -3446,6 +3451,58 @@ class AtrinikClient:
             log.warning("feedback queue not screened: %s", error)
             return 0
         return len(clean)
+
+    def _dedupe_feedback(self, memory: BotMemory, character: str,
+                         items: list[dict[str, Any]], at: float) -> list[dict[str, Any]]:
+        """The screened items to queue: without the drafts of hers the
+        embedding worker found near-duplicates of an open public issue
+        (each held as a draft, the matched item in its ``error``) and the
+        drafts it has not judged yet. A held draft whose match is no
+        longer an open filed issue is judged again, and queued when nothing
+        open matches. The owner's chat reports are never held. Never
+        waits: the verdicts are the worker's."""
+        service = embeddings.service(self)
+        verdicts = service.feedback_verdicts(items, at)
+        if not verdicts:
+            return items
+        duplicates = {item_id: verdict for item_id, verdict in verdicts.items()
+                      if verdict[0] == "duplicate"}
+        matches: dict[int, dict[str, Any]] = {}
+        if duplicates:
+            for row in memory.feedback_dedupe_rows(
+                    character, ids={verdict[1] for verdict in duplicates.values()},
+                    timeout=FEEDBACK_READ_TIMEOUT):
+                matches[int(row["id"])] = row
+        out = []
+        for item in items:
+            verdict = verdicts.get(int(item["id"]))
+            if verdict is None or verdict[0] not in ("duplicate", "hold"):
+                if str(item.get("error") or "").startswith(embeddings.HELD_NOTE):
+                    service.note_release(int(item["id"]))
+                    log.info("feedback item %s released: no open issue matches it now",
+                             item["id"])
+                out.append(item)
+                continue
+            if verdict[0] == "hold":
+                continue
+            _, matched, score = verdict
+            match = matches.get(int(matched))
+            if match is None or not embeddings.open_issue(match):
+                # Its match was closed, fixed or never filed after all: judged
+                # again (held until then, as any draft waiting for one).
+                service.forget_verdict(item, at)
+                continue
+            note = (f"{embeddings.HELD_NOTE}{matched} ({match.get('issue_url')}, "
+                    f"similarity {score:.2f}, {service.model}); queued once that issue "
+                    "is no longer open")
+            if item.get("error") != note and memory.update_feedback(
+                    character, int(item["id"]), expect_status=(item["status"],),
+                    updated_at=item["updated_at"], fields={"error": note},
+                    timeout=FEEDBACK_READ_TIMEOUT):
+                log.info("feedback item %s held: a near-duplicate of #%s (%.2f)",
+                         item["id"], matched, score)
+            service.note_hold(int(item["id"]), int(matched), float(score))
+        return out
 
     def merge_strict_drafts(self, character: str) -> int:
         """Merge the per-map strict-route drafts of before into the one
@@ -4323,9 +4380,21 @@ class AtrinikClient:
                 raise ProtocolError(f"unknown interface field {kind}")
         interface.text = "".join(texts)
         self.state.interface = interface
+        self._offer_dialogue(interface)
         if update_bank_balance(self.state, interface.text):
             self.set_bank_balance(self.state.bank_balance)
         await self.emit("interface", interface)
+
+    def _offer_dialogue(self, interface: InterfaceState) -> None:
+        """An NPC's dialog for her embedding index (embeddings.py): a deque
+        append, a no-op when embeddings are off. The worker screens it."""
+        service = embeddings.service(self)
+        if not service.active or not interface.title or not interface.text.strip():
+            return
+        title = interface.title.strip()
+        digest = text_hash(f"{title}\n{interface.text}")
+        service.offer(embeddings.NPC, f"npc:{digest}", f"{title}: {interface.text}",
+                      {"source": "npc", "name": title, "map": self.state.map.path})
 
     async def _handle_book(self, cur: Cursor, raw: bytes) -> None:
         self.state.books.append(raw)
