@@ -512,4 +512,3 @@ def stream_completion(transport: StreamTransport, url: str, key: str,
     if calls:
         message["tool_calls"] = calls
     return message, finish
-
