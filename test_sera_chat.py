@@ -2136,6 +2136,39 @@ class StreamParsingTests(unittest.TestCase):
             local_model.stream_completion(gateway, "http://g.test/v1/chat/completions", "",
                                           {}, timeout=30, clock=clock)
 
+    def test_the_urllib_stream_transport_reads_a_real_stream(self):
+        import http.server
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path.endswith("/bad"):
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for line in sse({"reasoning_content": "Hm."}, {"content": "Hi."}):
+                    self.wfile.write(line)
+                    self.wfile.flush()
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        message, finish = local_model.stream_completion(
+            local_model.urllib_stream_transport, f"{base}/v1/chat/completions", "k",
+            {"model": "m"}, timeout=10, idle=5)
+        self.assertEqual((message["content"], message["reasoning_content"], finish),
+                         ("Hi.", "Hm.", "stop"))
+        with self.assertRaises(local_model.StreamUnavailable):
+            local_model.stream_completion(local_model.urllib_stream_transport,
+                                          f"{base}/bad", "k", {}, timeout=10, idle=5)
+
     def test_a_think_tag_in_the_content_splits_as_the_whole_answer_does(self):
         lines = sse({"content": "Mull it over.\n</thi"}, {"content": "nk>\n\nIn Town."})
         message, _, _, _ = self.stream(pieces(lines, 5))
