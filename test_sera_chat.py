@@ -1702,7 +1702,7 @@ class StagedTurnTests(SeraFixture):
                              sera_chat.TOOL_RESULT_CHARS + 200)
 
     async def test_a_failed_condense_answers_from_the_trimmed_read(self):
-        for failure in (reply("length", content="", reasoning_content="So long"),
+        for failure in (reply("length", content="She is in To", reasoning_content="So"),
                         reply(content="", reasoning_content="nothing"), None):
             self.gateway.requests.clear()
             answers = [completion("", [("get_inventory", {})])]
@@ -1731,7 +1731,8 @@ class StagedTurnTests(SeraFixture):
             self.assertEqual((row["role"], row["text"]), ("sera", "She is in Town."))
 
     async def test_no_condense_when_the_turn_is_nearly_out_of_time(self):
-        self.chat.turn_seconds = sera_chat.CONDENSE_RESERVE
+        # Time for a short condense, but not with the answer's reserve kept.
+        self.chat.turn_seconds = sera_chat.CONDENSE_RESERVE + 3
         await self.say("Where is she?", completion("", [("get_inventory", {})]),
                        completion("She is in Town."))
         self.assertEqual(len(self.gateway.requests), 2)
