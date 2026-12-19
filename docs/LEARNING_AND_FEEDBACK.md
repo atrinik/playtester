@@ -1228,10 +1228,11 @@ itself (section 2's starvation loop, futile casts) go to
   record of filed items (`issue_url`) is the authoritative dedup source, so
   remote search is a second check only.
 - **By meaning, with embeddings only** (4.16). Before her screen queues
-  a draft, it is compared with the open queued and filed reports of the
-  same repository. A near-duplicate (similarity 0.92 or more) is marked
-  `duplicate`, with the matched item's id in its `error`. Without
-  `--embed-url` this step does nothing.
+  a draft, it is compared with the open public issues of the
+  same repository. A near-duplicate (similarity 0.92 or more) of an open
+  public issue stays a draft, held with the matched item's id in its
+  `error`, until that issue is no longer open. Without `--embed-url`
+  this step does nothing.
 - **Remote, once queued only.** Nothing is searched before the running bot
   has screened and queued an item (principle 6). Then the filer searches
   the target repo, with its installation token, for the fingerprint and
@@ -1814,9 +1815,9 @@ nothing is sent, no request changes, and every draft is queued as before.
 
 | Feature | What is embedded | Where it is read |
 | --- | --- | --- |
-| Chat memory recall | her chat turns (owner, Sera, events), active guidance, candidate and confirmed facts (never `password` facts or hypotheses) | each Sera chat turn: up to 6 related earlier notes (similarity 0.5 or more, 2,000 characters in all, at most 8 s of waiting), as a `[dashboard] Related notes` message under the untrusted-text notice, beside the rolling summary; turns already in the history and the current turn are left out |
+| Chat memory recall | her chat turns (owner, Sera, events), active guidance, candidate and confirmed facts (never `password` facts or hypotheses) | each Sera chat turn: up to 6 related earlier notes (similarity 0.5 or more, 2,000 characters in all, at most 3 s of waiting), as a `[dashboard] Related notes` message under the untrusted-text notice, beside the rolling summary; turns already in the history and the current turn are left out |
 | Lore and NPC search | authored book, scroll and journal readings (up to 4 pieces of 1,500 characters each), and dialog text from NPCs she talked to (captured live when a dialog with a title opens) | the `search_knowledge(query)` read tool (chat and MCP), and up to 3 related texts in an interpreter request and a choice request (context only: the interpreter still lists facts only from the reading itself, and a choice's pick is still an enum of the allowed ids) |
-| Feedback dedupe | each report's title and evidence excerpts (never the body) | her screen (`client.screen_feedback_queue`) before it queues a draft, and the chat's `file_feedback` result |
+| Feedback dedupe | each report's title and evidence excerpts (never the body) | her screen (`client.screen_feedback_queue`) before it queues a draft of one of her producers; the chat's `file_feedback` result only names a match |
 | Similar situations | her fights, her deaths, emergency recalls and disengages (the `decisions` ledger), and route failures (`route_events` signals `death`, `recall`, `blocked`, `crossing_failed`), from the last 60 days | the `find_similar_situations` read tool (chat and MCP) and the Internals tab; **read and inform only**: nothing that plays reads it |
 
 **Off the tick loop.** The loop only queues work and reads results that
@@ -1826,7 +1827,10 @@ and `status`. None of them waits on the endpoint or the database. The
 blocking calls (`search`, `related`, `check_feedback`) refuse to run on a
 loop thread. One daemon thread (`sera-embeddings`) answers queries first
 (a queue of 16, the oldest dropped), then feedback checks, then a sweep
-every 60 s. A sweep sends at most 256 new texts in batches of 32, with a
+every 60 s. A query whose caller has stopped waiting (its timeout passed,
+or it was cancelled) is dropped and never sent. No future is resolved
+while the service's lock is held, and no future's callback takes that
+lock. A sweep sends at most 256 new texts in batches of 32, with a
 30 s timeout per request (10 s for a query). An endpoint error backs off
 from 15 s, doubling, to 10 minutes. While it backs off, every query
 answers None at once, and each feature does what it did without
@@ -1837,14 +1841,21 @@ normalised float32 blobs, one row per (character, kind, item). Each row
 keeps the model, the hash of the exact text sent, and the screened text.
 Each kind has a row cap: chat 3,000, guidance 500, fact 2,000, lore
 3,000, npc 2,000, feedback 2,000, situation 3,000. The cap prunes another
-model's rows first, then the oldest. A search is pure Python: cosine over
-at most 3,000 of the newest current-model rows of the kinds asked for.
+model's rows first, then the oldest. Each sweep also deletes the rows
+whose source is gone: a deleted fact, ended guidance, a withdrawn report,
+or a reading or fight past what the sweep reads. Without that, stale rows
+could evict current ones. NPC text has no source except the live offers,
+so it is only capped. Live NPC offers that a failed sweep did not index
+(an endpoint error, or her memory unavailable) are queued again. A search
+is pure Python: cosine over at most 3,000 of the newest current-model rows
+of the kinds asked for.
 
 **Re-embedding** is keyed by model and content hash. A row whose model
 and hash match is never sent again. Text already embedded under another
 item reuses its vector. A model change re-embeds each row once. Searches
-read only the current model's rows. A text the endpoint refused is not
-sent again in that run.
+read only the current model's rows. When the endpoint refuses a batch,
+its texts are tried again one at a time, once. Only a text refused on
+its own is not sent again in that run.
 
 **Privacy.** Before any text is embedded, stored or used as a query, it
 is screened with her full private-term set
@@ -1854,36 +1865,58 @@ again every 5 s). Each term becomes `<player>`, as in `controls.Screen`,
 but the persona "Sera" is kept. The endpoint key is screened too. Any run
 of 32 or more key-like characters with 4 digits and 4 letters becomes
 `<secret>`. A text the screen cannot clean, or one shorter than 12
-characters, is never embedded. When the terms cannot be read, nothing is
-sent. Search results are screened again and returned under
-`untrusted_game_text`.
+characters, is never embedded. A stored name (a book's title, an NPC's
+name) is screened in the same way. When the terms cannot be read,
+nothing is sent. Every hit (recall, `related` for the interpreter and the
+choices, and `/api/search`) is screened again with her current terms
+before it is returned, so a player seen since a text was stored still
+reads `<player>`. A hit whose text no longer screens clean is left out.
+Results are returned under `untrusted_game_text`.
 
-**Feedback dedupe.** Each `draft` or `needs-review` report is compared
-with the reports of the same repository that are `approved`, `checking`,
-`filing`, `filed` or `filed-unlabelled`, and with the drafts judged
-before it in the same pass. A fixed or closed report is not compared, so
-a recurrence is still filed. Two reports from one producer of hers (the
-same subject family, for example two `typo:` reports) are never compared:
-their templated titles look alike but their subjects already tell them
-apart exactly. Two owner-chat reports are compared. At similarity 0.92 or
-more the draft is skipped. Its status becomes `duplicate`, `decided_via`
-becomes `embedding`, its `error` names the matched item (`near-duplicate
-of feedback #N (similarity S, model)`), and the matched issue's URL is
-copied onto it. The Internals tab lists the 20 newest skips. The exact
-fingerprint dedupe is unchanged and runs first: the same report again is
-another occurrence. A draft with no verdict yet waits for its check (at
-most 600 s), and then it is queued. A down endpoint never holds a draft.
-The chat's `file_feedback` waits up to 10 s for the check and tells the
-model `near_duplicate_of` and the similarity.
+**Feedback dedupe.** Only real public issues are matched. A `draft` or
+`needs-review` report of one of her producers is compared only with
+issues that are still open: status `filed` or `filed-unlabelled`, with
+an issue URL. The issue must be in the same repository, be of the same
+kind, and come from another producer. Queued items (`approved`,
+`checking`, `filing`), other drafts, and fixed or closed issues are
+never matched. A producer is told apart by its producer key
+(`feedback.producer_key`, a hash of kind, repo and claim, stored as
+`feedback_items.producer`); subjects are not read for this. Each
+producer fixes its own claim. The owner chat's claim is the owner's
+message. So two reports of one producer are never compared: their
+subjects (a sign, a door, a region) already tell them apart exactly,
+and their templated titles look alike. A report without a producer key
+(one stored before this) is never compared.
+
+At similarity 0.92 or more, the draft is **held**. It stays a draft, and
+its `error` says `held: near-duplicate of feedback #N (issue URL,
+similarity S, model)`. The Internals tab lists the 20 newest holds.
+Holding is reversible. Each screen pass checks the match again, and once
+it is no longer an open filed issue (closed, fixed, or no longer filed)
+the draft is judged afresh. When nothing open matches, it is queued as
+usual and its note is cleared. A repeat of a held report is another
+occurrence of the same draft, which stays held while the match is open.
+It is never absorbed into a terminal status. The exact fingerprint
+dedupe is unchanged and runs first. A draft with no verdict yet waits
+for its check (at most 600 s) and is then queued. A down endpoint never
+holds a draft.
+
+The owner's own chat reports are never held. `file_feedback` waits up
+to 5 s for the check. On a match it tells the model `near_duplicate_of`,
+the similarity and a note ("this looks like report #N"), so the reply
+can say so, and the report is filed anyway.
 
 **Dashboard.** `/api/state` has `embeddings` in the slow poll: `active`,
 `model`, `queue`, `checks`, `offers`, `sent`, `embedded`, `reused`,
-`searches`, `withheld`, `dropped`, `errors`, `duplicates`, `last_error`,
+`searches`, `withheld`, `dropped`, `errors`, `duplicates` (holds),
+`last_error`,
 `backoff_until`, `last_sweep_at`, `counts` (current and stale rows per
-kind), `caps`, `threshold` and `skips`. It never shows the URL or the
-key. The Internals tab shows that status and the situations most like
-her current one. The current situation is looked up again when it
-changes, or every 5 minutes, and never awaited. `GET /api/search?scope=
+kind), `caps`, `threshold` and `skips` (the holds). It never shows the
+URL or the key. The Internals tab shows that status and the situations
+most like her current one. Her current situation is the map, the
+creatures in view and her task, never her health or target, so the
+lookup is not repeated on every change of those. It is looked up again
+when it changes, or every 5 minutes, and never awaited. `GET /api/search?scope=
 knowledge|situations&query=...&limit=...` is a read route: on the controls
 socket, it is in `controls.ROUTES`.
 
@@ -1902,9 +1935,11 @@ error line. With an `nomic-embed` model, documents are sent with the
 `search_document: ` prefix and queries with `search_query: `; other
 models get the text as it is.
 
-**Uncertain, to tune with real data.** The thresholds (0.92 for a
-duplicate, 0.5 for recall, 0.3 for related texts) are untested against
-the real model. Situation texts are templated, so the map dominates
+**Known risks, to tune with real data.** The thresholds (0.92 for a
+near-duplicate, 0.5 for recall, 0.3 for related texts) are untuned
+guesses, not tested against the real model. Too low a near-duplicate
+threshold holds a real, separate report while an unrelated issue stays
+open. Too high a one makes the dedupe do nothing. Situation texts are templated, so the map dominates
 their similarity. NPC dialogue is captured only from the dialogs she
 opens while embeddings are on.
 

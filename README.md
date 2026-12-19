@@ -1660,7 +1660,7 @@ hypotheses it produced and its last error; see 4.3.3 of
 Optional text embeddings let her search by meaning. They use a local
 OpenAI-compatible `/v1/embeddings` endpoint that the owner configures.
 They give the Sera chat related earlier notes, find lore and NPC text she
-has read (`search_knowledge`), skip near-duplicate feedback reports, and
+has read (`search_knowledge`), hold back her reports that look like an open issue, and
 look up past fights, deaths and route failures like her current situation
 (`find_similar_situations`, read and inform only). They are off by
 default. Without a URL nothing runs, no text leaves the process, and each

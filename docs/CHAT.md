@@ -49,9 +49,11 @@ guidance.
   earlier turns, active guidance and facts. They come as a
   `[dashboard] Related notes` message under the untrusted-text notice,
   beside the summary and before the history. Turns already in the
-  history are left out. With embeddings off, or the endpoint down, a turn
-  is exactly as before, and the `search_knowledge` and
-  `find_similar_situations` tools are not offered.
+  history are left out. With embeddings off, or the endpoint backed off
+  after an error, a turn is exactly as before: no note, and the
+  `search_knowledge` and `find_similar_situations` tools are not offered.
+  A lookup that is only slow (more than 3 s) gives no note, but the tools
+  are still offered.
 - qwen3's `<think>` blocks are stripped from every answer, an unclosed
   one included; requests ask for `think: false`.
 - An owner message is the only thing that starts a turn.
@@ -236,9 +238,11 @@ deduplicated by the owner's message, normalised (NFKC, casefold, words
 only): the same message again is another occurrence of the same draft,
 whatever kind or repo the model gives it. A refusal goes back to
 the model with its reason, and nothing is stored. With embeddings on, a
-new report is also compared by meaning with her queued and filed reports
-(4.16): the result names `near_duplicate_of` and the similarity, and her
-screen marks the report `duplicate` instead of queueing it. Her periodic screen
+new report is also compared by meaning with the open public issues
+(4.16). The check waits at most 5 s. On a match the result names
+`near_duplicate_of`, the similarity and a note, so the reply can say "this
+looks like #N", and the report is still filed. The owner's own reports are
+never held. Her periodic screen
 queues the draft, and the separate filer files it as usual. No chat
 code reads the App key; the dashboard still has no `/api/feedback`
 write route.
