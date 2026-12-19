@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import contextlib
 import hashlib
 import json
 import math
@@ -455,6 +456,33 @@ class EmbeddingUnitTests(unittest.TestCase):
         self.assertEqual(memory.embedding_counts("Sera", found.model)[embeddings.NPC],
                          {"current": 1, "stale": 0})
 
+    def test_open_issues_are_never_pruned_past_the_newest_items(self):
+        memory = BotMemory(self.path, server="test", account="seraacct")
+
+        def note(subject, text, at):
+            found = feedback.Finding(kind="hint", repo="atrinik/content", subject=subject,
+                                     claim=text, title=text, evidence={"excerpts": [text]})
+            return feedback.note(memory, "Sera", found, at=at, private=TERMS)[0]
+        issues = [note(f"owner-chat:{index}", f"An old open issue about bridge {word}.",
+                       1000.0 + index) for index, word in enumerate(("north", "south"))]
+        for item in issues:
+            memory.update_feedback("Sera", item, expect_status=("draft",), fields={
+                "status": "filed", "issue_url": ISSUE_URL})
+        for index, word in enumerate(("wolves", "trolls", "goblins", "spiders")):
+            note(f"owner-chat:new{index}", f"A newer report about the {word} nearby.",
+                 5000.0 + index)
+        found = service(self.path, self.endpoint)
+        with patch.dict(embeddings.CAPS, {embeddings.FEEDBACK: 3}):
+            found.sweep()
+            refs = {row["ref"] for row in memory.embedding_candidates(
+                "Sera", found.model, [embeddings.FEEDBACK], limit=10)}
+            self.assertLessEqual({str(item) for item in issues}, refs)
+            self.assertEqual(len(refs), 3)
+            before = len(self.endpoint.inputs())
+            found.sweep()
+            found.sweep()
+            self.assertEqual(len(self.endpoint.inputs()), before)   # no churn
+
     def test_rows_whose_source_is_gone_are_pruned(self):
         memory = BotMemory(self.path, server="test", account="seraacct")
         ids = []
@@ -630,6 +658,39 @@ class ChatRecallTests(EmbeddingFixture):
         self.assertIn("<player> sold me the lantern", note)
         self.assertNotIn("Mallory", json.dumps(self.gateway.requests[-1]))
         self.assertNotIn("mallory", " ".join(self.endpoint.inputs()).casefold())
+
+    async def test_guidance_vectors_survive_a_store_that_is_not_loaded(self):
+        from . import guidance
+
+        self.store.add_goal("Farm goblins in the river caves for silver rings.",
+                            owner_turn=1, owner_words="Farm goblins in the river caves "
+                                                      "for silver rings.")
+        await self.sweep()
+
+        def count():
+            return self.memory.embedding_counts("Sera", self.service.model).get(
+                embeddings.GUIDANCE, {}).get("current", 0)
+        self.assertEqual(count(), 1)
+
+        class Unreadable:
+            def guidance_rows(self, character, timeout):
+                raise sqlite3.OperationalError("database is locked")
+        # A load that failed (a retry pending), and no character yet: its
+        # items() are [] then, which says nothing about her guidance.
+        for store in (guidance.GuidanceStore(lambda: Unreadable(), lambda: "Sera"),
+                      guidance.GuidanceStore(self.client._memory_store, lambda: "")):
+            with self.assertLogs("atrinik_bot.guidance", "WARNING") if isinstance(
+                    store._memory(), Unreadable) else contextlib.nullcontext():
+                self.assertEqual(store.items(), [])
+            self.service.guidance = lambda store=store: store
+            await self.sweep()
+            self.assertEqual(count(), 1)
+        # Loaded and empty (the goal removed): pruned.
+        self.service.guidance = lambda: guidance.GuidanceStore(
+            lambda: type("Empty", (), {"guidance_rows": lambda *a, **k: []})(),
+            lambda: "Sera")
+        await self.sweep()
+        self.assertEqual(count(), 0)
 
     async def test_a_down_endpoint_leaves_the_turn_as_before(self):
         self.endpoint.status = 500

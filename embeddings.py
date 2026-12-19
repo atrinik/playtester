@@ -343,10 +343,15 @@ def chat_docs(memory: Any, character: str) -> list[Doc]:
             for turn in memory.sera_recent_turns(character, limit=CAPS[CHAT], timeout=5.0)]
 
 
-def guidance_docs(store: Any) -> list[Doc]:
-    """Her active owner guidance (guidance.py), as listed."""
+def guidance_docs(store: Any, character: str = "") -> list[Doc] | None:
+    """Her active owner guidance (guidance.py), as listed; None while the
+    store is not loaded (for ``character``), when its empty list says
+    nothing and must never prune her guidance vectors."""
     if store is None:
-        return []
+        return None
+    loaded = str(store.loaded_for(timeout=5.0) or "")
+    if not loaded or (character and loaded.casefold() != character.casefold()):
+        return None
     from .guidance import ACTIVE
 
     return [Doc(GUIDANCE, str(row["id"]), str(row.get("text") or ""),
@@ -433,10 +438,18 @@ def feedback_doc(item: dict[str, Any]) -> Doc:
 
 
 def feedback_docs(memory: Any, character: str) -> list[Doc]:
-    return [feedback_doc(item)
-            for item in memory.feedback_dedupe_rows(character, limit=CAPS[FEEDBACK],
-                                                    timeout=5.0)
-            if not item.get("withheld") and item.get("status") != "withdrawn"]
+    """Every open filed issue first (what drafts are compared with: never
+    pruned however long ago it was seen), then the newest other items, at
+    most CAPS[FEEDBACK] in all."""
+    issues = [item for item in memory.feedback_dedupe_rows(
+        character, statuses=OPEN_ISSUE_STATUSES, limit=CAPS[FEEDBACK], timeout=5.0)
+        if open_issue(item)]
+    ids = {int(item["id"]) for item in issues}
+    others = [item for item in memory.feedback_dedupe_rows(
+        character, limit=CAPS[FEEDBACK], timeout=5.0)
+        if int(item["id"]) not in ids and not item.get("withheld")
+        and item.get("status") != "withdrawn"]
+    return [feedback_doc(item) for item in (*issues, *others)][:CAPS[FEEDBACK]]
 
 
 # Situations: the decisions and route-event signals that are one.
@@ -1269,11 +1282,15 @@ class Embeddings:
         ]
         store = self.guidance()
         if store is not None:
-            # No guidance store (the chat off): its rows are left alone.
-            readers.insert(1, (GUIDANCE, lambda: guidance_docs(store)))
+            readers.insert(1, (GUIDANCE, lambda: guidance_docs(store, character)))
         for kind, read in readers:
             try:
-                lists.append((kind, read()))
+                docs = read()
+                if docs is None:
+                    # Not readable now (guidance not loaded): neither
+                    # indexed nor pruned.
+                    continue
+                lists.append((kind, docs))
             except sqlite3.Error:
                 raise
             except Exception:

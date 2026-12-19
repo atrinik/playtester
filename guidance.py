@@ -321,6 +321,12 @@ class GuidanceStore:
                 self._loaded_for = character
             return character
 
+    def loaded_for(self, *, timeout: float = LOOP_TIMEOUT) -> str:
+        """The character whose guidance is loaded (loading it if it can),
+        or "" while it is not: no character yet, or a load retry pending.
+        ``items`` is then [] without saying so."""
+        return self._ensure(timeout)
+
     def _queue(self, row: dict[str, Any]) -> None:
         """Queue ``row``'s snapshot for writing (call with the lock held)."""
         self._pending[row["id"]] = (self._loaded_for, copy.deepcopy(row))
