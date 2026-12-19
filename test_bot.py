@@ -37241,8 +37241,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=48", page)
-        self.assertIn(b"/style.css?v=21", page)
+        self.assertIn(b"/app.js?v=49", page)
+        self.assertIn(b"/style.css?v=22", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -60795,13 +60795,13 @@ class InterpreterTests(unittest.TestCase):
         self.reading("Trolls are very vulnerable to fire.")          # a parser read it
         self.reading("Mind the brass key.", kind="sign", key="sign:/m:1,1")
         answered = self.reading("The brass key sleeps below the lake.")
-        tag = "llm/medium/p1"
+        tag = "llm/medium/p2"
         self.store.record_interpretation("Sera", answered, tag)
         self.assertEqual(self.store.interpretation_candidates("Sera", tag, SOURCES),
                          [unexplained])
         # Another model or prompt version may read it again.
         self.assertEqual(len(self.store.interpretation_candidates(
-            "Sera", "llm/medium/p2", SOURCES)), 2)
+            "Sera", "llm/medium/p1", SOURCES)), 2)
         # A reading the old parser set read waits for the new one.
         with patch.object(fact_parsers, "VERSION", "facts/2"), \
                 patch("atrinik_bot.memory.FACTS_VERSION", "facts/2"):
@@ -60850,18 +60850,22 @@ class InterpreterTests(unittest.TestCase):
         self.assertEqual(set(facts), {("key-name", "brass key"), ("key-holder", "kobold")})
         for fact in facts.values():
             self.assertEqual((fact["parser"], fact["status"], fact["observation_id"]),
-                             ("llm/medium/p1", "candidate", reading))
+                             ("llm/medium/p2", "candidate", reading))
             self.assertLessEqual(fact["confidence"], 0.5)
         self.assertEqual(facts[("key-name", "brass key")]["detail"],
                          "The kobold king carries the brass key around his neck")
         # Hypotheses are not facts to anything but the dashboard.
         self.assertEqual(self.store.facts("Sera"), [])
         self.assertEqual(len(self.store.facts("Sera", include_hypotheses=True)), 2)
-        # The request: one model, no thinking, strict JSON, bounded text.
+        # The request: one model, strict JSON, bounded text, no "think"
+        # field (it only moves the reasoning into the content), and room
+        # for the reasoning before the answer.
         url, headers, body, timeout = self.calls[0]
         self.assertEqual(url, "http://127.0.0.1:9/v1/chat/completions")
-        self.assertEqual((body["model"], body["think"], body["stream"], timeout),
-                         ("medium", False, False, 120.0))
+        self.assertEqual((body["model"], body["stream"], timeout),
+                         ("medium", False, 120.0))
+        self.assertNotIn("think", body)
+        self.assertGreaterEqual(body["max_tokens"], 2048)
         self.assertEqual(body["response_format"]["type"], "json_schema")
         self.assertTrue(body["response_format"]["json_schema"]["strict"])
         # Tried once per model and prompt version: never sent again.
@@ -60878,7 +60882,7 @@ class InterpreterTests(unittest.TestCase):
     def test_invalid_answers_and_unknown_names_are_discarded(self):
         from .interpreter import validate
         observation = {"text": INTERPRETER_TEXT, "source_key": "book:x"}
-        tag = "llm/medium/p1"
+        tag = "llm/medium/p2"
         for answer in ("not json", "[]", '{"facts": 3}', '{"other": []}', "{" * 5000):
             self.assertEqual(validate(answer, observation, self.NAMES, tag), ([], 1), answer[:20])
         bad = [
@@ -61029,7 +61033,7 @@ class InterpreterTests(unittest.TestCase):
         from . import facts as fact_parsers
         from .lock_clarity import LockSite, generic
         reading = self.reading()
-        tag = "llm/medium/p1"
+        tag = "llm/medium/p2"
         hypothesis = fact_parsers.Fact("key-name", "book:x", "brass key", 0.9, tag)
         # The row and the store cap it and keep it a candidate.
         self.assertEqual((hypothesis.row(at=1)["confidence"], hypothesis.row(at=1)["status"]),
@@ -61093,7 +61097,7 @@ class InterpreterTests(unittest.TestCase):
 
     def test_each_discard_names_its_reason(self):
         from . import interpreter as interp
-        tag = "llm/medium/p1"
+        tag = "llm/medium/p2"
 
         def reasons(answer, observation, names=self.NAMES):
             counted = collections.Counter()
@@ -61171,7 +61175,7 @@ class InterpreterTests(unittest.TestCase):
         client.interpreter.produced, client.interpreter.last_error = 3, "HTTP 500"
         on = asyncio.run(snapshot())
         self.assertEqual((on["active"], on["model"], on["parser"], on["queue"], on["facts"],
-                          on["last_error"]), (True, "medium", "llm/medium/p1", 1, 3, "HTTP 500"))
+                          on["last_error"]), (True, "medium", "llm/medium/p2", 1, 3, "HTTP 500"))
         # A broken interpreter never breaks the state endpoint.
         client.interpreter = Mock(status=Mock(side_effect=RuntimeError("x")))
         self.assertFalse(asyncio.run(snapshot())["active"])
@@ -61324,6 +61328,99 @@ class InterpreterTests(unittest.TestCase):
         self.assertEqual(self.store.hypotheses("Sera"), [])
         self.assertFalse(interpreter._endpoint_ok)
 
+    def test_reasoning_is_never_the_answer_and_a_budget_spent_thinking_is_no_answer(self):
+        from . import interpreter as interp
+        facts = [{"kind": "key-name", "name": "Brass Key", "attack": "",
+                  "quote": "The kobold king carries the brass key around his neck",
+                  "confidence": 0.9}]
+        good = json.dumps({"facts": facts})
+        # The live shape: reasoning, a bare </think>, then the JSON.
+        orphan = json.dumps({"choices": [{"message": {"role": "assistant", "content":
+            "Okay, let's see. The text names a {key}.\n</think>\n\n" + good}}]}).encode()
+        # Reasoning in its own field: never the answer.
+        split = json.dumps({"choices": [{"message": {
+            "role": "assistant", "content": good,
+            "reasoning_content": "The user wants facts. {\"facts\": []}"}}]}).encode()
+        for reply in (orphan, split):
+            self.assertEqual(json.loads(interp.answer_text(reply)), {"facts": facts})
+        first = self.reading()
+        self.replies.append((200, orphan))
+        interpreter = self.interpreter()
+        interpreter.offer("Sera", first)
+        interpreter.step()
+        self.assertEqual({f["value"] for f in self.store.hypotheses("Sera")}, {"brass key"})
+        # Reasoning took the whole budget (none left in the content, or
+        # untagged reasoning there): no answer. The reading is answered with
+        # nothing, with no back-off and no error.
+        # Reasoning only with a "stop" is no answer too, not an endpoint
+        # error.
+        for index, (finish, message) in enumerate((
+                ("length", {"content": "", "reasoning_content": "Let me think about the troll"}),
+                ("length", {"content": "Okay, let's see. The user asked about the troll and"}),
+                ("stop", {"content": None, "reasoning_content": "Nothing to report."}))):
+            reading = self.reading(f"Trolls live in the hills, verse {index}.")
+            self.replies.append((200, json.dumps({"choices": [{
+                "finish_reason": finish,
+                "message": {"role": "assistant", **message}}]}).encode()))
+            interpreter.offer("Sera", reading)
+            self.assertEqual(interpreter.step(), 0.0)
+            self.assertNotIn(reading, self.store.interpretation_candidates(
+                "Sera", interpreter.tag, ("book",)))
+        status = interpreter.status()
+        self.assertEqual((status["errors"], status["backoff_until"]), (0, None))
+        # Counted on its own, never as a discard.
+        self.assertEqual((status["discard_reasons"], status["no_answer"],
+                          status["discarded"]), ({}, 3, 0))
+        self.assertEqual([entry["outcome"] for entry in status["recent"][:3]],
+                         ["no-answer"] * 3)
+        self.assertEqual(status["rejected"], 0)
+        # Content null with no reasoning is still no chat completion.
+        with self.assertRaises(ValueError):
+            interp.answer_text(json.dumps({"choices": [{"message": {"content": None}}]}
+                                          ).encode())
+        # Prompt version p2 (the new budget) reads every reading once more.
+        self.assertEqual(interp.PROMPT_VERSION, "p2")
+        self.assertTrue(interpreter.tag.endswith("/p2"))
+        # A JSON answer cut at the limit is still a refusal.
+        with self.assertRaises(interp.TruncatedAnswer):
+            interp.answer_text(json.dumps({"choices": [{"finish_reason": "length",
+                "message": {"content": "Hmm.</think>{\"facts\": ["}}]}).encode())
+
+    def test_the_backlog_is_paced_and_live_readings_go_first(self):
+        from .interpreter import BACKLOG_PACE_SECONDS
+        backlog = [self.reading(f"Trolls live in the hills, verse {index}.")
+                   for index in range(3)]
+        interpreter = self.interpreter()
+        # The empty queue fills from her memory: one backlog reading, then
+        # the pace.
+        self.assertEqual(interpreter.step(), BACKLOG_PACE_SECONDS)
+        self.assertEqual(len(self.calls), 1)
+        status = interpreter.status()
+        self.assertEqual((status["backlog_queued"], status["backlog_pace"],
+                          status["paced_until"]),
+                         (2, BACKLOG_PACE_SECONDS, self.now + BACKLOG_PACE_SECONDS))
+        # Within the pace nothing more of the backlog is sent.
+        self.now += 2.0
+        self.assertEqual(interpreter.step(), BACKLOG_PACE_SECONDS - 2.0)
+        self.assertEqual(len(self.calls), 1)
+        # A live reading goes at once, before the backlog, and sets no pace.
+        live = self.reading("The kobold king carries the brass key, the bard says.")
+        interpreter.offer("Sera", live)
+        self.assertEqual(interpreter.step(), 0.0)
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("kobold king", self.calls[-1][2]["messages"][1]["content"])
+        self.assertEqual(interpreter.step(), BACKLOG_PACE_SECONDS - 2.0)
+        # A backlog reading offered live is no longer paced.
+        interpreter.offer("Sera", backlog[2])
+        self.assertEqual((interpreter.step(), len(self.calls)), (0.0, 3))
+        self.assertEqual(interpreter.status()["backlog_queued"], 1)
+        # Once the pace is over, the next backlog reading goes.
+        self.now += 3.0
+        self.assertEqual(interpreter.step(), BACKLOG_PACE_SECONDS)
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(interpreter.status()["backlog_queued"], 0)
+        self.assertEqual(len({call[2]["messages"][1]["content"] for call in self.calls}), 4)
+
     def test_a_truncated_answer_and_a_public_endpoint(self):
         from . import interpreter as interp
         with self.assertRaises(interp.TruncatedAnswer):
@@ -61351,7 +61448,7 @@ class InterpreterTests(unittest.TestCase):
             {"kind": "quest-part", "name": "dwarves"},
             {"kind": "quest-part", "name": "harpies"},
             {"kind": "weakness", "name": "Trolls", "attack": "fire"}]})
-        found, discarded = validate(answer, observation, names, "llm/medium/p1")
+        found, discarded = validate(answer, observation, names, "llm/medium/p2")
         self.assertEqual(discarded, 1)
         self.assertEqual({(f.kind, f.subject, f.value) for f in found}, {
             ("key-holder", "book:x", "wolf"), ("quest-part", "book:x", "man"),
@@ -61365,13 +61462,13 @@ class InterpreterTests(unittest.TestCase):
             {"kind": "quest-part", "name": "caves"}, {"kind": "quest-part", "name": "axes"},
             {"kind": "key-holder", "name": "wolves"}]}),
             {"text": "Beyond the Caves the axes of the Wolves wait.", "source_key": "book:y"},
-            both, "llm/medium/p1")
+            both, "llm/medium/p2")
         self.assertEqual([f.value for f in found], ["Cave", "axe", "Wolf"])
 
     def test_the_store_keeps_deterministic_facts_over_hypotheses(self):
         from . import facts as fact_parsers
         from . import memory as memory_module
-        tag = "llm/medium/p1"
+        tag = "llm/medium/p2"
         from .interpreter import validate
         reading = self.reading()
         door = "You need Brass Key to pass."

@@ -162,7 +162,10 @@ class ChoiceBrokerTests(ChoiceTestCase):
         self.assertEqual(shown["rules_pick"], "a")
         self.assertEqual(body["response_format"]["json_schema"]["schema"]["properties"]
                          ["pick"]["enum"], ["a", "b"])
-        self.assertIs(body["think"], False)
+        # No "think" field (local_model: through the gateway "think": false
+        # only moves the reasoning into the content), and room for it.
+        self.assertNotIn("think", body)
+        self.assertGreaterEqual(body["max_tokens"], 1500)
         ignored = broker.decide(request)
         self.assertEqual((ignored.pick, ignored.source, ignored.cause), ("a", "rules",
                                                                         "out-of-set"))
@@ -275,6 +278,49 @@ class ChoiceBrokerTests(ChoiceTestCase):
         broker.step()
         self.assertEqual(broker.decide(request, wait=30.0).pick, "b")
         self.assertIsNone(broker.backoff_until)
+
+    def test_reasoning_is_never_the_pick_and_a_budget_spent_thinking_is_no_answer(self):
+        broker = self.broker()
+        # The live shape: reasoning, a bare </think>, then the JSON.
+        orphan = self.request(key="orphan")
+        broker.decide(orphan)
+        self.replies.append((200, choice_answer(None, raw=(
+            "Okay, let's see. Option c looks {great}.\n</think>\n\n"
+            + json.dumps({"pick": "b", "reason": "sharper"})))))
+        broker.step()
+        self.assertEqual((broker.decide(orphan).pick, broker.decide(orphan).source),
+                         ("b", "model"))
+        # Reasoning in its own field is never the answer.
+        split = self.request(key="split")
+        broker.decide(split)
+        self.replies.append((200, json.dumps({"choices": [{"message": {
+            "role": "assistant", "content": json.dumps({"pick": "b", "reason": ""}),
+            "reasoning_content": '{"pick": "c"}'}}]}).encode()))
+        broker.step()
+        self.assertEqual(broker.decide(split).pick, "b")
+        # Reasoning took the whole budget: her rules' pick, with its own
+        # cause; no error and no back-off, and the next question is sent.
+        for index, (finish, message) in enumerate((
+                ("length", {"content": "", "reasoning_content": "Let me weigh the boots"}),
+                ("length", {"content": "Okay, let's see. The options are"}),
+                # Reasoning only with a "stop": no answer, not endpoint-down.
+                ("stop", {"content": None, "reasoning_content": "Hmm, the boots."}))):
+            cut = self.request(key=f"cut-{index}")
+            broker.decide(cut)
+            self.replies.append((200, json.dumps({"choices": [{
+                "finish_reason": finish,
+                "message": {"role": "assistant", **message}}]}).encode()))
+            broker.step()
+            decision = broker.decide(cut)
+            self.assertEqual((decision.pick, decision.source, decision.cause),
+                             ("a", "rules", "no-answer"))
+        self.assertIn("no-answer", choices.CAUSES)
+        self.assertNotIn("no-answer", choices.RETRY_CAUSES)
+        self.assertEqual((broker.errors, broker.backoff_until), (0, None))
+        sent = len(self.calls)
+        broker.decide(self.request(key="next"))
+        broker.step()
+        self.assertEqual(len(self.calls), sent + 1)
 
     def test_a_real_unreachable_endpoint_is_endpoint_down(self):
         broker = choices.ChoiceBroker("http://127.0.0.1:9/", clock=self.clock, timeout=2.0)

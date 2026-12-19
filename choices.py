@@ -23,6 +23,7 @@ is never taken from the model.
   the interpreter does, and writes the choice records to her memory.
 - **Fallback.** No answer by the call site's deadline, an answer that does
   not validate (not the schema's JSON, or an id outside the allowed set),
+  reasoning that took the whole token budget (``no-answer``, no back-off),
   the endpoint unset, refusing or down: her rules' pick. Each fallback is
   recorded with its cause (``CAUSES``).
 - **Latency.** A call site either waits a bounded time for the answer
@@ -84,18 +85,22 @@ KIND_TEXT = {
 }
 # Fallback causes: why her rules' pick was taken.
 CAUSES = ("off", "kind-off", "pending", "timeout", "invalid", "out-of-set",
-          "refused", "endpoint-down", "dropped", "stale")
+          "refused", "endpoint-down", "dropped", "stale", "no-answer")
 # Causes that say nothing about the decision itself: asked again once the
 # endpoint is out of its back-off.
 RETRY_CAUSES = frozenset({"refused", "endpoint-down", "dropped", "stale"})
 QUEUE_LIMIT = 8
-REQUEST_TIMEOUT = 20.0
+# Room for qwen3's reasoning (the gateway cannot turn it off) before the
+# short JSON answer, at a local model's speed.
+REQUEST_TIMEOUT = 45.0
 # A question waits in the queue at most this long before it is dropped as
 # stale (the decision has moved on).
 STALE_SECONDS = 120.0
 # How long a settled answer is reused for the same decision.
 ANSWER_TTL = 1800.0
-MAX_TOKENS = 200
+# The answer is a short JSON object (under 100 tokens); the rest is room
+# for the reasoning before it (some 300 to 1,500 tokens).
+MAX_TOKENS = 1600
 MAX_OPTIONS = 8
 MAX_FACTS = 12
 TEXT_LIMIT = 80
@@ -388,7 +393,8 @@ def build_request(model: str, request: ChoiceRequest, allowed: Sequence[Option]
         "temperature": 0,
         "max_tokens": MAX_TOKENS,
         "stream": False,
-        "think": False,
+        # No "think" field: through the gateway "think": false only moves
+        # the reasoning into the content (local_model).
         "response_format": {"type": "json_schema", "json_schema": {
             "name": "choice", "strict": True,
             "schema": response_schema([o.id for o in allowed[:MAX_OPTIONS]])}},
@@ -793,8 +799,16 @@ class ChoiceBroker:
             entry.cause = "refused"
             self._error(str(refusal))
             return 0.0
-        parsed = parse_answer(answer, set(entry.allowed))
-        if isinstance(parsed, str):
+        except local_model.NoAnswer:
+            # Reasoning took the whole budget: her rules' pick stands, with
+            # its own cause. The endpoint answered: no back-off, no error.
+            log.info("choices: no answer (reasoning took the token budget)")
+            parsed: tuple[str, str] | str = "no-answer"
+        else:
+            parsed = parse_answer(answer, set(entry.allowed))
+        if parsed == "no-answer":
+            entry.cause = parsed
+        elif isinstance(parsed, str):
             entry.cause = parsed
             self._error(f"answer did not validate ({parsed})", backoff=False)
         else:
