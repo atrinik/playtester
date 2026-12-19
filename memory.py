@@ -77,6 +77,15 @@ OWNER_OBSERVATION_COLUMNS = (
     "kinds_json", "peak_adjacent", "hits_dealt", "damage_dealt", "hits_taken",
     "damage_taken", "ranged_hits", "stepped_after_ranged", "hp_before", "hp_low",
     "hp_after", "gap_seconds", "kills", "owner_died", "seconds")
+# Model-made choices (choices.py, 4.15): at most this many rows a
+# character, the oldest dropped, checked every CHOICE_PRUNE_EVERY rows.
+# Written only by the choices thread.
+CHOICE_ROW_LIMIT = 5_000
+CHOICE_PRUNE_EVERY = 100
+CHOICE_SAVE_TIMEOUT = 2.0
+CHOICE_COLUMNS = ("id", "at", "kind", "key", "options_json", "rules_pick", "model_pick",
+                  "pick", "source", "reason", "did", "latency", "cause", "overridden",
+                  "override_id")
 # Route events (docs/ROUTING.md 4.4, route_events.py): the longest a write
 # waits for a locked database (seconds).
 ROUTE_EVENT_SAVE_TIMEOUT = 0.25
@@ -571,12 +580,40 @@ class BotMemory:
             db.execute(
                 """CREATE INDEX IF NOT EXISTS interactions_by_age
                    ON interactions (server, account, character, at)""")
+            # Her model-made choices (choices.py): the options, her rules'
+            # pick, the model's pick and reason, what she did and why a
+            # fallback was taken. Item and spot names only.
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS choices (
+                       id INTEGER PRIMARY KEY,
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       at REAL NOT NULL,
+                       kind TEXT NOT NULL,
+                       key TEXT NOT NULL,
+                       options_json TEXT NOT NULL,
+                       rules_pick TEXT NOT NULL,
+                       model_pick TEXT NOT NULL DEFAULT '',
+                       pick TEXT NOT NULL,
+                       source TEXT NOT NULL,
+                       reason TEXT NOT NULL DEFAULT '',
+                       did TEXT NOT NULL DEFAULT '',
+                       latency REAL,
+                       cause TEXT NOT NULL DEFAULT '',
+                       overridden INTEGER NOT NULL DEFAULT 0,
+                       override_id TEXT NOT NULL DEFAULT ''
+                   )""")
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS choices_by_age
+                   ON choices (server, account, character, at)""")
         self._chat_appends = 0
         self._observation_inserts = 0
         self._fact_inserts = 0
         self._fight_inserts = 0
         self._owner_observation_inserts = 0
         self._interaction_inserts = 0
+        self._choice_inserts_by: dict[str, int] = {}
 
     @classmethod
     def open_read_only(cls, path: Path, *, server: str, account: str) -> "BotMemory":
@@ -1121,6 +1158,56 @@ class BotMemory:
                 (self.server, self.account, character.casefold(), float(now),
                  inputs, FACT_ROW_LIMIT)).fetchall()
         return [(str(subject), str(value), float(at)) for subject, value, at in rows]
+
+    def record_choice(self, character: str, record: dict[str, Any], *,
+                      timeout: float = CHOICE_SAVE_TIMEOUT) -> int:
+        """Store one settled choice (choices.ChoiceBroker's record)."""
+        folded = character.casefold()
+        values = (float(record["at"]), str(record["kind"]), str(record["key"]),
+                  json.dumps(record.get("options") or [], separators=(",", ":")),
+                  str(record["rules_pick"]), str(record.get("model_pick") or ""),
+                  str(record["pick"]), str(record["source"]), str(record.get("reason") or ""),
+                  str(record.get("did") or ""), record.get("latency"),
+                  str(record.get("cause") or ""), int(bool(record.get("overridden"))),
+                  str(record.get("override_id") or ""))
+        with self._connect(timeout) as db:
+            cursor = db.execute(
+                f"""INSERT INTO choices (server, account, character,
+                        {", ".join(CHOICE_COLUMNS[1:])})
+                    VALUES (?, ?, ?, {", ".join("?" * (len(CHOICE_COLUMNS) - 1))})""",
+                (self.server, self.account, folded, *values))
+            # Per character: one character's writes never prune another's late.
+            counts = self.__dict__.setdefault("_choice_inserts_by", {})
+            counts[folded] = counts.get(folded, 0) + 1
+            if counts[folded] % CHOICE_PRUNE_EVERY == 0:
+                db.execute(
+                    """DELETE FROM choices WHERE id IN (
+                           SELECT id FROM choices
+                           WHERE server = ? AND account = ? AND character = ?
+                           ORDER BY at DESC, id DESC LIMIT -1 OFFSET ?)""",
+                    (self.server, self.account, folded, CHOICE_ROW_LIMIT))
+        return int(cursor.lastrowid)
+
+    def choices(self, character: str, *, limit: int = 50, kind: str | None = None,
+                timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Her most recent choices, newest first."""
+        query = f"""SELECT {", ".join(CHOICE_COLUMNS)} FROM choices
+                    WHERE server = ? AND account = ? AND character = ?"""
+        params: list[Any] = [self.server, self.account, character.casefold()]
+        if kind is not None:
+            query += " AND kind = ?"
+            params.append(kind)
+        query += " ORDER BY at DESC, id DESC LIMIT ?"
+        params.append(max(1, min(int(limit), CHOICE_ROW_LIMIT)))
+        with self._connect(timeout) as db:
+            rows = db.execute(query, params).fetchall()
+        found = []
+        for row in rows:
+            item = dict(zip(CHOICE_COLUMNS, row))
+            item["options"] = json.loads(item.pop("options_json") or "[]")
+            item["overridden"] = bool(item["overridden"])
+            found.append(item)
+        return found
 
     def record_fight(self, character: str, row: dict[str, Any], *,
                      timeout: float = FIGHT_SAVE_TIMEOUT) -> int:

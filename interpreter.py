@@ -46,23 +46,22 @@ IP literal gets a warning at start (names are not resolved).
 from __future__ import annotations
 
 import collections
-import http.client
-import ipaddress
 import json
 import logging
-import os
 import re
 import sqlite3
-import stat
 import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Collection, Protocol
 
 from . import facts as fact_parsers
+from . import local_model
+# The shared endpoint client (local_model.py), under the names this module
+# always had.
+from .local_model import (ENDPOINT_ERRORS, KEY_FILE_LIMIT, Refused, RetryableError,
+                          Transport, TruncatedAnswer, answer_text, public_host,
+                          urllib_transport)
 from .observations import MARKUP, normalize
 
 log = logging.getLogger(__name__)
@@ -91,17 +90,12 @@ BACKLOG_SECONDS = 60.0
 # the rest; only once some reading was answered through this endpoint since
 # start, so a 400 for a request field it refuses never skips readings.
 REFUSALS_PER_READING = 3
-# Answers that say the URL or the endpoint is wrong, whatever the reading.
-ENDPOINT_ERRORS = frozenset({404, 405, 415})
-KEY_FILE_LIMIT = 4096
 ERROR_LIMIT = 160
 # The dashboard's recent readings: what each answer kept and discarded.
 RECENT_LIMIT = 20
 RECENT_FACTS = 5
 RECENT_NAME_CHARACTERS = 80
 _MODEL_TAG = re.compile(r"[^A-Za-z0-9._:-]+")
-_THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
-_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
 
 SYSTEM_PROMPT = (
     "You read one text from a fantasy role-playing game: a book, a scroll, "
@@ -173,7 +167,7 @@ class NullInterpreter:
                 "backoff_until": None, "recent": []}
 
 
-class InterpreterConfigError(ValueError):
+class InterpreterConfigError(local_model.ConfigError):
     """The configured endpoint or key file cannot be used."""
 
 
@@ -188,85 +182,14 @@ def parser_tag(model: str, prompt_version: str = PROMPT_VERSION) -> str:
 
 def endpoint_url(base: str) -> str:
     """``{base}/v1/chat/completions``; a base that already ends in /v1 or
-    is the full path is kept."""
-    base = base.strip()
-    parts = urllib.parse.urlsplit(base)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
-        raise InterpreterConfigError("interpreter URL must be http:// or https://")
-    if parts.username or parts.password:
-        raise InterpreterConfigError("interpreter URL must not carry credentials; "
-                                     "use the key file")
-    path = parts.path.rstrip("/")
-    if not path.endswith("/chat/completions"):
-        path = (path if path.endswith("/v1") else path + "/v1") + "/chat/completions"
-    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    is the full path is kept (local_model.endpoint_url)."""
+    return local_model.endpoint_url(base, label="interpreter", error=InterpreterConfigError)
 
 
 def read_key_file(path: Path) -> str:
-    """The key in an owner-only regular file (mode 0400 or 0600), stripped.
-    The error never quotes the file's content."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as error:
-        raise InterpreterConfigError(
-            f"interpreter key file unreadable ({error.strerror or 'error'})") from None
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)
-                or info.st_size > KEY_FILE_LIMIT):
-            raise InterpreterConfigError(
-                "interpreter key file must be a small owner-only regular file (0600)")
-        raw = os.read(fd, KEY_FILE_LIMIT + 1)
-    finally:
-        os.close(fd)
-    try:
-        key = raw.decode("ascii").strip()
-    except UnicodeDecodeError:
-        raise InterpreterConfigError("interpreter key file is not ASCII") from None
-    if not key or any(ch.isspace() or not ch.isprintable() for ch in key):
-        raise InterpreterConfigError("interpreter key file must hold one key")
-    return key
-
-
-Transport = Callable[[str, dict[str, str], bytes, float], tuple[int, bytes]]
-
-
-def urllib_transport(url: str, headers: dict[str, str], body: bytes,
-                     timeout: float) -> tuple[int, bytes]:
-    """POST ``body``; (HTTP status, response body). No proxy is used (the
-    environment's proxy settings are ignored) and no redirect is followed,
-    so the key goes only to the configured host."""
-    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
-    try:
-        with opener.open(request, timeout=timeout) as response:
-            return int(response.status), response.read(1 << 20)
-    except urllib.error.HTTPError as error:
-        return int(error.code), b""
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-
-class RetryableError(Exception):
-    """The endpoint did not answer this time: try again after a back-off."""
-
-
-class TruncatedAnswer(ValueError):
-    """The model stopped at its token limit (finish_reason "length")."""
-
-
-def public_host(url: str) -> bool:
-    """Whether the URL's host is a public (global) IP literal. Names are not
-    resolved: where a name points is the owner's to decide."""
-    host = urllib.parse.urlsplit(url).hostname or ""
-    try:
-        return ipaddress.ip_address(host).is_global
-    except ValueError:
-        return False
+    """The key in an owner-only regular file (mode 0400 or 0600), stripped
+    (local_model.read_key_file). The error never quotes the file's content."""
+    return local_model.read_key_file(path, label="interpreter", error=InterpreterConfigError)
 
 
 def build_request(model: str, observation: dict[str, Any]) -> dict[str, Any]:
@@ -287,18 +210,6 @@ def build_request(model: str, observation: dict[str, Any]) -> dict[str, Any]:
         "response_format": {"type": "json_schema", "json_schema": {
             "name": "facts", "strict": True, "schema": RESPONSE_SCHEMA}},
     }
-
-
-def answer_text(body: bytes) -> str:
-    """The assistant message of a chat-completions response."""
-    reply = json.loads(body.decode("utf-8"))
-    choice = reply["choices"][0]
-    if choice.get("finish_reason") == "length":
-        raise TruncatedAnswer("answer cut at the token limit")
-    content = choice["message"]["content"]
-    if not isinstance(content, str):
-        raise ValueError("no text content")
-    return _FENCE.sub("", _THINK.sub("", content).strip()).strip()
 
 
 # Names too generic to be a hypothesis: the deterministic parsers' generic
@@ -663,37 +574,13 @@ class LocalInterpreter:
         """The facts of one answer, how many were discarded, and whether the
         endpoint gave a real chat completion. RetryableError for anything
         that says more about the endpoint than about this reading."""
-        body = json.dumps(build_request(self.model, observation)).encode("utf-8")
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if self.__key:
-            headers["Authorization"] = f"Bearer {self.__key}"
         self.sent += 1
         try:
-            status, reply = self.transport(self.url, headers, body, self.timeout)
-        except TimeoutError:
-            raise RetryableError("timeout") from None
-        except http.client.HTTPException as error:
-            raise RetryableError(f"connection failed ({type(error).__name__})") from None
-        except (OSError, ValueError) as error:
-            reason = getattr(error, "reason", None)
-            raise RetryableError(
-                f"connection failed ({type(reason or error).__name__})") from None
-        if status in (401, 403):
-            raise RetryableError(f"HTTP {status}: check the key file")
-        if status in (408, 429) or status >= 500 or status < 200:
-            raise RetryableError(f"HTTP {status}")
-        if 300 <= status < 400 or status in ENDPOINT_ERRORS:
-            # The URL or the endpoint is wrong, not this reading.
-            raise RetryableError(f"HTTP {status}: check the interpreter URL")
-        if status >= 400:
-            return self._refused(character, observation, f"HTTP {status}")
-        try:
-            answer = answer_text(reply)
-        except TruncatedAnswer:
-            return self._refused(character, observation, "answer cut at the token limit")
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError,
-                UnicodeDecodeError, RecursionError):
-            raise RetryableError("answer was not a chat completion") from None
+            answer = local_model.send(self.transport, self.url, self.__key,
+                                      build_request(self.model, observation),
+                                      self.timeout, label="interpreter")
+        except Refused as refusal:
+            return self._refused(character, observation, str(refusal))
         reasons: collections.Counter[str] = collections.Counter()
         found, discarded = validate(answer, observation, self.names(), self.tag, reasons)
         return found, discarded, True, reasons

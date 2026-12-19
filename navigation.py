@@ -11610,7 +11610,8 @@ def key_hunt_verdict(client: AtrinikClient, graph: "WorldGraph", *,
 def analyzer_farm_choice(
         client: AtrinikClient, graph: "WorldGraph", *, search: bool = True,
         search_verdict: bool | None = None,
-        current_legs: tuple[tuple[str, str], ...] | None = None
+        current_legs: tuple[tuple[str, str], ...] | None = None,
+        alternatives: list | None = None
 ) -> tuple[str, tuple[tuple[str, str], ...], dict] | None:
     """The objective farmed now, with its highest-ranked usable spot
     (_analyzer_farm_choice). With ``search`` (autoplay's own call, not the
@@ -11620,7 +11621,8 @@ def analyzer_farm_choice(
     on, if any."""
     choice = _analyzer_farm_choice(client, graph, search=search,
                                    search_verdict=search_verdict,
-                                   current_legs=current_legs)
+                                   current_legs=current_legs,
+                                   alternatives=alternatives)
     if search:
         route_shadow.request_farm(client, graph, choice)
     return choice
@@ -11669,7 +11671,8 @@ def farm_verdict_passes(spot: dict, ratings_known: bool) -> bool:
 def _analyzer_farm_choice(
         client: AtrinikClient, graph: "WorldGraph", *, search: bool = True,
         search_verdict: bool | None = None,
-        current_legs: tuple[tuple[str, str], ...] | None = None
+        current_legs: tuple[tuple[str, str], ...] | None = None,
+        alternatives: list | None = None
 ) -> tuple[str, tuple[tuple[str, str], ...], dict] | None:
     """The objective farmed now, with its highest-ranked usable spot.
 
@@ -11979,6 +11982,26 @@ def _analyzer_farm_choice(
                 rank)
 
     usable.sort(key=preference)
+    if alternatives is not None and usable and not funding and not gate_fallback and \
+            not depleted_for_temple(client.state):
+        # The spots a model may pick among (choices.py, farm_choice_options):
+        # the pick's equals by every safety rule here, of its objective,
+        # with a safe approach and spot, no recent failure, that pass the
+        # encounter verdict, and comparable by its measure (travel).
+        first = usable[0]
+        position = order[id(first)][0]
+        for entry in usable[:FARM_CHOICE_CANDIDATES * 2]:
+            spot = entry[2]
+            risky = plan.risky_approach(spot) or plan.risky_spot(spot)
+            if (order[id(entry)][0] != position or risky or not passes(spot) or
+                    recent.get(id(entry), 0) or
+                    travel(entry, position, risky)[0] != 0):
+                continue
+            alternatives.append(entry)
+            if len(alternatives) >= FARM_CHOICE_CANDIDATES:
+                break
+        if first not in alternatives:
+            alternatives.clear()
     if funding or not depleted_for_temple(client.state):
         # The funding farm skips the strict town check: east of her
         # savebed every candidate fails it statically (the content pack
@@ -11998,6 +12021,10 @@ def _analyzer_farm_choice(
         if verdict is not False:
             return objective, legs, spot
     return usable[0] if usable else None
+
+
+# The most spots a model-made farm choice is offered (choices.py).
+FARM_CHOICE_CANDIDATES = 6
 
 
 # The farm score's shadow (ROUTING 4.5, 4.9, P6): spots scored per ranking,
@@ -12175,9 +12202,112 @@ def farm_shadow(snapshot: FarmShadowSnapshot):
 def analyzer_farm_selection(
         client: AtrinikClient, graph: "WorldGraph"
 ) -> tuple[tuple[tuple[str, str], ...], dict] | None:
-    """The legs and spot of `analyzer_farm_choice`."""
-    choice = analyzer_farm_choice(client, graph)
+    """The legs and spot of `analyzer_farm_choice`, routed through her
+    model-made choice (routed_farm_choice)."""
+    alternatives: list = []
+    choice = routed_farm_choice(client, graph, analyzer_farm_choice(
+        client, graph, alternatives=alternatives), alternatives)
     return None if choice is None else choice[1:]
+
+
+def _farm_option(objective: str, spot: dict, bound: str = ""):
+    from . import choices as model_choices
+    facts = {name: spot.get(name) for name in (
+        "region", "xp_hour", "money_hour", "loot_hour", "danger", "safety_score",
+        "encounter_safety", "max_monster_level", "max_aggro_pack") if spot.get(name) is not None}
+    monsters = spot.get("monsters")
+    if isinstance(monsters, list):
+        facts["monsters"] = [str(m.get("name", m) if isinstance(m, dict) else m)
+                             for m in monsters[:4]]
+    facts["objective"] = objective
+    return model_choices.Option(farm_spot_key(objective, spot), str(spot.get("name") or "?"),
+                                facts, bound)
+
+
+def routed_farm_choice(
+        client: AtrinikClient, graph: "WorldGraph",
+        choice: tuple[str, tuple[tuple[str, str], ...], dict] | None,
+        alternatives: list, *, current_legs: tuple[tuple[str, str], ...] | None = None,
+        settled: bool = False
+) -> tuple[str, tuple[tuple[str, str], ...], dict] | None:
+    """Her farm choice (choices.py): the rules' ``choice``, the model's
+    pick among ``alternatives`` (_analyzer_farm_choice's equals of it by
+    every safety rule), or an owner override's pick of any ranked spot
+    with legs she can walk, even one her rules refuse (bound
+    "refused-farm"). The model's answer is never waited for: asked when
+    the choice is made, it applies while she is still on her way
+    (``settled`` False), else at the next choice with the same spots. Once
+    she farms a comparable circuit (``current_legs`` among them and
+    ``settled``) the rules keep it, and the choice she would make without
+    it is asked ahead (prefetch). An owner's pick holds while she farms
+    that circuit, after a one-shot override is used up, until she leaves
+    it or the override's expiry passes, whichever comes first
+    (``farm_choice_pick``); then her rules' choice applies again."""
+    from . import choices as model_choices
+    broker = model_choices.broker(client)
+    sticky = getattr(client, "farm_choice_pick", None)
+    if isinstance(sticky, tuple) and len(sticky) == 4 and sticky[0] == "owner":
+        _, held_key, held, expires_at = sticky
+        if (current_legs is not None and tuple(held[1]) == tuple(current_legs) and
+                (expires_at is None or broker.clock() < expires_at)):
+            # The spot as the current ranking rates it, the held copy if
+            # it has dropped out.
+            analyzer = getattr(client, "farm_analyzer", None)
+            spot = next((spot for spot in (analyzer.ranking(held[0])
+                                           if analyzer is not None else ())
+                         if farm_spot_key(held[0], spot) == held_key), None)
+            if spot is not None:
+                held = (held[0], held[1], spot)
+                client.farm_choice_pick = ("owner", held_key, held, expires_at)
+            return held
+        client.farm_choice_pick = None
+    elif isinstance(sticky, tuple) and sticky and sticky[0] == "owner":
+        client.farm_choice_pick = None
+    owner = broker.has_overrides("farm", "next")
+    if not broker.active and not owner:
+        return choice
+    entries = {farm_spot_key(entry[0], entry[2]): entry for entry in alternatives}
+    rules_key = farm_spot_key(choice[0], choice[2]) if choice is not None else "hold"
+    if choice is not None and rules_key not in entries:
+        entries = {rules_key: choice}
+    options = [_farm_option(objective, spot) for objective, _, spot in entries.values()]
+    if choice is None:
+        options.insert(0, model_choices.Option("hold", "hold where she is"))
+    if owner:
+        analyzer = getattr(client, "farm_analyzer", None)
+        for objective in farm_analyzer_plan.OBJECTIVES:
+            for spot in (analyzer.ranking(objective) if analyzer is not None else ()):
+                key = farm_spot_key(objective, spot)
+                if key in entries:
+                    continue
+                legs = analyzer_spot_legs(spot, graph)
+                if legs:
+                    entries[key] = (objective, legs, spot)
+                    options.append(_farm_option(objective, spot, "refused-farm"))
+    request = model_choices.request(client, "farm", "next", options, rules_key)
+    # The pick she took from these same spots stays hers: with it as her
+    # circuit, the rules' order (her circuit first) would ask again.
+    ids = frozenset(option.id for option in options)
+    current_key = next((key for key, entry in entries.items()
+                        if current_legs is not None and tuple(entry[1]) == tuple(current_legs)),
+                       None)
+    sticky = getattr(client, "farm_choice_pick", None)
+    if current_key is not None and sticky == (ids, current_key):
+        return entries[current_key]
+    if (settled and current_legs is not None and choice is not None and
+            tuple(choice[1]) == tuple(current_legs) and not owner):
+        rest = [option for option in options if option.id != rules_key and not option.bound]
+        if rest:
+            broker.prefetch(model_choices.request(client, "farm", "next", rest, rest[0].id))
+        return choice
+    decision = broker.decide(request, wait=0.0)
+    if decision is None or decision.pick == rules_key or decision.pick not in entries:
+        return choice
+    picked = entries[decision.pick]
+    client.farm_choice_pick = (("owner", decision.pick, picked, decision.expires_at)
+                               if decision.source == "owner" else (ids, decision.pick))
+    broker.done(decision, f"farming {picked[2].get('name', '?')}")
+    return picked
 
 
 def food_reserve(client: AtrinikClient, *, include_unpaid: bool = False) -> int:
@@ -14602,9 +14732,48 @@ class FarmCircuitTask(BotTask):
             rated=_build_rated, current=self._build_name,
             held=time.time() - since < builds.HOLD_SECONDS)
         _set_attr(client, "fieldable_builds", builds.fieldable_spells(state, levels))
+        choice = self._routed_build(client, spot, ratings, choice, since)
         self._build_choice = choice
         self._publish_build(client, choice)
         return choice
+
+    # How long she keeps the build she fields while her choice is asked
+    # (choices.py), when that build is one the choice allows.
+    BUILD_CHOICE_WAIT = 30.0
+
+    def _routed_build(self, client: AtrinikClient, spot: str, ratings: dict,
+                      choice: builds.Choice | None, since: float) -> builds.Choice | None:
+        """builds.choose's pick, or one the model picked among the builds
+        she can field without a warning (builds.choice_options), or one an
+        owner override picked of those she can field. While asked she keeps
+        the build she fields if it is allowed, else takes the rules' pick."""
+        from . import choices as model_choices
+        broker = model_choices.broker(client)
+        key = spot or "?"
+        if choice is None or (not broker.active and not broker.has_overrides("build", key)):
+            return choice
+        held = time.time() - since < builds.HOLD_SECONDS
+        listed = builds.choice_options(
+            ratings or {}, choice, warn=farm_analyzer_plan.encounter_warning,
+            rated=_build_rated, current=self._build_name, held=held)
+        if not listed:
+            return choice
+        options = [model_choices.Option(name, builds.BUILDS[name].label, facts, bound)
+                   for name, bound, facts in listed]
+        request = model_choices.request(client, "build", key, options, choice.build)
+        allowed = {option.id for option in broker.allowed(request)}
+        keep = self._build_name in allowed and self._build_name != choice.build
+        decision = broker.decide(request, wait=self.BUILD_CHOICE_WAIT if keep else 0.0)
+        if decision is None:
+            return dataclasses.replace(
+                choice, build=self._build_name,
+                reason=f"kept while her build choice is asked ({choice.reason})")
+        if decision.pick == choice.build:
+            return choice
+        reason = (f"{decision.source}'s pick of the builds she can field"
+                  + (f": {decision.reason}" if decision.reason else ""))
+        broker.done(decision, f"fielding {builds.BUILDS[decision.pick].label}")
+        return dataclasses.replace(choice, build=decision.pick, reason=reason)
 
     def _publish_build(self, client: AtrinikClient, choice: builds.Choice | None) -> None:
         """The build for the dashboard (``build_status``, with this circuit,
@@ -14725,10 +14894,18 @@ class FarmCircuitTask(BotTask):
         # that verdict alone: town routes are not planned mid-fight.
         overdue = (route_death_overdue(client) and
                    route_death_blocked_maps(client, self.graph, search=False) is None)
+        alternatives: list = []
         choice = analyzer_farm_choice(
             client, self.graph, search=not busy,
             search_verdict=not busy or overdue,
-            current_legs=tuple(self.legs))
+            current_legs=tuple(self.legs), alternatives=alternatives)
+        # Her model-made or owner-overridden choice among equally safe
+        # spots (routed_farm_choice): applied only while she is still on
+        # her way, never mid-fight or mid-loot.
+        if not busy:
+            choice = routed_farm_choice(client, self.graph, choice, alternatives,
+                                        current_legs=tuple(self.legs),
+                                        settled=bool(self._farm_started_at))
         if choice is None:
             # Nothing usable is ranked. Never keep farming a spot that live
             # failures just excluded (quarantined, or only reachable through

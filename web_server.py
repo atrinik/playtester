@@ -38,6 +38,7 @@ from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_far
 from . import route_blocks
 from . import terrain
 from . import internals, route_events, route_shadow, storage
+from .choices import ChoiceBroker
 from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
 from .dialogue_edges import dialogue_summary
@@ -1089,6 +1090,9 @@ class DashboardState:
             # The slow poll's: a pass over the decision ledger per poll.
             **({"key_hunts": self.key_hunts()}
                if include is None or "key_hunts" in include else {}),
+            # Her model-made choices (choices.py): counts and recent ones.
+            **({"choices": self.choices()}
+               if include is None or "choices" in include else {}),
             # The Internals tab (internals.py): the slow poll's too.
             **({"internals": self.internals()}
                if include is None or "internals" in include else {}),
@@ -1113,6 +1117,17 @@ class DashboardState:
             return dict(self.client.interpreter.status())
         except Exception:   # never let the indicator break /api/state
             return NullInterpreter().status()
+
+    def choices(self) -> dict[str, Any]:
+        """Her model-made choices (choices.py): active or off, the model,
+        the per-kind switches, counts per kind and source, fallback causes
+        per kind, the queue, the last error and the recent choices with
+        their options, picks, reasons and what she did. In-memory only;
+        never the endpoint or its key."""
+        try:
+            return dict(self.client.choices.status())
+        except Exception:   # never let the readout break /api/state
+            return ChoiceBroker().status()
 
     def dialogue_edges(self) -> dict[str, Any]:
         """The dialogue_edges flag, each compiled voyage and whether it is

@@ -26961,6 +26961,107 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(analyzer_farm_selection(
             client, built_graph())[1]["name"], "Trees")
 
+    def test_a_model_farm_choice_is_offered_only_equally_safe_spots(self):
+        """choices.py: the spots a model may pick among are the rules'
+        pick's equals by every safety rule here (navigation.
+        _analyzer_farm_choice's ``alternatives``)."""
+        from . import choices
+        from . import navigation
+        from .farm_analyzer import (ENCOUNTER_DEADLY_SAFETY, ENCOUNTER_SCHEMA,
+                                    ENCOUNTER_WARN_SAFETY)
+        from .navigation import analyzer_farm_choice, farm_spot_key, routed_farm_choice
+        uc = self.UC
+
+        def spot(name, path, monster, xp, **extra):
+            return {**analyzer_spot(name, [path], [monster]), "xp_hour": xp,
+                    "analyzer_schema_version": ENCOUNTER_SCHEMA,
+                    "encounter_applied": True, "encounter_safety": 0.99,
+                    "worst_pack": 1, **extra}
+        warn = (ENCOUNTER_WARN_SAFETY + ENCOUNTER_DEADLY_SAFETY) / 2
+        a = spot("A", self.TREES, "evil treant L13", 1000)
+        b = spot("B", self.POCKET, "evil treant L13", 900)
+        risky = spot("Risky", uc + "2_2", "drow L32", 990, approach_safety_score=0.1)
+        slow = spot("Slow", uc + "1_2", "drow L32", 100)
+        warned = spot("Warned", uc + "0_4", "drow L32", 980, encounter_safety=warn)
+        client = self.client({"xp": [a, risky, warned, b, slow]})
+        client.state.farm_objective = "xp"
+        graph = built_graph()
+
+        def offered():
+            alternatives = []
+            choice = analyzer_farm_choice(client, graph, search=False,
+                                          alternatives=alternatives)
+            return choice, [entry[2]["name"] for entry in alternatives]
+        choice, names = offered()
+        self.assertIn(choice[2]["name"], ("A", "B"))
+        # Not the risky approach, the warned or the incomparable spot.
+        self.assertEqual(sorted(names), ["A", "B"])
+        self.assertEqual(names[0], choice[2]["name"])
+        # While funding a cure: none.
+        with patch.object(navigation, "cure_funding_farm", return_value=True):
+            self.assertEqual(offered()[1], [])
+        # On the encounter fallback (nothing passes): none.
+        for item in (a, b, risky, slow):
+            item["encounter_safety"] = warn
+        self.assertEqual(offered()[1], [])
+        for item in (a, b, risky, slow):
+            item["encounter_safety"] = 0.99
+        # Depleted: none.
+        client.state.depletion_points_known = True
+        client.state.depletion_points = FarmCircuitTask.DEPLETION_SERVICE_THRESHOLD
+        client.state.place_item(Item(504, item_type=c.TYPE_FORCE, quality=0,
+                                     name="depletion"), client.state.player_tag)
+        self.assertEqual(offered()[1], [])
+        client.state.remove_item(504)
+        # The owner's one-shot pick of the risky spot her rules refuse is
+        # taken, and holds while she farms it after the one-shot is used,
+        # until she leaves or the override's expiry passes.
+        store = choices.OverrideStore()
+        now = [time.time()]
+        client.choices = choices.ChoiceBroker(overrides=store, clock=lambda: now[0])
+
+        def pick_risky():
+            store.add(choices.OwnerOverride("farm", scope="next", once=True,
+                                            pick=farm_spot_key("xp", risky),
+                                            expires_at=now[0] + 600))
+            alternatives = []
+            choice = analyzer_farm_choice(client, graph, search=False,
+                                          alternatives=alternatives)
+            picked = routed_farm_choice(client, graph, choice, alternatives)
+            self.assertEqual(picked[2]["name"], "Risky")
+            self.assertEqual(store.list(now[0]), [])
+            return picked
+
+        def routed(legs):
+            again = []
+            rules = analyzer_farm_choice(client, graph, search=False, alternatives=again)
+            return rules, routed_farm_choice(client, graph, rules, again,
+                                             current_legs=legs, settled=True)
+        picked = pick_risky()
+        self.assertEqual(routed(picked[1])[1][2]["name"], "Risky")
+        # A re-rating of the held spot is seen...
+        rated = {**risky, "xp_hour": 995}
+        ranking = client.farm_analyzer.rankings["xp"]
+        ranking[ranking.index(risky)] = rated
+        self.assertIs(routed(picked[1])[1][2], rated)
+        # ...and a spot dropped from the ranking keeps its held copy.
+        ranking.remove(rated)
+        self.assertIs(routed(picked[1])[1][2], rated)
+        ranking.insert(1, risky)
+        # Leaving the circuit ends the hold.
+        rules, after = routed(analyzer_farm_choice(client, graph, search=False)[1])
+        self.assertIs(after, rules)
+        self.assertIsNone(client.farm_choice_pick)
+        # So does the expiry, while she is still there.
+        picked = pick_risky()
+        now[0] += 599
+        self.assertEqual(routed(picked[1])[1][2]["name"], "Risky")
+        now[0] += 2
+        rules, after = routed(picked[1])
+        self.assertIs(after, rules)
+        self.assertNotEqual(after[2]["name"], "Risky")
+        self.assertIsNone(client.farm_choice_pick)
+
     UC = "/shattered_islands/strakewood_island/underground_city/underground_city_"
     # Where Sera respawned after each live underground city death.
     RESPAWN = "/shattered_islands/world_7_64_1", (22, 7)
@@ -36995,7 +37096,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=45", page)
+        self.assertIn(b"/app.js?v=46", page)
         self.assertIn(b"/style.css?v=20", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
@@ -60823,7 +60924,12 @@ class InterpreterTests(unittest.TestCase):
         imports = set(re.findall(r"^\s*from \.(\w*) import|^\s*from \. import (\w+)",
                                  source, re.M))
         modules = {name for pair in imports for name in pair if name}
-        self.assertLessEqual(modules, {"facts", "observations", "planner"})
+        self.assertLessEqual(modules, {"facts", "observations", "planner", "local_model"})
+        # The shared endpoint client (local_model.py, also choices.py's)
+        # imports nothing of the game.
+        shared = (root / "local_model.py").read_text()
+        self.assertEqual(re.findall(r"^\s*from \.(\w*) import|^\s*from \. import (\w+)",
+                                    shared, re.M), [])
 
     def test_each_discard_names_its_reason(self):
         from . import interpreter as interp
@@ -60912,7 +61018,8 @@ class InterpreterTests(unittest.TestCase):
         static = Path(__file__).resolve().parent / "web_static"
         script, page = (static / "app.js").read_text(), (static / "index.html").read_text()
         self.assertIn("function renderInterpreter", script)
-        self.assertIn(",interpreter,", script)
+        slow_keys = re.search(r'const SLOW_KEYS = "([^"]*)"', script).group(1).split(",")
+        self.assertIn("interpreter", slow_keys)
         self.assertIn('id="interpreter-summary"', page)
 
     def test_a_fake_endpoint_answers_on_the_interpreter_thread(self):
@@ -61718,6 +61825,9 @@ class InternalsTests(unittest.TestCase):
 from .test_lock_trials import (LockMemoryTests, LockTrialClientTests,  # noqa: E402,F401
                                LockTrialPreconditionTests, LockTrialRankingTests,
                                LockTrialResolutionTests)
+# Model-made choices within safe bounds (choices.py) live in their own module.
+from .test_choices import (ChoiceBrokerTests, ChoiceSaleTests, ChoiceSafetyTests,  # noqa: E402,F401
+                           OwnerOverrideTests, RoutedChoiceTests)
 
 
 if __name__ == "__main__":
