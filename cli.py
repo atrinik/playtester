@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,16 @@ def _route_variety_tolerance(text: str) -> float:
         return float(text) if text.strip() else DEFAULT_TOLERANCE
     except ValueError:
         return DEFAULT_TOLERANCE
+
+
+def _positive_seconds(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not (value > 0 and value != float("inf")):
+        raise argparse.ArgumentTypeError("must be a positive number of seconds")
+    return value
 
 
 def parser() -> argparse.ArgumentParser:
@@ -259,6 +270,18 @@ def parser() -> argparse.ArgumentParser:
              "ATRINIK_BOT_OPERATOR_KEY_FILE, else operator-assist.key next to "
              "the runtime state, else /var/lib/atrinik-playtester); run as "
              "the bot's service user")
+    mcp = sub.add_parser(
+        "mcp",
+        help="serve the running bot's controls to an MCP client on stdio "
+             "(docs/MCP.md); opens no listener")
+    mcp.add_argument(
+        "--socket", type=Path,
+        help="the running bot's controls socket (default: "
+             "ATRINIK_BOT_CONTROLS_SOCKET, else controls.sock next to the "
+             "runtime state, else in /var/lib/atrinik-playtester); run as "
+             "the bot's service user")
+    mcp.add_argument("--timeout", type=_positive_seconds, default=30.0,
+                     help="seconds to wait for each dashboard answer")
     feedback = sub.add_parser(
         "feedback",
         help="her feedback queue in her memory database: list, show, reject, edit "
@@ -979,10 +1002,14 @@ async def main_async(args: argparse.Namespace) -> None:
                     "operator assist unavailable: %s", error)
         start_interpreter(client, args)
         start_choices(client, args, engine)
+        from .controls import controls_socket_path
+
         web_server = WebControlServer(
             client, engine, graph, args.listen, args.web_port,
             operator_character=args.operator_character,
-            operator_key=operator_key)
+            operator_key=operator_key,
+            # The owner-only socket the controls tools use (docs/MCP.md).
+            controls_socket=controls_socket_path(args.runtime_state))
 
     async def report(event):
         if event.kind in ("playing", "characters", "map", "quests", "message"):
@@ -1131,6 +1158,18 @@ def main() -> None:
     if args.task == "operator-assist":
         # Needs no game inputs: it only talks to the running bot.
         raise SystemExit(operator_assist(args))
+    if args.task == "mcp":
+        # Needs no game inputs either: the running bot's loopback dashboard
+        # does the work. stdout carries only JSON-RPC, so logs go to stderr.
+        from .mcp_server import main as mcp_main
+
+        logging.basicConfig(
+            level=getattr(logging, args.log_level.upper()), stream=sys.stderr,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        from .controls import controls_socket_path
+
+        raise SystemExit(mcp_main(
+            args.socket or controls_socket_path(args.runtime_state), args.timeout))
     try:
         lock = load_lock()
     except CompatibilityError as error:
