@@ -329,7 +329,7 @@ class EmbeddingUnitTests(unittest.TestCase):
             verdict = found.feedback_verdicts([{"id": 3, "status": "draft", "title": "x"}])
             self.assertEqual(verdict[3][0], "endpoint-down")
         finally:
-            found.stop()
+            found.stop(timeout=15.0)
 
     def test_a_full_queue_never_deadlocks_the_service(self):
         # The review's repro: the queue fills (callers that timed out left
@@ -367,7 +367,7 @@ class EmbeddingUnitTests(unittest.TestCase):
         self.addCleanup(self.endpoint.gate.set)
         found = service(self.path, self.endpoint)
         found.start()
-        self.addCleanup(found.stop)
+        self.addCleanup(found.stop, timeout=15.0)
         # The first query hangs the endpoint (a cold model load, no error).
         self.assertIsNone(found.search("the first question of all", embeddings.KINDS,
                                        timeout=0.2))
@@ -403,7 +403,7 @@ class EmbeddingUnitTests(unittest.TestCase):
         terms.append("Ondra")
         found._screen = (float("-inf"), None)
         found.start()
-        self.addCleanup(found.stop)
+        self.addCleanup(found.stop, timeout=15.0)
         hits = found.search("the brass key under the stair", embeddings.KNOWLEDGE_KINDS,
                             timeout=5.0)
         self.assertTrue(hits)
@@ -546,7 +546,7 @@ class LoopTests(unittest.IsolatedAsyncioTestCase):
                 found.check_feedback(1)
         finally:
             endpoint.gate.set()
-            found.stop()
+            found.stop(timeout=15.0)
 
 
 class EmbeddingFixture(SeraFixture):
@@ -569,7 +569,7 @@ class EmbeddingFixture(SeraFixture):
 
     async def asyncTearDown(self):
         if self.embedded:
-            self.service.stop()
+            self.service.stop(timeout=15.0)
         await super().asyncTearDown()
 
     async def sweep(self):
@@ -857,6 +857,7 @@ class FeedbackDedupeTests(EmbeddingFixture):
             await asyncio.sleep(0.4)
             self.client.screen_feedback_queue()
         self.assertEqual(self.items()[mine]["status"], "approved")
+        self.endpoint.gate.set()
 
     async def test_the_owners_report_is_filed_and_the_chat_names_the_match(self):
         issue = self.note(self.lock_hint())

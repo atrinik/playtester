@@ -611,7 +611,9 @@ class Embeddings:
                                             daemon=True)
             self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 0.0) -> None:
+        """Stop the worker; with ``timeout``, wait that long for it to end
+        (its request in flight, if any, finishes first)."""
         self._stop.set()
         self._wake.set()
         with self._lock:
@@ -622,6 +624,9 @@ class Embeddings:
         for futures in checks:
             for future in futures:
                 _done(future, None)
+        thread = self._thread
+        if timeout > 0 and thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
 
     def down(self, now: float | None = None) -> bool:
         now = self.clock() if now is None else now
