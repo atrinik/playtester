@@ -760,11 +760,12 @@ class FeedbackDedupeTests(EmbeddingFixture):
             {"kind": kind, "repo": "atrinik/content", "title": text, "text": text},
             stats={}, map_path="/town", at=time.time())
 
-    def lock_hint(self, region: str = "town", text: str = GATE_TEXT) -> feedback.Finding:
+    def lock_hint(self, region: str = "town", text: str = GATE_TEXT,
+                  title: str = "") -> feedback.Finding:
         return feedback.Finding(
             kind="hint", repo="atrinik/content",
             subject=feedback_producers.LOCK_GENERIC_PREFIX + region,
-            claim=feedback_producers.LOCK_CLAIM, title=text,
+            claim=feedback_producers.LOCK_CLAIM, title=title or text,
             evidence={"excerpts": [text]})
 
     def typo(self, x: int, text: str = GATE_TEXT, kind: str = "clarity") -> feedback.Finding:
@@ -802,9 +803,14 @@ class FeedbackDedupeTests(EmbeddingFixture):
         await self.passes(mine)
         self.assertEqual(self.items()[mine]["status"], "draft")
         self.assertEqual(self.service.status()["duplicates"], 1)
-        # The issue closes: judged again, nothing open matches, queued.
+        # The issue closes: the screen alone (no check asked) judges it
+        # again; nothing open matches, so it is queued.
         self.file(issue, status="closed")
-        await self.passes(mine)
+        for _ in range(100):
+            self.client.screen_feedback_queue()
+            if self.items()[mine]["status"] != "draft":
+                break
+            await asyncio.sleep(0.02)
         released = self.items()[mine]
         self.assertEqual(released["status"], "approved")
         self.assertFalse(released["error"])
@@ -821,7 +827,8 @@ class FeedbackDedupeTests(EmbeddingFixture):
     async def test_another_kind_is_never_compared(self):
         typo = self.note(self.typo(3, text=GATE_TEXT))
         self.file(typo)
-        mine = self.note(self.lock_hint())
+        # The same words (only the kind and the producer differ).
+        mine = self.note(self.lock_hint(title="Typo in the sign text at /town (3,4)"))
         await self.passes(mine)
         self.assertEqual(self.items()[mine]["status"], "approved")
 
