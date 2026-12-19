@@ -189,17 +189,20 @@ notes, about 4 to 6 s each at 117 tokens a second.
 
 The limits above (`HISTORY_CHARS`, `TURN_TOOL_CHARS` and the rest) were
 sized for a 16k-token context. The gateway gives each model group its own
-context (its `num_ctx`). `MODEL_CONTEXT` names them: `medium` and `small`
-16,384 tokens; `large`, `qwen3:14b` and `qwen3:8b` 8,192. An unknown name
+context (its `num_ctx`). `MODEL_CONTEXT` names them: `medium`, `small`,
+`qwen3:4b` and `qwen3:1.7b` 16,384 tokens; `large`, `qwen3:14b` and
+`qwen3:8b` 8,192. An unknown name
 gets 8,192, and `SeraChat(context=...)` overrides it. With a smaller
 context:
 
 - **The tool budget shrinks.** A turn's tool results get `TURN_TOOL_CHARS`
   in proportion: 8,000 characters at 8k.
 - **Each request is fitted before it is sent** (`fit_context`):
-  - Its tokens are estimated from its characters. The first request uses
-    `CHARS_PER_TOKEN` (4.0). After that, the ratio comes from the last
-    turn request's real usage (prompts of 500 tokens or more), kept
+  - Its tokens are estimated from its characters. Tool results are
+    escaped JSON, much denser, so they always count
+    `TOOL_CHARS_PER_TOKEN` (2.5). The rest uses `CHARS_PER_TOKEN` (4.0) at
+    first. After that, the ratio comes from the last turn request without
+    tool results whose real usage was 500 prompt tokens or more, kept
     between 2.5 and 5.0.
   - The estimate must leave the request's `max_tokens` and
     `CONTEXT_MARGIN` (512) free.
@@ -210,8 +213,10 @@ context:
   - If even the turn alone does not fit, the turn is an error: "her
     context is full: …".
 - **Every reply's usage is checked** (`check_context`). This covers whole
-  replies and the stream's usage chunk, for every request: plan, answer,
-  condense and summary.
+  replies and the stream's usage chunk (streams ask for it with
+  `stream_options.include_usage`), for every request: plan, answer,
+  condense and summary. A reply that comes without usage is not checked,
+  and `last_usage` stays empty.
   - When the prompt and output tokens come within `CONTEXT_SLACK` (64) of
     the context, the model may have dropped the oldest messages or been
     cut. The request is Refused, so a turn becomes an error turn: "the

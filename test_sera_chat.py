@@ -2682,9 +2682,6 @@ class SeraTabTests(unittest.TestCase):
                     db.execute("SELECT nothing FROM sera_guidance")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 def with_usage(raw: bytes, prompt: int, output: int) -> bytes:
     """A whole chat completion with the gateway's token counts."""
@@ -2812,6 +2809,51 @@ class ContextTests(SeraFixture):
         await self.say("And now?", with_usage(completion("Still home."), 400, 5))
         self.assertEqual(self.chat.chars_per_token, 3.3)
 
+    def test_tool_results_count_as_dense_json(self):
+        chat = self.chat_for("large")
+        chat.chars_per_token = 5.0
+        result = {"role": "tool", "tool_call_id": "c0", "name": "get_state",
+                  "content": json.dumps({"rows": ["x" * 40] * 100})}
+        prose = [{"role": "system", "content": "s" * 1000}]
+        tool_chars = len(json.dumps(result))
+        self.assertEqual(chat.estimate_tokens(prose + [result], None),
+                         math.ceil(chat.request_chars(prose, None) / 5.0
+                                   + tool_chars / sera_chat.TOOL_CHARS_PER_TOKEN))
+
+    async def test_a_later_round_trims_history_and_keeps_its_tool_results(self):
+        await self.say("hello", completion("Hi."))
+        memory = self.client._memory_store()
+        for index in range(12):
+            memory.append_sera_turn("Sera", self.session, "owner" if index % 2 == 0 else "sera",
+                                    f"old{index:02d} " + "about her farming, " * 25, {},
+                                    at=50.0 + index)
+        # Room for the whole plan, but not for the answer round as well.
+        self.chat.context = 16384
+        await self.say("Where is she?", completion("", [("get_state", {})]),
+                       with_usage(completion("At home."), 400, 5))
+        plan, answer = self.gateway.requests[-2:]
+        self.assertIn("old00", json.dumps(plan["messages"]))
+        self.chat.context = (self.chat.estimate_tokens(answer["messages"], answer["tools"])
+                             - 300 + sera_chat.MAX_TOKENS + sera_chat.CONTEXT_MARGIN)
+        await self.say("Where is she now?", completion("", [("get_state", {})]),
+                       completion("Still home."))
+        answer = self.gateway.requests[-1]
+        roles = [message["role"] for message in answer["messages"]]
+        self.assertNotIn("old00", json.dumps(answer["messages"]))
+        # The call and its result stay together, after the owner's message.
+        self.assertEqual(roles[-3:], ["user", "assistant", "tool"])
+        self.assertEqual(answer["messages"][-2]["tool_calls"][0]["id"],
+                         answer["messages"][-1]["tool_call_id"])
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual(row["text"], "Still home.")
+        self.assertGreaterEqual(self.chat.status()["trimmed"], 1)
+
+    async def test_a_request_with_tool_results_does_not_teach_the_estimate(self):
+        self.chat.chars_per_token = 3.3
+        await self.say("Where is she?", completion("", [("get_state", {})]),
+                       with_usage(completion("At home."), 4_000, 50))
+        self.assertEqual(self.chat.chars_per_token, 3.3)
+
 
 def usage_line(prompt: int, output: int) -> bytes:
     """The gateway's usage chunk at the end of a stream (no choices)."""
@@ -2837,6 +2879,12 @@ class StreamedContextTests(SeraFixture):
             usage=usage)
         self.assertEqual((usage["prompt_tokens"], usage["completion_tokens"]), (1234, 56))
 
+    def test_a_stream_asks_for_its_usage(self):
+        gateway = StreamGateway(sse({"content": "Hi."}))
+        local_model.stream_completion(gateway, "http://gateway.test/v1/chat/completions", "",
+                                      {"model": "m"}, timeout=30)
+        self.assertEqual(gateway.requests[0]["stream_options"], {"include_usage": True})
+
     async def test_a_streamed_reply_keeps_its_usage(self):
         lines = sse({"content": "In Town."})
         self.stream.scripts.append([*lines[:-1], usage_line(2345, 67), lines[-1]])
@@ -2854,3 +2902,7 @@ class StreamedContextTests(SeraFixture):
         self.assertEqual(self.chat.status()["overflows"], 1)
         # Not sent again without streaming: the answer came, it is not trusted.
         self.assertEqual((len(self.stream.requests), self.gateway.requests), (1, []))
+
+
+if __name__ == "__main__":
+    unittest.main()

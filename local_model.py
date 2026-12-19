@@ -447,7 +447,9 @@ def stream_completion(transport: StreamTransport, url: str, key: str,
     RetryableError when it failed after one (a stall, a drop, an error
     chunk, a stream that ended without a finish_reason, a chunk that is
     not JSON)."""
-    body = json.dumps({**request, "stream": True}).encode("utf-8")
+    # Usage is asked for: a server sends a stream's token counts only then.
+    body = json.dumps({**request, "stream": True,
+                       "stream_options": {"include_usage": True}}).encode("utf-8")
     values = {**headers(key), "Accept": "text/event-stream"}
     deadline = clock() + timeout
     try:
