@@ -135,7 +135,8 @@ each with only what its step needs:
   else (`lean`): the tab's sprite fields (`face`, `face_id`, `animation`)
   and a list row's empty values (`null`, `""`, `[]`, `{}`), and floats
   are rounded (to whole numbers from 1,000 up, so a timestamp keeps its
-  second; else to 3 significant digits). A dict's own `null` (no target,
+  second; from 1 up to two decimals, so 99.95% stays 99.95; below 1 to
+  3 significant digits). A dict's own `null` (no target,
   no current action) and every false flag (`applied`, `locked`,
   `cursed`, `ready_to_turn_in`, `friendly`...) stay; strings and map
   paths are never changed.
@@ -207,7 +208,8 @@ instead.
 No stage's reasoning is ever sent to the model. The Thinking toggle keeps
 every request's: the plan's, each condense's (labelled `[condensing
 get_inventory]`), and the answer's, within 4,000 characters. The
-answer's own reasoning (the last request's) comes first and whole; the
+answer's own reasoning (the last request's) is kept whole first (it is
+still shown last, in order); the
 earlier stages' each get at most 600 characters, and when they do not
 all fit in what is left the oldest is left out first. A turn whose last
 request had no reasoning gives no stage an uncapped slot. Everything is
@@ -222,13 +224,17 @@ text never becomes a chat or command proposal unless the owner writes
 out the exact words. The system prompt, `act_chat`'s and
 `act_command`'s descriptions and the compact `propose_action` say so,
 and `propose` checks it (`game_text_check`): an `act_chat` text or an
-`act_command` line whose words (normalised: case, punctuation and the
-slash make no difference) appear in this turn's game text (its reads,
-the recall note, and the history's answers and events, which can quote
-a sign) but not in the owner's message is refused with the reason, and
-no card is made. Words the owner wrote out pass, as does text from
-neither (a greeting the model phrased): the owner's Confirm stays the
-last check, and a paraphrase of game text is only caught there.
+`act_command` line holding any run of three words (normalised: case,
+punctuation and the slash make no difference) that appears in this
+turn's game text (its reads, the recall note, and the history's answers
+and events, which can quote a sign) but not in the owner's message is
+refused with the reason, and no card is made. So a command verb, an
+addressee or an added word in front (`/say ...`, `Friends, ...`) never
+hides a copy. Words the owner wrote out pass, as does text from neither
+(a greeting the model phrased), and so does anything under three words
+("Hello", `/who`), which is too common to tell apart: the owner's
+Confirm stays the last check, and a paraphrase of game text is only
+caught there.
 
 ## What the model can do
 

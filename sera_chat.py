@@ -845,7 +845,9 @@ def lean(value: Any, *, row: bool = False) -> Any:
             out[key] = lean(item)
         return out
     if isinstance(value, float) and math.isfinite(value):
-        return round(value) if abs(value) >= 1000 else float(f"{value:.3g}")
+        if abs(value) >= 1000:
+            return round(value)
+        return round(value, 2) if abs(value) >= 1 else float(f"{value:.3g}")
     return value
 
 
@@ -1874,6 +1876,8 @@ def game_strings(value: Any) -> list[str]:
 
 # The action tools whose argument is words other players see.
 SPOKEN = {"act_chat": "text", "act_command": "command"}
+# Consecutive words that count as copied game text.
+GAME_TEXT_RUN = 3
 
 
 def game_text_check(name: str, args: dict[str, Any], job: Any) -> None:
@@ -1885,14 +1889,17 @@ def game_text_check(name: str, args: dict[str, Any], job: Any) -> None:
     field_name = SPOKEN.get(name)
     if field_name is None:
         return
-    words = normal_message(args.get(field_name))
-    if not words:
-        return
-    def holds(text: str) -> bool:
-        return f" {words} " in f" {text} "
-    if holds(normal_message(job.text)):
-        return
-    if any(holds(text) for text in job.game_text):
+    words = normal_message(args.get(field_name)).split()
+    owner = f" {normal_message(job.text)} "
+    # Any run of GAME_TEXT_RUN words copied from game text and not from the
+    # owner's message: so a command verb, an addressee or an added word in
+    # front never hides a copy. Shorter proposals (a greeting, /who) are
+    # left to the owner's Confirm: too common to tell apart.
+    runs = {" ".join(words[i:i + GAME_TEXT_RUN])
+            for i in range(len(words) - GAME_TEXT_RUN + 1)}
+    copied = [run for run in runs if f" {run} " not in owner]
+    if copied and any(f" {run} " in f" {text} "
+                      for text in job.game_text for run in copied):
         raise controls.ToolError(
             f"args.{field_name}: those words come from the game (a sign, book, NPC, "
             "player or an earlier answer quoting them), not from the owner's message; "
