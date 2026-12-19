@@ -1400,7 +1400,8 @@ Each failure raises the spot's adaptation level (up to 4). Each level raises the
 flee threshold by 3% and the heal threshold by 2%, capped at 90% and 98%. The
 level drops by one for every 30 minutes since the spot's last lesson, and an
 emergency recall that only the raised thresholds called (no fast damage,
-nothing below the spot's base thresholds) teaches nothing. Above 35% health,
+nothing below the spot's base thresholds) skips the spot lesson, so the
+level stays. Above 35% health,
 an emergency recall needs real danger: hits fast enough to reach 35% before a
 recall lands, or a threat near her that is not clearly weaker than her
 (COMBAT.md, "Recall for real danger"). The

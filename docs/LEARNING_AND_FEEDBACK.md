@@ -246,9 +246,9 @@ object. The decision ledger keeps the last 2,000 decisions
 a death or recall as pack, resources, damage type, out-damaged or route, and
 `FarmCircuitTask._learn_from_failure` (`navigation.py:5074`) raises the
 spot's adaptation level. The level decays by one every 30 minutes since
-the last lesson (`self_improvement.effective_level`), and a recall that
-only the raised margins called teaches nothing (COMBAT.md, "Recall for
-real danger"). Pull squares are chosen from authored aggro radii
+the last lesson (`self_improvement.effective_level`, read once per farm
+trip), and a recall that only the raised margins called skips the spot
+lesson (COMBAT.md, "Recall for real danger"). Pull squares are chosen from authored aggro radii
 in `FarmCircuitTask._new_child` (`navigation.py:5452`, the pull-square
 search through about line 5543; COMBAT.md). Position quality is not
 recorded: nothing knows whether she stood in a corridor, a doorway or the

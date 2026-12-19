@@ -2674,25 +2674,43 @@ shared by the farm map and the walk's recall):
   A recall held this way is recorded as `emergency-recall-held` (at most
   every 10 s), with her health, the counts and the damage. Weak creatures
   never hold back a recall while she loses health that fast, so the
-  crossing deaths the transit recall was added for stay covered.
-- **Lessons decay, and a margin recall teaches nothing.** A spot's
+  crossing deaths the transit recall was added for stay covered. On a
+  walk, a held recall (`FarmTask.recall_held`) also skips the low-health
+  retreat that tick: the lesson-raised flee line would otherwise keep her
+  stepping away from the blockers between heals. Heals still run, and
+  the walk's defence fights the one in her way.
+- **Lessons decay, and a margin recall is no spot lesson.** A spot's
   adaptation level drops by one for every `self_improvement.DECAY_SECONDS`
   (30 minutes) since its last lesson (`effective_level`, from the
   record's `updated_at`; nothing new is stored). Her lines there, the
-  next lesson and the dashboard's Farming tab use that level. Each
+  next lesson and the dashboard's Farming tab use that level. A farm
+  trip reads it once, when the circuit builds the trip's farm task
+  (`_farm_trip`): a level that decays during a trip applies from the
+  next one. Each
   emergency recall records its trigger (`emergency-recall` detail
   `trigger=`): `floor`, `damage`, `threat`, or `margin` when only the
   lines her lessons raised called it (above the spot's base lines,
-  `FarmTask.margin_base`, with no fast damage). A `margin` recall is no
-  failure review: `farm-failure-review-skipped`, and the level stays.
+  `FarmTask.margin_base`, with no fast damage). The trigger is judged
+  again when the server confirms the recall: fast damage taken while she
+  waited to fire makes a `margin` recall a `damage` one. A `margin`
+  recall skips only the spot lesson (`farm-failure-review-skipped`; the
+  level stays) and is no route-event recall signal (`route_events`). It
+  is still an emergency recall everywhere else: its fight row ends
+  `recalled` (`terrain.FightRecorder`), the recall metrics count it, and
+  its 30 s in-flight guard holds.
 
 With weak blockers no longer calling a recall, the walk's existing
 passer-by rules fight the one in her way
 ([passers-by](#passers-by-on-the-way-owner-decisions-2026-12-11)).
 
 Accepted limits: the decay runs on time alone, wherever she is, not on
-kills at the spot; the damage rate is the raw hits, so a fight her heals
-win still recalls when the hits alone would reach the floor; three or
+kills at the spot, so a spot that hurts her once every 30-60 minutes
+now keeps only that time-based protection, plus the kit and route
+hazards, which still count every failure; the damage rate is the raw
+hits, so a fight her heals win still recalls when the hits alone would
+reach the floor; a strong attacker she cannot see as a threat beside
+her (ranged from beyond 4 tiles, or out of view) next to a weak
+blocker is judged by its damage alone; three or
 more outclassed creatures within 4 tiles remain a pack for the walk's
 held fire and pack avoidance, so a crowd of weak blockers is still
 avoided rather than fought, though it calls no recall unless it hurts
