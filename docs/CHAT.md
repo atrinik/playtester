@@ -70,9 +70,11 @@ guidance.
   v1.177.0 leak: qwen3 asked for `think: false` skipped the opening tag).
   Requests send no `think` field: through the gateway `"think": false`
   only moved the reasoning into the content. The reasoning of a turn's
-  requests is kept with its Sera turn (`data.reasoning`), screened like
-  the text and cut to 4,000 characters, and shown above the answer as a
-  collapsed **Thinking** toggle. It is never sent back to the model (not
+  requests is kept with its Sera turn, stage by stage (`data.stages`,
+  "Live stages" below), screened like the text and cut to 4,000
+  characters, and shown above the answer in collapsed stage bubbles (a
+  turn stored before stages has one **Thinking** toggle,
+  `data.reasoning`). It is never sent back to the model (not
   in the turn's own tool rounds, the history or the summary) and never
   used as guidance or feedback text.
 - **Budgets.** 2,048 tokens a request and 1,536 for a summary, room for
@@ -185,29 +187,103 @@ notes, about 4 to 6 s each at 117 tokens a second.
 
 ### Live progress
 
-While a turn runs, `GET /api/sera` (which the tab already polls every
-2 s) carries what it does in `status`: `stage`, `stage_session` (the
-conversation) and `stage_since`. The tab shows it in its status line and,
-for the open conversation, as a line under the owner's message ("Sera is
-checking her state…", with the seconds once past 5). The stages are
+While a turn runs, `GET /api/sera` (which the tab polls every 2 s, and
+every 700 ms while a turn runs) carries what it does in `status`:
+`stage`, `stage_session` (the conversation) and `stage_since`. The tab
+shows it in its status line and, for the open conversation until its
+first stage bubble ("Live stages"), as a line under the owner's message
+("Sera is checking her state…", with the seconds once past 5). The stages are
 `planning`, one per tool (`checking her state`, `checking her inventory`,
 `searching lore`, `checking her routes`, `reading her quests`, `making a
 card`, `filing feedback` and so on; `sera_chat.TOOL_STAGES`),
 `condensing`, `answering` and `summarising earlier turns`; `""` when no
 turn runs, after an answer or an error alike.
 
-**The answer is not streamed.** `local_model` reads one whole response,
-and the reasoning split needs the whole of it: the live v1.177.0 leak
-was reasoning in `content` that only a later bare `</think>` marks, so a
-streamed answer would show reasoning as if it were the answer until that
-tag arrived (or forever, if it was cut). The stage line covers the wait
-instead.
+### Live stages
+
+The chat's requests are streamed (`local_model.stream_completion`, used
+by the chat only; the interpreter and the choices still read whole
+answers). On the gateway, qwen3's reasoning arrives in
+`delta.reasoning_content` and the answer in `delta.content`, separately
+(medium: about 285 reasoning chunks, then about 20 of content, the first
+within 0.1 to 3 s), so the owner can watch her work instead of a stage
+line for 3 to 20 s.
+
+- **The stream.** OpenAI server-sent events: `data: {chunk}` lines,
+  read whatever pieces they come in, ending with `data: [DONE]` (a
+  stream that sent its finish_reason may leave it out). The message is
+  assembled as the whole answer gives it (content, reasoning, tool calls
+  merged by index, finish_reason), and the same `split_message` rules
+  run on it, so a `</think>` leak is split as before. It waits 30 s at
+  most for the first chunk and between two (a cold `large` load took
+  21 s), and the request's own timeout (90 s, or what the turn has
+  left) bounds the whole. A stream that fails before its first chunk
+  (no connection, an HTTP error, a timeout) is sent once more without
+  streaming; one that fails after it is an error turn, as a failed
+  request was. 1 MB a line and 4 MB a stream at most. The stream is
+  closed whatever happened. Tool calls: checked live (medium and large),
+  the gateway streams each call whole, with its own id, at its own index
+  (0, 1, 2); a delta with another id at an index already used still
+  starts a new call, as a cheap defence.
+- **A busy gateway.** The chat's gateway key has one parallel request.
+  A condense given up on after 30 s may still hold that slot upstream
+  (the gateway need not cancel a whole-answer request its client left),
+  so the next request can get HTTP 429. Any chat request (streamed or
+  not) that gets a 429 (its status, or a stream whose first chunk is an
+  error with code 429) is asked once more, the same way, after its
+  Retry-After, 15 s at most, or 5 s without one, when the turn has the
+  time (a summary's too, within the turn's deadline); a second 429 is
+  the error it was. A condense that still fails leaves the trimmed read,
+  as before. Streaming should also help here: a stream the client closes
+  is likelier to stop the generation upstream than an abandoned whole
+  request, though that has not been verified on the gateway.
+- **The live copy.** Each turn keeps a record per request (the plan,
+  each condense, the answer) and per tool call
+  (`sera_chat.TurnStages`): its label, tool and arguments, its reasoning
+  and content as far as they came, and a one-line result ("called
+  get_state", "read", "read, condensed to notes", "6 lines of notes",
+  "a card is waiting for your Confirm"; never a read's text). A tool's
+  or a condense's content (notes made from game text) is never kept or
+  shown, only its reasoning: `/api/sera` is readable on the LAN. Only the
+  chat thread writes it. At most every 0.3 s it screens each record's
+  whole text (not each piece, so a private term split across two pieces
+  is still caught), holds back the end of a running or failed one
+  (twice the longest private term plus 32 characters, at least 64: a
+  term's words may be split by any run of spaces or by markup, which the
+  next piece may complete), caps it at 4,000 and 2,000 characters, and
+  swaps the copy into `status()` (`live`, `live_session`) whole: no new
+  locks, and `/api/sera` only reads it. The screen is the last good one,
+  read again only when a stage begins or ends, never while a stream
+  runs. Once a read fails there is no screen for the rest of the turn
+  (the old one is not trusted), so `live` is empty, never unscreened. Content with a `<think>` or `</think>` is
+  shown as reasoning until the assembled message is split. The live copy
+  is cleared when her turn is stored (so the tab never shows the answer
+  twice) and when the turn ends.
+- **The tab.** While a turn runs it polls every 700 ms (2 s otherwise).
+  Each stage is a collapsed `<details>` bubble, "Planning…", "Checking
+  her state…", "Condensing her inventory…", "Answering…", then "Checked
+  her state · read"; opened, it shows the tool, its arguments and the
+  stage's reasoning, growing while it is open; its scroll is kept across
+  redraws, and follows the end while it is there. The reply is the turn's
+  main bubble and streams in. Done stages stay until the stored turn
+  replaces them; the stored turn keeps the same stages (label, tool,
+  arguments, result, reasoning within the budget below), so the bubbles
+  look the same afterwards; a turn still too big to store loses its
+  reasoning, then its oldest stages, never the answer's stage or its
+  proposals. Text nodes only.
+
+Why it was left out before, and what changed: a streamed answer could
+show reasoning as if it were the answer, when the v1.177.0 leak put it
+in `content` with only a later bare `</think>`. Without a `think` field
+the gateway sends reasoning in its own field, and content with a think
+tag is shown as reasoning only; the stored answer still comes from the
+assembled message.
 
 ### Reasoning behind the toggle
 
-No stage's reasoning is ever sent to the model. The Thinking toggle keeps
-every request's: the plan's, each condense's (labelled `[condensing
-get_inventory]`), and the answer's, within 4,000 characters. The
+No stage's reasoning is ever sent to the model. The stored stages keep
+every request's: the plan's, each condense's, and the answer's, within
+4,000 characters in all. The
 answer's own reasoning (the last request's) is kept whole first (it is
 still shown last, in order); the
 earlier stages' each get at most 600 characters, and when they do not

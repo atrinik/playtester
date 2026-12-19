@@ -1390,7 +1390,33 @@ $("#feedback-repo").onchange = pollFeedback;
 // ---------- Sera (the owner's chat with her) ----------
 // Text nodes only: chat, proposals and guidance are shown with node() and
 // textContent, never as HTML. Nothing runs until Confirm is pressed.
-const sera = { session: "", sig: "", busy: false, cards: new Map(), open: new Set() };
+const sera = { session: "", sig: "", busy: false, cards: new Map(), open: new Set(), running: false,
+  scroll: new Map(), restore: [] };
+// One stage of a turn (the plan, a tool call, a condense, the answer) as a
+// collapsed bubble: its label and a one-line status, opening to its tool,
+// arguments and reasoning (text only). ``key`` remembers an opened one
+// across redraws.
+function seraStage(stage, key, running) {
+  const label = clean(stage.label || "working");
+  const status = running ? `${label}…` : `${label}${stage.summary ? ` · ${clean(stage.summary)}` : ""}`;
+  const fold = node("details", `sera-stage${running ? " running" : ""}`);
+  fold.append(node("summary", "", status.charAt(0).toUpperCase() + status.slice(1)));
+  const body = node("div", "sera-stage-body");
+  if (stage.tool) body.append(node("small", "", `Tool ${clean(stage.tool)}${stage.args ? ` with ${clean(stage.args)}` : ""}`));
+  if (stage.reasoning) {
+    // Its scroll is kept across redraws by key, and follows the end while
+    // it is there (or new), so growing reasoning can be read as it comes.
+    const text = node("div", "sera-think-text", clean(stage.reasoning));
+    text.onscroll = () => sera.scroll.set(key, { top: text.scrollTop, end: text.scrollHeight - text.scrollTop - text.clientHeight < 8 });
+    sera.restore.push([text, key]);
+    body.append(text);
+  }
+  if (!body.childNodes.length) body.append(node("small", "muted", running ? "Nothing yet." : "No details."));
+  fold.append(body);
+  fold.open = sera.open.has(key);
+  fold.ontoggle = () => { if (fold.open) sera.open.add(key); else sera.open.delete(key); };
+  return fold;
+}
 function seraCard(p, turnText) {
   const card = node("div", `sera-proposal${p.flagged ? " flagged" : ""}`);
   const head = node("div", "reading-head"), expiry = node("span", "flag", "");
@@ -1431,6 +1457,7 @@ function renderSera(s) {
   sera.sig = sig;
   if (!sera.session && s.session) sera.session = s.session;
   const st = s.status || {};
+  sera.running = !!(st.busy || st.stage || st.queue);
   $("#sera-status").textContent = s.enabled
     ? `Model ${st.model}${st.stage ? ` · ${st.stage}…` : st.busy || st.queue ? " · thinking…" : ""}${st.last_error ? ` · last error: ${st.last_error}` : ""}${s.busy ? " · the database is busy" : ""}`
     : "The chat is off (the owner sets --chat-url). Her guidance is listed below.";
@@ -1439,9 +1466,16 @@ function renderSera(s) {
   const box = $("#sera-turns"), atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
   const turns = (s.turns || []).map(t => {
     const row = node("div", `sera-turn ${t.role}`);
-    // The model's reasoning, collapsed above its answer (text only). The
-    // tab redraws every few seconds, so an opened toggle is remembered.
-    const thought = t.role !== "owner" && t.data && typeof t.data.reasoning === "string" ? clean(t.data.reasoning) : "";
+    // Its stages, collapsed above the answer (text only); a turn stored
+    // before stages has one Thinking toggle. The tab redraws every few
+    // seconds, so an opened bubble is remembered.
+    const stages = t.role !== "owner" && t.data && Array.isArray(t.data.stages) ? t.data.stages : null;
+    const thought = !stages && t.role !== "owner" && t.data && typeof t.data.reasoning === "string" ? clean(t.data.reasoning) : "";
+    if (stages && stages.length) {
+      const list = node("div", "sera-stages");
+      stages.forEach((stage, index) => list.append(seraStage(stage || {}, `${t.id}:${index}`, false)));
+      row.append(list);
+    }
     if (thought) {
       const fold = node("details", "sera-think");
       fold.append(node("summary", "", "Thinking"), node("div", "sera-think-text", thought));
@@ -1456,11 +1490,31 @@ function renderSera(s) {
   });
   // What the running turn of this conversation does now (planning,
   // checking her state, condensing, answering…), below its last message.
-  if (st.stage && st.stage_session && st.stage_session === sera.session) {
+  // Its stages as they stream in, and the answer as it is written.
+  const liveStages = st.live_session && st.live_session === sera.session && Array.isArray(st.live) ? st.live : [];
+  if (!liveStages.length) {
+    // No turn running here: its live bubbles' open and scroll state goes.
+    for (const key of [...sera.open]) if (key.startsWith("live:")) sera.open.delete(key);
+    for (const key of [...sera.scroll.keys()]) if (key.startsWith("live:")) sera.scroll.delete(key);
+  }
+  if (liveStages.length) {
+    const row = node("div", "sera-turn sera sera-live"), list = node("div", "sera-stages");
+    liveStages.forEach((stage, index) => list.append(seraStage(stage || {}, `live:${index}`, !(stage && stage.done))));
+    row.append(list);
+    const last = liveStages[liveStages.length - 1] || {};
+    if (!last.tool && last.content) row.append(node("b", "", "Sera: "), document.createTextNode(clean(last.content)));
+    turns.push(row);
+  }
+  if (st.stage && st.stage_session && st.stage_session === sera.session && !liveStages.length) {
     const since = st.stage_since ? Math.max(0, Math.round(Date.now() / 1000 - st.stage_since)) : 0;
     turns.push(node("div", "sera-turn event sera-progress", `Sera is ${st.stage}…${since >= 5 ? ` (${since}s)` : ""}`));
   }
   box.replaceChildren(...(turns.length ? turns : [node("span", "muted", s.enabled ? "Ask her anything about her game, or tell her what to check out." : "")]));
+  for (const [text, key] of sera.restore.splice(0)) {
+    const kept = sera.scroll.get(key);
+    // New: a live one follows its end, a stored one starts at the top.
+    text.scrollTop = kept ? (kept.end ? text.scrollHeight : kept.top) : key.startsWith("live:") ? text.scrollHeight : 0;
+  }
   if (atEnd) box.scrollTop = box.scrollHeight;
   const now = Date.now() / 1000;
   const turnText = new Map((s.turns || []).map(t => [t.id, t.text]));
@@ -1517,7 +1571,13 @@ $("#sera-proposals").addEventListener("mouseleave", () => { sera.sig = ""; pollS
 $("#sera-new").onclick = () => post("/api/sera/session", {})
   .then(out => { sera.session = out.session; sera.sig = ""; pollSera(); })
   .catch(err => toast(`New conversation failed: ${err.message}`, true));
-setInterval(() => { if ($("#tab-sera").classList.contains("active")) pollSera(); }, 2000);
+// Faster while a turn runs, so its stages and answer stream in.
+(function seraTick() {
+  setTimeout(async () => {
+    if ($("#tab-sera").classList.contains("active")) await pollSera();
+    seraTick();
+  }, sera.running ? 700 : 2000);
+})();
 
 // ---------- polling ----------
 let liveBusy = false, slowBusy = false;

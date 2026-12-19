@@ -73,7 +73,9 @@ class Gateway:
         self.requests.append(json.loads(body))
         if not self.answers:
             return 200, completion("Done.")
-        return 200, self.answers.pop(0)
+        answer = self.answers.pop(0)
+        # (status, body) as it is, e.g. a 429 with its Retry-After.
+        return answer if isinstance(answer, tuple) else (200, answer)
 
 
 class Backend:
@@ -469,7 +471,7 @@ class ChatRouteTests(SeraFixture):
         self.assertEqual((turn["role"], turn["text"]),
                          ("sera", "She is farming wolves near Town."))
         # Kept with the turn, screened like its text, from both requests.
-        reasoning = turn["data"]["reasoning"]
+        reasoning = sera_chat.stage_reasoning(turn["data"])
         self.assertIn("Okay, let's see.", reasoning)
         self.assertIn("<player> is near", reasoning)
         self.assertNotIn("Mallory", json.dumps(body["turns"]))
@@ -490,7 +492,7 @@ class ChatRouteTests(SeraFixture):
                        reply(content="Noted.", reasoning="THOUGHT-B"))
         row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
         self.assertEqual(row["text"], "Noted.")
-        reasoning = row["data"]["reasoning"]
+        reasoning = sera_chat.stage_reasoning(row["data"])
         self.assertLessEqual(len(reasoning), sera_chat.REASONING_CHARS + 1)
         self.assertTrue(reasoning.startswith("THOUGHT-A <player> ponder"))
         self.assertEqual(row["data"]["tools"], ["set_goal"])
@@ -514,7 +516,7 @@ class ChatRouteTests(SeraFixture):
         turn = body["turns"][-1]
         self.assertEqual((turn["role"], turn["text"]),
                          ("error", f"Sera could not answer: {sera_chat.NO_ANSWER}"))
-        self.assertIn("Okay, let's see.", turn["data"]["reasoning"])
+        self.assertIn("Okay, let's see.", sera_chat.stage_reasoning(turn["data"]))
         self.assertEqual(self.chat.status()["errors"], 1)
 
     async def test_a_budget_spent_thinking_is_asked_again_once(self):
@@ -531,7 +533,7 @@ class ChatRouteTests(SeraFixture):
         _, body = await self.route("GET", "/api/sera", query=f"session={self.session}")
         turn = body["turns"][-1]
         self.assertEqual((turn["role"], turn["text"]), ("sera", "Farming wolves."))
-        self.assertIn("wolves", turn["data"]["reasoning"])
+        self.assertIn("wolves", sera_chat.stage_reasoning(turn["data"]))
         # Cut twice (here leaked untagged into the content): an error turn,
         # its partial reasoning behind the toggle, never as the answer.
         await self.say("And in detail?", cut,
@@ -541,7 +543,7 @@ class ChatRouteTests(SeraFixture):
         turn = body["turns"][-1]
         self.assertEqual((turn["role"], turn["text"]),
                          ("error", f"Sera could not answer: {sera_chat.OUT_OF_ROOM}"))
-        self.assertIn("The user wants", turn["data"]["reasoning"])
+        self.assertIn("The user wants", sera_chat.stage_reasoning(turn["data"]))
         self.assertNotIn("out_of_room", turn["data"])
         # A tool call cut at the limit still runs: only a cut with no tool
         # call is asked again.
@@ -1646,7 +1648,7 @@ class StagedTurnTests(SeraFixture):
         self.assertLess(len(json.dumps(request["tools"])),
                         0.85 * len(json.dumps(sera_chat.tool_specs(False))))
         row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
-        self.assertEqual((row["text"], row["data"]["reasoning"]), ("Fine.", "hi"))
+        self.assertEqual((row["text"], sera_chat.stage_reasoning(row["data"])), ("Fine.", "hi"))
 
     async def test_a_long_read_is_condensed_and_the_answer_offers_fewer_tools(self):
         await self.say(
@@ -1683,9 +1685,12 @@ class StagedTurnTests(SeraFixture):
         row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
         self.assertEqual(row["text"], "She carries 60 rusty daggers.")
         self.assertEqual(row["data"]["tools"], ["get_inventory"])
-        self.assertEqual(row["data"]["reasoning"],
-                         "PLAN-THOUGHT\n\n[condensing get_inventory] CONDENSE-THOUGHT"
-                         "\n\nANSWER-THOUGHT")
+        self.assertEqual([(stage["label"], stage["tool"], stage["reasoning"])
+                          for stage in row["data"]["stages"]],
+                         [("planned", "", "PLAN-THOUGHT"),
+                          ("checked her inventory", "get_inventory", ""),
+                          ("condensed her inventory", "get_inventory", "CONDENSE-THOUGHT"),
+                          ("answered", "", "ANSWER-THOUGHT")])
 
     async def test_a_follow_up_round_reads_the_same_tool_again_whole(self):
         await self.say(
@@ -1783,7 +1788,7 @@ class StagedTurnTests(SeraFixture):
                        completion("<think>FINAL " + "z" * 1500 +
                                                          "</think>In Town."))
         row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
-        plan, final = row["data"]["reasoning"].split("\n\n")
+        plan, final = sera_chat.stage_reasoning(row["data"]).split("\n\n")
         # Cut after the screen (its ellipsis reads "..." once stored).
         self.assertEqual(plan, "x" * (sera_chat.STAGE_REASONING_CHARS - 3) + " <p...")
         self.assertNotIn("Mall", json.dumps(row))
@@ -1853,12 +1858,12 @@ class StagedTurnTests(SeraFixture):
                            *condenses, reply(content="All of it.", reasoning_content=final))
         self.assertEqual(len(self.gateway.requests), 8)
         row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
-        reasoning = row["data"]["reasoning"]
+        reasoning = sera_chat.stage_reasoning(row["data"])
         self.assertLessEqual(len(reasoning), sera_chat.REASONING_CHARS)
         # The answer's own reasoning whole, and last; the newest stages
         # before it, the oldest (the plan's) left out first.
         self.assertTrue(reasoning.endswith(final), reasoning[-80:])
-        self.assertIn("[condensing get_routes] C5", reasoning)
+        self.assertIn("C5 ", reasoning)
         self.assertNotIn("PLAN", reasoning)
         # With no reasoning of its own, the answer gives no stage an
         # uncapped slot.
@@ -1868,10 +1873,11 @@ class StagedTurnTests(SeraFixture):
                            *condenses, completion("Again."))
         self.assertEqual(len(self.gateway.requests), 16)
         row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
-        pieces = row["data"]["reasoning"].split("\n\n")
+        pieces = sera_chat.stage_reasoning(row["data"]).split("\n\n")
         self.assertTrue(all(len(piece) <= sera_chat.STAGE_REASONING_CHARS + 3
                             for piece in pieces), [len(piece) for piece in pieces])
-        self.assertTrue(pieces[-1].startswith("[condensing get_routes] C5"))
+        self.assertTrue(pieces[-1].startswith("C5 "))
+        self.assertEqual(row["data"]["stages"][-2]["tool"], "get_routes")
 
 
 class GameTextTests(SeraFixture):
@@ -2014,6 +2020,593 @@ class LeanContextTests(unittest.TestCase):
                          & controls.EMBEDDING_TOOLS)
 
 
+# -- Streaming (docs/CHAT.md, "Live stages") ------------------------------------
+
+def sse(*deltas: dict, finish: str = "stop", done: bool = True) -> list[bytes]:
+    """One stream's lines: a chunk per delta, the finish_reason on the last
+    and ``[DONE]`` (unless ``done`` is false)."""
+    chunks = [{"choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+              for delta in deltas]
+    chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
+    lines = [f"data: {json.dumps(chunk)}\n\n".encode() for chunk in chunks]
+    return lines + ([b"data: [DONE]\n\n"] if done else [])
+
+
+def pieces(lines: list[bytes], size: int) -> list[bytes]:
+    """The same bytes in ``size``-byte reads, cut anywhere."""
+    whole = b"".join(lines)
+    return [whole[index:index + size] for index in range(0, len(whole), size)]
+
+
+# Enough text after a piece for it to clear the hold-back (HOLD_CHARS).
+PAD = " and so on" * 12
+
+
+class StreamGateway:
+    """A fake streaming endpoint: each request gets the next script, an
+    exception (raised before any chunk) or a list of reads; ``between``
+    runs before each read (the tab's poll, in tests)."""
+
+    def __init__(self, *scripts):
+        self.scripts = list(scripts)
+        self.requests: list[dict] = []
+        self.between = None
+
+    def __call__(self, url, headers, body, idle):
+        self.requests.append(json.loads(body))
+        script = self.scripts.pop(0)
+        if isinstance(script, BaseException):
+            raise script
+        if isinstance(script, int):
+            return script, iter(())   # an HTTP error status
+
+        def lines():
+            for item in script:
+                if self.between is not None:
+                    self.between()
+                if isinstance(item, BaseException):
+                    raise item
+                yield item
+        return 200, lines()
+
+
+class StreamParsingTests(unittest.TestCase):
+    def stream(self, *scripts, **options):
+        seen: list[tuple[str, str]] = []
+        gateway = StreamGateway(*scripts)
+        message, finish = local_model.stream_completion(
+            gateway, "http://gateway.test/v1/chat/completions", "", {"model": "m"},
+            timeout=30, on_delta=lambda kind, text: seen.append((kind, text)), **options)
+        return message, finish, seen, gateway
+
+    def test_split_reads_assemble_the_message_the_whole_answer_gives(self):
+        lines = sse({"reasoning_content": "Let me "}, {"reasoning_content": "think."},
+                    {"content": "In "}, {"content": "Town."})
+        for size in (1, 7, 64, 4096):
+            message, finish, seen, gateway = self.stream(pieces(lines, size))
+            self.assertEqual((message["content"], message["reasoning_content"], finish),
+                             ("In Town.", "Let me think.", "stop"), size)
+            self.assertEqual(seen, [("reasoning", "Let me "), ("reasoning", "think."),
+                                    ("content", "In "), ("content", "Town.")])
+            self.assertIs(gateway.requests[0]["stream"], True)
+            self.assertEqual(local_model.split_message(message), ("In Town.", "Let me think."))
+
+    def test_tool_calls_are_merged_by_index(self):
+        lines = sse(
+            {"reasoning_content": "Both."},
+            {"tool_calls": [{"index": 0, "id": "a", "type": "function",
+                             "function": {"name": "get_state", "arguments": ""}}]},
+            {"tool_calls": [{"index": 1, "id": "b", "type": "function",
+                             "function": {"name": "get_", "arguments": "{\"x\""}}]},
+            {"tool_calls": [{"index": 0, "function": {"arguments": "{}"}},
+                            {"index": 1, "function": {"name": "view", "arguments": ": 1}"}}]},
+            finish="tool_calls")
+        message, finish, _, _ = self.stream(pieces(lines, 13))
+        self.assertEqual(finish, "tool_calls")
+        self.assertEqual(message["tool_calls"], [
+            {"id": "a", "type": "function", "function": {"name": "get_state", "arguments": "{}"}},
+            {"id": "b", "type": "function", "function": {"name": "get_view",
+                                                          "arguments": "{\"x\": 1}"}}])
+        self.assertEqual(message["content"], "")
+
+    def test_a_missing_done_is_fine_once_it_finished_and_an_error_otherwise(self):
+        message, finish, _, _ = self.stream(sse({"content": "Hi."}, done=False))
+        self.assertEqual((message["content"], finish), ("Hi.", "stop"))
+        # No finish_reason and no [DONE]: it broke off after a chunk.
+        cut = sse({"content": "Hi"}, done=False)[:1]
+        with self.assertRaises(local_model.RetryableError) as raised:
+            self.stream(cut)
+        self.assertNotIsInstance(raised.exception, local_model.StreamUnavailable)
+
+    def test_an_error_mid_stream_is_retryable_and_before_any_chunk_a_fallback(self):
+        first = sse({"content": "Hi"})[:1]
+        for failure in ([b'data: {"error": {"message": "overloaded"}}\n'],
+                        [TimeoutError()], [ConnectionResetError()], [b"data: {nope\n"]):
+            with self.assertRaises(local_model.RetryableError) as raised:
+                self.stream(first + failure)
+            self.assertNotIsInstance(raised.exception, local_model.StreamUnavailable, failure)
+            with self.assertRaises(local_model.StreamUnavailable):
+                self.stream(failure)
+        for failure in (TimeoutError(), ConnectionRefusedError()):
+            with self.assertRaises(local_model.StreamUnavailable):
+                self.stream(failure)
+        with self.assertRaises(local_model.StreamUnavailable):
+            self.stream([])   # nothing at all
+
+    def test_a_stream_past_its_whole_timeout_is_stopped(self):
+        clock = Clock(0.0)
+
+        def tick():
+            clock.now += 20
+        gateway = StreamGateway(sse({"content": "a"}, {"content": "b"}, {"content": "c"}))
+        gateway.between = tick
+        with self.assertRaises(local_model.RetryableError):
+            local_model.stream_completion(gateway, "http://g.test/v1/chat/completions", "",
+                                          {}, timeout=30, clock=clock)
+
+    def test_the_urllib_stream_transport_reads_a_real_stream(self):
+        import http.server
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path.endswith("/bad"):
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                if self.path.endswith("/busy"):
+                    self.send_response(429)
+                    self.send_header("Retry-After", "3")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for line in sse({"reasoning_content": "Hm."}, {"content": "Hi."}):
+                    self.wfile.write(line)
+                    self.wfile.flush()
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        message, finish = local_model.stream_completion(
+            local_model.urllib_stream_transport, f"{base}/v1/chat/completions", "k",
+            {"model": "m"}, timeout=10, idle=5)
+        self.assertEqual((message["content"], message["reasoning_content"], finish),
+                         ("Hi.", "Hm.", "stop"))
+        with self.assertRaises(local_model.StreamUnavailable) as raised:
+            local_model.stream_completion(local_model.urllib_stream_transport,
+                                          f"{base}/bad", "k", {}, timeout=10, idle=5)
+        self.assertNotIsInstance(raised.exception, local_model.StreamBusy)
+        with self.assertRaises(local_model.StreamBusy) as raised:
+            local_model.stream_completion(local_model.urllib_stream_transport,
+                                          f"{base}/busy", "k", {}, timeout=10, idle=5)
+        self.assertEqual(raised.exception.retry_after, 3.0)
+        # The whole-answer transport carries it too.
+        status, _ = local_model.urllib_transport(f"{base}/busy", {}, b"{}", 5)
+        self.assertEqual((status, local_model.retry_after(status)), (429, 3.0))
+
+    def test_an_index_used_again_with_another_id_is_another_call(self):
+        lines = sse(
+            {"tool_calls": [{"index": 0, "id": "a", "type": "function",
+                             "function": {"name": "get_state", "arguments": "{}"}}]},
+            {"tool_calls": [{"index": 0, "id": "b", "type": "function",
+                             "function": {"name": "get_view", "arguments": "{}"}}]},
+            finish="tool_calls")
+        message, _, _, _ = self.stream(lines)
+        self.assertEqual([(call["id"], call["function"]["name"], call["function"]["arguments"])
+                          for call in message["tool_calls"]],
+                         [("a", "get_state", "{}"), ("b", "get_view", "{}")])
+        # The live gateway's shape: each call whole, at its own index.
+        lines = sse(*({"tool_calls": [{"index": index, "id": f"c{index}", "type": "function",
+                                       "function": {"name": name, "arguments": "{}"}}]}
+                      for index, name in enumerate(["get_state", "get_view", "get_quests"])),
+                    finish="tool_calls")
+        message, _, _, _ = self.stream(lines)
+        self.assertEqual([call["function"]["name"] for call in message["tool_calls"]],
+                         ["get_state", "get_view", "get_quests"])
+
+    def test_a_429_error_chunk_first_is_busy(self):
+        for error in ({"code": 429, "message": "busy", "retry_after": 4},
+                      {"code": "429", "message": "busy"}, {"status": 429}):
+            chunk = f"data: {json.dumps({'error': error})}\n".encode()
+            with self.assertRaises(local_model.StreamBusy) as raised:
+                self.stream([chunk])
+            self.assertEqual(raised.exception.retry_after,
+                             4.0 if "retry_after" in error else None)
+            # After a chunk it is a broken stream, as any error is.
+            with self.assertRaises(local_model.RetryableError) as raised:
+                self.stream(sse({"content": "Hi"})[:1] + [chunk])
+            self.assertNotIsInstance(raised.exception, local_model.StreamUnavailable)
+        with self.assertRaises(local_model.StreamUnavailable) as raised:
+            self.stream([b'data: {"error": {"code": 500}}\n'])
+        self.assertNotIsInstance(raised.exception, local_model.StreamBusy)
+
+    def test_the_stream_is_closed_whatever_happens(self):
+        class Lines:
+            def __init__(self, items):
+                self.items, self.closed = iter(items), False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                item = next(self.items)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            def close(self):
+                self.closed = True
+        cases = [(200, sse({"content": "Hi"})[:1] + [ConnectionResetError()]),
+                 (200, sse({"content": "Hi."})), (429, []), (500, [])]
+        for status, items in cases:
+            lines = Lines(items)
+            try:
+                local_model.stream_completion(lambda *args: (status, lines), "http://g.test",
+                                              "", {}, timeout=10)
+            except local_model.RetryableError:
+                pass
+            self.assertTrue(lines.closed, status)
+
+    def test_a_think_tag_in_the_content_splits_as_the_whole_answer_does(self):
+        lines = sse({"content": "Mull it over.\n</thi"}, {"content": "nk>\n\nIn Town."})
+        message, _, _, _ = self.stream(pieces(lines, 5))
+        self.assertEqual(local_model.split_message(message), ("In Town.", "Mull it over."))
+
+
+class StreamingChatTests(SeraFixture):
+    """The chat streams each request and shows its stages as they come."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.stream = StreamGateway()
+        self.chat.stream_transport = self.stream
+        self.snapshots: list[dict] = []
+        self.stream.between = lambda: self.snapshots.append(self.chat.status())
+        patcher = patch.object(sera_chat, "LIVE_SECONDS", 0.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def ask(self, text: str, *scripts):
+        self.stream.scripts.extend(scripts)
+        return await self.say(text)
+
+    def live_json(self) -> str:
+        return json.dumps([snapshot["live"] for snapshot in self.snapshots])
+
+    async def test_a_tool_turn_streams_its_stages_and_keeps_them(self):
+        await self.ask("Where is she?",
+                       sse({"reasoning_content": "Check her state."},
+                           {"tool_calls": [{"index": 0, "id": "c0", "type": "function",
+                                            "function": {"name": "get_state",
+                                                         "arguments": "{}"}}]},
+                           finish="tool_calls"),
+                       sse({"reasoning_content": "She is in Town."}, {"content": "In "},
+                           {"content": "Town, by the well."}, {"content": PAD}))
+        self.assertEqual(len(self.stream.requests), 2)
+        self.assertEqual(self.gateway.requests, [])
+        # While it answered: the plan and the read done, the answer running
+        # with its reply as far as it had come.
+        answering = [snapshot["live"] for snapshot in self.snapshots
+                     if len(snapshot["live"]) == 3]
+        self.assertTrue(answering)
+        last = answering[-1]
+        self.assertEqual([(stage["label"], stage["done"]) for stage in last],
+                         [("planned", True), ("checked her state", True),
+                          ("answering", False)])
+        self.assertEqual(last[0]["summary"], "called get_state")
+        self.assertEqual(last[1]["tool"], "get_state")
+        self.assertTrue(last[2]["content"].startswith("In "))
+        self.assertTrue(all(snapshot["live_session"] == self.session
+                            for snapshot in self.snapshots if snapshot["live"]))
+        # Stored: the same bubbles, with the reply.
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual(row["text"], "In Town, by the well." + PAD)
+        self.assertEqual([(stage["label"], stage["tool"], stage["summary"],
+                           stage["reasoning"]) for stage in row["data"]["stages"]],
+                         [("planned", "", "called get_state", "Check her state."),
+                          ("checked her state", "get_state", "read", ""),
+                          ("answered", "", "", "She is in Town.")])
+
+    async def test_a_private_term_split_across_two_pieces_never_shows(self):
+        await self.ask("Who is near?",
+                       sse({"reasoning_content": "I see Mal"},
+                           {"reasoning_content": "lory is near"},
+                           {"reasoning_content": " the well." + PAD},
+                           {"content": "A player, Mal"}, {"content": "lory, is near."},
+                           {"content": PAD}))
+        self.assertTrue(self.snapshots)
+        self.assertNotIn("mal", self.live_json().lower())
+        self.assertIn("<player> is near", self.live_json())
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertNotIn("Mallory", json.dumps(row))
+
+    async def test_tool_arguments_in_a_bubble_are_screened(self):
+        await self.ask("Find Mallory.",
+                       sse({"tool_calls": [{"index": 0, "id": "c0", "type": "function",
+                                            "function": {"name": "get_state",
+                                                         "arguments": "{\"who\": \"Mallory\"}"}}]},
+                           finish="tool_calls"),
+                       sse({"content": "Not here."}))
+        self.assertIn("<player>", self.live_json())
+        self.assertNotIn("Mallory", self.live_json())
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertNotIn("Mallory", json.dumps(row["data"]))
+
+    async def test_a_think_tag_in_the_content_is_shown_as_reasoning(self):
+        await self.ask("Where is she?",
+                       sse({"content": "<think>secret pl"}, {"content": "an" + PAD},
+                           {"content": "</think>In Town."}))
+        live = [stage for snapshot in self.snapshots for stage in snapshot["live"]
+                if not stage["done"]]
+        self.assertTrue(live)
+        self.assertTrue(all(stage["content"] == "" for stage in live), live)
+        self.assertTrue(any("secret" in stage["reasoning"] for stage in live))
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual(row["text"], "In Town.")
+
+    async def test_the_live_stages_clear_when_the_turn_ends(self):
+        await self.ask("Hi?", sse({"content": "Hello."}))
+        self.assertTrue(any(snapshot["live"] for snapshot in self.snapshots))
+        status = self.chat.status()
+        self.assertEqual((status["live"], status["live_session"]), ([], ""))
+        # And when it fails mid-stream.
+        await self.ask("Again?", sse({"content": "Hel"}, done=False)[:1] + [OSError()])
+        status = self.chat.status()
+        self.assertEqual((status["live"], status["live_session"]), ([], ""))
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual(row["role"], "error")
+
+    async def test_a_stream_that_fails_before_any_chunk_is_asked_once_whole(self):
+        self.gateway.answers.append(completion("Hello."))
+        await self.ask("Hi?", ConnectionRefusedError())
+        self.assertEqual(len(self.stream.requests), 1)
+        self.assertEqual(len(self.gateway.requests), 1)
+        self.assertIs(self.gateway.requests[0]["stream"], False)
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual((row["role"], row["text"]), ("sera", "Hello."))
+
+    async def test_a_condenses_notes_never_show_live(self):
+        self.backend = BigBackend()
+        self.chat.backend = self.backend
+        with patch.object(sera_chat, "CONDENSE_OVER", 1):
+            await self.ask("What is she carrying?",
+                           sse({"tool_calls": [{"index": 0, "id": "c0", "type": "function",
+                                                "function": {"name": "get_inventory",
+                                                             "arguments": "{}"}}]},
+                               finish="tool_calls"),
+                           sse({"reasoning_content": "Short notes." + PAD},
+                               {"content": "NOTES-FROM-GAME-TEXT" + PAD}),
+                           sse({"content": "She carries daggers." + PAD}))
+        self.assertIn("Short notes.", self.live_json())
+        self.assertNotIn("NOTES-FROM", self.live_json())
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertNotIn("NOTES-FROM", json.dumps(row["data"]))
+        self.assertEqual(row["data"]["stages"][2]["label"], "condensed her inventory")
+
+    async def test_a_429_error_chunk_streams_again_without_a_whole_request(self):
+        waits: list[float] = []
+        self.chat.sleep = waits.append
+        chunk = b'data: {"error": {"code": 429, "message": "busy"}}\n'
+        await self.ask("Hi?", [chunk], sse({"content": "Hello."}))
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual((row["role"], row["text"]), ("sera", "Hello."))
+        self.assertEqual((len(self.stream.requests), self.gateway.requests, waits),
+                         (2, [], [sera_chat.BUSY_WAIT]))
+
+    async def test_the_reply_replaces_the_live_stages_when_it_is_stored(self):
+        seen = []
+        store = self.chat.memory()
+        append = store.append_sera_turn
+
+        def appended(character, session, role, *args, **options):
+            if role != "owner":
+                seen.append(self.chat.status()["live"])
+            return append(character, session, role, *args, **options)
+        store.append_sera_turn = appended
+        await self.ask("Hi?", sse({"content": "Hello."}))
+        self.assertEqual(seen, [[]])
+
+    async def test_the_summary_waits_only_within_the_turns_deadline(self):
+        waits: list[float] = []
+        self.chat.sleep = waits.append
+        turns = [{"role": "owner", "text": "hi"}]
+        self.gateway.answers += [(local_model.Status(429, "10"), b""), completion("NEW")]
+        self.assertIsNone(self.chat.summarise("", turns, deadline=time.monotonic() + 5))
+        self.assertEqual((waits, len(self.gateway.requests)), ([], 1))
+        # And the turn gives it its deadline.
+        given = []
+
+        def summarise(summary, older, *, deadline=None):
+            given.append(deadline)
+            return None
+        self.chat.summarise = summary_spy = summarise
+        for index in range(3):
+            await self.ask(f"Long message {index} " + "x" * 300, sse({"content": "Ok."}))
+        with patch.object(sera_chat, "HISTORY_CHARS", 400), \
+                patch.object(sera_chat, "HISTORY_RECALL_CHARS", 400):
+            await self.ask("And now?", sse({"content": "Ok."}))
+        self.assertIs(self.chat.summarise, summary_spy)
+        self.assertTrue(given)
+        self.assertTrue(all(deadline is not None for deadline in given), given)
+
+    async def test_the_tab_copy_is_screened_and_swapped_at_most_every_live_seconds(self):
+        # On a thread, as the chat runs (its screen is read on the loop).
+        with patch.object(sera_chat, "LIVE_SECONDS", 0.3):
+            await asyncio.to_thread(self.throttled)
+
+    def throttled(self):
+        clock = Clock(0.0)
+        stages = sera_chat.TurnStages(self.chat, "s", clock=clock)
+        item = stages.begin(sera_chat.PLANNING)
+        feed = stages.feed(item)
+        first = self.chat._live
+        for text in "abcdefghijklmnopqrstuvwxyz":
+            feed("reasoning", text * 5)
+        self.assertIs(self.chat._live, first)   # within LIVE_SECONDS: no copy
+        clock.now = 0.31
+        feed("reasoning", "!")
+        self.assertIsNot(self.chat._live, first)
+        self.assertTrue(self.chat._live[1][0]["reasoning"].startswith("aaaaa"))
+
+
+class TurnStagesTests(unittest.TestCase):
+    """TurnStages on its own, with a screen of two-word terms."""
+
+    class Chat:
+        def __init__(self, terms):
+            self.screens = [controls.Screen(terms)]
+            self._live = ("", ())
+            self.calls = 0
+
+        def screen(self):
+            self.calls += 1
+            found = self.screens[min(self.calls, len(self.screens)) - 1]
+            if isinstance(found, BaseException):
+                raise found
+            return found
+
+    def snapshots(self, chat, pieces, *, end=None):
+        stages = sera_chat.TurnStages(chat, "s", clock=Clock(0.0))
+        item = stages.begin(sera_chat.PLANNING)
+        feed = stages.feed(item)
+        seen = []
+        with patch.object(sera_chat, "LIVE_SECONDS", 0.0):
+            for piece in pieces:
+                feed("reasoning", piece)
+                seen.append(json.dumps(chat._live[1]))
+            if end is not None:
+                end(stages, item)
+                seen.append(json.dumps(chat._live[1]))
+        return seen
+
+    def test_a_term_split_by_spaces_or_markup_never_shows(self):
+        for pieces in (["I see Mal", " " * 40, "\n" * 5, "Lory near the well." + PAD],
+                       ["I see [b]Mal", "[/b] [i]", "Lo", "ry[/i] near the well." + PAD]):
+            seen = self.snapshots(self.Chat(["Mal Lory"]), pieces)
+            # Shown screened, or withheld whole (a name split by markup).
+            self.assertTrue(any("near the well" in shown or controls.WITHHELD in shown
+                                for shown in seen), seen)
+            self.assertFalse(any("mal" in shown.lower() for shown in seen), (pieces, seen))
+
+    def test_a_failed_stage_keeps_its_end_held_back(self):
+        seen = self.snapshots(self.Chat(["Mal Lory"]), ["A long thought. " * 8, "I see Mal"],
+                              end=lambda stages, item: stages.end(item, "failed", failed=True))
+        self.assertFalse(any("mal" in shown.lower() for shown in seen), seen)
+        self.assertIn("A long thought.", seen[-1])
+
+    def test_the_screen_is_the_last_good_one_and_never_none(self):
+        chat = self.Chat(["Mal Lory"])
+        chat.screens.append(RuntimeError("loop wedged"))
+        seen = self.snapshots(chat, ["Mal Lory is near. " * 10] * 3)
+        # Read when it began, never while the stream ran.
+        self.assertEqual(chat.calls, 1)
+        self.assertTrue(all("<player>" in shown and "Mal" not in shown for shown in seen))
+        # Unreadable when the stage ends: nothing is shown for the rest of
+        # the turn (the old screen is not trusted), and it is read once only.
+        stages = sera_chat.TurnStages(chat, "s", clock=Clock(0.0))
+        stages._screen = controls.Screen(["Mal Lory"])
+        item = stages.begin(sera_chat.PLANNING)
+        stages.end(item, reasoning="Mal Lory is near. " * 10)
+        stages.begin(sera_chat.ANSWERING)
+        self.assertEqual(chat.calls, 2)
+        self.assertEqual(chat._live, ("s", ()))
+        # None at all: nothing shown.
+        chat = self.Chat(["Mal Lory"])
+        chat.screens = [RuntimeError("loop wedged")]
+        seen = self.snapshots(chat, ["Mal Lory is near. " * 10])
+        self.assertEqual(seen, ["[]"])
+        self.assertEqual(chat._live, ("s", ()))
+
+    def test_past_the_call_cap_known_calls_still_get_their_fragments(self):
+        calls, slots = [], {}
+        with patch.object(local_model, "MAX_STREAM_CALLS", 1):
+            local_model._merge_calls(calls, slots, [
+                {"index": 0, "id": "a", "function": {"name": "get_state", "arguments": "{"}}])
+            local_model._merge_calls(calls, slots, [
+                {"index": 1, "id": "b", "function": {"name": "get_inventory", "arguments": "{}"}},
+                {"index": 0, "function": {"arguments": "}"}}])
+        self.assertEqual([(c["id"], c["function"]["arguments"]) for c in calls], [("a", "{}")])
+
+    def test_a_turn_too_big_to_store_keeps_its_answer_stage_and_proposals(self):
+        stages = [{"label": "checked her state", "tool": "get_state",
+                   "args": "x" * 1_500, "summary": "read", "reasoning": "r" * 900}
+                  for _ in range(8)]
+        stages.append({"label": "answered", "tool": "", "args": "", "summary": "",
+                       "reasoning": "FINAL"})
+        data = {"tools": ["get_state"] * 8, "proposals": ["p1", "p2"], "stages": stages}
+        fitted = sera_chat._fit_reasoning(data)
+        self.assertLessEqual(len(json.dumps(fitted)), sera_chat.DATA_CHARS)
+        self.assertEqual(fitted["proposals"], ["p1", "p2"])
+        self.assertEqual(fitted["stages"][-1]["label"], "answered")
+        self.assertLess(len(fitted["stages"]), 9)
+
+
+class BusyTests(SeraFixture):
+    """An HTTP 429 (the gateway's one chat slot still busy, as with a
+    condense given up on) is asked once more after a short wait."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.backend = BigBackend()
+        self.chat.backend = self.backend
+        self.waits: list[float] = []
+        self.chat.sleep = self.waits.append
+
+    def busy(self, retry_after=None):
+        return local_model.Status(429, retry_after), b""
+
+    async def test_a_429_is_asked_again_once_after_its_retry_after(self):
+        await self.say("Hi?", self.busy("2"), completion("Hello."))
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual((row["role"], row["text"]), ("sera", "Hello."))
+        self.assertEqual(len(self.gateway.requests), 2)
+        self.assertEqual(self.waits, [2.0])
+        # No Retry-After: about 5 s; a long one: 15 s at most.
+        await self.say("Hi?", self.busy(), completion("Hello."))
+        await self.say("Hi?", self.busy("600"), completion("Hello."))
+        self.assertEqual(self.waits, [2.0, sera_chat.BUSY_WAIT, sera_chat.BUSY_MAX_WAIT])
+
+    async def test_a_second_429_fails_as_before(self):
+        await self.say("Hi?", self.busy(), self.busy(), completion("never"))
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual(row["role"], "error")
+        self.assertIn("HTTP 429", row["text"])
+        self.assertEqual(len(self.gateway.requests), 2)
+
+    async def test_no_wait_past_the_turns_deadline(self):
+        self.chat.turn_seconds = 5
+        await self.say("Hi?", self.busy("10"), completion("never"))
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual(row["role"], "error")
+        self.assertEqual((self.waits, len(self.gateway.requests)), ([], 1))
+
+    async def test_a_429_streamed_is_streamed_again(self):
+        stream = StreamGateway(local_model.Status(429, "1"), sse({"content": "Hello."}))
+        self.chat.stream_transport = stream
+        await self.say("Hi?")
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual((row["role"], row["text"]), ("sera", "Hello."))
+        self.assertEqual((len(stream.requests), self.gateway.requests, self.waits),
+                         (2, [], [1.0]))
+
+    async def test_a_condense_busy_twice_falls_back_to_the_trimmed_read(self):
+        await self.say("What is she carrying?",
+                       completion("", [("get_inventory", {})]),
+                       self.busy(), self.busy(),
+                       completion("She carries daggers."))
+        row = self.client._memory_store().sera_turns("Sera", self.session)[-1]
+        self.assertEqual((row["role"], row["text"]), ("sera", "She carries daggers."))
+        answer = self.gateway.requests[-1]
+        self.assertNotIn("condensed", answer["messages"][-1]["content"])
+        self.assertEqual(len(self.gateway.requests), 4)
+
+
 class SeraTabTests(unittest.TestCase):
     def test_the_tab_uses_text_nodes(self):
         static = ROOT / "web_static"
@@ -2035,6 +2628,40 @@ class SeraTabTests(unittest.TestCase):
         self.assertIn('"sera-turn event sera-progress", `Sera is ${st.stage}', section)
         self.assertGreaterEqual(int(re.search(r'app\.js\?v=(\d+)', page).group(1)), 51)
         self.assertGreaterEqual(int(re.search(r'style\.css\?v=(\d+)', page).group(1)), 21)
+
+    def test_the_tab_shows_each_stage_as_a_collapsed_bubble(self):
+        static = ROOT / "web_static"
+        script, page = (static / "app.js").read_text(), (static / "index.html").read_text()
+        section = script[script.index("// ---------- Sera"):script.index("// ---------- polling")]
+        self.assertNotIn("innerHTML", section)
+        # One <details> per stage: its label and status, opening to its
+        # tool, arguments and reasoning, as text nodes.
+        bubble = section[section.index("function seraStage"):section.index("const SERA_KIND_LABELS")]
+        self.assertIn('node("details", `sera-stage${running ? " running" : ""}`)', bubble)
+        self.assertIn('node("summary", "",', bubble)
+        self.assertIn("stage.reasoning", bubble)
+        self.assertIn("Tool ${clean(stage.tool)}", bubble)
+        # Stored turns: their stages, or one Thinking toggle for older ones.
+        self.assertIn("Array.isArray(t.data.stages)", section)
+        self.assertIn("seraStage(stage || {}, `${t.id}:${index}`, false)", section)
+        # The running turn: its stages and the reply as it streams, for
+        # the open conversation only.
+        self.assertIn("st.live_session === sera.session", section)
+        self.assertIn("seraStage(stage || {}, `live:${index}`, !(stage && stage.done))", section)
+        self.assertIn("document.createTextNode(clean(last.content))", section)
+        # An open bubble keeps its scroll across redraws, following the
+        # end while it is there; a finished turn's live keys go.
+        self.assertIn("sera.scroll.set(key, { top: text.scrollTop, end:", bubble)
+        self.assertIn("sera.restore.splice(0)", section)
+        self.assertIn('if (key.startsWith("live:")) sera.open.delete(key);', section)
+        self.assertIn('if (key.startsWith("live:")) sera.scroll.delete(key);', section)
+        self.assertIn("!(stage && stage.done)", section)
+        # Polled faster while a turn runs.
+        self.assertIn("sera.running ? 700 : 2000", script)
+        self.assertGreaterEqual(int(re.search(r'app\.js\?v=(\d+)', page).group(1)), 53)
+        self.assertGreaterEqual(int(re.search(r'style\.css\?v=(\d+)', page).group(1)), 24)
+        css = (static / "style.css").read_text()
+        self.assertIn(".sera-stage ", css)
 
     def test_the_memory_tables(self):
         with tempfile.TemporaryDirectory() as directory:
