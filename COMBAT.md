@@ -665,7 +665,10 @@ steps away and keeps her distance. A fielded cone caster casts at packs by
   in-flight handling and the same `emergency-recall` decision, before
   healing and the low-health retreat. Threats count as on the farm
   (`transit_threat_count`): the engaged target, a creature hitting her, or
-  one within its detection radius. A recall in flight is never followed by
+  one within its detection radius. Those clearly weaker than her call it
+  only by the damage they do
+  ([recall for real danger](#recall-for-real-danger-2026-12-18)).
+  A recall in flight is never followed by
   another for 30 s, even on another map. Clearing it on the map change had
   fired a second recall, and with it a second failure review, as soon as
   the first one landed her in town. Live, she had fled at 8-16 hit points
@@ -705,7 +708,8 @@ steps away and keeps her distance. A fielded cone caster casts at packs by
   came before the first heal and do not count. She then stops chaining
   heals: from the heal threshold down she retreats with combat off
   (`healing-outpaced`, 4 s at a time), and an emergency recall fires at the
-  heal threshold instead of the flee threshold. At the flee threshold
+  heal threshold instead of the flee threshold, when the danger is real
+  ([recall for real danger](#recall-for-real-danger-2026-12-18)). At the flee threshold
   healing resumes alongside the retreat. Below the flee threshold, heals
   that keep losing start the
   [heals-losing disengage](#heals-losing-on-the-farm-2026-11-23).
@@ -2638,6 +2642,94 @@ Accepted limits:
   reached in that time whose every resident kind is marked is left on
   arrival.
 
+## Recall for real danger (2026-12-18)
+
+Live (v1.170.0, `underground_city_4_1`, on a farm circuit's walk to
+`underground_city_4_3`): blocked by creatures well below her level, at
+456 of 522 hit points (87%), she fired her emergency recall instead of
+fighting her way out. Four lessons at that spot had raised her flee line
+to 87% (`self_improvement.margins`), and the rule asked only how many
+threats were near and whether her heals kept up, never whether those
+threats could hurt her. Each such recall was learned as a new lesson,
+which raised the lines again. Three changes (`FarmTask.emergency_recall`,
+shared by the farm map and the walk's recall):
+
+- **The hard floor stays.** At or below `RECALL_HARD_FLOOR` (35%) under
+  hostile contact she recalls, whoever is near.
+- **Above it, only real danger.** The flee line with two or more threats
+  near, or with no mana for the next heal, and the heal line with healing
+  outpaced, call a recall only when the danger is real:
+  - **fast damage:** the damage hits did to her in the last
+    `RECALL_DAMAGE_WINDOW_SECONDS` (8 s), kept up for
+    `RECALL_DAMAGE_HORIZON_SECONDS` (12 s: a level-17 wand's force takes
+    about 9 s to land, after her action timer allows the fire) with no
+    heal counted, would take her to the hard floor; or
+  - **a threat not clearly weaker:** some threat near her is not
+    outclassed (`FarmTask.weak_threat_count`: its authored level more
+    than `OUTCLASSED_LEVEL_GAP`, 10, below hers, judged one by one; an
+    unknown or rerolled level, or a caster of the map, is never weaker).
+    The walk's pack rule (three outclassed count again) does not apply
+    here: the damage they do judges them.
+
+  A recall held this way is recorded as `emergency-recall-held` (at most
+  every 10 s), with her health, the counts and the damage. Weak creatures
+  never hold back a recall while she loses health that fast, so the
+  crossing deaths the transit recall was added for stay covered.
+- **Weak blockers are fought, not fled.** On a walk, under hostile
+  contact, above the hard floor, with no fast damage, and with every
+  threat near her (at least one) clearly weaker
+  (`FarmTask.only_weak_blockers`, judged where the walk decides the
+  low-health retreat), the retreat is skipped that tick, whether or not
+  a recall line called: the lesson-raised flee line would otherwise keep
+  her stepping away from the blockers between heals. Heals still run,
+  and the walk's defence fights the one in her way.
+- **Lessons decay, and a margin recall is no spot lesson.** A spot's
+  adaptation level drops by one for every `self_improvement.DECAY_SECONDS`
+  (30 minutes) since its last lesson (`effective_level`, from the
+  record's `updated_at`; nothing new is stored). Her lines there, the
+  next lesson and the dashboard's Farming tab use that level. A farm
+  trip reads it once, when the circuit builds the trip's farm task
+  (`_farm_trip`): a level that decays during a trip applies from the
+  next one. Each
+  emergency recall records its trigger (`emergency-recall` detail
+  `trigger=`): `floor`, `damage`, `threat`, or `margin` when only
+  lines above the spot's base lines (`FarmTask.margin_base`) called it,
+  with no fast damage: lines her lessons raised, or an owner threshold
+  override from chat that raised them. Either way it was a precaution,
+  not the spot's danger, so it teaches nothing; an owner-lowered line
+  only means fewer recalls, and the base lines still class the rest. The trigger is judged
+  again when the server confirms the recall: fast damage taken while she
+  waited to fire makes a `margin` recall a `damage` one. A `margin`
+  recall skips only the spot lesson (`farm-failure-review-skipped`; the
+  level stays) and is no route-event recall signal (`route_events`). It
+  is still an emergency recall everywhere else: its fight row ends
+  `recalled` (`terrain.FightRecorder`), the recall metrics count it, and
+  its 30 s in-flight guard holds.
+
+With weak blockers no longer calling a recall, the walk's existing
+passer-by rules fight the one in her way
+([passers-by](#passers-by-on-the-way-owner-decisions-2026-12-11)).
+
+Accepted limits: the decay runs on time alone, wherever she is, not on
+kills at the spot, so a spot that hurts her once every 30-60 minutes
+now keeps only that time-based protection, plus the kit and route
+hazards, which still count every failure; the damage rate is the raw
+hits, so a fight her heals win still recalls when the hits alone would
+reach the floor; a strong attacker she cannot see as a threat beside
+her (ranged from beyond 4 tiles, or out of view) next to a weak
+blocker is judged by its damage alone, and, with the retreat skipped,
+is fought through until its damage counts as fast; the `margin`
+re-judge covers only the wait before the server confirms the recall,
+so damage during the force's build-up after that is not judged again,
+and a death there is still learned; three or
+more outclassed creatures within 4 tiles remain a pack for the walk's
+held fire and pack avoidance, so a crowd of weak blockers is still
+avoided rather than fought, though it calls no recall unless it hurts
+her; the weak-blocker retreat skip also applies below an owner-raised
+flee line, so with only weak creatures hurting her, no fast damage and
+health above the floor she fights the blocker even when the owner asked
+for more caution (the floor and the fast-damage gate still hold).
+
 ## Operator assist: a held, idle square (owner decision, 2026-11-16)
 
 Sera needed 2,865 copper for the temple's remove-depletion prayer and had
@@ -3422,7 +3514,10 @@ recall is under way is an exception: she holds rather than walks
   server tick would drop them (`socket_server_command_queue_reset`).
 - **Safety is unchanged.** Heals, the flee line and its attacker count
   (neutral farms too), out-healed retreats, emergency recall and retreat
-  steps count passers-by. In a critical escape their hits corner her as
+  steps count passers-by. Alone, outclassed creatures call an emergency
+  recall above the hard floor only by the damage they do
+  ([recall for real danger](#recall-for-real-danger-2026-12-18)), so a
+  walk blocked by them fights the one in her way instead. In a critical escape their hits corner her as
   anyone's do and she fights whoever is beside her; a pack split's
   cornered probe steps from them too, though it fights only the pack.
 - **One that blocks her way is fought**, judged by her own movement, not

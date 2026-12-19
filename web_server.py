@@ -1296,6 +1296,8 @@ class DashboardState:
                         reverse=True)[:3]
         snapshot["self_improvement"] = {
             "spots": [{"spot": key, "level": record.get("level", 0),
+                       # What applies now: a clean stretch lowers it.
+                       "effective_level": self_improvement.effective_level(record),
                        "max_level": self_improvement.MAX_LEVEL,
                        "causes": record.get("causes", {}),
                        "reviews": list(record.get("reviews", ()))[-3:]}

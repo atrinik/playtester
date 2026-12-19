@@ -13,7 +13,13 @@ excluding it:
 * ``out-damaged``: a single creature out-damaged the character.
 
 Each failure raises that spot's adaptation level, which tightens the recovery
-margins used there. It also records longer-term goals that equipment and spell
+margins used there. A clean stretch lowers it again: one level for every
+DECAY_SECONDS since the spot's last lesson (effective_level), so the
+margins do not ratchet up for good. An emergency recall that only the
+raised margins called (FarmTask.emergency_recall's ``margin`` trigger)
+is no lesson: the level stays as it is.
+
+Each failure also records longer-term goals that equipment and spell
 choices can act on (protection against a damage type, more offence, area
 spells for packs). Only when every tactic is already at its maximum and the
 character still fails repeatedly does the spot get a short pause.
@@ -34,6 +40,12 @@ PACK_WINDOW_SECONDS = 8.0
 MAX_LEVEL = 4
 FLEE_STEP, FLEE_CAP = 0.03, 0.90
 HEAL_STEP, HEAL_CAP = 0.02, 0.98
+# A spot's adaptation level drops by one for every this many seconds since
+# its last lesson (effective_level). Live, on 2026-12-18, each emergency
+# recall at a spot raised its margins, and the raised margins called the
+# next recall sooner: at level 4 she recalled at 87% health from creatures
+# well below her level in the Underground City. Nothing lowered them again.
+DECAY_SECONDS = 1800.0
 # The last resort: this many failures within the window at the maximum level.
 PAUSE_FAILURES, PAUSE_WINDOW_SECONDS = 3, 3600.0
 PAUSE_SECONDS = 3600.0
@@ -302,6 +314,23 @@ def spot_key(spot: dict | None, legs: Iterable[tuple[str, str]]) -> str:
     return "|".join(path for path, _ in legs)
 
 
+def effective_level(record: dict | None, now: float | None = None) -> int:
+    """A spot's adaptation level now: its stored level, less one for every
+    DECAY_SECONDS since its last lesson (``updated_at``, which only
+    ``learn`` sets). A record without that time keeps its level."""
+    record = record or {}
+    try:
+        level = int(record.get("level", 0) or 0)
+        updated = float(record.get("updated_at", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0
+    if updated <= 0.0:
+        return max(0, min(MAX_LEVEL, level))
+    now = time.time() if now is None else now
+    decayed = int(max(0.0, now - updated) // DECAY_SECONDS)
+    return max(0, min(MAX_LEVEL, level - decayed))
+
+
 def margins(level: int, flee: float, heal: float) -> tuple[float, float]:
     """Recovery margins after ``level`` adaptations of a spot."""
     level = max(0, min(MAX_LEVEL, int(level)))
@@ -341,7 +370,8 @@ def learn(record: dict, review: FailureReview, *, now: float | None = None,
     """
     now = time.time() if now is None else now
     record = dict(record or {})
-    level = int(record.get("level", 0) or 0)
+    # A lesson builds on the level that still applies (effective_level).
+    level = effective_level(record, now)
     # Only failures that happen with every tactic already at its maximum count
     # toward the last-resort pause; failures on the way up do not.
     failures = [stamp for stamp in record.get("failures", ())
