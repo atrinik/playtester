@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
+import functools
 import ipaddress
 import json
 import logging
 import os
 import re
+import socket
 import sqlite3
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -26,7 +31,7 @@ from . import self_improvement
 from .client import AtrinikClient, map_object_visual_name
 from .equipment import equipment_report
 from .feedback import (KINDS as FEEDBACK_KINDS, REPOS as FEEDBACK_REPOS,
-                       screen as screen_feedback, short_fingerprint)
+                       fold, private_terms, screen as screen_feedback, short_fingerprint)
 from .face_images import FaceImages
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .alerts import active as active_alerts
@@ -41,6 +46,9 @@ from . import internals, route_events, route_shadow, storage
 from .choices import ChoiceBroker
 from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
+from .observations import is_player, plain
+from .controls import ROUTES as CONTROLS_ROUTES
+from .controls import peer_uid as controls_peer_uid
 from .dialogue_edges import dialogue_summary
 from .unlocks import gate_counts, unlock_state
 from .operator_assist import (KEY_HEADER, MAX_GOLD_PER_RUN, OperatorAssist,
@@ -808,6 +816,8 @@ class DashboardState:
     def map(self) -> dict[str, Any]:
         state, game_map = self.client.state, self.client.state.map
         cx, cy = game_map.width // 2, game_map.height // 2
+        own = plain(state.player_name)
+        content = getattr(self.client, "authored_content", None)
         tiles = []
         for y in range(game_map.height):
             for x in range(game_map.width):
@@ -826,6 +836,9 @@ class DashboardState:
                             "target_id": obj.target_id,
                             "friendly": obj.is_friend,
                             "hp": obj.target_hp,
+                            # Another player (observations.is_player): the
+                            # controls tools never name one.
+                            "is_player": is_player(obj, own, content),
                         })
                 tiles.append({
                     "x": x, "y": y,
@@ -1299,14 +1312,34 @@ class DashboardState:
         return snapshot
 
 
+def _answers(path: Path) -> bool:
+    """Whether a process still listens on the Unix socket at ``path``."""
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(1.0)
+    try:
+        probe.connect(str(path))
+    except (ConnectionRefusedError, FileNotFoundError):
+        return False
+    except OSError:
+        return True   # unsure (a timeout, a full backlog): leave it alone
+    finally:
+        probe.close()
+    return True
+
+
 class WebControlServer:
     def __init__(self, client: AtrinikClient, engine: TaskEngine, graph: WorldGraph,
                  host: str = "127.0.0.1", port: int = 8765, *,
                  operator_character: str = "",
                  operator_assist: OperatorAssist | None = None,
-                 operator_key: str = ""):
+                 operator_key: str = "", controls_socket: Path | str | None = None):
         if not self._is_loopback_host(host):
             raise ValueError("the operator dashboard may only listen on loopback")
+        # The owner-only Unix socket the controls tools use (controls.py,
+        # docs/MCP.md); None serves none.
+        self.controls_socket = Path(controls_socket) if controls_socket else None
+        self.controls_server: asyncio.AbstractServer | None = None
+        self._controls_identity: tuple[int, int] | None = None
         self.client, self.engine, self.graph = client, engine, graph
         self.host, self.port = host, port
         self.catalog = load_catalog()
@@ -1364,6 +1397,8 @@ class WebControlServer:
             return False
 
     async def serve(self) -> None:
+        if self.controls_socket is not None:
+            await self._open_controls_socket()
         self.server = await asyncio.start_server(self._handle, self.host, self.port)
         addresses = ", ".join(str(sock.getsockname()) for sock in self.server.sockets or [])
         log.info("web dashboard listening on http://%s", addresses)
@@ -1374,6 +1409,55 @@ class WebControlServer:
         if self.server:
             self.server.close()
             await self.server.wait_closed()
+        if self.controls_server is not None:
+            self.controls_server.close()
+            await self.controls_server.wait_closed()
+            self.controls_server = None
+            # Only the socket this server bound: never a successor's.
+            with contextlib.suppress(OSError):
+                info = self.controls_socket.lstat()
+                if (info.st_dev, info.st_ino) == self._controls_identity:
+                    self.controls_socket.unlink()
+
+    async def _open_controls_socket(self) -> None:
+        """Listen on the controls socket, mode 0600, replacing a stale one.
+
+        Only her service user can connect (the mode, and each peer's
+        SO_PEERCRED uid), so the private names it serves never reach the
+        TCP listener or anything that proxies it. A socket another process
+        still answers on is left alone, and so is a file that is not a
+        socket. Any failure leaves the dashboard running without the
+        controls socket (the controls tools then cannot connect)."""
+        path = self.controls_socket
+        listener = None
+        try:
+            if os.path.lexists(path):
+                if not stat.S_ISSOCK(path.lstat().st_mode):
+                    raise OSError(errno.EEXIST, "a file that is not a socket is in the way")
+                if await asyncio.to_thread(_answers, path):
+                    raise OSError(errno.EADDRINUSE, "another process is listening on it")
+                path.unlink()
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            # Bound but not listening: nothing can connect before the mode
+            # is 0600, whatever the umask made it.
+            listener.bind(str(path))
+            info = path.lstat()
+            self._controls_identity = (info.st_dev, info.st_ino)
+            os.chmod(path, 0o600)
+            self.controls_server = await asyncio.start_unix_server(
+                functools.partial(self._handle, controls=True), sock=listener)
+        except OSError as error:
+            log.error("controls socket %s unavailable: %s", path, error.strerror or error)
+            if listener is not None:
+                listener.close()
+                if self._controls_identity is not None:
+                    with contextlib.suppress(OSError):
+                        info = path.lstat()
+                        if (info.st_dev, info.st_ino) == self._controls_identity:
+                            path.unlink()
+            self.controls_server = None
+            return
+        log.info("controls socket listening on %s", path)
 
     async def _reply(self, writer: asyncio.StreamWriter, status: int, body: bytes,
                      content_type: str = "application/json; charset=utf-8",
@@ -1392,14 +1476,25 @@ class WebControlServer:
         await writer.drain()
 
     async def _handle(self, reader: asyncio.StreamReader,
-                      writer: asyncio.StreamWriter) -> None:
+                      writer: asyncio.StreamWriter, *, controls: bool = False) -> None:
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5.0)
+            if controls and controls_peer_uid(writer.get_extra_info("socket")) != os.getuid():
+                # The mode already keeps other users out; this refuses any
+                # peer that is not her own service user regardless.
+                await self._reply(writer, 403, _json_bytes({"error": "not this user"}))
+                return
             if len(head) > 32768:
                 await self._reply(writer, 413, _json_bytes({"error": "headers too large"}))
                 return
             lines = head.decode("latin-1").split("\r\n")
             method, raw_target, _ = lines[0].split(" ", 2)
+            if not raw_target.startswith("/") or raw_target.startswith("//"):
+                # Origin form only: urlsplit reads "//x/api/..." and
+                # "http://h//x/api/..." as the path "/api/...", which a
+                # proxy's exact-match rules on the normalised path miss.
+                await self._reply(writer, 400, _json_bytes({"error": "invalid request target"}))
+                return
             headers = {}
             for line in lines[1:]:
                 if ":" in line:
@@ -1420,8 +1515,12 @@ class WebControlServer:
                 return
             body = await reader.readexactly(length) if length else b""
             target = urlsplit(raw_target)
+            if controls and (method, target.path) not in CONTROLS_ROUTES:
+                # The socket serves the controls routes and nothing else.
+                await self._reply(writer, 404, _json_bytes({"error": "not found"}))
+                return
             await self._route(writer, method, target.path, body, target.query,
-                              headers)
+                              headers, controls=controls)
         except (ValueError, json.JSONDecodeError, asyncio.IncompleteReadError) as exc:
             await self._reply(writer, 400, _json_bytes({"error": str(exc)}))
         except Exception as exc:
@@ -1436,7 +1535,8 @@ class WebControlServer:
 
     async def _route(self, writer: asyncio.StreamWriter, method: str,
                      path: str, body: bytes, query: str = "",
-                     headers: dict[str, str] | None = None) -> None:
+                     headers: dict[str, str] | None = None, *,
+                     controls: bool = False) -> None:
         if method == "GET" and path == "/api/state":
             include = {
                 key for value in parse_qs(query).get("include", [])
@@ -1590,6 +1690,16 @@ class WebControlServer:
                 "items": items, "counts": counts, "busy": busy, "read_only": True,
                 "kinds": list(FEEDBACK_KINDS), "repos": list(FEEDBACK_REPOS)}))
             return
+        if method == "GET" and path == "/api/private-terms" and controls:
+            # The names the controls tools (controls.py) screen out of what
+            # they read: her account, character and party, the names in
+            # feedback_private_names, and the other players she has seen.
+            # Names only: never the password, the invite code or any other
+            # credential. Only on the owner-only controls socket: the TCP
+            # listener (which the lab proxy reaches) answers 404.
+            status, result = self._private_terms()
+            await self._reply(writer, status, _json_bytes(result))
+            return
         if method == "GET" and path.startswith("/api/face/"):
             image = self.face_images.png(path[len("/api/face/"):])
             if image is None:
@@ -1664,6 +1774,42 @@ class WebControlServer:
             await self._reply(writer, 200, (STATIC / filename).read_bytes(), content_type)
             return
         await self._reply(writer, 404, _json_bytes({"error": "not found"}))
+
+    def _private_terms(self) -> tuple[int, dict[str, Any]]:
+        """(HTTP status, {"terms": [...]}) for /api/private-terms."""
+        client, config = self.client, self.client.config
+        try:
+            others = client._feedback_other_names()
+        except Exception as error:
+            # Without every name nothing is screened: the tools refuse.
+            log.warning("private terms unavailable: %s", error)
+            return 503, {"error": "her memory database is busy; try again"}
+        own = [config.account, config.character, config.party_name,
+               client.state.player_name, client.state.party_name,
+               *getattr(client, "feedback_private_names", ())]
+        # Another player whose name is authored (a monster, item, map or
+        # region) is not screened, so a player named like a town never
+        # blanks the town. Her own names and the operator character's
+        # always are.
+        authored = self._authored_names()
+        terms = set(private_terms(own)) | {
+            term for term in private_terms(others) if term not in authored}
+        # Map paths are exempt from screening: the graph's own, exactly.
+        return 200, {"terms": sorted(terms),
+                     "map_paths": self._map_paths}
+
+    def _authored_names(self) -> set[str]:
+        """Folded authored object names (observations.AuthoredContent, as
+        is_player uses them) and map and region names."""
+        content = getattr(self.client, "authored_content", None)
+        key = (id(content), id(self.graph), len(getattr(self.graph, "nodes", ())))
+        if getattr(self, "_authored_key", None) != key:
+            names = {fold(name) for name in getattr(content, "names", ()) or ()}
+            for node in getattr(self.graph, "nodes", {}).values():
+                names.update(fold(value) for value in (node.name, node.region) if value)
+            self._authored_key, self._authored_cache = key, names
+            self._map_paths = sorted(getattr(self.graph, "nodes", {}))
+        return self._authored_cache
 
     def _terrain(self, params: dict[str, list[str]]) -> dict[str, Any]:
         """The Terrain panel: recent fights and the learned rates."""
