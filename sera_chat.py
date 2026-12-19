@@ -1010,6 +1010,13 @@ class SeraChat:
             # A proposal: the owner's Confirm guards it.
             # Its reason is the owner's message, never the model's words.
             clean = guidance.validate_override({**args, "note": words})
+            # Scope, pick and lift are model-written: they only ever match an
+            # exact choice key or option, so one that names a player matches
+            # nothing she has and is refused rather than stored.
+            for field in ("scope", "pick", "lift"):
+                if clean[field] and screen.text(clean[field]) != clean[field]:
+                    raise guidance.GuidanceError(
+                        f"the override's {field} names a player; give a choice key or option")
             proposal = self.proposals.create(
                 kind="override", tool=name,
                 args={**clean, "owner_words": owner["owner_words"]}, risk="override",

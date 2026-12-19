@@ -1060,6 +1060,18 @@ class OverrideTests(SeraFixture):
         # It records the owner's message it came from.
         self.assertIn("don't flee until 10% HP", row["data"]["owner_words"])
 
+    async def test_an_override_naming_a_player_is_refused(self):
+        # Scope, pick and lift are the model's own strings: one that names a
+        # player is never stored, not even as a card.
+        await self.say("Equip the sword for an hour.",
+                       completion("", [("propose_override", {
+                           "kind": "gear", "scope": "mallory", "pick": "sword",
+                           "minutes": 60})]),
+                       completion("Refused."))
+        self.assertEqual((self.chat.proposals.pending(), self.store.overrides()), ([], []))
+        turns = json.dumps(self.client._memory_store().sera_turns("Sera", self.session))
+        self.assertNotIn("mallory", turns.casefold())
+
     def glue(self, clock):
         """The broker the bot runs with: cli.start_choices with choices off."""
         from .cli import parser as build_parser, start_choices

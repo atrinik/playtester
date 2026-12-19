@@ -74,8 +74,8 @@ from typing import Any, Callable
 log = logging.getLogger(__name__)
 
 KINDS = ("hint", "goal", "fact", "override")
-ACTIVE, DONE, FAILED, REMOVED, EXPIRED, USED, SEEN = (
-    "active", "done", "failed", "removed", "expired", "used", "seen")
+ACTIVE, DONE, FAILED, REMOVED, EXPIRED, USED = (
+    "active", "done", "failed", "removed", "expired", "used")
 # The owner's message is stored whole: up to sera_chat.MESSAGE_CHARS
 # (2,000), with room for screening to lengthen it ("<player>" for a name).
 # A row holds it at most three times (text, owner_words, a hint's note),
