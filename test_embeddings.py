@@ -716,6 +716,36 @@ class ChatRecallTests(EmbeddingFixture):
             await self.say("And now?")
         self.assertEqual(history_call.call_args.kwargs["chars"], sera_chat.HISTORY_CHARS)
 
+    async def test_a_failed_recall_gives_the_long_window_and_no_embedding_tools(self):
+        session = "0123456789abcdef"
+        for index in range(8):
+            self.memory.append_sera_turn("Sera", session, "owner" if index % 2 == 0 else
+                                         "sera", f"turn {index} " + "w" * 900, {},
+                                         at=10.0 + index)
+        self.session = session
+        # A lookup with no answer in time (None), then an endpoint error
+        # (the backoff starts during this very turn).
+        for fail in ("late", "error"):
+            self.gateway.requests.clear()
+            if fail == "late":
+                with patch.object(self.service, "search", return_value=None):
+                    await self.say("Anything new?")
+            else:
+                self.endpoint.status = 500
+                await self.say("Anything new?")
+                self.assertTrue(self.service.down())
+            request, = self.gateway.requests
+            names = {spec["function"]["name"] for spec in request["tools"]}
+            self.assertFalse(names & controls.EMBEDDING_TOOLS, fail)
+            self.assertEqual(request["tools"], sera_chat.tool_menu(False))
+            # The long window carries the older turns themselves (none was
+            # summarised: no summary request, no summary note).
+            contents = [message["content"] for message in request["messages"]]
+            for index in range(8):
+                self.assertIn(f"turn {index} " + "w" * 900, contents, (fail, index))
+            self.assertFalse(any("summary of earlier" in text for text in contents))
+            self.assertEqual(self.recall_note(request), "")
+
     async def test_a_down_endpoint_leaves_the_turn_as_before(self):
         self.endpoint.status = 500
         await self.say("Which goblins drop silver rings near the river?")

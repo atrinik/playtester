@@ -62089,8 +62089,8 @@ from .test_controls import (ControlsDashboardTests, ControlsRegistryTests,  # no
 from .test_choices import (ChoiceBrokerTests, ChoiceSaleTests, ChoiceSafetyTests,  # noqa: E402,F401
                            OwnerOverrideTests, RoutedChoiceTests)
 # The dashboard chat with Sera and her guidance (sera_chat.py, guidance.py).
-from .test_sera_chat import (ChatRouteTests, FeedbackTests, GuidanceTests,  # noqa: E402,F401
-                             HintAutoplayTests, LeanContextTests, OverrideTests,
+from .test_sera_chat import (ChatRouteTests, FeedbackTests, GameTextTests,  # noqa: E402,F401
+                             GuidanceTests, HintAutoplayTests, LeanContextTests, OverrideTests,
                              ProposalTests, SeraTabTests, StagedTurnTests)
 
 # Her text embeddings (embeddings.py) and the four features that read them.
