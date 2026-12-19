@@ -1,8 +1,9 @@
 """The owner's local model endpoint: the HTTP client the optional offline
-interpreter (interpreter.py) and her model-made choices (choices.py) share.
+interpreter (interpreter.py), her model-made choices (choices.py) and her
+text embeddings (embeddings.py) share.
 
 An OpenAI-compatible endpoint the owner configures
-(``POST {base}/v1/chat/completions``). Nothing here knows the game: no
+(``POST {base}/v1/chat/completions``, or ``/v1/embeddings``). Nothing here knows the game: no
 module of the package is imported, so neither user can reach the engine
 through it.
 
@@ -13,7 +14,8 @@ through it.
 - **No proxy, no redirect** (``urllib_transport``): the environment's proxy
   settings are ignored and a 3xx is never followed, so the key goes only to
   the configured host.
-- **Errors.** ``send`` raises ``RetryableError`` for whatever says more
+- **Errors.** ``send`` (and ``post``, which returns any 2xx body for its
+  caller to parse) raises ``RetryableError`` for whatever says more
   about the endpoint than about the request (no connection, a timeout, a
   broken HTTP response, 3xx, 401/403/404/405/408/415/429, 5xx, a 200 that
   is no chat completion) and ``Refused`` for another 4xx or an answer cut
@@ -59,9 +61,10 @@ class Refused(Exception):
 
 
 def endpoint_url(base: str, *, label: str = "model",
-                 error: type[ValueError] = ConfigError) -> str:
-    """``{base}/v1/chat/completions``; a base that already ends in /v1 or
-    is the full path is kept."""
+                 error: type[ValueError] = ConfigError,
+                 suffix: str = "/chat/completions") -> str:
+    """``{base}/v1/chat/completions`` (or ``{base}/v1{suffix}``); a base
+    that already ends in /v1 or is the full path is kept."""
     base = base.strip()
     parts = urllib.parse.urlsplit(base)
     if parts.scheme not in ("http", "https") or not parts.netloc:
@@ -69,8 +72,8 @@ def endpoint_url(base: str, *, label: str = "model",
     if parts.username or parts.password:
         raise error(f"{label} URL must not carry credentials; use the key file")
     path = parts.path.rstrip("/")
-    if not path.endswith("/chat/completions"):
-        path = (path if path.endswith("/v1") else path + "/v1") + "/chat/completions"
+    if not path.endswith(suffix):
+        path = (path if path.endswith("/v1") else path + "/v1") + suffix
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
@@ -153,11 +156,11 @@ def headers(key: str) -> dict[str, str]:
     return values
 
 
-def send(transport: Transport, url: str, key: str, request: dict[str, Any],
-         timeout: float, *, label: str = "model") -> str:
-    """POST one chat-completions ``request``; the answer's text.
+def post(transport: Transport, url: str, key: str, request: dict[str, Any],
+         timeout: float, *, label: str = "model") -> bytes:
+    """POST one JSON ``request``; the body of a 2xx answer.
     RetryableError for anything that says more about the endpoint than
-    about this request; Refused for another 4xx or a truncated answer."""
+    about this request; Refused for another 4xx."""
     body = json.dumps(request).encode("utf-8")
     try:
         status, reply = transport(url, headers(key), body, timeout)
@@ -178,6 +181,15 @@ def send(transport: Transport, url: str, key: str, request: dict[str, Any],
         raise RetryableError(f"HTTP {status}: check the {label} URL")
     if status >= 400:
         raise Refused(f"HTTP {status}")
+    return reply
+
+
+def send(transport: Transport, url: str, key: str, request: dict[str, Any],
+         timeout: float, *, label: str = "model") -> str:
+    """POST one chat-completions ``request``; the answer's text.
+    RetryableError for anything that says more about the endpoint than
+    about this request; Refused for another 4xx or a truncated answer."""
+    reply = post(transport, url, key, request, timeout, label=label)
     try:
         return answer_text(reply)
     except TruncatedAnswer:
