@@ -173,6 +173,8 @@ MENU_DESCRIPTION_CHARS = 160
 # every LIVE_SECONDS; a stream waits STREAM_IDLE_SECONDS at most for its
 # first chunk and between two.
 LIVE_SECONDS = 0.3
+# At least this much of a running stage's end is held back (TurnStages.view).
+HOLD_CHARS = 64
 STREAM_IDLE_SECONDS = local_model.STREAM_IDLE_SECONDS
 STAGE_ARGS_CHARS = 200
 MENU_PARAMETER_CHARS = 80
@@ -335,8 +337,14 @@ def _fit_reasoning(data: dict[str, Any]) -> dict[str, Any]:
             return fitted
         limit //= 2
     if isinstance(stages, list):
-        return {**data, "stages": [{**stage, "reasoning": ""} if isinstance(stage, dict)
-                                   else stage for stage in stages]}
+        # Still too long: no reasoning, then the oldest stages but the
+        # answer's (the last) left out, so it and the proposals stay.
+        kept = [{**stage, "reasoning": ""} if isinstance(stage, dict) else stage
+                for stage in stages]
+        while (len(kept) > 1 and len(json.dumps({**data, "stages": kept}, ensure_ascii=False,
+                                                default=str)) > DATA_CHARS):
+            kept.pop(0)
+        return {**data, "stages": kept}
     return data
 
 
@@ -950,20 +958,27 @@ class TurnStages:
     call, written only by the chat thread. Each request's reasoning and
     content grow as the stream brings them; ``publish`` screens every
     record's whole text (so a private term split across two pieces is
-    still caught), holds back a possibly unfinished term at the end of a
-    running one, caps it, and swaps the copy into ``chat._live`` at most
-    every LIVE_SECONDS. A content with a think tag is shown as reasoning
-    only. The stored turn keeps ``stored()``."""
+    still caught), holds back the end of a running or failed one (where a
+    term may be unfinished: HOLD_CHARS), caps it, and swaps the copy into
+    ``chat._live`` at most every LIVE_SECONDS. A content with a think tag
+    is shown as reasoning only; a tool's or a condense's content (notes
+    made from game text) is never kept or shown. The screen is the last
+    good one: refreshed only when a stage begins or ends, never while a
+    stream runs, and not again this turn once it failed; with none,
+    nothing is shown. The stored turn keeps ``stored()``."""
 
     def __init__(self, chat: Any, session: str, clock: Callable[[], float] = time.monotonic):
         self.chat, self.session, self.clock = chat, session, clock
         self.items: list[dict[str, Any]] = []
         self._published = float("-inf")
+        self._screen: Any = None
+        self._unreadable = False
 
     def begin(self, label: str, *, tool: str = "", args: Any = None,
               request: bool = True) -> dict[str, Any]:
         item = {"label": label, "tool": tool, "args": args, "request": request,
-                "reasoning": "", "content": "", "summary": "", "done": False}
+                "reasoning": "", "content": "", "summary": "", "done": False,
+                "failed": False}
         self.items.append(item)
         self.publish(force=True)
         return item
@@ -971,33 +986,43 @@ class TurnStages:
     def feed(self, item: dict[str, Any]) -> Callable[[str, str], None]:
         """The stream's callback for one request."""
         def delta(kind: str, text: str) -> None:
-            if kind in ("reasoning", "content"):
+            if kind == "reasoning" or (kind == "content" and not item["tool"]):
                 item[kind] += text
                 self.publish()
         return delta
 
     def end(self, item: dict[str, Any], summary: str = "", *,
-            reasoning: str | None = None, content: str | None = None) -> None:
+            reasoning: str | None = None, content: str | None = None,
+            failed: bool = False) -> None:
         """A stage done; a request's reasoning and content are replaced by
-        its assembled message's (split_message), the authority."""
+        its assembled message's (split_message), the authority. A failed
+        one keeps what came, its end still held back."""
         if reasoning is not None:
             item["reasoning"] = reasoning
-        if content is not None:
+        if content is not None and not item["tool"]:
             item["content"] = content
-        item["summary"], item["done"] = summary, True
+        item["summary"], item["done"], item["failed"] = summary, True, failed
         self.publish(force=True)
+
+    def screen(self, refresh: bool) -> Any:
+        """The last good screen; read again (the chat's, kept TERMS_SECONDS)
+        only on ``refresh`` and while it has not failed this turn."""
+        if refresh and not self._unreadable:
+            try:
+                self._screen = self.chat.screen()
+            except Exception:
+                self._unreadable = True
+        return self._screen
 
     def publish(self, force: bool = False) -> None:
         now = self.clock()
         if not force and now - self._published < LIVE_SECONDS:
             return
         self._published = now
-        try:
-            screen = self.chat.screen()
-        except Exception:
-            screen = None   # labels only: nothing unscreened leaves
-        self.chat._live = (self.session, tuple(self.view(item, screen)
-                                               for item in self.items))
+        screen = self.screen(refresh=force)
+        # No screen: nothing is shown, never unscreened text.
+        self.chat._live = (self.session, () if screen is None else
+                           tuple(self.view(item, screen) for item in self.items))
 
     @staticmethod
     def _args(args: Any, screen: Any) -> str:
@@ -1011,16 +1036,17 @@ class TurnStages:
         shown = {"label": past(item["label"]) if done else item["label"],
                  "tool": item["tool"], "summary": "", "done": done, "args": "",
                  "reasoning": "", "content": ""}
-        if screen is None:
-            return shown
-        reasoning, content = item["reasoning"], item["content"]
+        reasoning, content = item["reasoning"], "" if item["tool"] else item["content"]
         if not done and _THINK_TAG.search(content):
             # Reasoning leaked into the content: all of it is reasoning
             # until the assembled message is split.
             reasoning, content = f"{reasoning}\n{content}".strip(), ""
-        # A running stage's last characters may be the start of a private
-        # term the next piece completes: held back until it is done.
-        hold = 0 if done else max((len(term) for term in screen.terms), default=0) + 1
+        # A running stage's end may be the start of a private term the
+        # next piece completes (its words may be split by any run of
+        # spaces or by markup): held back until it is done, and kept back
+        # when it failed.
+        longest = max((len(term) for term in screen.terms), default=0)
+        hold = 0 if done and not item.get("failed") else max(2 * longest + 32, HOLD_CHARS)
 
         def cut(text: str) -> str:
             text = screen.text(text)
@@ -1230,6 +1256,9 @@ class SeraChat:
     def record(self, character: str, session: str, role: str, text: str,
                data: dict[str, Any] | None = None) -> int:
         screen = self.screen()
+        if role != "owner":
+            # Her turn replaces the live stages: never both at once.
+            self._live = ("", ())
         # The reasoning is screened like the text, and only then cut, so a
         # cut never leaves part of a private name.
         clean, _ = controls.fit(_fit_reasoning(screen.value(data or {})), DATA_CHARS)
@@ -1279,8 +1308,8 @@ class SeraChat:
     # -- context --
 
     def history(self, character: str, session: str, before: int,
-                kept: set[int] | None = None, *, chars: int | None = None
-                ) -> list[dict[str, Any]]:
+                kept: set[int] | None = None, *, chars: int | None = None,
+                deadline: float | None = None) -> list[dict[str, Any]]:
         """The summary and the newest turns that fit ``chars`` (default
         HISTORY_CHARS), as chat messages; older turns past the summary are
         summarised first. The ids of the turns kept are added to
@@ -1312,7 +1341,7 @@ class SeraChat:
             stage = self._progress[1]
             if stage:
                 self._stage(SUMMARISING)
-            made = self.summarise(summary, older)
+            made = self.summarise(summary, older, deadline=deadline)
             if stage:
                 self._stage(stage)
             if made is not None:
@@ -1406,9 +1435,11 @@ class SeraChat:
             return {"role": "assistant", "content": turn["text"]}
         return {"role": "user", "content": f"[dashboard] {turn['text']}"}
 
-    def summarise(self, summary: str, turns: list[dict[str, Any]]) -> str | None:
-        """The new summary of ``summary`` and ``turns``; None when it failed
-        or was cut (the caller keeps the old one and its turns)."""
+    def summarise(self, summary: str, turns: list[dict[str, Any]], *,
+                  deadline: float | None = None) -> str | None:
+        """The new summary of ``summary`` and ``turns``, within the turn's
+        ``deadline``; None when it failed or was cut (the caller keeps the
+        old one and its turns)."""
         lines = [f"{turn['role']}: {turn['text']}" for turn in turns]
         # The earlier summary is always kept whole; only the newest turns
         # are cut to the budget (from the front), so failed summaries that
@@ -1419,7 +1450,7 @@ class SeraChat:
             reply, finish = self.complete(
                 [{"role": "system", "content": SUMMARY_PROMPT},
                  {"role": "user", "content": text}],
-                tools=None, max_tokens=SUMMARY_TOKENS)
+                tools=None, max_tokens=SUMMARY_TOKENS, deadline=deadline)
             if finish == "length":
                 # Cut: a partial summary, or reasoning leaked untagged into
                 # the content. Never stored; the previous one stays.
@@ -1541,6 +1572,7 @@ class SeraChat:
         embedded = hits is not None
         kept: set[int] = set()
         history = self.history(job.character, job.session, job.turn, kept=kept,
+                               deadline=deadline,
                                chars=HISTORY_RECALL_CHARS if embedded else HISTORY_CHARS)
         recalled = self.recall(job, kept, hits)
         messages = [{"role": "system", "content": SYSTEM_PROMPT},
@@ -1585,7 +1617,7 @@ class SeraChat:
                     max_tokens=RETRY_TOKENS if retried else MAX_TOKENS,
                     live=stages.feed(item))
             except Refused:
-                stages.end(item, "failed")
+                stages.end(item, "failed", failed=True)
                 raise
             answer, reasoning = local_model.split_message(message)
             requested = [] if last else list(message.get("tool_calls") or [])
@@ -1710,7 +1742,7 @@ class SeraChat:
                 live=stages.feed(item))
         except Refused as error:
             log.info("chat: %s not condensed (%s); the trimmed result is used", name, error)
-            stages.end(item, "failed; the trimmed read is used")
+            stages.end(item, "failed; the trimmed read is used", failed=True)
             return None
         notes, reasoning = local_model.split_message(message)
         if finish == "length" or not notes:

@@ -336,6 +336,8 @@ STREAM_IDLE_SECONDS = 30.0
 # reads 1 MB at most; a stream's framing costs a few times its text).
 STREAM_LINE_BYTES = 1 << 20
 STREAM_BYTES = 4 << 20
+# At most this many tool calls in one streamed message.
+MAX_STREAM_CALLS = 64
 
 
 class StreamUnavailable(RetryableError):
@@ -365,31 +367,56 @@ def urllib_stream_transport(url: str, headers: dict[str, str], body: bytes,
         code = Status(int(failure.code), failure.headers.get("Retry-After"))
         failure.close()
         return code, iter(())
-
-    def lines():
-        with response:
-            while True:
-                line = response.readline(1 << 20)
-                if not line:
-                    return
-                yield line
-    return int(response.status), lines()
+    if int(response.status) != 200:
+        response.close()
+        return int(response.status), iter(())
+    return 200, _Lines(response)
 
 
-def _merge_calls(calls: list[dict[str, Any]], deltas: Any) -> None:
-    """Tool-call deltas merged by index: the name and the arguments are
-    joined from their pieces, the id and type taken once."""
+class _Lines:
+    """A response's lines; ``close`` closes the response (stream_completion
+    always calls it), read or not."""
+
+    def __init__(self, response: Any):
+        self.response = response
+
+    def __iter__(self) -> "_Lines":
+        return self
+
+    def __next__(self) -> bytes:
+        line = self.response.readline(STREAM_LINE_BYTES)
+        if not line:
+            raise StopIteration
+        return line
+
+    def close(self) -> None:
+        self.response.close()
+
+
+def _merge_calls(calls: list[dict[str, Any]], slots: dict[int, int], deltas: Any) -> None:
+    """Tool-call deltas merged by index (``slots``: each index's call in
+    ``calls``, in the order they began): the name and the arguments are
+    joined from their pieces, the id and type taken once. A delta with an
+    id other than its index's call's starts a new call (an index used
+    again); one with no usable index is a call of its own."""
     for delta in deltas if isinstance(deltas, list) else ():
-        if not isinstance(delta, dict):
+        if not isinstance(delta, dict) or len(calls) >= MAX_STREAM_CALLS:
             continue
         index = delta.get("index")
-        index = index if isinstance(index, int) and 0 <= index < 64 else len(calls)
-        while len(calls) <= index:
+        index = index if isinstance(index, int) and not isinstance(index, bool) else None
+        position = slots.get(index) if index is not None else None
+        named = str(delta["id"]) if delta.get("id") else ""
+        if position is not None and named and calls[position]["id"] not in ("", named):
+            position = None
+        if position is None:
             calls.append({"id": "", "type": "function",
                           "function": {"name": "", "arguments": ""}})
-        call = calls[index]
-        if delta.get("id") and not call["id"]:
-            call["id"] = str(delta["id"])
+            position = len(calls) - 1
+            if index is not None:
+                slots[index] = position
+        call = calls[position]
+        if named and not call["id"]:
+            call["id"] = named
         if delta.get("type"):
             call["type"] = str(delta["type"])
         function = delta.get("function") if isinstance(delta.get("function"), dict) else {}
@@ -411,7 +438,8 @@ def stream_completion(transport: StreamTransport, url: str, key: str,
     the whole request.
 
     StreamUnavailable when it failed before any chunk (no connection, a
-    timeout, any HTTP status but 200, an error chunk first);
+    timeout, any HTTP status but 200, an error chunk first), StreamBusy
+    when that was a 429 (the status, or an error chunk's code);
     RetryableError when it failed after one (a stall, a drop, an error
     chunk, a stream that ended without a finish_reason, a chunk that is
     not JSON)."""
@@ -426,13 +454,39 @@ def stream_completion(transport: StreamTransport, url: str, key: str,
         reason = getattr(failure, "reason", None)
         raise StreamUnavailable(
             f"connection failed ({type(reason or failure).__name__})") from None
-    if status == 429:
-        raise StreamBusy("HTTP 429", retry_after(status))
-    if status != 200:
-        raise StreamUnavailable(f"HTTP {status}")
+    try:
+        if status == 429:
+            raise StreamBusy("HTTP 429", retry_after(status))
+        if status != 200:
+            raise StreamUnavailable(f"HTTP {status}")
+        return _read_stream(lines, deadline, on_delta, clock, label)
+    finally:
+        # Closed whatever happened: a stream left open may keep the
+        # gateway generating (and its one chat slot busy).
+        close = getattr(lines, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:   # closing never hides the outcome
+                pass
+
+
+def _busy(error: Any) -> StreamBusy | None:
+    """An SSE error chunk that says 429 (its code or status), as StreamBusy."""
+    if not isinstance(error, dict):
+        return None
+    if "429" not in (str(error.get("code")), str(error.get("status"))):
+        return None
+    return StreamBusy("HTTP 429", Status(429, error.get("retry_after")).retry_after)
+
+
+def _read_stream(lines: Iterable[bytes], deadline: float,
+                 on_delta: Callable[[str, str], None] | None,
+                 clock: Callable[[], float], label: str) -> tuple[dict[str, Any], str]:
     content: list[str] = []
     reasoning: list[str] = []
     calls: list[dict[str, Any]] = []
+    slots: dict[int, int] = {}
     finish = ""
     started = False
     pieces = iter(lines)
@@ -481,7 +535,8 @@ def stream_completion(transport: StreamTransport, url: str, key: str,
         except ValueError:
             raise failed(f"the {label} sent a stream chunk that is not JSON") from None
         if not isinstance(chunk, dict) or chunk.get("error") is not None:
-            raise failed(f"the {label} stream failed")
+            busy = None if started or not isinstance(chunk, dict) else _busy(chunk["error"])
+            raise busy or failed(f"the {label} stream failed")
         choices = chunk.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             continue   # a usage chunk
@@ -499,7 +554,7 @@ def stream_completion(transport: StreamTransport, url: str, key: str,
             content.append(piece)
             if on_delta is not None:
                 on_delta("content", piece)
-        _merge_calls(calls, delta.get("tool_calls"))
+        _merge_calls(calls, slots, delta.get("tool_calls"))
         if choice.get("finish_reason"):
             finish = str(choice["finish_reason"])
     if not started:
