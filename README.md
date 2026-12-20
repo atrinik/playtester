@@ -1437,6 +1437,15 @@ next-ranked spot, after:
 - ten minutes there without any character XP;
 - a route there that the world graph cannot plan.
 
+A map quarantined again for the same reason (the reason up to its first
+colon, so "unreachable" or "no character XP") within 14 days stays out
+longer each time: six hours, then two days, then seven
+(`FarmCircuitTask.FARM_REPEAT_QUARANTINE_SECONDS`), and her memory keeps
+that history across restarts. Live, from 2026-12-18 to 2026-12-20, one
+world map was quarantined six times as unreachable and three Underground
+City maps three to five times each for no character XP: each six-hour
+quarantine ran out and the ranking chose the map again.
+
 A route that fails while hostiles are in view, or while something is
 attacking her, is escaped instead, a step away at a time, and planned again
 (`navigation-route-failure-escape`). An attack is a creature's hit or miss,
