@@ -37307,8 +37307,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=56", page)
-        self.assertIn(b"/style.css?v=24", page)
+        self.assertIn(b"/app.js?v=57", page)
+        self.assertIn(b"/style.css?v=25", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -40632,6 +40632,59 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
         for source in re.findall(r'(?:src|href)="([^"]+)"', html):
             self.assertTrue(source.startswith("/"), source)
         self.assertNotRegex(script, r"\beval\(|new Function\(")
+
+    def test_the_map_is_the_page_and_the_panels_are_drawers(self):
+        import re
+        from .web_server import STATIC
+        html = (STATIC / "index.html").read_text()
+        script = (STATIC / "app.js").read_text()
+        css = (STATIC / "style.css").read_text()
+        # The map is the main view; character and autoplay sit in the left
+        # drawer, every other panel in the right one, and none was lost.
+        stage = html[html.index('<section class="stage'):html.index('<aside id="drawer-right"')]
+        for element in ('id="map"', 'id="map-wrap"', 'id="vitals"', 'id="target"',
+                        'id="action-now"', 'id="coords"', 'id="ground"', "data-zoom"):
+            self.assertIn(element, stage)
+        left = html[html.index('<aside id="drawer-left"'):html.index('<section class="stage')]
+        for element in ('id="task"', 'id="resume"', 'id="stop"', 'id="trace"', 'id="stats"',
+                        'id="skills"', 'id="protections"', 'id="wealth"', 'id="depletion"'):
+            self.assertIn(element, left)
+        right = html[html.index('<aside id="drawer-right"'):html.index('<nav class="dock"')]
+        tabs = re.findall(r'data-tab="([a-z]+)"', right)
+        self.assertEqual(sorted(tabs), sorted(["sera", "inventory", "equipment", "chat", "activity",
+                                               "quests", "farming", "knowledge", "tasks",
+                                               "feedback", "internals"]))
+        for tab in tabs:
+            self.assertIn(f'id="tab-{tab}"', right)
+        # The dock opens the left drawer, panels of the right one or all of
+        # them, and mirrors the two badges.
+        dock = html[html.index('<nav class="dock"'):html.index("</nav>", html.index('<nav class="dock"'))]
+        targets = re.findall(r'data-dock="([a-z]+)"', dock)
+        self.assertEqual(targets, ["left", "sera", "inventory", "equipment", "chat", "internals", "more"])
+        for target in targets[1:-1]:
+            self.assertIn(target, tabs)
+        self.assertEqual(re.findall(r'data-badge-of="([a-z-]+)"', dock), ["sera-badge", "chat-badge"])
+        self.assertEqual(len(re.findall(r'\sid="([^"]+)"', html)), len(set(re.findall(r'\sid="([^"]+)"', html))))
+        # Wide screens dock the drawers and remember them; narrower ones
+        # overlay one at a time, closed by the scrim or Escape.
+        layout = script[script.index("// ---------- layout"):script.index("// ---------- knowledge")]
+        self.assertIn('window.matchMedia("(min-width: 1200px)")', layout)
+        self.assertIn('if (open && !docked.matches) body.toggle(side === "left" ? "right-open" : "left-open", false);', layout)
+        self.assertIn('$("#scrim").addEventListener("click"', layout)
+        self.assertIn('e.key !== "Escape"', layout)
+        self.assertIn("try { localStorage.setItem(LAYOUT_KEY", layout)
+        self.assertIn("new MutationObserver(mirrorBadges)", layout)
+        # Opening a drawer refreshes its panel; chat counts as unread
+        # unless its panel is the one showing.
+        self.assertIn('if (open && side === "right") panelShown(activeTab());', layout)
+        self.assertIn('if (lastMessageTime !== null && !tabVisible("chat"))', script)
+        # The map refits whenever its room changes, not only on a resize.
+        self.assertIn('new ResizeObserver(() => applyZoom()).observe($("#map-wrap"));', script)
+        self.assertNotIn('window.addEventListener("resize", applyZoom)', script)
+        # Breakpoints, and a closed drawer never widens the page.
+        self.assertIn("@media (max-width: 1199px)", css)
+        self.assertIn("@media (max-width: 699px)", css)
+        self.assertIn("overflow: clip;", css[css.index(".layout {"):])
 
     async def test_the_knowledge_route_reads_her_ledger(self):
         with tempfile.TemporaryDirectory() as directory:
