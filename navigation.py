@@ -93,7 +93,8 @@ from .terrain import (DAMAGE_OVER_TIME, features as terrain_features,
                       tile_directions)
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
                     reads_scrolls, sellable_valuables, dead_weight_consumables,
-                    identify_payoff, weaker_than_her_cast, _quest_wanted_names,
+                    identify_kind, identify_payoff, weaker_than_her_cast,
+                    _quest_wanted_names,
                     own_force_names, HOME_WALK, RECALL_ERRAND,
                     RECALL_ERRAND_DROPPED)
 log = logging.getLogger(__name__)
@@ -9691,11 +9692,11 @@ def identify_floors(client: AtrinikClient) -> dict[tuple[int, str], int]:
 
 
 def identify_signature(item: Item | dict) -> tuple[int, str]:
-    """What an unknown item is known by across relogs (its tag is not):
-    its type and shown name, for a carried item or a stored row."""
+    """What an unknown item is known by across relogs (its tag is not),
+    for a carried item or a stored row (tasks.identify_kind)."""
     if isinstance(item, dict):
-        return int(item.get("type", 0) or 0), str(item.get("name", "")).casefold()
-    return int(item.item_type), str(item.name).casefold()
+        return identify_kind(int(item.get("type", 0) or 0), str(item.get("name", "")))
+    return identify_kind(item.item_type, item.name)
 
 
 def note_too_powerful(client: AtrinikClient, signatures: Iterable[tuple[int, str]],
@@ -13613,7 +13614,6 @@ class FarmCircuitTask(BotTask):
     # The character level from which trips may cross the crocodile swamps.
     SWAMP_TRANSIT_LEVEL = 18
     MASS_IDENTIFY_BATCH_MINIMUM = 20
-    MASS_IDENTIFY_COST = 1_450
     # Hybrid progression is deliberately staged.  Level 10 wizardry improves
     # the existing heal, more than doubles the base mana multiplier compared
     # with an untrained caster, and satisfies greater-healing's level gate if
@@ -15868,9 +15868,11 @@ class FarmCircuitTask(BotTask):
     @staticmethod
     def _unidentified_items(client: AtrinikClient) -> list[Item]:
         policy = InventoryPolicy()
+        # Only what a smith she can reach may identify (identifiable): an
+        # item beyond them all is no reason for an urgent or cure trip.
         return [item for item in client.state.inventory
                 if policy.apartment_unidentified(item) and
-                not item.flags & c.ITEM_APPLIED]
+                not item.flags & c.ITEM_APPLIED and identifiable(client, item)]
 
     def _keep_unknown(self, client: AtrinikClient) -> bool:
         """Whether unknown items stay carried for an identify-all she can
@@ -17817,7 +17819,7 @@ class FarmCircuitTask(BotTask):
                 len(self._unidentified_items(client)) >=
                 self.MASS_IDENTIFY_BATCH_MINIMUM and
                 BuyShopUpgradeTask.wallet_value(client) >=
-                self.MASS_IDENTIFY_COST + 1_000)
+                identify_smith(client)[3] + IDENTIFY_RESERVE)
 
     def _needs_cure_funding(self, client: AtrinikClient) -> bool:
         """Short of the cure, with nothing carried to sell or identify."""
@@ -17832,11 +17834,12 @@ class FarmCircuitTask(BotTask):
         unidentified stock too once identify-all is affordable."""
         policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         identify = (BuyShopUpgradeTask.wallet_value(client) >=
-                    self.MASS_IDENTIFY_COST + 1_000)
+                    identify_smith(client)[3] + IDENTIFY_RESERVE)
         return lambda item: (
             policy.sellable_junk(item) or
             bool(dead_weight_consumables(client, [item])) or
-            (identify and policy.apartment_unidentified(item)))
+            (identify and policy.apartment_unidentified(item) and
+             identifiable(client, item)))
 
     def _new_cure_funding(self, client: AtrinikClient) -> NavigateThenTask:
         spot = self._spots(client)[0]

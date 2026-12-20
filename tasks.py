@@ -1673,7 +1673,7 @@ def ordinary_provision_names() -> frozenset[str] | None:
     named item. None when the archetypes cannot be read."""
     try:
         archetypes = load_archetypes()
-    except (OSError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - any failure keeps them, as the others do
         log.warning("archetypes unreadable (%s); keeping capitalised provisions", exc)
         return None
     names = set()
@@ -13858,6 +13858,16 @@ class TempleFoodTask(BotTask):
             self.fail(f"{self.priest} did not answer the temple food request")
 
 
+def identify_kind(item_type: int, name: str) -> tuple[int, str]:
+    """What an unknown item is known by across relogs and stacks (its tag
+    is not): its type and its casefolded name, singular ("scrolls" and
+    "scroll" are one kind; unknown items show their base name)."""
+    name = str(name).casefold().strip()
+    if name.endswith("s") and not name.endswith("ss"):
+        name = name[:-1]
+    return int(item_type or 0), name
+
+
 class MassIdentifyTask(BotTask):
     """Buy a smith's flat-price inventory identification service.
 
@@ -13868,10 +13878,10 @@ class MassIdentifyTask(BotTask):
     next trip goes to a smith above ``smith_level``
     (navigation.note_too_powerful)."""
 
-    # Server lines (spell_effect.c): an item above the smith's level, and
-    # nothing he could identify at all.
-    TOO_POWERFUL = "is too powerful for this identify"
-    NOTHING_IDENTIFIED = "can't reach anything unidentified in your inventory"
+    # The server's line for an item above the smith's level (spell_effect.c
+    # do_cast_identify, the item's base name), casefolded.
+    TOO_POWERFUL = re.compile(r"^the (.{1,128}?) is too powerful for this identify!?$",
+                              re.M)
 
     def __init__(self, smith: str, cost: int, *, cash_reserve: int = 1_000,
                  reason: str = "", smith_level: int = 0):
@@ -13903,8 +13913,8 @@ class MassIdentifyTask(BotTask):
                 not policy.identified(item)
             }
             self._signatures = {
-                tag: (int(client.state.items[tag].item_type),
-                      client.state.items[tag].name.casefold())
+                tag: identify_kind(client.state.items[tag].item_type,
+                                   client.state.items[tag].name)
                 for tag in self._unknown_tags}
         remaining = [
             tag for tag in self._unknown_tags
@@ -13954,19 +13964,24 @@ class MassIdentifyTask(BotTask):
                     f"items={len(self._unknown_tags)}"
                     + (f" reason={self.reason}" if self.reason else ""))
             return
-        if self._acknowledged_at and remaining and (
-                self.NOTHING_IDENTIFIED in feedback or
-                feedback.count(self.TOO_POWERFUL) >= len(remaining)):
-            # Every item still unknown is one he named too powerful.
+        # Only the server's own lines name what was too powerful: a line
+        # per item, by its base name (singular, as identify_kind keeps it).
+        named = {identify_kind(0, name)[1]
+                 for name in self.TOO_POWERFUL.findall("\n".join(
+                     entry[3].casefold() for entry in
+                     client.state.messages_since(self._feedback_start)
+                     if len(entry) > 3))}
+        if (self._acknowledged_at and remaining and
+                all(self._signatures.get(tag, (0, ""))[1] in named
+                    for tag in remaining)):
+            # Served, and every item still unknown is one he named too
+            # powerful. Anything else (a marked sack he identified instead,
+            # an update still on its way) is no proof of a level.
             self._complete_partial(client, remaining)
             return
         timeout = 60.0 if self._acknowledged_at else 10.0
         started = self._acknowledged_at or self._sent_at
         if time.monotonic() - started > timeout:
-            if self._acknowledged_at:
-                # Served: what is still unknown is beyond him.
-                self._complete_partial(client, remaining)
-                return
             self.fail(
                 f"mass identification left {len(remaining)} items unknown")
 

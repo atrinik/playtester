@@ -724,15 +724,21 @@ consumables. The rest goes to her apartment chests, and some is sold:
   (server `do_cast_identify`: "The ... is too powerful for this
   identify!"). Gear is mostly level 0, but a looted potion or scroll is
   the loot's difficulty -20 to +15 and a wand or rod -20 to -5, so loot
-  from her farms often needs more than Kulgar's 25. What a smith left
-  unknown, once he has served her, completes the trip
-  (`identify-too-powerful`); she remembers its kind (type and name) needs
-  a smith above him, and the next trip goes to the cheapest one who
-  covers it. An item no smith she can reach covers sends her nowhere and
-  goes home with her other storage (live on 2026-12-20: such stored wands
-  kept the `wait` rule true and sent her to Kulgar about every 47 minutes,
-  95 failed trips in 4 days, ahead of every storage and sale trip). The
-  kinds she learned live in memory: a restart learns them again. Each trip
+  from her farms often needs more than Kulgar's 25. Once he has served
+  her, items he named too powerful complete the trip
+  (`identify-too-powerful`); anything else still unknown (a marked sack he
+  identified instead, a missing update) fails it as before. She remembers
+  that each named kind (type and singular name: every unknown "wand" is
+  one kind) needs a smith above him, and the next trip goes to the
+  cheapest one who covers every kind she carries or would fetch, potions
+  and scrolls included, so the fee her other spending holds back rises
+  with it. An item no smith she can reach covers sends her nowhere (no
+  routine, urgent or cure trip, no fetch) and goes home with her other
+  storage (live on 2026-12-20: such stored wands kept the `wait` rule
+  true and sent her to Kulgar about every 47 minutes, 95 failed trips in
+  4 days, ahead of every storage and sale trip). The kinds live in
+  memory: after a restart she climbs from the cheapest smith again, a
+  partial trip per step. Each trip
   from the farm costs her about 20 minutes (live on 2026-12-17: 33 trips
   a day, about half her farm time, and more in fees than identifying
   returned), so (owner decision, 2026-12-17, replacing the batch of

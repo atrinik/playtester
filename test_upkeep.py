@@ -131,6 +131,17 @@ class SmithLevelTests(unittest.TestCase):
         note_too_powerful(client, [(c.TYPE_WAND, "wand")], 115)
         self.assertFalse(circuit._needs_mass_identification(client))
         self.assertIsNone(getattr(client, "unknown_gear_since"))
+        # The live case: the wands waited in her chest, as stored rows.
+        client.state.remove_item(30)
+        client.state.apartment_storage = [
+            {"name": "wands", "type": c.TYPE_WAND, "quantity": 1, "weight": 0.45,
+             "identified": False, "cursed": False, "spot": [1, 1]}]
+        self.assertFalse(circuit._needs_mass_identification(client))
+        identify_floors(client).clear()
+        note_too_powerful(client, [(c.TYPE_WAND, "wand")], 25)
+        client.unknown_gear_since = time.time() - circuit.IDENTIFY_WAIT_SECONDS - 1
+        self.assertTrue(circuit._needs_mass_identification(client))
+        self.assertEqual(identify_smith(client)[0], "John Markor")
 
     def test_a_completed_trip_records_what_the_smith_left(self):
         client = _Client()
@@ -151,6 +162,21 @@ class SmithLevelTests(unittest.TestCase):
         asyncio.run(circuit._tick_running_service(client))
         self.assertIsNone(circuit._identification)
         self.assertEqual(identify_floors(client), {(c.TYPE_WAND, "wand"): 26})
+
+    def test_no_urgent_or_cure_trip_for_what_no_smith_covers(self):
+        client = _Client()
+        client.state.stats["level"] = 30
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        circuit._known_recall_spell = lambda client: False
+        circuit._owned_recall_device = lambda client: None
+        client.state.place_item(Item(30, item_type=c.TYPE_WAND, quality=255,
+                                     name="wand", weight=0.45), 7)
+        self.assertEqual(circuit._identify_due_reason(client), "urgent")
+        note_too_powerful(client, [(c.TYPE_WAND, "wand")], 115)
+        self.assertNotEqual(circuit._identify_due_reason(client), "urgent")
+        self.assertEqual(circuit._unidentified_items(client), [])
+        self.assertFalse(circuit._cure_funding_wants(client)(
+            client.state.items[30]))
 
     def test_an_unknown_item_no_smith_covers_goes_home(self):
         client = _Client()
@@ -199,7 +225,28 @@ class TooPowerfulIdentifyTests(unittest.TestCase):
         self.assertTrue(any(action == "identify-too-powerful"
                             for action, _ in client.actions))
 
-    def test_nothing_identified_at_all_completes_too(self):
+    def test_nothing_identified_learns_only_what_he_named(self):
+        client = _Client()
+        client.state.place_item(Item(22, item_type=c.TYPE_WAND, quality=255,
+                                     name="wand"), 7)
+        client.state.place_item(Item(23, item_type=c.TYPE_SCROLL, quality=255,
+                                     name="scrolls", quantity=3), 7)
+        task = MassIdentifyTask("Kulgar", 1_450, smith_level=25)
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=100.0):
+            asyncio.run(task.tick(client))
+        self.served(client, task,
+                    ["The wand is too powerful for this identify!",
+                     "The scroll is too powerful for this identify!",
+                     "You can't reach anything unidentified in your inventory."])
+        self.assertEqual(task.status, TaskStatus.COMPLETE)
+        # A stack's plural is the same kind as the server's singular.
+        self.assertEqual(task.too_powerful,
+                         [(c.TYPE_WAND, "wand"), (c.TYPE_SCROLL, "scroll")])
+
+    def test_a_marked_sack_proves_no_level(self):
+        # With a sack marked the smith identifies its contents instead
+        # (Smith.py, cast_identify): nothing in her pack is named, so
+        # nothing is learned, and the trip fails and backs off as before.
         client = _Client()
         client.state.place_item(Item(22, item_type=c.TYPE_WAND, quality=255,
                                      name="wand"), 7)
@@ -208,21 +255,28 @@ class TooPowerfulIdentifyTests(unittest.TestCase):
             asyncio.run(task.tick(client))
         self.served(client, task,
                     ["You can't reach anything unidentified in your inventory."])
-        self.assertEqual(task.status, TaskStatus.COMPLETE)
-        self.assertEqual(task.too_powerful, [(c.TYPE_WAND, "wand")])
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=172.0):
+            asyncio.run(task.tick(client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertEqual(task.too_powerful, [])
 
-    def test_served_and_still_unknown_after_the_wait_completes(self):
+    def test_an_update_on_its_way_is_waited_for(self):
         client = _Client()
         client.state.place_item(Item(22, item_type=c.TYPE_WAND, quality=255,
                                      name="wand"), 7)
+        client.state.place_item(Item(23, item_type=c.TYPE_RING, quality=255,
+                                     name="ring"), 7)
         task = MassIdentifyTask("Kulgar", 1_450, smith_level=25)
         with patch("atrinik_bot.tasks.time.monotonic", return_value=100.0):
             asyncio.run(task.tick(client))
-        # Served, no line read: it waits for item updates first ...
-        self.served(client, task, [])
+        # The ring was identified, its update not yet in: it waits ...
+        self.served(client, task, ["The wand is too powerful for this identify!",
+                                   "You have a ring of strength."])
         self.assertEqual(task.status, TaskStatus.RUNNING)
-        # ... and takes what is still unknown as beyond him.
-        with patch("atrinik_bot.tasks.time.monotonic", return_value=172.0):
+        # ... and completes once it is, learning only the wand.
+        client.state.items[23].quality = 80
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=112.0):
             asyncio.run(task.tick(client))
         self.assertEqual(task.status, TaskStatus.COMPLETE)
         self.assertEqual(task.too_powerful, [(c.TYPE_WAND, "wand")])
