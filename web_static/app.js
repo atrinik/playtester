@@ -1715,7 +1715,7 @@ $("#sera-new").onclick = () => post("/api/sera/session", {})
 // Faster while a turn runs, so its stages and answer stream in.
 (function seraTick() {
   setTimeout(async () => {
-    if ($("#tab-sera").classList.contains("active")) await pollSera();
+    if (tabVisible("sera")) await pollSera();
     seraTick();
   }, sera.running ? 700 : 2000);
 })();
@@ -1741,12 +1741,12 @@ async function pollSlow() {
   slowBusy = true;
   try {
     const r = await fetch(`/api/state?include=${SLOW_KEYS}`, { cache: "no-store" });
-    if (r.ok) { slow = await r.json(); renderBuild(); renderFarming(); renderCombatBuild(); renderDeaths(); renderKeyHunts(); renderTrends(); renderSlowLists(); renderEquipment(); renderUnlocks(); renderVoyages(); renderBlocks(); renderLearned(); renderShadow(); if ($("#tab-internals").classList.contains("active")) renderInternals(); if ($("#tab-activity").classList.contains("active")) renderActivity(); }
-    if ($("#tab-knowledge").classList.contains("active")) pollKnowledge();
-    if ($("#tab-farming").classList.contains("active")) { pollTerrain(); pollOwnerWatch(); }
-    if ($("#tab-feedback").classList.contains("active")) pollFeedback();
+    if (r.ok) { slow = await r.json(); renderBuild(); renderFarming(); renderCombatBuild(); renderDeaths(); renderKeyHunts(); renderTrends(); renderSlowLists(); renderEquipment(); renderUnlocks(); renderVoyages(); renderBlocks(); renderLearned(); renderShadow(); if (tabVisible("internals")) renderInternals(); if (tabVisible("activity")) renderActivity(); }
+    if (tabVisible("knowledge")) pollKnowledge();
+    if (tabVisible("farming")) { pollTerrain(); pollOwnerWatch(); }
+    if (tabVisible("feedback")) pollFeedback();
     // The proposal badge shows on every tab.
-    if (!$("#tab-sera").classList.contains("active")) pollSera();
+    if (!tabVisible("sera")) pollSera();
   } finally { slowBusy = false; }
 }
 // The live pulse (GET /api/live): her position, vitals, action and task

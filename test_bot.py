@@ -40695,6 +40695,13 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
         # unless its panel is the one showing.
         self.assertIn('if (open && side === "right") panelShown(activeTab());', layout)
         self.assertIn('if (lastMessageTime !== null && !tabVisible("chat"))', script)
+        # Only a panel that shows polls: a hidden one waits for the refresh
+        # opening it brings, and a hidden Sera panel is polled with the slow
+        # list only, for its proposal badge.
+        self.assertNotRegex(script, r'\$\("#tab-[a-z]+"\)\.classList\.contains\("active"\)')
+        self.assertIn('if (tabVisible("knowledge")) pollKnowledge();', script)
+        self.assertIn('if (tabVisible("sera")) await pollSera();', script)
+        self.assertIn('if (!tabVisible("sera")) pollSera();', script)
         # The map refits whenever its room changes, not only on a resize.
         self.assertIn('new ResizeObserver(() => applyZoom()).observe($("#map-wrap"));', script)
         self.assertNotIn('window.addEventListener("resize", applyZoom)', script)
