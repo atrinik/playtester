@@ -6,10 +6,12 @@
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
-body { background: var(--bg); display: grid; grid-template-rows: 48px 1fr; grid-template-columns: minmax(0, 1fr); overflow: hidden; }
-/* minmax(0, 1fr): the column is the window's width, never its content's. Its
-   default (auto) grew to fit the top bar, and overflow: hidden then cut off
-   the right of the page: the inventory and its buttons. */
+/* The page never scrolls: the map fills what the top bar leaves, and the
+   drawers scroll inside. minmax(0, 1fr): the column is the window's width,
+   never its content's (an auto column grew to fit the top bar, and
+   overflow: hidden then cut off the right of the page). dvh: a phone's
+   browser bars do not push the dock off the screen. */
+body { background: var(--bg); display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); overflow: hidden; height: 100vh; height: 100dvh; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: .35rem .7rem; cursor: pointer; }
 button:hover:not(:disabled) { border-color: var(--gold); }
@@ -28,7 +30,7 @@ h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: v
 .scroll { overflow: auto; min-height: 0; }
 
 /* Top bar */
-.topbar { display: flex; align-items: center; gap: 1.2rem; padding: 0 1rem; border-bottom: 1px solid var(--line); background: #121618; white-space: nowrap; }
+.topbar { display: flex; align-items: center; gap: 1.2rem; padding: 0 1rem; min-height: 48px; border-bottom: 1px solid var(--line); background: #121618; white-space: nowrap; }
 .brand b { color: var(--gold); }
 .build { margin-left: .4rem; color: var(--muted); font-size: 11px; } .build a { color: inherit; text-decoration: none; } .build a:hover { color: var(--gold); text-decoration: underline; }
 .who { display: flex; align-items: center; gap: .6rem; }
@@ -41,11 +43,7 @@ h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: v
 #connection-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--red); }
 #connection-dot.on { background: var(--green); box-shadow: 0 0 6px var(--green); }
 
-/* Three-column shell: the page never scrolls, columns do. */
-.layout { display: grid; grid-template-columns: 290px minmax(0, 1fr) 420px; gap: 10px; padding: 10px; min-height: 0; }
-.column { min-height: 0; display: flex; flex-direction: column; gap: 10px; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: .75rem; min-height: 0; }
-.left .stats-card { flex: 1; }
 
 /* Vitals */
 .vital { display: grid; grid-template-columns: 34px 1fr; align-items: center; gap: .4rem; margin-bottom: .35rem; }
@@ -56,14 +54,12 @@ h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: v
 .bar.hp i { background: #9b3a32; } .bar.hp.low i { background: #d8402f; animation: pulse 1s infinite; }
 .bar.sp i { background: #345f8f; } .bar.food i { background: #8a6a2c; }
 @keyframes pulse { 50% { opacity: .55; } }
-.target { margin-top: .4rem; padding-top: .4rem; border-top: 1px solid var(--line); }
 .target b { color: var(--red); }
 
 /* Automation */
 .task { font-weight: 600; } .task small { display: block; font-weight: 400; color: var(--muted); }
 .task .state { font-size: 11px; padding: 0 .4rem; border-radius: 99px; margin-left: .3rem; }
 .state.running { background: #2f4a37; } .state.failed { background: #4a2a27; } .state.idle { background: var(--panel2); }
-.action-now { font-size: 12px; margin: .35rem 0; min-height: 1.4em; }
 .buttons { display: flex; gap: .4rem; } .buttons button { flex: 1; }
 details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-size: 12px; }
 .trace { font-size: 11px; color: var(--muted); max-height: 180px; overflow: auto; }
@@ -82,8 +78,9 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-
 
 /* Map */
 .map-card { padding: .5rem; }
-.map-toolbar { display: flex; align-items: center; gap: 1rem; font-size: 12px; margin-bottom: .4rem; }
-.legend { color: var(--muted); display: flex; align-items: center; gap: .3rem; }
+.map-toolbar { display: flex; align-items: center; gap: .4rem 1rem; font-size: 12px; margin-bottom: .4rem; flex-wrap: wrap; }
+.map-toolbar .mono { min-width: 0; overflow-wrap: anywhere; }
+.legend { color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-left: .4rem; }
 .dot.you { background: var(--gold); } .dot.foe { background: var(--red); } .dot.pal { background: var(--green); } .dot.tgt { border: 2px solid #ff4b3e; }
 .zoom { margin-left: auto; display: flex; gap: .3rem; align-items: center; }
@@ -162,10 +159,6 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-
 #toast.show { opacity: 1; transform: none; }
 #toast.error { background: #3a2220; border-color: #6e3a34; }
 
-@media (max-width: 1250px) {
-  .layout { grid-template-columns: 260px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); }
-  .right { grid-column: 1 / -1; }
-}
 .vitals-chart { width: 100%; height: 48px; background: #0d1113; border-radius: 4px; }
 .vitals-chart polyline { fill: none; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 .vitals-chart .hp { stroke: #e05555; }
@@ -217,25 +210,15 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-
 .feedback-item small { color: var(--muted); overflow-wrap: anywhere; }
 .feedback-item summary { cursor: pointer; color: var(--muted); }
 .feedback-body { margin: .3rem 0 0; padding: .4rem; background: var(--panel2); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; max-height: 24rem; overflow: auto; }
-/* Tablets: at 768 px the map toolbar (coordinates, legend, zoom and Names)
-   made the page 891 px wide. Below 900 px it wraps instead, and the top bar
-   gives up width; wider screens keep the one-line toolbar. */
+/* Tablets: the top bar gives up width (at 768 px the old one-line map
+   toolbar made the page 891 px wide; the toolbar now always wraps). */
 @media (max-width: 900px) {
-  .map-toolbar { flex-wrap: wrap; row-gap: .3rem; }
-  .map-toolbar .mono { min-width: 0; overflow-wrap: anywhere; }
-  .legend { flex-wrap: wrap; }
   .topbar { gap: .6rem; padding: 0 .6rem; }
   .who { flex-shrink: 0; }
   .xp { width: 110px; }
   /* A long status ("Dashboard offline (...)") is cut; "Playing" fits. */
   .status { flex-shrink: 1; min-width: 5.2rem; }
   .status span { overflow: hidden; text-overflow: ellipsis; }
-}
-@media (max-width: 700px) {
-  .layout { grid-template-columns: 220px minmax(0, 1fr); }
-  /* The brand keeps only "Atrinik"; the build and region go. */
-  .brand { font-size: 0; } .brand b { font-size: 13px; }
-  .build, .where small { display: none; }
 }
 /* Internals: stalls per hour as bars (widths set through CSSOM). */
 /* One scale for every hour: the bar has the row's width, its sources the next line. */
@@ -269,3 +252,133 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-
 .sera-proposal pre { margin: 0; padding: .3rem; background: var(--panel2); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
 .sera-proposal small, .sera-guidance small { color: var(--muted); overflow-wrap: anywhere; }
 .sera-guidance { display: flex; gap: .4rem; align-items: center; justify-content: space-between; font-size: 12px; }
+/* ---------- Map-first shell ----------
+   The map fills the window. Character and autoplay (left) and the panels
+   (right) are drawers the dock opens and closes. At 1200 px and wider the
+   open drawers sit beside the map and the map gives them room; narrower,
+   they slide over the map one at a time and a tap on the dimmed map closes
+   them. On phones the dock is a bar at the bottom and the drawers rise
+   from it. app.js keeps body.left-open / body.right-open in step. */
+/* overflow: clip: a closed drawer waits off the edge (narrow screens) and
+   must not widen the page; at 768 px the right one made it 1,238 px wide. */
+.layout { position: relative; display: flex; gap: 10px; padding: 10px; min-height: 0; min-width: 0; overflow: hidden; overflow: clip; }
+.stage { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; }
+.drawer { flex: 0 0 auto; display: flex; flex-direction: column; min-height: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.drawer.left { width: 300px; }
+.drawer.right { width: 440px; }
+body:not(.left-open) .drawer.left, body:not(.right-open) .drawer.right { display: none; }
+.drawer-head { display: flex; align-items: flex-start; gap: .3rem; border-bottom: 1px solid var(--line); }
+.drawer.left .drawer-head { align-items: center; padding: .45rem .5rem .45rem .75rem; }
+.drawer-head h2 { margin: 0; flex: 1; }
+.drawer-head .tabs { position: relative; flex: 1; border-bottom: 0; min-width: 0; }
+.drawer-close { flex: 0 0 auto; border: 0; background: transparent; color: var(--muted); font-size: 20px; line-height: 1; padding: .3rem .55rem; }
+.drawer-close:hover { color: var(--text); }
+.drawer-body { flex: 1; display: flex; flex-direction: column; gap: 10px; padding: 10px; }
+.drawer-body .card { background: #121719; }
+.tab { overflow: auto; }
+
+/* The vitals strip above the map: HP, SP and food side by side, then the
+   target and what she is doing now, each cut to one line. */
+.hud { display: grid; gap: .3rem; margin-bottom: .45rem; }
+.hud-vitals { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .6rem; }
+.hud-vitals .vital { margin: 0; grid-template-columns: auto 1fr; }
+.hud-line { display: flex; gap: 1rem; font-size: 12px; min-width: 0; }
+.hud-line > div { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hud-line .target { flex: 0 1 auto; }
+.hud-line .action-now { flex: 1 1 0; }
+.map-wrap { flex: 1 1 0; }
+
+/* The dock: a column of panel buttons at the right edge. */
+.dock { flex: 0 0 auto; display: flex; flex-direction: column; gap: 4px; width: 64px; }
+.dock button { position: relative; display: grid; justify-items: center; gap: 1px; padding: .45rem .1rem; border-radius: 8px; background: var(--panel); color: var(--muted); }
+.dock button i { font-style: normal; font-size: 18px; line-height: 1.1; }
+.dock button span { font-size: 10px; letter-spacing: .02em; }
+.dock button[aria-pressed="true"] { color: var(--text); border-color: var(--gold); box-shadow: inset 2px 0 var(--gold); }
+.dock .badge { position: absolute; top: 3px; right: 5px; margin: 0; font-weight: 600; }
+.scrim { display: none; }
+
+/* Tablets and small laptops: the drawers slide over the map. */
+@media (max-width: 1199px) {
+  .drawer { position: absolute; top: 10px; bottom: 10px; z-index: 20; display: flex; box-shadow: 0 12px 40px rgba(0, 0, 0, .55);
+    transition: transform .2s ease, visibility 0s linear .2s; }
+  /* Visible at once when opening (so focus can move in), hidden only once
+     the slide out has ended. */
+  body.left-open .drawer.left, body.right-open .drawer.right { transition: transform .2s ease, visibility 0s; }
+  body:not(.left-open) .drawer.left, body:not(.right-open) .drawer.right { display: flex; visibility: hidden; }
+  .drawer.left { left: 10px; width: min(320px, calc(100% - 94px)); }
+  .drawer.right { right: 84px; width: min(460px, calc(100% - 94px)); }
+  body:not(.left-open) .drawer.left { transform: translateX(calc(-100% - 20px)); }
+  body:not(.right-open) .drawer.right { transform: translateX(calc(100% + 94px)); }
+  .scrim { display: block; position: absolute; inset: 0; z-index: 15; background: rgba(3, 5, 6, .5); opacity: 0; pointer-events: none; transition: opacity .2s; }
+  body.left-open .scrim, body.right-open .scrim { opacity: 1; pointer-events: auto; }
+  .dock { position: relative; z-index: 25; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .drawer, .scrim, body.left-open .drawer.left, body.right-open .drawer.right { transition: none; }
+}
+
+/* Phones: the dock is a bar at the bottom; a drawer covers the map above
+   it, rising from the bar. The top bar keeps the name, level and status,
+   and alerts take a second line of their own. */
+@media (max-width: 699px) {
+  .topbar { flex-wrap: wrap; gap: .3rem .6rem; padding: .35rem .6rem; min-height: 44px; }
+  .brand { font-size: 0; } .brand b { font-size: 13px; }
+  .build, .where { display: none; }
+  .who { flex: 1; min-width: 0; } .who strong { overflow: hidden; text-overflow: ellipsis; }
+  .xp { width: auto; flex: 1; min-width: 60px; max-width: 140px; }
+  .status { min-width: 0; } .status span { display: none; }
+  .alerts { order: 5; flex: 1 0 100%; }
+  .alerts:empty { display: none; }
+  .alert { max-width: 100%; }
+  .layout { flex-direction: column; gap: 0; padding: 0; }
+  .stage { border-radius: 0; border-width: 0; padding: .4rem .4rem .3rem; }
+  .hud-vitals { gap: .35rem; }
+  .hud-vitals .vital { gap: .25rem; }
+  /* Two toolbar lines: the place (cut at its start, so the square shows),
+     then the legend and the zoom. */
+  .map-toolbar { gap: .3rem .5rem; }
+  .map-toolbar .mono { flex: 1 0 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+  .legend { font-size: 11px; gap: .15rem; }
+  .legend .dot { margin-left: .25rem; }
+  .zoom label { font-size: 11px; }
+  .underfoot { min-height: 34px; margin-top: .3rem; }
+  .dock { flex-direction: row; width: auto; gap: 0; border-top: 1px solid var(--line); background: #121618; padding: 0 0 env(safe-area-inset-bottom); }
+  .dock button { flex: 1 1 0; min-width: 0; border: 0; border-radius: 0; background: transparent; padding: .4rem 0 .35rem; }
+  .dock button[aria-pressed="true"] { box-shadow: inset 0 2px var(--gold); }
+  .dock .badge { right: calc(50% - 22px); }
+  .drawer, .drawer.left, .drawer.right { left: 0; right: 0; top: 0; bottom: var(--dock-h, 52px); width: auto; border-radius: 12px 12px 0 0; border-width: 1px 0 0; }
+  body:not(.left-open) .drawer.left, body:not(.right-open) .drawer.right { transform: translateY(calc(100% + 20px)); }
+  .scrim { bottom: var(--dock-h, 52px); }
+  #toast { left: 12px; right: 12px; bottom: calc(var(--dock-h, 52px) + 12px); max-width: none; }
+  .inv-grid { grid-template-columns: repeat(auto-fill, minmax(52px, 1fr)); justify-items: center; }
+  /* The panel tabs: one row that scrolls sideways, not three rows. */
+  .drawer-head .tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .drawer-head .tabs::-webkit-scrollbar { display: none; }
+  .drawer-head .tabs button { flex: 0 0 auto; padding: .6rem .65rem; }
+  .sera-turns { min-height: 16rem; }
+}
+/* Stop above the map, while the drawer with the other Stop is closed. */
+.hud-line { align-items: center; }
+#stop-quick { flex: 0 0 auto; margin-left: auto; padding: 0 .55rem; line-height: 1.6; }
+body.left-open #stop-quick { display: none; }
+/* The dock never cuts off a button: it scrolls, and on short screens (a
+   phone held sideways) its buttons drop their labels. */
+.dock { overflow-y: auto; scrollbar-width: none; }
+.dock::-webkit-scrollbar { display: none; }
+@media (max-height: 560px) and (min-width: 700px) {
+  .dock { width: 48px; gap: 2px; }
+  .dock button { padding: .3rem .1rem; }
+  .dock button span { display: none; }
+}
+@media (max-height: 560px) and (min-width: 700px) and (max-width: 1199px) {
+  .drawer.right { right: 68px; }
+}
+/* Notches and rounded corners (viewport-fit=cover). */
+body { padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px); }
+.topbar { margin-top: env(safe-area-inset-top, 0px); }
+@media (min-width: 700px) {
+  .layout { padding-bottom: max(10px, env(safe-area-inset-bottom, 0px)); }
+}
+@media (min-width: 700px) and (max-width: 1199px) {
+  .drawer { bottom: max(10px, env(safe-area-inset-bottom, 0px)); }
+}
