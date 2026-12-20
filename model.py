@@ -429,6 +429,11 @@ class GameState:
     # (approach-train-held), the last day's: each repeat backs it off
     # longer (FarmCircuitTask._leave_train_held_spot).
     farm_train_holds: dict[str, list[float]] = field(default_factory=dict)
+    # "reason|farm map" -> when that map was quarantined for that reason
+    # (farm-zone-quarantine), the last FARM_QUARANTINE_MEMORY_SECONDS':
+    # each repeat quarantines it longer
+    # (FarmCircuitTask._quarantine_farm_path).
+    farm_quarantine_history: dict[str, list[float]] = field(default_factory=dict)
     # Which farming-analyzer ranking autoplay follows (see farm_analyzer.OBJECTIVES).
     farm_objective: str = "xp"
     # The farming objective an active owner goal asks for (guidance.py);
