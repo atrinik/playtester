@@ -193,11 +193,15 @@ which rules apply (`hunger.py`):
   carried; it is then dropped again after 1, then 2 minutes, and after
   three drops kept, with `obsolete-food-kept` saying why. Fresh loot of a
   name already dropped starts afresh. Junk food is only ordinary server-typed
-  food: quest food (any item a formal quest's objectives name), named food
-  (a capital letter or a possessive, such as Gimli's lembas), food whose
-  name has a reserve word (quest, key, talisman, artifact, unique,
-  exceptional, ring, amulet, spellbook, formula, recipe, mana crystal),
-  locked food, flesh and drink are kept. Unreadable quest data keeps all
+  food and drink: quest food (any item a formal quest's objectives name),
+  named food or drink (a capital letter or a possessive, such as Gimli's
+  lembas or Charob beer), food whose name has a reserve word (quest, key,
+  talisman, artifact, unique, exceptional, ring, amulet, spellbook,
+  formula, recipe, mana crystal), locked food and flesh are kept. A
+  capitalised name that is a food or drink archetype's own (Asterian
+  cakes, Strake carrots, Baserrian honeycombs) is ordinary food, not a
+  named item: live on 2026-12-20 such food and plain drink were 53 kg of
+  her 140. Unreadable quest data keeps all
   food (one warning).
 - `off`: the hunger rules of an older server, unchanged.
 - `auto`: `off` until her food has stayed unchanged for 30 minutes in which
@@ -668,7 +672,10 @@ consumables. The rest goes to her apartment chests, and some is sold:
   spellbooks, her mana crystal, and an unknown item until it is
   identified. Worn gear needs no lock (no sale or deposit takes it), and
   spare gear and valuables stay unlocked, for the chest or a sale; her
-  older locks on them come off on the next upkeep pass.
+  older locks on them come off on the next upkeep pass. A book's title is
+  its subject: only "quest" locks a book, so a lore book she has read
+  ("a listing of lost artifacts") is unlocked and sold (live on
+  2026-12-20: 30 such books, 16 kg, stayed locked).
 - **Sold.** Spare gear no build of hers uses: identified, not the best of
   any build counting what her chest holds (by its index), and inferior
   to what she wears under every style she can field, magical and quality
@@ -711,8 +718,21 @@ consumables. The rest goes to her apartment chests, and some is sold:
   is empty, with a scroll of recharge (recall shopping buys one); none is
   read or bought while it works. A spare that may still
   hold charges goes home.
-- **Identify-all.** She buys it at the cheapest smith she can reach,
-  only while her wallet pays him plus a 1,000 copper reserve. Each trip
+- **Identify-all.** She buys it at the cheapest smith she can reach whose
+  level covers what waits, only while her wallet pays him plus a 1,000
+  copper reserve. A smith identifies only items of at most his level
+  (server `do_cast_identify`: "The ... is too powerful for this
+  identify!"). Gear is mostly level 0, but a looted potion or scroll is
+  the loot's difficulty -20 to +15 and a wand or rod -20 to -5, so loot
+  from her farms often needs more than Kulgar's 25. What a smith left
+  unknown, once he has served her, completes the trip
+  (`identify-too-powerful`); she remembers its kind (type and name) needs
+  a smith above him, and the next trip goes to the cheapest one who
+  covers it. An item no smith she can reach covers sends her nowhere and
+  goes home with her other storage (live on 2026-12-20: such stored wands
+  kept the `wait` rule true and sent her to Kulgar about every 47 minutes,
+  95 failed trips in 4 days, ahead of every storage and sale trip). The
+  kinds she learned live in memory: a restart learns them again. Each trip
   from the farm costs her about 20 minutes (live on 2026-12-17: 33 trips
   a day, about half her farm time, and more in fees than identifying
   returned), so (owner decision, 2026-12-17, replacing the batch of
@@ -769,8 +789,12 @@ consumables. The rest goes to her apartment chests, and some is sold:
   reserve word). So one unknown jewel is worth Kulgar's fee, a stray pearl
   is not. Those she carries and those stored at home are weighed apart:
   stored ones count only when they alone are worth the fee, and are then
-  fetched first. The smiths: Kulgar (world_8_79, 1,450), John Markor
-  (world_5_58, 2,200) or Conbran Strongfist (world_0_69, 3,200); a smith she
+  fetched first. The smiths (content maps, level and fee 200 + 50 x level):
+  Kulgar (Clearhaven, world_8_79, 25, 1,450), John Markor (Aris,
+  world_5_58, 40, 2,200), Conbran Strongfist (Brynknot, world_0_69, 60,
+  3,200), Farah (Asteria, world_6_46, 80, 4,200), Falwynn (Greyton,
+  world_9_67, 115, 5,950) and Egiten Gauza (Portu Baserrian, world_12_63,
+  115, 5,950); a smith she
   cannot reach is passed over for 6 hours, or until an errand trip home
   (docs/ROUTING.md 1.13) brings her back to her savebed. Stored unknown gear
   is taken out of the chest first, and the next storage trip puts it back;

@@ -1661,17 +1661,51 @@ def safe_food(item: Item) -> bool:
 _quest_catalog_warned = False
 
 
+# Provision types that are junk where food is obsolete (obsolete_food).
+OBSOLETE_PROVISION_TYPES: tuple[int, ...] = (c.TYPE_FOOD, c.TYPE_DRINK)
+
+
+@lru_cache(maxsize=1)
+def ordinary_provision_names() -> frozenset[str] | None:
+    """The casefolded names, singular and plural, of the food and drink
+    archetypes (content arch/): what a shop or a corpse hands out under a
+    capitalised name, such as "Asterian cakes" or "Strake carrots", is no
+    named item. None when the archetypes cannot be read."""
+    try:
+        archetypes = load_archetypes()
+    except (OSError, ValueError) as exc:
+        log.warning("archetypes unreadable (%s); keeping capitalised provisions", exc)
+        return None
+    names = set()
+    for record in archetypes.values():
+        attrs = record.get("attrs", {}) or {}
+        try:
+            item_type = int(attrs.get("type", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if item_type not in OBSOLETE_PROVISION_TYPES:
+            continue
+        for key in ("name", "name_pl"):
+            value = str(attrs.get(key, "") or "").strip()
+            if value:
+                names.add(value.casefold())
+    return frozenset(names)
+
+
 def obsolete_food(client: AtrinikClient) -> list[Item]:
-    """Carried food that is junk because food is obsolete
+    """Carried food and drink that are junk because food is obsolete
     (hunger.food_obsolete); none while food still matters.
 
-    Only ordinary food: server-typed food (not flesh or drink, which quests
-    ask for: a sword spider's heart, a shipment of Charob Beer) that she
-    carries unapplied, paid and unlocked. A named item (a capital letter or
-    a possessive, such as Gimli's lembas), a name with a reserve word
-    (quest, key, unique...) and anything a formal quest asks for (the
-    tutorial's wild white mushrooms) is kept. Unreadable quest data keeps
-    it all.
+    Only ordinary provisions: server-typed food and drink (not flesh,
+    which quests ask for: a sword spider's heart) that she carries
+    unapplied, paid and unlocked. A named item (a capital letter or a
+    possessive, such as Gimli's lembas or a Charob beer, an artifact) is
+    kept, unless its capitalised name is a food or drink archetype's own
+    (ordinary_provision_names: Asterian cakes, Strake carrots, Baserrian
+    honeycombs, which she otherwise carried by the stack; live
+    2026-12-20, 53 kg of her 140). A name with a reserve word (quest,
+    key, unique...) and anything a formal quest asks for (the tutorial's
+    wild white mushrooms) is kept. Unreadable quest data keeps it all.
     """
     if not food_obsolete(client):
         return []
@@ -1691,12 +1725,16 @@ def obsolete_food(client: AtrinikClient) -> list[Item]:
     junk = []
     for item in client.state.inventory:
         name = item.name.casefold()
-        if (item.item_type != c.TYPE_FOOD or
+        if (item.item_type not in OBSOLETE_PROVISION_TYPES or
                 item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID | c.ITEM_LOCKED) or
-                item.name != name or "'" in name or
+                "'" in name or
                 any(re.search(word, name) for word in reserve) or
                 any(quest_name in name for quest_name in wanted)):
             continue
+        if item.name != name:
+            ordinary = ordinary_provision_names()
+            if ordinary is None or name not in ordinary:
+                continue
         junk.append(item)
     return junk
 
@@ -3303,6 +3341,8 @@ class InventoryPolicy:
     # 2026-12-07: only important gear and valuables she uses stay locked).
     LOCK_WORDS: tuple[str, ...] = ("quest", "key", "talisman", "artifact", "unique")
     LOCK_TYPES: tuple[int, ...] = (c.TYPE_SPELLBOOK, c.TYPE_POWER_CRYSTAL, c.TYPE_KEY)
+    # A book is locked by its name only as a quest's (should_lock).
+    BOOK_LOCK_WORDS: tuple[str, ...] = ("quest",)
 
     def should_lock(self, item: Item) -> bool:
         """Lock only what she must never lose (owner decision, 2026-12-07):
@@ -3311,14 +3351,19 @@ class InventoryPolicy:
         never sold for a few copper. What she wears needs no lock: no sale
         or deposit takes a worn item. Spare gear and other valuables stay
         unlocked: they go to her apartment for later use or are sold.
-        Never a stackable (a lock splits stacks)."""
+        Never a stackable (a lock splits stacks). A book's title is its
+        subject, not what it is: "a listing of lost artifacts" is a lore
+        book she has read and sells (sellable_junk), so only "quest"
+        locks one (live 2026-12-20: 30 such books, 16 kg, kept locked)."""
         if self.stackable(item) or item.item_type in (c.TYPE_SPELL, c.TYPE_SKILL):
             return False
         name = item.name.casefold()
+        words = (self.BOOK_LOCK_WORDS if item.item_type == c.TYPE_BOOK
+                 else self.LOCK_WORDS)
         return bool(
             not self.identified(item) or
             item.item_type in self.LOCK_TYPES or
-            any(word in name for word in self.LOCK_WORDS
+            any(word in name for word in words
                 if word != "key" or self.key_named(item)))
 
     @staticmethod
@@ -13814,17 +13859,35 @@ class TempleFoodTask(BotTask):
 
 
 class MassIdentifyTask(BotTask):
-    """Buy a smith's flat-price inventory identification service."""
+    """Buy a smith's flat-price inventory identification service.
+
+    The smith identifies only items of at most his level (server
+    do_cast_identify: "The ... is too powerful for this identify!"). Once
+    he has served her, what he left unknown is no failure: the task
+    completes, and ``too_powerful`` lists those items' (type, name) so the
+    next trip goes to a smith above ``smith_level``
+    (navigation.note_too_powerful)."""
+
+    # Server lines (spell_effect.c): an item above the smith's level, and
+    # nothing he could identify at all.
+    TOO_POWERFUL = "is too powerful for this identify"
+    NOTHING_IDENTIFIED = "can't reach anything unidentified in your inventory"
 
     def __init__(self, smith: str, cost: int, *, cash_reserve: int = 1_000,
-                 reason: str = ""):
+                 reason: str = "", smith_level: int = 0):
         super().__init__(f"mass-identify:{smith}")
         self.smith = smith
+        self.smith_level = max(0, int(smith_level))
         # Why she came (FarmCircuitTask._identify_due_reason), for the record.
         self.reason = str(reason or "")
         self.cost = max(0, int(cost))
         self.cash_reserve = max(0, int(cash_reserve))
         self._unknown_tags: set[int] = set()
+        # Each unknown item's (type, casefolded name), as its tag may not
+        # outlive a relog.
+        self._signatures: dict[int, tuple[int, str]] = {}
+        # What the smith served but left unknown, once complete.
+        self.too_powerful: list[tuple[int, str]] = []
         self._sent_at = 0.0
         self._acknowledged_at = 0.0
         self._feedback_start = 0
@@ -13839,6 +13902,10 @@ class MassIdentifyTask(BotTask):
                 if not item.flags & c.ITEM_UNPAID and
                 not policy.identified(item)
             }
+            self._signatures = {
+                tag: (int(client.state.items[tag].item_type),
+                      client.state.items[tag].name.casefold())
+                for tag in self._unknown_tags}
         remaining = [
             tag for tag in self._unknown_tags
             if tag in client.state.items and
@@ -13887,11 +13954,32 @@ class MassIdentifyTask(BotTask):
                     f"items={len(self._unknown_tags)}"
                     + (f" reason={self.reason}" if self.reason else ""))
             return
+        if self._acknowledged_at and remaining and (
+                self.NOTHING_IDENTIFIED in feedback or
+                feedback.count(self.TOO_POWERFUL) >= len(remaining)):
+            # Every item still unknown is one he named too powerful.
+            self._complete_partial(client, remaining)
+            return
         timeout = 60.0 if self._acknowledged_at else 10.0
         started = self._acknowledged_at or self._sent_at
         if time.monotonic() - started > timeout:
+            if self._acknowledged_at:
+                # Served: what is still unknown is beyond him.
+                self._complete_partial(client, remaining)
+                return
             self.fail(
                 f"mass identification left {len(remaining)} items unknown")
+
+    def _complete_partial(self, client: AtrinikClient, remaining: list[int]) -> None:
+        self.too_powerful = sorted({self._signatures[tag] for tag in remaining
+                                    if tag in self._signatures})
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("identify-too-powerful",
+                     f"smith={self.smith} level={self.smith_level} "
+                     f"left {len(remaining)} item(s) unknown: " +
+                     ", ".join(name for _, name in self.too_powerful[:8]))
+        self.complete()
 
 
 class DepositItemsTask(BotTask):
