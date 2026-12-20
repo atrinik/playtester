@@ -300,7 +300,10 @@ body:not(.left-open) .drawer.left, body:not(.right-open) .drawer.right { display
 /* Tablets and small laptops: the drawers slide over the map. */
 @media (max-width: 1199px) {
   .drawer { position: absolute; top: 10px; bottom: 10px; z-index: 20; display: flex; box-shadow: 0 12px 40px rgba(0, 0, 0, .55);
-    transition: transform .2s ease, visibility .2s; }
+    transition: transform .2s ease, visibility 0s linear .2s; }
+  /* Visible at once when opening (so focus can move in), hidden only once
+     the slide out has ended. */
+  body.left-open .drawer.left, body.right-open .drawer.right { transition: transform .2s ease, visibility 0s; }
   body:not(.left-open) .drawer.left, body:not(.right-open) .drawer.right { display: flex; visibility: hidden; }
   .drawer.left { left: 10px; width: min(320px, calc(100% - 94px)); }
   .drawer.right { right: 84px; width: min(460px, calc(100% - 94px)); }
@@ -353,4 +356,26 @@ body:not(.left-open) .drawer.left, body:not(.right-open) .drawer.right { display
   .drawer-head .tabs::-webkit-scrollbar { display: none; }
   .drawer-head .tabs button { flex: 0 0 auto; padding: .6rem .65rem; }
   .sera-turns { min-height: 16rem; }
+}
+/* Stop above the map, while the drawer with the other Stop is closed. */
+.hud-line { align-items: center; }
+#stop-quick { flex: 0 0 auto; margin-left: auto; padding: 0 .55rem; line-height: 1.6; }
+body.left-open #stop-quick { display: none; }
+/* The dock never cuts off a button: it scrolls, and on short screens (a
+   phone held sideways) its buttons drop their labels. */
+.dock { overflow-y: auto; scrollbar-width: none; }
+.dock::-webkit-scrollbar { display: none; }
+@media (max-height: 560px) and (min-width: 700px) {
+  .dock { width: 48px; gap: 2px; }
+  .dock button { padding: .3rem .1rem; }
+  .dock button span { display: none; }
+}
+@media (max-height: 560px) and (min-width: 700px) and (max-width: 1199px) {
+  .drawer.right { right: 68px; }
+}
+/* Notches and rounded corners (viewport-fit=cover). */
+body { padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px); }
+.topbar { margin-top: env(safe-area-inset-top, 0px); }
+@media (min-width: 700px) {
+  .layout { padding-bottom: max(10px, env(safe-area-inset-bottom, 0px)); }
 }

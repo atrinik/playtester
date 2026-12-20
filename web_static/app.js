@@ -506,8 +506,9 @@ function fog(sx, sy) {
 function dot(sx, sy, color) { ctx.beginPath(); ctx.arc(sx + HALF_W, sy + HALF_H, 3, 0, 7); ctx.fillStyle = color; ctx.fill(); }
 function applyZoom() {
   const wrap = $("#map-wrap");
-  const fit = Math.max(0.5, Math.min((wrap.clientWidth - 8) / canvas.width, (wrap.clientHeight - 8) / canvas.height));
-  const scale = zoom === 0 ? fit : Math.max(0.5, fit * Math.pow(1.35, zoom));
+  // Fit may go down to a quarter: on a phone the whole map then shows.
+  const fit = Math.max(0.25, Math.min((wrap.clientWidth - 8) / canvas.width, (wrap.clientHeight - 8) / canvas.height));
+  const scale = zoom === 0 ? fit : Math.max(0.25, fit * Math.pow(1.35, zoom));
   canvas.style.width = `${canvas.width * scale}px`;
   canvas.style.height = `${canvas.height * scale}px`;
 }
@@ -661,6 +662,8 @@ $("#farm-spot").onchange = () => ($("#farm-spot").dataset.chosen = $("#farm-spot
 $("#nav-spot").onchange = () => { const s = (slow.navigation_spots || []).find(x => x.id === $("#nav-spot").value); if (s) { $("#nav-map").value = s.destination; $("#nav-x").value = s.x ?? ""; $("#nav-y").value = s.y ?? ""; } };
 $("#resume").onclick = e => task(e.target, "Autoplay started", { type: "autoplay", until_level: 115 });
 $("#stop").onclick = e => task(e.target, "Stopped — Sera is idle", { type: "stop" });
+// The same Stop above the map, one tap away while the drawer is closed.
+$("#stop-quick").onclick = e => task(e.target, "Stopped — Sera is idle", { type: "stop" });
 $("#run-auto").onclick = e => task(e.target, `Autoplay started (until level ${$("#auto-level").value})`, { type: "autoplay", until_level: +$("#auto-level").value });
 $("#run-all").onclick = e => task(e.target, "Started all formal quests", { type: "quest", name: "all" });
 $("#refresh-quests").onclick = e => action(e.target, "Requested quest journal", { type: "refresh_quests" });
@@ -808,10 +811,6 @@ $("#block-add").onclick = e => {
 // ---------- tabs ----------
 // One panel of the right drawer shows at a time. Showing one refreshes it
 // at once instead of waiting for its next poll.
-function selectTab(name) {
-  $$(".tabs button").forEach(x => x.classList.toggle("active", x.dataset.tab === name));
-  $$(".tab").forEach(x => x.classList.toggle("active", x.id === `tab-${name}`));
-}
 function showTab(name) {
   selectTab(name);
   // On phones the tabs are one scrolling row: bring the chosen one into it.
@@ -843,37 +842,59 @@ $$(".tabs button").forEach(b => (b.onclick = () => { showTab(b.dataset.tab); sav
 // open; narrower ones overlay one drawer at a time and start with the map
 // alone. The last panel shown is remembered on every screen.
 const LAYOUT_KEY = "observer.layout";
+const TAB_NAMES = $$(".tabs button").map(b => b.dataset.tab);
 const docked = window.matchMedia("(min-width: 1200px)");
 function savedLayout() {
-  try { return JSON.parse(localStorage.getItem(LAYOUT_KEY)) || {}; } catch { return {}; }
+  try { const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY)); return saved && typeof saved === "object" ? saved : {}; } catch { return {}; }
 }
 function saveLayout() {
   const body = document.body.classList;
-  const next = { ...savedLayout(), tab: activeTab() };
+  const next = { ...savedLayout(), tab: activeTab(), more: moreTab };
   if (docked.matches) Object.assign(next, { left: body.contains("left-open"), right: body.contains("right-open") });
   try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(next)); } catch { /* private mode: not kept */ }
 }
+function dockFor(tab) { return $(`.dock [data-dock="${tab}"]`) ? tab : "more"; }
+// More shows the last panel the dock has no button of (Activity at first).
+let moreTab = "activity";
+function selectTab(name) {
+  $$(".tabs button").forEach(x => x.classList.toggle("active", x.dataset.tab === name));
+  $$(".tab").forEach(x => x.classList.toggle("active", x.id === `tab-${name}`));
+  if (dockFor(name) === "more") moreTab = name;
+}
+// The dock button a drawer's showing belongs to.
+function dockButton(side) { return $(`.dock [data-dock="${side === "left" ? "left" : dockFor(activeTab())}"]`); }
+// A drawer about to hide hands keyboard focus back to its dock button, so
+// focus never stays inside something hidden.
+function releaseFocus(side) {
+  const drawer = $(`#drawer-${side}`);
+  if (drawer.contains(document.activeElement)) dockButton(side).focus({ preventScroll: true });
+}
 function setDrawer(side, open) {
   const body = document.body.classList;
-  if (open && !docked.matches) body.toggle(side === "left" ? "right-open" : "left-open", false);
+  if (open && !docked.matches) {
+    const other = side === "left" ? "right" : "left";
+    if (body.contains(`${other}-open`)) { releaseFocus(other); body.toggle(`${other}-open`, false); }
+  }
+  if (!open) releaseFocus(side);
   body.toggle(`${side}-open`, open);
   if (open && side === "right") panelShown(activeTab());
   else layoutChanged();
-  if (open && !docked.matches) $(`#drawer-${side}`).focus({ preventScroll: true });
+  // Over the map, focus moves into the opened drawer: after the class has
+  // made it visible (a hidden element takes no focus).
+  if (open && !docked.matches) requestAnimationFrame(() => $(`#drawer-${side}`).focus({ preventScroll: true }));
   saveLayout();
 }
-function dockFor(tab) { return $(`.dock [data-dock="${tab}"]`) ? tab : "more"; }
 // The dock: Character opens the left drawer, the others a panel of the
-// right one; pressing the button of what already shows closes it. More
-// opens the drawer on its last panel, whose tabs list every panel.
+// right one; pressing the button of what already shows closes it.
 $(".dock").addEventListener("click", e => {
   const b = e.target.closest("[data-dock]");
   if (!b) return;
-  const which = b.dataset.dock, body = document.body.classList;
+  const which = b.dataset.dock, body = document.body.classList, open = body.contains("right-open");
   if (which === "left") { setDrawer("left", !body.contains("left-open")); return; }
-  if (which === "more") { setDrawer("right", !(body.contains("right-open") && dockFor(activeTab()) === "more")); return; }
-  if (tabVisible(which)) { setDrawer("right", false); return; }
-  showTab(which);
+  const tab = which === "more" ? moreTab : which;
+  if (open && dockFor(activeTab()) === which) { setDrawer("right", false); return; }
+  if (open) { showTab(tab); saveLayout(); return; }
+  selectTab(tab);
   setDrawer("right", true);
 });
 $$("[data-close]").forEach(b => (b.onclick = () => setDrawer(b.dataset.close, false)));
@@ -905,21 +926,32 @@ function layoutChanged() {
 const roomy = window.matchMedia("(min-width: 1600px)");
 function restoreDrawers() {
   const saved = savedLayout(), body = document.body.classList;
-  body.toggle("left-open", docked.matches && (saved.left ?? roomy.matches));
-  body.toggle("right-open", docked.matches && saved.right !== false);
+  const left = docked.matches && (saved.left ?? roomy.matches), right = docked.matches && saved.right !== false;
+  if (!left) releaseFocus("left");
+  if (!right) releaseFocus("right");
+  body.toggle("left-open", left);
+  body.toggle("right-open", right);
   layoutChanged();
 }
-// Into the overlay: the map alone. Back to wide: the remembered drawers.
-docked.addEventListener("change", restoreDrawers);
+// Into the overlay: the map alone. Back to wide: the remembered drawers,
+// whose panel refreshes (and an open Chat panel is read).
+function crossedWidth() {
+  restoreDrawers();
+  if (document.body.classList.contains("right-open")) panelShown(activeTab());
+}
+if (docked.addEventListener) docked.addEventListener("change", crossedWidth);
+else docked.addListener(crossedWidth); // Safari before 14
 (function initLayout() {
   const saved = savedLayout();
+  if (TAB_NAMES.includes(saved.more) && dockFor(saved.more) === "more") moreTab = saved.more;
   // Classes only: the panels poll on their own once the script has loaded.
-  if (saved.tab && $(`#tab-${saved.tab}`)) selectTab(saved.tab);
+  if (TAB_NAMES.includes(saved.tab)) selectTab(saved.tab);
   restoreDrawers();
   mirrorBadges();
 })();
-// On phones the drawers end at the dock bar, whose height this measures.
-new ResizeObserver(() => $(".layout").style.setProperty("--dock-h", `${$(".dock").offsetHeight}px`)).observe($(".dock"));
+// On phones the drawers and the toast end at the dock bar, whose height
+// this measures (on the root, so the toast outside the layout sees it).
+new ResizeObserver(() => document.documentElement.style.setProperty("--dock-h", `${$(".dock").offsetHeight}px`)).observe($(".dock"));
 
 // ---------- knowledge (read-only) ----------
 // Her observation ledger: what she read or was told and where it came from.

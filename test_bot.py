@@ -40669,8 +40669,25 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
         # overlay one at a time, closed by the scrim or Escape.
         layout = script[script.index("// ---------- layout"):script.index("// ---------- knowledge")]
         self.assertIn('window.matchMedia("(min-width: 1200px)")', layout)
-        self.assertIn('if (open && !docked.matches) body.toggle(side === "left" ? "right-open" : "left-open", false);', layout)
+        self.assertIn("if (open && !docked.matches) {", layout)
         self.assertIn('$("#scrim").addEventListener("click"', layout)
+        # Focus moves into an opened overlay drawer once it is visible, and
+        # back to the dock before a drawer hides.
+        self.assertIn("requestAnimationFrame(() => $(`#drawer-${side}`).focus(", layout)
+        self.assertIn("if (!open) releaseFocus(side);", layout)
+        # A stored panel name is used only if it names a panel; More shows
+        # the last panel the dock has no button of.
+        self.assertIn("if (TAB_NAMES.includes(saved.tab)) selectTab(saved.tab);", layout)
+        self.assertIn('const tab = which === "more" ? moreTab : which;', layout)
+        # Widening reopens the remembered drawers and refreshes their panel.
+        self.assertIn("if (document.body.classList.contains(\"right-open\")) panelShown(activeTab());", layout)
+        # The drawers and the toast both see the measured dock height.
+        self.assertIn('document.documentElement.style.setProperty("--dock-h"', layout)
+        # Stop stays one tap away above the map; nothing starts open before
+        # the script has chosen.
+        self.assertIn('id="stop-quick"', stage)
+        self.assertIn('$("#stop-quick").onclick', script)
+        self.assertIn("<body>", html)
         self.assertIn('e.key !== "Escape"', layout)
         self.assertIn("try { localStorage.setItem(LAYOUT_KEY", layout)
         self.assertIn("new MutationObserver(mirrorBadges)", layout)
@@ -42226,7 +42243,7 @@ class TerrainRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("innerHTML", panel)
         for element in ("terrain-summary", "terrain-rates", "terrain-fights"):
             self.assertIn(f'id="{element}"', html)
-        self.assertIn('if (b.dataset.tab === "farming") { pollTerrain(); pollOwnerWatch(); }', script)
+        self.assertIn('if (name === "farming") { pollTerrain(); pollOwnerWatch(); }', script)
 
 
 class OwnerWatchParserTests(unittest.TestCase):
