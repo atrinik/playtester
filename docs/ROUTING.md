@@ -1011,6 +1011,55 @@ An essential or critical trip is never compared. The verdict is kept for
 30 min. The comparison costs two more whole-world searches per trip, and
 a recall one more, all on the worker.
 
+### 1.15 How she steps: walk queue and doors (2026-12-20)
+
+The server buffers her movement commands and runs each one once her speed
+credit allows (classic `socket_server_handle_client`: one speed credit per
+1/8 s tick, and a step costs 1). Before this change she sent one step,
+waited for the map update that showed her on that square, and sent the next
+step on the following 0.25 s engine tick. That held her to about 4 squares
+a second at any speed. At speed 0.85 the server allows 6.8.
+
+- **Walk queue.** `NavigateTask._click_path` sends several steps of her
+  local path at once (`AtrinikClient.walk`), enough for
+  `WALK_AHEAD_SECONDS` (0.5 s) of her pace and at most `WALK_AHEAD_MAX`
+  (4). While she walks, `_walk_on` tops the queue up from its last square.
+  At speed 0.25 or less the queue is one step, and she steps exactly as
+  before.
+- **Where a queue stops.** A queued step never goes past a door (the step
+  may only open it), a gate or lock, a walk-on exit, an exit or the map's
+  edge (`_walk_stop`). Those she enters with one plain step, as before.
+- **Clearing.** A map update that lands her on a queued square drops it
+  and the steps before it. A move onto no queued square (a refused step, a
+  teleport) marks the walk diverged, and `_click_path` clears it and plans
+  again. So does a queued square that becomes blocked, or a new goal.
+  Every other buffered command (attack, cast, apply, target, combat, any
+  other step, a `/command`) first sends `S_CLEAR` (`AtrinikClient.send`).
+  Nothing waits behind her walk, and she never walks on after deciding to
+  stop. Read-only requests leave the walk alone.
+- **Doors.** A step into a closed door opens it without moving her. Before
+  this change she then waited out the whole stall wait (`_stall_seconds`,
+  up to 6 s). Now `_rebump_door` steps again once that step had its time:
+  one step at her speed, two server ticks and her round trip
+  (`_door_retry_seconds`). It does this at most `DOOR_REBUMPS` (2) times,
+  then the stall handling decides as before. The decision log records
+  `navigation-door-step`.
+
+**Measured** with `test_movement.WalkSimulationTests`: her real
+`_click_path` and client against a model of the server's speed credit and
+command buffer, on a 30-square corridor with 30 ms one-way latency.
+
+| speed | before, squares/s | after, squares/s | door, before | door, after |
+|---|---|---|---|---|
+| 0.10 (her floor) | 0.82 | 0.82 | 6.5 s | 2.5 s |
+| 0.50 | 4.05 | 4.12 | 3.0 s | 1.12 s |
+| 0.85 (unloaded base) | 4.05 | 6.81 | 2.25 s | 0.87 s |
+| 1.20 | 4.05 | 9.51 | 2.25 s | 0.75 s |
+
+The door time runs from her arrival beside the door to her arrival on it.
+At speed 0.1 the step that opens the door and the step through it take
+1.25 s each, so 2.5 s is the floor.
+
 ## 2. The 2026-11-14 incident
 
 From the live decision log and post-mortems (all times UTC, all on the way

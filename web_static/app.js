@@ -1607,6 +1607,23 @@ async function pollSlow() {
     if (!$("#tab-sera").classList.contains("active")) pollSera();
   } finally { slowBusy = false; }
 }
+// The live pulse (GET /api/live): her position, vitals, action and task
+// four times a second, with the map's tiles only when they changed. The
+// full live slice above stays at once a second: it is the costly one.
+const PULSE_MS = 250;
+let pulseRevision = null;
+async function pollPulse() {
+  if (document.hidden || liveBusy || !live.phase) return;
+  const r = await fetch(`/api/live${pulseRevision === null ? "" : `?map_revision=${pulseRevision}`}`, { cache: "no-store" });
+  if (!r.ok) return;
+  const pulse = await r.json();
+  if (pulse.map) pulseRevision = pulse.map_revision;
+  Object.assign(live, pulse);
+  renderHeader(); renderVitals(); renderTask(); if (pulse.map) drawMap();
+}
+(function pulseTick() {
+  setTimeout(() => pollPulse().catch(() => {}).finally(pulseTick), PULSE_MS);
+})();
 pollLive(); pollSlow();
 setInterval(pollLive, 1000);
 setInterval(pollSlow, 5000);

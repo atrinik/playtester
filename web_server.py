@@ -622,6 +622,52 @@ class DashboardState:
                                quest.name.casefold()),
         )]
 
+    def target(self) -> dict[str, Any]:
+        state = self.client.state
+        return {
+            "id": state.target_id,
+            "name": state.target_name, "combat": state.combat,
+            # TARGET_SELF packets arrive before a later stats packet can
+            # clear target_hp. Do not attribute the defeated monster's
+            # stale percentage to the player in the dashboard.
+            "hp": (state.stats.get("target_hp", 0)
+                   if state.target_id else 0),
+        }
+
+    def task_data(self) -> dict[str, Any] | None:
+        task = self.engine.task
+        return None if task is None else {
+            "name": task.name, "status": task.status.value,
+            "error": task.error, "started_at": task.started_at,
+            "trace": self.task_trace(task),
+        }
+
+    def pulse(self, map_revision: int | None = None) -> dict[str, Any]:
+        """The dashboard's live pulse (GET /api/live): where she is and
+        what she does, cheap enough to poll a few times a second. Only her
+        state's attributes, never a list of her items, messages or plans;
+        the map's tiles only when a map update came since the page's
+        ``map_revision``."""
+        state = self.client.state
+        revision = int(getattr(self.client, "map_revision", 0) or 0)
+        result: dict[str, Any] = {
+            "server_time": time.time(),
+            "phase": state.phase, "connected": state.phase != "disconnected",
+            "character": state.player_name,
+            "stats": dict(state.stats),
+            "level_progress": experience_progress(
+                int(state.stats.get("level", 0) or 0),
+                int(state.stats.get("exp", 0) or 0)),
+            "target": self.target(),
+            "current_action": (self.client.action_history[-1]
+                               if self.client.action_history else None),
+            "task": self.task_data(), "last_task": self.engine.last_task,
+            "map_revision": revision,
+        }
+        if map_revision != revision:
+            result["map"] = self.map()
+        return result
+
     @staticmethod
     def task_trace(task: BotTask | None) -> list[dict[str, Any]]:
         """Expose nested task state without coupling the UI to task classes."""
@@ -959,7 +1005,7 @@ class DashboardState:
         return alerts
 
     def snapshot(self, include: set[str] | None = None) -> dict[str, Any]:
-        state, task = self.client.state, self.engine.task
+        state = self.client.state
         inventory = []
         skills = []
         equipped = set(state.equipment.values())
@@ -1004,11 +1050,7 @@ class DashboardState:
                     "quality": item.quality,
                 } for item in state.interface.objects],
             }
-        task_data = None if task is None else {
-            "name": task.name, "status": task.status.value,
-            "error": task.error, "started_at": task.started_at,
-            "trace": self.task_trace(task),
-        }
+        task_data = self.task_data()
         ground = [{
             "tag": item.tag, "name": item.name, "quantity": item.quantity,
             "face_id": item.face,
@@ -1051,15 +1093,7 @@ class DashboardState:
             "level_progress": experience_progress(
                 int(state.stats.get("level", 0) or 0),
                 int(state.stats.get("exp", 0) or 0)),
-            "target": {
-                "id": state.target_id,
-                "name": state.target_name, "combat": state.combat,
-                # TARGET_SELF packets arrive before a later stats packet can
-                # clear target_hp. Do not attribute the defeated monster's
-                # stale percentage to the player in the dashboard.
-                "hp": (state.stats.get("target_hp", 0)
-                       if state.target_id else 0),
-            },
+            "target": self.target(),
             "conditions": {
                 "depletion_points": state.depletion_points,
                 "depletion_points_known": state.depletion_points_known,
@@ -1576,6 +1610,18 @@ class WebControlServer:
                 snapshot = {key: value for key, value in snapshot.items()
                             if key in include}
             await self._reply(writer, 200, _json_bytes(snapshot))
+            return
+        if method == "GET" and path == "/api/live":
+            # The live pulse (Dashboard.pulse): position, vitals, action
+            # and task, polled a few times a second; the map's tiles only
+            # when they changed since ?map_revision=N.
+            values = parse_qs(query).get("map_revision") or [""]
+            try:
+                revision = int(values[0])
+            except ValueError:
+                revision = None
+            await self._reply(writer, 200,
+                              _json_bytes(self.dashboard.pulse(revision)))
             return
         if method == "GET" and path == "/metrics":
             # Read-only and secret-free (no account, password or invite

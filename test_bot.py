@@ -62102,6 +62102,10 @@ from .test_embeddings import (ChatOffParityTests, ChatRecallTests,  # noqa: E402
                               FeedbackOffParityTests, KnowledgeSearchTests, LoopTests,
                               SituationTests)
 
+from .test_movement import (DoorStepTests, LivePulseTests,  # noqa: E402,F401
+                            WalkAheadTests, WalkQueueClientTests,
+                            WalkSimulationTests)
+
 
 if __name__ == "__main__":
     unittest.main()
