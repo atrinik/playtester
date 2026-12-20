@@ -535,6 +535,21 @@ class LivePulseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("map", fresh)
         self.assertEqual(len(built), 2)
 
+    async def test_the_pulse_never_sends_an_older_map_than_the_page_has(self):
+        dashboard = self.server.dashboard
+        dashboard.pulse(None)
+        cached = dashboard._pulse_map[0]
+        # The 1 s poll brought a newer map; the pulse's cached one is
+        # older and still fresh.
+        self.client.map_revision = cached + 2
+        state = await self.get("/api/state?include=map,map_revision")
+        self.assertEqual(state["map_revision"], cached + 2)
+        # Another map update since that poll: the page still must not
+        # get the pulse's older cached map.
+        self.client.map_revision += 1
+        later = dashboard.pulse(state["map_revision"])
+        self.assertNotIn("map", later)
+
     async def test_the_pulse_is_no_controls_route(self):
         from . import controls
         self.assertNotIn(("GET", "/api/live"), controls.ROUTES)

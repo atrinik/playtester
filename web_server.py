@@ -648,8 +648,9 @@ class DashboardState:
         """The dashboard's live pulse (GET /api/live): where she is and
         what she does, cheap enough to poll a few times a second. Only her
         state's attributes, never a list of her items, messages or plans;
-        the map's tiles only when a map update came since the page's
-        ``map_revision``."""
+        the map's tiles only when the pulse has a newer map than the
+        page's ``map_revision``: never an older one, which would step the
+        page's map back."""
         state = self.client.state
         revision = int(getattr(self.client, "map_revision", 0) or 0)
         result: dict[str, Any] = {
@@ -666,10 +667,10 @@ class DashboardState:
             "task": self.task_data(), "last_task": self.engine.last_task,
             "map_revision": revision,
         }
-        if map_revision != revision:
+        if map_revision is None or map_revision < revision:
             shown, tiles = self._pulse_tiles(revision)
             result["map_revision"] = shown
-            if shown != map_revision:
+            if map_revision is None or shown > map_revision:
                 result["map"] = tiles
         return result
 
@@ -1131,6 +1132,9 @@ class DashboardState:
             "operator_assist": assist,
             "task": task_data, "last_task": self.engine.last_task,
             "engine_error": self.engine_error(),
+            # Read before the map is built: the tiles are at least this
+            # new (the pulse compares it, GET /api/live).
+            "map_revision": int(getattr(self.client, "map_revision", 0) or 0),
             "map": self.map(), "inventory": inventory, "ground": ground,
             "skills": sorted(skills, key=lambda skill: (-skill["level"], skill["name"])),
             "farm_spots": self.analyzer_farm_spots(),
