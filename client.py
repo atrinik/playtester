@@ -2014,9 +2014,13 @@ class AtrinikClient:
         self.state.phase = "connecting"
         self._reset_target_identity()
         self._map_pending = None
-        # A new connection starts with an empty server command buffer.
+        # A new connection starts with an empty server command buffer: a
+        # walk still queued is dropped, and the walker must know it.
+        if self.walk_queue:
+            self.walk_dropped = True
         self.walk_queue.clear()
         self.walk_diverged = False
+        self.walk_finished = None
         self.state.map = MapState(width=self.config.map_width,
                                   height=self.config.map_height)
         if self.config.transport not in ("auto", "quic"):
@@ -2186,8 +2190,11 @@ class AtrinikClient:
                 "before " + WALK_PREEMPTING_COMMANDS[packet.packet_type])
         if (not self._walk_sending and
                 packet.packet_type in WALK_PREEMPTING_COMMANDS):
-            self.walk_finished = None
-            if packet.packet_type not in (c.S_MOVE, c.S_MOVE_PATH):
+            if packet.packet_type in (c.S_MOVE, c.S_MOVE_PATH):
+                # Another step: the finished walk is no longer where she
+                # ends up.
+                self.walk_finished = None
+            else:
                 # A clear that drops a stray step costs nothing; one that
                 # drops a heal, a cast or food does.
                 self._other_sent_at = time.monotonic()
@@ -4538,7 +4545,12 @@ class AtrinikClient:
         its other steps would go from the wrong square. Stop them now, not
         a tick later."""
         if self.walk_diverged and self.walk_queue:
-            await self._clear_walk("she left it")
+            try:
+                await self._clear_walk("she left it")
+            except ConnectionError:
+                # The read loop notices the lost connection itself; the map
+                # update must still reach its observers.
+                log.debug("walk clear after leaving it failed: not connected")
 
     def buffered_command_age(self) -> float:
         """Seconds since she last sent a buffered command other than a step

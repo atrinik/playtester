@@ -332,7 +332,8 @@ class WalkSimulationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.directory = self.enterContext(tempfile.TemporaryDirectory())
 
-    async def walk(self, speed, door=False, length=30, interrupt_at=None):
+    async def walk(self, speed, door=False, length=30, interrupt_at=None,
+                   refuse=()):
         width, height = length + 4, 5
         start, goal = (1, 2), (1 + length, 2)
         door_x = 1 + length // 2
@@ -342,6 +343,9 @@ class WalkSimulationTests(unittest.IsolatedAsyncioTestCase):
         graph = _corridor(width, height, doors, walls)
         clock = FakeTime()
         closed = set(doors)
+        # Squares a monster holds for one step: the server spends that
+        # step and she stays (move_object fails).
+        refusals = set(refuse)
         server = {"pos": start, "credit": speed, "buffer": [], "inbound": [],
                   "outbound": []}
         client = WireClient(self.directory, speed=speed)
@@ -367,7 +371,9 @@ class WalkSimulationTests(unittest.IsolatedAsyncioTestCase):
                 server["credit"] -= 1.0
                 dx, dy = c.DIRECTION_DELTAS[data[0]]
                 x, y = server["pos"][0] + dx, server["pos"][1] + dy
-                if (x, y) in closed:
+                if (x, y) in refusals:
+                    refusals.discard((x, y))
+                elif (x, y) in closed:
                     closed.discard((x, y))
                     moved = True
                 elif 0 <= x < width and 0 <= y < height and (x, y) not in walls:
@@ -428,6 +434,18 @@ class WalkSimulationTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(tiles_per_second, 5.0)
         self.assertEqual(self.runtime_blocked, set())
         self.assertEqual({y for _, y in self.visited}, {2})
+
+    async def test_a_refused_step_costs_her_a_step_not_a_stall(self):
+        # The server spends a refused step; her straight run walks on one
+        # square behind the queue. Before, she then stood short of the
+        # goal for the stall time and learned the goal as blocked.
+        clean, _ = await self.walk(0.85)
+        refused, _ = await self.walk(0.85, refuse={(10, 2)})
+        self.assertEqual(self.runtime_blocked, set())
+        self.assertLess(30 / refused - 30 / clean, 1.0)
+        refused, _ = await self.walk(0.5, refuse={(10, 2)})
+        self.assertEqual(self.runtime_blocked, set())
+        self.assertGreater(refused, 2.8)
 
     async def test_a_door_costs_her_its_steps_not_a_stall(self):
         # The step that opens it and the one through: 0.29 s at speed 0.85

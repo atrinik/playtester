@@ -3241,6 +3241,10 @@ class NavigateTask(BotTask):
         # The direction of her queued walk: one straight run
         # (_walk_steps).
         self._walk_dir = 0
+        # Her last walk lost a step (_walk_lost): the next send is one
+        # step, so a square that keeps refusing her stalls as a single
+        # step and is learned the usual way.
+        self._walk_single = False
         # Runtime edge exclusions and when each expires (time.monotonic());
         # see _exclude_edge.
         self._edge_exclusions: dict[tuple, float] = {}
@@ -5077,7 +5081,8 @@ class NavigateTask(BotTask):
         if (goal == self._issued_goal and
                 position != self._issued_click and
                 now - self._last_progress < self._stall_seconds(client)):
-            if not await self._rebump_door(client, now):
+            if (not await self._walk_lost(client, now) and
+                    not await self._rebump_door(client, now)):
                 await self._walk_on(client, world_x, world_y, blocked, now)
             return True
         if (goal == self._issued_goal and
@@ -5209,7 +5214,9 @@ class NavigateTask(BotTask):
             await client.clear_actions()
         steps = [(direction, (m.path, *next_point))]
         node = self.graph.nodes.get(m.path)
-        depth = 1 if queue is None else self._walk_depth(client)
+        depth = (1 if queue is None or self._walk_single
+                 else self._walk_depth(client))
+        self._walk_single = False
         if depth > 1 and len(path) > 1 and node is not None:
             steps += self._walk_steps(client, node, path[1:], depth - 1,
                                       direction)
@@ -5219,6 +5226,10 @@ class NavigateTask(BotTask):
         else:
             await client.walk(steps)
             self._walk_dir = direction
+        if queue is not None:
+            # Her own step now in flight: a drop signalled before it is
+            # history.
+            client.walk_dropped = False
         self._issued_goal = goal
         self._issued_click = (m.path, *next_point)
         self._last_action = now
@@ -5331,6 +5342,32 @@ class NavigateTask(BotTask):
         latency = latency if isinstance(latency, (int, float)) else 0.1
         return (SERVER_TICK_SECONDS / min(speed, 1.0) +
                 2 * SERVER_TICK_SECONDS + min(max(latency, 0.0), 1.0))
+
+    async def _walk_lost(self, client: AtrinikClient, now: float) -> bool:
+        """Drop a queued walk that lost a step.
+
+        The server spends a refused step (a monster stepped in) like any
+        other, and a straight run keeps every later step on its path
+        (_walk_steps): she walks on one square behind the queue, and where
+        the run ends the client still waits for a step that will never
+        come. Her walk is queued, she has not moved for a step's time
+        (_door_retry_seconds) and nothing was sent since: drop it, learn
+        nothing, and send the next step alone (_walk_single), so a square
+        that keeps refusing her is learned by the usual stall."""
+        queue = getattr(client, "walk_queue", None)
+        if (not queue or
+                now - max(self._last_action, self._last_progress) <
+                self._door_retry_seconds(client)):
+            return False
+        self._record(client, "navigation-walk-lost",
+                     f"{len(queue)} queued step(s) never came; "
+                     "stepping again from here")
+        await client.clear_actions()
+        self._issued_goal = None
+        self._issued_click = None
+        self._walk_single = True
+        self._last_action = now
+        return True
 
     async def _rebump_door(self, client: AtrinikClient, now: float) -> bool:
         """Step again into the closed door her last step only opened.
