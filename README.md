@@ -434,7 +434,13 @@ to sell:
   armour speed cap, plus (1 + N/3)/10 per item after the cap. +0.1 speed
   is worth +3 AC (owner decision, 2026-11-26), and speed is weighted up by
   half while she has no working recall (a change in that
-  counts only once it has held for 2 minutes). Once she carries more than
+  counts only once it has held for 2 minutes). Speed is valued at her
+  steady load, her worn gear: loot she will sell never hides what gear
+  does to her speed (live, at 140 of 140 kg, every choice sat at the 0.10
+  floor). Before an item is examined its known speed terms (its
+  archetype's speed cap, a ring's or amulet's shown `(speed+N)`) are
+  added to the name score, so a heavy capped armour and a speed ring
+  count from the start. Once she carries more than
   half her weight limit, an item's weight costs the speed it would take off
   her (encumbrance starts at 65%), but only where the decision changes
   what she carries: a purchase adds the stock's weight and a sale sheds a
