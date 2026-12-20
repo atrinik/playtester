@@ -61,7 +61,8 @@ from .targeting import select_target, target_set_aside
 from .alerts import HUNGRY_FOOD
 from .hunger import food_obsolete
 from . import builds
-from .client import AtrinikClient, format_money, map_object_visual_name, parse_money_value
+from .client import (AtrinikClient, FARM_QUARANTINE_MEMORY_SECONDS, format_money,
+                     map_object_visual_name, parse_money_value)
 from .farm_analyzer import DEFAULT_OBJECTIVE
 from . import farm_analyzer as farm_analyzer_plan
 from . import self_improvement
@@ -13423,6 +13424,16 @@ class KeyHuntTask(NavigateThenTask):
             self.fail("the fight ended without the key")
 
 
+def farm_quarantine_key(path: str, reason: str) -> str:
+    """The key of a farm quarantine's back-off ("reason|map"): the reason
+    up to its first colon, numbers as "#", as the playtester's repeated-
+    quarantine feedback groups them (feedback_producers.self_pattern):
+    "unreachable: no route ..." and "no character XP for 600s" are one
+    reason each, whatever the detail."""
+    kind = re.sub(r"\d+", "#", str(reason).split(":", 1)[0])
+    return f"{' '.join(kind.split())[:80]}|{path}"
+
+
 class FarmCircuitTask(BotTask):
     """Rotate between nearby farm maps without abandoning fights or loot."""
 
@@ -14206,9 +14217,39 @@ class FarmCircuitTask(BotTask):
             return True
         return False
 
+    # A farm map quarantined again for the same reason (farm_quarantine_key)
+    # in the last FARM_QUARANTINE_MEMORY_SECONDS stays out longer each
+    # time: 6 hours, then 2 days, then 7. Live, from 2026-12-18 to
+    # 2026-12-20, world_-7_53_-1 was quarantined 6 times as unreachable and
+    # three Underground City maps 3 to 5 times each for no character XP:
+    # each 6-hour quarantine ran out and the ranking chose it again.
+    FARM_REPEAT_QUARANTINE_SECONDS = (FARM_DEATH_QUARANTINE_SECONDS,
+                                      2 * 24 * 60 * 60, 7 * 24 * 60 * 60)
+
     def _quarantine_farm_path(self, client: AtrinikClient, path: str,
                               reason: str, *, seconds: float | None = None) -> None:
-        seconds = self.FARM_DEATH_QUARANTINE_SECONDS if seconds is None else seconds
+        """Quarantine farm map ``path`` for ``seconds``; by default for
+        FARM_REPEAT_QUARANTINE_SECONDS by how often it was quarantined for
+        the same reason before (farm_quarantine_key, remembered in her
+        memory), so the spot choice learns why the map failed. A longer
+        quarantine already in place is never shortened."""
+        if seconds is None:
+            key = farm_quarantine_key(path, reason)
+            now = time.time()
+            history = getattr(client.state, "farm_quarantine_history", None)
+            if not isinstance(history, dict):
+                history = {}
+            before = [at for at in history.get(key, ())
+                      if isinstance(at, (int, float)) and math.isfinite(at) and
+                      0.0 <= now - at < FARM_QUARANTINE_MEMORY_SECONDS]
+            steps = self.FARM_REPEAT_QUARANTINE_SECONDS
+            seconds = steps[min(len(before), len(steps) - 1)]
+            note = getattr(client, "note_farm_quarantine", None)
+            if note is not None:
+                note(key, now)
+            else:
+                client.state.farm_quarantine_history = {
+                    **history, key: [*before, now]}
         # A longer quarantine already in place is never shortened.
         until = max(time.time() + seconds, float(
             client.state.farm_zone_quarantine.get(path, 0.0) or 0.0))
