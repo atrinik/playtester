@@ -37241,7 +37241,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=54", page)
+        self.assertIn(b"/app.js?v=56", page)
         self.assertIn(b"/style.css?v=24", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
