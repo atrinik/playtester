@@ -2736,7 +2736,8 @@ class CorpseLooter:
         happen now (the throttle, or something on her). None: nothing to
         loot here; the caller may look further (a farm's hidden-corpse
         probe). Never while something is on her
-        (``host.under_hostile_contact``): live at 16:15 two corpse probes
+        (``host.under_hostile_contact``) that could hurt her
+        (``loot_contact_harmless``): live at 16:15 two corpse probes
         were queued with three attackers on her. Never below half health:
         server-side trap resolution can still hurt on a failed automatic
         disarm.
@@ -2960,14 +2961,17 @@ def corpse_looter(client: AtrinikClient) -> CorpseLooter:
 # Looting beside creatures that cannot hurt her (COMBAT.md, "She loots
 # every kill"): hostile contact holds a loot back unless she has at least
 # this share of her health, the hits of the last HARMLESS_LOOT_SECONDS did
-# at most HARMLESS_LOOT_DAMAGE_SHARE of her maximum, and every hostile
-# within LOOT_CONTACT_RADIUS is outclassed (the walk's outclassed_in: its
-# authored level more than OUTCLASSED_LEVEL_GAP below hers, never a caster
-# or a rerolled level, and never three or more together).
+# at most HARMLESS_LOOT_DAMAGE_SHARE of her maximum, every hostile within
+# HARMLESS_LOOT_RADIUS is outclassed (the walk's outclassed_in over every
+# hostile in view: its authored level more than OUTCLASSED_LEVEL_GAP below
+# hers, never a caster or a rerolled level, and never three or more within
+# four tiles), at least one is within LOOT_CONTACT_RADIUS, and every
+# creature whose hits or misses name it in those seconds is one of them.
 HARMLESS_LOOT_HEALTH = 0.75
 HARMLESS_LOOT_DAMAGE_SHARE = 0.05
 HARMLESS_LOOT_SECONDS = 10.0
 LOOT_CONTACT_RADIUS = 2
+HARMLESS_LOOT_RADIUS = 4
 
 
 def harmless_contact(client: AtrinikClient,
@@ -2991,17 +2995,26 @@ def harmless_contact(client: AtrinikClient,
         return False
     m = client.state.map
     cx, cy = m.width // 2, m.height // 2
-    near = [(max(abs(x - cx), abs(y - cy)), x, y, obj)
-            for x, y, obj in m.targets(friendly=False)
-            if max(abs(x - cx), abs(y - cy)) <= LOOT_CONTACT_RADIUS]
-    if not near or any(not entry[3].target_id for entry in near):
+    threats = [(max(abs(x - cx), abs(y - cy)), x, y, obj)
+               for x, y, obj in m.targets(friendly=False)]
+    near = [entry for entry in threats if entry[0] <= HARMLESS_LOOT_RADIUS]
+    if (not any(entry[0] <= LOOT_CONTACT_RADIUS for entry in near) or
+            any(not entry[3].target_id for entry in near)):
         return False
     try:
-        weak = outclassed(client, near)
+        # Every hostile in view, so the pack rule sees all within 4 tiles.
+        weak = outclassed(client, threats)
     except Exception:            # a loot shortcut must never stop her
         log.debug("outclassed check failed", exc_info=True)
         return False
-    return all(entry[3].target_id in weak for entry in near)
+    if not all(entry[3].target_id in weak for entry in near):
+        return False
+    # Whatever hit or missed her must be one of those weak creatures: a
+    # stronger one farther off, or one she cannot see, is not harmless.
+    kinds = [map_object_semantic(client, entry[3]) for entry in near]
+    return all(any(_same_semantic_identity(attacker, kind) for kind in kinds)
+               for attacker in recent_hostile_attackers(
+                   client, HARMLESS_LOOT_SECONDS))
 
 
 def loot_step_square_ok(node, path: str, x: int, y: int) -> bool:
@@ -8737,12 +8750,17 @@ class FarmTask(BotTask):
         The corpse under her or beside her is the shared CorpseLooter's
         (with this farm's rules); then a probable hidden corpse of its own
         engagement, then wanted ground items. Never while something is on
-        her (under_hostile_contact).
+        her (under_hostile_contact); contact that cannot hurt her
+        (loot_contact_harmless) allows only the corpse under or beside her.
         """
         looter = self._bind_looter(client)
         handled = await looter.loot_here_and_adjacent(client, self)
         if handled is not None:
             return handled
+        if self.under_hostile_contact(client):
+            # Contact that cannot hurt her (harmless_contact) lets her loot
+            # the corpse under or beside her, never a probe or ground walk.
+            return False
         now = time.monotonic()
         m = client.state.map
         cx, cy = m.width // 2, m.height // 2
@@ -8767,8 +8785,11 @@ class FarmTask(BotTask):
                     log.info("abandoned unreachable probable corpse at %s", key)
                 else:
                     self._suspected_corpse_tiles[key] = (created, attempts)
+        transit = self._transit_node(client)
         for key in [key for key in self._suspected_corpse_tiles
-                    if not self.corpse_tile_standable(*key)]:
+                    if not self.corpse_tile_standable(*key) or (
+                        transit is not None and key[0] == transit.path and
+                        not loot_step_square_ok(transit, *key))]:
             self._suspected_corpse_tiles.pop(key, None)
             self._ignored_corpse_tiles.add(key)
         candidates = []
@@ -14874,8 +14895,8 @@ class TaskEngine:
         on: never further, and never more than that one step away (no
         second step before she is back). Only her fresh kills, and nothing
         new while she is burdened (CorpseLootHost.may_open), never with
-        something on her or a hostile within two squares, nor below half
-        health; the CorpseLooter's trap, ignore and unstandable-tile rules
+        something on her or a hostile within two squares that could hurt
+        her (harmless_contact), nor below half health; the CorpseLooter's trap, ignore and unstandable-tile rules
         apply, and a step needs the world graph's node (no exit, door or
         off-map square). The
         operator assist hold (``operator_hold``) stops the whole engine

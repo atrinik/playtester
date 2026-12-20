@@ -8868,15 +8868,16 @@ class NavigateThenTask(BotTask):
             cx, cy = m.width // 2, m.height // 2
             # Nor while something is on her (under_hostile_contact).
             # Only creatures that cannot hurt her are looted beside
-            # (loot_contact_harmless).
-            immediate = (any(
+            # (loot_contact_harmless), and never with a detour.
+            contact = any(
                 max(abs(x - cx), abs(y - cy)) <= 2
                 for x, y, _ in m.targets(friendly=False)
-            ) or looter_host.under_hostile_contact(client)) and not (
-                loot_contact_harmless(looter_host, client))
+            ) or looter_host.under_hostile_contact(client)
+            immediate = contact and not loot_contact_harmless(
+                looter_host, client)
             if not immediate and await self._loot_nearby(client, looter_host):
                 return
-            if not immediate and isinstance(self.task, FarmTask):
+            if not contact and isinstance(self.task, FarmTask):
                 ignored = corpse_looter(client).ignored_tiles
                 corpses = []
                 for (view_x, view_y), tile in m.tiles.items():

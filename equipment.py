@@ -764,13 +764,6 @@ class GearScorer:
         self._owned = {item.tag for item in inventory}
         self._families: dict[int, bool] = {}
         self.carried = sum(float(item.weight or 0) * item.quantity for item in inventory)
-        # What she always carries: her worn gear. Speed is valued at this
-        # load (speed_delta), not at today's pack: loot she will sell must
-        # not hide what gear does to her speed. Live, on 20 December, she
-        # carried 140 of 140 kg, so every choice came out at the 0.10
-        # floor and speed counted for nothing.
-        self.steady_load = sum(float(item.weight or 0) * max(1, item.quantity)
-                               for item in self.worn.values())
         try:
             self.limit = float(stats.get("weight_limit", 0) or 0)
         except (TypeError, ValueError):
@@ -884,9 +877,12 @@ class GearScorer:
 
     def speed_delta(self, item: Item, stats: EffectiveStats | None = None) -> float:
         """How much faster (or slower) she is with this item worn in its
-        slot than with the slot empty, at her steady load (her worn gear,
-        ``steady_load``) with this item's weight in place of what it
-        replaces."""
+        slot than with the slot empty, at her steady load: her worn gear,
+        with this item's weight in place of what it replaces. Not at
+        today's pack: loot she will sell must not hide what gear does to
+        her speed. Live, on 20 December, she carried 140 of 140 kg, so
+        every choice came out at the 0.10 floor and speed counted for
+        nothing."""
         stats = stats if stats is not None else self.context_stats(item)
         if stats is None:
             return 0.0

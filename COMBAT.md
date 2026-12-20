@@ -3846,10 +3846,13 @@ without looting one.
   within two squares, or below half health (server trap handling on a
   failed disarm), unless what is on her cannot hurt her
   (`harmless_contact`, 2026-12-20): she has at least 75% of her health,
-  hits of the last 10 s took at most 5% of her maximum, and every hostile
-  within two squares is outclassed by the walks' rule
+  hits of the last 10 s took at most 5% of her maximum, every hostile
+  within four squares is outclassed by the walks' rule
   (`NavigateThenTask.outclassed_in`: more than 10 levels below her, never
-  a caster, a rerolled level or three together); empty and searched
+  a caster, a rerolled level or three within four tiles), one is within
+  two, and whatever hit or missed her in those 10 s is one of them. Then
+  only the corpse under or beside her: no farm detour, probe or ground
+  walk; empty and searched
   corpses, ignored tiles, unsafe
   corpses and water or blocked squares are skipped; the `LootPolicy`
   decides what moves to her inventory (default: everything but corpses).

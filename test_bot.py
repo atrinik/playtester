@@ -43763,6 +43763,16 @@ class LootEveryKillTests(unittest.TestCase):
         self.assertEqual(client.direct_moves, [3])
         # The farm's own tick lends nothing: the lent map is put back.
         self.assertIsNone(farm.walk_terrain_lent)
+        # A probe onto the transit map's exit is dropped, never stepped.
+        graph.nodes["/field"].automatic_exits.add((12, 10))
+        client = self._client()
+        farm = FarmTask(zone="/town")
+        task = NavigateThenTask(graph, "/town", farm, combat_approach=True)
+        farm._suspected_corpse_tiles[("/field", 12, 10)] = (
+            time.monotonic() - 5.0, 0)
+        self.assertFalse(asyncio.run(task._loot_nearby(client, farm)))
+        self.assertEqual(client.direct_moves, [])
+        self.assertIn(("/field", 12, 10), farm._ignored_corpse_tiles)
 
     def test_farm_walk_steps_onto_a_corpse_beside_her_on_a_transit_map(self):
         graph = self._farm_walk_graph()
@@ -43832,6 +43842,33 @@ class LootEveryKillTests(unittest.TestCase):
                 3, 1, 0, 0, name="orc", target_id=101 + index, target_hp=100)
         host = self._walk(graph)._transit_loot_host(client)
         self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        # Two more weak ones three and four squares off: a pack of four.
+        client = self._weak_contact_client()
+        for index, (x, y) in enumerate(((11, 8), (12, 8), (13, 8))):
+            client.state.map.tile(x, y).objects[3] = MapObject(
+                3, 1, 0, 0, name="orc", target_id=110 + index, target_hp=100)
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        # A stronger creature farther off is what hits her (the weak one
+        # beside her is not): not harmless.
+        graph = self._graph()
+        graph.monster_level = (
+            lambda name, *args, **kwargs: 55 if "ogre" in name else 10)
+        client = self._weak_contact_client()
+        client.state.map.tile(12, 8).objects[3] = MapObject(
+            3, 1, 0, 0, name="ogre", target_id=120, target_hp=100)
+        client.state.messages.append(
+            (time.time(), 0, "", "ogre misses you."))
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        # ... or one she cannot see at all.
+        client = self._weak_contact_client()
+        client.state.messages.append(
+            (time.time(), 0, "", "ogre hit you for 1 (0) slash damage."))
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        self.assertEqual(client.applied, [])
+        graph.monster_level = lambda *args, **kwargs: 10
         # Contact with nothing in view beside her: an unseen attacker.
         client = self._client()
         client.state.stats.update(level=60)
