@@ -77,7 +77,7 @@ from .tasks import (ApartmentUpgradeTask, BankBalanceTask, BankTask, BindSavebed
                     RANGED_RESIDENT_MARKERS, RANGED_RESIDENT_RADIUS,
                     RetrieveItemsTask, SellJunkTask, TaskStatus,
                     TempleFoodTask, TempleServiceTask,
-                    CorpseLootHost, corpse_looter,
+                    CorpseLootHost, corpse_looter, loot_contact_harmless,
                     corpse_tile_standable, movement_ack_timeout,
                     healing_outpaced, recent_hostile_attackers,
                     recent_hostile_contact, passer_contact, PasserPest,
@@ -8489,7 +8489,24 @@ class NavigateThenTask(BotTask):
                 hungry(client) or starving_without_food(client)):
             return None
         host.map_node = navigation.graph.nodes.get(client.state.map.path)
+        if host.outclassed is None:
+            host.outclassed = functools.partial(
+                type(self).outclassed_in, graph=navigation.graph)
         return host
+
+    async def _loot_nearby(self, client: AtrinikClient, host) -> bool:
+        """``host.loot_nearby``; a farm child is lent the map she stands on
+        for the call (FarmTask.walk_terrain), so on a transit map its
+        corpse steps and hidden-corpse probes go by that map, not the farm
+        map's grid."""
+        if not isinstance(host, FarmTask):
+            return bool(await host.loot_nearby(client))
+        lent = host.walk_terrain_lent
+        host.walk_terrain_lent = self._walk_terrain(client)
+        try:
+            return bool(await host.loot_nearby(client))
+        finally:
+            host.walk_terrain_lent = lent
 
     # While something stops the trip home's recall (contact in the last
     # 10 s, a threat near her, a square that blocks magic, a rod that just
@@ -8850,11 +8867,14 @@ class NavigateThenTask(BotTask):
             m = client.state.map
             cx, cy = m.width // 2, m.height // 2
             # Nor while something is on her (under_hostile_contact).
-            immediate = any(
+            # Only creatures that cannot hurt her are looted beside
+            # (loot_contact_harmless).
+            immediate = (any(
                 max(abs(x - cx), abs(y - cy)) <= 2
                 for x, y, _ in m.targets(friendly=False)
-            ) or looter_host.under_hostile_contact(client)
-            if not immediate and await looter_host.loot_nearby(client):
+            ) or looter_host.under_hostile_contact(client)) and not (
+                loot_contact_harmless(looter_host, client))
+            if not immediate and await self._loot_nearby(client, looter_host):
                 return
             if not immediate and isinstance(self.task, FarmTask):
                 ignored = corpse_looter(client).ignored_tiles
@@ -8894,7 +8914,7 @@ class NavigateThenTask(BotTask):
             return
         looter_host = self._transit_loot_host(client)
         if (looter_host is not None and
-                await looter_host.loot_nearby(client)):
+                await self._loot_nearby(client, looter_host)):
             return
         if (self.navigation.status == TaskStatus.COMPLETE and
                 client.state.map.path != self.navigation.destination):
@@ -13765,6 +13785,9 @@ class FarmCircuitTask(BotTask):
         # Last time the no-XP watchdog observed the farm; a longer gap means
         # the character was away (maintenance, travel, reconnect).
         self._tier_observed_at = 0.0
+        # Where her messages stood at the watchdog's last look, for kills
+        # since (_kills_since_observed); None before its first.
+        self._tier_kill_position: int | None = None
         # Failures recorded before this circuit existed were handled by
         # whichever circuit saw them; a persisted ledger replay is not new.
         self._failure_epoch = time.time()
@@ -14304,9 +14327,27 @@ class FarmCircuitTask(BotTask):
                 seconds=self.FARM_OUT_OF_LEAGUE_QUARANTINE_SECONDS)
         return True
 
+    def _kills_since_observed(self, client: AtrinikClient) -> bool:
+        """Whether a kill of hers ("You killed ...") came in since the last
+        call; the first call only marks where the messages stand."""
+        state = client.state
+        count = getattr(state, "message_count", None)
+        if count is None:
+            return False
+        position, self._tier_kill_position = self._tier_kill_position, count
+        if position is None:
+            return False
+        return any(str(entry[-1]).casefold().startswith("you killed ")
+                   for entry in state.messages_since(position))
+
     def _observe_stalled_farm(self, client: AtrinikClient,
                               farm: FarmTask) -> bool:
-        """Exclude an analyzer pick which produces no character XP for ten minutes."""
+        """Exclude an analyzer pick which produces no character XP for ten
+        minutes. While she farms for something else than XP (the money,
+        loot and safety objectives: not UNDERPERFORMING_OBJECTIVES), a kill
+        of hers is progress too: weak creatures farmed for their loot pay
+        no XP, and the check must not drive her off them."""
+        killed = self._kills_since_observed(client)
         if (not self.analyzer_driven or
                 self.child is None or
                 client.state.map.path != self.child.navigation.destination):
@@ -14315,7 +14356,10 @@ class FarmCircuitTask(BotTask):
         now = self.clock()
         away = now - self._tier_observed_at > self.FARM_OBSERVATION_GAP_SECONDS
         self._tier_observed_at = now
-        if (self._tier_progress_at is None or away or
+        kill_progress = killed and (
+            effective_farm_objective(client.state) not in
+            self.UNDERPERFORMING_OBJECTIVES)
+        if (self._tier_progress_at is None or away or kill_progress or
                 self._current_exp > self._tier_progress_exp):
             self._tier_progress_at = now
             self._tier_progress_exp = self._current_exp

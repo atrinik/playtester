@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import heapq
 import logging
 import math
@@ -2747,7 +2748,8 @@ class CorpseLooter:
         self.expire(client)
         if time.monotonic() - host._last_action < 0.30:
             return False
-        if host.under_hostile_contact(client):
+        if (host.under_hostile_contact(client) and
+                not loot_contact_harmless(host, client)):
             return False
         self.prune(client)
         m = client.state.map
@@ -2897,8 +2899,6 @@ class CorpseLooter:
         for (view_x, view_y), tile in m.tiles.items():
             if max(abs(view_x - cx), abs(view_y - cy)) != 1:
                 continue
-            if not host.within_farm_map(client, view_x, view_y):
-                continue
             if not any(
                     "corpse" in
                     map_object_semantic(client, obj).casefold()
@@ -2908,7 +2908,14 @@ class CorpseLooter:
             world_y = m.world_y + view_y - cy
             if (m.path, world_x, world_y) in self.ignored_tiles:
                 continue
-            if not host.corpse_tile_standable(m.path, world_x, world_y):
+            # A host may judge the square by the map she is on
+            # (FarmTask.loot_step_square: a farm walk's transit map).
+            judge = getattr(host, "loot_step_square", None)
+            if judge is not None:
+                if not judge(client, view_x, view_y, world_x, world_y):
+                    continue
+            elif (not host.within_farm_map(client, view_x, view_y) or
+                  not host.corpse_tile_standable(m.path, world_x, world_y)):
                 continue
             visible_corpses.append((view_x, view_y, world_x, world_y))
         if visible_corpses and step:
@@ -2931,6 +2938,13 @@ class CorpseLooter:
         return None
 
 
+def loot_contact_harmless(host: Any, client: AtrinikClient) -> bool:
+    """Whether a loot host lets her loot under the contact on her now:
+    its ``loot_contact_harmless`` (harmless_contact), False without one."""
+    judge = getattr(host, "loot_contact_harmless", None)
+    return bool(judge is not None and judge(client))
+
+
 def corpse_looter(client: AtrinikClient) -> CorpseLooter:
     """The client's one CorpseLooter, created on first use. A client that
     cannot hold one (a test double) gets a fresh one each call."""
@@ -2941,6 +2955,69 @@ def corpse_looter(client: AtrinikClient) -> CorpseLooter:
     with contextlib.suppress(AttributeError, TypeError):
         setattr(client, "_corpse_looter", looter)
     return looter
+
+
+# Looting beside creatures that cannot hurt her (COMBAT.md, "She loots
+# every kill"): hostile contact holds a loot back unless she has at least
+# this share of her health, the hits of the last HARMLESS_LOOT_SECONDS did
+# at most HARMLESS_LOOT_DAMAGE_SHARE of her maximum, and every hostile
+# within LOOT_CONTACT_RADIUS is outclassed (the walk's outclassed_in: its
+# authored level more than OUTCLASSED_LEVEL_GAP below hers, never a caster
+# or a rerolled level, and never three or more together).
+HARMLESS_LOOT_HEALTH = 0.75
+HARMLESS_LOOT_DAMAGE_SHARE = 0.05
+HARMLESS_LOOT_SECONDS = 10.0
+LOOT_CONTACT_RADIUS = 2
+
+
+def harmless_contact(client: AtrinikClient,
+                     outclassed: Callable[..., set[int]] | None) -> bool:
+    """Whether the hostile contact on her cannot hurt her, so a corpse may
+    be looted under it (HARMLESS_LOOT_HEALTH and the rest above).
+
+    ``outclassed`` takes her client and the threats (distance, view x,
+    view y, object) and returns the ids of the outclassed ones; without
+    it nothing is harmless. Contact with no hostile in view within
+    LOOT_CONTACT_RADIUS (a ranged or unseen attacker) is never harmless.
+    """
+    if outclassed is None:
+        return False
+    stats = client.state.stats
+    maxhp = max(1, int(stats.get("maxhp", 1) or 1))
+    if int(stats.get("hp", 0) or 0) < maxhp * HARMLESS_LOOT_HEALTH:
+        return False
+    if (recent_damage_taken(client, HARMLESS_LOOT_SECONDS) >
+            maxhp * HARMLESS_LOOT_DAMAGE_SHARE):
+        return False
+    m = client.state.map
+    cx, cy = m.width // 2, m.height // 2
+    near = [(max(abs(x - cx), abs(y - cy)), x, y, obj)
+            for x, y, obj in m.targets(friendly=False)
+            if max(abs(x - cx), abs(y - cy)) <= LOOT_CONTACT_RADIUS]
+    if not near or any(not entry[3].target_id for entry in near):
+        return False
+    try:
+        weak = outclassed(client, near)
+    except Exception:            # a loot shortcut must never stop her
+        log.debug("outclassed check failed", exc_info=True)
+        return False
+    return all(entry[3].target_id in weak for entry in near)
+
+
+def loot_step_square_ok(node, path: str, x: int, y: int) -> bool:
+    """Whether a loot step may go onto square (x, y) of map ``path``: the
+    authored ``node`` of that map is known, the square is on it, walkable,
+    and no exit, door or automatic exit (a loot step never leaves the map
+    or takes an exit)."""
+    if node is None or node.path != path:
+        return False
+    if not (0 <= x < node.width and 0 <= y < node.height):
+        return False
+    point = (x, y)
+    if (point in node.doors or point in node.automatic_exits or
+            any((edge.x, edge.y) == point for edge in node.edges)):
+        return False
+    return node.walkable(x, y)
 
 
 def immediate_hostile(client: AtrinikClient, radius: int = 2) -> bool:
@@ -2969,10 +3046,17 @@ class CorpseLootHost:
         self.loot = LootPolicy()
         self.map_node = None
         self._last_action = 0.0
+        # Which threats are outclassed (NavigateThenTask.outclassed_in for
+        # the caller's graph), set by the caller; None: none is.
+        self.outclassed: Callable[..., set[int]] | None = None
 
     def under_hostile_contact(self, client: AtrinikClient) -> bool:
         return (unresolved_hostile_contact(client, 3.0) or
                 immediate_hostile(client, 2))
+
+    def loot_contact_harmless(self, client: AtrinikClient) -> bool:
+        """Whether the contact on her cannot hurt her (harmless_contact)."""
+        return harmless_contact(client, self.outclassed)
 
     def _node(self, client: AtrinikClient):
         node = self.map_node
@@ -2991,14 +3075,7 @@ class CorpseLootHost:
         return 0 <= world_x < node.width and 0 <= world_y < node.height
 
     def corpse_tile_standable(self, path: str, x: int, y: int) -> bool:
-        node = self.map_node
-        if node is None or node.path != path:
-            return False
-        point = (x, y)
-        if (point in node.doors or point in node.automatic_exits or
-                any((edge.x, edge.y) == point for edge in node.edges)):
-            return False
-        return node.walkable(x, y)
+        return loot_step_square_ok(self.map_node, path, x, y)
 
     @staticmethod
     def fresh_kill(client: AtrinikClient) -> bool:
@@ -4471,9 +4548,47 @@ class FarmTask(BotTask):
         """Whether the character can stand on a corpse's tile to loot it.
 
         A crocodile or frog killed in swamp water leaves its corpse on a tile
-        the player cannot enter; probing it only repeats failed steps.
+        the player cannot enter; probing it only repeats failed steps. Off
+        the farm map, a farm walk's map (walk_terrain) judges it.
         """
-        return corpse_tile_standable(self.map_node, path, x, y)
+        return corpse_tile_standable(self._loot_node(path), path, x, y)
+
+    def _transit_node(self, client: AtrinikClient):
+        """The map she stands on, when a farm walk lent it (walk_terrain)
+        and it is not the farm map; None otherwise."""
+        terrain = self.walk_terrain(client)
+        node = terrain[0] if terrain is not None else None
+        if node is None or (self.map_node is not None and
+                            node.path == self.map_node.path):
+            return None
+        return node
+
+    def _loot_node(self, path: str):
+        """The authored map that judges a loot square on ``path``: the farm
+        map, else the map a farm walk lent (walk_terrain_lent) when it is
+        that map; None when neither is."""
+        if self.map_node is not None and self.map_node.path == path:
+            return self.map_node
+        lent = self.walk_terrain_lent
+        node = lent[0] if lent is not None else None
+        return node if node is not None and node.path == path else None
+
+    def loot_step_square(self, client: AtrinikClient, view_x: int,
+                         view_y: int, world_x: int, world_y: int) -> bool:
+        """CorpseLooter hook: whether a loot step may go onto this square.
+
+        On the farm map (or without a walk's map) as before: within the
+        farm map's bounds and standable. On a farm walk's transit map, by
+        that map's own node (loot_step_square_ok), as any walk loots: live
+        on 20 December, every corpse of her kills on the Underground City
+        maps on her way to the farm was left, judged by the farm map's
+        bounds and terrain."""
+        node = self._transit_node(client)
+        path = client.state.map.path
+        if node is not None:
+            return loot_step_square_ok(node, path, world_x, world_y)
+        return (self.within_farm_map(client, view_x, view_y) and
+                self.corpse_tile_standable(path, world_x, world_y))
 
     def retreat_tile_walkable(self, path: str, x: int, y: int) -> bool:
         """Reject authored walls/fixtures before issuing a direct escape step."""
@@ -8678,7 +8793,10 @@ class FarmTask(BotTask):
                     for view_x, view_y, obj in m.targets(friendly=False)
                     if obj.target_id
                 }
-                if self.map_node is None:
+                # Off the farm map a farm walk's map routes the probe
+                # (walk_terrain): the farm map's grid is another map's.
+                probe_node = self._transit_node(client) or self.map_node
+                if probe_node is None:
                     delta = (
                         max(-1, min(1, key[1] - m.world_x)),
                         max(-1, min(1, key[2] - m.world_y)),
@@ -8688,7 +8806,8 @@ class FarmTask(BotTask):
                         if step == delta), 0)
                 else:
                     direction = self.patrol_step_direction(
-                        (m.world_x, m.world_y), (key[1], key[2]), living)
+                        (m.world_x, m.world_y), (key[1], key[2]), living,
+                        node=probe_node)
                 if not direction:
                     # A passive creature can temporarily occupy the corpse or
                     # a one-tile chokepoint. Do not turn that transient
@@ -9350,6 +9469,13 @@ class FarmTask(BotTask):
     # A spawn whose radius held a trail square this recently is no hazard
     # (retreat_hazards).
     TRAIL_QUIET_SECONDS = 60.0
+
+    def loot_contact_harmless(self, client: AtrinikClient) -> bool:
+        """CorpseLooter hook: whether the contact on her cannot hurt her
+        (harmless_contact, by this farm's outclassed_ids, which its walk
+        sets), so a corpse is looted under it."""
+        return harmless_contact(client, self.outclassed_ids)
+
     def under_hostile_contact(self, client: AtrinikClient,
                               seconds: float = 3.0) -> bool:
         """Whether something is on her: a hit or miss within ``seconds``
@@ -11080,27 +11206,29 @@ class FarmTask(BotTask):
     def patrol_step_direction(
             self, start: tuple[int, int], goal: tuple[int, int],
             excluded: set[tuple[int, int]] | None = None, *,
-            held: frozenset[tuple[int, int]] = frozenset()) -> int:
+            held: frozenset[tuple[int, int]] = frozenset(),
+            node=None) -> int:
         """Find one authored-map step without crossing a coordinate seam,
         round ``excluded``, the map's occupied squares, its walk-on exits
         (but the goal: one teleports her off the patrol) and ``held``
         (squares passers-by stand on; unlike the others they may close the
-        goal)."""
-        if self.map_node is None or start == goal:
+        goal). ``node``: the map to route on, the farm map by default."""
+        node = node if node is not None else self.map_node
+        if node is None or start == goal:
             return 0
-        width = self.map_node.width
-        height = self.map_node.height
+        width = node.width
+        height = node.height
         if not all(0 <= x < width and 0 <= y < height
                    for x, y in (start, goal)):
             return 0
-        blocked = (set(excluded or ()) | set(self.map_node.occupied) |
-                   set(self.map_node.automatic_exits))
+        blocked = (set(excluded or ()) | set(node.occupied) |
+                   set(node.automatic_exits))
         blocked.discard(start)
         blocked.discard(goal)
         blocked |= set(held) - {start}
         walkable = bytes(
             (x, y) == start or (
-                (x, y) not in blocked and self.map_node.walkable(x, y))
+                (x, y) not in blocked and node.walkable(x, y))
             for y in range(height) for x in range(width))
         result = grid_search(
             width, height, walkable, start[1] * width + start[0],
@@ -14767,6 +14895,10 @@ class TaskEngine:
             return False
         graph = getattr(self.idle_survival, "graph", None)
         host.map_node = getattr(graph, "nodes", {}).get(m.path)
+        if graph is not None and host.outclassed is None:
+            from .navigation import NavigateThenTask
+            host.outclassed = functools.partial(
+                NavigateThenTask.outclassed_in, graph=graph)
         if away is None:
             opening = stepping = host.may_open(client)
         else:
@@ -14804,8 +14936,9 @@ class TaskEngine:
                 now - since > self.IDLE_LOOT_RETURN_SECONDS):
             self._idle_loot_origin = None
             return False
-        if (looter.busy(client) or host.under_hostile_contact(client) or
-                now - host._last_action < 0.65):
+        if (looter.busy(client) or now - host._last_action < 0.65 or
+                (host.under_hostile_contact(client) and
+                 not host.loot_contact_harmless(client))):
             return False
         direction = next((
             value for value, step in c.DIRECTION_DELTAS.items()

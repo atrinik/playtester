@@ -764,6 +764,13 @@ class GearScorer:
         self._owned = {item.tag for item in inventory}
         self._families: dict[int, bool] = {}
         self.carried = sum(float(item.weight or 0) * item.quantity for item in inventory)
+        # What she always carries: her worn gear. Speed is valued at this
+        # load (speed_delta), not at today's pack: loot she will sell must
+        # not hide what gear does to her speed. Live, on 20 December, she
+        # carried 140 of 140 kg, so every choice came out at the 0.10
+        # floor and speed counted for nothing.
+        self.steady_load = sum(float(item.weight or 0) * max(1, item.quantity)
+                               for item in self.worn.values())
         try:
             self.limit = float(stats.get("weight_limit", 0) or 0)
         except (TypeError, ValueError):
@@ -877,7 +884,9 @@ class GearScorer:
 
     def speed_delta(self, item: Item, stats: EffectiveStats | None = None) -> float:
         """How much faster (or slower) she is with this item worn in its
-        slot than with the slot empty."""
+        slot than with the slot empty, at her steady load (her worn gear,
+        ``steady_load``) with this item's weight in place of what it
+        replaces."""
         stats = stats if stats is not None else self.context_stats(item)
         if stats is None:
             return 0.0
@@ -885,9 +894,34 @@ class GearScorer:
         own = self._rest_stats(rest)
         others = self._speed_stats(rest)
         with_item = self._speed_stats(rest, item, stats)
+        without = sum(float(worn.weight or 0) * max(1, worn.quantity) for worn in rest)
+        weight = float(item.weight or 0) * max(1, item.quantity)
         return (player_speed(own["Dex"] + _stat_total(stats, "Dex"), with_item,
-                             self.carried, self.limit) -
-                player_speed(own["Dex"], others, self.carried, self.limit))
+                             without + weight, self.limit) -
+                player_speed(own["Dex"], others, without, self.limit))
+
+    def speed_score(self, item: Item) -> int:
+        """The speed term on its own, from whatever stats are known
+        (examine, else its archetype's speed cap or a ring's shown
+        "(speed+N)"): what the fallback score adds (``fallback_score``),
+        so speed counts before examine data is in. Live, every gear
+        examine went unanswered for days, and the name score saw neither
+        a speed cap nor more than "+N" in "(speed+N)"."""
+        if (item.item_type not in getattr(self.policy, "equipment_types", GEAR_LABELS) or
+                item.item_type == c.TYPE_LIGHT_APPLY):
+            return 0
+        stats = self.context_stats(item)
+        if stats is None:
+            return 0
+        rest = self._rest(item)
+        if item.item_type == c.TYPE_SHIELD and self._shield_off(rest):
+            return 0
+        return round((self.speed_delta(item, stats) - self.weight_cost(item)) *
+                     self._speed_weight())
+
+    def fallback_score(self, item: Item) -> int:
+        """The fallback (name) score with the known speed term added."""
+        return self.fallback(item) + self.speed_score(item)
 
     def weight_cost(self, item: Item) -> float:
         """The speed her carrying this item's weight costs, once she carries
@@ -999,7 +1033,7 @@ class GearScorer:
     def score(self, item: Item) -> int:
         """For ordering: the effective value, else the fallback."""
         value = self.value(item)
-        return value if value is not None else self.fallback(item)
+        return value if value is not None else self.fallback_score(item)
 
     def family_effective(self, item_type: int) -> bool:
         """Whether every gear item of this type she carries has examine
@@ -1019,7 +1053,7 @@ class GearScorer:
         value = self.value(item)
         if value is not None and self.family_effective(item.item_type):
             return value
-        return self.fallback(item)
+        return self.fallback_score(item)
 
     def compare(self, candidate: Item, current: list[Item]
                 ) -> tuple[int, list[int], bool]:
@@ -1029,7 +1063,8 @@ class GearScorer:
         values = [self.value(item) for item in (candidate, *current)]
         if all(value is not None for value in values):
             return values[0], values[1:], True
-        return (self.fallback(candidate), [self.fallback(item) for item in current], False)
+        return (self.fallback_score(candidate),
+                [self.fallback_score(item) for item in current], False)
 
     def displacement_margin(self, item: Item, effective: bool) -> int:
         """What a caster upgrade must beat by once more to take off this
