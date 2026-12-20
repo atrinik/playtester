@@ -324,6 +324,30 @@ def _lock_reach_on_worker(graph: Any, lock_ids: list[str]) -> dict[str, bool]:
     return lock_clarity.obtainable_locks(graph, lock_ids)
 
 
+# How long a farm map's quarantines are remembered for their back-off
+# (note_farm_quarantine; FarmCircuitTask.FARM_REPEAT_QUARANTINE_SECONDS).
+FARM_QUARANTINE_MEMORY_SECONDS = 14 * 86400.0
+
+
+def load_quarantine_history(entries: Any, now: float) -> dict[str, list[float]]:
+    """Her farm quarantine history ("reason|map" -> when), bounded: only
+    finite times in the FARM_QUARANTINE_MEMORY_SECONDS before ``now``, and
+    no empty entry."""
+    if not isinstance(entries, dict):
+        return {}
+    history: dict[str, list[float]] = {}
+    for key, times in entries.items():
+        if not isinstance(key, str) or not isinstance(times, list):
+            continue
+        kept = sorted(float(at) for at in times
+                      if isinstance(at, (int, float)) and not isinstance(at, bool) and
+                      math.isfinite(float(at)) and
+                      0.0 <= now - float(at) < FARM_QUARANTINE_MEMORY_SECONDS)
+        if kept:
+            history[key] = kept
+    return history
+
+
 class AtrinikClient:
     BANK_BALANCE_CACHE_SECONDS = 6 * 60 * 60
     # Prometheus activity metrics; None on a client built without __init__.
@@ -811,6 +835,8 @@ class AtrinikClient:
             self.state.farm_train_holds = {
                 path: times for path, times in
                 self.state.farm_train_holds.items() if times}
+            self.state.farm_quarantine_history = load_quarantine_history(
+                record.get("farm_quarantine_history", {}), now)
             checks = record.get("farm_zone_last_checked", {})
             if isinstance(checks, dict):
                 self.state.farm_zone_last_checked = {
@@ -935,6 +961,7 @@ class AtrinikClient:
             self.state.farm_zone_quarantine = {}
             self.state.farm_xp_yield = {}
             self.state.farm_train_holds = {}
+            self.state.farm_quarantine_history = {}
             self.state.farm_zone_last_checked = {}
             self.state.lore_attempt_counts = {}
             self.state.apartment_bed_bound = False
@@ -1655,6 +1682,26 @@ class AtrinikClient:
             "farm_train_holds"] = {
                 key: list(value)
                 for key, value in self.state.farm_train_holds.items()}
+        self._persist_character_memory()
+
+    def note_farm_quarantine(self, key: str, at: float) -> None:
+        """Persist that a farm map was quarantined for one reason at ``at``
+        (``key`` is "reason|map"), keeping the last
+        FARM_QUARANTINE_MEMORY_SECONDS' (FarmCircuitTask._quarantine_farm_path)."""
+        at = float(at)
+        if not key or not math.isfinite(at) or at > time.time() + 1.0:
+            # A non-finite or future time would hold the count up for ever.
+            return
+        history = load_quarantine_history(
+            {**self.state.farm_quarantine_history,
+             key: [*self.state.farm_quarantine_history.get(key, []), at]}, at)
+        self.state.farm_quarantine_history = history
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})[
+            "farm_quarantine_history"] = {
+                name: list(times) for name, times in history.items()}
         self._persist_character_memory()
 
     def set_farm_zone_last_checked(self, path: str,
