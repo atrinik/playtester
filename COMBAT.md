@@ -3844,10 +3844,27 @@ without looting one.
   was driven off never holds a later farm's skill-cap completion.
 - **Same rules everywhere.** Nothing while something is on her, a hostile
   within two squares, or below half health (server trap handling on a
-  failed disarm); empty and searched corpses, ignored tiles, unsafe
+  failed disarm), unless what is on her cannot hurt her
+  (`harmless_contact`, 2026-12-20): she has at least 75% of her health,
+  hits of the last 10 s took at most 5% of her maximum, every hostile
+  within four squares is outclassed by the walks' rule
+  (`NavigateThenTask.outclassed_in`: more than 10 levels below her, never
+  a caster, a rerolled level or three within four tiles), one is within
+  two, and whatever hit or missed her in those 10 s is one of them. Then
+  only the corpse under or beside her: no farm detour, probe or ground
+  walk; empty and searched
+  corpses, ignored tiles, unsafe
   corpses and water or blocked squares are skipped; the `LootPolicy`
   decides what moves to her inventory (default: everything but corpses).
-- **Farm.** Unchanged.
+- **Farm.** Unchanged, but on a farm walk's transit maps its corpse
+  steps and hidden-corpse probes go by the map she is on
+  (`FarmTask.loot_step_square`, the walk's `_loot_nearby` lending it),
+  never the farm map's grid: live, on 2026-12-20, every kill on the maps
+  she crossed to her farm queued a probe that never stepped. A farm for
+  loot, money or safety (not the xp or balanced objectives) counts her
+  kills as progress for the 10-minute no-XP check
+  (`FarmCircuitTask._observe_stalled_farm`): weak creatures farmed for
+  their loot pay no XP.
 - **Any other walk** (`NavigateThenTask._transit_loot_host`): an errand, a
   shop, sell or bank trip, a quest step loots only the corpse under her
   or one beside her. The farm walk's detour to a corpse up to 6 squares

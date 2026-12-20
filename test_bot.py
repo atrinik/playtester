@@ -29082,6 +29082,35 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         explicit = FarmCircuitTask(built_graph(), [(self.TREES, "evil treant")])
         self.assertFalse(explicit.analyzer_driven)
 
+    def test_kills_keep_a_loot_farm_without_xp(self):
+        # Weak creatures farmed for their loot pay no XP: on the loot
+        # objective her kills are progress; on the xp objective they are not.
+        for objective, stalls in (("loot", False), ("money", False),
+                                  ("xp", True)):
+            now = [1000.0]
+            trees = analyzer_spot("Trees", [self.TREES], ["evil treant L13"])
+            client = self.client({objective: [trees]})
+            client.state.farm_objective = objective
+            circuit = FarmCircuitTask(
+                built_graph(), [(self.TREES, "evil treant")],
+                analyzer_driven=True, spot=trees, clock=lambda: now[0])
+            circuit.child = circuit._new_child()
+            client.state.map.path = self.TREES
+            farm = circuit.child.task
+            self.assertFalse(circuit._observe_stalled_farm(client, farm))
+            stalled = False
+            for _ in range(int((circuit.FARM_NO_PROGRESS_SECONDS + 60) // 30)):
+                now[0] += 30
+                client.state.add_message(2, "ffffff", "You killed the kobold.")
+                stalled = circuit._observe_stalled_farm(client, farm) or stalled
+            self.assertEqual(stalled, stalls, objective)
+            # Without kills a loot farm still stalls.
+            if not stalls:
+                for _ in range(int((circuit.FARM_NO_PROGRESS_SECONDS + 60) // 30)):
+                    now[0] += 30
+                    stalled = circuit._observe_stalled_farm(client, farm) or stalled
+                self.assertTrue(stalled, objective)
+
     def test_corpse_probes_she_will_never_make_do_not_hold_the_no_xp_check(self):
         # Live, 2026-12-09: a storm-pull flight across a seam left probable
         # corpses she never probes (another map, or beyond probe range).
@@ -35970,9 +35999,14 @@ class EquipmentTests(unittest.TestCase):
         examiner = GearExaminer(clock=lambda: 100.0)
         examiner.policy, examiner.old_score = policy, carried_gear_score(client, policy)
         examiner.shadow(client, force=True)
-        # Not examined: the gear scorer falls back to the name score, so
-        # both choose alike and nothing is logged.
-        self.assertEqual(client.recorded, [])
+        # Not examined: the gear scorer falls back to the name score plus
+        # the speed its archetype shows (GearScorer.speed_score): the chain
+        # mail's speed cap 0.80 costs it 30 points, so it puts on the ring
+        # mail (speed cap 0.90) already.
+        self.assertEqual(client.recorded, [("gear-shadow", (
+            "body armour: name scoring keeps silksteel chain mail +1 (old 463, new None); "
+            "gear scorer puts on black iron ring mail +2 (old 456, new None)"))])
+        client.recorded.clear()
         # Both body armours examined (their archetypes' values).
         for tag in (10, 11):
             item = client.state.items[tag]
@@ -35985,13 +36019,16 @@ class EquipmentTests(unittest.TestCase):
         # stats count the ring mail's better impact protection, and the
         # chain mail's speed cap 0.80 slows her from 0.85 (-0.05, 30 points)
         # where the ring mail's 0.90 does not.
-        self.assertEqual(client.recorded, [("gear-shadow", (
-            "body armour: name scoring keeps silksteel chain mail +1 (old 463, new 710); "
-            "gear scorer puts on black iron ring mail +2 (old 456, new 780)"))])
+        # The same choices as before examine: nothing new is logged.
+        self.assertEqual(client.recorded, [])
+        from .equipment import GearScorer
+        scorer = GearScorer(client, policy, carried_gear_score(client, policy))
+        self.assertEqual((scorer.value(client.state.items[11]),
+                          scorer.value(client.state.items[10])), (710, 780))
         # Logged once per change, not on every call.
-        count = len(client.recorded)
+        count = len(examiner.shadow_log)
         examiner.shadow(client, force=True)
-        self.assertEqual(len(client.recorded), count)
+        self.assertEqual(client.recorded, [])
         self.assertEqual(len(examiner.shadow_log), count)
 
     def test_the_examiner_asks_one_item_at_a_time_and_reads_its_answer(self):
@@ -36399,6 +36436,63 @@ class GearScorerTests(unittest.TestCase):
         task = FarmTask()
         self.assertTrue(asyncio.run(task.maintain_inventory(client)))
         self.assertEqual(client.applied, [4])
+
+    def test_speed_counts_whatever_her_pack_weighs(self):
+        # Live, on 20 December, she carried 140 of 140 kg: at the 0.10
+        # floor every choice came out alike and speed counted for nothing.
+        from .equipment import SPEED_WEIGHT, GearScorer
+        from .tasks import InventoryPolicy, carried_gear_score
+        plain = self.examined(1, c.TYPE_BOOTS, "boots", "boots (ac+1)", worn=True)
+        fast = self.examined(2, c.TYPE_BOOTS, "boots of speed", "boots of speed (ac+1) (speed+1)")
+        stone = Item(9, name="stone", weight=139.0)
+        client = self.client(plain, fast, stone, equipment={c.EQUIP_BOOTS: 1})
+        policy = InventoryPolicy()
+        scorer = GearScorer(client, policy, carried_gear_score(client, policy))
+        gain = 1 / 30 + 0.4 / 3
+        self.assertAlmostEqual(scorer.speed_delta(fast), gain)
+        self.assertEqual(scorer.value(fast) - scorer.value(plain), round(gain * SPEED_WEIGHT))
+        self.assertTrue(asyncio.run(FarmTask().maintain_inventory(client)))
+        self.assertEqual(client.applied, [2])
+
+    def test_a_speed_ring_replaces_a_weak_protection_ring(self):
+        from .equipment import GearScorer
+        from .tasks import InventoryPolicy, carried_gear_score
+        guard = Item(1, item_type=c.TYPE_RING, name="brass ring (Protections: force +5%)",
+                     quality=80, condition=100, weight=0.02, flags=c.ITEM_APPLIED)
+        other = Item(2, item_type=c.TYPE_RING, name="brass ring (Protections: cold +20%)",
+                     quality=80, condition=100, weight=0.02, flags=c.ITEM_APPLIED)
+        fast = Item(3, item_type=c.TYPE_RING, name="silver ring (speed+1)",
+                    quality=80, condition=100, weight=0.02)
+        sack = Item(9, item_type=c.TYPE_CONTAINER, name="sack", weight=139.0)
+        client = self.client(guard, other, fast, sack,
+                             equipment={c.EQUIP_RING_LEFT: 1, c.EQUIP_RING_RIGHT: 2})
+        policy = InventoryPolicy()
+        scorer = GearScorer(client, policy, carried_gear_score(client, policy))
+        self.assertGreater(scorer.speed_delta(fast), 0.15)
+        upgrade, replaced = scorer.beats(fast, [guard, other], slots=2)
+        self.assertTrue(upgrade)
+        self.assertIs(replaced, guard)
+
+    def test_speed_is_weighed_against_her_armour(self):
+        # A heavy mail's speed cap costs, but its armour still wins when it
+        # gives her far more than the cap takes: survival comes first.
+        from .equipment import GearScorer
+        from .tasks import InventoryPolicy, carried_gear_score
+        light = self.examined(1, c.TYPE_ARMOUR, "leather jerkin",
+                              "leather jerkin (speed cap 1.10) (ac+1)", worn=True,
+                              weight=2.0)
+        plate = self.examined(2, c.TYPE_ARMOUR, "plate mail",
+                              "plate mail (speed cap 0.70) (ac+12) "
+                              "(Protections: slash +30%, impact +30%)", weight=18.0)
+        close = self.examined(3, c.TYPE_ARMOUR, "scale mail",
+                              "scale mail (speed cap 0.70) (ac+2)", weight=15.0)
+        client = self.client(light, plate, close, equipment={c.EQUIP_ARMOUR: 1})
+        policy = InventoryPolicy()
+        scorer = GearScorer(client, policy, carried_gear_score(client, policy))
+        self.assertLess(scorer.speed_delta(plate), -0.1)
+        self.assertTrue(scorer.beats(plate, [light])[0])
+        # One step of armour does not pay for the cap: she keeps her speed.
+        self.assertFalse(scorer.beats(close, [light])[0])
 
     def test_a_heavy_item_costs_speed_once_she_is_loaded(self):
         from .equipment import GearScorer
@@ -43787,6 +43881,215 @@ class LootEveryKillTests(unittest.TestCase):
         host = self._walk(graph)._transit_loot_host(client)
         self.assertTrue(asyncio.run(host.loot_nearby(client)))
         self.assertEqual(client.applied, [])
+
+    @staticmethod
+    def _farm_walk_graph():
+        """A transit map (/field, 30x30) and a smaller farm map (/town,
+        10x10): her square on /field is off the farm map's grid."""
+        graph = LootEveryKillTests._graph()
+        farm = graph.nodes["/town"]
+        farm.width = farm.height = 10
+        farm.terrain = {(x, y): 1 for x in range(10) for y in range(10)}
+        return graph
+
+    def test_farm_walk_probes_a_hidden_corpse_on_a_transit_map(self):
+        # Live, 20 December: on her way to the farm every kill on the maps
+        # she crossed queued a probe that never stepped, because the probe
+        # routed on the farm map's grid.
+        graph = self._farm_walk_graph()
+        client = self._client()
+        farm = FarmTask(zone="/town")
+        task = NavigateThenTask(graph, "/town", farm, combat_approach=True)
+        farm._suspected_corpse_tiles[("/field", 12, 10)] = (
+            time.monotonic() - 5.0, 0)
+        self.assertTrue(asyncio.run(task._loot_nearby(client, farm)))
+        self.assertEqual(client.direct_moves, [3])
+        # The farm's own tick lends nothing: the lent map is put back.
+        self.assertIsNone(farm.walk_terrain_lent)
+        # A probe onto the transit map's exit is dropped, never stepped.
+        graph.nodes["/field"].automatic_exits.add((12, 10))
+        client = self._client()
+        farm = FarmTask(zone="/town")
+        task = NavigateThenTask(graph, "/town", farm, combat_approach=True)
+        farm._suspected_corpse_tiles[("/field", 12, 10)] = (
+            time.monotonic() - 5.0, 0)
+        self.assertFalse(asyncio.run(task._loot_nearby(client, farm)))
+        self.assertEqual(client.direct_moves, [])
+        self.assertIn(("/field", 12, 10), farm._ignored_corpse_tiles)
+
+    def test_farm_walk_steps_onto_a_corpse_beside_her_on_a_transit_map(self):
+        graph = self._farm_walk_graph()
+        client = self._client()
+        self._corpse_at(client, 9, 8)
+        farm = FarmTask(zone="/town")
+        task = NavigateThenTask(graph, "/town", farm, combat_approach=True)
+        self.assertTrue(asyncio.run(task._loot_nearby(client, farm)))
+        self.assertEqual(client.direct_moves, [3])
+        # The transit map's exits still rule a square out, as on any walk.
+        graph.nodes["/field"].edges.append(MapEdge("/field", "/town", 11, 10))
+        client = self._client()
+        self._corpse_at(client, 9, 8)
+        farm = FarmTask(zone="/town")
+        task = NavigateThenTask(graph, "/town", farm, combat_approach=True)
+        self.assertFalse(asyncio.run(task._loot_nearby(client, farm)))
+        self.assertEqual(client.direct_moves, [])
+
+    def test_a_farm_walk_corpse_detour_tells_the_walker(self):
+        # The detour clears her queued walk too: the walker must know.
+        graph = self._farm_walk_graph()
+        client = self._client()
+        client.walk_queue, client.walk_dropped = [3, 3], False
+        self._corpse_at(client, 11, 8)
+        farm = FarmTask(zone="/town")
+        task = NavigateThenTask(graph, "/town", farm, combat_approach=True)
+        task.status = TaskStatus.RUNNING
+        task.navigation.status = TaskStatus.RUNNING
+        step = AsyncMock(return_value=True)
+        with patch.object(task, "_combat_step_toward", step):
+            asyncio.run(task.tick(client))
+        step.assert_awaited_once_with(client, 11, 8)
+        self.assertEqual(client.clears, 1)
+        self.assertTrue(client.walk_dropped)
+
+    def _weak_contact_client(self, *, hp=40, hit=0):
+        """Level 60, a corpse under her and an orc beside her that hit her
+        once for ``hit`` (none for 0)."""
+        client = self._client()
+        client.state.stats.update(level=60, hp=hp, maxhp=40)
+        self._corpse_under(client)
+        client.state.map.tile(9, 9).objects[3] = MapObject(
+            3, 1, 0, 0, name="orc", target_id=100, target_hp=100)
+        if hit:
+            client.state.messages.append(
+                (time.time(), 0, "", f"orc hit you for {hit} (0) slash damage."))
+        return client
+
+    def test_a_loot_step_that_drops_her_walk_tells_the_walker(self):
+        # A corpse step clears her queued walk (clear_actions); the walker
+        # must plan from where she stands, not wait out a stall on it.
+        walk = self._walk(self._graph())
+        for queued, acted, dropped in (([3, 3, 3], True, True),
+                                       ([3, 3, 3], False, False),
+                                       ([], True, False)):
+            client = types.SimpleNamespace(walk_queue=list(queued),
+                                           walk_dropped=False)
+
+            async def loot(_client, acted=acted):
+                if acted:
+                    _client.walk_queue.clear()
+                return acted
+
+            host = types.SimpleNamespace(loot_nearby=loot)
+            with self.subTest(queued=queued, acted=acted):
+                self.assertEqual(asyncio.run(walk._loot_nearby(client, host)),
+                                 acted)
+                self.assertEqual(client.walk_dropped, dropped)
+
+    def test_walk_loots_beside_a_creature_that_cannot_hurt_her(self):
+        graph = self._graph()
+        graph.monster_level = lambda *args, **kwargs: 10
+        client = self._weak_contact_client(hit=1)
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertTrue(asyncio.run(host.loot_nearby(client)))
+        self.assertEqual(client.applied, [80])
+        # The walk's own tick loots too, before walking on.
+        client = self._weak_contact_client()
+        task = self._walk(graph)
+        asyncio.run(task.tick(client))
+        self.assertEqual(client.applied, [80])
+
+    def test_walk_does_not_loot_beside_a_creature_that_can_hurt_her(self):
+        cases = {
+            # Not outclassed: within OUTCLASSED_LEVEL_GAP of her level.
+            "strong": (55, {}),
+            # Below HARMLESS_LOOT_HEALTH.
+            "hurt": (10, {"hp": 29}),
+            # Its hits did more than HARMLESS_LOOT_DAMAGE_SHARE.
+            "hitting": (10, {"hit": 3}),
+        }
+        for name, (level, kwargs) in cases.items():
+            graph = self._graph()
+            graph.monster_level = lambda *args, level=level, **kw: level
+            client = self._weak_contact_client(**kwargs)
+            host = self._walk(graph)._transit_loot_host(client)
+            self.assertFalse(asyncio.run(host.loot_nearby(client)), name)
+            self.assertEqual(client.applied, [], name)
+        # Three outclassed together are a pack again.
+        graph = self._graph()
+        graph.monster_level = lambda *args, **kwargs: 10
+        client = self._weak_contact_client()
+        for index, (x, y) in enumerate(((7, 7), (9, 7))):
+            client.state.map.tile(x, y).objects[3] = MapObject(
+                3, 1, 0, 0, name="orc", target_id=101 + index, target_hp=100)
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        # More weak ones three, four and five squares off: three within
+        # four squares are a pack again.
+        client = self._weak_contact_client()
+        for index, (x, y) in enumerate(((11, 8), (12, 8), (13, 8))):
+            client.state.map.tile(x, y).objects[3] = MapObject(
+                3, 1, 0, 0, name="orc", target_id=110 + index, target_hp=100)
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        # A stronger creature farther off is what hits her (the weak one
+        # beside her is not): not harmless.
+        graph = self._graph()
+        graph.monster_level = (
+            lambda name, *args, **kwargs: 55 if "ogre" in name else 10)
+        client = self._weak_contact_client()
+        client.state.map.tile(14, 8).objects[3] = MapObject(
+            3, 1, 0, 0, name="ogre", target_id=120, target_hp=100)
+        client.state.messages.append(
+            (time.time(), 0, "", "ogre misses you."))
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        # ... or one she cannot see at all.
+        client = self._weak_contact_client()
+        client.state.messages.append(
+            (time.time(), 0, "", "ogre hit you for 1 (0) slash damage."))
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        self.assertEqual(client.applied, [])
+        graph.monster_level = lambda *args, **kwargs: 10
+        # The goblin she just killed hit her; a weak rat of another kind
+        # stands beside her and nibbles: harmless, she loots. Both of the
+        # server's kill lines (attack.c) end the goblin's contact.
+        for kill in ("You killed goblin.", "You killed goblin with firebolt."):
+            client = self._weak_contact_client()
+            client.state.messages[:] = [
+                (time.time() - 3, 0, "", "goblin hit you for 1 (0) slash damage."),
+                (time.time() - 2, 0, "", kill),
+                (time.time() - 1, 0, "", "giant rat hit you for 1 (0) bite damage.")]
+            client.state.map.tile(9, 9).objects[3] = MapObject(
+                3, 1, 0, 0, name="giant rat", target_id=100, target_hp=100)
+            host = self._walk(graph)._transit_loot_host(client)
+            self.assertTrue(asyncio.run(host.loot_nearby(client)), kill)
+            self.assertEqual(client.applied, [80], kill)
+        # A part-word name is another kind: an ant is no giant rat.
+        client = self._weak_contact_client()
+        client.state.map.tile(9, 9).objects[3] = MapObject(
+            3, 1, 0, 0, name="giant rat", target_id=100, target_hp=100)
+        client.state.messages.append(
+            (time.time(), 0, "", "ant hit you for 1 (0) bite damage."))
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        # Contact with nothing in view beside her: an unseen attacker.
+        client = self._client()
+        client.state.stats.update(level=60)
+        self._corpse_under(client)
+        client.state.messages.append(
+            (time.time(), 0, "", "orc hit you for 1 (0) slash damage."))
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
+        self.assertEqual(client.applied, [])
+
+    def test_idle_loots_beside_a_creature_that_cannot_hurt_her(self):
+        graph = self._graph()
+        graph.monster_level = lambda *args, **kwargs: 10
+        client = self._weak_contact_client()
+        engine = self._engine(client, graph)
+        self.assertTrue(asyncio.run(engine._protect_idle()))
+        self.assertEqual(client.applied, [80])
 
     def test_corpse_state_carries_from_farm_to_walk(self):
         graph = self._graph()
