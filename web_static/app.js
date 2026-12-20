@@ -118,7 +118,9 @@ function renderHeader() {
   $("#xp-text").textContent = lp.next_experience == null ? `${(+lp.experience || 0).toLocaleString()} XP` : `${lp.progress_percent ?? 0}% · ${(+lp.remaining_experience || 0).toLocaleString()} to go`;
   $("#map-name").textContent = clean(m.name) || "No map";
   $("#map-region").textContent = m.region || "";
-  $("#coords").textContent = m.path ? `${m.path}  (${m.x}, ${m.y})` : "—";
+  // Between left-to-right marks: phones cut the line at its start (CSS
+  // direction: rtl), and the marks keep its slashes and brackets in place.
+  $("#coords").textContent = m.path ? `\u200e${m.path}  (${m.x}, ${m.y})\u200e` : "—";
 }
 // The build never changes while the process runs; it arrives with the slow poll.
 function renderBuild() {
@@ -504,8 +506,9 @@ function fog(sx, sy) {
 function dot(sx, sy, color) { ctx.beginPath(); ctx.arc(sx + HALF_W, sy + HALF_H, 3, 0, 7); ctx.fillStyle = color; ctx.fill(); }
 function applyZoom() {
   const wrap = $("#map-wrap");
-  const fit = Math.max(0.5, Math.min((wrap.clientWidth - 8) / canvas.width, (wrap.clientHeight - 8) / canvas.height));
-  const scale = zoom === 0 ? fit : Math.max(0.5, fit * Math.pow(1.35, zoom));
+  // Fit may go down to a quarter: on a phone the whole map then shows.
+  const fit = Math.max(0.25, Math.min((wrap.clientWidth - 8) / canvas.width, (wrap.clientHeight - 8) / canvas.height));
+  const scale = zoom === 0 ? fit : Math.max(0.25, fit * Math.pow(1.35, zoom));
   canvas.style.width = `${canvas.width * scale}px`;
   canvas.style.height = `${canvas.height * scale}px`;
 }
@@ -535,7 +538,8 @@ canvas.addEventListener("click", e => {
 });
 $$("[data-zoom]").forEach(b => (b.onclick = () => { const d = +b.dataset.zoom; zoom = d === 0 ? 0 : zoom + d; applyZoom(); }));
 $("#show-names").onchange = queueRedraw;
-window.addEventListener("resize", applyZoom);
+// The map refits whenever its room changes: the window, a drawer or the dock.
+new ResizeObserver(() => applyZoom()).observe($("#map-wrap"));
 
 // ---------- underfoot ----------
 function renderGround() {
@@ -625,7 +629,7 @@ function renderChat() {
     box.innerHTML = msgs.map(m => `<div class="msg"><time>${new Date(m.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time><span data-color="${/^[0-9a-f]{6}$/i.test(m.color || "") ? m.color : "e8e4d6"}">${esc(clean(m.text))}</span></div>`).join("");
     applyStyles(box);
     // The first load is history, not unread chat.
-    if (lastMessageTime !== null && !$("#tab-chat").classList.contains("active"))
+    if (lastMessageTime !== null && !tabVisible("chat"))
       unreadChat += msgs.filter(m => m.time > lastMessageTime).length;
     lastMessageTime = newest ? newest.time : lastMessageTime ?? 0;
     lastMessageSig = sig;
@@ -658,6 +662,8 @@ $("#farm-spot").onchange = () => ($("#farm-spot").dataset.chosen = $("#farm-spot
 $("#nav-spot").onchange = () => { const s = (slow.navigation_spots || []).find(x => x.id === $("#nav-spot").value); if (s) { $("#nav-map").value = s.destination; $("#nav-x").value = s.x ?? ""; $("#nav-y").value = s.y ?? ""; } };
 $("#resume").onclick = e => task(e.target, "Autoplay started", { type: "autoplay", until_level: 115 });
 $("#stop").onclick = e => task(e.target, "Stopped — Sera is idle", { type: "stop" });
+// The same Stop above the map, one tap away while the drawer is closed.
+$("#stop-quick").onclick = e => task(e.target, "Stopped — Sera is idle", { type: "stop" });
 $("#run-auto").onclick = e => task(e.target, `Autoplay started (until level ${$("#auto-level").value})`, { type: "autoplay", until_level: +$("#auto-level").value });
 $("#run-all").onclick = e => task(e.target, "Started all formal quests", { type: "quest", name: "all" });
 $("#refresh-quests").onclick = e => action(e.target, "Requested quest journal", { type: "refresh_quests" });
@@ -803,18 +809,153 @@ $("#block-add").onclick = e => {
 };
 
 // ---------- tabs ----------
-$$(".tabs button").forEach(b => (b.onclick = () => {
-  $$(".tabs button").forEach(x => x.classList.toggle("active", x === b));
-  $$(".tab").forEach(x => x.classList.toggle("active", x.id === `tab-${b.dataset.tab}`));
-  if (b.dataset.tab === "chat") { unreadChat = 0; renderChat(); const m = $("#messages"); m.scrollTop = m.scrollHeight; }
-  if (b.dataset.tab === "activity") renderActivity();
-  if (b.dataset.tab === "knowledge") pollKnowledge();
-  if (b.dataset.tab === "equipment") renderEquipment();
-  if (b.dataset.tab === "farming") { pollTerrain(); pollOwnerWatch(); }
-  if (b.dataset.tab === "feedback") pollFeedback();
-  if (b.dataset.tab === "internals") renderInternals();
-  if (b.dataset.tab === "sera") pollSera();
-}));
+// One panel of the right drawer shows at a time. Showing one refreshes it
+// at once instead of waiting for its next poll.
+// On phones the tabs are one scrolling row: bring the chosen one into it.
+// Only the row scrolls (scrollIntoView would also move the page while a
+// drawer slides in).
+function scrollTabIntoRow(name) {
+  const row = $(".tabs"), tab = $(`.tabs button[data-tab="${name}"]`);
+  if (tab && row.scrollWidth > row.clientWidth) row.scrollLeft = tab.offsetLeft - (row.clientWidth - tab.offsetWidth) / 2;
+}
+function showTab(name) {
+  selectTab(name);
+  scrollTabIntoRow(name);
+  if (document.body.classList.contains("right-open")) panelShown(name);
+  else layoutChanged();
+}
+function panelShown(name) {
+  if (name === "chat") { unreadChat = 0; renderChat(); const m = $("#messages"); m.scrollTop = m.scrollHeight; }
+  if (name === "activity") renderActivity();
+  if (name === "knowledge") pollKnowledge();
+  if (name === "equipment") renderEquipment();
+  if (name === "farming") { pollTerrain(); pollOwnerWatch(); }
+  if (name === "feedback") pollFeedback();
+  if (name === "internals") renderInternals();
+  if (name === "sera") pollSera();
+  layoutChanged();
+}
+function activeTab() { const b = $(".tabs button.active"); return b ? b.dataset.tab : "inventory"; }
+// Shown to the owner: its tab is the active one and its drawer is open.
+function tabVisible(name) { return document.body.classList.contains("right-open") && activeTab() === name; }
+$$(".tabs button").forEach(b => (b.onclick = () => { showTab(b.dataset.tab); saveLayout(); }));
+
+// ---------- layout: the map and its drawers ----------
+// Wide screens dock the drawers beside the map and remember which were
+// open; narrower ones overlay one drawer at a time and start with the map
+// alone. The last panel shown is remembered on every screen.
+const LAYOUT_KEY = "observer.layout";
+const TAB_NAMES = $$(".tabs button").map(b => b.dataset.tab);
+const docked = window.matchMedia("(min-width: 1200px)");
+function savedLayout() {
+  try { const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY)); return saved && typeof saved === "object" ? saved : {}; } catch { return {}; }
+}
+function saveLayout() {
+  const body = document.body.classList;
+  const next = { ...savedLayout(), tab: activeTab(), more: moreTab };
+  if (docked.matches) Object.assign(next, { left: body.contains("left-open"), right: body.contains("right-open") });
+  try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(next)); } catch { /* private mode: not kept */ }
+}
+function dockFor(tab) { return $(`.dock [data-dock="${tab}"]`) ? tab : "more"; }
+// More shows the last panel the dock has no button of (Activity at first).
+let moreTab = "activity";
+function selectTab(name) {
+  $$(".tabs button").forEach(x => x.classList.toggle("active", x.dataset.tab === name));
+  $$(".tab").forEach(x => x.classList.toggle("active", x.id === `tab-${name}`));
+  if (dockFor(name) === "more") moreTab = name;
+}
+// The dock button a drawer's showing belongs to.
+function dockButton(side) { return $(`.dock [data-dock="${side === "left" ? "left" : dockFor(activeTab())}"]`); }
+// A drawer about to hide hands keyboard focus back to its dock button, so
+// focus never stays inside something hidden.
+function releaseFocus(side) {
+  const drawer = $(`#drawer-${side}`);
+  if (drawer.contains(document.activeElement)) dockButton(side).focus({ preventScroll: true });
+}
+function setDrawer(side, open) {
+  const body = document.body.classList;
+  if (open && !docked.matches) {
+    const other = side === "left" ? "right" : "left";
+    if (body.contains(`${other}-open`)) { releaseFocus(other); body.toggle(`${other}-open`, false); }
+  }
+  if (!open) releaseFocus(side);
+  body.toggle(`${side}-open`, open);
+  if (open && side === "right") panelShown(activeTab());
+  else layoutChanged();
+  // Over the map, focus moves into the opened drawer: after the class has
+  // made it visible (a hidden element takes no focus).
+  if (open && !docked.matches) requestAnimationFrame(() => $(`#drawer-${side}`).focus({ preventScroll: true }));
+  saveLayout();
+}
+// The dock: Character opens the left drawer, the others a panel of the
+// right one; pressing the button of what already shows closes it.
+$(".dock").addEventListener("click", e => {
+  const b = e.target.closest("[data-dock]");
+  if (!b) return;
+  const which = b.dataset.dock, body = document.body.classList, open = body.contains("right-open");
+  if (which === "left") { setDrawer("left", !body.contains("left-open")); return; }
+  const tab = which === "more" ? moreTab : which;
+  if (open && dockFor(activeTab()) === which) { setDrawer("right", false); return; }
+  if (open) { showTab(tab); saveLayout(); return; }
+  selectTab(tab);
+  setDrawer("right", true);
+  scrollTabIntoRow(tab);
+});
+$$("[data-close]").forEach(b => (b.onclick = () => setDrawer(b.dataset.close, false)));
+$("#scrim").addEventListener("click", () => { setDrawer("left", false); setDrawer("right", false); });
+document.addEventListener("keydown", e => {
+  if (e.key !== "Escape" || docked.matches) return;
+  const body = document.body.classList;
+  if (body.contains("left-open") || body.contains("right-open")) { setDrawer("left", false); setDrawer("right", false); }
+});
+// The dock mirrors the chat and proposal badges of the tabs.
+function mirrorBadges() {
+  $$("[data-badge-of]").forEach(b => { b.textContent = $(`#${b.dataset.badgeOf}`).textContent; });
+}
+const badgeWatch = new MutationObserver(mirrorBadges);
+["#chat-badge", "#sera-badge"].forEach(s => badgeWatch.observe($(s), { childList: true, characterData: true, subtree: true }));
+// The dock's pressed buttons and the drawers' hidden state follow what shows.
+function layoutChanged() {
+  const body = document.body.classList, tab = activeTab(), left = body.contains("left-open"), right = body.contains("right-open");
+  $$("[data-dock]").forEach(b => {
+    const which = b.dataset.dock;
+    const on = which === "left" ? left : right && dockFor(tab) === which;
+    b.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  $("#drawer-left").setAttribute("aria-hidden", left ? "false" : "true");
+  $("#drawer-right").setAttribute("aria-hidden", right ? "false" : "true");
+}
+// Unless the owner chose otherwise, the right drawer starts open beside the
+// map, and the left one too only where both leave the map most of the room.
+const roomy = window.matchMedia("(min-width: 1600px)");
+function restoreDrawers() {
+  const saved = savedLayout(), body = document.body.classList;
+  const left = docked.matches && (saved.left ?? roomy.matches), right = docked.matches && saved.right !== false;
+  if (!left) releaseFocus("left");
+  if (!right) releaseFocus("right");
+  body.toggle("left-open", left);
+  body.toggle("right-open", right);
+  layoutChanged();
+}
+// Into the overlay: the map alone. Back to wide: the remembered drawers,
+// whose panel refreshes (and an open Chat panel is read).
+function crossedWidth() {
+  restoreDrawers();
+  if (document.body.classList.contains("right-open")) panelShown(activeTab());
+}
+if (docked.addEventListener) docked.addEventListener("change", crossedWidth);
+else docked.addListener(crossedWidth); // Safari before 14
+(function initLayout() {
+  const saved = savedLayout();
+  if (TAB_NAMES.includes(saved.more) && dockFor(saved.more) === "more") moreTab = saved.more;
+  // Classes only: the panels poll on their own once the script has loaded.
+  if (TAB_NAMES.includes(saved.tab)) selectTab(saved.tab);
+  restoreDrawers();
+  mirrorBadges();
+})();
+// On phones the drawers and the toast end at the dock bar, whose height
+// this measures (on the root, so the toast outside the layout sees it).
+new ResizeObserver(() => document.documentElement.style.setProperty("--dock-h", `${$(".dock").offsetHeight}px`)).observe($(".dock"));
 
 // ---------- knowledge (read-only) ----------
 // Her observation ledger: what she read or was told and where it came from.
@@ -1574,7 +1715,7 @@ $("#sera-new").onclick = () => post("/api/sera/session", {})
 // Faster while a turn runs, so its stages and answer stream in.
 (function seraTick() {
   setTimeout(async () => {
-    if ($("#tab-sera").classList.contains("active")) await pollSera();
+    if (tabVisible("sera")) await pollSera();
     seraTick();
   }, sera.running ? 700 : 2000);
 })();
@@ -1585,9 +1726,10 @@ async function pollLive() {
   if (liveBusy) return;
   liveBusy = true;
   try {
-    const r = await fetch(`/api/state?include=${LIVE_KEYS}`, { cache: "no-store" });
+    const r = await fetch(`/api/state?include=${LIVE_KEYS},map_revision`, { cache: "no-store" });
     if (!r.ok) throw Error(`${r.status} ${r.statusText}`);
     live = await r.json();
+    if (Number.isInteger(live.map_revision)) pulseRevision = live.map_revision;
     renderHeader(); renderAlerts(); renderVitals(); renderTask(); renderCharacter(); drawMap(); renderGround(); renderInventory(); renderChat(); renderSlowLists();
   } catch (e) {
     $("#connection").textContent = `Dashboard offline (${e.message})`;
@@ -1599,14 +1741,35 @@ async function pollSlow() {
   slowBusy = true;
   try {
     const r = await fetch(`/api/state?include=${SLOW_KEYS}`, { cache: "no-store" });
-    if (r.ok) { slow = await r.json(); renderBuild(); renderFarming(); renderCombatBuild(); renderDeaths(); renderKeyHunts(); renderTrends(); renderSlowLists(); renderEquipment(); renderUnlocks(); renderVoyages(); renderBlocks(); renderLearned(); renderShadow(); if ($("#tab-internals").classList.contains("active")) renderInternals(); if ($("#tab-activity").classList.contains("active")) renderActivity(); }
-    if ($("#tab-knowledge").classList.contains("active")) pollKnowledge();
-    if ($("#tab-farming").classList.contains("active")) { pollTerrain(); pollOwnerWatch(); }
-    if ($("#tab-feedback").classList.contains("active")) pollFeedback();
+    if (r.ok) { slow = await r.json(); renderBuild(); renderFarming(); renderCombatBuild(); renderDeaths(); renderKeyHunts(); renderTrends(); renderSlowLists(); renderEquipment(); renderUnlocks(); renderVoyages(); renderBlocks(); renderLearned(); renderShadow(); if (tabVisible("internals")) renderInternals(); if (tabVisible("activity")) renderActivity(); }
+    if (tabVisible("knowledge")) pollKnowledge();
+    if (tabVisible("farming")) { pollTerrain(); pollOwnerWatch(); }
+    if (tabVisible("feedback")) pollFeedback();
     // The proposal badge shows on every tab.
-    if (!$("#tab-sera").classList.contains("active")) pollSera();
+    if (!tabVisible("sera")) pollSera();
   } finally { slowBusy = false; }
 }
+// The live pulse (GET /api/live): her position, vitals, action and task
+// four times a second, with the map's tiles only when they changed. The
+// full live slice above stays at once a second: it is the costly one.
+const PULSE_MS = 250;
+let pulseRevision = null;
+async function pollPulse() {
+  if (document.hidden || liveBusy || !live.phase) return;
+  const r = await fetch(`/api/live${pulseRevision === null ? "" : `?map_revision=${pulseRevision}`}`, { cache: "no-store" });
+  if (!r.ok) return;
+  const pulse = await r.json();
+  // Never an older map than the page has: the 1 s poll may have
+  // brought a newer one while this pulse was on its way.
+  if (pulse.map && pulseRevision !== null && pulse.map_revision <= pulseRevision) delete pulse.map;
+  if (pulse.map) pulseRevision = pulse.map_revision;
+  delete pulse.map_revision;
+  Object.assign(live, pulse);
+  renderHeader(); renderVitals(); renderTask(); if (pulse.map) drawMap();
+}
+(function pulseTick() {
+  setTimeout(() => pollPulse().catch(() => {}).finally(pulseTick), PULSE_MS);
+})();
 pollLive(); pollSlow();
 setInterval(pollLive, 1000);
 setInterval(pollSlow, 5000);

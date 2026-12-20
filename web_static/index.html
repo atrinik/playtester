@@ -2,9 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#121618">
   <title>Atrinik Observer</title>
-  <link rel="stylesheet" href="/style.css?v=24">
+  <link rel="stylesheet" href="/style.css?v=25">
 </head>
 <body>
   <header class="topbar">
@@ -15,50 +16,60 @@
       <div class="xp" title="Experience to next level"><i id="xp-bar"></i><span id="xp-text">—</span></div>
     </div>
     <div class="where"><span id="map-name">No map</span><small id="map-region"></small></div>
-    <div id="alerts" class="alerts" role="status" aria-live="polite"></div>
     <div class="status"><i id="connection-dot"></i><span id="connection">Connecting…</span></div>
+    <div id="alerts" class="alerts" role="status" aria-live="polite"></div>
   </header>
 
+  <!-- The map is the page; every other panel is a drawer the dock opens.
+       Wide screens keep the drawers beside the map; narrower ones slide them
+       over it, one at a time (phones: up from the bottom). -->
   <main class="layout">
-    <!-- Left: vitals and automation -->
-    <aside class="column left">
-      <section class="card vitals">
-        <div id="vitals"></div>
-        <div id="target" class="target muted">No target</div>
-      </section>
+    <aside id="drawer-left" class="drawer left" tabindex="-1" aria-label="Character and autoplay">
+      <div class="drawer-head">
+        <h2>Character and autoplay</h2>
+        <button type="button" class="drawer-close" data-close="left" aria-label="Close character and autoplay" title="Close">×</button>
+      </div>
+      <div class="drawer-body scroll">
+        <section class="card automation">
+          <h2>Autoplay</h2>
+          <div id="task" class="task">Idle</div>
+          <div class="buttons">
+            <button id="resume" class="primary" title="Start the full campaign from the current character state">Start autoplay</button>
+            <button id="stop" class="danger" title="Stop the current task and cancel queued movement">Stop</button>
+          </div>
+          <details id="trace-box"><summary>Task details</summary><div id="trace" class="trace"></div></details>
+        </section>
 
-      <section class="card automation">
-        <h2>Autoplay</h2>
-        <div id="task" class="task">Idle</div>
-        <div id="action-now" class="action-now muted"></div>
-        <div class="buttons">
-          <button id="resume" class="primary" title="Start the full campaign from the current character state">Start autoplay</button>
-          <button id="stop" class="danger" title="Stop the current task and cancel queued movement">Stop</button>
-        </div>
-        <details id="trace-box"><summary>Task details</summary><div id="trace" class="trace"></div></details>
-      </section>
-
-      <section class="card stats-card scroll">
-        <h2>Character</h2>
-        <div id="stats" class="stat-grid"></div>
-        <h3>Skills</h3>
-        <div id="skills" class="skills"></div>
-        <h3>Protections</h3>
-        <div id="protections" class="protections"></div>
-        <p id="wealth" class="muted small"></p>
-        <p id="depletion" class="muted small"></p>
-      </section>
+        <section class="card stats-card">
+          <h2>Character</h2>
+          <div id="stats" class="stat-grid"></div>
+          <h3>Skills</h3>
+          <div id="skills" class="skills"></div>
+          <h3>Protections</h3>
+          <div id="protections" class="protections"></div>
+          <p id="wealth" class="muted small"></p>
+          <p id="depletion" class="muted small"></p>
+        </section>
+      </div>
     </aside>
 
-    <!-- Center: map -->
-    <section class="column center card map-card">
+    <!-- The map: vitals above it, the toolbar and what lies underfoot. -->
+    <section class="stage card map-card" aria-label="Map">
+      <div class="hud">
+        <div id="vitals" class="hud-vitals"></div>
+        <div class="hud-line">
+          <div id="target" class="target muted">No target</div>
+          <div id="action-now" class="action-now muted"></div>
+          <button id="stop-quick" type="button" class="danger small" title="Stop the current task and cancel queued movement">Stop</button>
+        </div>
+      </div>
       <div class="map-toolbar">
         <span id="coords" class="mono">—</span>
         <span class="legend"><i class="dot you"></i>Sera <i class="dot foe"></i>Hostile <i class="dot pal"></i>Friendly <i class="dot tgt"></i>Target</span>
         <span class="zoom">
-          <button data-zoom="-1" title="Zoom out">−</button>
+          <button data-zoom="-1" title="Zoom out" aria-label="Zoom out">−</button>
           <button data-zoom="0" title="Fit">Fit</button>
-          <button data-zoom="1" title="Zoom in">+</button>
+          <button data-zoom="1" title="Zoom in" aria-label="Zoom in">+</button>
           <label><input type="checkbox" id="show-names" checked> Names</label>
         </span>
       </div>
@@ -71,21 +82,23 @@
       </div>
     </section>
 
-    <!-- Right: tabs -->
-    <section class="column right card tabs-card">
-      <nav class="tabs">
-        <button data-tab="inventory" class="active">Inventory</button>
-        <button data-tab="sera">Sera <span id="sera-badge" class="badge"></span></button>
-        <button data-tab="activity">Activity</button>
-        <button data-tab="chat">Chat <span id="chat-badge" class="badge"></span></button>
-        <button data-tab="quests">Quests</button>
-        <button data-tab="farming">Farming</button>
-        <button data-tab="knowledge">Knowledge</button>
-        <button data-tab="equipment">Equipment</button>
-        <button data-tab="feedback">Feedback</button>
-        <button data-tab="internals">Internals</button>
-        <button data-tab="tasks">Tasks</button>
-      </nav>
+    <aside id="drawer-right" class="drawer right tabs-card" tabindex="-1" aria-label="Panels">
+      <div class="drawer-head">
+        <nav class="tabs">
+          <button data-tab="sera">Sera <span id="sera-badge" class="badge"></span></button>
+          <button data-tab="inventory" class="active">Inventory</button>
+          <button data-tab="equipment">Equipment</button>
+          <button data-tab="chat">Chat <span id="chat-badge" class="badge"></span></button>
+          <button data-tab="activity">Activity</button>
+          <button data-tab="quests">Quests</button>
+          <button data-tab="farming">Farming</button>
+          <button data-tab="knowledge">Knowledge</button>
+          <button data-tab="tasks">Tasks</button>
+          <button data-tab="feedback">Feedback</button>
+          <button data-tab="internals">Internals</button>
+        </nav>
+        <button type="button" class="drawer-close" data-close="right" aria-label="Close panels" title="Close">×</button>
+      </div>
 
       <div id="tab-inventory" class="tab active">
         <div class="tab-tools">
@@ -252,9 +265,21 @@
           <button id="sell-junk">Sell on this shop floor</button>
         </section>
       </div>
-    </section>
+    </aside>
+
+    <div id="scrim" class="scrim"></div>
+
+    <nav class="dock" aria-label="Open a panel">
+      <button type="button" data-dock="left" title="Character and autoplay"><i aria-hidden="true">♟</i><span>Character</span></button>
+      <button type="button" data-dock="sera" title="Chat with Sera"><i aria-hidden="true">✦</i><span>Sera</span><b class="badge" data-badge-of="sera-badge"></b></button>
+      <button type="button" data-dock="inventory" title="Inventory"><i aria-hidden="true">▦</i><span>Bag</span></button>
+      <button type="button" data-dock="equipment" title="Equipment"><i aria-hidden="true">⛨</i><span>Gear</span></button>
+      <button type="button" data-dock="chat" title="Game chat and dialogue"><i aria-hidden="true">✉</i><span>Chat</span><b class="badge" data-badge-of="chat-badge"></b></button>
+      <button type="button" data-dock="internals" title="Internals"><i aria-hidden="true">⚙</i><span>Internals</span></button>
+      <button type="button" data-dock="more" title="All panels"><i aria-hidden="true">⋯</i><span>More</span></button>
+    </nav>
   </main>
   <div id="toast" role="status"></div>
-  <script src="/app.js?v=54"></script>
+  <script src="/app.js?v=57"></script>
 </body>
 </html>

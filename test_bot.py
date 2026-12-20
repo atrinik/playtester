@@ -37307,8 +37307,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=54", page)
-        self.assertIn(b"/style.css?v=24", page)
+        self.assertIn(b"/app.js?v=57", page)
+        self.assertIn(b"/style.css?v=25", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -40633,6 +40633,83 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(source.startswith("/"), source)
         self.assertNotRegex(script, r"\beval\(|new Function\(")
 
+    def test_the_map_is_the_page_and_the_panels_are_drawers(self):
+        import re
+        from .web_server import STATIC
+        html = (STATIC / "index.html").read_text()
+        script = (STATIC / "app.js").read_text()
+        css = (STATIC / "style.css").read_text()
+        # The map is the main view; character and autoplay sit in the left
+        # drawer, every other panel in the right one, and none was lost.
+        stage = html[html.index('<section class="stage'):html.index('<aside id="drawer-right"')]
+        for element in ('id="map"', 'id="map-wrap"', 'id="vitals"', 'id="target"',
+                        'id="action-now"', 'id="coords"', 'id="ground"', "data-zoom"):
+            self.assertIn(element, stage)
+        left = html[html.index('<aside id="drawer-left"'):html.index('<section class="stage')]
+        for element in ('id="task"', 'id="resume"', 'id="stop"', 'id="trace"', 'id="stats"',
+                        'id="skills"', 'id="protections"', 'id="wealth"', 'id="depletion"'):
+            self.assertIn(element, left)
+        right = html[html.index('<aside id="drawer-right"'):html.index('<nav class="dock"')]
+        tabs = re.findall(r'data-tab="([a-z]+)"', right)
+        self.assertEqual(sorted(tabs), sorted(["sera", "inventory", "equipment", "chat", "activity",
+                                               "quests", "farming", "knowledge", "tasks",
+                                               "feedback", "internals"]))
+        for tab in tabs:
+            self.assertIn(f'id="tab-{tab}"', right)
+        # The dock opens the left drawer, panels of the right one or all of
+        # them, and mirrors the two badges.
+        dock = html[html.index('<nav class="dock"'):html.index("</nav>", html.index('<nav class="dock"'))]
+        targets = re.findall(r'data-dock="([a-z]+)"', dock)
+        self.assertEqual(targets, ["left", "sera", "inventory", "equipment", "chat", "internals", "more"])
+        for target in targets[1:-1]:
+            self.assertIn(target, tabs)
+        self.assertEqual(re.findall(r'data-badge-of="([a-z-]+)"', dock), ["sera-badge", "chat-badge"])
+        self.assertEqual(len(re.findall(r'\sid="([^"]+)"', html)), len(set(re.findall(r'\sid="([^"]+)"', html))))
+        # Wide screens dock the drawers and remember them; narrower ones
+        # overlay one at a time, closed by the scrim or Escape.
+        layout = script[script.index("// ---------- layout"):script.index("// ---------- knowledge")]
+        self.assertIn('window.matchMedia("(min-width: 1200px)")', layout)
+        self.assertIn("if (open && !docked.matches) {", layout)
+        self.assertIn('$("#scrim").addEventListener("click"', layout)
+        # Focus moves into an opened overlay drawer once it is visible, and
+        # back to the dock before a drawer hides.
+        self.assertIn("requestAnimationFrame(() => $(`#drawer-${side}`).focus(", layout)
+        self.assertIn("if (!open) releaseFocus(side);", layout)
+        # A stored panel name is used only if it names a panel; More shows
+        # the last panel the dock has no button of.
+        self.assertIn("if (TAB_NAMES.includes(saved.tab)) selectTab(saved.tab);", layout)
+        self.assertIn('const tab = which === "more" ? moreTab : which;', layout)
+        # Widening reopens the remembered drawers and refreshes their panel.
+        self.assertIn("if (document.body.classList.contains(\"right-open\")) panelShown(activeTab());", layout)
+        # The drawers and the toast both see the measured dock height.
+        self.assertIn('document.documentElement.style.setProperty("--dock-h"', layout)
+        # Stop stays one tap away above the map; nothing starts open before
+        # the script has chosen.
+        self.assertIn('id="stop-quick"', stage)
+        self.assertIn('$("#stop-quick").onclick', script)
+        self.assertIn("<body>", html)
+        self.assertIn('e.key !== "Escape"', layout)
+        self.assertIn("try { localStorage.setItem(LAYOUT_KEY", layout)
+        self.assertIn("new MutationObserver(mirrorBadges)", layout)
+        # Opening a drawer refreshes its panel; chat counts as unread
+        # unless its panel is the one showing.
+        self.assertIn('if (open && side === "right") panelShown(activeTab());', layout)
+        self.assertIn('if (lastMessageTime !== null && !tabVisible("chat"))', script)
+        # Only a panel that shows polls: a hidden one waits for the refresh
+        # opening it brings, and a hidden Sera panel is polled with the slow
+        # list only, for its proposal badge.
+        self.assertNotRegex(script, r'\$\("#tab-[a-z]+"\)\.classList\.contains\("active"\)')
+        self.assertIn('if (tabVisible("knowledge")) pollKnowledge();', script)
+        self.assertIn('if (tabVisible("sera")) await pollSera();', script)
+        self.assertIn('if (!tabVisible("sera")) pollSera();', script)
+        # The map refits whenever its room changes, not only on a resize.
+        self.assertIn('new ResizeObserver(() => applyZoom()).observe($("#map-wrap"));', script)
+        self.assertNotIn('window.addEventListener("resize", applyZoom)', script)
+        # Breakpoints, and a closed drawer never widens the page.
+        self.assertIn("@media (max-width: 1199px)", css)
+        self.assertIn("@media (max-width: 699px)", css)
+        self.assertIn("overflow: clip;", css[css.index(".layout {"):])
+
     async def test_the_knowledge_route_reads_her_ledger(self):
         with tempfile.TemporaryDirectory() as directory:
             self.client.config.character = "Sera"
@@ -42173,7 +42250,7 @@ class TerrainRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("innerHTML", panel)
         for element in ("terrain-summary", "terrain-rates", "terrain-fights"):
             self.assertIn(f'id="{element}"', html)
-        self.assertIn('if (b.dataset.tab === "farming") { pollTerrain(); pollOwnerWatch(); }', script)
+        self.assertIn('if (name === "farming") { pollTerrain(); pollOwnerWatch(); }', script)
 
 
 class OwnerWatchParserTests(unittest.TestCase):
@@ -62234,6 +62311,10 @@ from .test_embeddings import (ChatOffParityTests, ChatRecallTests,  # noqa: E402
                               DashboardTests, EmbeddingUnitTests, FeedbackDedupeTests,
                               FeedbackOffParityTests, KnowledgeSearchTests, LoopTests,
                               SituationTests)
+
+from .test_movement import (DoorStepTests, LivePulseTests,  # noqa: E402,F401
+                            WalkAheadTests, WalkQueueClientTests,
+                            WalkSimulationTests)
 
 
 if __name__ == "__main__":
