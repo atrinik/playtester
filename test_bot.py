@@ -17506,6 +17506,72 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(task.status, TaskStatus.FAILED)
         self.assertEqual(task._exclusion_wait_until, 0.0)
 
+    def test_the_exclusion_wait_is_judged_on_the_planner_worker(self):
+        # Live on v1.182.0 (2026-12-18 to 2026-12-20): 25 event-loop
+        # stalls "grid_search < local_path < _transition", whole-world
+        # searches on the loop. A failed replan asked graph_route_open up to
+        # once per exclusion there (_wait_for_exclusions); a plan that
+        # failed on the worker now answers that there.
+        from . import navigation as nav
+
+        client = type("Client", (), {})()
+        client.state = GameState(phase="playing", player_tag=7)
+        client.state.map = MapState(path="/start", world_x=1, world_y=0)
+        task = NavigateTask(blocks_graph(detour=False), "/goal")
+        task.status = TaskStatus.RUNNING
+        stairs = MapEdge("/start", "/blocked", 9, 0, 0, 0)
+        task._exclude_edge(stairs)
+        expiry = task._edge_exclusions[("/start", "/blocked", 9, 0)]
+        with patch.object(nav.planner, "worker_generation", return_value=1):
+            route, error, state = nav._plan_on_copy(task._planning_copy(), client)
+        self.assertIsNone(route)
+        self.assertIsInstance(error, ValueError)
+        task._adopt(client, state)
+        self.assertEqual(task._exclusion_verdict,
+                         (frozenset({("/start", "/blocked", 9, 0)}), expiry))
+        # The loop only reads the answer: no search there.
+        with patch.object(task, "graph_route_open",
+                          side_effect=AssertionError("searched on the loop")):
+            self.assertTrue(task._wait_for_exclusions(client, error))
+        self.assertEqual(task._exclusion_wait_until, expiry)
+        self.assertIsNone(task._exclusion_verdict)
+
+        # An exclusion added since the worker answered: the loop judges it
+        # again, as before.
+        later = NavigateTask(blocks_graph(detour=False), "/goal")
+        later.status = TaskStatus.RUNNING
+        later._exclude_edge(stairs)
+        with patch.object(nav.planner, "worker_generation", return_value=1):
+            _, error, state = nav._plan_on_copy(later._planning_copy(), client)
+        later._adopt(client, state)
+        later._exclude_edge(MapEdge("/start", "/home", 5, 0, 0, 0))
+        searched = []
+        original = later.graph_route_open
+
+        def counted(*args, **kwargs):
+            searched.append(args)
+            return original(*args, **kwargs)
+
+        with patch.object(later, "graph_route_open", side_effect=counted):
+            self.assertTrue(later._wait_for_exclusions(client, error))
+        self.assertTrue(searched)
+
+        # A plan the exclusions did not close answers None there, and the
+        # trip fails as before.
+        open_route = NavigateTask(blocks_graph(), "/goal")
+        open_route.status = TaskStatus.RUNNING
+        open_route._exclude_edge(MapEdge("/start", "/home", 5, 0, 0, 0))
+        open_route._exclusion_verdict = (
+            frozenset(open_route._edge_exclusions), None)
+        with patch.object(open_route, "graph_route_open",
+                          side_effect=AssertionError("searched on the loop")):
+            self.assertFalse(open_route._wait_for_exclusions(
+                client, ValueError("no route")))
+        # Off the worker, the plan leaves no answer: the loop judges.
+        with patch.object(nav.planner, "worker_generation", return_value=None):
+            _, _, state = nav._plan_on_copy(task._planning_copy(), client)
+        self.assertIsNone(state["_exclusion_verdict"])
+
     def test_a_failed_dip_walks_out_of_the_outpost_before_failing(self):
         graph = built_graph()
         outpost = "/shattered_islands/strakewood_island/old_outpost/"

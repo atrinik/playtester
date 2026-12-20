@@ -3165,24 +3165,28 @@ class NavigateTask(BotTask):
         reopens it (her defence holds meanwhile), then replanned. Only once a
         trip: an edge that fails again after it (an NPC that never answers,
         a click that never finds a path) fails the trip as before. Any other
-        failure fails as before."""
+        failure fails as before.
+
+        Whether only exclusions close it takes whole-world searches
+        (graph_route_open), up to one per exclusion. A plan that failed on
+        the planner worker answered that there (_plan_on_copy,
+        _exclusion_verdict), and that answer is used while no exclusion was
+        added since; only a plan made on the loop (an urgent trip while the
+        worker is busy) searches here, as it planned here."""
         excluded = self._excluded_edges
-        if (self._exclusion_waited or not excluded or
-                self.graph_route_open(client, excluded) or
-                not self.graph_route_open(client, set())):
+        verdict, self._exclusion_verdict = self._exclusion_verdict, None
+        if self._exclusion_waited or not excluded:
+            return False
+        if verdict is not None and excluded <= verdict[0]:
+            # Some may have expired since: a wait already over replans at
+            # the next tick.
+            until = verdict[1]
+        else:
+            until = self._exclusion_reopening(client)
+        if until is None:
             return False
         self._exclusion_waited = True
         now = time.monotonic()
-        # The first expiry that reopens the route, not merely the soonest:
-        # an unrelated short exclusion (a seam elsewhere) must not spend the
-        # trip's one wait.
-        exclusions = dict(self._edge_exclusions)
-        until = max(exclusions.values())
-        for expiry in sorted(set(exclusions.values())):
-            if self.graph_route_open(client, {
-                    key for key, ends in exclusions.items() if ends > expiry}):
-                until = expiry
-                break
         self.route = []
         self._issued_goal = self._issued_click = None
         self._last_progress = now
@@ -3192,6 +3196,23 @@ class NavigateTask(BotTask):
                      f"close every route; replanning in {until - now:.0f}s "
                      f"({error})")
         return True
+
+    def _exclusion_reopening(self, client: AtrinikClient) -> float | None:
+        """When only live exclusions close the route (_wait_for_exclusions):
+        the first expiry that reopens it; None when the route is open with
+        them, or closed without them too. The first expiry that reopens it,
+        not merely the soonest: an unrelated short exclusion (a seam
+        elsewhere) must not spend the trip's one wait."""
+        excluded = self._excluded_edges
+        if (not excluded or self.graph_route_open(client, excluded) or
+                not self.graph_route_open(client, set())):
+            return None
+        exclusions = dict(self._edge_exclusions)
+        for expiry in sorted(set(exclusions.values())):
+            if self.graph_route_open(client, {
+                    key for key, ends in exclusions.items() if ends > expiry}):
+                return expiry
+        return max(exclusions.values())
 
     @property
     def graph(self) -> WorldGraph:
@@ -3233,6 +3254,10 @@ class NavigateTask(BotTask):
         # first expiry that reopens it (_wait_for_exclusions); 0.0 when none.
         self._exclusion_wait_until = 0.0
         self._exclusion_waited = False
+        # A failed plan's answer from the planner worker (_plan_on_copy):
+        # the live exclusions it saw, and _exclusion_reopening's answer for
+        # them; None when it gave none.
+        self._exclusion_verdict: tuple[frozenset, float | None] | None = None
         self._runtime_blocked: set[tuple[int, int]] = set()
         # Maps whose aggressive spawns the walk pays to skirt on an optional
         # trip (_spawn_costs): a farm trip's destination and the maps tiled
@@ -3346,7 +3371,7 @@ class NavigateTask(BotTask):
     PLAN_STATE = ("_walls", "_offer", "_crossed", "_bounded", "care",
                   "learned_plan", "_route_threat_maps", "_threat_fallback",
                   "hazard_fallback_taken", "_tiers_failed_at",
-                  "_deferred", "_variety_done")
+                  "_deferred", "_variety_done", "_exclusion_verdict")
     # A prepared plan (prepare) serves the trip's start this long, while
     # she still stands where it was made.
     PREPARED_SECONDS = 60.0
@@ -12510,6 +12535,18 @@ def _plan_on_copy(twin: "NavigateTask", proxy: Any, *, vary: bool = False) -> tu
         route, error = None, exc
     finally:
         twin._keep_search, twin._route_search = False, None
+    twin._exclusion_verdict = None
+    if (error is not None and planner.worker_generation() is not None and
+            not twin._exclusion_waited and twin._excluded_edges):
+        # Whether only exclusions closed it is asked of every failed
+        # replan (_wait_for_exclusions): whole-world searches, answered
+        # here off the loop (live, 25 event-loop stalls in three days,
+        # "grid_search < local_path < _transition").
+        try:
+            twin._exclusion_verdict = (frozenset(twin._edge_exclusions),
+                                       twin._exclusion_reopening(proxy))
+        except ValueError:
+            twin._exclusion_verdict = None
     return route, error, {name: getattr(twin, name)
                           for name in NavigateTask.PLAN_STATE}
 
