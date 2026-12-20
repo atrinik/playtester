@@ -221,6 +221,36 @@ class WalkAheadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.walk_queue, [])
         self.assertEqual(task._issued_click, ("/sim", 4, 2))
 
+    async def test_a_walk_dropped_while_she_sends_it_is_planned_again(self):
+        # A late map update off her new walk arrives while it is sent: the
+        # drop must reach the next tick, or she waits on a step that never
+        # comes and learns a free square as blocked.
+        client = WireClient(self.directory)
+        task = NavigateTask(_corridor(), "/elsewhere")
+        original, moves = client.send, []
+
+        async def send(packet):
+            await original(packet)
+            if packet.packet_type == c.S_MOVE:
+                moves.append(packet)
+                if len(moves) == 2:
+                    await client.land(1, 3)
+
+        client.send = send
+        self.assertTrue(await task._click_path(client, 20, 2))
+        self.assertTrue(client.walk_dropped)
+        self.assertEqual(client.walk_queue, [])
+        task._record_progress(client)
+        task._last_action = 0.0
+        client.sent.clear()
+        self.assertTrue(await task._click_path(client, 20, 2))
+        # Planned again from (1,3), where she stands: a fresh step.
+        self.assertFalse(client.walk_dropped)
+        self.assertEqual(client.kinds()[:1], [c.S_MOVE])
+        x, y = task._issued_click[1:]
+        self.assertEqual((x - 1, abs(y - 3) <= 1), (1, True))
+        self.assertEqual(task._runtime_blocked, set())
+
     async def test_she_tops_up_her_walk_while_she_walks_it(self):
         client = WireClient(self.directory)
         task = NavigateTask(_corridor(), "/elsewhere")
