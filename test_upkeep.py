@@ -261,6 +261,22 @@ class TooPowerfulIdentifyTests(unittest.TestCase):
         self.assertEqual(task.status, TaskStatus.FAILED)
         self.assertEqual(task.too_powerful, [])
 
+    def test_one_named_and_one_not_still_fails(self):
+        client = _Client()
+        client.state.place_item(Item(22, item_type=c.TYPE_WAND, quality=255,
+                                     name="wand"), 7)
+        client.state.place_item(Item(23, item_type=c.TYPE_POTION, quality=255,
+                                     name="potion"), 7)
+        task = MassIdentifyTask("Kulgar", 1_450, smith_level=25)
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=100.0):
+            asyncio.run(task.tick(client))
+        self.served(client, task, ["The wand is too powerful for this identify"])
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        with patch("atrinik_bot.tasks.time.monotonic", return_value=172.0):
+            asyncio.run(task.tick(client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertEqual(task.too_powerful, [])
+
     def test_an_update_on_its_way_is_waited_for(self):
         client = _Client()
         client.state.place_item(Item(22, item_type=c.TYPE_WAND, quality=255,

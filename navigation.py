@@ -17812,8 +17812,9 @@ class FarmCircuitTask(BotTask):
     def _cure_identify_due(self, client: AtrinikClient) -> bool:
         """Short of the cure, with an identify-all batch carried and affordable.
 
-        The batch minimum is the routine one: identify-all costs 1,450, so a
-        stray unknown drop never buys it; only the carrying condition goes.
+        The batch minimum is the routine one: identify-all costs the chosen
+        smith's fee (identify_smith, 1,450 at Kulgar), so a stray unknown
+        drop never buys it; only the carrying condition goes.
         """
         return (self._cure_shortfall(client) and
                 len(self._unidentified_items(client)) >=
