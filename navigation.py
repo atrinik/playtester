@@ -5212,6 +5212,10 @@ class NavigateTask(BotTask):
             # A walk still queued (the stall handling gave up on it): never
             # send a new one behind it.
             await client.clear_actions()
+        if queue is not None:
+            # A drop signalled before this send is history; one during it
+            # (AtrinikClient.walk stops there) stays for the next tick.
+            client.walk_dropped = False
         steps = [(direction, (m.path, *next_point))]
         node = self.graph.nodes.get(m.path)
         depth = (1 if queue is None or self._walk_single
@@ -5226,10 +5230,6 @@ class NavigateTask(BotTask):
         else:
             await client.walk(steps)
             self._walk_dir = direction
-        if queue is not None:
-            # Her own step now in flight: a drop signalled before it is
-            # history.
-            client.walk_dropped = False
         self._issued_goal = goal
         self._issued_click = (m.path, *next_point)
         self._last_action = now
@@ -5350,14 +5350,14 @@ class NavigateTask(BotTask):
         other, and a straight run keeps every later step on its path
         (_walk_steps): she walks on one square behind the queue, and where
         the run ends the client still waits for a step that will never
-        come. Her walk is queued, she has not moved for a step's time
-        (_door_retry_seconds) and nothing was sent since: drop it, learn
-        nothing, and send the next step alone (_walk_single), so a square
-        that keeps refusing her is learned by the usual stall."""
+        come. Her walk is queued, she has not moved for _walk_lost_seconds
+        and nothing was sent since: drop it, learn nothing, and send the
+        next step alone (_walk_single), so a square that keeps refusing her
+        is learned by the usual stall."""
         queue = getattr(client, "walk_queue", None)
         if (not queue or
                 now - max(self._last_action, self._last_progress) <
-                self._door_retry_seconds(client)):
+                self._walk_lost_seconds(client)):
             return False
         self._record(client, "navigation-walk-lost",
                      f"{len(queue)} queued step(s) never came; "
@@ -5368,6 +5368,18 @@ class NavigateTask(BotTask):
         self._walk_single = True
         self._last_action = now
         return True
+
+    def _walk_lost_seconds(self, client: AtrinikClient) -> float:
+        """How long a queued walk may show no step before it counts as
+        lost (_walk_lost): a step's time (_door_retry_seconds) and twice
+        her round trip more, so map updates that come late are not taken
+        for a lost step and her next step is not planned from a square she
+        already left. Always short of the stall time."""
+        latency = getattr(client, "keepalive_latency", None)
+        latency = latency if isinstance(latency, (int, float)) else 0.1
+        return min(self._door_retry_seconds(client) +
+                   max(2 * min(max(latency, 0.0), 1.0), 0.25),
+                   self._stall_seconds(client) - 2 * SERVER_TICK_SECONDS)
 
     async def _rebump_door(self, client: AtrinikClient, now: float) -> bool:
         """Step again into the closed door her last step only opened.

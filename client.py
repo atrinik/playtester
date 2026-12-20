@@ -4563,11 +4563,15 @@ class AtrinikClient:
         speed allows (socket_server_handle_client); a map update that lands
         her on a queued square drops it and those before it
         (_note_position). Only NavigateTask walks; any other buffered
-        command clears the queue first (send)."""
+        command clears the queue first (send). A walk dropped while this
+        sends (_settle_walk on a late map update) sends no more of it."""
         self.walk_finished = None
+        dropped = self.walk_dropped
         for direction, square in steps:
             if direction not in range(1, 9):
                 raise ValueError("direction must be 1..8")
+            if self.walk_dropped and not dropped:
+                break
             self.record_action("step", f"direction={direction} queued")
             self._step_sent_at = time.monotonic()
             self._observe(lambda recorder, d=direction:

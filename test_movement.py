@@ -122,6 +122,27 @@ class WalkQueueClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.walk_queue, [])
         self.assertFalse(client.walk_diverged)
 
+    async def test_a_walk_dropped_while_it_sends_sends_no_more(self):
+        client = WireClient(self.directory)
+        sends = []
+        original = client.send
+
+        async def send(packet):
+            await original(packet)
+            if packet.packet_type == c.S_MOVE:
+                sends.append(packet)
+                if len(sends) == 2:
+                    # A late map update off the new walk arrives while
+                    # walk() waits on its second send.
+                    await client.land(1, 3)
+
+        client.send = send
+        await client.walk([(3, ("/sim", 2, 2)), (3, ("/sim", 3, 2)),
+                           (3, ("/sim", 4, 2))])
+        self.assertEqual(client.kinds(), [c.S_MOVE, c.S_MOVE, c.S_CLEAR])
+        self.assertEqual(client.walk_queue, [])
+        self.assertTrue(client.walk_dropped)
+
     async def test_landing_off_the_walk_clears_it_at_once(self):
         client = WireClient(self.directory)
         await client.walk([(3, ("/sim", 2, 2)), (3, ("/sim", 3, 2))])
@@ -438,11 +459,13 @@ class WalkSimulationTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_refused_step_costs_her_a_step_not_a_stall(self):
         # The server spends a refused step; her straight run walks on one
         # square behind the queue. Before, she then stood short of the
-        # goal for the stall time and learned the goal as blocked.
+        # goal for the stall time (2.5 s here) and learned the goal as
+        # blocked. Now: the lost-step wait (a step, two ticks and twice
+        # her round trip) and one engine tick, about 1.25 s.
         clean, _ = await self.walk(0.85)
         refused, _ = await self.walk(0.85, refuse={(10, 2)})
         self.assertEqual(self.runtime_blocked, set())
-        self.assertLess(30 / refused - 30 / clean, 1.0)
+        self.assertLess(30 / refused - 30 / clean, 1.5)
         refused, _ = await self.walk(0.5, refuse={(10, 2)})
         self.assertEqual(self.runtime_blocked, set())
         self.assertGreater(refused, 2.8)

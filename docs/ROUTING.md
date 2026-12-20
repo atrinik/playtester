@@ -1044,11 +1044,13 @@ a second at any speed. At speed 0.85 the server allows 6.8.
   in) like any other. Her straight run then walks on one square behind
   the queue, and at its end the client still waits for a step that never
   comes. `_walk_lost` drops a queued walk once she has not moved for one
-  step's time (`_door_retry_seconds`), records `navigation-walk-lost`,
+  step's time (`_door_retry_seconds`) and twice her round trip more
+  (`_walk_lost_seconds`; map updates that come late are no lost step),
+  records `navigation-walk-lost`,
   learns nothing and sends the next step alone. A square that keeps
   refusing her then stalls as a single step and is learned as before. One
-  refusal costs her about half a second, not a stall and a falsely
-  blocked square.
+  refusal costs her about 1.25 s at speed 0.85 in the simulation, where
+  it cost a 2.5 s stall and a falsely blocked square.
 - **Other commands.** Every other buffered command (attack, cast, apply,
   target, combat, any other step, a `/command`) first sends `S_CLEAR`
   (`AtrinikClient.send`). Nothing waits behind her walk, and she never
