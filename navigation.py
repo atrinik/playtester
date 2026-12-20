@@ -9191,6 +9191,10 @@ class NavigateThenTask(BotTask):
                     corpses.append((distance, view_x, view_y))
                 if corpses:
                     _, view_x, view_y = min(corpses)
+                    if getattr(client, "walk_queue", None):
+                        # clear_actions drops her walk silently: tell the
+                        # walker (as _loot_nearby does).
+                        client.walk_dropped = True
                     await client.clear_actions()
                     if await self._combat_step_toward(
                             client, view_x, view_y):
