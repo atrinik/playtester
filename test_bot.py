@@ -43870,18 +43870,20 @@ class LootEveryKillTests(unittest.TestCase):
         self.assertFalse(asyncio.run(host.loot_nearby(client)))
         self.assertEqual(client.applied, [])
         graph.monster_level = lambda *args, **kwargs: 10
-        # The orc she just killed hit her; a weak rat of another kind
-        # stands beside her and nibbles: harmless, she loots.
-        client = self._weak_contact_client()
-        client.state.messages[:] = [
-            (time.time() - 3, 0, "", "goblin hit you for 1 (0) slash damage."),
-            (time.time() - 2, 0, "", "You killed the goblin."),
-            (time.time() - 1, 0, "", "giant rat hit you for 1 (0) bite damage.")]
-        client.state.map.tile(9, 9).objects[3] = MapObject(
-            3, 1, 0, 0, name="giant rat", target_id=100, target_hp=100)
-        host = self._walk(graph)._transit_loot_host(client)
-        self.assertTrue(asyncio.run(host.loot_nearby(client)))
-        self.assertEqual(client.applied, [80])
+        # The goblin she just killed hit her; a weak rat of another kind
+        # stands beside her and nibbles: harmless, she loots. Both of the
+        # server's kill lines (attack.c) end the goblin's contact.
+        for kill in ("You killed goblin.", "You killed goblin with firebolt."):
+            client = self._weak_contact_client()
+            client.state.messages[:] = [
+                (time.time() - 3, 0, "", "goblin hit you for 1 (0) slash damage."),
+                (time.time() - 2, 0, "", kill),
+                (time.time() - 1, 0, "", "giant rat hit you for 1 (0) bite damage.")]
+            client.state.map.tile(9, 9).objects[3] = MapObject(
+                3, 1, 0, 0, name="giant rat", target_id=100, target_hp=100)
+            host = self._walk(graph)._transit_loot_host(client)
+            self.assertTrue(asyncio.run(host.loot_nearby(client)), kill)
+            self.assertEqual(client.applied, [80], kill)
         # A part-word name is another kind: an ant is no giant rat.
         client = self._weak_contact_client()
         client.state.map.tile(9, 9).objects[3] = MapObject(

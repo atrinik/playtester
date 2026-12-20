@@ -3023,7 +3023,9 @@ def _words(text: str) -> frozenset[str]:
 
 def _live_attackers(client: AtrinikClient, seconds: float) -> set[str]:
     """Names of creatures whose hits or misses name them in the last
-    ``seconds``, without those she killed since ("You killed <name>")."""
+    ``seconds``, without those she killed since ("You killed <name>").
+    A kill drops every attacker of that name until one hits again; its
+    hits still count in the damage share."""
     cutoff = time.time() - seconds
     attackers: set[str] = set()
     for entry in getattr(client.state, "messages", ()):
@@ -3034,7 +3036,9 @@ def _live_attackers(client: AtrinikClient, seconds: float) -> set[str]:
         if match:
             attackers.add(match.group(1).strip())
             continue
-        killed = re.match(r"you killed (?:the |an? )?(.+?)\.?$", text)
+        # "You killed <name>." or, by a spell, arrow or pet, "You killed
+        # <name> with <what>." (server attack.c).
+        killed = re.match(r"you killed (.+?)(?: with .+?)?\.?$", text)
         if killed:
             dead = _words(killed.group(1))
             attackers = {name for name in attackers if _words(name) != dead}
@@ -8850,14 +8854,8 @@ class FarmTask(BotTask):
                         value for value, step in c.DIRECTION_DELTAS.items()
                         if step == delta), 0)
                 else:
-                    # On a transit map the way there passes no door or
-                    # exit either (the farm map's rules are its own).
-                    passing = set(living)
-                    if probe_node is not self.map_node:
-                        passing |= set(probe_node.doors) | {
-                            (edge.x, edge.y) for edge in probe_node.edges}
                     direction = self.patrol_step_direction(
-                        (m.world_x, m.world_y), (key[1], key[2]), passing,
+                        (m.world_x, m.world_y), (key[1], key[2]), living,
                         node=probe_node)
                 if not direction:
                     # A passive creature can temporarily occupy the corpse or
