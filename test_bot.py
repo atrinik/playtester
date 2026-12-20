@@ -43842,7 +43842,8 @@ class LootEveryKillTests(unittest.TestCase):
                 3, 1, 0, 0, name="orc", target_id=101 + index, target_hp=100)
         host = self._walk(graph)._transit_loot_host(client)
         self.assertFalse(asyncio.run(host.loot_nearby(client)))
-        # Two more weak ones three and four squares off: a pack of four.
+        # More weak ones three, four and five squares off: three within
+        # four squares are a pack again.
         client = self._weak_contact_client()
         for index, (x, y) in enumerate(((11, 8), (12, 8), (13, 8))):
             client.state.map.tile(x, y).objects[3] = MapObject(
@@ -43855,7 +43856,7 @@ class LootEveryKillTests(unittest.TestCase):
         graph.monster_level = (
             lambda name, *args, **kwargs: 55 if "ogre" in name else 10)
         client = self._weak_contact_client()
-        client.state.map.tile(12, 8).objects[3] = MapObject(
+        client.state.map.tile(14, 8).objects[3] = MapObject(
             3, 1, 0, 0, name="ogre", target_id=120, target_hp=100)
         client.state.messages.append(
             (time.time(), 0, "", "ogre misses you."))
@@ -43869,6 +43870,26 @@ class LootEveryKillTests(unittest.TestCase):
         self.assertFalse(asyncio.run(host.loot_nearby(client)))
         self.assertEqual(client.applied, [])
         graph.monster_level = lambda *args, **kwargs: 10
+        # The orc she just killed hit her; a weak rat of another kind
+        # stands beside her and nibbles: harmless, she loots.
+        client = self._weak_contact_client()
+        client.state.messages[:] = [
+            (time.time() - 3, 0, "", "goblin hit you for 1 (0) slash damage."),
+            (time.time() - 2, 0, "", "You killed the goblin."),
+            (time.time() - 1, 0, "", "giant rat hit you for 1 (0) bite damage.")]
+        client.state.map.tile(9, 9).objects[3] = MapObject(
+            3, 1, 0, 0, name="giant rat", target_id=100, target_hp=100)
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertTrue(asyncio.run(host.loot_nearby(client)))
+        self.assertEqual(client.applied, [80])
+        # A part-word name is another kind: an ant is no giant rat.
+        client = self._weak_contact_client()
+        client.state.map.tile(9, 9).objects[3] = MapObject(
+            3, 1, 0, 0, name="giant rat", target_id=100, target_hp=100)
+        client.state.messages.append(
+            (time.time(), 0, "", "ant hit you for 1 (0) bite damage."))
+        host = self._walk(graph)._transit_loot_host(client)
+        self.assertFalse(asyncio.run(host.loot_nearby(client)))
         # Contact with nothing in view beside her: an unseen attacker.
         client = self._client()
         client.state.stats.update(level=60)

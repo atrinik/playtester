@@ -3011,10 +3011,34 @@ def harmless_contact(client: AtrinikClient,
         return False
     # Whatever hit or missed her must be one of those weak creatures: a
     # stronger one farther off, or one she cannot see, is not harmless.
-    kinds = [map_object_semantic(client, entry[3]) for entry in near]
-    return all(any(_same_semantic_identity(attacker, kind) for kind in kinds)
-               for attacker in recent_hostile_attackers(
-                   client, HARMLESS_LOOT_SECONDS))
+    # Kinds match by whole words ("rat" is a giant rat, "ant" is not).
+    kinds = [_words(map_object_semantic(client, entry[3])) for entry in near]
+    return all(any(_words(attacker) <= kind for kind in kinds)
+               for attacker in _live_attackers(client, HARMLESS_LOOT_SECONDS))
+
+
+def _words(text: str) -> frozenset[str]:
+    return frozenset(re.findall(r"[a-z]+", re.sub(r"\.\d+", " ", text.casefold())))
+
+
+def _live_attackers(client: AtrinikClient, seconds: float) -> set[str]:
+    """Names of creatures whose hits or misses name them in the last
+    ``seconds``, without those she killed since ("You killed <name>")."""
+    cutoff = time.time() - seconds
+    attackers: set[str] = set()
+    for entry in getattr(client.state, "messages", ()):
+        if float(entry[0]) < cutoff or not self_improvement.from_server(entry):
+            continue
+        text = str(entry[-1]).strip().casefold()
+        match = re.match(r"(.+?) (?:hit|misses) you\b", text)
+        if match:
+            attackers.add(match.group(1).strip())
+            continue
+        killed = re.match(r"you killed (?:the |an? )?(.+?)\.?$", text)
+        if killed:
+            dead = _words(killed.group(1))
+            attackers = {name for name in attackers if _words(name) != dead}
+    return attackers
 
 
 def loot_step_square_ok(node, path: str, x: int, y: int) -> bool:
@@ -8826,8 +8850,14 @@ class FarmTask(BotTask):
                         value for value, step in c.DIRECTION_DELTAS.items()
                         if step == delta), 0)
                 else:
+                    # On a transit map the way there passes no door or
+                    # exit either (the farm map's rules are its own).
+                    passing = set(living)
+                    if probe_node is not self.map_node:
+                        passing |= set(probe_node.doors) | {
+                            (edge.x, edge.y) for edge in probe_node.edges}
                     direction = self.patrol_step_direction(
-                        (m.world_x, m.world_y), (key[1], key[2]), living,
+                        (m.world_x, m.world_y), (key[1], key[2]), passing,
                         node=probe_node)
                 if not direction:
                     # A passive creature can temporarily occupy the corpse or
