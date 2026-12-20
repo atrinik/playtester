@@ -37307,7 +37307,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=54", page)
+        self.assertIn(b"/app.js?v=56", page)
         self.assertIn(b"/style.css?v=24", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
@@ -62231,6 +62231,10 @@ from .test_embeddings import (ChatOffParityTests, ChatRecallTests,  # noqa: E402
                               DashboardTests, EmbeddingUnitTests, FeedbackDedupeTests,
                               FeedbackOffParityTests, KnowledgeSearchTests, LoopTests,
                               SituationTests)
+
+from .test_movement import (DoorStepTests, LivePulseTests,  # noqa: E402,F401
+                            WalkAheadTests, WalkQueueClientTests,
+                            WalkSimulationTests)
 
 
 if __name__ == "__main__":

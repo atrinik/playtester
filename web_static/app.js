@@ -1585,9 +1585,10 @@ async function pollLive() {
   if (liveBusy) return;
   liveBusy = true;
   try {
-    const r = await fetch(`/api/state?include=${LIVE_KEYS}`, { cache: "no-store" });
+    const r = await fetch(`/api/state?include=${LIVE_KEYS},map_revision`, { cache: "no-store" });
     if (!r.ok) throw Error(`${r.status} ${r.statusText}`);
     live = await r.json();
+    if (Number.isInteger(live.map_revision)) pulseRevision = live.map_revision;
     renderHeader(); renderAlerts(); renderVitals(); renderTask(); renderCharacter(); drawMap(); renderGround(); renderInventory(); renderChat(); renderSlowLists();
   } catch (e) {
     $("#connection").textContent = `Dashboard offline (${e.message})`;
@@ -1607,6 +1608,27 @@ async function pollSlow() {
     if (!$("#tab-sera").classList.contains("active")) pollSera();
   } finally { slowBusy = false; }
 }
+// The live pulse (GET /api/live): her position, vitals, action and task
+// four times a second, with the map's tiles only when they changed. The
+// full live slice above stays at once a second: it is the costly one.
+const PULSE_MS = 250;
+let pulseRevision = null;
+async function pollPulse() {
+  if (document.hidden || liveBusy || !live.phase) return;
+  const r = await fetch(`/api/live${pulseRevision === null ? "" : `?map_revision=${pulseRevision}`}`, { cache: "no-store" });
+  if (!r.ok) return;
+  const pulse = await r.json();
+  // Never an older map than the page has: the 1 s poll may have
+  // brought a newer one while this pulse was on its way.
+  if (pulse.map && pulseRevision !== null && pulse.map_revision <= pulseRevision) delete pulse.map;
+  if (pulse.map) pulseRevision = pulse.map_revision;
+  delete pulse.map_revision;
+  Object.assign(live, pulse);
+  renderHeader(); renderVitals(); renderTask(); if (pulse.map) drawMap();
+}
+(function pulseTick() {
+  setTimeout(() => pollPulse().catch(() => {}).finally(pulseTick), PULSE_MS);
+})();
 pollLive(); pollSlow();
 setInterval(pollLive, 1000);
 setInterval(pollSlow, 5000);

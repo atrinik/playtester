@@ -56,6 +56,21 @@ MAGIC_CAST_TYPES = frozenset((c.TYPE_SPELL, c.TYPE_SCROLL, c.TYPE_ROD,
                               c.TYPE_WAND))
 # The longest a death waits for a locked memory database (seconds).
 POST_MORTEM_SAVE_TIMEOUT = 0.25
+# Commands that act in play, which the server buffers in order behind her
+# queued walk (command_handlers.def; each runs once her speed allows):
+# sending one clears the walk first (AtrinikClient.send), named for her
+# action log. Read-only requests (resources, the quest list, region maps)
+# are buffered too but change nothing: they leave the walk alone and wait
+# behind it, at most WALK_AHEAD_SECONDS. Immediate commands (clear,
+# keepalive) are never buffered.
+WALK_PREEMPTING_COMMANDS = {
+    c.S_ITEM_EXAMINE: "examine", c.S_ITEM_APPLY: "apply",
+    c.S_ITEM_MOVE: "item move", c.S_PLAYER_CMD: "command",
+    c.S_ITEM_LOCK: "item lock", c.S_ITEM_MARK: "item mark",
+    c.S_FIRE: "fire", c.S_QUICKSLOT: "quickslot",
+    c.S_MOVE_PATH: "click path", c.S_COMBAT: "combat", c.S_TALK: "talk",
+    c.S_MOVE: "step", c.S_TARGET: "target",
+}
 log = logging.getLogger(__name__)
 
 # Memory kind holding the owner's persisted Stop (see operator_stopped).
@@ -566,6 +581,28 @@ class AtrinikClient:
         self._step_sent_at = 0.0
         self._position_at = 0.0
         self._position: tuple[str, int, int] | None = None
+        # Steps of her walk already sent and not yet taken, in order: the
+        # square each one should land on (walk). The server buffers them
+        # and runs each as soon as her speed allows, so she walks at her own
+        # pace instead of one step per acknowledgement. Any other buffered
+        # action clears them first (send), so nothing waits behind a walk.
+        self.walk_queue: list[tuple[str, int, int]] = []
+        # Counts the map updates she has applied: the dashboard's live pulse
+        # (web_server.Dashboard.pulse) sends the tiles only when it moved.
+        self.map_revision = 0
+        # A map update put her somewhere the queued walk did not lead: the
+        # map handler clears the rest at once (_note_walk_position).
+        self.walk_diverged = False
+        # Something other than her walk dropped it (another command, or
+        # leaving it): NavigateTask's step in flight is gone too.
+        self.walk_dropped = False
+        # The square her last walk ended on, once she stood on it; any
+        # other step or clear forgets it (NavigateTask: arrived).
+        self.walk_finished: tuple[str, int, int] | None = None
+        self._walk_sending = False
+        # When she last sent a buffered command other than a step: it may
+        # still wait in the server's buffer (buffered_command_age).
+        self._other_sent_at = float("-inf")
         # Whether the square recorded with the last cast (spell_cast) is
         # uncertain that way.
         self._spell_cast_uncertain = False
@@ -2024,6 +2061,13 @@ class AtrinikClient:
         self.state.phase = "connecting"
         self._reset_target_identity()
         self._map_pending = None
+        # A new connection starts with an empty server command buffer: a
+        # walk still queued is dropped, and the walker must know it.
+        if self.walk_queue:
+            self.walk_dropped = True
+        self.walk_queue.clear()
+        self.walk_diverged = False
+        self.walk_finished = None
         self.state.map = MapState(width=self.config.map_width,
                                   height=self.config.map_height)
         if self.config.transport not in ("auto", "quic"):
@@ -2183,6 +2227,24 @@ class AtrinikClient:
     async def send(self, packet: Packet) -> None:
         if self.writer is None:
             raise ConnectionError("not connected")
+        if (self.walk_queue and not self._walk_sending and
+                packet.packet_type in WALK_PREEMPTING_COMMANDS):
+            # The server runs buffered commands in order, each once her
+            # speed allows: an attack, a cast, a heal or a step of any other
+            # task would wait behind her queued walk, and she would walk on
+            # after deciding to stop. Clear the walk first.
+            await self._clear_walk(
+                "before " + WALK_PREEMPTING_COMMANDS[packet.packet_type])
+        if (not self._walk_sending and
+                packet.packet_type in WALK_PREEMPTING_COMMANDS):
+            if packet.packet_type in (c.S_MOVE, c.S_MOVE_PATH):
+                # Another step: the finished walk is no longer where she
+                # ends up.
+                self.walk_finished = None
+            else:
+                # A clear that drops a stray step costs nothing; one that
+                # drops a heal, a cast or food does.
+                self._other_sent_at = time.monotonic()
         writer = self.writer
         try:
             writer.write(packet.encode())
@@ -4377,7 +4439,9 @@ class AtrinikClient:
         # The owner watch's frame of this generation (owner_watch.py):
         # behind its flag, never raises.
         owner_watch_capture(self, m)
+        self.map_revision += 1
         self._note_position(m)
+        await self._settle_walk()
         self._observe_map_change(old_path, m)
         self._observe_square()
         # Movement arrives in map packets, between stats packets and polls.
@@ -4503,7 +4567,68 @@ class AtrinikClient:
     async def clear_actions(self) -> None:
         """Cancel buffered commands, queued click paths and persistent run."""
         self.record_action("clear", "cancel queued movement/actions")
+        self.walk_queue.clear()
+        self.walk_diverged = False
+        self.walk_finished = None
         await self.send(Packet(c.S_CLEAR))
+
+    async def _clear_walk(self, reason: str) -> None:
+        """Drop her queued walk (walk) on the server and here, for another
+        command or because she left it; NavigateTask learns of it
+        (walk_dropped) and plans from where she stands. S_CLEAR empties the
+        whole buffer (socket_server_command_queue_reset), so NavigateTask
+        queues no walk behind another buffered command
+        (buffered_command_age)."""
+        self.record_action("clear", f"queued walk ({len(self.walk_queue)} "
+                                    f"step(s)) {reason}")
+        self.walk_queue.clear()
+        self.walk_diverged = False
+        self.walk_finished = None
+        self.walk_dropped = True
+        await self.send(Packet(c.S_CLEAR))
+
+    async def _settle_walk(self) -> None:
+        """After a map update: off her walk (a refused step, a teleport),
+        its other steps would go from the wrong square. Stop them now, not
+        a tick later."""
+        if self.walk_diverged and self.walk_queue:
+            try:
+                await self._clear_walk("she left it")
+            except ConnectionError:
+                # The read loop notices the lost connection itself; the map
+                # update must still reach its observers.
+                log.debug("walk clear after leaving it failed: not connected")
+
+    def buffered_command_age(self) -> float:
+        """Seconds since she last sent a buffered command other than a step
+        (infinite if never)."""
+        return time.monotonic() - self._other_sent_at
+
+    async def walk(self, steps: list[tuple[int, tuple[str, int, int]]]) -> None:
+        """Queue several steps of one walk: each a direction and the square
+        it lands on. The server buffers them and takes each as soon as her
+        speed allows (socket_server_handle_client); a map update that lands
+        her on a queued square drops it and those before it
+        (_note_position). Only NavigateTask walks; any other buffered
+        command clears the queue first (send). A walk dropped while this
+        sends (_settle_walk on a late map update) sends no more of it."""
+        self.walk_finished = None
+        dropped = self.walk_dropped
+        for direction, square in steps:
+            if direction not in range(1, 9):
+                raise ValueError("direction must be 1..8")
+            if self.walk_dropped and not dropped:
+                break
+            self.record_action("step", f"direction={direction} queued")
+            self._step_sent_at = time.monotonic()
+            self._observe(lambda recorder, d=direction:
+                          recorder.note_move(self.state, d))
+            self.walk_queue.append(square)
+            self._walk_sending = True
+            try:
+                await self.send(Packet(c.S_MOVE).u8(direction).u8(0).u32(0))
+            finally:
+                self._walk_sending = False
 
     async def target(self, x: int, y: int, actor_count: int,
                      relative_depth: int = 0) -> None:
@@ -4543,6 +4668,22 @@ class AtrinikClient:
         position = (m.path, m.world_x, m.world_y)
         if position != self._position:
             self._position, self._position_at = position, time.monotonic()
+            self._note_walk_position(position)
+
+    def _note_walk_position(self, position: tuple[str, int, int]) -> None:
+        """Drop the queued steps she has taken. A move onto no queued square
+        (a blocked step, then the next one taken from the wrong square; a
+        teleport) leaves the rest pointing the wrong way: it is marked
+        diverged for her walk to clear."""
+        queue = self.walk_queue
+        if not queue:
+            return
+        if position in queue:
+            del queue[:queue.index(position) + 1]
+            if not queue:
+                self.walk_finished = position
+        else:
+            self.walk_diverged = True
 
     def _note_spell_cast(self, item: Item | None) -> None:
         """Remember where a spell, scroll, rod or wand was used, and after
