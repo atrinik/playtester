@@ -3238,8 +3238,9 @@ class NavigateTask(BotTask):
         self._issued_click: tuple[str, int, int] | None = None
         # Steps into the door she is waiting at, sent since her last step.
         self._door_bumps = 0
-        # The square her queued walk ends on (AtrinikClient.walk).
-        self._walk_end: tuple[str, int, int] | None = None
+        # The direction of her queued walk: one straight run
+        # (_walk_steps).
+        self._walk_dir = 0
         # Runtime edge exclusions and when each expires (time.monotonic());
         # see _exclude_edge.
         self._edge_exclusions: dict[tuple, float] = {}
@@ -5033,22 +5034,26 @@ class NavigateTask(BotTask):
         now = time.monotonic()
         blocked = self._movement_blockers(client)
         queue = getattr(client, "walk_queue", None)
-        if queue is not None and (
-                getattr(client, "walk_diverged", False) or
-                (queue and goal != self._issued_goal)):
-            # The queued walk no longer leads where she is going: a step
-            # was refused and the next went from the wrong square, or the
-            # goal changed. Drop it and plan from where she stands.
+        if queue is not None and getattr(client, "walk_dropped", False):
+            # Another command, or a step off her walk, dropped it
+            # (AtrinikClient._clear_walk): no step of it is in flight any
+            # more. Plan from where she stands; no stall, nothing blocked.
+            client.walk_dropped = False
+            self._issued_goal = None
+            self._issued_click = None
+        if queue and goal != self._issued_goal:
+            # A walk queued for another goal: drop it.
             await client.clear_actions()
             self._issued_goal = None
             self._issued_click = None
         elif queue:
             # Her next queued square is the step in flight.
             self._issued_click = queue[0]
-        elif queue is not None and position == self._walk_end:
+        elif (queue is not None and
+              getattr(client, "walk_finished", None) == position):
             # She walked it all; one map update can carry several steps.
             self._issued_click = position
-            self._walk_end = None
+            client.walk_finished = None
         if now < self._occupant_hold_until:
             # A blocker that comes and goes: she stands still rather than
             # step round it and back. The hold is no stall.
@@ -5198,18 +5203,22 @@ class NavigateTask(BotTask):
         if not direction:
             return False
         self._door_bumps = 0
+        if queue:
+            # A walk still queued (the stall handling gave up on it): never
+            # send a new one behind it.
+            await client.clear_actions()
         steps = [(direction, (m.path, *next_point))]
         node = self.graph.nodes.get(m.path)
         depth = 1 if queue is None else self._walk_depth(client)
         if depth > 1 and len(path) > 1 and node is not None:
-            steps += self._walk_steps(client, node, path[1:], depth - 1)
+            steps += self._walk_steps(client, node, path[1:], depth - 1,
+                                      direction)
         if len(steps) == 1:
             # One step in flight, as she always walked.
-            self._walk_end = None
             await client.move(direction)
         else:
             await client.walk(steps)
-            self._walk_end = steps[-1][1]
+            self._walk_dir = direction
         self._issued_goal = goal
         self._issued_click = (m.path, *next_point)
         self._last_action = now
@@ -5217,7 +5226,13 @@ class NavigateTask(BotTask):
 
     def _walk_depth(self, client: AtrinikClient) -> int:
         """How many steps her walk keeps queued: WALK_AHEAD_SECONDS of
-        her pace (speed credit per server tick), 1 to WALK_AHEAD_MAX."""
+        her pace (speed credit per server tick), 1 to WALK_AHEAD_MAX. One
+        while another buffered command may still wait on the server
+        (_door_retry_seconds since it was sent): the S_CLEAR that drops a
+        walk would drop that command too."""
+        age = getattr(client, "buffered_command_age", None)
+        if callable(age) and age() < self._door_retry_seconds(client):
+            return 1
         stats = getattr(getattr(client, "state", None), "stats", None) or {}
         try:
             speed = float(stats.get("speed", 0) or 0)
@@ -5240,11 +5255,16 @@ class NavigateTask(BotTask):
                 any((edge.x, edge.y) == square for edge in node.edges))
 
     def _walk_steps(self, client: AtrinikClient, node: MapNode,
-                    path: list[tuple[int, int]], count: int
+                    path: list[tuple[int, int]], count: int, run: int
                     ) -> list[tuple[int, tuple[str, int, int]]]:
         """Up to ``count`` more steps along ``path`` (its first square is
-        where the walk already leads), ending before or at a stop square
-        (_walk_stop): never one past a door, exit or seam."""
+        where the walk already leads), all in direction ``run`` and ending
+        before a stop square (_walk_stop): never past a door, exit or seam.
+
+        One straight run, so a refused step (a monster stepped in) leaves
+        every later step aimed at that same square: wherever the server
+        stops her, she stands on the planned path, never on a square
+        nobody checked."""
         steps: list[tuple[int, tuple[str, int, int]]] = []
         allow_locked = self._allow_locked(client)
         if not path or self._walk_stop(node, path[0], allow_locked):
@@ -5257,7 +5277,7 @@ class NavigateTask(BotTask):
             delta = (there[0] - here[0], there[1] - here[1])
             direction = next((value for value, d in c.DIRECTION_DELTAS.items()
                               if d == delta), 0)
-            if not direction:
+            if direction != run:
                 break
             steps.append((direction, (node.path, *there)))
         return steps
@@ -5285,16 +5305,16 @@ class NavigateTask(BotTask):
             self._last_action = now
             return
         last = queue[-1][1:]
-        if last == (world_x, world_y):
+        if last == (world_x, world_y) or not self._walk_dir:
             return
         path = self.graph.local_path(
             m.path, last, (world_x, world_y),
             allow_locked=self._allow_locked(client),
             excluded=blocked, extra_costs=self._spawn_costs(m.path))
-        steps = self._walk_steps(client, node, path, depth - len(queue))
+        steps = self._walk_steps(client, node, path, depth - len(queue),
+                                 self._walk_dir)
         if steps:
             await client.walk(steps)
-            self._walk_end = steps[-1][1]
             self._last_action = now
 
     def _door_retry_seconds(self, client: AtrinikClient) -> float:
@@ -5339,7 +5359,6 @@ class NavigateTask(BotTask):
                      f"{issued[1]},{issued[2]} again "
                      f"({self._door_bumps}/{self.DOOR_REBUMPS})")
         await client.clear_actions()
-        self._walk_end = None
         await client.move(direction)
         self._last_action = now
         return True

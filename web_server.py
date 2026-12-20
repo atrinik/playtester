@@ -216,6 +216,8 @@ class DashboardState:
         self.client, self.engine = client, engine
         self.graph, self.catalog = graph, catalog
         self.started_at = time.time()
+        # The pulse's last map: (map revision, when built, tiles).
+        self._pulse_map: tuple[int, float, dict[str, Any]] | None = None
         # The owner's operator assist, when the dashboard server runs one.
         self.operator_assist: OperatorAssist | None = None
 
@@ -665,8 +667,26 @@ class DashboardState:
             "map_revision": revision,
         }
         if map_revision != revision:
-            result["map"] = self.map()
+            shown, tiles = self._pulse_tiles(revision)
+            result["map_revision"] = shown
+            if shown != map_revision:
+                result["map"] = tiles
         return result
+
+    # A map update comes several times a second while she walks or fights;
+    # the pulse builds its tiles at most this often, for every open page.
+    PULSE_MAP_SECONDS = 0.4
+
+    def _pulse_tiles(self, revision: int) -> tuple[int, dict[str, Any]]:
+        """The map for the pulse and the revision it shows: the last one
+        built while it is fresh, else a new one."""
+        now = time.monotonic()
+        cached = self._pulse_map
+        if cached is not None and (cached[0] == revision or
+                                   now - cached[1] < self.PULSE_MAP_SECONDS):
+            return cached[0], cached[2]
+        self._pulse_map = (revision, now, self.map())
+        return revision, self._pulse_map[2]
 
     @staticmethod
     def task_trace(task: BotTask | None) -> list[dict[str, Any]]:

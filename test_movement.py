@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from . import constants as c
+from . import client as client_module
 from . import navigation
 from .client import AtrinikClient, ClientConfig
 from .navigation import MapNode, NavigateTask, WorldGraph
@@ -92,11 +93,13 @@ class WireClient(AtrinikClient):
         self.sent: list[tuple[int, bytes]] = []
         self.writer = FakeWriter(lambda kind, data: self.sent.append((kind, data)))
 
-    def land(self, x, y):
-        """A map update that puts her on (x, y)."""
+    async def land(self, x, y):
+        """A map update that puts her on (x, y), as the map handler applies
+        it."""
         m = self.state.map
         m.world_x, m.world_y = x, y
         self._note_position(m)
+        await self._settle_walk()
 
     def kinds(self):
         return [kind for kind, _ in self.sent]
@@ -112,22 +115,32 @@ class WalkQueueClientTests(unittest.IsolatedAsyncioTestCase):
                            (3, ("/sim", 4, 2))])
         self.assertEqual(client.kinds(), [c.S_MOVE] * 3)
         self.assertEqual([data[0] for _, data in client.sent], [3, 3, 3])
-        client.land(2, 2)
+        await client.land(2, 2)
         self.assertEqual(client.walk_queue, [("/sim", 3, 2), ("/sim", 4, 2)])
         # One map update can carry two steps.
-        client.land(4, 2)
+        await client.land(4, 2)
         self.assertEqual(client.walk_queue, [])
         self.assertFalse(client.walk_diverged)
 
-    async def test_landing_off_the_walk_marks_it_diverged(self):
+    async def test_landing_off_the_walk_clears_it_at_once(self):
         client = WireClient(self.directory)
-        await client.walk([(3, ("/sim", 2, 2)), (1, ("/sim", 2, 1))])
-        # The east step was refused and the north one went from (1,2).
-        client.land(1, 1)
-        self.assertTrue(client.walk_diverged)
-        await client.clear_actions()
+        await client.walk([(3, ("/sim", 2, 2)), (3, ("/sim", 3, 2))])
+        client.sent.clear()
+        # A teleport (or a step from the wrong square): the map update
+        # itself clears the rest, before any engine tick.
+        await client.land(9, 9)
+        self.assertEqual(client.kinds(), [c.S_CLEAR])
         self.assertEqual(client.walk_queue, [])
         self.assertFalse(client.walk_diverged)
+        self.assertTrue(client.walk_dropped)
+
+    async def test_the_end_of_her_walk_is_known_until_she_does_anything_else(self):
+        client = WireClient(self.directory)
+        await client.walk([(3, ("/sim", 2, 2)), (3, ("/sim", 3, 2))])
+        await client.land(3, 2)
+        self.assertEqual(client.walk_finished, ("/sim", 3, 2))
+        await client.move(3)
+        self.assertIsNone(client.walk_finished)
 
     async def test_any_buffered_action_clears_her_walk_first(self):
         for name, act in (
@@ -145,6 +158,8 @@ class WalkQueueClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(client.kinds()[0], c.S_CLEAR)
                 self.assertEqual(len(client.kinds()), 2)
                 self.assertEqual(client.walk_queue, [])
+                # Her walk learns that its step in flight is gone.
+                self.assertTrue(client.walk_dropped)
 
     async def test_a_read_only_request_leaves_her_walk(self):
         client = WireClient(self.directory)
@@ -175,7 +190,7 @@ class WalkAheadTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await task._click_path(client, 20, 2))
         # (2,2) and (3,2); the door (4,2) only from beside it, alone.
         self.assertEqual(client.walk_queue, [("/sim", 2, 2), ("/sim", 3, 2)])
-        client.land(3, 2)
+        await client.land(3, 2)
         task._record_progress(client)
         task._last_action = 0.0
         client.sent.clear()
@@ -190,7 +205,7 @@ class WalkAheadTests(unittest.IsolatedAsyncioTestCase):
         task = NavigateTask(_corridor(), "/elsewhere")
         self.assertTrue(await task._click_path(client, 20, 2))
         self.assertEqual(len(client.walk_queue), 4)
-        client.land(3, 2)
+        await client.land(3, 2)
         task._record_progress(client)
         self.assertTrue(await task._click_path(client, 20, 2))
         self.assertEqual([square[1] for square in client.walk_queue],
@@ -201,7 +216,7 @@ class WalkAheadTests(unittest.IsolatedAsyncioTestCase):
         client = WireClient(self.directory)
         task = NavigateTask(_corridor(), "/elsewhere")
         await task._click_path(client, 20, 2)
-        client.land(2, 2)
+        await client.land(2, 2)
         task._record_progress(client)
         task._threat_blocked.add((4, 2))
         await task._click_path(client, 20, 2)
@@ -212,15 +227,45 @@ class WalkAheadTests(unittest.IsolatedAsyncioTestCase):
         client = WireClient(self.directory)
         task = NavigateTask(_corridor(), "/elsewhere")
         await task._click_path(client, 20, 2)
-        client.land(1, 1)
+        await client.land(1, 1)
+        self.assertEqual(client.kinds()[-1], c.S_CLEAR)
         task._record_progress(client)
         client.sent.clear()
         task._last_action = 0.0
         await task._click_path(client, 20, 2)
-        self.assertEqual(client.kinds()[0], c.S_CLEAR)
-        # Planned again from (1,1), where she is.
-        path, x, y = client.walk_queue[0]
-        self.assertEqual(max(abs(x - 1), abs(y - 1)), 1)
+        # Planned again at once from (1,1), where she is: no stall wait.
+        self.assertEqual(client.kinds()[0], c.S_MOVE)
+        self.assertEqual(task._runtime_blocked, set())
+
+    async def test_a_command_mid_walk_never_reads_as_a_stall(self):
+        # Food or a heal on the way (NavigateThenTask's safety) drops the
+        # walk; she walks on from where she stands, learns no blocker and
+        # queues no walk behind the command.
+        client = WireClient(self.directory)
+        task = NavigateTask(_corridor(), "/elsewhere")
+        await task._click_path(client, 20, 2)
+        await client.land(2, 2)
+        task._record_progress(client)
+        await client.apply(7)
+        client.sent.clear()
+        task._last_action = 0.0
+        await task._click_path(client, 20, 2)
+        self.assertEqual(client.kinds(), [c.S_MOVE])
+        self.assertEqual(client.walk_queue, [])
+        self.assertEqual(task._issued_click, ("/sim", 3, 2))
+        self.assertEqual(task._runtime_blocked, set())
+
+    async def test_a_queue_is_one_straight_run(self):
+        # East then north-east: a refused east step must never let the
+        # north-east one run from her own square, onto a square nobody
+        # checked. The turn waits for the run to end.
+        node_walls = {(x, y) for x in range(30) for y in range(5)
+                      if y != 2 and not (x >= 4 and y == 1)}
+        client = WireClient(self.directory)
+        task = NavigateTask(_corridor(walls=node_walls), "/elsewhere")
+        await task._click_path(client, 6, 1)
+        directions = {data[0] for kind, data in client.sent if kind == c.S_MOVE}
+        self.assertEqual(len(directions), 1)
 
     async def test_a_slow_walker_keeps_one_step_in_flight(self):
         client = WireClient(self.directory, speed=0.1)
@@ -284,7 +329,7 @@ class WalkSimulationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.directory = self.enterContext(tempfile.TemporaryDirectory())
 
-    async def walk(self, speed, door=False, length=30):
+    async def walk(self, speed, door=False, length=30, interrupt_at=None):
         width, height = length + 4, 5
         start, goal = (1, 2), (1 + length, 2)
         door_x = 1 + length // 2
@@ -329,7 +374,9 @@ class WalkSimulationTests(unittest.IsolatedAsyncioTestCase):
                 server["outbound"].append((now + self.LATENCY, server["pos"]))
 
         arrivals = {start: clock.t}
-        with patch.object(navigation, "time", clock):
+        interrupted = False
+        with patch.object(navigation, "time", clock), \
+                patch.object(client_module, "time", clock):
             task = NavigateTask(graph, "/sim-goal")
             t0 = next_server = next_engine = clock.t
             while clock.t - t0 < 120:
@@ -337,13 +384,18 @@ class WalkSimulationTests(unittest.IsolatedAsyncioTestCase):
                     server_tick()
                     next_server += self.SERVER_TICK
                 for _, pos in [o for o in server["outbound"] if o[0] <= clock.t]:
-                    client.land(*pos)
+                    await client.land(*pos)
                 server["outbound"] = [o for o in server["outbound"]
                                       if o[0] > clock.t]
                 here = (client.state.map.world_x, client.state.map.world_y)
                 arrivals.setdefault(here, clock.t)
                 if here == goal:
                     break
+                if (interrupt_at is not None and not interrupted and
+                        here[0] >= interrupt_at):
+                    # Another task's command mid-walk: food on the way.
+                    interrupted = True
+                    await client.apply(7)
                 if clock.t >= next_engine - 1e-9:
                     task._record_progress(client)
                     await task._click_path(client, *goal)
@@ -352,6 +404,8 @@ class WalkSimulationTests(unittest.IsolatedAsyncioTestCase):
         elapsed = arrivals[goal] - t0
         door_seconds = (arrivals[(door_x, 2)] - arrivals[(door_x - 1, 2)]
                         if door else None)
+        self.runtime_blocked = set(task._runtime_blocked)
+        self.visited = set(arrivals)
         return length / elapsed, door_seconds
 
     async def test_she_walks_at_her_own_pace(self):
@@ -363,6 +417,14 @@ class WalkSimulationTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_slow_walker_still_walks_at_the_server_pace(self):
         tiles_per_second, _ = await self.walk(0.1)
         self.assertGreater(tiles_per_second, 0.75)
+
+    async def test_a_command_mid_walk_costs_her_no_stall_and_no_detour(self):
+        # Before, the dropped walk read as a stall: 2.4 s standing, a free
+        # square learned as blocked and a detour off her row.
+        tiles_per_second, _ = await self.walk(0.85, interrupt_at=11)
+        self.assertGreater(tiles_per_second, 5.0)
+        self.assertEqual(self.runtime_blocked, set())
+        self.assertEqual({y for _, y in self.visited}, {2})
 
     async def test_a_door_costs_her_its_steps_not_a_stall(self):
         # The step that opens it and the one through: 0.29 s at speed 0.85
@@ -423,9 +485,34 @@ class LivePulseTests(unittest.IsolatedAsyncioTestCase):
         same = await self.get(f"/api/live?map_revision={revision}")
         self.assertNotIn("map", same)
         self.client.map_revision += 1
+        self.server.dashboard.PULSE_MAP_SECONDS = 0.0
         moved = await self.get(f"/api/live?map_revision={revision}")
         self.assertIn("map", moved)
         self.assertIn("map", await self.get("/api/live?map_revision=junk"))
+
+    async def test_the_pulse_builds_the_map_at_most_every_few_tenths(self):
+        dashboard = self.server.dashboard
+        built = []
+        original = dashboard.map
+
+        def counting():
+            built.append(1)
+            return original()
+
+        dashboard.map = counting
+        first = dashboard.pulse(None)
+        for _ in range(5):
+            self.client.map_revision += 1
+            later = dashboard.pulse(first["map_revision"])
+            # The page already has that map: nothing to send yet.
+            self.assertNotIn("map", later)
+        self.assertEqual(len(built), 1)
+        dashboard._pulse_map = (dashboard._pulse_map[0], 0.0,
+                                dashboard._pulse_map[2])
+        fresh = dashboard.pulse(first["map_revision"])
+        self.assertEqual(fresh["map_revision"], self.client.map_revision)
+        self.assertIn("map", fresh)
+        self.assertEqual(len(built), 2)
 
     async def test_the_pulse_is_no_controls_route(self):
         from . import controls
