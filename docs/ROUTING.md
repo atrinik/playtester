@@ -1026,17 +1026,30 @@ a second at any speed. At speed 0.85 the server allows 6.8.
   (4). While she walks, `_walk_on` tops the queue up from its last square.
   At speed 0.25 or less the queue is one step, and she steps exactly as
   before.
-- **Where a queue stops.** A queued step never goes past a door (the step
-  may only open it), a gate or lock, a walk-on exit, an exit or the map's
-  edge (`_walk_stop`). Those she enters with one plain step, as before.
+- **Where a queue stops.** A queue is one straight run (`_walk_steps`).
+  If a monster refuses a step, every later step aims at that same square,
+  so wherever the server stops her she stands on the planned path. A
+  turn waits for the run to end: one engine tick. A queued step never goes
+  past a door (the step may only open it), a gate or lock, a walk-on exit,
+  an exit or the map's edge (`_walk_stop`). Those she enters with one
+  plain step, as before.
 - **Clearing.** A map update that lands her on a queued square drops it
-  and the steps before it. A move onto no queued square (a refused step, a
-  teleport) marks the walk diverged, and `_click_path` clears it and plans
-  again. So does a queued square that becomes blocked, or a new goal.
-  Every other buffered command (attack, cast, apply, target, combat, any
-  other step, a `/command`) first sends `S_CLEAR` (`AtrinikClient.send`).
-  Nothing waits behind her walk, and she never walks on after deciding to
-  stop. Read-only requests leave the walk alone.
+  and the steps before it. A move onto no queued square (a refused step,
+  a teleport) clears the rest at once, in the map handler
+  (`AtrinikClient._settle_walk`). A queued square that becomes blocked, or
+  a new goal, clears it too.
+- **Other commands.** Every other buffered command (attack, cast, apply,
+  target, combat, any other step, a `/command`) first sends `S_CLEAR`
+  (`AtrinikClient.send`). Nothing waits behind her walk, and she never
+  walks on after deciding to stop.
+  - `walk_dropped` tells `_click_path` that its step in flight is gone, so
+    it plans from where she stands. A dropped walk is no stall and teaches
+    no blocker.
+  - `S_CLEAR` empties the server's whole buffer. So while a non-step
+    command may still be buffered (`buffered_command_age` under one step's
+    time), she queues no more than a single plain step.
+  - Read-only requests (resources, the quest list) leave the walk alone
+    and wait behind it, at most `WALK_AHEAD_SECONDS`.
 - **Doors.** A step into a closed door opens it without moving her. Before
   this change she then waited out the whole stall wait (`_stall_seconds`,
   up to 6 s). Now `_rebump_door` steps again once that step had its time:

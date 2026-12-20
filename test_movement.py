@@ -246,13 +246,16 @@ class WalkAheadTests(unittest.IsolatedAsyncioTestCase):
         await task._click_path(client, 20, 2)
         await client.land(2, 2)
         task._record_progress(client)
+        # A tick of her walk: its step in flight is now (3,2).
+        await task._click_path(client, 20, 2)
+        self.assertEqual(task._issued_click, ("/sim", 3, 2))
         await client.apply(7)
         client.sent.clear()
         task._last_action = 0.0
         await task._click_path(client, 20, 2)
         self.assertEqual(client.kinds(), [c.S_MOVE])
+        self.assertEqual(client.sent[0][1][0], 3)   # east, from (2,2)
         self.assertEqual(client.walk_queue, [])
-        self.assertEqual(task._issued_click, ("/sim", 3, 2))
         self.assertEqual(task._runtime_blocked, set())
 
     async def test_a_queue_is_one_straight_run(self):
