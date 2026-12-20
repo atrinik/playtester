@@ -43947,6 +43947,27 @@ class LootEveryKillTests(unittest.TestCase):
                 (time.time(), 0, "", f"orc hit you for {hit} (0) slash damage."))
         return client
 
+    def test_a_loot_step_that_drops_her_walk_tells_the_walker(self):
+        # A corpse step clears her queued walk (clear_actions); the walker
+        # must plan from where she stands, not wait out a stall on it.
+        walk = self._walk(self._graph())
+        for queued, acted, dropped in (([3, 3, 3], True, True),
+                                       ([3, 3, 3], False, False),
+                                       ([], True, False)):
+            client = types.SimpleNamespace(walk_queue=list(queued),
+                                           walk_dropped=False)
+
+            async def loot(_client, acted=acted):
+                if acted:
+                    _client.walk_queue.clear()
+                return acted
+
+            host = types.SimpleNamespace(loot_nearby=loot)
+            with self.subTest(queued=queued, acted=acted):
+                self.assertEqual(asyncio.run(walk._loot_nearby(client, host)),
+                                 acted)
+                self.assertEqual(client.walk_dropped, dropped)
+
     def test_walk_loots_beside_a_creature_that_cannot_hurt_her(self):
         graph = self._graph()
         graph.monster_level = lambda *args, **kwargs: 10

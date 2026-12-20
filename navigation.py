@@ -8770,15 +8770,27 @@ class NavigateThenTask(BotTask):
         """``host.loot_nearby``; a farm child is lent the map she stands on
         for the call (FarmTask.walk_terrain), so on a transit map its
         corpse steps and hidden-corpse probes go by that map, not the farm
-        map's grid."""
-        if not isinstance(host, FarmTask):
-            return bool(await host.loot_nearby(client))
-        lent = host.walk_terrain_lent
-        host.walk_terrain_lent = self._walk_terrain(client)
+        map's grid.
+
+        A corpse step or probe clears her queued walk
+        (AtrinikClient.clear_actions), which does not tell the walker; so a
+        walk that was queued and is gone afterwards is marked dropped
+        (walk_dropped), and NavigateTask plans from where she stands
+        instead of waiting out a stall on the old walk."""
+        queue = getattr(client, "walk_queue", None)
+        walking = bool(queue)
         try:
-            return bool(await host.loot_nearby(client))
+            if not isinstance(host, FarmTask):
+                return bool(await host.loot_nearby(client))
+            lent = host.walk_terrain_lent
+            host.walk_terrain_lent = self._walk_terrain(client)
+            try:
+                return bool(await host.loot_nearby(client))
+            finally:
+                host.walk_terrain_lent = lent
         finally:
-            host.walk_terrain_lent = lent
+            if walking and not getattr(client, "walk_queue", None):
+                client.walk_dropped = True
 
     # While something stops the trip home's recall (contact in the last
     # 10 s, a threat near her, a square that blocks magic, a rod that just
