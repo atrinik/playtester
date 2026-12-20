@@ -811,13 +811,16 @@ $("#block-add").onclick = e => {
 // ---------- tabs ----------
 // One panel of the right drawer shows at a time. Showing one refreshes it
 // at once instead of waiting for its next poll.
-function showTab(name) {
-  selectTab(name);
-  // On phones the tabs are one scrolling row: bring the chosen one into it.
-  // Only the row scrolls (scrollIntoView would also move the page while a
-  // drawer slides in).
+// On phones the tabs are one scrolling row: bring the chosen one into it.
+// Only the row scrolls (scrollIntoView would also move the page while a
+// drawer slides in).
+function scrollTabIntoRow(name) {
   const row = $(".tabs"), tab = $(`.tabs button[data-tab="${name}"]`);
   if (tab && row.scrollWidth > row.clientWidth) row.scrollLeft = tab.offsetLeft - (row.clientWidth - tab.offsetWidth) / 2;
+}
+function showTab(name) {
+  selectTab(name);
+  scrollTabIntoRow(name);
   if (document.body.classList.contains("right-open")) panelShown(name);
   else layoutChanged();
 }
@@ -896,6 +899,7 @@ $(".dock").addEventListener("click", e => {
   if (open) { showTab(tab); saveLayout(); return; }
   selectTab(tab);
   setDrawer("right", true);
+  scrollTabIntoRow(tab);
 });
 $$("[data-close]").forEach(b => (b.onclick = () => setDrawer(b.dataset.close, false)));
 $("#scrim").addEventListener("click", () => { setDrawer("left", false); setDrawer("right", false); });

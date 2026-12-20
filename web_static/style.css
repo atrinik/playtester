@@ -314,7 +314,7 @@ body:not(.left-open) .drawer.left, body:not(.right-open) .drawer.right { display
   .dock { position: relative; z-index: 25; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .drawer, .scrim { transition: none; }
+  .drawer, .scrim, body.left-open .drawer.left, body.right-open .drawer.right { transition: none; }
 }
 
 /* Phones: the dock is a bar at the bottom; a drawer covers the map above
@@ -378,4 +378,7 @@ body { padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-are
 .topbar { margin-top: env(safe-area-inset-top, 0px); }
 @media (min-width: 700px) {
   .layout { padding-bottom: max(10px, env(safe-area-inset-bottom, 0px)); }
+}
+@media (min-width: 700px) and (max-width: 1199px) {
+  .drawer { bottom: max(10px, env(safe-area-inset-bottom, 0px)); }
 }
