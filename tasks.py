@@ -2505,21 +2505,24 @@ class SafetyPolicy:
 
     async def enforce(self, client: AtrinikClient, *,
                       top_up: bool = True, heal_to: float = 0.0,
-                      line: float | None = None) -> bool:
+                      line: float | None = None,
+                      heal_line: float | None = None) -> bool:
         """Heal, eat and hold for her health; True when she is safe to act.
 
         Without ``top_up`` (a fielded cone caster fighting back,
         FarmTask.cone_fighting, or a fight her outlook holds,
         FarmTask.graded_fight_line) she heals only at the flee threshold;
         heals are still settled and she still eats. ``line`` lowers that
-        threshold for this call (the graded line: never above flee_below).
-        ``heal_to`` raises her heal line for this call (FarmTask.heal_first,
+        threshold for this call (the graded fight's flee line: never above
+        flee_below), and ``heal_line`` her heal line (the graded line:
+        never above heal_below). ``heal_to`` raises her heal line for this call (FarmTask.heal_first,
         at most 0.98).
         """
         flee_below = (self.flee_below if line is None else
                       min(self.flee_below, float(line)))
-        heal_below = (self.heal_below if top_up else
-                      min(self.heal_below, flee_below))
+        heal_below = (self.heal_below if heal_line is None else
+                      max(flee_below, min(self.heal_below, float(heal_line))))
+        heal_below = heal_below if top_up else min(heal_below, flee_below)
         # A higher line for this tick: room for the next burst
         # (FarmTask.heal_first). It raises only a heal she can use now:
         # waiting for SP keeps the usual line, so she never stands idle
@@ -7162,20 +7165,29 @@ class FarmTask(BotTask):
     # The graded fight line (graded_fight_line) never drops below this:
     # below it the fixed lines decide, whatever the outlook says.
     GRADED_FLEE_MIN = 0.50
+    # Her flee line in a graded fight is this far under the graded line
+    # (her heal line there), never below RECALL_HARD_FLOOR plus
+    # HEAL_FIRST_MARGIN: a heal in between holds her square.
+    GRADED_HEAL_BAND = 0.10
+
+    def graded_build(self, client: AtrinikClient) -> bool:
+        """Whether the every-build rules (graded_fight_line,
+        melee_pack_fight) apply: not a fielded caster build, dry or not,
+        and not spell-only training, which keep their own rules."""
+        return not self.fielded_caster and not self.spell_only_training(client)
 
     def graded_fight_line(self, client: AtrinikClient,
                           fighters: list) -> float | None:
-        """Her flee line in a fight her outlook holds (owner report,
+        """Her heal line in a fight her outlook holds (owner report,
         2026-12-21: she healed at 64-82% in a pack she could win): the
         share the next burst of ``fighters`` (danger_outlook, their
         learned kinds included) needs to leave her above
         RECALL_HARD_FLOOR and danger.BURST_MARGIN before her first heal,
         plus HEAL_FIRST_MARGIN, never below GRADED_FLEE_MIN; or None
         without fighters or when the outlook fails (then the fixed lines
-        decide, and the recall rules after them). The farm tick takes the
-        lower of it and its fixed line; a fight on the graded line heals
-        only at it (SafetyPolicy.enforce ``line``, no top-up) or for the
-        next burst (heal_first)."""
+        decide, and the recall rules after them). The farm tick heals at
+        it (SafetyPolicy.enforce ``heal_line``) or for the next burst
+        (heal_first), and flees GRADED_HEAL_BAND under it."""
         if not fighters:
             return None
         stats = client.state.stats
@@ -7232,21 +7244,22 @@ class FarmTask(BotTask):
 
     async def melee_pack_fight(self, client: AtrinikClient, pack: list,
                                fight_ids: set[int]) -> str:
-        """A pack of two or more for a build that is not a fielded cone
-        caster or spell-only training (those keep pack_cast's rules).
+        """A pack of two or more for a build that is not a fielded caster
+        or spell-only training (graded_build; those keep pack_cast's rules).
 
         "cast": she cast her pack cone (pack_cone_spell) at the shot
         covering the most adds (best_cone_shot ``adds_first``; at least
-        two of the fight), when it is not hopeless (cone_pack_hopeless)
-        and her SP beyond the healing reserve pays it now. "melee": she
-        fights it with her weapon, the adds first (pack_add_first), while
-        her outlook holds (graded_fight_line), when her cone can take the
-        pack (up to PACK_CAST_STRONG_MAX) or all but at most one member are
-        clearly weaker than her (weak_threat_count; up to
+        two of the fight): it is not hopeless (cone_pack_hopeless, up to
+        PACK_CAST_STRONG_MAX), her SP beyond the healing reserve pays it
+        now and such a shot exists. "hold": the same, but her timer still
+        runs: combat off until the cast goes. "melee": no cone this tick;
+        she fights it with her weapon, the adds first (pack_add_first),
+        while her outlook holds (graded_fight_line), when all but at most
+        one member are clearly weaker than her (weak_threat_count; up to
         PACK_CAST_MAX_PACK). "" when she splits it as before
         (_pack_split_reason says why): a "split" lesson, an out-of-league
         kind, neither of those, a larger pack, or an outlook that fails."""
-        if self.cone_caster_spell(client) is not None or self.spell_only_training(client):
+        if not self.graded_build(client):
             return ""
         if "split" in self.pack_tactics(client, pack):
             self._pack_split_reason = "lesson-split"
@@ -7257,21 +7270,33 @@ class FarmTask(BotTask):
         spell = self.pack_cone_spell(client)
         hopeless = (self.cone_pack_hopeless(client, pack, spell)
                     if spell is not None else "no-cone")
-        cone = not hopeless
-        if cone:
-            if (self.offensive_spell_affordable(client, spell) and
-                    await self.cone_pack_cast(client, pack, spell, fight_ids,
-                                              min_covered=2, adds_first=True)):
+        if not hopeless and not self.offensive_spell_affordable(client, spell):
+            hopeless = "low-sp"
+        shot = (self.best_cone_shot(
+            client, [entry for entry in pack if entry[0] <= self.CONE_MAX_RANGE],
+            fight_ids, min_covered=2, adds_first=True) if not hopeless else None)
+        if not hopeless and shot is None:
+            hopeless = "no-shot"
+        if not hopeless:
+            if await self.cone_pack_cast(client, pack, spell, fight_ids,
+                                         min_covered=2, adds_first=True):
                 self._pack_split_reason = ""
                 self._pack_mode = (time.time(), "cast", len(pack))
                 return "cast"
-        elif self.weak_threat_count(client, pack) < len(pack) - 1:
+            # Her timer runs: combat off until the cast goes, or her own
+            # swing would take the timer and the server drop the cast
+            # (cast_timer_ready), as a fielded caster holds.
+            if getattr(client.state, "combat", False):
+                await client.set_combat(False)
+            self._pack_split_reason = ""
+            self._pack_mode = (time.time(), "hold", len(pack))
+            return "hold"
+        if self.weak_threat_count(client, pack) < len(pack) - 1:
             # No cone for it, and more than one member not clearly weaker
             # than her: a blind outlook (no hits yet) is no evidence.
             self._pack_split_reason = hopeless
             return ""
-        largest = self.PACK_CAST_STRONG_MAX if cone else self.PACK_CAST_MAX_PACK
-        if len(pack) > largest:
+        if len(pack) > self.PACK_CAST_MAX_PACK:
             self._pack_split_reason = f"pack-of-{len(pack)}"
             return ""
         if self.graded_fight_line(client, pack) is None:
@@ -12060,13 +12085,17 @@ class FarmTask(BotTask):
         # A fight her outlook holds has the graded line (graded_fight_line):
         # never the fixed one's 83-94%, which healed her through a pack
         # she could win (owner report, 2026-12-21).
-        # A fielded cone caster keeps her own pack rules (CONE_PACK_FLEE,
-        # cone_fighting, heal_first).
+        # A fielded caster (her own pack rules: CONE_PACK_FLEE,
+        # cone_fighting, heal_first) and spell-only training keep theirs.
         graded = (self.graded_fight_line(client, fighters_near)
                   if (fight_contact or fighters_near) and
-                  self.cone_caster_spell(client) is None else None)
+                  self.graded_build(client) else None)
         if graded is not None:
-            dynamic_flee = min(dynamic_flee, graded)
+            # She heals at the graded line and flees GRADED_HEAL_BAND under
+            # it: a heal in the band holds her square, as before.
+            dynamic_flee = min(dynamic_flee, max(
+                self.RECALL_HARD_FLOOR + self.HEAL_FIRST_MARGIN,
+                graded - self.GRADED_HEAL_BAND))
         isolated_kite = bool(
             self.neutral_targets and nearby_count == 1 and
             self._engaged_target is not None and
@@ -12088,9 +12117,7 @@ class FarmTask(BotTask):
         # Above the flee line a fielded cone caster with SP fights back
         # rather than stop to top up (cone_fighting): a heal would cost the
         # cast it shares her action timer with.
-        # On the graded line no build tops up either: she heals at that
-        # line or for the next burst (heal_first).
-        top_up = graded is None and not self.cone_fighting(
+        top_up = not self.cone_fighting(
             client, initial_threats, active_threat, fight_contact)
         # Before the next burst she heals higher than her heal line
         # (heal_first): to where that burst leaves her above the floor.
@@ -12138,8 +12165,9 @@ class FarmTask(BotTask):
         # Without a top-up (cone_fighting) safety still settles heals and
         # feeds her; the flee line above still heals or retreats.
         if (not finish_before_healing and not isolated_kite and
-                not await self.safety.enforce(client, top_up=top_up, heal_to=heal_to,
-                                              line=graded)):
+                not await self.safety.enforce(
+                    client, top_up=top_up, heal_to=heal_to, heal_line=graded,
+                    line=(dynamic_flee if graded is not None else None))):
             self._last_action = time.monotonic()
             return
         # Safety has had its say: a passer-by's hit that turned combat on
@@ -12265,8 +12293,15 @@ class FarmTask(BotTask):
             # Any other build clears a pack it wins: its cone at the adds,
             # then its weapon on them, the dangerous one last
             # (melee_pack_fight).
-            fight = await self.melee_pack_fight(client, nearby_pack, fight_ids)
-            if fight == "cast":
+            # Never a set-aside pull: a pack holding one is split as before.
+            if any(entry[3].target_id in pulled_aside_ids
+                   for entry in nearby_pack):
+                fight = ""
+                if self.graded_build(client):
+                    self._pack_split_reason = "set-aside"
+            else:
+                fight = await self.melee_pack_fight(client, nearby_pack, fight_ids)
+            if fight in ("cast", "hold"):
                 self._last_action = time.monotonic()
                 return
             if fight == "melee":

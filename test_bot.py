@@ -45531,7 +45531,7 @@ def lock_graph(drop=()):
         key_carriers={
             "underground_city_key1": [carrier("/uc/vlassa", 18, 3, "Vlassa",
                                               "Underground City Key 1")],
-            "underground_city_key_drow": [carrier("/uc/vlassa", 4, 17, "kobold shaman",
+            "underground_city_key_drow": [carrier("/uc/vlassa", 4, 17, "drow annihilator",
                                                   "Underground City Drow Key")],
             "uc_one_way": [carrier("/uc/vlassa", 5, 5, "drow", "one way key")],
             "brynknot_sewer": [carrier("/uc/vlassa", 6, 6, "rat", "sewer key")],
@@ -60210,15 +60210,45 @@ class MeleePackClearTests(unittest.TestCase):
         self.assertIn(client.aimed[0], (100, 101, 102))
         self.assertIn("farm-pack-cast", base.actions(client))
         self.assertEqual(self.splits(client), [])
-        # Between casts her weapon takes the add beside her, never the
-        # caster (caster_first): combat on, that add selected.
+        # While her timer runs she holds combat off for the next cast: her
+        # own swing would take the timer and the server drop the cast.
         task._last_action -= 0.5
         base.tick(client, task)
         self.assertEqual(len(base.casts(client)), 1)
+        self.assertNotIn(True, client.combat)
+        self.assertEqual(task._pack_mode[1], "hold")
+        # Once the server takes a cast, the next goes, none dropped.
+        base.wait(client, task, damage=12)
+        base.tick(client, task)
+        self.assertEqual((len(base.casts(client)), client.dropped), (2, []))
+        self.assertEqual(self.splits(client), [])
+        # Out of SP for the cone, her weapon takes the add beside her,
+        # never the caster (caster_first), with the adds clearly weaker.
+        client.state.stats["sp"] = 0
+        task.outclassed_ids = self.weaker({100, 101, 102})
+        base.wait(client, task)
+        base.tick(client, task)
+        self.assertEqual(len(base.casts(client)), 2)
         self.assertEqual(client.targets[-1][2], 100)
         self.assertTrue(client.combat[-1])
         self.assertEqual(self.splits(client), [])
         self.assertEqual(task._pack_mode[1], "melee")
+
+    def test_a_pack_holding_a_set_aside_pull_is_split(self):
+        base, client, task = self.melee((9, 8), (10, 9), (10, 7))
+        task.pulled_aside = lambda client, obj, distance: obj.target_id == 101
+        base.tick(client, task)
+        self.assertEqual(base.casts(client), [])
+        self.assertTrue(self.splits(client)[0].endswith(" reason=set-aside"))
+
+    def test_fielded_and_spell_only_builds_keep_their_rules(self):
+        base, client, task = self.melee((9, 8), (10, 9), cone=False)
+        task.outclassed_ids = self.weaker({100, 101})
+        task.fielded_caster = True
+        self.assertFalse(task.graded_build(client))
+        base.tick(client, task)
+        self.assertIsNone(task._graded)
+        self.assertTrue(self.splits(client))
 
     def test_without_a_cone_only_weak_adds_are_fought(self):
         # No cone, and the adds not known to be weaker than her: a blind
@@ -60257,6 +60287,25 @@ class MeleePackClearTests(unittest.TestCase):
         self.assertTrue(client.combat[-1])
         self.assertIsNotNone(task._graded)
         self.assertEqual(task._graded[1], task.GRADED_FLEE_MIN)
+        # At 45%, in the band under the graded heal line and above its
+        # flee line, she heals with no retreat step.
+        base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
+                                        caster=None, hp=166)
+        task.safety.flee_below, task.safety.heal_below = 0.83, 0.97
+        task.outclassed_ids = self.weaker({100, 101, 102})
+        base.tick(client, task)
+        self.assertIn(base.HEAL, [tag for _, tag in client.fired])
+        self.assertEqual(client.direct_moves, [])
+        # The same, her swing's timer running: the heal waits for it, and
+        # she holds her square rather than step away (no flee).
+        base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
+                                        caster=None, hp=166)
+        task.safety.flee_below, task.safety.heal_below = 0.83, 0.97
+        task.outclassed_ids = self.weaker({100, 101, 102})
+        base.answer(client, 2.0)
+        base.tick(client, task)
+        self.assertNotIn(base.HEAL, [tag for _, tag in client.fired])
+        self.assertEqual(client.direct_moves, [])
         # At 40%, below the graded line, she heals.
         base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
                                         caster=None, hp=150)
