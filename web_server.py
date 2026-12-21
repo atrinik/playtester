@@ -68,6 +68,15 @@ STATIC = Path(__file__).with_name("web_static")
 # no plugins, no framing and no <base> rewriting.
 # The longest the Knowledge tab waits for a locked database (seconds).
 KNOWLEDGE_READ_TIMEOUT = 0.25
+def _lead_status(client: Any) -> dict[str, Any]:
+    """The lead reader's counters (leads.py), or off."""
+    reader = getattr(client, "leads", None)
+    try:
+        return reader.status() if reader is not None else {"active": False}
+    except Exception:
+        return {"active": False}
+
+
 # Characters of each world knowledge row /api/knowledge sends.
 WORLD_EXCERPT = 400
 # /api/search (embeddings.py): its scopes and the longest query.
@@ -1721,6 +1730,7 @@ class WebControlServer:
                 "facts": facts, "fact_counts": fact_counts,
                 "hypothesis_counts": hypothesis_counts,
                 "world": world, "world_counts": world_counts, "leads": leads,
+                "lead_reader": _lead_status(self.client),
                 "persist_tile_facts": bool(getattr(
                     self.client.config, "persist_tile_facts", False)),
                 "authored_index": getattr(self.client, "authored_content", None) is not None}))

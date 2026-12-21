@@ -719,6 +719,7 @@ class BotMemory:
                        text_hash TEXT NOT NULL,
                        text TEXT NOT NULL,
                        read_by TEXT NOT NULL DEFAULT '',
+                       summary TEXT NOT NULL DEFAULT '',
                        UNIQUE (server, account, character, kind, source_key, text_hash)
                    )""")
             db.execute(
@@ -1063,7 +1064,7 @@ class BotMemory:
                 (*scope, kind, max(0, int(cap))))
 
     KNOWLEDGE_COLUMNS = ("id", "kind", "source_key", "name", "origin", "map", "x", "y",
-                         "first_at", "last_at", "seen", "text", "read_by")
+                         "first_at", "last_at", "seen", "text", "read_by", "summary")
 
     def knowledge(self, character: str, *, kinds: Iterable[str] = (), limit: int = 100,
                   unread_by: str = "", newest_first: bool = True,
@@ -1111,17 +1112,24 @@ class BotMemory:
         return {kind: int(count) for kind, count in rows}
 
     def mark_knowledge_read(self, character: str, ids: Iterable[int], reader: str, *,
-                            timeout: float = 10.0) -> None:
-        """Mark rows read by a reader (a model and prompt version)."""
-        marked = [(reader, self.server, self.account, character.casefold(), int(i))
-                  for i in ids]
+                            summary: str | None = None, timeout: float = 10.0) -> None:
+        """Mark rows read by a reader (a model and prompt version), with
+        the summary it gave when one is given."""
+        scope = (self.server, self.account, character.casefold())
+        marked = [int(i) for i in ids]
         if not marked:
             return
         with self._connect(timeout) as db:
-            db.executemany(
-                """UPDATE knowledge SET read_by = ?
-                   WHERE server = ? AND account = ? AND character = ? AND id = ?""",
-                marked)
+            if summary is None:
+                db.executemany(
+                    """UPDATE knowledge SET read_by = ?
+                       WHERE server = ? AND account = ? AND character = ? AND id = ?""",
+                    [(reader, *scope, i) for i in marked])
+            else:
+                db.executemany(
+                    """UPDATE knowledge SET read_by = ?, summary = ?
+                       WHERE server = ? AND account = ? AND character = ? AND id = ?""",
+                    [(reader, str(summary)[:600], *scope, i) for i in marked])
 
     LEAD_COLUMNS = ("id", "kind", "subject", "detail", "map", "knowledge_id", "model",
                     "created_at", "updated_at", "status", "note")

@@ -4520,6 +4520,13 @@ class AtrinikClient:
         service.offer(embeddings.NPC, f"npc:{digest}", f"{title}: {interface.text}",
                       {"source": "npc", "name": title, "map": self.state.map.path})
 
+    def knowledge_learned(self, entry: "knowledge.Entry", row_id: int) -> None:
+        """A new knowledge row (knowledge.store): the lead reader reads it
+        at its next paced turn (an event set, no I/O)."""
+        reader = getattr(self, "leads", None)
+        if reader is not None and getattr(reader, "active", False):
+            reader.offer(row_id)
+
     def _learn_dialogue(self, interface: InterfaceState) -> None:
         """An NPC's dialog page for her world knowledge (knowledge.py)."""
         if not interface.title or not interface.text.strip():

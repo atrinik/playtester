@@ -312,5 +312,122 @@ class KnowledgeCaptureTests(unittest.TestCase):
             self.assertNotIn("from . import knowledge", source, name)
 
 
+def _completion(content, finish="stop"):
+    import json
+    return json.dumps({"choices": [{"finish_reason": finish,
+                                    "message": {"role": "assistant",
+                                                "content": content}}]}).encode()
+
+
+class LeadReaderTests(unittest.TestCase):
+    """A local model reads each new text once, paced, off the loop (leads.py)."""
+
+    def setUp(self):
+        from . import knowledge, leads
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.client = _KnowledgeClient(directory.name)
+        self.now = [1_000_000.0]
+        self.sent = []
+        self.replies = []
+
+        def transport(url, headers, body, timeout):
+            import json
+            self.sent.append((url, json.loads(body)))
+            return self.replies.pop(0)
+
+        self.reader = leads.LeadReader(
+            "http://models.lab:11434/v1", model="medium", store=lambda: self.client.memory,
+            character=lambda: "Sera", transport=transport, clock=lambda: self.now[0])
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.NPC, "npc:mill", "Miller Tom", "live",
+            "The old mill to the north hides a cellar full of rats. Bring me "
+            "a rat tail and I will pay you.", at=self.now[0]))
+
+    def answer(self, data):
+        import json
+        self.replies.append((200, _completion(json.dumps(data))))
+
+    def test_a_text_is_read_once_into_a_summary_and_checked_leads(self):
+        self.answer({"summary": "The miller wants rat tails from his cellar.", "leads": [
+            {"kind": "quest", "subject": "rat tail", "detail": "the miller pays for one"},
+            {"kind": "place", "subject": "old mill", "detail": "north, rats in the cellar"},
+            # Not in the text, and not a kind: discarded.
+            {"kind": "place", "subject": "Dragon Peak", "detail": "invented"},
+            {"kind": "treasure", "subject": "cellar", "detail": ""}]})
+        self.assertEqual(self.reader.step(), self.reader.pace)
+        url, request = self.sent[0]
+        self.assertTrue(url.endswith("/v1/chat/completions"))
+        self.assertEqual(request["model"], "medium")
+        self.assertNotIn("think", request)
+        self.assertIn("Miller Tom", request["messages"][1]["content"])
+        leads = {(lead["kind"], lead["subject"]) for lead in self.client.memory.leads("Sera")}
+        self.assertEqual(leads, {("quest", "rat tail"), ("place", "old mill")})
+        (row,) = self.client.memory.knowledge("Sera")
+        self.assertEqual(row["summary"], "The miller wants rat tails from his cellar.")
+        self.assertEqual(self.reader.status()["discarded"], 2)
+        # Paced: nothing more is sent before PACE_SECONDS, and the row is
+        # never read again.
+        self.assertGreater(self.reader.step(), 0)
+        self.now[0] += self.reader.pace
+        self.reader.step()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_reasoning_only_answers_the_text_with_nothing(self):
+        self.replies.append((200, _completion("", finish="length")))
+        self.reader.step()
+        (row,) = self.client.memory.knowledge("Sera")
+        self.assertEqual(row["read_by"], self.reader.tag)
+        self.assertEqual(self.reader.status()["no_answer"], 1)
+
+    def test_an_endpoint_error_backs_off_and_keeps_the_text_unread(self):
+        from . import leads
+        self.replies.append((503, b"busy"))
+        self.assertEqual(self.reader.step(), self.reader.pace)
+        self.assertEqual(self.reader.backoff_until, self.now[0] + leads.BACKOFF_START)
+        (row,) = self.client.memory.knowledge("Sera")
+        self.assertEqual(row["read_by"], "")
+
+    def test_the_daily_digest_uses_the_large_model(self):
+        from . import knowledge, leads
+        from .local_model import endpoint_url
+        reader = self.reader
+        reader.digest_url = endpoint_url("http://chat.lab:4000/v1")
+        reader.digest_model = "large"
+        self.client.memory.record_lead("Sera", {"kind": "place", "subject": "old mill",
+                                                "detail": "north"}, cap=10)
+        self.replies.append((200, _completion("Today I heard of an old mill to the north.")))
+        reader.step()
+        url, request = self.sent[0]
+        self.assertTrue(url.startswith("http://chat.lab:4000/"))
+        self.assertEqual(request["model"], "large")
+        self.assertNotIn("think", request)
+        self.assertIn("old mill", request["messages"][1]["content"])
+        (digest,) = self.client.memory.knowledge("Sera", kinds=(leads.DIGEST,))
+        self.assertIn("old mill", digest["text"])
+        # Not due again for a day; the medium reader takes the next turn.
+        self.now[0] += reader.pace
+        self.answer({"summary": "s", "leads": []})
+        reader.step()
+        self.assertEqual(self.sent[-1][1]["model"], "medium")
+        self.assertGreater(reader.digest_due_at, self.now[0] + 3600)
+        # The digest is not a text the reader reads, nor lore.
+        self.assertNotIn(leads.DIGEST, knowledge.KINDS)
+
+    def test_a_digest_the_large_model_cannot_give_waits_an_hour(self):
+        from . import leads
+        from .local_model import endpoint_url
+        self.reader.digest_url = endpoint_url("http://chat.lab:4000/v1")
+        self.reader.digest_model = "large"
+        self.replies.append((502, b"game started"))
+        self.reader.step()
+        self.assertEqual(self.reader.digest_due_at, self.now[0] + leads.DIGEST_RETRY_SECONDS)
+        self.assertIsNone(self.reader.backoff_until)
+
+    def test_offer_is_only_a_wake(self):
+        self.reader.offer(1)
+        self.assertEqual(self.sent, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -62621,7 +62621,8 @@ from .test_movement import (DoorStepTests, LivePulseTests,  # noqa: E402,F401
 
 
 # Her knowledge of the world and the slow gear examine (test_knowledge.py).
-from .test_knowledge import KnowledgeCaptureTests, SlowExamineTests  # noqa: E402,F401
+from .test_knowledge import (KnowledgeCaptureTests, LeadReaderTests,  # noqa: E402,F401
+                             SlowExamineTests)
 
 
 if __name__ == "__main__":
