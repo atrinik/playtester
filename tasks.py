@@ -1934,10 +1934,14 @@ HEAL_FAILED_MESSAGE = re.compile(r"^The healing spell fails!", re.I)
 # swing's timer when that is longer.
 FIRE_TOLD_SECONDS = 1.25
 # A heal refused while her timer ran on the server, though hers had run out,
-# is sent again after two server ticks, usually the clocks' difference. In
-# the time the server says it no more, a heal with no answer for as long is
-# taken as dropped again, and sent again.
+# is sent again after two server ticks, usually the clocks' difference.
 HEAL_RECOVERING_RETRY_SECONDS = 0.25
+# In the time the server says it no more, a heal with no answer for this
+# long is taken as dropped again, and sent again. Longer than a slow round
+# trip (200 ms) and the server tick that runs the cast: sooner, a heal still
+# being answered would be sent twice, and the second one's refusal would
+# start that time anew.
+HEAL_TOLD_WAIT_SECONDS = 0.5
 # One server tick (max_time, 125 ms): a healing cast waits this long past
 # the end of her action timer as the client counts it down.
 HEAL_TIMER_MARGIN = 0.125
@@ -2212,6 +2216,9 @@ class SafetyPolicy:
         default=None, init=False, repr=False)
     # No heal before this: the server refused the last one with a word.
     _heal_retry_at: float = field(default=0.0, init=False, repr=False)
+    # Combat stays off until then: the retry of a heal her action timer
+    # refused, which her swing would otherwise beat to the timer's end.
+    _heal_hold_until: float = field(default=0.0, init=False, repr=False)
     # A heal device being readied: (tag, applied at).
     _heal_readied: tuple[int, float] | None = field(
         default=None, init=False, repr=False)
@@ -2381,9 +2388,9 @@ class SafetyPolicy:
         without waiting out the cooldown. Told that her action timer still
         ran (FIRE_RECOVERING_MESSAGE): the same race if her swing's timer
         answered too, else recorded as heal-recovering and sent again after
-        HEAL_RECOVERING_RETRY_SECONDS; a heal with no answer just after
-        (fire_told_recently) is recorded the same, after that short a wait,
-        and sent again at once. Told that the spell
+        HEAL_RECOVERING_RETRY_SECONDS, combat off meanwhile; a heal with no answer just after
+        (fire_told_recently) is recorded the same after
+        HEAL_TOLD_WAIT_SECONDS, and sent again at once. Told that the spell
         or skill is not hers (FIRE_NOT_HERS_MESSAGE): recorded as
         heal-refused, and that heal gives way to her others as a refused
         device does. No answer and no timer for
@@ -2400,13 +2407,16 @@ class SafetyPolicy:
                       FIRE_RECOVERING_MESSAGE.match(answer) is not None)
         timer = (heal_timer_answer(client, pending, self.heal_confirm_seconds)
                  if answer is None or recovering else None)
-        # Dropped again just after the server said her timer still runs: it
-        # says nothing now, so she does not wait the full time for a word.
+        if recovering and timer in ("taken", "failed"):
+            # The cast's own timer: the word was for an earlier FIRE.
+            answer, recovering = None, False
+        # Just after the server said her timer still runs it says nothing if
+        # it drops another, so she does not wait the full time for a word.
         again = (answer is None and timer is None and
                  pending[3] in TIMED_HEAL_TYPES and
                  fire_told_recently(client, pending[0], recovering=True))
         if (answer is None and timer is None and now - pending[0] <
-                (HEAL_RECOVERING_RETRY_SECONDS if again
+                (HEAL_TOLD_WAIT_SECONDS if again
                  else self.heal_confirm_seconds)):
             return
         self._heal_pending = None
@@ -2437,6 +2447,7 @@ class SafetyPolicy:
                      "the server; retrying", name)
             if recovering:
                 self._heal_retry_at = now + HEAL_RECOVERING_RETRY_SECONDS
+                self._heal_hold_until = self._heal_retry_at
             if recorder is not None:
                 recorder("heal-recovering", f"via {name}")
             return
@@ -2482,6 +2493,21 @@ class SafetyPolicy:
             # A FIRE (not a potion or scroll applied) with no timer and no
             # word: one of the server's silent drops.
             refusal("unanswered", via)
+
+    @staticmethod
+    async def _heal_combat_off(client: AtrinikClient) -> None:
+        """Turn combat off while a heal waits for her action timer, keeping
+        what to restore (_restore_heal_combat)."""
+        if not getattr(client.state, "combat", False):
+            return
+        # A hit turns combat mode back on (attack_player_retarget), so this
+        # repeats on each tick of the wait. Any other combat-off drops the
+        # restore (AtrinikClient.set_combat): it is set after this one.
+        force = getattr(client, "heal_combat_force", None)
+        if force is None:
+            force = bool(getattr(client.state, "combat_force", False))
+        await client.set_combat(False)
+        _set_client(client, "heal_combat_force", force)
 
     async def _restore_heal_combat(self, client: AtrinikClient) -> None:
         """Turn combat back on if a heal turned it off for her action timer.
@@ -2540,16 +2566,7 @@ class SafetyPolicy:
             # that answers the cast is kept as it arrives (_settle_heal).
             install_caster_combat_guard(client)
             install_action_timer_log(client)
-            if getattr(client.state, "combat", False):
-                # A hit turns combat mode back on (attack_player_retarget),
-                # so this repeats on each tick of the wait. Any other
-                # combat-off drops the restore (AtrinikClient.set_combat):
-                # it is set after this one.
-                force = getattr(client, "heal_combat_force", None)
-                if force is None:
-                    force = bool(getattr(client.state, "combat_force", False))
-                await client.set_combat(False)
-                _set_client(client, "heal_combat_force", force)
+            await self._heal_combat_off(client)
             # One server tick of margin on a running timer: the client's
             # countdown can run out just before the server's.
             if (float(client.state.stats.get("action_time", 0) or 0) > 0 and
@@ -2629,6 +2646,11 @@ class SafetyPolicy:
                 # fighting).
                 if await self._heal(client, heal, now):
                     self._heal_action = now
+            elif now < self._heal_hold_until:
+                # Her timer refused the last one: the retry goes in two
+                # server ticks, before her swing can take the timer.
+                await self._heal_combat_off(client)
+                _set_client(client, "heal_waiting_until", self._heal_hold_until)
             else:
                 # Between heals she fights back as before: combat off
                 # without a real retreat left surrounded characters

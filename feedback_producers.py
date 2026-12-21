@@ -450,7 +450,7 @@ def heal_unanswered(heal: str, count: int, *, stats: dict[str, Any],
                 "request 702 drops a cast without a word when it finds no "
                 "such spell or skill, or her action timer still runs; a "
                 "newer one says which, so there a cast with no word is "
-                "another fault."),
+                "probably another fault."),
             "where": prose("Her safety policy (tasks.py ", name("SafetyPolicy._heal"),
                            ", ", name("SafetyPolicy._settle_heal"), "); the server's ",
                            name("socket/request.c"), " FIRE checks."),

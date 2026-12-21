@@ -2415,7 +2415,9 @@ Now (`SafetyPolicy.enforce`, `_heal`):
     (`heal-lost-to-swing`). Otherwise the client's countdown ended before
     the server's: it is recorded as `heal-recovering` and sent again after
     two server ticks (`HEAL_RECOVERING_RETRY_SECONDS`), not after a second
-    of waiting for an answer;
+    of waiting for an answer. Combat stays off for those ticks, or her
+    swing would take the timer as it runs out. If the heal's own timer came
+    too, the word was for an earlier cast and the heal counts as taken;
   - "You don't have that spell or skill." or "You lack the skill to use
     that.": recorded as `heal-refused`, and that heal gives way to her
     others for 20 s, as a refused device does (below).
@@ -2424,8 +2426,9 @@ Now (`SafetyPolicy.enforce`, `_heal`):
   a cast it drops just after gets no word, whichever cast was told
   (`note_fire_told`, on each server line). After "You are still
   recovering." such a heal (`fire_told_recently`) is recorded as
-  `heal-recovering` too, once it has no answer for the same two ticks, and
-  sent again. None of these is a silent drop: they count neither towards the `heal_unanswered`
+  `heal-recovering` too, once it has no answer for
+  `HEAL_TOLD_WAIT_SECONDS` (0.5 s, longer than a slow round trip), and sent
+  again. None of these counts as a silent drop: they count neither towards the `heal_unanswered`
   draft nor towards the server-silence draft, and nor does a dropped cone
   the server said a word about.
 - **Only a true drop is feedback.** A heal with no answer, and for a cast

@@ -363,6 +363,10 @@ FIRE_RECOVERING_MESSAGE = re.compile(r"^You are still recovering\.", re.I)
 FIRE_NOT_HERS_MESSAGE = re.compile(
     r"^You (?:don't have that spell or skill|"
     r"lack the skill to use that)\.", re.I)
+# A FIRE that named nothing, with nothing readied (a recall's fire(0)): no
+# heal's answer, but it starts the server's quiet time as the others do.
+FIRE_NOTHING_MESSAGE = re.compile(
+    r"^You have nothing readied to fire\.", re.I)
 
 
 def note_fire_told(client: Any, text: str, now: float) -> None:
@@ -371,7 +375,8 @@ def note_fire_told(client: Any, text: str, now: float) -> None:
     action timer, so one it drops just after gets no word
     (tasks.fire_told_recently). ``text`` is a server line."""
     recovering = FIRE_RECOVERING_MESSAGE.match(text) is not None
-    if recovering or FIRE_NOT_HERS_MESSAGE.match(text):
+    if (recovering or FIRE_NOT_HERS_MESSAGE.match(text) or
+            FIRE_NOTHING_MESSAGE.match(text)):
         client.fire_told = (now, recovering)
 
 

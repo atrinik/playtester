@@ -51656,6 +51656,59 @@ class HealsLandInMeleeTests(unittest.TestCase):
                                  {"heal-recovering"})
                 self.assertEqual((client.noted, client.refusals), ([], []))
 
+    def test_a_slow_answer_is_no_second_drop(self):
+        # A 200 ms round trip and a server tick: the retry the server took
+        # is still being answered after 0.25 s. She waits for it rather
+        # than send another, whose refusal would start this over.
+        client, server, policy = self.dropped_with_a_word(0.2)
+        self.clock.now += 0.25
+        asyncio.run(policy.enforce(client))
+        self.clock.now += 0.25
+
+        async def slow_fire(direction, tag=0):
+            server.fires.append(self.clock.now)
+
+        client.fire = slow_fire
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(len(server.fires), 2)
+        self.clock.now += 0.25
+        asyncio.run(policy.enforce(client))
+        self.assertTrue(policy.heal_in_flight())
+        self.clock.now += 0.075
+        server.heal()
+        server.set_timer(1.125)
+        self.clock.now += 0.175
+        asyncio.run(policy.enforce(client))
+        self.assertFalse(policy.heal_in_flight())
+        self.assertEqual(len(server.fires), 2)
+        self.assertEqual(len(self.heal_records(client)), 1)
+
+    def test_in_melee_the_retry_goes_before_her_swing(self):
+        # Combat came back on with the dropped cast: it goes off again
+        # until the retry, or her swing takes the timer as it runs out.
+        client, server, policy = self.dropped_with_a_word(0.3)
+        server.combat = client.state.combat = True
+        self.clock.now += 0.1
+        server.tick()
+        asyncio.run(policy.enforce(client))
+        self.assertFalse(server.combat)
+        for _ in range(4):
+            self.clock.now += 0.125
+            server.tick()
+            asyncio.run(policy.enforce(client))
+        self.assertEqual((server.swings, len(server.landed)), (0, 1))
+        # Combat comes back on with the retry.
+        self.assertTrue(server.combat)
+
+    def test_a_casts_own_timer_outweighs_an_earlier_casts_word(self):
+        client, server, policy = self.cast_the_server_drops()
+        sent = policy._heal_pending[0]
+        server.say("You are still recovering.")
+        self.answered_by(client, server, 1.125)
+        asyncio.run(policy.enforce(client))
+        self.assertEqual(policy._last_heal, sent)
+        self.assertEqual(self.heal_records(client), [])
+
     def test_another_casts_word_explains_a_silent_heal(self):
         # The server's quiet time is shared by every FIRE: a bolt was told
         # just before the heal, so the heal it drops gets no word.
@@ -51722,8 +51775,12 @@ class HealsLandInMeleeTests(unittest.TestCase):
         self.assertIsNone(client.fire_told)
         line(0, "You are still recovering.")
         self.assertEqual(client.fire_told, (self.clock.now, True))
-        line(0, "You lack the skill to use that.")
-        self.assertEqual(client.fire_told, (self.clock.now, False))
+        for text in ("You lack the skill to use that.",
+                     "You don't have that spell or skill.",
+                     "You have nothing readied to fire."):
+            client.fire_told = None
+            line(0, text)
+            self.assertEqual(client.fire_told, (self.clock.now, False))
 
     def test_a_silent_drop_long_after_a_word_still_counts(self):
         client, server, policy = self.dropped_with_a_word(0.1)
