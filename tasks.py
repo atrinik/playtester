@@ -13452,8 +13452,9 @@ class BuyShopUpgradeTask(BotTask):
                     recorder(
                         "shop-upgrade-scan",
                         f"stock={len(unpaid)} meaningful={meaningful} "
-                        f"budget-rejected={len(self._rejected)} "
-                        f"bought-before={len(self._bought_before)} "
+                        f"budget-rejected={len(self._rejected)} " +
+                        (f"bought-before={len(self._bought_before)} "
+                         if self._bought_before else "") +
                         "result=no-upgrade")
                 self.complete()
                 return
