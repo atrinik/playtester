@@ -63052,7 +63052,7 @@ class InternalsTests(unittest.TestCase):
 
 # Inventory upkeep: smiths by level, provisions, books (test_upkeep.py).
 from .test_upkeep import (BookLockTests, ProvisionJunkTests,  # noqa: E402,F401
-                          SmithLevelTests, TooPowerfulIdentifyTests)
+                          RepeatedItemTests, SmithLevelTests, TooPowerfulIdentifyTests)
 # Lock, lever and sign trials (lock_trials.py) live in their own module.
 from .test_lock_trials import (LockMemoryTests, LockTrialClientTests,  # noqa: E402,F401
                                LockTrialPreconditionTests, LockTrialRankingTests,

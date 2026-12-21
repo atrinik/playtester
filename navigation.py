@@ -9400,6 +9400,9 @@ class ShopUpgradeSweepTask(BotTask):
     async def tick(self, client: AtrinikClient) -> None:
         if self.status == TaskStatus.READY:
             await self.start(client)
+        # Stock paid since the last tick (here or under another task) is
+        # remembered before anything is bought (issue 235).
+        BuyShopUpgradeTask.note_paid(client)
         unpaid = self._unpaid_inventory(client)
         # A process can restart after pickup but before crossing the shop mat.
         # Reconcile that inherited checkout before inspecting another tile;
@@ -9424,6 +9427,8 @@ class ShopUpgradeSweepTask(BotTask):
                 elif time.monotonic() - self._settlement_complete_at > 5.0:
                     self.fail("shop stock remained unpaid after checkout")
                 return
+            # Paid during this checkout tick: remembered before she leaves.
+            BuyShopUpgradeTask.note_paid(client)
             inherited = self._settlement_inherited
             self.settlement = None
             self._settlement_inherited = False
@@ -9449,6 +9454,10 @@ class ShopUpgradeSweepTask(BotTask):
             # settles payment nor makes the item a valid owned baseline.
             if isinstance(buyer, BuyShopUpgradeTask) and buyer._move_at:
                 if not self._unpaid_inventory(client):
+                    # Paid before this sweep saw it unpaid.
+                    noter = getattr(client, "note_upgrade_purchase", None)
+                    if noter is not None and buyer.purchase_identity_sent:
+                        noter(buyer.purchase_identity_sent)
                     self.purchased = True
                     self.complete()
                     return

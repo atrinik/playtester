@@ -821,6 +821,15 @@ class AtrinikClient:
                 for key, value in quotes.items()
                 if isinstance(key, str) and isinstance(value, dict)
             } if isinstance(quotes, dict) else {}
+            purchases = record.get("upgrade_purchases", {})
+            # Oldest first, as note_upgrade_purchase keeps them.
+            self.state.upgrade_purchases = dict(sorted((
+                (key, float(at))
+                for key, at in (purchases.items() if isinstance(purchases, dict) else ())
+                if isinstance(key, str) and key and
+                isinstance(at, (int, float)) and not isinstance(at, bool) and
+                math.isfinite(at) and at > 0), key=lambda entry: entry[1]))
+            self.state.unpaid_stock = {}
             quarantine = record.get("farm_zone_quarantine", {})
             if isinstance(quarantine, dict):
                 now = time.time()
@@ -971,6 +980,8 @@ class AtrinikClient:
             self.state.route_hazards = {}
             self.state.route_map_visits, self.state.route_edge_uses = {}, {}
             self.state.vendor_quotes = {}
+            self.state.upgrade_purchases = {}
+            self.state.unpaid_stock = {}
             self.state.farm_zone_quarantine = {}
             self.state.farm_xp_yield = {}
             self.state.combat_kinds = {}
@@ -1431,6 +1442,24 @@ class AtrinikClient:
             return
         self._runtime_memory.setdefault(character, {})[
             "vendor_quotes"] = dict(self.state.vendor_quotes)
+        self._persist_character_memory()
+
+    def note_upgrade_purchase(self, identity: str, *, keep: int = 200) -> None:
+        """Persist one shop upgrade she bought (``identity``:
+        tasks.BuyShopUpgradeTask.purchase_identity), keeping the ``keep``
+        most recent."""
+        if not identity:
+            return
+        purchases = self.state.upgrade_purchases
+        purchases.pop(identity, None)
+        purchases[identity] = time.time()
+        while len(purchases) > keep:
+            del purchases[next(iter(purchases))]
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})[
+            "upgrade_purchases"] = dict(purchases)
         self._persist_character_memory()
 
     def set_farm_adaptation(self, key: str, record: dict) -> None:

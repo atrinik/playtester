@@ -420,6 +420,16 @@ class GameState:
     route_edge_uses: dict[str, tuple[float, float]] = field(default_factory=dict)
     vendor_quotes: dict[str, dict[str, int | float | str]] = field(
         default_factory=dict)
+    # Shop upgrades she bought (tasks.BuyShopUpgradeTask.purchase_identity
+    # -> wall-clock time of the purchase), kept in her memory as
+    # upgrade_purchases: one she no longer owns is never bought again
+    # (atrinik/playtester issue 235).
+    upgrade_purchases: dict[str, float] = field(default_factory=dict)
+    # Unpaid shop stock in her pack (tag -> its purchase identity and how
+    # many paid copies she carried when it was seen), until paid or gone
+    # (BuyShopUpgradeTask.note_paid). Not kept across restarts: the next
+    # sweep sees unpaid stock afresh.
+    unpaid_stock: dict[int, tuple[str, int]] = field(default_factory=dict)
     farm_zone_quarantine: dict[str, float] = field(default_factory=dict)
     # Analyzer spot path -> its live-XP record (navigation.FarmCircuitTask.
     # _observe_underperforming_spot): open window seconds and XP, last

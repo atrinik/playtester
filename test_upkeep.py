@@ -1,5 +1,6 @@
 """Inventory upkeep: identify at a smith whose level covers the item, drop
-ordinary provisions where food is obsolete, sell read lore books.
+ordinary provisions where food is obsolete, sell read lore books; buy a
+shop upgrade or drop obsolete food once, not again and again (issue 235).
 
 test_bot imports these cases, so the parallel runner (which loads only
 test_bot) runs them too.
@@ -20,8 +21,8 @@ from .navigation import (CONTENT_ROOT, IDENTIFY_SMITH_LEVELS, IDENTIFY_SMITHS,
                          identify_floors, identify_level_needed, identify_smith,
                          note_too_powerful, smith_fee, smith_unreachable,
                          unidentified_gear)
-from .tasks import (InventoryPolicy, JunkPolicy, MassIdentifyTask, TaskStatus,
-                    obsolete_food)
+from .tasks import (BuyShopUpgradeTask, FarmTask, InventoryPolicy, JunkPolicy,
+                    MassIdentifyTask, TaskStatus, obsolete_food)
 
 
 class _Client:
@@ -372,6 +373,319 @@ class BookLockTests(unittest.TestCase):
         self.assertTrue(sale.junk(lore))
         lore.flags |= c.ITEM_LOCKED
         self.assertFalse(sale.junk(lore))
+
+
+class _ShopClient:
+    """Her at a weapon shop: a shortsword worn, a longsword for sale."""
+
+    def __init__(self, purchases=None, stock_tag=2):
+        skill = Item(99, item_type=c.TYPE_SKILL, name="slash weapons")
+        current = Item(1, flags=c.ITEM_APPLIED, face=1, item_type=c.TYPE_WEAPON,
+                       quality=80, condition=80, required_skill_tag=skill.tag,
+                       name="iron shortsword")
+        coins = Item(3, item_type=c.TYPE_MONEY, name="silver coin", quantity=20)
+        self.faces = {1: "shortsword.101", 2: "longsword.101"}
+        self.state = GameState(phase="playing", player_tag=7)
+        for item in (skill, current, coins):
+            self.state.place_item(item, 7)
+        self.stock = Item(stock_tag, flags=c.ITEM_UNPAID, face=2, item_type=0,
+                          quality=255, name="steel longsword")
+        self.state.place_item(self.stock, 0)
+        self.state.stats["level"] = 9
+        self.state.equipment[c.EQUIP_WEAPON] = current.tag
+        self.state.upgrade_purchases = dict(purchases or {})
+        self.examined, self.moved, self.decisions = [], [], []
+
+    def record_action(self, action, detail=""):
+        self.decisions.append((action, detail))
+
+    def note_upgrade_purchase(self, identity):
+        self.state.upgrade_purchases[identity] = time.time()
+
+    async def examine(self, tag):
+        self.examined.append(tag)
+
+    async def move_item(self, destination, tag, quantity=0):
+        self.moved.append((destination, tag, quantity))
+
+    def buy(self, task):
+        """Examine the stock and pick it up (a shop clone, new tag, unpaid
+        until she crosses the shop mat)."""
+        asyncio.run(task.tick(self))
+        self.state.messages.extend((
+            (0, 0, 0, "It needs a level of 7 in slash weapons to use."),
+            (0, 0, 0, "Qua: 80 Con: 80."),
+            (0, 0, 0, "It would cost you 2 silver coins."),
+        ))
+        asyncio.run(task.tick(self))
+        self.state.remove_item(self.stock.tag)
+        self.state.place_item(Item(20, face=2, item_type=c.TYPE_WEAPON, quality=80,
+                                   condition=80, name="steel longsword",
+                                   flags=c.ITEM_UNPAID), 7)
+        asyncio.run(task.tick(self))
+
+
+class RepeatedItemTests(unittest.TestCase):
+    """Issue 235: she bought the same shop stock, or dropped the same
+    obsolete food, again and again: work that undid itself."""
+
+    def test_she_never_buys_the_same_upgrade_again(self):
+        client = _ShopClient()
+        task = BuyShopUpgradeTask()
+        client.buy(task)
+        self.assertEqual(task.status, TaskStatus.COMPLETE)
+        self.assertEqual(client.moved, [(7, 2, 1)])
+        identity = "longsword.101|steel longsword"
+        self.assertEqual(task.purchase_identity_sent, identity)
+        # Picked up, not yet paid: not hers yet.
+        BuyShopUpgradeTask.note_paid(client)
+        self.assertEqual(client.state.unpaid_stock, {20: (identity, 0)})
+        self.assertEqual(client.state.upgrade_purchases, {})
+        # She crosses the shop mat.
+        client.state.items[20].flags &= ~c.ITEM_UNPAID
+        BuyShopUpgradeTask.note_paid(client)
+        self.assertEqual(client.state.unpaid_stock, {})
+        self.assertIn(identity, client.state.upgrade_purchases)
+        # Live: the sale or storage shed it, and the next sweep found the
+        # same stock (restocked, a new tag) an upgrade again.
+        later = _ShopClient(client.state.upgrade_purchases, stock_tag=40)
+        again = BuyShopUpgradeTask()
+        asyncio.run(again.tick(later))
+        self.assertEqual(later.examined, [])
+        self.assertEqual(later.moved, [])
+        self.assertEqual(again.status, TaskStatus.COMPLETE)
+        self.assertIn(("shop-upgrade-skip", "steel longsword reason=bought-before"),
+                      later.decisions)
+        # Other stock is still weighed as before.
+        other = _ShopClient({"longsword.101|steel longsword +1": time.time()})
+        asyncio.run(BuyShopUpgradeTask().tick(other))
+        self.assertEqual(other.examined, [2])
+
+    def test_a_purchase_is_remembered_only_once_it_is_paid(self):
+        identity = "longsword.101|steel longsword"
+
+        def unpaid_stock(client, tag):
+            item = Item(tag, face=2, item_type=c.TYPE_WEAPON, quality=80,
+                        name="steel longsword", flags=c.ITEM_UNPAID)
+            client.state.place_item(item, 7)
+            return item
+
+        # Unpaid stock taken back to the shop is never hers.
+        client = _ShopClient()
+        unpaid_stock(client, 20)
+        BuyShopUpgradeTask.note_paid(client)
+        client.state.remove_item(20)
+        BuyShopUpgradeTask.note_paid(client)
+        self.assertEqual((client.state.unpaid_stock, client.state.upgrade_purchases),
+                         ({}, {}))
+        # ... even while she carries a paid copy of it.
+        client.state.place_item(Item(24, face=2, item_type=c.TYPE_WEAPON, quality=80,
+                                     name="steel longsword"), 7)
+        unpaid_stock(client, 25)
+        BuyShopUpgradeTask.note_paid(client)
+        client.state.remove_item(25)
+        BuyShopUpgradeTask.note_paid(client)
+        self.assertEqual(client.state.upgrade_purchases, {})
+        # A login renumbers every tag: the unpaid stock and her paid copy
+        # come back under new ones, nothing paid.
+        unpaid_stock(client, 26)
+        BuyShopUpgradeTask.note_paid(client)
+        copy = client.state.items[24]
+        client.state.remove_item(24)
+        client.state.remove_item(26)
+        copy.tag = 27
+        client.state.place_item(copy, 7)
+        unpaid_stock(client, 28)
+        BuyShopUpgradeTask.note_paid(client)
+        self.assertEqual(client.state.upgrade_purchases, {})
+        client.state.remove_item(27)
+        client.state.remove_item(28)
+        BuyShopUpgradeTask.note_paid(client)
+        # Paid with no buyer of this process watching: an inherited
+        # checkout after a restart, or a pickup slower than the buyer's
+        # 2.5 s wait (live: "shop upgrade did not enter inventory").
+        stock = unpaid_stock(client, 21)
+        BuyShopUpgradeTask.note_paid(client)
+        stock.flags &= ~c.ITEM_UNPAID
+        BuyShopUpgradeTask.note_paid(client)
+        self.assertIn(identity, client.state.upgrade_purchases)
+        # Paid and merged under a new tag.
+        client = _ShopClient()
+        unpaid_stock(client, 22)
+        BuyShopUpgradeTask.note_paid(client)
+        client.state.remove_item(22)
+        client.state.place_item(Item(23, face=2, item_type=c.TYPE_WEAPON, quality=80,
+                                     name="steel longsword"), 7)
+        BuyShopUpgradeTask.note_paid(client)
+        self.assertIn(identity, client.state.upgrade_purchases)
+
+    def test_the_sweep_remembers_an_inherited_checkout_once_paid(self):
+        from types import SimpleNamespace
+        from .navigation import ShopUpgradeSweepTask
+        client = _ShopClient()
+        client.state.remove_item(client.stock.tag)
+        stock = Item(30, face=2, item_type=c.TYPE_WEAPON, quality=80,
+                     name="steel longsword", flags=c.ITEM_UNPAID)
+        client.state.place_item(stock, 7)
+        sweep = ShopUpgradeSweepTask(SimpleNamespace(shop_stocks={}, nodes={}), [])
+
+        class Checkout:
+            status = TaskStatus.COMPLETE
+
+            async def tick(self, client):
+                pass
+
+        def begin(client, inherited):
+            sweep.settlement, sweep._settlement_inherited = Checkout(), inherited
+            return True
+
+        sweep._begin_settlement = begin
+        asyncio.run(sweep.tick(client))
+        self.assertEqual(sweep.status, TaskStatus.RUNNING)
+        self.assertEqual(client.state.upgrade_purchases, {})
+        stock.flags &= ~c.ITEM_UNPAID            # across the shop mat
+        asyncio.run(sweep.tick(client))
+        self.assertEqual(sweep.status, TaskStatus.COMPLETE)
+        self.assertIn("longsword.101|steel longsword", client.state.upgrade_purchases)
+
+    def sweep(self):
+        from types import SimpleNamespace
+        from .navigation import ShopUpgradeSweepTask
+        return ShopUpgradeSweepTask(SimpleNamespace(shop_stocks={}, nodes={}), [])
+
+    def test_a_purchase_paid_in_the_sweeps_last_checkout_tick_is_remembered(self):
+        # The flag clears while the checkout walk is awaited; the sweep
+        # completes in that same tick and never ticks again.
+        client = _ShopClient()
+        stock = Item(30, face=2, item_type=c.TYPE_WEAPON, quality=80,
+                     name="steel longsword", flags=c.ITEM_UNPAID)
+        client.state.place_item(stock, 7)
+        sweep = self.sweep()
+
+        class Checkout:
+            status = TaskStatus.RUNNING
+
+            async def tick(self, client):
+                stock.flags &= ~c.ITEM_UNPAID
+                self.status = TaskStatus.COMPLETE
+
+        def begin(client, inherited):
+            sweep.settlement, sweep._settlement_inherited = Checkout(), False
+            return True
+
+        sweep._begin_settlement = begin
+        asyncio.run(sweep.tick(client))
+        self.assertTrue(sweep.purchased)
+        self.assertIn("longsword.101|steel longsword", client.state.upgrade_purchases)
+
+    def test_stock_left_unpaid_by_a_failed_sweep_is_remembered_by_the_next(self):
+        client = _ShopClient()
+        stock = Item(30, face=2, item_type=c.TYPE_WEAPON, quality=80,
+                     name="steel longsword", flags=c.ITEM_UNPAID)
+        client.state.place_item(stock, 7)
+        asyncio.run(self.sweep().tick(client))   # no reachable mat: fails
+        self.assertEqual(client.state.upgrade_purchases, {})
+        stock.flags &= ~c.ITEM_UNPAID            # paid on her way out, later
+        asyncio.run(self.sweep().tick(client))
+        self.assertIn("longsword.101|steel longsword", client.state.upgrade_purchases)
+
+    def test_known_upgrades_bought_before_are_set_aside_too(self):
+        client = _ShopClient({"longsword.101|steel longsword": time.time()})
+        stock = client.stock
+        stock.item_type, stock.quality = c.TYPE_WEAPON, 80
+        task = BuyShopUpgradeTask()
+        self.assertGreaterEqual(task._upgrade_score(client, stock), 0)
+        asyncio.run(task.tick(client))
+        self.assertEqual((client.examined, client.moved), ([], []))
+        self.assertIn(("shop-upgrade-scan", "stock=0 meaningful=0 budget-rejected=0 "
+                       "bought-before=1 result=no-upgrade"), client.decisions)
+
+    def test_an_old_purchase_is_forgotten(self):
+        stale = time.time() - BuyShopUpgradeTask.PURCHASE_MEMORY_SECONDS - 1
+        client = _ShopClient({"longsword.101|steel longsword": stale})
+        asyncio.run(BuyShopUpgradeTask().tick(client))
+        self.assertEqual(client.examined, [2])
+
+    def test_the_purchase_ledger_survives_a_restart(self):
+        import tempfile
+        from pathlib import Path
+        from .client import AtrinikClient, ClientConfig
+        with tempfile.TemporaryDirectory() as directory:
+            config = ClientConfig(host="zoey", account="account-a", character="Sera",
+                                  runtime_state_path=str(Path(directory) / "memory.sqlite3"))
+            client = AtrinikClient(config)
+            client.state.player_name = "Sera"
+            client.load_character_memory("Sera")
+            for index in range(5):
+                client.note_upgrade_purchase(f"face|item {index}", keep=3)
+            client.note_upgrade_purchase("face|item 2", keep=3)
+            self.assertEqual(list(client.state.upgrade_purchases),
+                             ["face|item 3", "face|item 4", "face|item 2"])
+            restored = AtrinikClient(config)
+            restored.load_character_memory("Sera")
+            self.assertEqual(set(restored.state.upgrade_purchases),
+                             {"face|item 2", "face|item 3", "face|item 4"})
+            self.assertEqual(list(restored.state.upgrade_purchases)[-1], "face|item 2")
+
+    def corpse_client(self, *contents):
+        class Client:
+            def __init__(self):
+                self.state = GameState(phase="playing", player_tag=7)
+                self.state.stats.update(hp=32, maxhp=32, food=999, level=1)
+                self.state.food_obsolete = "on"
+                self.state.place_item(Item(80, item_type=c.TYPE_CONTAINER,
+                                           name="kobold corpse"), 0)
+                self.applied, self.moved, self.commands = [], [], []
+
+            async def apply(self, tag):
+                self.applied.append(tag)
+                for item in contents:
+                    self.state.place_item(item, 80)
+
+            async def move_item(self, destination, tag, quantity=0):
+                self.moved.append((destination, tag, quantity))
+                item = self.state.items[tag]
+                self.state.remove_item(tag)
+                self.state.place_item(item, destination)
+
+            async def execute_client_command(self, command):
+                self.commands.append(command)
+
+        return Client()
+
+    def loot(self, client):
+        task = FarmTask(zone="/test")
+        asyncio.run(task.loot_nearby(client))
+        self.assertEqual(client.applied, [80])
+        task._corpse_take_all[80] = (0, 0)
+        for _ in range(4):
+            task._last_action = 0
+            asyncio.run(task.loot_nearby(client))
+        return task
+
+    def test_where_food_is_obsolete_she_leaves_it_in_the_corpse(self):
+        # Live: every corpse's /take all brought food back for the next
+        # obsolete-food drop.
+        client = self.corpse_client(
+            Item(81, item_type=c.TYPE_FOOD, quality=100, name="white grapes"),
+            Item(82, item_type=c.TYPE_GEM, quality=255, name="gem"),
+            Item(83, item_type=c.TYPE_DRINK, quality=100, name="staple beer"))
+        task = self.loot(client)
+        self.assertEqual(client.commands, [])
+        self.assertEqual(client.moved, [(7, 82, 1)])
+        self.assertIn(("", 0, 0), task._ignored_corpse_tiles)
+        self.assertNotIn(80, task._corpse_take_all)
+
+    def test_without_food_or_where_food_matters_she_takes_all(self):
+        gem = Item(82, item_type=c.TYPE_GEM, quality=255, name="gem")
+        client = self.corpse_client(gem)
+        self.loot(client)
+        self.assertEqual(client.commands, ["/take all"])
+        grapes = Item(81, item_type=c.TYPE_FOOD, quality=100, name="white grapes")
+        client = self.corpse_client(grapes)
+        client.state.food_obsolete = "off"
+        self.loot(client)
+        self.assertEqual(client.commands, ["/take all"])
 
 
 if __name__ == "__main__":
