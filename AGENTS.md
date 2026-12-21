@@ -106,8 +106,9 @@
   tick loop. They may set only per-kind tactics from `danger.TACTICS`
   for kinds in her own fight notes, validated and expiring; that is the
   one model answer that reaches a fight, and never past her limits: a
-  tactic never lifts the recall floor, the outlook, the SP budget, an
-  out-of-league split or any safety line. Flee and heal line changes
+  tactic never lifts the recall floor, the outlook, the three-cast
+  minimum, an out-of-league split or any safety line (`engage` only lets
+  a pack of up to four with a caster in reach be fought on three casts). Flee and heal line changes
   stay suggestions for an owner override. Only authored names go into
   a note or her learned kinds, never a player's.
 - The dashboard chat with Sera (docs/CHAT.md, `sera_chat.py`) stays off

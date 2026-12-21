@@ -62,6 +62,10 @@ BURST_MEMORY_SECONDS = 30.0
 POTIONS_COUNTED = 2
 # A healing spell's delay when nothing better is known (her timer, s).
 HEAL_DELAY_DEFAULT = 1.5
+# One more burst, with the steady damage until her first heal lands, must
+# leave her at least this share of her maximum health: no heal follows a
+# burst that kills her, whatever the horizon's credit.
+BURST_MARGIN = 0.10
 # Heal amounts are read from her own heal lines this far back.
 HEAL_SAMPLE_SECONDS = 600.0
 HEALED = re.compile(r"^The spell heals you for (\d{1,9}) hp", re.I)
@@ -118,15 +122,19 @@ def worst_burst(events: Sequence[tuple[float, int, str]],
 
 
 def steady_rate(events: Sequence[tuple[float, int, str]], now: float,
-                window: float) -> float:
+                window: float, sustained: Iterable[str] = ()) -> float:
     """Damage per second over the last ``window``, the worst burst in it
-    left out: the steady pressure (melee, arrows) besides the bursts."""
+    left out: the steady pressure besides the bursts. Hits of a
+    ``sustained`` hitter (a creature in view: its melee or missiles go on
+    every round) always count here, never as a burst."""
     inside = [event for event in events if event[0] >= now - window]
     if not inside or window <= 0:
         return 0.0
-    burst, first, last = worst_burst(inside)
-    rest = sum(amount for stamp, amount, _ in inside) - burst
-    return max(0.0, rest) / window
+    keep = set(sustained)
+    steady = sum(amount for _, amount, who in inside if who in keep)
+    bursty = [event for event in inside if event[2] not in keep]
+    rest = sum(amount for _, amount, _ in bursty) - worst_burst(bursty)[0]
+    return (steady + max(0, rest)) / window
 
 
 def heal_credit(*, sp: int, heal_cost: int, heal_amount: float, heal_delay: float,
@@ -156,6 +164,7 @@ class Outlook:
     horizon: float
     credit: int
     window_damage: int
+    first_heal: float = HEAL_DELAY_DEFAULT
 
     @property
     def projected(self) -> float:
@@ -166,9 +175,17 @@ class Outlook:
         return self.floor * self.maxhp
 
     @property
+    def after_burst(self) -> float:
+        """Her health right after the next burst, before any heal lands."""
+        return self.hp - self.burst - self.steady * self.first_heal
+
+    @property
     def survives(self) -> bool:
-        """She stays above the floor (the owner's "survive the next burst")."""
-        return self.projected > self.floor_hp
+        """She stays above the floor over the horizon, heals paid (the
+        owner's "survive the next burst"), and the burst itself, before the
+        first heal, leaves her BURST_MARGIN of her health."""
+        return (self.projected > self.floor_hp and
+                self.after_burst > BURST_MARGIN * self.maxhp)
 
     @property
     def burst_headroom(self) -> bool:
@@ -185,20 +202,26 @@ class Outlook:
 def outlook(messages: Iterable[Sequence[Any]], *, now: float, hp: int, maxhp: int,
             floor: float, window: float, horizon: float, sp: int, heal_cost: int,
             heal_amount: float, heal_delay: float, potions: Sequence[float],
-            spells: bool = True, known_burst: int = 0) -> Outlook:
+            spells: bool = True, known_burst: int = 0,
+            sustained: Iterable[str] = ()) -> Outlook:
     """Her outlook (module docstring): the worst burst of the last
     BURST_MEMORY_SECONDS (or ``known_burst``, a kind near her she learned,
     when larger), the steady rate of the last ``window``, and the heals
-    she can pay for within ``horizon``."""
+    she can pay for within ``horizon``. Hits of a ``sustained`` hitter (the
+    creatures in view, by plain name: a monster's spell line names the
+    spell, never the monster) are steady damage, not a burst."""
     events = damage_events(messages, now, max(window, BURST_MEMORY_SECONDS))
-    burst = max(worst_burst(events)[0], int(known_burst))
+    keep = {str(name).strip().casefold() for name in sustained}
+    burst = max(worst_burst([event for event in events if event[2] not in keep])[0],
+                int(known_burst))
     return Outlook(
         hp=int(hp), maxhp=max(1, int(maxhp)), floor=float(floor), burst=burst,
-        steady=steady_rate(events, now, window), horizon=float(horizon),
+        steady=steady_rate(events, now, window, keep), horizon=float(horizon),
         credit=heal_credit(sp=int(sp), heal_cost=int(heal_cost),
                            heal_amount=float(heal_amount), heal_delay=float(heal_delay),
                            potions=potions, horizon=float(horizon), spells=spells),
-        window_damage=sum(amount for stamp, amount, _ in events if stamp >= now - window))
+        window_damage=sum(amount for stamp, amount, _ in events if stamp >= now - window),
+        first_heal=float(heal_delay) if heal_delay > 0 else HEAL_DELAY_DEFAULT)
 
 
 def observed_heal_amount(messages: Iterable[Sequence[Any]], now: float) -> float:
@@ -257,6 +280,19 @@ def learn_bursts(kinds: dict, messages: Iterable[Sequence[Any]], *, now: float,
         updated[name] = {"burst": max(int(burst), int(_number(old.get("burst")))),
                          "at": now}
     return load_kinds(updated, now)
+
+
+def map_key(path: str) -> str:
+    """The learned-kinds key of a map: a spell's hit line names the spell,
+    not its caster (classic send_attack_msg prints the hitter, the spell
+    object), so a spell burst is also kept for the map it hit her on."""
+    return "@" + str(path)[-(KIND_CHARACTERS - 1):].casefold()
+
+
+def recent_hitters(messages: Iterable[Sequence[Any]], now: float,
+                   seconds: float = BURST_MEMORY_SECONDS) -> set[str]:
+    """The folded names of what hit her in the last ``seconds``."""
+    return {event[2] for event in damage_events(messages, now, seconds)}
 
 
 def known_burst(kinds: dict, names: Iterable[str]) -> int:
@@ -593,6 +629,12 @@ class LessonReader:
         if memory is None:
             return LESSON_RETRY_SECONDS
         if self._loaded_for != character:
+            if self._loaded_for:
+                # Another character: her notes and lessons are not this one's.
+                with self._lock:
+                    self._notes.clear()
+                    self._new = 0
+                    self._records.clear()
             self._install(load_lessons(memory.load(character, MEMORY_KIND, {}, timeout=5.0),
                                        now))
             self._loaded_for = character

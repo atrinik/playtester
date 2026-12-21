@@ -2504,15 +2504,19 @@ class SafetyPolicy:
         return True
 
     async def enforce(self, client: AtrinikClient, *,
-                      top_up: bool = True) -> bool:
+                      top_up: bool = True, heal_to: float = 0.0) -> bool:
         """Heal, eat and hold for her health; True when she is safe to act.
 
         Without ``top_up`` (a fielded cone caster fighting back,
         FarmTask.cone_fighting) she heals only at the flee threshold; heals
-        are still settled and she still eats.
+        are still settled and she still eats. ``heal_to`` raises her heal
+        line for this call (FarmTask.heal_first, at most 0.98).
         """
         heal_below = (self.heal_below if top_up else
                       min(self.heal_below, self.flee_below))
+        # A higher line for this tick: room for the next burst
+        # (FarmTask.heal_first).
+        heal_below = max(heal_below, min(0.98, float(heal_to or 0.0)))
         stats = client.state.stats
         hp, maxhp = stats.get("hp", 0), stats.get("maxhp", 0)
         # Login marks the character playing just before the first stats
@@ -7017,7 +7021,7 @@ class FarmTask(BotTask):
                 abort[0] not in self.STORM_HANDBACK_REASONS and
                 time.monotonic() < abort[1]):
             return f"storm-{abort[0]}"
-        tactics = {self.kind_tactic(client, entry[3]) for entry in pack}
+        tactics = self.pack_tactics(client, pack)
         if "split" in tactics:
             return "lesson-split"
         cost = max(1, int(spell.extra.get("cost", 0) or 0))
@@ -7025,15 +7029,24 @@ class FarmTask(BotTask):
                  self.healing_mana_reserve(client))
         # Casts her SP beyond the healing reserve and her crystal pay for
         # (types/power_crystal.c: a draw gives min(missing, stored)).
-        casts = (max(0, spare) + max(0, ManaCrystal.known_charge(client) or 0)) // cost
+        maxsp = int(client.state.stats.get("maxsp", 0) or 0)
+        crystal = max(0, ManaCrystal.known_charge(client) or 0)
+        if maxsp > 0:
+            # A draw gives at most what she is missing (power_crystal.c):
+            # one full bar beyond what she has.
+            crystal = min(crystal, maxsp)
+        casts = (max(0, spare) + crystal) // cost
         # Clear the pack rather than run (owner request, 2026-12-21) when
         # she wins it: her outlook holds and her SP pays a cast for every
         # member (PACK_CAST_STRONG_CASTS; an "engage" lesson,
         # PACK_CAST_MIN_CASTS).
-        engage = "engage" in tactics
-        strong = (len(pack) <= self.PACK_CAST_STRONG_MAX and
-                  casts >= (self.PACK_CAST_MIN_CASTS if engage else
-                            max(self.PACK_CAST_MIN_CASTS + 1, len(pack))) and
+        # A pack beyond PACK_CAST_MAX_PACK always needs a cast a member; an
+        # "engage" lesson lets a smaller one with a caster in reach be
+        # fought on PACK_CAST_MIN_CASTS + 1.
+        engage = "engage" in tactics and len(pack) <= self.PACK_CAST_MAX_PACK
+        needed = (self.PACK_CAST_MIN_CASTS + 1 if engage else
+                  max(self.PACK_CAST_MIN_CASTS + 1, len(pack)))
+        strong = (len(pack) <= self.PACK_CAST_STRONG_MAX and casts >= needed and
                   self.pack_outlook_holds(client, pack))
         if len(pack) > self.PACK_CAST_MAX_PACK and not strong:
             return f"pack-of-{len(pack)}"
@@ -7055,32 +7068,53 @@ class FarmTask(BotTask):
 
     # A "heal_first" lesson tops her up to this share before she fights on.
     HEAL_FIRST_RATIO = 0.90
+    # The top-up for the next burst aims this share above what it needs.
+    HEAL_FIRST_MARGIN = 0.05
 
-    def heal_first(self, client: AtrinikClient, fighters: list) -> bool:
-        """Whether she tops up before she casts again (cone_fighting):
-        the next burst (the worst recent one, or a learned kind's among
-        ``fighters``) would leave her at or below RECALL_HARD_FLOOR before
-        any heal, or a "heal_first" lesson covers one of them below
-        HEAL_FIRST_RATIO. The graded step before a recall: heal, then
-        rejoin."""
+    def heal_first(self, client: AtrinikClient, fighters: list) -> float:
+        """The health share she tops up to before she casts again
+        (cone_fighting, FarmTask tick's SafetyPolicy.enforce ``heal_to``),
+        or 0.0: enough that the next burst (the worst recent one, or a
+        learned one of ``fighters``, what hits her or her map) leaves her
+        above RECALL_HARD_FLOOR before any heal, or HEAL_FIRST_RATIO with a
+        "heal_first" lesson for them. The graded step before a recall:
+        heal, then rejoin. Never above 0.98."""
         stats = client.state.stats
-        ratio = (int(stats.get("hp", 0) or 0) /
-                 max(1, int(stats.get("maxhp", 1) or 1)))
-        if ratio < self.HEAL_FIRST_RATIO and any(
-                self.kind_tactic(client, entry[3]) == "heal_first"
-                for entry in fighters):
-            return True
-        view = self.danger_outlook(client, ratio, names=[
-            map_object_semantic(client, entry[3]) for entry in fighters])
-        return not view.burst_headroom
+        maxhp = max(1, int(stats.get("maxhp", 1) or 1))
+        ratio = int(stats.get("hp", 0) or 0) / maxhp
+        names = self.danger_names(client, fighters)
+        view = self.danger_outlook(client, ratio, names=names)
+        target = 0.0
+        if not view.burst_headroom:
+            target = (view.floor_hp + view.burst) / maxhp + self.HEAL_FIRST_MARGIN
+        if "heal_first" in self.pack_tactics(client, fighters):
+            target = max(target, self.HEAL_FIRST_RATIO)
+        target = min(0.98, target)
+        return target if target > ratio else 0.0
 
-    def kind_tactic(self, client: AtrinikClient, obj) -> str:
-        """Her lesson for this creature's kind (danger.LessonReader.tactic;
-        owner decision, 2026-12-21, "Tactics auto"), or ""."""
+    @staticmethod
+    def danger_names(client: AtrinikClient, entries) -> list[str]:
+        """The names her learned kinds and lessons are looked up by: each
+        creature's plain name (``entries``: (distance, x, y, object)), what
+        hit her in the last danger.BURST_MEMORY_SECONDS (a spell's hit line
+        names the spell, not its caster) and her map's key
+        (danger.map_key)."""
+        names = {plain(entry[3].name).casefold() for entry in entries
+                 if plain(entry[3].name)}
+        names |= danger.recent_hitters(getattr(client.state, "messages", ()),
+                                       time.time())
+        names.add(danger.map_key(client.state.map.path))
+        return sorted(names)
+
+    def pack_tactics(self, client: AtrinikClient, entries) -> set[str]:
+        """Her lessons (danger.LessonReader.tactic; owner decision,
+        2026-12-21, "Tactics auto") for the creatures of ``entries`` and
+        what hits her now; empty without lessons."""
         lessons = getattr(client, "combat_lessons", None)
         if lessons is None or not getattr(lessons, "active", False):
-            return ""
-        return lessons.tactic(map_object_semantic(client, obj))
+            return set()
+        return {tactic for name in self.danger_names(client, entries)
+                if (tactic := lessons.tactic(name))}
 
     def pack_outlook_holds(self, client: AtrinikClient, pack: list) -> bool:
         """Whether her outlook (danger_outlook, the pack's learned kinds
@@ -7088,8 +7122,10 @@ class FarmTask(BotTask):
         stats = client.state.stats
         ratio = (int(stats.get("hp", 0) or 0) /
                  max(1, int(stats.get("maxhp", 1) or 1)))
-        view = self.danger_outlook(client, ratio, names=[
-            map_object_semantic(client, entry[3]) for entry in pack])
+        # Her heals may spend only the healing reserve: the rest of her SP
+        # pays the casts (cone_pack_hopeless).
+        view = self.danger_outlook(client, ratio, names=self.danger_names(client, pack),
+                                   sp=self.healing_mana_reserve(client))
         return view.survives and view.burst_headroom
 
     async def cone_pack_cast(self, client: AtrinikClient, pack: list,
@@ -7256,6 +7292,7 @@ class FarmTask(BotTask):
         fighters = [entry for entry in threats
                     if entry[0] <= self.CONE_MAX_RANGE and active(entry)]
         if fighters and self.heal_first(client, fighters):
+            # Top up first (the tick heals to heal_first's share).
             return False
         if len(fighters) >= 2:
             if self.cone_pack_hopeless(client, fighters, spell):
@@ -10540,7 +10577,8 @@ class FarmTask(BotTask):
     RECALL_HELD_NOTE_SECONDS = 10.0
 
     def danger_outlook(self, client: AtrinikClient, ratio: float, *,
-                       names: Iterable[str] = ()) -> "danger.Outlook":
+                       names: Iterable[str] = (),
+                       sp: int | None = None) -> "danger.Outlook":
         """Her outlook (danger.outlook; owner decision 2026-12-21, "Survive
         the next burst"): one more of the worst burst of the last
         danger.BURST_MEMORY_SECONDS, or a learned kind's among ``names``
@@ -10570,15 +10608,19 @@ class FarmTask(BotTask):
                    for _ in range(min(danger.POTIONS_COUNTED,
                                       max(1, int(item.quantity or 1))))]
         kinds = getattr(client.state, "combat_kinds", None) or {}
+        sustained = {plain(obj.name).casefold()
+                     for _, _, obj in client.state.map.targets(friendly=False)
+                     if plain(obj.name)}
         return danger.outlook(
             messages, now=now, hp=round(ratio * maxhp), maxhp=maxhp,
             floor=self.RECALL_HARD_FLOOR,
             window=self.RECALL_DAMAGE_WINDOW_SECONDS,
             horizon=self.RECALL_DAMAGE_HORIZON_SECONDS,
-            sp=int(stats.get("sp", 0) or 0), heal_cost=min(heal_costs, default=0),
+            sp=int(stats.get("sp", 0) or 0) if sp is None else int(sp),
+            heal_cost=min(heal_costs, default=0),
             heal_amount=amount, heal_delay=delay, potions=potions,
             spells=not spell_blocked_here(client),
-            known_burst=danger.known_burst(kinds, names))
+            known_burst=danger.known_burst(kinds, names), sustained=sustained)
 
     def fast_damage(self, client: AtrinikClient,
                     ratio: float) -> tuple[bool, int, int]:
@@ -11883,6 +11925,12 @@ class FarmTask(BotTask):
         # cast it shares her action timer with.
         top_up = not self.cone_fighting(
             client, initial_threats, active_threat, fight_contact)
+        # Before the next burst she heals higher than her heal line
+        # (heal_first): to where that burst leaves her above the floor.
+        heal_to = (self.heal_first(client, [
+            entry for entry in initial_threats
+            if entry[0] <= self.CONE_MAX_RANGE and active_threat(entry)])
+            if fight_contact and self.cone_caster_spell(client) is not None else 0.0)
         # With two threats near (the pack-split retreat's count), that
         # retreat decides: a cover step between its steps only
         # alternates with them.
@@ -11921,7 +11969,8 @@ class FarmTask(BotTask):
         # Without a top-up (cone_fighting) safety still settles heals and
         # feeds her; the flee line above still heals or retreats.
         if (not finish_before_healing and not isolated_kite and
-                not await self.safety.enforce(client, top_up=top_up)):
+                not await self.safety.enforce(client, top_up=top_up or bool(heal_to),
+                                              heal_to=heal_to)):
             self._last_action = time.monotonic()
             return
         # Safety has had its say: a passer-by's hit that turned combat on
@@ -14947,6 +14996,14 @@ def learn_from_fight(client: AtrinikClient, row: dict) -> None:
                                   maxhp=maxhp, share=KIND_BURST_SHARE)
     learned = {name: entry for name, entry in learned.items()
                if name in kinds or authored(name)}
+    # A spell's hit line names the spell, not its caster: the fight's worst
+    # burst is kept for the map too (danger.map_key).
+    burst = danger.worst_burst(danger.damage_events(messages, ended, seconds))[0]
+    key = danger.map_key(str(row.get("map", "")))
+    if row.get("map") and burst >= KIND_BURST_SHARE * maxhp:
+        old = learned.get(key) or kinds.get(key) or {}
+        learned[key] = {"burst": max(burst, int(old.get("burst", 0) or 0)), "at": ended}
+    learned = danger.load_kinds(learned, ended)
     if learned != kinds:
         setter = getattr(client, "set_combat_kinds", None)
         if setter is not None:
@@ -14986,7 +15043,11 @@ def observe_fight(client: AtrinikClient) -> int:
         rows = recorder.observe(view)
         kept = sum(bool(client.store_fight(row)) for row in rows)
         for row in rows:
-            learn_from_fight(client, row)
+            try:
+                learn_from_fight(client, row)
+            except Exception:
+                # Learning never costs the recorder its fight.
+                log.exception("learning from a fight failed")
     except Exception:
         # A broken recorder must not keep failing: forget its fight. A
         # repeated failure is logged once in full, then counted.

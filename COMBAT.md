@@ -2767,7 +2767,9 @@ The rules (`danger.py`, `tasks.FarmTask`):
   plus at most two potions or scrolls (`heal_estimate`); no spell credit
   where magic is blocked. The outlook holds when her health less one more
   burst, less the steady rate over the horizon, plus the credit stays
-  above `RECALL_HARD_FLOOR` (35%).
+  above `RECALL_HARD_FLOOR` (35%), and the burst itself, with the steady
+  rate until her first heal lands, leaves her at least `BURST_MARGIN`
+  (10%) of her health: no heal follows a burst that kills her.
 - **Recall only for real danger.** At or below the floor under hostile
   contact she recalls, as before. Above it, at or below her flee line, or
   the heal line with healing outpaced, she recalls only when the outlook
@@ -2776,24 +2778,33 @@ The rules (`danger.py`, `tasks.FarmTask`):
   she steps back, heals and rejoins. Weak creatures, and a strong one
   that does not hurt her fast, no longer call a recall alone; the
   `threat` and `margin` triggers are gone.
-- **Heal before the next burst** (`heal_first`). A fielded cone caster
-  tops up instead of casting on (`cone_fighting`) when the next burst
-  would leave her at or below the floor before any heal, or when a
-  `heal_first` lesson covers a fighter and she is below 90%.
+- **Heal before the next burst** (`heal_first`). When the next burst
+  would leave her at or below the floor before any heal, a fielded cone
+  caster under hostile contact raises her heal line for that tick
+  (`SafetyPolicy.enforce` `heal_to`) to where it would not, plus 5%, at
+  most 98%, or to 90% when a `heal_first` lesson applies; the heal takes
+  the tick, so the cast waits (`cone_fighting` returns False).
 - **Clear packs she wins** (`cone_pack_hopeless`). A pack of up to
   `PACK_CAST_STRONG_MAX` (6), authored casters within her cone's reach
   included, is fought with the cone instead of split when her outlook
-  holds with room for the next burst (its learned kinds counted) and her
-  SP beyond the healing reserve plus her crystal's charge pay a cast for
-  every member (at least three). An `engage` lesson needs only
-  `PACK_CAST_MIN_CASTS`; a `split` lesson splits the pack
-  (`reason=lesson-split`). Out-of-league kinds, futile casts and low SP
-  still split it.
-- **Kinds she learned** (`learn_from_fight`, `GameState.combat_kinds`).
-  When a fight ends, each authored attacker name whose own burst reached
+  holds with room for the next burst (its learned bursts counted, heals
+  paid only from the healing reserve) and her SP beyond that reserve plus
+  her crystal's charge (at most one full bar: a draw gives what she is
+  missing) pay a cast for every member (at least three). An `engage`
+  lesson lets a pack of up to `PACK_CAST_MAX_PACK` with a caster in reach
+  be fought on three casts; a larger pack always needs one a member. A
+  `split` lesson splits the pack (`reason=lesson-split`). Out-of-league
+  kinds, futile casts and low SP still split it.
+- **Bursts she learned** (`learn_from_fight`, `GameState.combat_kinds`).
+  When a fight ends, each authored hitter name whose own burst reached
   `KIND_BURST_SHARE` (20%) of her maximum health keeps its worst burst
-  for a day. Near her again, that burst counts in her outlook before it
-  lands: she meets it topped up. Player names are never kept.
+  for a day, and so does the map (`danger.map_key`) for the fight's worst
+  burst: a spell's hit line names the spell, not its caster (classic
+  `send_attack_msg` prints the hitter, the spell object). Lookups use the
+  plain names of the creatures near her, what hit her in the last 30 s
+  and her map (`danger_names`), so on that map, or near that creature,
+  the burst counts in her outlook before it lands and she meets it topped
+  up. Player names are never kept.
 - **Not the same trip again** (`self_improvement.repulse`). Each emergency
   recall now keeps its trigger with the kit failure. Two `floor` or
   `damage` recalls in one area within 24 hours with the same kit
@@ -2808,7 +2819,8 @@ The rules (`danger.py`, `tasks.FarmTask`):
   hits, damage and worst burst; her mana) to the interpreter's endpoint
   and model at most every 5 minutes, only after a new fight. The strict
   JSON answer may name per-kind tactics, `split`, `engage` or
-  `heal_first`, for kinds in the notes; each applies at once and expires
+  `heal_first`, for kinds in the notes (a creature or a spell name; a
+  spell's tactic applies while that spell hits her); each applies at once and expires
   after 6 hours (`combat-lesson`). A flee or heal line change within
   ±0.05 is only a suggestion (`combat-lesson-suggestion`, "owner to
   confirm"), stored and shown in her decisions; it applies only as an

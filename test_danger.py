@@ -60,6 +60,20 @@ class OutlookTests(unittest.TestCase):
         self.assertFalse(view.survives)
         self.assertIn("projected=", view.detail())
 
+    def test_a_burst_that_kills_her_is_never_outlasted_by_heals(self):
+        # 36% of 582 with the live 190 burst: the horizon's heals would
+        # pay, but the burst itself leaves her about 20 hp.
+        view = live_outlook(hp=210)
+        self.assertGreater(view.projected, view.floor_hp)
+        self.assertLess(view.after_burst, danger.BURST_MARGIN * view.maxhp)
+        self.assertFalse(view.survives)
+        self.assertFalse(live_outlook(hp=150, sp=10_000).survives)
+
+    def test_a_map_keeps_its_spell_bursts(self):
+        self.assertEqual(danger.map_key("/a/B_1"), "@/a/b_1")
+        self.assertEqual(len(danger.map_key("/x" * 100)), danger.KIND_CHARACTERS)
+        self.assertEqual(danger.recent_hitters(LIVE, NOW), {"fire", "drow guard"})
+
     def test_heals_are_capped_by_time_sp_and_potions(self):
         self.assertEqual(danger.heal_credit(sp=8, heal_cost=4, heal_amount=40, heal_delay=1.5,
                                             potions=(), horizon=12.0), 80)
