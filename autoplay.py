@@ -14,6 +14,7 @@ from .catalog_quest_tasks import (CatalogQuestTask, ManaCrystalUpgradeTask,
                                   POLICIES, QuestErrandTask)
 from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          FarmCircuitTask, NavigateTask, NavigateThenTask, RecoveryTask,
+                         _ArriveTask,
                          out_of_league_marks, residents_out_of_league,
                          begin_errand_home, smith_unreachable,
                          cure_funding_farm, cure_funding_farm_alerts,
@@ -762,11 +763,20 @@ class AutoplayTask(BotTask):
                 await client.clear_actions()
                 await client.set_combat(False)
                 await client.clear_target()
+                # The walk defends and heals itself (NavigateThenTask).
+                walk = NavigateThenTask(self.graph, path, _ArriveTask("lead-errand"),
+                                        destination_xy=xy, combat_approach=True,
+                                        safety=self.safety)
+                walk.navigation.tolerance = 2 if xy else 0
                 curiosity.errand_started(client, lead, path)
-                await self._set_child(client, "lead-errand", NavigateTask(
-                    self.graph, path, xy, tolerance=2 if xy else 0))
+                try:
+                    await self._set_child(client, "lead-errand", walk)
+                except ConnectionError:
+                    curiosity.errand_ended(client, False, "the connection dropped")
+                    self.child = None
+                    raise
                 return True
-        task = await curiosity.outing(client, self.graph)
+        task = await curiosity.outing(client, self.graph, self.safety)
         if task is None:
             return False
         await client.clear_actions()
@@ -891,6 +901,10 @@ class AutoplayTask(BotTask):
             self._owner_hint_ended(client, False, f"{phase} took over")
         if self.phase == "lead-errand" and phase != "lead-errand":
             curiosity.errand_ended(client, False, f"{phase} took over")
+        if self.phase == "curiosity" and isinstance(self.child, curiosity.CuriosityTask) \
+                and self.child.status not in (TaskStatus.COMPLETE, TaskStatus.FAILED):
+            # Close the dialog a curious talk opened.
+            await self.child.abandon(client)
         self.phase = phase
         self.child = child
         await child.start(client)
@@ -1017,6 +1031,13 @@ class AutoplayTask(BotTask):
 
         if self.child is not None:
             if await self._end_stalled_farm(client):
+                return
+            # Her curiosity and errands are optional: once farming is
+            # unsafe, recovery takes over at once (_set_child closes a
+            # curious talk and counts the errand as failed).
+            if self.phase in ("curiosity", "lead-errand") and \
+                    farming_unsafe_reason(client):
+                await self._start_recovery(client)
                 return
             # Unsafe to farm: the recovery phase replaces the circuit. Its
             # discretionary trips end now; an essential trip, or a fight on

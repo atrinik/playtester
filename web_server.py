@@ -68,6 +68,17 @@ STATIC = Path(__file__).with_name("web_static")
 # no plugins, no framing and no <base> rewriting.
 # The longest the Knowledge tab waits for a locked database (seconds).
 KNOWLEDGE_READ_TIMEOUT = 0.25
+# Characters of each world knowledge row /api/knowledge sends, and the
+# most rows of world knowledge or leads it sends.
+WORLD_EXCERPT = 400
+WORLD_LIMIT = 100
+# /api/search (embeddings.py): its scopes and the longest query.
+SEARCH_SCOPES = {"knowledge": embeddings.KNOWLEDGE_KINDS,
+                 "situations": embeddings.SITUATION_KINDS}
+SEARCH_QUERY_CHARS = 500
+CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; object-src 'none'; "
+                           "frame-ancestors 'none'; base-uri 'none'")
+
 def _lead_status(client: Any) -> dict[str, Any]:
     """The lead reader's counters (leads.py), or off."""
     reader = getattr(client, "leads", None)
@@ -77,14 +88,14 @@ def _lead_status(client: Any) -> dict[str, Any]:
         return {"active": False}
 
 
-# Characters of each world knowledge row /api/knowledge sends.
-WORLD_EXCERPT = 400
-# /api/search (embeddings.py): its scopes and the longest query.
-SEARCH_SCOPES = {"knowledge": embeddings.KNOWLEDGE_KINDS,
-                 "situations": embeddings.SITUATION_KINDS}
-SEARCH_QUERY_CHARS = 500
-CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; object-src 'none'; "
-                           "frame-ancestors 'none'; base-uri 'none'")
+def _limit(params: dict[str, list[str]], key: str, default: int) -> int:
+    """A count from the query string, within 1..WORLD_LIMIT."""
+    try:
+        value = int((params.get(key) or [str(default)])[0])
+    except ValueError:
+        value = default
+    return max(1, min(value, WORLD_LIMIT))
+
 
 # Levels 0-30 of the classic server's new_levels table. Only used when the
 # bundled server source cannot be read; levels past it report unknown progress.
@@ -1710,7 +1721,7 @@ class WebControlServer:
                     world_kind = (params.get("world_kind") or [""])[0]
                     world = memory.knowledge(
                         character, kinds=(world_kind,) if world_kind else (),
-                        limit=int((params.get("world_limit") or ["20"])[0]),
+                        limit=_limit(params, "world_limit", 20),
                         timeout=KNOWLEDGE_READ_TIMEOUT)
                     # A short excerpt each: the chat's context is small, and
                     # search_knowledge finds the full text by meaning.
@@ -1719,7 +1730,7 @@ class WebControlServer:
                     world_counts = memory.knowledge_counts(
                         character, timeout=KNOWLEDGE_READ_TIMEOUT)
                     leads = memory.leads(
-                        character, limit=int((params.get("lead_limit") or ["30"])[0]),
+                        character, limit=_limit(params, "lead_limit", 30),
                         timeout=KNOWLEDGE_READ_TIMEOUT)
                 except sqlite3.OperationalError:
                     observations, counts, busy = [], {}, True

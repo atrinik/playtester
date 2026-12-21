@@ -65,6 +65,10 @@ ERRAND_SECONDS = 3600.0
 # After a look found no usable lead, the next look waits this long.
 ERRAND_LOOK_SECONDS = 600.0
 ERRAND_KINDS = ("place", "quest", "npc_need")
+# Leads one look reads, and the walkable ones whose way it checks: a look
+# runs on the tick, so its work is bounded.
+ERRAND_LOOK_LEADS = 20
+ERRAND_LOOK_ROUTES = 5
 _PLAIN_TAGS = frozenset({"message", "response"})
 
 
@@ -161,6 +165,20 @@ def _known(client: Any, kind: str, since: float = 0.0) -> set[str]:
         return set()
 
 
+def _painting_names(client: Any) -> set[str]:
+    """The names of the paintings she has looked at (knowledge rows)."""
+    character = getattr(client, "_memory_character", "")
+    if not character:
+        return set()
+    try:
+        rows = client._memory_store().knowledge(character, kinds=(knowledge.PAINTING,),
+                                                limit=knowledge.CAPS[knowledge.PAINTING],
+                                                timeout=0.25)
+    except Exception:
+        return set()
+    return {str(row.get("name") or "").casefold() for row in rows if row.get("name")}
+
+
 def _distance(client: Any, x: int, y: int) -> int:
     m = client.state.map
     return max(abs(m.world_x - x), abs(m.world_y - y))
@@ -173,7 +191,7 @@ def next_target(client: Any, graph: Any) -> Target | None:
     m = client.state.map
     if not m.path:
         return None
-    looked = {key.split(":", 1)[1] for key in _known(client, knowledge.PAINTING)}
+    looked = _painting_names(client)
     for item in client.state.inventory:
         if item.item_type != c.TYPE_PAINTING or item.flags & c.ITEM_UNPAID:
             continue
@@ -182,7 +200,8 @@ def next_target(client: Any, graph: Any) -> Target | None:
             continue
         # Its image resource is unknown before the look: tried once a
         # process by name, and skipped once any painting of that name is in.
-        if any(item.name.casefold() in name for name in looked):
+        if any(item.name.casefold() in name or name in item.name.casefold()
+               for name in looked):
             continue
         return Target("painting", key, item.name, tag=item.tag)
     if cur.clock() - cur.last_talk >= TALK_SECONDS:
@@ -223,8 +242,10 @@ def next_target(client: Any, graph: Any) -> Target | None:
 class CuriosityTask(BotTask):
     """One short outing (module docstring)."""
 
-    def __init__(self, graph: Any, target: Target, *, clock=time.monotonic):
+    def __init__(self, graph: Any, target: Target, *, clock=time.monotonic,
+                 safety: Any = None):
         super().__init__(f"curiosity:{target.kind}:{target.name}")
+        self.safety = safety
         self.graph = graph
         self.target = target
         self.clock = clock
@@ -253,6 +274,12 @@ class CuriosityTask(BotTask):
             await self._close(client)
             self.fail(f"curiosity outing ran over {OUTING_LIMIT_SECONDS:.0f} s")
             return
+        if self.stage != "approach" and _attacked(client):
+            # Something is attacking her where she stands: the outing ends
+            # and her rules take over.
+            await self._close(client)
+            self.fail("attacked during a curious outing")
+            return
         kind = self.target.kind
         if kind == "painting":
             await self._painting(client)
@@ -275,7 +302,7 @@ class CuriosityTask(BotTask):
             self.complete()
 
     async def _approach(self, client: Any) -> None:
-        from .navigation import NavigateTask
+        from .navigation import NavigateThenTask, _ArriveTask
         m = client.state.map
         if m.path != self.target.map:
             self.fail("she left the map")
@@ -286,8 +313,12 @@ class CuriosityTask(BotTask):
             self.stage, self.waited_from = "act", self.clock()
             return
         if self.child is None:
-            self.child = NavigateTask(self.graph, self.target.map,
-                                      (self.target.x, self.target.y), tolerance=near)
+            # The walk defends and heals itself as any other does.
+            self.child = NavigateThenTask(self.graph, self.target.map,
+                                          _ArriveTask("curiosity"),
+                                          destination_xy=(self.target.x, self.target.y),
+                                          combat_approach=True, safety=self.safety)
+            self.child.navigation.tolerance = near
         await self.child.tick(client)
         if self.child.status == TaskStatus.FAILED:
             self.fail(f"could not walk there: {self.child.error}")
@@ -338,10 +369,15 @@ class CuriosityTask(BotTask):
                 return topic
         return None
 
+    async def abandon(self, client: Any) -> None:
+        """Another phase takes over: close the dialog she opened."""
+        await self._close(client)
+
     async def _close(self, client: Any) -> None:
-        interface = client.state.interface
-        if self.target.kind != "npc" or interface is None or \
-                interface.title.casefold() != self.target.name.casefold():
+        # Any dialog open after her hello is the one she opened (an NPC may
+        # answer under another title than its map name).
+        if self.target.kind != "npc" or not self.asked or \
+                client.state.interface is None:
             return
         try:
             await client.send_talk_close()
@@ -370,7 +406,15 @@ class CuriosityTask(BotTask):
             self.complete()
 
 
-async def outing(client: Any, graph: Any) -> CuriosityTask | None:
+def _attacked(client: Any) -> bool:
+    from .navigation import FarmCircuitTask
+    try:
+        return FarmCircuitTask._attacked_recently(client)
+    except Exception:
+        return False
+
+
+async def outing(client: Any, graph: Any, safety: Any = None) -> CuriosityTask | None:
     """Her next outing when one is due and something new is near."""
     if not enabled(client):
         return None
@@ -382,7 +426,7 @@ async def outing(client: Any, graph: Any) -> CuriosityTask | None:
         # Nothing new here: look again after the usual spacing.
         cur.last_outing = cur.clock()
         return None
-    return CuriosityTask(graph, target, clock=cur.clock)
+    return CuriosityTask(graph, target, clock=cur.clock, safety=safety)
 
 
 # Errands from leads.
@@ -423,28 +467,40 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
         return None
     memory = client._memory_store()
     try:
-        leads = memory.leads(character, status="open", limit=50, timeout=0.25)
+        leads = memory.leads(character, status="open", limit=ERRAND_LOOK_LEADS,
+                             timeout=0.25)
     except Exception:
         return None
     level = int(client.state.stats.get("level", 0) or 0)
+    updates: list[tuple[int, str, str]] = []
+    chosen = None
+    routes = 0
     for lead in leads:
         if lead.get("kind") not in ERRAND_KINDS:
             continue
         found = resolve_lead(graph, lead)
         if found is None:
-            _set_status(client, lead["id"], "unresolved", "names no map or NPC she knows")
+            updates.append((lead["id"], "unresolved", "names no map or NPC she knows"))
             continue
         path, xy = found
         node = graph.nodes.get(path)
         if node is None or (node.difficulty and node.difficulty > level):
             continue
         if path == client.state.map.path:
-            _set_status(client, lead["id"], "visited", f"already on {path}")
+            updates.append((lead["id"], "visited", f"already on {path}"))
             continue
-        if not usable(path):
+        if routes >= ERRAND_LOOK_ROUTES:
             continue
-        return lead, path, xy
-    return None
+        routes += 1
+        if usable(path):
+            chosen = (lead, path, xy)
+            break
+    if updates:
+        try:
+            memory.set_leads_status(character, updates, timeout=0.25)
+        except Exception:
+            log.debug("lead statuses not kept", exc_info=True)
+    return chosen
 
 
 def _set_status(client: Any, lead_id: int, status: str, note: str) -> None:

@@ -1231,6 +1231,8 @@ class GearExaminer:
     SPACING = 2.0
     RETRY_AFTER = 300.0
     MAX_ATTEMPTS = 3
+    # This many examines in a row dropped by a clear count as one attempt.
+    MAX_CLEARED = 6
     # How often the shadow comparison is recomputed and logged at most.
     SHADOW_INTERVAL = 30.0
     SHADOW_LOG_SIZE = 50
@@ -1319,6 +1321,7 @@ class GearExaminer:
                     "at": time.time()}
                 item.extra.pop("gear_examine_attempts", None)
                 item.extra.pop("gear_examine_retry_at", None)
+                item.extra.pop("gear_examine_cleared", None)
                 if late:
                     log.info("gear examine of %s answered late", name)
                 self._ask_conclusion(client, item, text)
@@ -1340,7 +1343,9 @@ class GearExaminer:
             if self.pending is not None and self.pending[0] == tag:
                 continue
             found = self._find_answer(client, tag, name, start, sent_at, late=True)
-            if found or (found is False and now > until):
+            # A container whose "It contains" line never came keeps
+            # returning None: it, too, is dropped once its window ends.
+            if found or now > until:
                 del self.late[tag]
 
     def read_answer(self, client: Any) -> bool:
@@ -1357,24 +1362,32 @@ class GearExaminer:
             return False
         item = client.state.items.get(tag)
         cleared = int(getattr(client, "clears_sent", 0) or 0) > self.pending_clears
-        if cleared:
+        content = getattr(client, "authored_content", None)
+        # A name that is not authored, even without its title, is most
+        # likely her own rename, which examine never shows: one try, clear
+        # or not.
+        renamed = item is not None and content is not None and looks_renamed(content, name)
+        if cleared and item is not None and not renamed:
             # A clear sent since emptied the server's command buffer
             # (S_CLEAR) with this examine still in it (had it run, its
             # answer would be in): not the item's fault, so no attempt is
-            # counted. Asked again after CLEARED_RETRY, not at once: in a
-            # fight clears come every few seconds.
-            if item is not None:
+            # counted until MAX_CLEARED such drops, which count as one (an
+            # answer that never matches must not be asked for forever).
+            # Asked again after CLEARED_RETRY, not at once: in a fight
+            # clears come every few seconds.
+            drops = int(item.extra.get("gear_examine_cleared", 0) or 0) + 1
+            if drops < self.MAX_CLEARED:
+                item.extra["gear_examine_cleared"] = drops
                 item.extra["gear_examine_retry_at"] = self.clock() + self.CLEARED_RETRY
-            log.debug("gear examine of %s dropped by a clear; asking again later", name)
-        else:
-            # Most likely still queued behind slower commands: read for
-            # LATE_WINDOW seconds more (read_late).
-            self.late[tag] = (name, start, sent_at, self.clock() + self.LATE_WINDOW)
-        if item is not None and not cleared:
-            # A name that is not authored, even without its title, is most
-            # likely her own rename, which examine never shows: one try.
-            content = getattr(client, "authored_content", None)
-            renamed = content is not None and looks_renamed(content, name)
+                log.debug("gear examine of %s dropped by a clear; asking again later",
+                          name)
+                self.pending = None
+                return True
+            item.extra.pop("gear_examine_cleared", None)
+        # Most likely still queued behind slower commands: read for
+        # LATE_WINDOW seconds more (read_late).
+        self.late[tag] = (name, start, sent_at, self.clock() + self.LATE_WINDOW)
+        if item is not None:
             item.extra["gear_examine_attempts"] = (
                 self.MAX_ATTEMPTS if renamed else
                 int(item.extra.get("gear_examine_attempts", 0) or 0) + 1)

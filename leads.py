@@ -399,7 +399,7 @@ class LeadReader:
         day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
         memory.record_knowledge(character, knowledge.Entry(
             DIGEST, f"digest:{day}", f"Journal {day}", "model", text, at=now).row(),
-            caps={DIGEST: DIGEST_CAP}, timeout=5.0)
+            caps={DIGEST: DIGEST_CAP}, prune_every=1, timeout=5.0)
         with self._lock:
             self.digests += 1
         self.last_digest_at = now

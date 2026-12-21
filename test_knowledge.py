@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from . import constants as c
@@ -112,6 +113,35 @@ class SlowExamineTests(unittest.TestCase):
         self.assertEqual(item.extra["gear_examine_retry_at"],
                          self.now[0] + GearExaminer.CLEARED_RETRY)
         self.assertTrue(GearExaminer.wanted(item, self.policy))
+
+    def test_clear_drops_in_a_row_count_as_one_attempt(self):
+        from .equipment import GearExaminer
+        self.tick()
+        first = self.client.sent[0]
+        item = self.client.state.items[first]
+        for drop in range(GearExaminer.MAX_CLEARED):
+            self.examiner.pending = (first, item.name, len(self.client.state.messages),
+                                     self.now[0])
+            self.examiner.pending_clears = self.client.clears_sent
+            self.client.clears_sent += 1
+            self.now[0] += GearExaminer.ANSWER_TIMEOUT + 1
+            self.examiner.read_answer(self.client)
+        self.assertEqual(item.extra["gear_examine_attempts"], 1)
+        self.assertNotIn("gear_examine_cleared", item.extra)
+
+    def test_a_late_entry_that_never_settles_is_dropped(self):
+        from .equipment import GearExaminer
+        self.tick()
+        first = self.client.sent[0]
+        self.now[0] += GearExaminer.ANSWER_TIMEOUT + 1
+        self.examiner.read_answer(self.client)
+        # A container whose "It contains" line never comes: no verdict.
+        self.examiner._find_answer = lambda *args, **kwargs: None
+        self.examiner.read_late(self.client)
+        self.assertIn(first, self.examiner.late)
+        self.now[0] += GearExaminer.LATE_WINDOW + 1
+        self.examiner.read_late(self.client)
+        self.assertNotIn(first, self.examiner.late)
 
     def test_the_client_counts_its_clears(self):
         from .client import AtrinikClient, ClientConfig
@@ -574,6 +604,97 @@ class CuriosityTests(unittest.TestCase):
         asyncio.run(task.tick(self.client))
         self.assertEqual(task.status, TaskStatus.FAILED)
         self.assertEqual(self.client.closed, 0)
+
+    def test_an_attack_ends_a_talk_and_closes_the_dialog(self):
+        from . import curiosity
+        from .model import InterfaceState
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        task = curiosity.CuriosityTask(self.graph, curiosity.next_target(
+            self.client, self.graph), clock=lambda: self.now[0])
+        asyncio.run(task.tick(self.client))
+        asyncio.run(task.tick(self.client))
+        # The NPC answers under another title than its map name.
+        self.client.state.interface = InterfaceState(title="Tom the Miller",
+                                                     text="Welcome.", links=[])
+        with mock.patch.object(curiosity, "_attacked", return_value=True):
+            asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertEqual(self.client.closed, 1)
+
+    def test_abandon_closes_only_a_dialog_she_opened(self):
+        from . import curiosity
+        from .model import InterfaceState
+        task = curiosity.CuriosityTask(self.graph, curiosity.next_target(
+            self.client, self.graph), clock=lambda: self.now[0])
+        self.client.state.interface = InterfaceState(title="Someone", text="x", links=[])
+        asyncio.run(task.abandon(self.client))
+        self.assertEqual(self.client.closed, 0)
+        task.asked.append("hello")
+        asyncio.run(task.abandon(self.client))
+        self.assertEqual(self.client.closed, 1)
+
+    def test_a_lead_look_checks_few_ways_and_writes_once(self):
+        from . import curiosity
+        node = type("Node", (), {})
+        self.graph.nodes = {}
+        self.client.state.stats["level"] = 20
+        for index in range(curiosity.ERRAND_LOOK_ROUTES + 3):
+            place = node()
+            place.name, place.difficulty = f"Place {index}", 1
+            self.graph.nodes[f"/p{index}"] = place
+            self.client.memory.record_lead("Sera", {"kind": "place",
+                                                    "subject": f"Place {index}"}, cap=50)
+        for index in range(3):
+            self.client.memory.record_lead("Sera", {"kind": "place",
+                                                    "subject": f"Nowhere {index}"}, cap=50)
+        checked = []
+        writes = []
+        real = self.client.memory.set_leads_status
+
+        def counted(*args, **kwargs):
+            writes.append(args)
+            return real(*args, **kwargs)
+
+        self.client.memory.set_leads_status = counted
+        found = curiosity.next_errand(self.client, self.graph,
+                                      lambda path: checked.append(path) and False)
+        self.assertIsNone(found)
+        self.assertEqual(len(checked), curiosity.ERRAND_LOOK_ROUTES)
+        self.assertEqual(len(writes), 1)
+        unresolved = [row for row in self.client.memory.leads("Sera", status="unresolved")]
+        self.assertEqual(len(unresolved), 3)
+
+    def test_unsafe_farming_ends_a_curious_phase_for_recovery(self):
+        from . import autoplay as autoplay_module
+        from .autoplay import AutoplayTask
+        from .client import AtrinikClient, ClientConfig
+        from .navigation import WorldGraph
+        from .tasks import BotTask
+
+        class Walk(BotTask):
+            ticks = 0
+
+            async def tick(self, client):
+                Walk.ticks += 1
+
+        client = AtrinikClient(ClientConfig())
+        client.state.phase = "playing"
+        task = AutoplayTask(WorldGraph(), target_level=115)
+        task.status = TaskStatus.RUNNING
+        recovered = []
+
+        async def recovery(client):
+            recovered.append(task.phase)
+
+        task._start_recovery = recovery
+        task._needs_temple_food = lambda client: False
+        for phase in ("curiosity", "lead-errand"):
+            task.phase, task.child = phase, Walk("walk")
+            with mock.patch.object(autoplay_module, "farming_unsafe_reason",
+                                   return_value="depleted"):
+                asyncio.run(task.tick(client))
+        self.assertEqual(recovered, ["curiosity", "lead-errand"])
+        self.assertEqual(Walk.ticks, 0)
 
     def test_a_sign_is_bumped(self):
         from . import curiosity

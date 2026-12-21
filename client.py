@@ -4508,8 +4508,12 @@ class AtrinikClient:
         interface.text = "".join(texts)
         self.state.interface = interface
         self._offer_dialogue(interface)
-        self._learn_dialogue(interface)
-        if update_bank_balance(self.state, interface.text):
+        banked = update_bank_balance(self.state, interface.text)
+        if not banked:
+            # A bank page is her balance, not the world's lore: one new
+            # row per balance would only churn the store.
+            self._learn_dialogue(interface)
+        if banked:
             self.set_bank_balance(self.state.bank_balance)
         await self.emit("interface", interface)
 

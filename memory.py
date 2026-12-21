@@ -1192,12 +1192,21 @@ class BotMemory:
 
     def set_lead_status(self, character: str, lead_id: int, status: str, note: str = "", *,
                         timeout: float = 10.0) -> None:
+        self.set_leads_status(character, [(lead_id, status, note)], timeout=timeout)
+
+    def set_leads_status(self, character: str, updates, *,
+                         timeout: float = 10.0) -> None:
+        """Several leads' statuses, ``(id, status, note)`` each, in one write."""
+        now = time.time()
+        rows = [(status, str(note)[:200], now, self.server, self.account,
+                 character.casefold(), int(lead_id)) for lead_id, status, note in updates]
+        if not rows:
+            return
         with self._connect(timeout) as db:
-            db.execute(
+            db.executemany(
                 """UPDATE knowledge_leads SET status = ?, note = ?, updated_at = ?
                    WHERE server = ? AND account = ? AND character = ? AND id = ?""",
-                (status, str(note)[:200], time.time(), self.server, self.account,
-                 character.casefold(), int(lead_id)))
+                rows)
 
     def observation_counts(self, character: str, *,
                            timeout: float = 10.0) -> dict[str, int]:
