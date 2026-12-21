@@ -12911,6 +12911,7 @@ class FarmTask(BotTask):
                 direction, self._patrol_step_through = self.patrol_step(
                     here, goal, blocks | avoid, passer_squares)
                 hold_reason = "no-step"
+                blocks_reset = False
                 if not direction and blocks:
                     # Live on 2026-12-18 squares learned as blocked cut
                     # every way to her one patrol square at Torathog's
@@ -12925,6 +12926,7 @@ class FarmTask(BotTask):
                             self.PATROL_BLOCK_RESET_SECONDS):
                         direction, hold_reason = 0, "learned-blocks"
                     if direction:
+                        blocks_reset = True
                         self._patrol_blocks_reset_at = now
                         self._patrol_step_through = through
                         self._patrol_blocked = {
@@ -12936,7 +12938,11 @@ class FarmTask(BotTask):
                                      f"goal={world_x},{world_y} "
                                      f"count={len(blocks)}")
                 if direction:
-                    self._patrol_stall_since = None
+                    if not blocks_reset:
+                        # A step that comes only from forgetting learned
+                        # blocks is no progress yet: one into a real wall
+                        # would restart the stall clock every reset.
+                        self._patrol_stall_since = None
                     self.note_storm_plan(client, (world_x, world_y))
                     await client.clear_actions()
                     mover = getattr(client, "move", None)

@@ -7691,11 +7691,18 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         asyncio.run(task.tick(client))
         self.assertIn("patrol-stall", [a for a, _ in client.recorded])
         self.assertFalse(task.patrol_stalled)
-        task._patrol_blocks_reset_at -= task.PATROL_BLOCK_RESET_SECONDS
         task._last_action = 0
         asyncio.run(task.tick(client))
         self.assertIn("patrol-blocks-reset", [a for a, _ in client.recorded])
         self.assertEqual(len(client.direct_moves), 1)
+        # That step alone is no progress (a real wall would block it
+        # again); the next ordinary step is.
+        self.assertIsNotNone(task._patrol_stall_since)
+        task._patrol_step_attempt = None
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertEqual(len(client.direct_moves), 2)
+        self.assertIsNone(task._patrol_stall_since)
 
     def test_farm_patrol_holds_between_neighbouring_squares(self):
         # Live on 2026-12-11 she paced between two neighbouring patrol
