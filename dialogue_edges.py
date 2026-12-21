@@ -692,7 +692,7 @@ CHECK_MAX_PENDING_SECONDS = 300.0
 OFFER_CACHE_ENTRIES = 4
 
 
-def _offer_key(client: Any, graph: Any) -> tuple:
+def offer_key(client: Any, graph: Any) -> tuple:
     from .unlocks import unlock_state
     state = unlock_state(client, graph)
     # Lift expired refusals first, so the key does not change again as
@@ -747,7 +747,7 @@ def _cached(client: Any, graph: Any, *,
     route back on the loop: a 1.7 s stall in ``_component_states``; on
     2026-12-18 (v1.167.0) her farm ticks and plans did the same 21 times
     in 18 hours (dialogue_offer)."""
-    key = _offer_key(client, graph)
+    key = offer_key(client, graph)
     cached = _from_cache(client, graph, key)
     if cached is not None:
         return cached
@@ -796,6 +796,11 @@ class RouteBackCheck:
             if self._result is None:
                 self._result = _routable_on_worker(self.graph, *self._args)
             return self._result
+
+    @property
+    def answered(self) -> tuple[DialogueOffer, list, dict[int, str]] | None:
+        """The answer, once whoever asked first has it."""
+        return self._result
 
     def offer(self) -> DialogueOffer:
         """The checked offer: run on the worker; on the loop (no plan
@@ -861,17 +866,24 @@ def _checked_on_worker(client: Any,
     failure is logged, and the worker is asked again after
     EVALUATE_RETRY_SECONDS."""
     job = getattr(client, "_dialogue_offer_job", None)
-    if job is None or job[0] != key or not job[1].done():
+    if job is None or job[0] != key:
+        return None
+    answered = job[3].answered
+    if not job[1].done() and answered is None:
         return None
     try:
         client._dialogue_offer_job = None
     except AttributeError:
         pass
     _, future, parts, _, _ = job
-    if future.cancelled():
+    if answered is not None:
+        # A plan, or a voyage about to be taken, ran the same check first:
+        # the job may still wait in the queue, for nothing.
+        future.cancel()
+    elif future.cancelled():
         return None
     try:
-        offer, kept, dropped = future.result()
+        offer, kept, dropped = answered or future.result()
     except Exception:
         import logging
         logging.getLogger(__name__).exception("dialogue route-back check failed")
@@ -893,7 +905,7 @@ def _interim(client: Any, graph: Any) -> DialogueOffer:
     and the check it stands for (``pending``), the worker's own when one
     is under way for these inputs."""
     job = getattr(client, "_dialogue_offer_job", None)
-    if job is not None and job[0] == _offer_key(client, graph) and \
+    if job is not None and job[0] == offer_key(client, graph) and \
             not job[1].cancelled():
         check = job[3]
     else:
@@ -924,11 +936,11 @@ def dialogue_offer(client: Any, graph: Any, *,
     there: until the worker has answered (_cached) it is the interim
     offer (``pending``: no voyage, her gated exits as they are now). Her
     frequent callers take it so (route-death reach, a plan's inputs for
-    the worker, the farm shadow): a reach verdict stays undecided, a plan
-    on the worker settles it there (settled), and a shadow waits. The
-    rarer decisions (a plan on the loop, a voyage about to be taken, the
-    exclusion wait's open route) wait, and by then the worker has mostly
-    answered."""
+    the worker, the farm shadow, a voyage about to be taken): a reach
+    verdict stays undecided, a plan on the worker settles it there
+    (settled), and a shadow and a voyage wait for a later tick. The rarer
+    decisions (a plan on the loop, its exclusion wait's open route) check
+    here, and by then the worker has mostly answered."""
     if not enabled(client) or not getattr(graph, "voyages", None) and \
             not getattr(graph, "gated_exits", None):
         return None

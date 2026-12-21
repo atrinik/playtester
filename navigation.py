@@ -2777,6 +2777,9 @@ def learned_route(snapshot: route_costs.TripSnapshot):
     args = (snapshot.source, snapshot.source_xy, snapshot.destination, snapshot.goals)
 
     def search(avoided):
+        # An urgent trip's plan runs between the searches of one on the
+        # worker (nothing on the loop, where the shadow steps this).
+        planner.serve_urgent()
         try:
             route = yield from graph.route_points_iter(
                 *args, avoided_maps=avoided, walls=snapshot.walls or None, **base)
@@ -2784,6 +2787,7 @@ def learned_route(snapshot: route_costs.TripSnapshot):
         except ValueError as walled:
             if not snapshot.walls:
                 raise
+            planner.serve_urgent()
             route = yield from graph.route_points_iter(*args, avoided_maps=avoided, **base)
             crossed = snapshot.walls.crossings(route, snapshot.destination)
             if not crossed:
@@ -3037,6 +3041,14 @@ def _check_cancelled(client: Any) -> None:
         raise PlanCancelled("the ranking was dropped")
 
 
+def _between_searches(client: Any) -> None:
+    """Between two whole-world searches of a plan: stop when it was dropped
+    (_check_cancelled), and on the worker let an urgent trip's plan go first
+    (planner.serve_urgent)."""
+    _check_cancelled(client)
+    planner.serve_urgent()
+
+
 class ComponentRefresh:
     """One cache refresh shared by a ranking's probes (NavigateTask.refresh).
 
@@ -3152,33 +3164,70 @@ class NavigateTask(BotTask):
                               excluded: set[tuple] | None = None):
         """graph_route_open as a generator (WorldGraph.route_open_iter)."""
         m = client.state.map
+        inputs = _plan_inputs_of(client)
         return self.graph.route_open_iter(
             m.path, (m.world_x, m.world_y), self.destination,
             list(self._goal_points()),
             allow_locked=self._allow_locked(client),
             excluded=set(excluded or ()),
             avoided_maps=set(self.KNOWN_LETHAL_TRANSIT),
-            offer=dialogue_edges.dialogue_offer(client, self.graph))
+            offer=(dialogue_edges.settled(inputs.offer) if inputs is not None
+                   else dialogue_edges.dialogue_offer(client, self.graph)))
 
-    # A cooperative graph_route_open hands the event loop back after this
-    # many expanded states.
-    ROUTE_OPEN_YIELD_STATES = 200
+    def graph_route_open_off_loop(self, client: AtrinikClient,
+                                  excluded: set[tuple] | None = None
+                                  ) -> "bool | _Planning":
+        """graph_route_open on the planner worker (ROUTING 1.12): PLANNING
+        until it has answered, then its answer. A question whose inputs
+        change (where she stands, ``excluded``) is asked again; one the
+        worker gave up is asked again on the next call."""
+        excluded = frozenset(excluded or ())
+        if planner.on_worker() or not hasattr(self._graph, "planner_view"):
+            return self.graph_route_open(client, set(excluded))
+        if self._open_plans is None:
+            plans = self._open_plans = BackgroundPlans()
+            weakref.finalize(self, _forget_plans, plans)
+        if self._open_plans.queued("open") > self.URGENT_QUEUE_SECONDS:
+            # A hung worker: never leave her by the pack until it is replaced.
+            self._open_plans.forget("open")
+            return self.graph_route_open(client, set(excluded))
+        twin = self._planning_copy()
+        answer = self._open_plans.get(
+            "open", self._graph, client,
+            lambda proxy: twin.graph_route_open(proxy, set(excluded)),
+            key=(self._plan_key(client), self.destination,
+                 tuple(self._goal_points()), excluded),
+            # One or two searches, asked while a pack stands by her exit:
+            # never behind a ranking, whatever the trip.
+            priority=planner.PRIORITY_URGENT)
+        return PLANNING if answer is None else answer
 
-    async def graph_route_open_async(self, client: AtrinikClient,
-                                     excluded: set[tuple] | None = None) -> bool:
-        """graph_route_open from a coroutine: a cold whole-world miss
-        hands the event loop back every ROUTE_OPEN_YIELD_STATES states, so
-        the connection keeps being served while it runs."""
-        search = self.graph_route_open_iter(client, excluded)
-        steps = 0
-        while True:
-            try:
-                next(search)
-            except StopIteration as done:
-                return done.value
-            steps += 1
-            if steps % self.ROUTE_OPEN_YIELD_STATES == 0:
-                await asyncio.sleep(0)
+    def _voyage_offer(self, client: AtrinikClient
+                      ) -> "dialogue_edges.DialogueOffer | None | _Planning":
+        """Her dialogue offer now, for a voyage about to be taken: while its
+        routes back are not checked for her journal and keys as they are,
+        that check at the trip's own priority on the planner worker, and
+        PLANNING until it has answered. None without an offer, or when the
+        worker gave no answer. A failed check raises, as it did when it ran
+        here."""
+        offer = dialogue_edges.dialogue_offer(client, self.graph, wait=False)
+        if offer is None or offer.pending is None:
+            if self._open_plans is not None:
+                self._open_plans.forget("offer")
+            return offer
+        if self._open_plans is None:
+            plans = self._open_plans = BackgroundPlans()
+            weakref.finalize(self, _forget_plans, plans)
+        if (self._urgent() and
+                self._open_plans.queued("offer") > self.URGENT_QUEUE_SECONDS):
+            self._open_plans.forget("offer")
+            return dialogue_edges.dialogue_offer(client, self.graph)
+        return self._open_plans.get(
+            "offer", self._graph, client,
+            lambda _proxy: dialogue_edges.settled(offer),
+            key=dialogue_edges.offer_key(client, self._graph),
+            priority=(planner.PRIORITY_URGENT if self._urgent()
+                      else planner.PRIORITY_OTHER))
 
     def _wait_for_exclusions(self, client: AtrinikClient,
                              error: Exception) -> bool:
@@ -3199,8 +3248,9 @@ class NavigateTask(BotTask):
         (graph_route_open), up to one per exclusion. A plan that failed on
         the planner worker answered that there (_plan_on_copy,
         _exclusion_verdict), and that answer is used while no exclusion was
-        added since; only a plan made on the loop (an urgent trip while the
-        worker is busy) searches here, as it planned here."""
+        added since; only a plan made on the loop (an urgent trip the worker
+        did not take up in time, URGENT_QUEUE_SECONDS) searches here, as
+        it planned here."""
         excluded = self._excluded_edges
         verdict, self._exclusion_verdict = self._exclusion_verdict, None
         if self._exclusion_waited or not excluded:
@@ -3232,12 +3282,16 @@ class NavigateTask(BotTask):
         not merely the soonest: an unrelated short exclusion (a seam
         elsewhere) must not spend the trip's one wait."""
         excluded = self._excluded_edges
-        if (not excluded or self.graph_route_open(client, excluded) or
-                not self.graph_route_open(client, set())):
+
+        def still_open(closed: set[tuple]) -> bool:
+            _between_searches(client)
+            return self.graph_route_open(client, closed)
+
+        if not excluded or still_open(excluded) or not still_open(set()):
             return None
         exclusions = dict(self._edge_exclusions)
         for expiry in sorted(set(exclusions.values())):
-            if self.graph_route_open(client, {
+            if still_open({
                     key for key, ends in exclusions.items() if ends > expiry}):
                 return expiry
         return max(exclusions.values())
@@ -3370,8 +3424,12 @@ class NavigateTask(BotTask):
         # A ranking's probes share one component refresh.
         self.refresh: ComponentRefresh | None = None
         # The trip's own route plan on the planner worker (_plan_off_loop):
-        # "start" or "replan" while one is under way, else "".
+        # "start", "replan" or "staging" (the walk to her savebed for care)
+        # while one is under way, else "".
         self._planning = ""
+        # The questions under way of graph_route_open_off_loop ("open") and
+        # _voyage_offer ("offer").
+        self._open_plans: BackgroundPlans | None = None
         self._route_plans: BackgroundPlans | None = None
         # A plan made before the trip started (prepare): (where she stood,
         # when, its route or its ValueError).
@@ -3386,8 +3444,8 @@ class NavigateTask(BotTask):
         # A plan went to the worker while a path may still be walking.
         self._planning_stop = False
         # A trip that must never wait behind a ranking on the worker (an
-        # aborted expedition's retreat): with the worker busy it plans on
-        # the loop, as essential trips do.
+        # aborted expedition's retreat): it is planned inside the ranking,
+        # as essential trips are (_urgent).
         self.critical = False
         # Route variety (route_variety.py, ROUTING 4.11): an optional trip
         # (a farm walk, a maintenance errand) whose first plan may take a
@@ -3409,6 +3467,11 @@ class NavigateTask(BotTask):
                   "learned_plan", "_route_threat_maps", "_threat_fallback",
                   "hazard_fallback_taken", "_tiers_failed_at",
                   "_deferred", "_variety_done", "_exclusion_verdict")
+    # An essential or critical trip's plan the worker has not started after
+    # this long (a job that never reaches planner.serve_urgent, or hangs) is
+    # planned on the loop after all: a stall beats a survival trip that
+    # waits for minutes.
+    URGENT_QUEUE_SECONDS = 15.0
     # A prepared plan (prepare) serves the trip's start this long, while
     # she still stands where it was made.
     PREPARED_SECONDS = 60.0
@@ -3452,6 +3515,8 @@ class NavigateTask(BotTask):
         self._planning, self._planning_stop = "", False
         if self._route_plans is not None:
             self._route_plans.forget("route")
+        if self._open_plans is not None:
+            _forget_plans(self._open_plans)
 
     @staticmethod
     def _origin(client: AtrinikClient) -> tuple[str, int, int]:
@@ -3474,7 +3539,7 @@ class NavigateTask(BotTask):
                 setattr(twin, name, copy.copy(value))
         if self.care is not None:
             twin.care = copy.copy(self.care)
-        twin._route_plans = None
+        twin._route_plans = twin._open_plans = None
         twin._deferred = []
         return twin
 
@@ -3489,7 +3554,7 @@ class NavigateTask(BotTask):
 
     def _urgent(self) -> bool:
         """An essential or critical trip: planned first on the worker,
-        and on the loop while the worker runs another job."""
+        between the searches of a ranking it is running."""
         return bool(self.essential) or self.critical
 
     def _plan_off_loop(self, client: AtrinikClient, *, live: bool = False,
@@ -3523,10 +3588,13 @@ class NavigateTask(BotTask):
             # next tier (_check_cancelled).
             weakref.finalize(self, plans.forget, "route")
         plans = self._route_plans
-        if (self._urgent() and not plans.planning("route") and
-                planner.busy()):
-            # The worker runs another job (a ranking can take 45 s): an
-            # essential or critical trip never waits behind it.
+        if self._urgent() and plans.queued("route") > self.URGENT_QUEUE_SECONDS:
+            plans.forget("route")
+            # The plan made here is judged here (_wait_for_exclusions).
+            self._exclusion_verdict = None
+            log.warning("the planner worker did not take up the route to %s in "
+                        "%.0f s; planning it on the event loop",
+                        self.destination, self.URGENT_QUEUE_SECONDS)
             return self._plan_here(client, live=live)
         # The care-wait record lives on her client: made here, the
         # worker's copy of her client reads it through. A copy is made on
@@ -3546,7 +3614,7 @@ class NavigateTask(BotTask):
             # planned again; a step within the same part in a fight does
             # not restart it, and the route still leaves from there.
             key=self._plan_key(client),
-            priority=(planner.PRIORITY_HEAL if self._urgent()
+            priority=(planner.PRIORITY_URGENT if self._urgent()
                       else planner.PRIORITY_OTHER))
         if result is PLANNING:
             return PLANNING
@@ -3782,8 +3850,9 @@ class NavigateTask(BotTask):
         does its ValueError reach the tier, which then relaxes as it always
         did.
         """
-        # A dropped plan stops between tiers.
-        _check_cancelled(self._plan_client)
+        # A dropped plan stops between tiers, and an urgent trip's plan
+        # runs there.
+        _between_searches(self._plan_client)
         keep: list | None = [] if self._keep_search else None
         self._route_search = None
         try:
@@ -3844,7 +3913,7 @@ class NavigateTask(BotTask):
         other trip fails with the block as its reason. A walk to a safe
         place for that care never crosses one.
         """
-        _check_cancelled(client)
+        _between_searches(client)
         inputs = _plan_inputs_of(client)
         if inputs is not None:
             # An interim offer (plan_inputs) is checked here, on the
@@ -4325,7 +4394,9 @@ class NavigateTask(BotTask):
             recorder(action, detail)
 
     def _begin_care_staging(self, client: AtrinikClient) -> bool:
-        """Walk to her savebed to wait there; False when she cannot."""
+        """Walk to her savebed to wait there; False when she cannot. Its
+        route is planned on the planner worker (_plan_off_loop): meanwhile
+        ``planning`` is set and _replan ends it either way."""
         home = self._savebed(client)
         now = time.monotonic()
         if (home is None or self._at_savebed(client) or
@@ -4340,20 +4411,34 @@ class NavigateTask(BotTask):
         self.destination, self.destination_xy = home
         self.tolerance, self._approach, self._approach_index = CARE_HOME_TOLERANCE, [], 0
         try:
-            self.route = self._plan(client)
+            route = self._plan_off_loop(client)
         except ValueError as exc:
-            self._end_care_staging()
-            self._care_staging_retry_at = now + CARE_STAGING_RETRY_SECONDS
-            log.info("care wait: no block-free walk to her savebed: %s", exc)
+            self._care_staging_failed(exc)
             return False
+        if route is PLANNING:
+            self._planning, self.route = "staging", []
+            self._planning_stop = True
+            return True
+        self.route = route
+        self._care_staging_started(client)
+        return True
+
+    def _care_staging_started(self, client: AtrinikClient) -> None:
+        """The walk to her savebed has its route."""
         self._issued_goal = self._issued_click = None
-        self._last_progress = now
+        self._last_progress = time.monotonic()
         if self.care is not None:
             self.care.holding = False
         self._record(client, "essential-care-staging",
-                     f"to her savebed {home[0]} to wait for care before crossing "
-                     f"{', '.join(self.care.subjects) if self.care else ''}")
-        return True
+                     f"to her savebed {self.destination} to wait for care before "
+                     f"crossing {', '.join(self.care.subjects) if self.care else ''}")
+
+    def _care_staging_failed(self, error: Exception) -> None:
+        """No walk to her savebed: she waits where she stands."""
+        self._end_care_staging()
+        self._exclusion_verdict = None
+        self._care_staging_retry_at = time.monotonic() + CARE_STAGING_RETRY_SECONDS
+        log.info("care wait: no block-free walk to her savebed: %s", error)
 
     def _end_care_staging(self) -> None:
         saved, self._care_staging = self._care_staging, None
@@ -4437,7 +4522,8 @@ class NavigateTask(BotTask):
         if (not care.food and not self._at_savebed(client) and
                 self._hostile_map(client.state.map.path) and
                 self._begin_care_staging(client)):
-            return False
+            # While that walk is planned she stands still.
+            return self.planning
         if not care.holding:
             care.holding = True
             await _walker_clear(client)
@@ -5892,7 +5978,9 @@ class NavigateTask(BotTask):
             route = self._plan_off_loop(client, vary=pending == "start")
         except ValueError as exc:
             self._planning = ""
-            if pending == "start" or not self._wait_for_exclusions(client, exc):
+            if pending == "staging":
+                self._care_staging_failed(exc)
+            elif pending == "start" or not self._wait_for_exclusions(client, exc):
                 self.fail(str(exc))
             return
         if route is PLANNING:
@@ -5907,6 +5995,8 @@ class NavigateTask(BotTask):
         if pending:
             # Waiting for the plan was no stall.
             self._last_progress = time.monotonic()
+        if pending == "staging":
+            self._care_staging_started(client)
 
     async def _take_voyage(self, client: AtrinikClient, edge: MapEdge) -> None:
         """Take one dialogue voyage (dialogue_edges.py): walk beside the
@@ -5922,7 +6012,12 @@ class NavigateTask(BotTask):
         starts that afresh), only exclude the edge for a while, like a held
         exit.
         """
-        offer = dialogue_edges.dialogue_offer(client, self.graph)
+        offer = self._voyage_offer(client)
+        if offer is PLANNING:
+            # Her journal or keys changed: the worker checks the routes back
+            # (never here), and she stands still until it has answered.
+            self._last_progress = time.monotonic()
+            return
         voyage = offer.voyage(edge) if offer is not None else None
         if self._voyage is not None and (
                 self._voyage[0] != edge or self._voyage[1] is not voyage):
@@ -6494,17 +6589,14 @@ class NavigateThenTask(BotTask):
         if held < self.PACK_EXIT_BYPASS_SECONDS:
             return False
         kept_since = self._pack_exit_kept.get(key)
-        last_way = ((kept_since is None or
-                     now - kept_since < self.PACK_EXIT_KEEP_SECONDS) and
-                    not await self.navigation.graph_route_open_async(
-                        client, self.navigation._excluded_edges | {key}))
-        # The search may have handed the loop back: act only on the same
-        # exit, at the time it ended.
-        if (not self.navigation.route or self.navigation.route[0] != edge or
-                self._pack_exit_stall is None or
-                self._pack_exit_stall[0] != key):
-            return False
-        now = time.monotonic()
+        last_way = False
+        if kept_since is None or now - kept_since < self.PACK_EXIT_KEEP_SECONDS:
+            way_round = self.navigation.graph_route_open_off_loop(
+                client, self.navigation._excluded_edges | {key})
+            if way_round is PLANNING:
+                # She goes on as she was; a later tick collects it.
+                return False
+            last_way = not way_round
         if last_way:
             # The last way on toward the destination (live: both Old
             # Outpost stairs down, a pack beside them) is not excluded:
@@ -10882,6 +10974,15 @@ TOWN_SERVICES: tuple[tuple[str, tuple[int, int], int], ...] = (
 # Strict town routes already planned: per (graph, map, level, learned hazards,
 # access items), the result of each (start, service) pair.
 _town_reach_cache: dict[tuple, dict[tuple, bool]] = {}
+# The plan inputs of each of those keys, read once on the loop: every poll of
+# a plan under way would otherwise ask the worker for its dialogue offer again.
+_town_reach_inputs: dict[tuple, PlanInputs] = {}
+
+
+@functools.cache
+def _town_reach_plans() -> "BackgroundPlans":
+    """The strict town plans under way on the worker, for every caller."""
+    return BackgroundPlans()
 
 
 def _farm_starts(graph: "WorldGraph", path: str) -> list[tuple[int, int]]:
@@ -10915,8 +11016,10 @@ def town_safely_reachable(client: AtrinikClient, graph: "WorldGraph",
 
     Economy trips plan with strict_safety, so from a map where this fails her
     selling and cure trips cannot start. Each strict plan is a whole-world
-    search, so at most ``budget[0]`` new ones run per call (the caller's
-    shared budget); results are cached.
+    search (about 0.9 s on a desktop), so it runs on the planner worker
+    (_town_reach_plans): undecided until it has answered. At most
+    ``budget[0]`` are asked for or collected per call (the caller's shared
+    budget); results are cached.
     """
     stats = getattr(client.state, "stats", {})
     level = int(stats.get("level", 0) or 0)
@@ -10932,7 +11035,8 @@ def town_safely_reachable(client: AtrinikClient, graph: "WorldGraph",
         stats={"level": level}, route_hazards=learned,
         depletion_points=client.state.depletion_points if fragile else 0,
         depletion_points_known=fragile,
-        inventory=client.state.inventory if fragile else (),
+        inventory=([copy.copy(item) for item in client.state.inventory]
+                   if fragile else ()),
         map=types.SimpleNamespace(path=path, world_x=0, world_y=0)),
         config=getattr(client, "config", None), route_cost_source=client,
         farm_analyzer=getattr(client, "farm_analyzer", None))
@@ -10947,6 +11051,8 @@ def town_safely_reachable(client: AtrinikClient, graph: "WorldGraph",
            strict_learned)
     if key not in _town_reach_cache and len(_town_reach_cache) > 512:
         _town_reach_cache.clear()
+        _town_reach_inputs.clear()
+    _town_reach_plans().sweep()
     results = _town_reach_cache.setdefault(key, {})
     for start in _farm_starts(graph, path) or [None]:
         for destination, xy, tolerance in TOWN_SERVICES:
@@ -10958,7 +11064,6 @@ def town_safely_reachable(client: AtrinikClient, graph: "WorldGraph",
                 if start is None:
                     results[pair] = False
                 else:
-                    proxy.state.map.world_x, proxy.state.map.world_y = start
                     # Her own access set: access is passed explicitly.
                     navigation = NavigateTask(graph, destination, destination_xy=xy,
                                               allow_locked=access)
@@ -10966,13 +11071,43 @@ def town_safely_reachable(client: AtrinikClient, graph: "WorldGraph",
                     if tolerance:
                         navigation.tolerance = tolerance
                         navigation._approach = navigation._approach_candidates()
-                    try:
-                        navigation._plan(proxy)
-                        results[pair] = True
-                    except ValueError:
-                        results[pair] = False
+                    # A state of its own: the worker reads it while a later
+                    # call may ask about another spot.
+                    probe = copy.copy(proxy)
+                    probe.state = copy.copy(proxy.state)
+                    probe.state.map = types.SimpleNamespace(
+                        path=path, world_x=start[0], world_y=start[1])
+                    if key not in _town_reach_inputs:
+                        _town_reach_inputs[key] = PlanInputs(
+                            route_blocks.owner_walls(probe),
+                            dialogue_edges.dialogue_offer(probe, graph, wait=False),
+                            access)
+                    probe.plan_inputs = _town_reach_inputs[key]
+                    # Named by the route: callers asking about different
+                    # spots never drop each other's.
+                    answer = _town_reach_plans().get(
+                        f"town:{path}:{start}:{destination}", graph, client,
+                        functools.partial(_town_routes, navigation, probe),
+                        key=(key, pair))
+                    if answer is PLANNING or answer is None:
+                        # None: the worker gave it up; asked again later.
+                        return None
+                    results[pair] = answer
             if not results[pair]:
                 return False
+    return True
+
+
+def _town_routes(navigation: "NavigateTask", probe: Any, proxy: Any) -> bool:
+    """Whether ``navigation`` plans for ``probe`` (town_safely_reachable), on
+    the planner worker. Her learned model is read from ``proxy``, her
+    planning client, which has it frozen: never from her live client."""
+    probe.route_cost_source = proxy
+    probe.cancelled = proxy.cancelled
+    try:
+        navigation._plan(probe)
+    except ValueError:
+        return False
     return True
 
 
@@ -12981,11 +13116,18 @@ class _BackgroundPlan:
         # behind other rankings does not count towards MAX_PENDING_SECONDS.
         self.running_since: float | None = None
         self.finished_at: float | None = None
+        self.submitted_at = clock()
         # The view is made here, warm for the worker.
         graph.planner_view()
         self.proxy = planning_client(client, graph)
         self.future = planner.submit(build, self.proxy, priority=priority)
         self.future.add_done_callback(lambda _: setattr(self, "finished_at", clock()))
+
+
+def _forget_plans(plans: "BackgroundPlans") -> None:
+    """Drop every plan ``plans`` has under way (its owner is done)."""
+    for name in list(plans._plans):
+        plans.forget(name)
 
 
 class BackgroundPlans:
@@ -13025,6 +13167,20 @@ class BackgroundPlans:
             self.forget(name)
             return False
         return plan is not None
+
+    def sweep(self) -> None:
+        """Drop every result left past RESULT_SECONDS: a name never asked
+        for again would keep its planning client for good."""
+        for name in list(self._plans):
+            self.planning(name)
+
+    def queued(self, name: str) -> float:
+        """How long ``name``'s plan has waited for the worker to start it;
+        0 with none waiting."""
+        plan = self._plans.get(name)
+        if plan is None or plan.future.running() or plan.future.done():
+            return 0.0
+        return self.clock() - plan.submitted_at
 
     def forget(self, name: str) -> None:
         """Drop ``name``'s plan under way, if any: a queued one never runs,
@@ -17603,8 +17759,7 @@ class FarmCircuitTask(BotTask):
         in CT 130. Live on 2026-12-13 (v1.156.0) four steps in a row held
         the event loop 1.3-1.4 s each while she farmed
         ``underground_city_2_0`` (route_points_iter < drain). A step is a
-        brief job, like a route-death reach search (planner.submit), so an
-        urgent trip still plans behind it rather than on the loop. One
+        brief job, like a route-death reach search (planner.submit). One
         step runs at a time; a step of a search since replaced is dropped,
         and one that runs longer than SAVEBED_STEP_MAX_PENDING_SECONDS is
         given up (the worker replaced, planner.unstick), which restarts
