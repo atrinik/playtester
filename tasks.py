@@ -2504,16 +2504,25 @@ class SafetyPolicy:
         return True
 
     async def enforce(self, client: AtrinikClient, *,
-                      top_up: bool = True, heal_to: float = 0.0) -> bool:
+                      top_up: bool = True, heal_to: float = 0.0,
+                      line: float | None = None,
+                      heal_line: float | None = None) -> bool:
         """Heal, eat and hold for her health; True when she is safe to act.
 
         Without ``top_up`` (a fielded cone caster fighting back,
-        FarmTask.cone_fighting) she heals only at the flee threshold; heals
-        are still settled and she still eats. ``heal_to`` raises her heal
-        line for this call (FarmTask.heal_first, at most 0.98).
+        FarmTask.cone_fighting, or a fight her outlook holds,
+        FarmTask.graded_fight_line) she heals only at the flee threshold;
+        heals are still settled and she still eats. ``line`` lowers that
+        threshold for this call (the graded fight's flee line: never above
+        flee_below), and ``heal_line`` her heal line (the graded line:
+        never above heal_below). ``heal_to`` raises her heal line for this call (FarmTask.heal_first,
+        at most 0.98).
         """
-        heal_below = (self.heal_below if top_up else
-                      min(self.heal_below, self.flee_below))
+        flee_below = (self.flee_below if line is None else
+                      min(self.flee_below, float(line)))
+        heal_below = (self.heal_below if heal_line is None else
+                      max(flee_below, min(self.heal_below, float(heal_line))))
+        heal_below = heal_below if top_up else min(heal_below, flee_below)
         # A higher line for this tick: room for the next burst
         # (FarmTask.heal_first). It raises only a heal she can use now:
         # waiting for SP keeps the usual line, so she never stands idle
@@ -2546,7 +2555,7 @@ class SafetyPolicy:
                 # without a real retreat left surrounded characters
                 # defenseless between spell cooldowns.
                 await self._restore_heal_combat(client)
-            if ratio <= self.flee_below and now - self._last_warning >= 2.0:
+            if ratio <= flee_below and now - self._last_warning >= 2.0:
                 log.warning("safety heal: health %.0f%%", ratio * 100)
                 self._last_warning = now
             return False
@@ -2559,10 +2568,10 @@ class SafetyPolicy:
         # or while a known healing spell waits for SP: regeneration, not
         # walking deeper into the next encounter below the recovery margin.
         # A spell blocked on this square is no reason to wait here.
-        waiting = ratio <= self.flee_below or (
+        waiting = ratio <= flee_below or (
             ratio <= wait_below and
             self._known_heal(client) is not None)
-        if ratio <= self.flee_below:
+        if ratio <= flee_below:
             now = time.monotonic()
             if now - self._last_warning >= 2.0:
                 log.warning("critical health %.0f%% and no usable heal", ratio * 100)
@@ -4236,6 +4245,11 @@ class FarmTask(BotTask):
         # Why the last pack she met was split rather than cast at, for the
         # farm-pack-split record ("" when the cone rules did not apply).
         self._pack_split_reason = ""
+        # The dashboard's danger readout (internals.combat): her last graded
+        # fight line (wall clock, line, outlook detail) and how she last
+        # fought a pack as another build (melee_pack_fight).
+        self._graded: tuple[float, float, str] | None = None
+        self._pack_mode: tuple[float, str, int] | None = None
         # The last cone cast still to be judged (_settle_cone_effect):
         # (sent, wall clock; covered ids; sent, monotonic; their line keys
         # from her square; the cone's element), the casts in a row that did
@@ -6715,17 +6729,24 @@ class FarmTask(BotTask):
 
     def best_cone_shot(self, client: AtrinikClient, candidates,
                        fight_ids, *, bystanders: bool = False,
-                       min_covered: int = 1) -> ConeShot | None:
+                       min_covered: int = 1,
+                       adds_first: bool = False) -> ConeShot | None:
         """The cone shot worth the most among ``candidates`` (entries ending
         in view x, y, object): the most hits, then an aligned (wider) cone,
         then the nearer target ring, then the most wounded target. Only
         shots worth a finisher cast (the hits of ring CONE_MAX_RANGE)
         count, none that would wake an authored caster or an out-of-league
         kind, unless ``bystanders`` none that would wake anyone, and none
-        covering fewer than ``min_covered`` fighters."""
+        covering fewer than ``min_covered`` fighters. With ``adds_first``
+        (a melee build's pack cone, melee_pack_fight) the shot covering
+        the most of the pack's adds (not authored casters) comes first,
+        aimed at an add: the small ones die before the dangerous one."""
         m = client.state.map
         origin = (m.width // 2, m.height // 2)
         worth = cone_hits(self.CONE_MAX_RANGE)
+        casters = ({obj.target_id for _, _, obj in m.targets(friendly=False)
+                    if self.authored_caster(client, obj)}
+                   if adds_first else set())
         shots = []
         for entry in candidates:
             x, y, obj = entry[-3:]
@@ -6736,9 +6757,11 @@ class FarmTask(BotTask):
                     (shot.bystanders and not bystanders) or
                     len(shot.covered) < min_covered):
                 continue
-            shots.append(((shot.hits, shot.aligned, -shot.ring,
-                           -int(getattr(obj, "target_hp", 0) or 100),
-                           -shot.bystanders, -shot.distance), shot))
+            adds = (sum(target_id not in casters for target_id in shot.covered),
+                    obj.target_id not in casters) if adds_first else ()
+            shots.append((adds + (shot.hits, shot.aligned, -shot.ring,
+                                  -int(getattr(obj, "target_hp", 0) or 100),
+                                  -shot.bystanders, -shot.distance), shot))
         return max(shots, key=lambda item: item[0], default=(None, None))[1]
 
     def cast_timer_ready(self, client: AtrinikClient,
@@ -7139,9 +7162,162 @@ class FarmTask(BotTask):
                                    sp=min(sp, self.healing_mana_reserve(client)))
         return view.survives and view.burst_headroom
 
+    # The graded fight line (graded_fight_line) never drops below this:
+    # below it the fixed lines decide, whatever the outlook says.
+    GRADED_FLEE_MIN = 0.50
+    # Her heal line in a graded fight is this far above the graded line
+    # (her flee line there): a heal in between holds her square.
+    GRADED_HEAL_BAND = 0.10
+
+    def graded_build(self, client: AtrinikClient) -> bool:
+        """Whether the every-build rules (graded_fight_line,
+        melee_pack_fight) apply: not a fielded caster build, dry or not,
+        and not spell-only training, which keep their own rules."""
+        return not self.fielded_caster and not self.spell_only_training(client)
+
+    def graded_fight_line(self, client: AtrinikClient,
+                          fighters: list) -> float | None:
+        """Her flee line in a fight her outlook holds (owner report,
+        2026-12-21: she healed at 64-82% in a pack she could win): the
+        share the next burst of ``fighters`` (danger_outlook, their
+        learned kinds included) needs to leave her above
+        RECALL_HARD_FLOOR and danger.BURST_MARGIN before her first heal,
+        plus HEAL_FIRST_MARGIN, never below GRADED_FLEE_MIN; or None
+        without fighters or when the outlook fails (then the fixed lines
+        decide, and the recall rules after them). The farm tick flees at
+        it and heals up to GRADED_HEAL_BAND above it (SafetyPolicy.enforce
+        ``line`` and ``heal_line``), or higher for the next burst
+        (heal_first)."""
+        if not fighters:
+            return None
+        stats = client.state.stats
+        maxhp = max(1, int(stats.get("maxhp", 1) or 1))
+        ratio = int(stats.get("hp", 0) or 0) / maxhp
+        view = self.danger_outlook(client, ratio,
+                                   names=self.danger_names(client, fighters))
+        if not view.survives:
+            self._graded = None
+            return None
+        needed = max(view.floor_hp + view.burst,
+                     danger.BURST_MARGIN * maxhp + view.burst +
+                     view.steady * view.first_heal) / maxhp
+        line = max(self.GRADED_FLEE_MIN, needed + self.HEAL_FIRST_MARGIN)
+        self._graded = (time.time(), round(line, 3), view.detail())
+        return line
+
+    def pack_cone_spell(self, client: AtrinikClient) -> Item | None:
+        """The cone she clears a pack with: a fielded cone caster's
+        (cone_caster_spell); for any other build a cone spell she knows
+        (Firestorm before Icestorm), unless her spells are refused on her
+        square (owner report, 2026-12-21: a melee build never cast it)."""
+        if self.fielded_caster:
+            return self.cone_caster_spell(client)
+        if spell_blocked_here(client):
+            return None
+        known = [item for item in client.state.inventory
+                 if item.item_type == c.TYPE_SPELL and cone_spell(item)]
+        for name, _ in CONE_ELEMENTS:
+            spell = next((item for item in known
+                          if name in item.name.casefold()), None)
+            if spell is not None:
+                return spell
+        return None
+
+    def pack_add_first(self, client: AtrinikClient, pack: list):
+        """The pack member her weapon fights first: the add she is on while
+        it stands beside her; else an add before an authored caster or an
+        out-of-league kind, one beside her before one farther, then the
+        most wounded, then the nearest."""
+        engaged_id = self._engaged_target[0] if self._engaged_target else 0
+        current = next((entry for entry in pack
+                        if entry[3].target_id == engaged_id), None)
+        if (current is not None and current[0] <= 1 and
+                not self.authored_caster(client, current[3]) and
+                not self.out_of_league(client, current[3])):
+            return current
+        return min(pack, key=lambda entry: (
+            self.authored_caster(client, entry[3]) or
+            self.out_of_league(client, entry[3]),
+            entry[0] > 1,
+            int(getattr(entry[3], "target_hp", 0) or 100),
+            entry[0]), default=None)
+
+    async def melee_pack_fight(self, client: AtrinikClient, pack: list,
+                               fight_ids: set[int]) -> str:
+        """A pack of two or more for a build that is not a fielded caster
+        or spell-only training (graded_build; those keep pack_cast's rules).
+
+        "cast": she cast her pack cone (pack_cone_spell) at the shot
+        covering the most adds (best_cone_shot ``adds_first``; at least
+        two of the fight): it is not hopeless (cone_pack_hopeless, up to
+        PACK_CAST_STRONG_MAX), her SP beyond the healing reserve pays it
+        now and such a shot exists. "hold": the same, but her timer still
+        runs: combat off until the cast goes. "melee": no cone this tick;
+        she fights it with her weapon, the adds first (pack_add_first),
+        while her outlook holds (graded_fight_line), when all but at most
+        one member are clearly weaker than her (weak_threat_count; up to
+        PACK_CAST_MAX_PACK). "" when she splits it as before
+        (_pack_split_reason says why): a "split" lesson, an out-of-league
+        kind, neither of those, a larger pack, or an outlook that fails."""
+        if not self.graded_build(client):
+            return ""
+        if "split" in self.pack_tactics(client, pack):
+            self._pack_split_reason = "lesson-split"
+            return ""
+        if any(self.out_of_league(client, entry[3]) for entry in pack):
+            self._pack_split_reason = "out-of-league"
+            return ""
+        spell = self.pack_cone_spell(client)
+        hopeless = (self.cone_pack_hopeless(client, pack, spell)
+                    if spell is not None else "no-cone")
+        if not hopeless and not self.offensive_spell_affordable(client, spell):
+            hopeless = "low-sp"
+        shot = (self.best_cone_shot(
+            client, [entry for entry in pack if entry[0] <= self.CONE_MAX_RANGE],
+            fight_ids, min_covered=2, adds_first=True) if not hopeless else None)
+        if not hopeless and shot is None:
+            hopeless = "no-shot"
+        if not hopeless:
+            if await self.cone_pack_cast(client, pack, spell, fight_ids,
+                                         min_covered=2, adds_first=True):
+                self._pack_split_reason = ""
+                self._pack_mode = (time.time(), "cast", len(pack))
+                return "cast"
+            if not self._pack_split_reason:
+                # Her timer runs: combat off until the cast goes, or her own
+                # swing would take the timer and the server drop the cast
+                # (cast_timer_ready). As a fielded caster holds
+                # (hold_caster_combat_off): a hit's retarget is answered at
+                # once and a heal does not turn combat back on. Her own
+                # swing's combat order (melee_intended) yields to the
+                # cone: the guard would otherwise stand aside for it. The
+                # hold lapses CASTER_HOLD_SECONDS after the last renewal.
+                _set_client(client, "combat_on_requested_at", 0.0)
+                self._melee_fallback_at = float("-inf")
+                await self.hold_caster_combat_off(client, time.monotonic())
+                self._pack_mode = (time.time(), "hold", len(pack))
+                return "hold"
+            # The cast failed otherwise (unselectable): no cone this tick.
+            hopeless = self._pack_split_reason
+        if hopeless and self.weak_threat_count(client, pack) < len(pack) - 1:
+            # No cone for it, and more than one member not clearly weaker
+            # than her: a blind outlook (no hits yet) is no evidence.
+            self._pack_split_reason = hopeless
+            return ""
+        if len(pack) > self.PACK_CAST_MAX_PACK:
+            self._pack_split_reason = f"pack-of-{len(pack)}"
+            return ""
+        if self.graded_fight_line(client, pack) is None:
+            self._pack_split_reason = "outlook"
+            return ""
+        self._pack_split_reason = ""
+        self._pack_mode = (time.time(), "melee", len(pack))
+        return "melee"
+
     async def cone_pack_cast(self, client: AtrinikClient, pack: list,
                              spell: Item, fight_ids: set[int], *,
-                             min_covered: int = 1) -> bool:
+                             min_covered: int = 1,
+                             adds_first: bool = False) -> bool:
         """A fielded cone caster's cast at a pack of two or more.
 
         Unless the pack is hopeless (cone_pack_hopeless), she draws on the
@@ -7169,7 +7345,8 @@ class FarmTask(BotTask):
         candidates = [entry for entry in pack
                       if entry[0] <= self.CONE_MAX_RANGE]
         shot = self.best_cone_shot(client, candidates, fight_ids,
-                                   min_covered=min_covered)
+                                   min_covered=min_covered,
+                                   adds_first=adds_first)
         if shot is None:
             self._pack_split_reason = "no-shot"
             return False
@@ -11767,8 +11944,13 @@ class FarmTask(BotTask):
             _set_client(client, "engine_wake_at", self._cone_wake_at(client, now))
         else:
             # Not (or no longer) able to cast: no hold, so her weapon's
-            # rules may turn combat on (a dry caster).
-            _set_client(client, "caster_combat_hold_until", 0.0)
+            # rules may turn combat on (a dry caster). Another build's
+            # pack cone hold (melee_pack_fight) lasts until it expires
+            # (CASTER_HOLD_SECONDS), so a throttled tick keeps it.
+            mode = self._pack_mode
+            if not (mode and mode[1] == "hold" and
+                    time.time() - mode[0] < self.CASTER_HOLD_SECONDS):
+                _set_client(client, "caster_combat_hold_until", 0.0)
             _set_client(client, "engine_wake_at", 0.0)
         if now - self._last_action < 0.30 and not cone_cast_due:
             return
@@ -11910,9 +12092,22 @@ class FarmTask(BotTask):
                 return
             await self.invisible_contact_retreat(client)
             return
-        dynamic_flee = self.pack_flee_line(client, [
-            entry for entry in safety_threats
-            if entry[0] <= 4 and active_threat(entry)])
+        fighters_near = [entry for entry in safety_threats
+                         if entry[0] <= 4 and active_threat(entry)]
+        dynamic_flee = self.pack_flee_line(client, fighters_near)
+        # A fight her outlook holds has the graded line (graded_fight_line):
+        # never the fixed one's 83-94%, which healed her through a pack
+        # she could win (owner report, 2026-12-21).
+        # A fielded caster (her own pack rules: CONE_PACK_FLEE,
+        # cone_fighting, heal_first) and spell-only training keep theirs.
+        graded = (self.graded_fight_line(client, fighters_near)
+                  if (fight_contact or fighters_near) and
+                  self.graded_build(client) else None)
+        if graded is not None:
+            # She flees at the graded line, never under what the next burst
+            # needs, and heals up to GRADED_HEAL_BAND above it: a heal in
+            # the band holds her square, as before.
+            dynamic_flee = min(dynamic_flee, graded)
         isolated_kite = bool(
             self.neutral_targets and nearby_count == 1 and
             self._engaged_target is not None and
@@ -11941,7 +12136,9 @@ class FarmTask(BotTask):
         heal_to = (self.heal_first(client, [
             entry for entry in initial_threats
             if entry[0] <= self.CONE_MAX_RANGE and active_threat(entry)])
-            if fight_contact and self.cone_caster_spell(client) is not None else 0.0)
+            if fight_contact and (graded is not None or
+                                  self.cone_caster_spell(client) is not None)
+            else 0.0)
         # With two threats near (the pack-split retreat's count), that
         # retreat decides: a cover step between its steps only
         # alternates with them.
@@ -11980,7 +12177,11 @@ class FarmTask(BotTask):
         # Without a top-up (cone_fighting) safety still settles heals and
         # feeds her; the flee line above still heals or retreats.
         if (not finish_before_healing and not isolated_kite and
-                not await self.safety.enforce(client, top_up=top_up, heal_to=heal_to)):
+                not await self.safety.enforce(
+                    client, top_up=top_up, heal_to=heal_to,
+                    heal_line=(graded + self.GRADED_HEAL_BAND
+                               if graded is not None else None),
+                    line=(dynamic_flee if graded is not None else None))):
             self._last_action = time.monotonic()
             return
         # Safety has had its say: a passer-by's hit that turned combat on
@@ -12091,6 +12292,7 @@ class FarmTask(BotTask):
         nearby_pack = [
             entry for entry in threats
             if entry[0] <= 4 and active_threat(entry)]
+        pack_target = None
         if len(nearby_pack) >= 2:
             # Health is above the pack flee threshold here (dynamic_flee).
             # A fielded cone caster's cone covers whoever is already in the
@@ -12102,6 +12304,23 @@ class FarmTask(BotTask):
             # Between a cone caster's casts she holds (cone_pack_hold).
             if await self.cone_pack_hold(client, nearby_pack):
                 return
+            # Any other build clears a pack it wins: its cone at the adds,
+            # then its weapon on them, the dangerous one last
+            # (melee_pack_fight).
+            # Never a set-aside pull: a pack holding one is split as before.
+            if any(entry[3].target_id in pulled_aside_ids
+                   for entry in nearby_pack):
+                fight = ""
+                if self.graded_build(client):
+                    self._pack_split_reason = "set-aside"
+            else:
+                fight = await self.melee_pack_fight(client, nearby_pack, fight_ids)
+            if fight in ("cast", "hold"):
+                self._last_action = time.monotonic()
+                return
+            if fight == "melee":
+                pack_target = self.pack_add_first(client, nearby_pack)
+        if len(nearby_pack) >= 2 and pack_target is None:
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
                 recorder("farm-pack-split", "targets=" + ",".join(
@@ -12218,7 +12437,11 @@ class FarmTask(BotTask):
                 self._last_action = now
                 return
             self._pull_rest_since = 0.0
-        if caster is not None and caster[3].target_id not in pulled_aside_ids:
+        if pack_target is not None:
+            # A pack she fights: the adds before the dangerous one
+            # (melee_pack_fight), caster_first included.
+            targets = [pack_target]
+        elif caster is not None and caster[3].target_id not in pulled_aside_ids:
             # A caster hurting her within reach comes before any melee
             # attacker, the engaged one included (caster_first).
             targets = [caster]
@@ -12276,8 +12499,8 @@ class FarmTask(BotTask):
                 entry for entry in targets
                 if entry[0] <= 1 or active_threat(entry) or
                 self.lone_pull_candidate(client, entry)]
-        if (engaged is None and nearest_threat is not None and
-                nearest_threat[0] > 2):
+        if (engaged is None and pack_target is None and
+                nearest_threat is not None and nearest_threat[0] > 2):
             pull_candidate = min(
                 targets, key=lambda value: (
                     not one_at_a_time or

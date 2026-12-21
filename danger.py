@@ -641,6 +641,8 @@ class LessonReader:
                     "no_answer": self.no_answer, "errors": self.errors,
                     "last_error": self.last_error, "last_error_at": self.last_error_at,
                     "last_lesson_at": self.last_lesson_at,
+                    "next_at": self.next_at, "loaded_for": bool(self._loaded_for),
+                    "notes": len(self._notes), "new_notes": self._new,
                     "tactics": [dict(entry) for entry in self._lessons["tactics"]],
                     "line_suggestions": [dict(entry) for entry in self._lessons["lines"]]}
 
