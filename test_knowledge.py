@@ -485,6 +485,34 @@ class LeadReaderTests(unittest.TestCase):
         self.assertEqual(gate.acquire(), 0.0)
         gate.release()
 
+    def test_the_node_is_free_before_any_write(self):
+        """The gate is released when the request is answered, before the
+        database writes (on an answer and on no answer)."""
+        from . import knowledge
+        memory, gate, free = self.client.memory, self.reader.gate, []
+
+        def checked(name):
+            write = getattr(memory, name)
+
+            def wrapper(*args, **kwargs):
+                free.append(gate._busy_since is None)
+                return write(*args, **kwargs)
+            return wrapper
+
+        for name in ("mark_knowledge_read", "record_lead"):
+            setattr(memory, name, checked(name))
+        self.answer({"summary": "A miller.", "leads": [
+            {"kind": "quest", "subject": "rat tail", "detail": ""}]})
+        self.reader.step()
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.SIGN, "sign:mill", "a sign", "live",
+            "The mill is closed until the rats are gone from its cellar.", at=self.now[0]))
+        self.now[0] += self.reader.pace
+        self.replies.append((200, _completion("", finish="length")))
+        self.reader.step()
+        self.assertEqual(self.reader.status()["no_answer"], 1)
+        self.assertEqual(free, [True, True, True])
+
     def test_an_endpoint_error_backs_off_and_keeps_the_text_unread(self):
         from . import leads
         self.replies.append((503, b"busy"))
@@ -984,6 +1012,24 @@ class CuriosityTests(unittest.TestCase):
         self.assertEqual(client.closed, 1)
         self.assertEqual(outing.error, "taken over")
         self.assertEqual(client.curiosity.status()["endings"], {"taken over": 1})
+
+    def test_an_outing_taken_over_is_counted_though_the_link_drops(self):
+        from . import curiosity
+        from .model import InterfaceState
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        task = asyncio.run(curiosity.outing(self.client, self.graph))
+        for _ in range(2):
+            asyncio.run(task.tick(self.client))           # hello said
+        self.client.state.interface = InterfaceState(title="Old Tom", text="Hi.", links=[])
+
+        async def dropped():
+            raise ConnectionError("gone")
+
+        self.client.send_talk_close = dropped
+        with self.assertRaises(ConnectionError):
+            asyncio.run(task.abandon(self.client))
+        status = self.client.curiosity.status()
+        self.assertEqual((status["failed"], status["endings"]), (1, {"taken over": 1}))
 
     def test_a_sign_is_bumped(self):
         from . import curiosity

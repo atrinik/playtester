@@ -337,8 +337,9 @@ class LeadReader:
         if wait:
             return wait
         # _read releases the gate once its request is answered.
+        began = self.clock()
         self._read(memory, character, rows[0])
-        return self._paced(now)
+        return self._paced(began)
 
     def _paced(self, began: float) -> float:
         """Set the next turn after a request that began at ``began``
