@@ -7594,12 +7594,15 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task._last_action = 0
         asyncio.run(task.tick(client))
         self.assertEqual(len(client.direct_moves), 1)
-        self.assertIsNone(task._patrol_stall_since)
         self.assertFalse(task.patrol_stalled)
-        # Steps on keep going through them, with no new stall to wait out.
-        task._patrol_step_attempt = None
+        # A step only sent is no progress; one that lands is.
+        self.assertIsNotNone(task._patrol_stall_since)
+        attempt = task._patrol_step_attempt
+        client.state.map.world_x, client.state.map.world_y = attempt[3:5]
         task._last_action = 0
         asyncio.run(task.tick(client))
+        self.assertIsNone(task._patrol_stall_since)
+        # Steps on keep going through them, with no new stall to wait out.
         self.assertEqual(len(client.direct_moves), 2)
 
     def test_farm_patrol_stall_with_no_way_at_all_gives_the_patrol_up(self):
@@ -7634,19 +7637,20 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         def stall(task, client, wait):
             if task._patrol_stall_since is not None:
                 task._patrol_stall_since -= wait
-            task._patrol_stall_last_hold = time.monotonic() - 1.0
+            task._patrol_ticked_at = time.monotonic() - 1.0
             task._last_action = 0
             asyncio.run(task.tick(client))
             return [entry for entry in client.recorded
                     if entry[0] == "patrol-stall"]
 
-        # Holds far apart (a rest, loot or a detour between) start over.
+        # Patrol ticks far apart (a rest, loot or a detour between) start
+        # over.
         client = self._combat_client()
         task = self._patrol_farm(client)
         task.pull_avoidance = {(7, 9): {(4, y) for y in range(14)}}
         asyncio.run(task.tick(client))
         task._patrol_stall_since -= task.PATROL_STALL_SECONDS
-        task._patrol_stall_last_hold -= task.PATROL_STALL_GAP_SECONDS + 1
+        task._patrol_ticked_at -= task.PATROL_STALL_GAP_SECONDS + 1
         task._last_action = 0
         asyncio.run(task.tick(client))
         self.assertNotIn("patrol-stall",
@@ -7695,13 +7699,24 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         asyncio.run(task.tick(client))
         self.assertIn("patrol-blocks-reset", [a for a, _ in client.recorded])
         self.assertEqual(len(client.direct_moves), 1)
-        # That step alone is no progress (a real wall would block it
-        # again); the next ordinary step is.
-        self.assertIsNotNone(task._patrol_stall_since)
-        task._patrol_step_attempt = None
+        # Behind a real wall each step fails in turn and is learned again,
+        # square by square: one stall, the clock keeps running.
+        since = task._patrol_stall_since
+        self.assertIsNotNone(since)
+        for _ in range(6):
+            attempt = task._patrol_step_attempt
+            if attempt is not None:
+                task._patrol_step_attempt = (
+                    *attempt[:5], time.monotonic() - 5.0)
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+        self.assertGreater(len(client.direct_moves), 2)
+        self.assertEqual(task._patrol_stall_since, since)
+        # A step that lands is progress.
+        attempt = task._patrol_step_attempt
+        client.state.map.world_x, client.state.map.world_y = attempt[3:5]
         task._last_action = 0
         asyncio.run(task.tick(client))
-        self.assertEqual(len(client.direct_moves), 2)
         self.assertIsNone(task._patrol_stall_since)
 
     def test_farm_patrol_holds_between_neighbouring_squares(self):

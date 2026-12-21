@@ -3960,11 +3960,12 @@ What she does now:
   falls below the heal line.
 - **A patrol hold is bounded** (`FarmTask.patrol_stall`). The stall clock
   starts at the first hold with no step to a patrol square she is not on.
-  A patrol step, a hold beside a pull square (`patrol_holds`), a fight
-  with her engaged target, experience gained, holds more than
-  `PATROL_STALL_GAP_SECONDS` (15 s) apart (a rest, loot or a detour
-  between them) or standing on a patrol square of her own (she farms from
-  it) starts it over; a retreat burst of ten seconds does not. After
+  A patrol step that lands (one only sent is not: a wall learned square by
+  square stays one stall), a hold beside a pull square (`patrol_holds`), a
+  fight with her engaged target, experience gained, a gap of more than
+  `PATROL_STALL_GAP_SECONDS` (15 s) in the patrol (a rest, loot or a detour)
+  or standing on a patrol square of her own (she farms from it) starts it
+  over; a retreat burst of ten seconds does not. After
   `PATROL_STALL_SECONDS` (180 s) she takes the first patrol square, from
   the current one on, that has a way to it once the kept-out squares are
   let in. She routes to that square that way for the rest of this farm and

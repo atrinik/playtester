@@ -4096,8 +4096,8 @@ class FarmTask(BotTask):
     # routes through the squares the pull plan keeps out of, and once no
     # way is left even so, gives up the patrol (patrol_stalled).
     PATROL_STALL_SECONDS = 180.0
-    # Holds farther apart than this (seconds: a rest, loot, a detour in
-    # between) are no one stall.
+    # Patrol ticks farther apart than this (seconds: a fight, a rest, loot,
+    # a detour in between) are no one stall.
     PATROL_STALL_GAP_SECONDS = 15.0
     FINISHER_FEEDBACK_GRACE_SECONDS = 2.0
     WIZARD_FINISHER_CAST_LIMIT = 6
@@ -4624,9 +4624,9 @@ class FarmTask(BotTask):
         # plan's kept-out squares, and whether no way is left at all
         # (patrol_stall; FarmCircuitTask moves on).
         self._patrol_stall_since: float | None = None
-        # When the stall last counted a hold, and her experience then: a
-        # gap between holds or a gain starts the clock over.
-        self._patrol_stall_last_hold = float("-inf")
+        # When the patrol last ran, and her experience: a gap in the patrol
+        # or a gain starts the clock over.
+        self._patrol_ticked_at = float("-inf")
         self._patrol_stall_exp = 0
         self._patrol_relaxed: set[tuple[int, int]] = set()
         self.patrol_stalled = False
@@ -11743,15 +11743,11 @@ class FarmTask(BotTask):
         or spot. Returns whether a route was chosen (the patrol index then
         names its square)."""
         exp = int(client.state.stats.get("exp", 0) or 0)
-        last, self._patrol_stall_last_hold = (
-            self._patrol_stall_last_hold, now)
         on_patrol = any(tuple(point) == here for point in self.patrol)
         gained, self._patrol_stall_exp = exp > self._patrol_stall_exp, exp
-        if (self._patrol_stall_since is None or on_patrol or
-                now - last > self.PATROL_STALL_GAP_SECONDS or gained):
+        if self._patrol_stall_since is None or on_patrol or gained:
             # Standing on a patrol square she farms from it (the others
-            # may wait); time not spent holding, or a kill's experience,
-            # is no stall.
+            # may wait); a kill's experience is no stall either.
             self._patrol_stall_since = now
             return False
         held = now - self._patrol_stall_since
@@ -12847,10 +12843,18 @@ class FarmTask(BotTask):
             now = time.monotonic()
             position = (client.state.map.path, client.state.map.world_x,
                         client.state.map.world_y)
+            # Time away from the patrol (a fight, a rest, loot, a detour)
+            # is no stall: the clock starts over (patrol_stall).
+            if now - self._patrol_ticked_at > self.PATROL_STALL_GAP_SECONDS:
+                self._patrol_stall_since = None
+            self._patrol_ticked_at = now
             if self._patrol_step_attempt is not None:
                 path, from_x, from_y, to_x, to_y, sent_at = (
                     self._patrol_step_attempt)
                 if position == (path, to_x, to_y):
+                    # A step that landed is progress; one only sent is not
+                    # (a wall learned square by square stays one stall).
+                    self._patrol_stall_since = None
                     self._patrol_step_attempt = None
                 elif (self._patrol_step_through and
                       position == (path, from_x, from_y) and
@@ -12911,7 +12915,6 @@ class FarmTask(BotTask):
                 direction, self._patrol_step_through = self.patrol_step(
                     here, goal, blocks | avoid, passer_squares)
                 hold_reason = "no-step"
-                blocks_reset = False
                 if not direction and blocks:
                     # Live on 2026-12-18 squares learned as blocked cut
                     # every way to her one patrol square at Torathog's
@@ -12926,7 +12929,6 @@ class FarmTask(BotTask):
                             self.PATROL_BLOCK_RESET_SECONDS):
                         direction, hold_reason = 0, "learned-blocks"
                     if direction:
-                        blocks_reset = True
                         self._patrol_blocks_reset_at = now
                         self._patrol_step_through = through
                         self._patrol_blocked = {
@@ -12938,11 +12940,6 @@ class FarmTask(BotTask):
                                      f"goal={world_x},{world_y} "
                                      f"count={len(blocks)}")
                 if direction:
-                    if not blocks_reset:
-                        # A step that comes only from forgetting learned
-                        # blocks is no progress yet: one into a real wall
-                        # would restart the stall clock every reset.
-                        self._patrol_stall_since = None
                     self.note_storm_plan(client, (world_x, world_y))
                     await client.clear_actions()
                     mover = getattr(client, "move", None)
