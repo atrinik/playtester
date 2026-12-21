@@ -2894,7 +2894,9 @@ class CorpseLooter:
                 # Where food is obsolete /take all would only fetch food
                 # for the next drop (issue 235): with food in it, the rest
                 # is taken item by item (``wanted`` below) and the food
-                # left in the corpse.
+                # left in the corpse. It is never "searched, empty", so
+                # after a restart (which forgets ``opened``) she opens it
+                # once more, finds only food and is done.
                 leave_food = (take_phase == 0 and now - take_at >= 0.55 and
                               bool(obsolete_food(client, contents)))
                 if take_phase == 0 and now - take_at >= 0.55 and not leave_food:
@@ -12980,10 +12982,14 @@ class BuyShopUpgradeTask(BotTask):
         self._examined_at = 0.0
         self._move_at = 0.0
         self._rejected: set[int] = set()
+        # Stock set aside as bought before (_skip_bought_before).
+        self._bought_before: set[int] = set()
         self._inventory_before: set[int] = set()
         self._purchase_name = ""
         self._purchase_face = 0
-        self._purchase_identity = ""
+        # What she bought (purchase_identity), for a sweep that sees it
+        # paid before it saw it unpaid (note_paid).
+        self.purchase_identity_sent = ""
 
     @staticmethod
     def purchase_identity(client: AtrinikClient, item: Item) -> str:
@@ -13002,15 +13008,43 @@ class BuyShopUpgradeTask(BotTask):
         at = purchases.get(self.purchase_identity(client, item))
         return at is not None and time.time() - at < self.PURCHASE_MEMORY_SECONDS
 
+    @classmethod
+    def note_paid(cls, client: AtrinikClient, unpaid: dict[int, str]) -> None:
+        """Remember each purchase once it is paid for. ``unpaid``: the
+        caller's (UpgradeShopSweepTask's) unpaid stock in her pack, tag ->
+        purchase_identity, updated here every tick. Stock is hers only
+        once she crosses the shop mat: one that clears ITEM_UNPAID is
+        remembered (``client.note_upgrade_purchase``); one that leaves her
+        pack unpaid (back to the shop) is not. Pickup timing does not
+        matter, nor whether this process saw the pickup."""
+        noter = getattr(client, "note_upgrade_purchase", None)
+        carried = {item.tag: item for item in client.state.inventory}
+        for tag, identity in tuple(unpaid.items()):
+            item = carried.get(tag)
+            if item is not None and item.flags & c.ITEM_UNPAID:
+                continue
+            del unpaid[tag]
+            # Paid under its tag, or (should the server swap it) a paid
+            # item of that identity she did not carry unpaid.
+            paid = (item is not None or any(
+                not other.flags & c.ITEM_UNPAID and other.tag not in unpaid and
+                cls.purchase_identity(client, other) == identity
+                for other in carried.values()))
+            if paid and identity and noter is not None:
+                noter(identity)
+        for item in carried.values():
+            if item.flags & c.ITEM_UNPAID and item.tag not in unpaid:
+                unpaid[item.tag] = cls.purchase_identity(client, item)
+
     def _skip_bought_before(self, client: AtrinikClient) -> None:
         """Set aside the stock she bought before, recording each one this
         task would otherwise have weighed (``_select``'s rules)."""
         recorder = getattr(client, "record_action", None)
         for item in client.state.ground:
-            if (not item.flags & c.ITEM_UNPAID or item.tag in self._rejected or
+            if (not item.flags & c.ITEM_UNPAID or item.tag in self._bought_before or
                     not self.bought_before(client, item)):
                 continue
-            self._rejected.add(item.tag)
+            self._bought_before.add(item.tag)
             weighed = (self._upgrade_score(client, item) >= 0 or
                        (item.quality == 255 and
                         self._prototype(client, item) is not None and
@@ -13226,7 +13260,8 @@ class BuyShopUpgradeTask(BotTask):
     def _select(self, client: AtrinikClient) -> Item | None:
         candidates = [item for item in client.state.ground
                       if item.flags & c.ITEM_UNPAID and
-                      item.tag not in self._rejected]
+                      item.tag not in self._rejected and
+                      item.tag not in self._bought_before]
         known = [item for item in candidates
                  if self._upgrade_score(client, item) >= 0]
         if known:
@@ -13381,9 +13416,6 @@ class BuyShopUpgradeTask(BotTask):
                      candidate.face == self._purchase_face)
                     for candidate in client.state.inventory)
             if arrived:
-                noter = getattr(client, "note_upgrade_purchase", None)
-                if noter is not None and self._purchase_identity:
-                    noter(self._purchase_identity)
                 self.complete()
             elif now - self._move_at > 2.5:
                 self.fail("shop upgrade did not enter inventory")
@@ -13394,7 +13426,8 @@ class BuyShopUpgradeTask(BotTask):
             if candidate is None:
                 unpaid = [
                     item for item in client.state.ground
-                    if item.flags & c.ITEM_UNPAID
+                    if item.flags & c.ITEM_UNPAID and
+                    item.tag not in self._bought_before
                 ]
                 meaningful = sum(
                     self._upgrade_score(client, item) >= 0 or
@@ -13408,6 +13441,7 @@ class BuyShopUpgradeTask(BotTask):
                         "shop-upgrade-scan",
                         f"stock={len(unpaid)} meaningful={meaningful} "
                         f"budget-rejected={len(self._rejected)} "
+                        f"bought-before={len(self._bought_before)} "
                         "result=no-upgrade")
                 self.complete()
                 return
@@ -13480,7 +13514,7 @@ class BuyShopUpgradeTask(BotTask):
             item.tag for item in client.state.inventory}
         self._purchase_name = candidate.name.casefold()
         self._purchase_face = candidate.face
-        self._purchase_identity = self.purchase_identity(client, candidate)
+        self.purchase_identity_sent = self.purchase_identity(client, candidate)
         await self.send_purchase(
             client, cost, lambda: client.move_item(
                 client.state.player_tag, candidate.tag, candidate.quantity))

@@ -9259,6 +9259,9 @@ class ShopUpgradeSweepTask(BotTask):
         self._checkout_plans = BackgroundPlans()
         self._checkout_inherited: bool | None = None
         self.purchased = False
+        # Her unpaid stock (tag -> purchase identity): remembered once paid
+        # (BuyShopUpgradeTask.note_paid), so a sweep never buys it again.
+        self._unpaid_stock: dict[int, str] = {}
         self.allow_launchers = bool(allow_launchers)
         self.allow_hostile_transit = bool(allow_hostile_transit)
         # Value stock as a Wizardry caster would (see InventoryPolicy).
@@ -9400,6 +9403,7 @@ class ShopUpgradeSweepTask(BotTask):
     async def tick(self, client: AtrinikClient) -> None:
         if self.status == TaskStatus.READY:
             await self.start(client)
+        BuyShopUpgradeTask.note_paid(client, self._unpaid_stock)
         unpaid = self._unpaid_inventory(client)
         # A process can restart after pickup but before crossing the shop mat.
         # Reconcile that inherited checkout before inspecting another tile;
@@ -9449,6 +9453,10 @@ class ShopUpgradeSweepTask(BotTask):
             # settles payment nor makes the item a valid owned baseline.
             if isinstance(buyer, BuyShopUpgradeTask) and buyer._move_at:
                 if not self._unpaid_inventory(client):
+                    # Paid before this sweep saw it unpaid.
+                    noter = getattr(client, "note_upgrade_purchase", None)
+                    if noter is not None and buyer.purchase_identity_sent:
+                        noter(buyer.purchase_identity_sent)
                     self.purchased = True
                     self.complete()
                     return
