@@ -155,9 +155,9 @@ jobs:
   validate:
     name: Playtester validation
     needs: [tests, wheel, boundaries]
-    # Report on failed or skipped parts too, but not on a run a newer push
-    # cancelled: that commit is no longer the head to merge.
-    if: ${{ !cancelled() }}
+    # Always report, cancelled runs included: a skipped required check would
+    # count as passing.
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

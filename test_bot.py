@@ -58862,7 +58862,7 @@ class FirestormPackTacticsTests(unittest.TestCase):
         client.state.combat = True
         self.tick(client, task)
         self.assertEqual(client.combat[:1], [False])
-        self.assertTrue(caster_combat_hold(client))
+        self.assertGreater(client.caster_combat_hold_until, 0.0)
         # The tick's hold lasts CASTER_HOLD_SECONDS of wall-clock time, which
         # a loaded test runner can outlast before the next step: extend it so
         # the step below sees a hold that is still running.

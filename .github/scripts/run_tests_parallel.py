@@ -9,16 +9,18 @@ A few dozen content-heavy tests take most of the suite's time, so splitting
 it evenly by count leaves one worker running long after the rest. Instead,
 every test gets a weight: its recorded duration in
 ``.github/test-durations.json``, or a small default for a test that is not
-listed. The tests are packed, heaviest first, into ``shards x workers`` bins
-so that every bin gets about the same total; shard ``I`` runs bins
-``I*W .. I*W+W-1``. Each bin keeps the suite's original order, so class
-fixtures run once per class in each bin. Every shard computes the same
-packing from the same test list, so the shards together run every test
+listed. The tests are packed, heaviest first, into ``N`` shards so that
+every shard gets about the same total, and shard ``I``'s tests are packed the
+same way into its workers. Each worker keeps the suite's original order, so
+class fixtures run once per class in each worker. The shard packing depends
+only on the test list and the durations file, never on a runner's CPU count,
+so every shard computes the same one and the shards together run every test
 exactly once.
 
 The durations only steer the balance: a stale or missing entry makes a shard
-slower, never skips or repeats a test. Refresh the file with
-``--write-durations`` after the slow tests change noticeably.
+slower, never skips or repeats a test. Refresh the file after the slow
+tests change noticeably: run the whole suite (``--shard 0/1``, the default)
+with ``--write-durations``, since a shard records only its own tests.
 
 Exits nonzero if any worker fails, exits abnormally or the shard ran fewer
 tests than it was given.
@@ -138,9 +140,10 @@ def main() -> int:
     if len(set(ids)) != len(ids):
         print("::error::duplicate test ids: the shards could not be told apart")
         return 1
-    bins = pack(ids, weights, shards * workers)
-    mine = [b for b in bins[shard * workers:(shard + 1) * workers] if b]
-    expected = sum(len(b) for b in mine)
+    shard_tests = pack(ids, weights, shards)[shard]
+    mine = [[shard_tests[j] for j in b]
+            for b in pack([ids[i] for i in shard_tests], weights, workers) if b]
+    expected = len(shard_tests)
     planned = max((sum(float(weights.get(ids[i], DEFAULT_WEIGHT)) for i in b) for b in mine),
                   default=0.0)
     print(f"shard {shard}/{shards}: {expected} of {len(tests)} tests in {len(mine)} workers, "

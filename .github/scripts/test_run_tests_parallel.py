@@ -21,11 +21,14 @@ class PackTests(unittest.TestCase):
             self.assertEqual(len(packed), bins)
             self.assertEqual(sorted(i for b in packed for i in b), list(range(len(self.IDS))))
 
-    def test_shards_slice_one_packing_so_they_cover_the_suite(self):
-        shards, workers = 4, 4
-        packed = runner.pack(self.IDS, self.WEIGHTS, shards * workers)
-        seen = [i for shard in range(shards)
-                for b in packed[shard * workers:(shard + 1) * workers] for i in b]
+    def test_shards_cover_the_suite_whatever_each_runner_has_for_workers(self):
+        shards = 4
+        packed = runner.pack(self.IDS, self.WEIGHTS, shards)
+        seen = []
+        for shard, workers in zip(range(shards), (4, 2, 8, 1)):
+            mine = packed[shard]
+            for b in runner.pack([self.IDS[i] for i in mine], self.WEIGHTS, workers):
+                seen.extend(mine[j] for j in b)
         self.assertEqual(sorted(seen), list(range(len(self.IDS))))
 
     def test_packing_is_deterministic_and_keeps_original_order(self):
