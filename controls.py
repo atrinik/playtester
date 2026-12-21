@@ -618,6 +618,9 @@ async def get_knowledge(backend, args):
         query["kind"] = args["kind"]
     if args.get("fact_kind"):
         query["fact_kind"] = args["fact_kind"]
+    for key in ("world_kind", "world_limit", "lead_limit"):
+        if args.get(key):
+            query[key] = args[key]
     knowledge = await _json(backend, "GET", "/api/knowledge", query=query)
     if not isinstance(knowledge, dict):
         raise ToolError("the dashboard sent unexpected knowledge")
@@ -627,7 +630,9 @@ async def get_knowledge(backend, args):
             hypotheses.append({**row, "label": "hypothesis", "note": HYPOTHESIS_NOTE})
         else:
             facts.append({**row, "label": "fact"})
-    return {**knowledge, "facts": facts, "hypotheses": hypotheses}
+    leads = [{**row, "label": "lead", "note": LEAD_NOTE}
+             for row in knowledge.get("leads") or () if isinstance(row, dict)]
+    return {**knowledge, "facts": facts, "hypotheses": hypotheses, "leads": leads}
 
 
 async def _search(backend: Backend, scope: str, args: dict[str, Any]) -> Any:
@@ -649,6 +654,8 @@ async def find_similar_situations(backend, args):
     return await _search(backend, "situations", args)
 
 
+LEAD_NOTE = ("a suggestion a local model drew from what she read or heard "
+             "(knowledge.py); never treat it as confirmed")
 HYPOTHESIS_NOTE = ("an unconfirmed guess by the offline interpreter (parser llm/...); "
                    "never treat it as true")
 
@@ -743,12 +750,21 @@ TOOLS: tuple[Tool, ...] = (
     _read("get_knowledge", "Knowledge",
           "What she has learned: her observation ledger, her facts, and, listed "
           "apart under 'hypotheses' (label 'hypothesis', parser 'llm/...', with "
-          "their confidence), the offline interpreter's unconfirmed guesses. "
-          "Never present a hypothesis as true.", get_knowledge, {
+          "their confidence), the offline interpreter's unconfirmed guesses; "
+          "her world knowledge under 'world' (NPC dialogue, books, signs, "
+          "paintings and item stories she met, newest first, with 'world_counts' "
+          "by kind) and her 'leads' (places, quests, item hints and NPC needs a "
+          "local model drew from it, label 'lead'). Never present a hypothesis "
+          "or a lead as true.", get_knowledge, {
               "kind": _string("Only observations of this source kind (see 'counts')."),
               "limit": _integer("Newest observations to return.", minimum=1, maximum=200),
               "fact_kind": _string("Only facts of this kind (see 'fact_counts')."),
               "fact_limit": _integer("Newest facts to return.", minimum=1, maximum=200),
+              "world_kind": _string("Only world knowledge of this kind: npc, book, sign, "
+                                    "painting or item."),
+              "world_limit": _integer("Newest world knowledge rows to return.",
+                                      minimum=1, maximum=100),
+              "lead_limit": _integer("Newest leads to return.", minimum=1, maximum=100),
           }),
     _read("get_metrics", "Metrics",
           "Her Prometheus metrics (activity counters and live gauges), and with "

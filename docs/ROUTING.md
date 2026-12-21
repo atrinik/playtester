@@ -1058,6 +1058,15 @@ a second at any speed. At speed 0.85 the server allows 6.8.
   - `walk_dropped` tells `_click_path` that its step in flight is gone, so
     it plans from where she stands. A dropped walk is no stall and teaches
     no blocker.
+  - Another task's `clear_actions` (a corpse step, a retreat, a stuck
+    route's reset) raises `walk_dropped` too, whenever it drops something
+    of her walk: a queued step, a single step sent since she last moved,
+    or where a finished walk ended, before the walker has read it
+    (`walk_finished`). A detour to a corpse clears only when it takes a
+    step (`_combat_step_toward(clear_first=True)`), so a corpse she cannot
+    reach never drops her walk tick after tick.
+    `NavigateTask`'s own clears (`_walker_clear`) leave the flag as it
+    was, since it resets its walk itself.
   - `S_CLEAR` empties the server's whole buffer. So while a non-step
     command may still be buffered (`buffered_command_age` under one step's
     time), she queues no more than a single plain step. Targeting and

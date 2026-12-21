@@ -99,8 +99,11 @@ STALE_SECONDS = 120.0
 # How long a settled answer is reused for the same decision.
 ANSWER_TTL = 1800.0
 # The answer is a short JSON object (under 100 tokens); the rest is room
-# for the reasoning before it (some 300 to 1,500 tokens).
-MAX_TOKENS = 1600
+# for the reasoning before it. 1,600 was too little: on 2026-12-18..20
+# reasoning took the whole budget 1,243 times in two days (about 14 s a
+# request at the medium model's speed), so nearly no choice was answered;
+# 3,072 still fits REQUEST_TIMEOUT at that speed.
+MAX_TOKENS = 3072
 MAX_OPTIONS = 8
 # Related texts (embeddings.py, when on) added to a request as game text.
 RELATED_TEXTS = 3

@@ -8,12 +8,13 @@ import re
 import sqlite3
 import time
 
-from . import guidance, route_events, self_improvement, storage, unlocks
+from . import curiosity, guidance, route_events, self_improvement, storage, unlocks
 from .client import AtrinikClient
 from .catalog_quest_tasks import (CatalogQuestTask, ManaCrystalUpgradeTask,
                                   POLICIES, QuestErrandTask)
 from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          FarmCircuitTask, NavigateTask, NavigateThenTask, RecoveryTask,
+                         _ArriveTask,
                          out_of_league_marks, residents_out_of_league,
                          begin_errand_home, smith_unreachable,
                          cure_funding_farm, cure_funding_farm_alerts,
@@ -736,6 +737,54 @@ class AutoplayTask(BotTask):
                      f"{self._owner_hint}: {detail}")
         self._owner_hint = ""
 
+    def _errand_path_usable(self, client: AtrinikClient, path: str) -> bool:
+        """The owner hints' map checks (_owner_hint_usable) for a lead's
+        errand: an authored map, not owner-blocked, its residents not all
+        out of her league, no recent death or pack failure there or on her
+        way."""
+        if path not in self.graph.nodes or map_subject(path) in active_subjects(client):
+            return False
+        if residents_out_of_league(self.graph, (path,), out_of_league_marks(client)):
+            return False
+        return not self._mana_crystal_dangers(client, self._owner_hint_maps(client, path))
+
+    async def _start_curious(self, client: AtrinikClient) -> bool:
+        """An errand from a lead, else a short curious outing
+        (curiosity.py), when an optional step is safe: the owner hints'
+        rules for the errand's walk; an outing stays on her map."""
+        if cure_funding_farm(client) or cure_funding_farm_home(client):
+            return False
+        if (not unprepared_for_trips(client, self.safety) and
+                FarmTask.emergency_recall_candidates(client)):
+            found = curiosity.next_errand(
+                client, self.graph, lambda path: self._errand_path_usable(client, path))
+            if found is not None:
+                lead, path, xy = found
+                await client.clear_actions()
+                await client.set_combat(False)
+                await client.clear_target()
+                # The walk defends and heals itself (NavigateThenTask).
+                walk = NavigateThenTask(self.graph, path, _ArriveTask("lead-errand"),
+                                        destination_xy=xy, combat_approach=True,
+                                        safety=self.safety)
+                walk.navigation.tolerance = 2 if xy else 0
+                curiosity.errand_started(client, lead, path)
+                try:
+                    await self._set_child(client, "lead-errand", walk)
+                except ConnectionError:
+                    curiosity.errand_ended(client, False, "the connection dropped")
+                    self.child = None
+                    raise
+                return True
+        task = await curiosity.outing(client, self.graph, self.safety)
+        if task is None:
+            return False
+        await client.clear_actions()
+        await client.set_combat(False)
+        await client.clear_target()
+        await self._set_child(client, "curiosity", task)
+        return True
+
     async def _start_recovery(self, client: AtrinikClient) -> None:
         """Run the recovery phase while farming is unsafe (RecoveryTask)."""
         await client.clear_actions()
@@ -850,6 +899,12 @@ class AutoplayTask(BotTask):
         if self._owner_hint and phase != "owner-hint":
             # Another phase takes over a hint walk: it counts as a try.
             self._owner_hint_ended(client, False, f"{phase} took over")
+        if self.phase == "lead-errand" and phase != "lead-errand":
+            curiosity.errand_ended(client, False, f"{phase} took over")
+        if self.phase == "curiosity" and isinstance(self.child, curiosity.CuriosityTask) \
+                and self.child.status not in (TaskStatus.COMPLETE, TaskStatus.FAILED):
+            # Close the dialog a curious talk opened.
+            await self.child.abandon(client)
         self.phase = phase
         self.child = child
         await child.start(client)
@@ -977,6 +1032,13 @@ class AutoplayTask(BotTask):
         if self.child is not None:
             if await self._end_stalled_farm(client):
                 return
+            # Her curiosity and errands are optional: once farming is
+            # unsafe, recovery takes over at once (_set_child closes a
+            # curious talk and counts the errand as failed).
+            if self.phase in ("curiosity", "lead-errand") and \
+                    farming_unsafe_reason(client):
+                await self._start_recovery(client)
+                return
             # Unsafe to farm: the recovery phase replaces the circuit. Its
             # discretionary trips end now; an essential trip, or a fight on
             # the farm map, finishes first, for at most HANDOVER_SECONDS.
@@ -1032,6 +1094,12 @@ class AutoplayTask(BotTask):
                     self.child.safe_for_progression_detour(client) and
                     await self._start_owner_hint(client)):
                 return
+            # Her curiosity and errands from leads (curiosity.py), the same way.
+            if (self.phase == "adaptive-farming" and not errand_home and not unsafe and
+                    isinstance(self.child, FarmCircuitTask) and
+                    self.child.safe_for_progression_detour(client) and
+                    await self._start_curious(client)):
+                return
             ended = (self.phase == "temple-food" and food_obsolete(client) and
                      self.child.status not in (TaskStatus.COMPLETE,
                                                TaskStatus.FAILED))
@@ -1061,6 +1129,8 @@ class AutoplayTask(BotTask):
                     self._mana_recovery_attempted = False
                 if self.phase == "owner-hint":
                     self._owner_hint_ended(client, False, "the connection dropped")
+                if self.phase == "lead-errand":
+                    curiosity.errand_ended(client, False, "the connection dropped")
                 self.child = None
                 raise
             if self.child.status not in (
@@ -1069,6 +1139,15 @@ class AutoplayTask(BotTask):
             if self.child.status == TaskStatus.FAILED and self.phase == "owner-hint":
                 # A hint is optional: it counts one try, and she goes on.
                 self._owner_hint_ended(client, False, self.child.error or "failed")
+                await client.clear_actions()
+                self.child = None
+                return
+            if self.child.status == TaskStatus.FAILED and \
+                    self.phase in ("curiosity", "lead-errand"):
+                # Optional too: tried once, and she goes on.
+                if self.phase == "lead-errand":
+                    curiosity.errand_ended(client, False, self.child.error or "failed")
+                log.info("%s ended: %s", self.child.name, self.child.error or "failed")
                 await client.clear_actions()
                 self.child = None
                 return
@@ -1120,6 +1199,8 @@ class AutoplayTask(BotTask):
                 self._errand_home_arrived(client)
             elif completed_phase == "owner-hint":
                 self._owner_hint_ended(client, True, f"arrived at {client.state.map.path}")
+            elif completed_phase == "lead-errand":
+                curiosity.errand_ended(client, True, f"arrived at {client.state.map.path}")
 
         # Always ask the live quest journal first.  On an established
         # character this child completes immediately; on a fresh character it
@@ -1143,6 +1224,8 @@ class AutoplayTask(BotTask):
             return
         # Between tasks: an owner hint to check something out.
         if await self._start_owner_hint(client):
+            return
+        if await self._start_curious(client):
             return
 
         # The farming analyzer is the only source of farm spots. Until its

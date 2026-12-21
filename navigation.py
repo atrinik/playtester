@@ -750,6 +750,9 @@ class WorldGraph:
         # Kept out of node.edges: only a plan with a DialogueOffer (the
         # owner's dialogue_edges flag) uses them.
         self.voyages: list[dialogue_edges.Voyage] = []
+        # Every NPC with an interface (map, x, y, name, resource): where her
+        # curiosity finds someone to talk to (curiosity.py).
+        self.dialogue_npcs: list[tuple[str, int, int, str, str]] = []
         self.gated_exits: dict[tuple[str, int, int], Requirement] = {}
 
     # The derived caches the planners fill as they search; a planner view
@@ -1401,6 +1404,7 @@ class WorldGraph:
                 carrier for carrier in carriers
                 if carrier.key_name.casefold() in
                 self.access_item_names.get(lock_id, ())])}
+        self.dialogue_npcs = list(dict.fromkeys(npc_interfaces))
         dialogue_edges.compile_graph(
             self, npc_interfaces, quest_gates,
             lambda source, destination, x, y, dx, dy, npc: MapEdge(
@@ -3047,6 +3051,16 @@ class ComponentRefresh:
         self.done = False
 
 
+async def _walker_clear(client) -> None:
+    """NavigateTask's own clear: it resets its walk itself, so the clear
+    leaves walk_dropped as it was (AtrinikClient.clear_actions raises it
+    for every other clear that drops her walk)."""
+    dropped = getattr(client, "walk_dropped", None)
+    await client.clear_actions()
+    if dropped is not None:
+        client.walk_dropped = dropped
+
+
 class NavigateTask(BotTask):
     """Follow the authored path one verified protocol move at a time."""
 
@@ -4392,7 +4406,7 @@ class NavigateTask(BotTask):
                          f"{self.essential} trip to {self.destination}: hungry, the "
                          f"food trip goes first ({', '.join(care.subjects)})")
             self._end_care_staging()
-            await client.clear_actions()
+            await _walker_clear(client)
             self.fail(f"care wait before crossing {', '.join(care.subjects)} "
                       "yielded to hunger")
             return True
@@ -4426,7 +4440,7 @@ class NavigateTask(BotTask):
             return False
         if not care.holding:
             care.holding = True
-            await client.clear_actions()
+            await _walker_clear(client)
             self._issued_goal = self._issued_click = None
             self._record(client, "essential-care-wait",
                          f"{self.essential} trip to {self.destination} waits to cross "
@@ -5074,7 +5088,7 @@ class NavigateTask(BotTask):
             self._issued_click = None
         if queue and goal != self._issued_goal:
             # A walk queued for another goal: drop it.
-            await client.clear_actions()
+            await _walker_clear(client)
             self._issued_goal = None
             self._issued_click = None
         elif queue:
@@ -5089,7 +5103,7 @@ class NavigateTask(BotTask):
             # A blocker that comes and goes: she stands still rather than
             # step round it and back. The hold is no stall.
             if self._issued_goal is not None or self._issued_click is not None:
-                await client.clear_actions()
+                await _walker_clear(client)
                 self._issued_goal = None
                 self._issued_click = None
             self._last_action = now
@@ -5100,7 +5114,7 @@ class NavigateTask(BotTask):
                for square in [*([self._issued_click]
                                 if self._issued_click is not None else []),
                               *(queue or [])]):
-            await client.clear_actions()
+            await _walker_clear(client)
             self._issued_goal = None
             self._issued_click = None
             self._last_action = now
@@ -5143,7 +5157,7 @@ class NavigateTask(BotTask):
                         # Force one verified authored step around the live
                         # blocker. A second long server click can otherwise
                         # choose the same corpse/runtime obstacle again.
-                        await client.clear_actions()
+                        await _walker_clear(client)
                         await client.move(direction)
                         self._issued_goal = goal
                         self._issued_click = (m.path, *alternate[1])
@@ -5189,7 +5203,7 @@ class NavigateTask(BotTask):
                              ", ".join(f"{x},{y}" for x, y in sorted(self._runtime_blocked)))
                 self._runtime_blocked.clear()
                 self._no_route_since = 0.0
-                await client.clear_actions()
+                await _walker_clear(client)
                 self._issued_goal = None
                 self._issued_click = None
                 self._last_action = now
@@ -5198,7 +5212,7 @@ class NavigateTask(BotTask):
                 if await self._step_to_open_boundary(
                         client, world_x, world_y, now, blocked):
                     return True
-                await client.clear_actions()
+                await _walker_clear(client)
                 self._issued_goal = None
                 self._issued_click = None
                 self._last_action = now
@@ -5238,7 +5252,7 @@ class NavigateTask(BotTask):
         if queue:
             # A walk still queued (the stall handling gave up on it): never
             # send a new one behind it.
-            await client.clear_actions()
+            await _walker_clear(client)
         if queue is not None:
             # A drop signalled before this send is history; one during it
             # (AtrinikClient.walk stops there) stays for the next tick.
@@ -5337,7 +5351,7 @@ class NavigateTask(BotTask):
         if node is None or any(square[0] != m.path for square in queue):
             return
         if any(square[1:] in blocked for square in queue):
-            await client.clear_actions()
+            await _walker_clear(client)
             self._issued_goal = None
             self._issued_click = None
             self._last_action = now
@@ -5389,7 +5403,7 @@ class NavigateTask(BotTask):
         self._record(client, "navigation-walk-lost",
                      f"{len(queue)} queued step(s) never came; "
                      "stepping again from here")
-        await client.clear_actions()
+        await _walker_clear(client)
         self._issued_goal = None
         self._issued_click = None
         self._walk_single = True
@@ -5434,7 +5448,7 @@ class NavigateTask(BotTask):
         self._record(client, "navigation-door-step",
                      f"{issued[1]},{issued[2]} again "
                      f"({self._door_bumps}/{self.DOOR_REBUMPS})")
-        await client.clear_actions()
+        await _walker_clear(client)
         await client.move(direction)
         self._last_action = now
         return True
@@ -5512,7 +5526,7 @@ class NavigateTask(BotTask):
         ), 0)
         if not direction:
             return False
-        await client.clear_actions()
+        await _walker_clear(client)
         await client.move(direction)
         self._issued_goal = (m.path, world_x, world_y)
         self._issued_click = (m.path, *path[1])
@@ -5563,7 +5577,7 @@ class NavigateTask(BotTask):
             if value == delta), 0)
         if not direction:
             return False
-        await client.clear_actions()
+        await _walker_clear(client)
         await client.move(direction)
         self._issued_goal = (m.path, world_x, world_y)
         self._issued_click = (m.path, *next_point)
@@ -5660,7 +5674,7 @@ class NavigateTask(BotTask):
         if not candidates:
             return False
         _, direction, x, y = min(candidates)
-        await client.clear_actions()
+        await _walker_clear(client)
         await client.move(direction)
         self._issued_click = (m.path, x, y)
         self._last_action = now
@@ -5694,7 +5708,7 @@ class NavigateTask(BotTask):
             return False
         if time.monotonic() - self._last_action < 0.4:
             return True
-        await client.clear_actions()
+        await _walker_clear(client)
         await client.move(direction)
         self._last_action = time.monotonic()
         self._issued_goal = (edge.source, edge.x, edge.y)
@@ -5853,7 +5867,7 @@ class NavigateTask(BotTask):
         self._issued_goal = None
         self._issued_click = None
         self._last_progress = time.monotonic()
-        await client.clear_actions()
+        await _walker_clear(client)
         route_events.note_edge(client, self, edge)
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
@@ -5944,7 +5958,7 @@ class NavigateTask(BotTask):
                 return
             self._voyage_approach = None
             from .quest_tasks import VoyageDialogTask
-            await client.clear_actions()
+            await _walker_clear(client)
             self._issued_goal = self._issued_click = None
             self._voyage = (edge, voyage, VoyageDialogTask(
                 voyage.npc, voyage.pages, edge.destination,
@@ -5998,7 +6012,7 @@ class NavigateTask(BotTask):
             # (her trip's defence goes on) until it is done.
             if self._planning_stop:
                 self._planning_stop = False
-                await client.clear_actions()
+                await _walker_clear(client)
                 self._issued_goal = self._issued_click = None
             self._replan(client)
             # Collected or not, she takes no step on this tick: her trip
@@ -6017,7 +6031,7 @@ class NavigateTask(BotTask):
                 # tiled-map boundary. Stop it before handing control to a farm
                 # or interaction task, otherwise the character can walk out of
                 # the requested zone after navigation reports completion.
-                await client.clear_actions()
+                await _walker_clear(client)
                 self.complete()
                 return
             x, y = self._viewport_target(client, *self.destination_xy)
@@ -6026,7 +6040,7 @@ class NavigateTask(BotTask):
                 # S_MOVE_PATH is asynchronous. Without clearing it, entering
                 # interaction range can complete this task while the server
                 # continues along the old path, often into or past the NPC.
-                await client.clear_actions()
+                await _walker_clear(client)
                 self.complete()
                 return
             if self.tolerance:
@@ -6911,8 +6925,12 @@ class NavigateThenTask(BotTask):
         return True
 
     async def _combat_step_toward(
-            self, client: AtrinikClient, view_x: int, view_y: int) -> bool:
-        """Take one authored step toward a target and learn live blockers."""
+            self, client: AtrinikClient, view_x: int, view_y: int, *,
+            clear_first: bool = False) -> bool:
+        """Take one authored step toward a target and learn live blockers.
+        ``clear_first`` clears her buffered actions (and with them her
+        walk) just before the step, and only when there is one: a detour
+        to a corpse she cannot reach must not drop her walk every tick."""
         m = client.state.map
         now = time.monotonic()
         if self._combat_attempt is not None:
@@ -6946,6 +6964,8 @@ class NavigateThenTask(BotTask):
             if delta == (dx, dy)), 0)
         if not direction:
             return False
+        if clear_first:
+            await client.clear_actions()
         await client.move(direction)
         self._combat_attempt = (m.path, *path[1], now)
         return True
@@ -8771,27 +8791,15 @@ class NavigateThenTask(BotTask):
         """``host.loot_nearby``; a farm child is lent the map she stands on
         for the call (FarmTask.walk_terrain), so on a transit map its
         corpse steps and hidden-corpse probes go by that map, not the farm
-        map's grid.
-
-        A corpse step or probe clears her queued walk
-        (AtrinikClient.clear_actions), which does not tell the walker; so a
-        walk that was queued and is gone afterwards is marked dropped
-        (walk_dropped), and NavigateTask plans from where she stands
-        instead of waiting out a stall on the old walk."""
-        queue = getattr(client, "walk_queue", None)
-        walking = bool(queue)
+        map's grid."""
+        if not isinstance(host, FarmTask):
+            return bool(await host.loot_nearby(client))
+        lent = host.walk_terrain_lent
+        host.walk_terrain_lent = self._walk_terrain(client)
         try:
-            if not isinstance(host, FarmTask):
-                return bool(await host.loot_nearby(client))
-            lent = host.walk_terrain_lent
-            host.walk_terrain_lent = self._walk_terrain(client)
-            try:
-                return bool(await host.loot_nearby(client))
-            finally:
-                host.walk_terrain_lent = lent
+            return bool(await host.loot_nearby(client))
         finally:
-            if walking and not getattr(client, "walk_queue", None):
-                client.walk_dropped = True
+            host.walk_terrain_lent = lent
 
     # While something stops the trip home's recall (contact in the last
     # 10 s, a threat near her, a square that blocks magic, a rod that just
@@ -9192,13 +9200,8 @@ class NavigateThenTask(BotTask):
                     corpses.append((distance, view_x, view_y))
                 if corpses:
                     _, view_x, view_y = min(corpses)
-                    if getattr(client, "walk_queue", None):
-                        # clear_actions drops her walk silently: tell the
-                        # walker (as _loot_nearby does).
-                        client.walk_dropped = True
-                    await client.clear_actions()
                     if await self._combat_step_toward(
-                            client, view_x, view_y):
+                            client, view_x, view_y, clear_first=True):
                         return
         if await self._defend_while_navigating(client, own_walk=True):
             return

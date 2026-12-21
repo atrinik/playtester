@@ -38,6 +38,7 @@ from . import embeddings
 from .interpreter import NullInterpreter, SOURCES as _INTERPRETER_SOURCES
 from . import feedback
 from . import feedback_producers
+from . import knowledge
 from . import lock_clarity
 from .observations import AuthoredContent, Observation, ObservationRecorder, text_hash
 from . import post_mortem
@@ -229,6 +230,10 @@ class ClientConfig:
     # exits (dialogue_edges.py). Off (the default) plans exactly as before;
     # the owner turns it on after one supervised voyage.
     dialogue_edges: bool = False
+    # Her curiosity (curiosity.py): short outings to talk to NPCs, read
+    # signs and look at paintings, and errands from leads. On by default
+    # (owner decision, 2026-12-20); --no-curiosity turns it off.
+    curiosity: bool = True
     # docs/ROUTING.md P6/P7: plan with learned route costs, errand budgets
     # and the essential override (route_costs.py). Off (the default), plans
     # and farm choices are as before and the learned ones run in the shadow
@@ -606,6 +611,10 @@ class AtrinikClient:
         # When she last sent a buffered command other than a step: it may
         # still wait in the server's buffer (buffered_command_age).
         self._other_sent_at = float("-inf")
+        # S_CLEAR packets sent this process: a clear empties the server's
+        # whole command buffer, so a reader of an earlier buffered command
+        # (an examine) knows its command may never have run.
+        self.clears_sent = 0
         # Whether the square recorded with the last cast (spell_cast) is
         # uncertain that way.
         self._spell_cast_uncertain = False
@@ -2078,9 +2087,12 @@ class AtrinikClient:
         self._reset_target_identity()
         self._map_pending = None
         # A new connection starts with an empty server command buffer: a
-        # walk still queued is dropped, and the walker must know it.
-        if self.walk_queue:
+        # walk still queued, or a step in flight, is dropped, and the
+        # walker must know it.
+        if self._walk_in_flight():
             self.walk_dropped = True
+        # Nothing of the old connection's steps is in flight any more.
+        self._step_sent_at = 0.0
         self.walk_queue.clear()
         self.walk_diverged = False
         self.walk_finished = None
@@ -2261,6 +2273,8 @@ class AtrinikClient:
                 # A clear that drops a stray step costs nothing; one that
                 # drops a heal, a cast or food does.
                 self._other_sent_at = time.monotonic()
+        if packet.packet_type == c.S_CLEAR:
+            self.clears_sent += 1
         writer = self.writer
         try:
             writer.write(packet.encode())
@@ -2330,6 +2344,7 @@ class AtrinikClient:
             c.C_MAPSTATS: self._handle_mapstats,
             c.C_INTERFACE: self._handle_interface,
             c.C_BOOK: self._handle_book,
+            c.C_PAINTING: self._handle_painting,
             c.C_PARTY: self._handle_party,
             c.C_KEEPALIVE: self._handle_keepalive,
         }
@@ -2868,6 +2883,10 @@ class AtrinikClient:
                 log.exception("observation not kept")
                 continue
             self._feedback_from_observation(observation.row())
+            try:
+                knowledge.capture_observation(self, observation.row())
+            except Exception:
+                log.exception("observation not kept as knowledge")
             if not found and observation.authored:
                 self._offer_interpreter(character, observation, row_id)
             if self.metrics is not None:
@@ -4508,7 +4527,12 @@ class AtrinikClient:
         interface.text = "".join(texts)
         self.state.interface = interface
         self._offer_dialogue(interface)
-        if update_bank_balance(self.state, interface.text):
+        banked = update_bank_balance(self.state, interface.text)
+        if not banked:
+            # A bank page is her balance, not the world's lore: one new
+            # row per balance would only churn the store.
+            self._learn_dialogue(interface)
+        if banked:
             self.set_bank_balance(self.state.bank_balance)
         await self.emit("interface", interface)
 
@@ -4523,9 +4547,38 @@ class AtrinikClient:
         service.offer(embeddings.NPC, f"npc:{digest}", f"{title}: {interface.text}",
                       {"source": "npc", "name": title, "map": self.state.map.path})
 
+    def knowledge_learned(self, entry: "knowledge.Entry", row_id: int) -> None:
+        """A new knowledge row (knowledge.store): the lead reader reads it
+        at its next paced turn (an event set, no I/O)."""
+        reader = getattr(self, "leads", None)
+        if reader is not None and getattr(reader, "active", False):
+            reader.offer(row_id)
+
+    def _learn_dialogue(self, interface: InterfaceState) -> None:
+        """An NPC's dialog page for her world knowledge (knowledge.py)."""
+        if not interface.title or not interface.text.strip():
+            return
+        try:
+            knowledge.capture_dialogue(self, interface.title, interface.text)
+        except Exception:
+            log.exception("dialogue not kept as knowledge")
+
+    async def _handle_painting(self, cur: Cursor, raw: bytes) -> None:
+        """A painting she looked at (types/painting.c): its text is world
+        knowledge (knowledge.py). The image itself is never fetched."""
+        try:
+            knowledge.capture_painting(self, raw)
+        except Exception:
+            log.exception("painting not kept as knowledge")
+        await self.emit("painting", knowledge.parse_painting(raw))
+
     async def _handle_book(self, cur: Cursor, raw: bytes) -> None:
         self.state.books.append(raw)
         del self.state.books[:-20]
+        try:
+            knowledge.capture_book(self, raw)
+        except Exception:
+            log.exception("book not kept as knowledge")
         self._observe(lambda recorder: recorder.on_book(self.state, raw))
         if b"Quest List" in raw or b"No quests to speak of" in raw:
             # Quest catalog loading depends on verified content tooling. Keep
@@ -4580,9 +4633,23 @@ class AtrinikClient:
         self._step_sent_at = time.monotonic()
         await self.send(Packet(c.S_MOVE_PATH).u8(x).u8(y))
 
+    def _walk_in_flight(self) -> bool:
+        """Whether a clear now drops something of NavigateTask's walk: a
+        queued step, a single step sent since a map update last moved her
+        (it may still wait in the server's buffer), or the square a
+        finished walk ended on, which the walker has yet to read
+        (walk_finished)."""
+        return bool(self.walk_queue or self.walk_finished is not None or
+                    self._step_sent_at > self._position_at)
+
     async def clear_actions(self) -> None:
-        """Cancel buffered commands, queued click paths and persistent run."""
+        """Cancel buffered commands, queued click paths and persistent run.
+        A clear that drops her walk tells NavigateTask (walk_dropped), which
+        plans from where she stands instead of waiting out a stall on it;
+        its own clears keep the flag as it was (navigation._walker_clear)."""
         self.record_action("clear", "cancel queued movement/actions")
+        if self._walk_in_flight():
+            self.walk_dropped = True
         self.walk_queue.clear()
         self.walk_diverged = False
         self.walk_finished = None
@@ -4816,6 +4883,12 @@ class AtrinikClient:
                                     match.group(3))
             return
         await self.command(command)
+
+    async def send_talk_close(self) -> None:
+        """End the open NPC dialog (TALK_CLOSE), as a close link does."""
+        await self.send(Packet(c.S_TALK).u8(c.TALK_CLOSE))
+        self.state.interface = None
+        await self.emit("interface_closed", None)
 
     async def choose_interface_link(self, index: int) -> None:
         interface = self.state.interface

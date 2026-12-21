@@ -68,12 +68,34 @@ STATIC = Path(__file__).with_name("web_static")
 # no plugins, no framing and no <base> rewriting.
 # The longest the Knowledge tab waits for a locked database (seconds).
 KNOWLEDGE_READ_TIMEOUT = 0.25
+# Characters of each world knowledge row /api/knowledge sends, and the
+# most rows of world knowledge or leads it sends.
+WORLD_EXCERPT = 400
+WORLD_LIMIT = 100
 # /api/search (embeddings.py): its scopes and the longest query.
 SEARCH_SCOPES = {"knowledge": embeddings.KNOWLEDGE_KINDS,
                  "situations": embeddings.SITUATION_KINDS}
 SEARCH_QUERY_CHARS = 500
 CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; object-src 'none'; "
                            "frame-ancestors 'none'; base-uri 'none'")
+
+def _lead_status(client: Any) -> dict[str, Any]:
+    """The lead reader's counters (leads.py), or off."""
+    reader = getattr(client, "leads", None)
+    try:
+        return reader.status() if reader is not None else {"active": False}
+    except Exception:
+        return {"active": False}
+
+
+def _limit(params: dict[str, list[str]], key: str, default: int) -> int:
+    """A count from the query string, within 1..WORLD_LIMIT."""
+    try:
+        value = int((params.get(key) or [str(default)])[0])
+    except ValueError:
+        value = default
+    return max(1, min(value, WORLD_LIMIT))
+
 
 # Levels 0-30 of the classic server's new_levels table. Only used when the
 # bundled server source cannot be read; levels past it report unknown progress.
@@ -1675,6 +1697,9 @@ class WebControlServer:
             # Facts too (facts.py): ?fact_kind=KIND&fact_limit=N.
             observations, counts, busy = [], {}, False
             facts, fact_counts, hypothesis_counts = [], {}, {}
+            # Her world knowledge (knowledge.py): ?world_kind=KIND&world_limit=N,
+            # and her leads. Screened with her private terms when kept.
+            world, world_counts, leads = [], {}, []
             if character:
                 memory = self.client._memory_store()
                 try:
@@ -1693,13 +1718,30 @@ class WebControlServer:
                         character, timeout=KNOWLEDGE_READ_TIMEOUT)
                     hypothesis_counts = memory.fact_counts(
                         character, hypotheses=True, timeout=KNOWLEDGE_READ_TIMEOUT)
+                    world_kind = (params.get("world_kind") or [""])[0]
+                    world = memory.knowledge(
+                        character, kinds=(world_kind,) if world_kind else (),
+                        limit=_limit(params, "world_limit", 20),
+                        timeout=KNOWLEDGE_READ_TIMEOUT)
+                    # A short excerpt each: the chat's context is small, and
+                    # search_knowledge finds the full text by meaning.
+                    world = [{**row, "text": str(row.get("text") or "")[:WORLD_EXCERPT]}
+                             for row in world]
+                    world_counts = memory.knowledge_counts(
+                        character, timeout=KNOWLEDGE_READ_TIMEOUT)
+                    leads = memory.leads(
+                        character, limit=_limit(params, "lead_limit", 30),
+                        timeout=KNOWLEDGE_READ_TIMEOUT)
                 except sqlite3.OperationalError:
                     observations, counts, busy = [], {}, True
                     facts, fact_counts, hypothesis_counts = [], {}, {}
+                    world, world_counts, leads = [], {}, []
             await self._reply(writer, 200, _json_bytes({
                 "observations": observations, "counts": counts, "busy": busy,
                 "facts": facts, "fact_counts": fact_counts,
                 "hypothesis_counts": hypothesis_counts,
+                "world": world, "world_counts": world_counts, "leads": leads,
+                "lead_reader": _lead_status(self.client),
                 "persist_tile_facts": bool(getattr(
                     self.client.config, "persist_tile_facts", False)),
                 "authored_index": getattr(self.client, "authored_content", None) is not None}))

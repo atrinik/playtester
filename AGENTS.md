@@ -111,6 +111,13 @@
   a pack of up to four with a caster in reach be fought on three casts). Flee and heal line changes
   stay suggestions for an owner override. Only authored names go into
   a note or her learned kinds, never a player's.
+- World knowledge (docs/LEARNING_AND_FEEDBACK.md 4.17, `knowledge.py`,
+  `leads.py`, `curiosity.py`; owner decisions, 2026-12-20) is private:
+  the feedback filer and its producers never read the `knowledge` or
+  `knowledge_leads` tables. Leads are a model's reading, labelled as
+  such, and only ever become a walk under the owner hints' trip rules; a
+  curious talk follows only plain dialog pages (no action, code, check or
+  inheritance), so it never changes her quests, items or position.
 - The dashboard chat with Sera (docs/CHAT.md, `sera_chat.py`) stays off
   unless the owner sets `--chat-url`; its model calls run on their own
   thread, never the tick loop, and its key comes only from an owner-only
