@@ -14971,15 +14971,20 @@ class FarmCircuitTask(BotTask):
                                     farm: FarmTask, level: int) -> None:
         """Move on from a farm whose patrol has no way to any of its squares,
         even through the pull plan's kept-out squares (FarmTask.patrol_stall):
-        to the next ready leg; on an analyzer spot with none, to another
+        to the next ready leg on another map; on an analyzer spot with none, to another
         spot (the map quarantined, as for a farm with no XP); otherwise the
-        circuit ends, saying why, rather than hold there for good."""
+        circuit ends, saying why, rather than hold there for good. A farm
+        task outside a circuit only records the stall and holds."""
         path = self.child.navigation.destination
         next_leg = self._next_ready_leg(self.leg_index + 1, level)
         recorder = getattr(client, "record_action", None)
         await client.clear_actions()
         await client.set_combat(False)
-        if next_leg != self.leg_index:
+        # Another leg, ready, on another map: a leg on this same map would
+        # only stall again.
+        if (next_leg != self.leg_index and
+                self._leg_ready(next_leg, level) and
+                self.legs[next_leg][0] != path):
             if recorder is not None:
                 recorder("patrol-stall-leave",
                          f"decision=next-leg from={path} "
@@ -21041,7 +21046,10 @@ class FarmCircuitTask(BotTask):
             self._farm_started_at = 0.0
             return
         if (isinstance(farm, FarmTask) and farm.patrol_stalled and
-                not self._busy_finishing_fight_or_loot(client, farm)):
+                not self._busy_finishing_fight_or_loot(client, farm) and
+                not self._farm_resting(client, farm) and
+                not self._unprepared_hold.holding()):
+            # As the dwell exit: never mid-fight, mid-loot or mid-rest.
             await self._leave_stalled_patrol(client, farm, level)
             return
         if (isinstance(farm, FarmTask) and

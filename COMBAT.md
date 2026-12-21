@@ -3925,9 +3925,9 @@ showed her waiting for a patrol to pass. Resending the task started a new
 farm, and a respawn reached her soon after.
 
 - **Why she retreated.** Each burst began with `tapeworms hit you for 1 (0)
-  internal damage.`, a parasite's tick. The server sends internal damage
-  only for her own forces (attack.c names the hitter), never for a
-  creature. The contact checks read it as an attack. Seeing no creature of
+  internal damage.`, a parasite's tick. No creature deals internal damage:
+  her own forces do, and so do authored map hazards such as lava squares
+  (attack.c names the hitter). The contact checks read it as an attack. Seeing no creature of
   the farm map, the unseen-contact retreat stepped her away from the only
   hostile in view: a skeleton priest standing eight squares east, on the
   next map, which she does not farm. No step gained on it, so each step
@@ -3946,35 +3946,44 @@ What she does now:
   authored disease (`own_force_names`), counts as neither hostile contact
   nor an attacker (`recent_hostile_contact`,
   `unresolved_hostile_contact`, `recent_hostile_attackers`). The fight
-  recorder already ignored such lines.
+  recorder already ignored such lines. A hazard square's tick no longer
+  counts as contact either; her health lines still see its damage.
 - **A retreat at full health holds rather than shuffles**
   (`low_health_retreat`). A step that gains nothing on the nearest threat
   is not taken when she is at or above her heal line, that threat is
-  farther than `RETREAT_HOLD_DISTANCE` (4), she is not walking to a safe
-  square, and her heals are keeping up. She holds her square and records
+  farther than `RETREAT_HOLD_DISTANCE` (4), every creature that hit her in
+  the last 10 s is in view (an unseen attacker keeps the retreat), she is
+  not walking to a safe square, and her heals are keeping up. She holds her square and records
   `retreat-hold` (`nearest=`, `hp=`, `reason=no-gain`), at most once every
   30 s. Healing, the flee line and the fight rules run as before, and the
   retreat steps again once a threat comes within 4 squares or her health
   falls below the heal line.
 - **A patrol hold is bounded** (`FarmTask.patrol_stall`). The stall clock
   starts at the first hold with no step to a patrol square she is not on.
-  A patrol step, a hold beside a pull square (`patrol_holds`) or a fight
-  with her engaged target starts it over; a retreat step does not. After
+  A patrol step, a hold beside a pull square (`patrol_holds`), a fight
+  with her engaged target, experience gained, holds more than
+  `PATROL_STALL_GAP_SECONDS` (15 s) apart (a rest, loot or a detour
+  between them) or standing on a patrol square of her own (she farms from
+  it) starts it over; a retreat burst of ten seconds does not. After
   `PATROL_STALL_SECONDS` (180 s) she takes the first patrol square, from
   the current one on, that has a way to it once the kept-out squares are
   let in. She routes to that square that way for the rest of this farm and
   records `patrol-stall decision=route-through goal=x,y held=Ns
   reason=kept-out-squares`. A resident she wakes on the way is one of the
   kinds she farms, and she fights it under her danger, graded-line and pack
-  rules. If no patrol square has a way to it even then, she records
+  rules. Learned blocked squares stay out of that route; when only they
+  cut it, their own reset (`patrol-blocks-reset`) comes first. If no
+  patrol square has a way to it even then, she records
   `patrol-stall decision=move-on held=Ns reason=no-route` and gives up the
   patrol (`patrol_stalled`). The circuit then moves on
   (`_leave_stalled_patrol`, `patrol-stall-leave`): to the next ready leg
-  (`decision=next-leg`). On an analyzer-driven circuit with no next leg,
+  on another map (`decision=next-leg`). On an analyzer-driven circuit with no next leg,
   the map is quarantined (reason `patrol stalled`) and she moves to another
   spot (`decision=next-spot`). Otherwise the circuit ends with
   `patrol stalled on <map>: no way to any patrol square`
-  (`decision=end`). It never moves on mid-fight or mid-loot.
+  (`decision=end`). As the dwell exit, it never moves on mid-fight,
+  mid-loot or mid-rest. A farm task outside a circuit only records the
+  stall and holds.
 - **Posted legs with an analyzer spot.** `/api/task` `farm_circuit` with
   `analyzer_spot` always farms the spot's own ranked legs, as before. A
   `legs` list that differs from them used to be dropped without a word.

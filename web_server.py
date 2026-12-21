@@ -2252,12 +2252,6 @@ class WebControlServer:
                      "target": str(raw.get("target", ""))}
                     if isinstance(raw, dict) else raw
                     for raw in posted] != ranked)
-                if ignored:
-                    recorder = getattr(self.client, "record_action", None)
-                    if recorder is not None:
-                        recorder("farm-circuit-legs-ignored",
-                                 f"spot={spot.get('path', '')} "
-                                 f"legs={len(ranked)}")
                 data = dict(data, legs=ranked)
             raw_legs = data.get("legs", [])
             if not isinstance(raw_legs, list) or not raw_legs:
@@ -2286,6 +2280,11 @@ class WebControlServer:
                     "clear_hostile_route", False)),
                 spot=spot))
             if ignored:
+                recorder = getattr(self.client, "record_action", None)
+                if recorder is not None:
+                    recorder("farm-circuit-legs-ignored",
+                             f"spot={spot.get('path', '')} "
+                             f"legs={len(legs)}")
                 result = dict(result, legs_ignored=True, note=(
                     "posted legs differ from the analyzer spot's own and "
                     "were ignored; post legs without analyzer_spot to "

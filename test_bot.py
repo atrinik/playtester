@@ -6362,6 +6362,19 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn("patrol stalled on /a", task.error)
         self.assertIn(("patrol-stall-leave", "decision=end from=/a"),
                       client.recorded)
+        # A next leg on the same map would only stall again.
+        task, client = asyncio.run(scenario([("/a", "rat"), ("/a", "bat")]))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertIn(("patrol-stall-leave", "decision=end from=/a"),
+                      client.recorded)
+        # Never mid-rest, as the dwell exit.
+        with patch.object(FarmCircuitTask, "_farm_resting",
+                          lambda self, client, farm: True):
+            task, client = asyncio.run(
+                scenario([("/a", "rat"), ("/b", "bat")]))
+        self.assertEqual(task.leg_index, 0)
+        self.assertNotEqual(task.status, TaskStatus.FAILED)
+        self.assertEqual(client.recorded, [])
 
     def test_hungry_she_asks_a_temple_first_and_honours_each_retry(self):
         now = [10.0]
@@ -7610,6 +7623,65 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task._last_action = 0
         asyncio.run(task.tick(client))
         self.assertIsNone(task._patrol_stall_since)
+
+    def test_farm_patrol_stall_counts_only_holding_without_progress(self):
+        def stall(task, client, wait):
+            if task._patrol_stall_since is not None:
+                task._patrol_stall_since -= wait
+            task._patrol_stall_last_hold = time.monotonic() - 1.0
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+            return [entry for entry in client.recorded
+                    if entry[0] == "patrol-stall"]
+
+        # Holds far apart (a rest, loot or a detour between) start over.
+        client = self._combat_client()
+        task = self._patrol_farm(client)
+        task.pull_avoidance = {(7, 9): {(4, y) for y in range(14)}}
+        asyncio.run(task.tick(client))
+        task._patrol_stall_since -= task.PATROL_STALL_SECONDS
+        task._patrol_stall_last_hold -= task.PATROL_STALL_GAP_SECONDS + 1
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertNotIn("patrol-stall",
+                         [action for action, _ in client.recorded])
+        self.assertEqual(client.direct_moves, [])
+        # Experience gained (a kill) starts it over too.
+        client.state.stats["exp"] = 1000
+        self.assertEqual(stall(task, client, task.PATROL_STALL_SECONDS), [])
+        self.assertEqual(len(stall(task, client, task.PATROL_STALL_SECONDS)),
+                         1)
+        # On a patrol square of her own she farms from it: the others
+        # waiting is no stall, and the patrol is never given up.
+        client = self._combat_client()
+        task = self._patrol_farm(client, at=(1, 11))
+        task.patrol = [(1, 11), (7, 9)]
+        task.map_node.blocked.update(
+            (1 + dx, 11 + dy) for dx, dy in c.DIRECTION_DELTAS.values()
+            if (dx, dy) != (0, 0))
+        for _ in range(3):
+            self.assertEqual(stall(task, client, task.PATROL_STALL_SECONDS),
+                             [])
+        self.assertFalse(task.patrol_stalled)
+
+    def test_farm_patrol_stall_leaves_learned_blocks_to_their_reset(self):
+        # Learned blocks alone cut the way: the stall neither routes
+        # through (the blocks would still cut it) nor gives up.
+        client = self._combat_client()
+        task = self._patrol_farm(client)
+        ring = {("/test", 1 + dx, 11 + dy) for dx, dy in
+                c.DIRECTION_DELTAS.values() if (dx, dy) != (0, 0)}
+        task._patrol_blocked = set(ring)
+        task._patrol_blocks_reset_at = time.monotonic()
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        task._patrol_stall_since -= task.PATROL_STALL_SECONDS
+        task._patrol_blocked = set(ring)
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertNotIn("patrol-stall",
+                         [action for action, _ in client.recorded])
+        self.assertFalse(task.patrol_stalled)
 
     def test_farm_patrol_holds_between_neighbouring_squares(self):
         # Live on 2026-12-11 she paced between two neighbouring patrol
@@ -12066,6 +12138,27 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task._last_retreat_step_at = 0.0
         self.assertTrue(asyncio.run(task.low_health_retreat(client)))
         self.assertEqual(len(client.direct_moves), 1)
+
+    def test_farm_retreat_hold_keeps_the_retreat_from_an_unseen_attacker(self):
+        # Something she cannot see is hitting her: the far creature in
+        # view is not it, and the retreat steps as before.
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        client.state.messages = [
+            (time.time(), 2, "ff0000",
+             "invisible stalker hit you for 30 (0) slash damage.")]
+        task._last_retreat_step_at = 0.0
+        self.assertTrue(asyncio.run(task.low_health_retreat(client)))
+        self.assertEqual(len(client.direct_moves), 1)
+        # The far creature itself hitting her: she holds.
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        client.state.messages = [
+            (time.time(), 2, "ff0000",
+             "skeleton priest hit you for 30 (0) magic damage.")]
+        task._last_retreat_step_at = 0.0
+        self.assertTrue(asyncio.run(task.low_health_retreat(client)))
+        self.assertEqual(client.direct_moves, [])
 
     def test_farm_tick_takes_no_retreat_for_an_ailment_tick(self):
         client = self._combat_client()

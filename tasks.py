@@ -281,42 +281,49 @@ def corpse_tile_standable(node, path: str, x: int, y: int) -> bool:
     return point not in node.terrain or bool(node.terrain[point] & 1)
 
 
-# The server names an internal hit after its hitter (attack.c), and only
-# her own forces deal internal damage: a disease's symptom, an ailment
-# such as a parasite ("<disease> hit you for N (M) internal damage.").
+# The server names an internal hit after its hitter (attack.c). No creature
+# deals internal damage: her own forces do (a disease's symptom, a parasite:
+# "<disease> hit you for N (M) internal damage."), and so do authored map
+# hazards (damager squares such as lava), which are no creature either.
 _AILMENT_HIT = re.compile(r"^(?P<who>.+?) hit you for \d+\b(?P<rest>.*)$",
                           re.I | re.S)
 
 
-def ailment_hit(client: AtrinikClient, text: str) -> bool:
-    """Whether a "<who> hit you" line is damage over time from her own
-    forces, not an attacker: internal damage, or a hitter named as one of
-    her forces or an authored disease (own_force_names). Live on
-    2026-12-21 a parasite's tick every two minutes, at full health, read
-    as hostile contact and sent her retreating from a creature eight
-    squares away she was not fighting."""
+def ailment_hit(client: AtrinikClient, text: str,
+                names: list | None = None) -> bool:
+    """Whether a "<who> hit you" line is no creature's attack: internal
+    damage (her own forces, map hazards), or a hitter named as one of her
+    forces or an authored disease (own_force_names). Live on 2026-12-21 a
+    parasite's tick every two minutes, at full health, read as hostile
+    contact and sent her retreating from a creature eight squares away she
+    was not fighting. ``names``: a one-slot list a caller passes to compute
+    the force names once over its whole message scan."""
     match = _AILMENT_HIT.match(text.strip())
     if match is None:
         return False
     if re.search(r"\binternal damage\b", match.group("rest"), re.I):
         return True
-    who = plain(match.group("who"))
-    state = client.state
-    if getattr(state, "inventory", None) is None:
-        return who in disease_names()
-    return who in own_force_names(state)
+    if names is None:
+        names = []
+    if not names:
+        state = client.state
+        names.append(disease_names()
+                     if getattr(state, "inventory", None) is None
+                     else own_force_names(state))
+    return plain(match.group("who")) in names[0]
 
 
 def recent_hostile_contact(client: AtrinikClient, seconds: float = 5.0) -> bool:
     """Whether combat messages prove an enemy is still acting on the player.
     Her own ailments' ticks (ailment_hit) are no enemy."""
     cutoff = time.time() - seconds
+    names: list = []
     for timestamp, _, _, raw in reversed(
             getattr(client.state, "messages", ())):
         if timestamp < cutoff:
             break
         text = raw.casefold()
-        if ailment_hit(client, text):
+        if ailment_hit(client, text, names):
             continue
         if (" hit you" in text or " misses you" in text or
                 text.startswith(("you block ", "you dodge ", "you parry "))):
@@ -329,12 +336,13 @@ def unresolved_hostile_contact(client: AtrinikClient,
     """Whether the newest encounter evidence is hostile contact, not a kill
     (nor her own ailments' ticks, ailment_hit)."""
     cutoff = time.time() - seconds
+    names: list = []
     for timestamp, _, _, raw in reversed(
             getattr(client.state, "messages", ())):
         if timestamp < cutoff:
             break
         text = raw.casefold()
-        if ailment_hit(client, text):
+        if ailment_hit(client, text, names):
             continue
         if (" hit you" in text or " misses you" in text or
                 text.startswith(("you block ", "you dodge ", "you parry "))):
@@ -365,13 +373,14 @@ def recent_hostile_attackers(client: AtrinikClient,
     """Names of creatures whose combat text proves they attacked recently
     (her own ailments are none: ailment_hit)."""
     cutoff = time.time() - seconds
+    names: list = []
     attackers = set()
     for timestamp, _, _, raw in reversed(
             getattr(client.state, "messages", ())):
         if timestamp < cutoff:
             break
         text = raw.casefold()
-        if ailment_hit(client, text):
+        if ailment_hit(client, text, names):
             continue
         match = re.match(r"(.+?) (?:hit|misses) you\b", text)
         if match:
@@ -4087,6 +4096,9 @@ class FarmTask(BotTask):
     # routes through the squares the pull plan keeps out of, and once no
     # way is left even so, gives up the patrol (patrol_stalled).
     PATROL_STALL_SECONDS = 180.0
+    # Holds farther apart than this (seconds: a rest, loot, a detour in
+    # between) are no one stall.
+    PATROL_STALL_GAP_SECONDS = 15.0
     FINISHER_FEEDBACK_GRACE_SECONDS = 2.0
     WIZARD_FINISHER_CAST_LIMIT = 6
     # Spell-only training holds its target this far away between casts:
@@ -4612,6 +4624,10 @@ class FarmTask(BotTask):
         # plan's kept-out squares, and whether no way is left at all
         # (patrol_stall; FarmCircuitTask moves on).
         self._patrol_stall_since: float | None = None
+        # When the stall last counted a hold, and her experience then: a
+        # gap between holds or a gain starts the clock over.
+        self._patrol_stall_last_hold = float("-inf")
+        self._patrol_stall_exp = 0
         self._patrol_relaxed: set[tuple[int, int]] = set()
         self.patrol_stalled = False
         # When a retreat last noted holding her square (retreat-hold).
@@ -10532,12 +10548,16 @@ class FarmTask(BotTask):
         recorder = getattr(client, "record_action", None)
         if (not gain_only and not out_healed and
                 self._safe_route_note is None and
+                all(any(name in map_object_semantic(client, obj).casefold()
+                        for _, _, obj in visible_threats)
+                    for name in proven_attackers) and
                 separation <= nearest_now and
                 nearest_now > self.RETREAT_HOLD_DISTANCE and
                 ratio >= self.safety.heal_below and
                 self._outpaced_until <= now):
-            # Above her heal line, with nothing within RETREAT_HOLD_DISTANCE
-            # and no step that gains on the nearest threat, a step only
+            # Above her heal line, with nothing within RETREAT_HOLD_DISTANCE,
+            # every recent attacker in view (an unseen one keeps the
+            # retreat) and no step that gains on the nearest threat, a step only
             # shuffles her (live 2026-12-21: twenty minutes between two
             # squares at full health, eight squares from a creature she was
             # not fighting). She holds her square; healing, the flee line
@@ -11722,14 +11742,27 @@ class FarmTask(BotTask):
         (patrol_stalled, decision=move-on): the circuit takes its next leg
         or spot. Returns whether a route was chosen (the patrol index then
         names its square)."""
-        if self._patrol_stall_since is None:
+        exp = int(client.state.stats.get("exp", 0) or 0)
+        last, self._patrol_stall_last_hold = (
+            self._patrol_stall_last_hold, now)
+        on_patrol = any(tuple(point) == here for point in self.patrol)
+        if (self._patrol_stall_since is None or on_patrol or
+                now - last > self.PATROL_STALL_GAP_SECONDS or
+                exp > self._patrol_stall_exp):
+            # Standing on a patrol square she farms from it (the others
+            # may wait); time not spent holding, or a kill's experience,
+            # is no stall.
             self._patrol_stall_since = now
+            self._patrol_stall_exp = exp
             return False
         held = now - self._patrol_stall_since
         if held < self.PATROL_STALL_SECONDS:
             return False
         self._patrol_stall_since = now
         recorder = getattr(client, "record_action", None)
+        blocks = {(x, y) for path, x, y in self._patrol_blocked
+                  if path == client.state.map.path}
+        cut_by_blocks = False
         count = len(self.patrol)
         for offset in range(count):
             index = (self._patrol_index + offset) % count
@@ -11737,8 +11770,12 @@ class FarmTask(BotTask):
             if (goal == here or goal in self._patrol_relaxed or
                     self.storm_patrol_skip(client, goal)):
                 continue
-            direction, _ = self.patrol_step(here, goal, set(), passer_squares)
+            # Learned blocks stay: they have their own reset
+            # (patrol-blocks-reset); only the kept-out squares are let in.
+            direction, _ = self.patrol_step(here, goal, blocks, passer_squares)
             if not direction:
+                cut_by_blocks = cut_by_blocks or bool(self.patrol_step(
+                    here, goal, set(), passer_squares)[0])
                 continue
             self._patrol_relaxed.add(goal)
             self._patrol_index = index
@@ -11747,6 +11784,9 @@ class FarmTask(BotTask):
                          f"decision=route-through goal={goal[0]},{goal[1]} "
                          f"held={held:.0f}s reason=kept-out-squares")
             return True
+        if cut_by_blocks:
+            # Only learned blocks cut the way: their reset comes first.
+            return False
         if not self.patrol_stalled and recorder is not None:
             recorder("patrol-stall",
                      f"decision=move-on held={held:.0f}s reason=no-route")
