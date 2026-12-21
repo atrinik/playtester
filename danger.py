@@ -709,14 +709,14 @@ class LessonReader:
             fresh = min(self._new, len(notes))
         if not fresh or not notes:
             return LESSON_RETRY_SECONDS
+        began = self.clock()
         wait = self.gate.acquire()
         if wait:
             return wait
-        with self._lock:
-            self.sent += 1
-            self._new = 0
-        began = self.clock()
         try:
+            with self._lock:
+                self.sent += 1
+                self._new = 0
             answer = send(self.transport, self.url, self.__key,
                           build_request(self.model, notes), self.timeout, label="lessons")
         except NoAnswer:

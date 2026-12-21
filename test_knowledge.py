@@ -354,7 +354,7 @@ class LeadReaderTests(unittest.TestCase):
     """A local model reads each new text once, paced, off the loop (leads.py)."""
 
     def setUp(self):
-        from . import knowledge, leads
+        from . import knowledge, leads, local_model
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.client = _KnowledgeClient(directory.name)
@@ -369,7 +369,8 @@ class LeadReaderTests(unittest.TestCase):
 
         self.reader = leads.LeadReader(
             "http://models.lab:11434/v1", model="medium", store=lambda: self.client.memory,
-            character=lambda: "Sera", transport=transport, clock=lambda: self.now[0])
+            character=lambda: "Sera", transport=transport, clock=lambda: self.now[0],
+            gate=local_model.BackgroundGate(clock=lambda: self.now[0]))
         knowledge.store(self.client, knowledge.Entry(
             knowledge.NPC, "npc:mill", "Miller Tom", "live",
             "The old mill to the north hides a cellar full of rats. Bring me "
@@ -457,6 +458,32 @@ class LeadReaderTests(unittest.TestCase):
         self.now[0] += 1.0
         self.reader.step()
         self.assertEqual(len(self.sent), 2)
+
+    def test_the_lead_reader_takes_the_shared_gate(self):
+        """While the lesson reader's request holds the medium node, no lead
+        request goes; after it, twice its length passes first; an
+        unexpected failure still frees the node."""
+        from . import local_model
+        gate = self.reader.gate
+        self.assertEqual(gate.acquire(), 0.0)              # the lessons'
+        self.assertEqual(self.reader.step(), local_model.BACKGROUND_BUSY_SECONDS)
+        self.assertEqual(self.sent, [])
+        self.now[0] += 60.0
+        gate.release()
+        self.assertEqual(self.reader.step(), 120.0)
+        self.assertEqual(self.sent, [])
+        self.now[0] += 120.0
+
+        def broken(url, headers, body, timeout):
+            self.sent.append(url)
+            raise RuntimeError("bug")
+
+        self.reader.transport = broken
+        with self.assertRaises(RuntimeError):
+            self.reader.step()
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(gate.acquire(), 0.0)
+        gate.release()
 
     def test_an_endpoint_error_backs_off_and_keeps_the_text_unread(self):
         from . import leads

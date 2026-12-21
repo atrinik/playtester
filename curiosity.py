@@ -444,9 +444,9 @@ class CuriosityTask(BotTask):
     async def abandon(self, client: Any) -> None:
         """Another phase takes over: close the dialog she opened; the
         outing ends (counted) as taken over."""
-        await self._close(client)
         if self.status not in (TaskStatus.COMPLETE, TaskStatus.FAILED):
             self.fail("taken over")
+        await self._close(client)
 
     async def _close(self, client: Any) -> None:
         # Any dialog open after her hello is the one she opened (an NPC may

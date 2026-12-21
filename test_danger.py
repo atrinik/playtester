@@ -241,7 +241,8 @@ class LessonReaderTests(unittest.TestCase):
         self.who = ["sera"]
         return danger.LessonReader("http://127.0.0.1:9/v1", model="medium",
                                    store=lambda: self.memory, character=lambda: self.who[0],
-                                   transport=transport, clock=lambda: self.clock[0])
+                                   transport=transport, clock=lambda: self.clock[0],
+                                   gate=danger.BackgroundGate(clock=lambda: self.clock[0]))
 
     def test_no_fight_no_request(self):
         reader = self.reader(answer="{}")

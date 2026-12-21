@@ -336,11 +336,8 @@ class LeadReader:
         wait = self.gate.acquire()
         if wait:
             return wait
-        now = self.clock()
-        try:
-            self._read(memory, character, rows[0])
-        finally:
-            self.gate.release()
+        # _read releases the gate once its request is answered.
+        self._read(memory, character, rows[0])
         return self._paced(now)
 
     def _paced(self, began: float) -> float:
@@ -351,11 +348,16 @@ class LeadReader:
         return wait
 
     def _read(self, memory: Any, character: str, row: dict[str, Any]) -> None:
-        with self._lock:
-            self.sent += 1
+        """Read one row; the gate (held by the caller) is released as soon
+        as the request is answered or fails, before any database write."""
         try:
-            answer = send(self.transport, self.url, self.__key,
-                          build_request(self.model, row), self.timeout, label="leads")
+            try:
+                with self._lock:
+                    self.sent += 1
+                answer = send(self.transport, self.url, self.__key,
+                              build_request(self.model, row), self.timeout, label="leads")
+            finally:
+                self.gate.release()
         except NoAnswer:
             with self._lock:
                 self.no_answer += 1
