@@ -1431,9 +1431,9 @@ the depletion override; the objective toggle keeps showing your choice.
 There are no level bands or curated spots: the analyzer result's map paths become the
 circuit's legs (a multi-map circuit rotates through every map), and its listed
 monsters become the targets. Spots whose residents include aggressive spawns
-get cautious recovery margins (flee at 80% HP, heal at 95%) and isolated pulls
+get cautious recovery margins (flee at 80% HP, heal at 86%) and isolated pulls
 from squares outside other residents' detection radii; other spots use 75%
-and 90%. Until the first ranking exists, autoplay holds position safely.
+and 84%. Until the first ranking exists, autoplay holds position safely.
 The Tasks tab's **Farm** picker lists the same ranked spots.
 
 A death or emergency recall at the spot does not make autoplay give it up.
@@ -1447,7 +1447,8 @@ out why, and adapts:
 - **route**: the failure happened on the way there, not at the spot.
 
 Each failure raises the spot's adaptation level (up to 4). Each level raises the
-flee threshold by 3% and the heal threshold by 2%, capped at 90% and 98%. The
+flee threshold by 3% and the heal threshold by 2%, but all levels together by
+at most 6% and 4%, and never above 80% and 88%. The
 level drops by one for every 30 minutes since the spot's last lesson, and an
 emergency recall that only the raised thresholds called (no fast damage,
 nothing below the spot's base thresholds) skips the spot lesson, so the

@@ -38,8 +38,13 @@ REVIEW_WINDOW_SECONDS = 60.0
 PACK_WINDOW_SECONDS = 8.0
 # Adaptation level at which recovery margins stop tightening.
 MAX_LEVEL = 4
-FLEE_STEP, FLEE_CAP = 0.03, 0.90
-HEAL_STEP, HEAL_CAP = 0.02, 0.98
+# Each spot lesson raises the lines by a step, but all of them together by
+# at most the drift, and never above the caps: the base lines included
+# (margins). Live, on 2026-12-21, an aggressive spot's base heal line of
+# 95% and lesson-raised lines of 0.83/0.97 had her heal at 64-82% health
+# instead of killing a pack she was winning.
+FLEE_STEP, FLEE_DRIFT, FLEE_CAP = 0.03, 0.06, 0.80
+HEAL_STEP, HEAL_DRIFT, HEAL_CAP = 0.02, 0.04, 0.88
 # A spot's adaptation level drops by one for every this many seconds since
 # its last lesson (effective_level). Live, on 2026-12-18, each emergency
 # recall at a spot raised its margins, and the raised margins called the
@@ -342,10 +347,14 @@ def effective_level(record: dict | None, now: float | None = None) -> int:
 
 
 def margins(level: int, flee: float, heal: float) -> tuple[float, float]:
-    """Recovery margins after ``level`` adaptations of a spot."""
+    """Recovery margins after ``level`` adaptations of a spot: each level
+    a step above the base lines, at most FLEE_DRIFT and HEAL_DRIFT above
+    them in all, and never above FLEE_CAP and HEAL_CAP (a base line above
+    its cap is lowered to it). A stored level from before these bounds
+    is clamped the same way, so old lessons cannot keep the lines high."""
     level = max(0, min(MAX_LEVEL, int(level)))
-    return (min(FLEE_CAP, flee + FLEE_STEP * level),
-            min(HEAL_CAP, heal + HEAL_STEP * level))
+    return (min(FLEE_CAP, flee + min(FLEE_DRIFT, FLEE_STEP * level)),
+            min(HEAL_CAP, heal + min(HEAL_DRIFT, HEAL_STEP * level)))
 
 
 def remedies(review: FailureReview) -> tuple[str, ...]:
