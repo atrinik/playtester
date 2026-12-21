@@ -6118,6 +6118,17 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.remove_item(90)
         item.flags |= c.ITEM_UNPAID
         client.state.place_item(item, 7)
+        # A dropped cast's refusal is no shop's.
+        client.state.messages.append((
+            0, 0, 0, "You lack the skill to use that."))
+        asyncio.run(task.tick(client))
+        self.assertNotIn("insufficient money", task.error or "")
+        client = FakeClient()
+        task = BuyGroundItemsTask(
+            r"cure illness", 1, cash_reserve=500)
+        asyncio.run(task.tick(client))
+        client.state.remove_item(90)
+        client.state.place_item(item, 7)
         client.state.messages.append((
             0, 0, 0, "You lack 8 silver coins to buy potion of cure illness."))
         asyncio.run(task.tick(client))
@@ -51120,6 +51131,12 @@ class HealsLandInMeleeTests(unittest.TestCase):
             stats = self.client.state.stats
             stats["hp"] = max(1, stats["hp"] - self.hit)
 
+        def say(self, text):
+            """A server line, noted as AtrinikClient._handle_drawinfo does."""
+            from .client import note_fire_told
+            self.client.state.add_message(0, "white", text)
+            note_fire_told(self.client, text, self.clock.now)
+
         def heal(self, amount=15):
             stats = self.client.state.stats
             stats["hp"] = min(stats["maxhp"], stats["hp"] + amount)
@@ -51135,8 +51152,7 @@ class HealsLandInMeleeTests(unittest.TestCase):
                 # once a second (socket_command_fire_refuse).
                 if self.says and self.clock.now >= self.quiet_until:
                     self.quiet_until = max(self.action_until, self.clock.now + 1.0)
-                    self.client.state.add_message(
-                        0, "white", "You are still recovering.")
+                    self.say("You are still recovering.")
                 return
             item = self.client.state.items.get(tag)
             if item is not None and item.item_type == c.TYPE_SPELL:
@@ -51601,13 +51617,88 @@ class HealsLandInMeleeTests(unittest.TestCase):
     def test_a_drop_just_after_the_servers_word_is_not_silent(self):
         # The server says it once per action timer: the retry it drops in
         # the same one gets no word, and is no silent drop either.
-        client, server, policy = self.dropped_with_a_word(0.8)
-        self.run_for(client, server, policy, 3.0)
-        self.assertGreaterEqual(len(server.fires), 3)
-        self.assertGreaterEqual(len(server.landed), 1)
+        # She does not wait a second for a word it will not say, so the
+        # heal lands soon after its timer ran out.
+        for left in (0.3, 0.6, 0.8, 1.2):
+            with self.subTest(left=left):
+                client, server, policy = self.dropped_with_a_word(left)
+                start = self.clock.now
+                while not server.landed and self.clock.now < start + 5.0:
+                    self.clock.now += 0.25
+                    asyncio.run(policy.enforce(client))
+                self.assertLessEqual(server.landed[0] - start, left + 0.5)
+                self.assertEqual({action for action, _ in self.heal_records(client)},
+                                 {"heal-recovering"})
+                self.assertEqual((client.noted, client.refusals), ([], []))
+
+    def test_another_casts_word_explains_a_silent_heal(self):
+        # The server's quiet time is shared by every FIRE: a bolt was told
+        # just before the heal, so the heal it drops gets no word.
+        client, server, policy = self.cast_the_server_drops()
+        sent = policy._heal_pending[0]
+        for recovering, action in ((True, "heal-recovering"),
+                                   (False, "heal-unconfirmed")):
+            with self.subTest(recovering=recovering):
+                client.decisions.clear()
+                client.fire_told = (sent - 0.2, recovering)
+                policy._heal_pending = (sent, client.state.message_count, 24,
+                                        c.TYPE_SPELL, 1)
+                policy._settle_heal(client, sent + 1.05)
+                self.assertFalse(policy.heal_in_flight())
+                self.assertEqual(self.heal_records(client),
+                                 [(action, "via minor healing")])
+                self.assertEqual((client.noted, client.refusals), ([], []))
+
+    def test_a_swing_after_a_told_drop_is_no_silence(self):
+        # The word came for an earlier cast; this one only her swing's
+        # timer answered. A potion's lost answer is not excused by it.
+        client, server, policy = self.cast_the_server_drops()
+        client.fire_told = (policy._heal_pending[0] - 0.2, True)
+        self.answered_by(client, server, self.WEAPON_SPEED)
+        asyncio.run(policy.enforce(client))
         self.assertEqual(self.heal_records(client),
-                         [("heal-recovering", "via minor healing")] * 2)
-        self.assertEqual((client.noted, client.refusals), ([], []))
+                         [("heal-lost-to-swing", "via minor healing")])
+        self.assertEqual(client.refusals, [])
+        potion = Item(30, item_type=c.TYPE_POTION, quality=100, quantity=2,
+                      name="potion of minor healing")
+        client.state.place_item(potion, 7)
+        now = self.clock.now
+        client.fire_told = (now, True)
+        policy._heal_pending = (now, client.state.message_count, 30,
+                                c.TYPE_POTION, 2)
+        policy._settle_heal(client, now + 0.5)
+        self.assertTrue(policy.heal_in_flight())
+        policy._settle_heal(client, now + 1.05)
+        self.assertEqual(client.noted, ["a heal item"])
+
+    def test_the_quiet_time_is_a_casts_timer_or_her_swings(self):
+        from .tasks import FIRE_TOLD_SECONDS, fire_told_recently
+        client, _ = self.melee(self.spell())
+        self.assertFalse(fire_told_recently(client, 1000.0))
+        client.fire_told = (1000.0, False)
+        self.assertTrue(fire_told_recently(client, 1000.0 + FIRE_TOLD_SECONDS - 0.01))
+        self.assertFalse(fire_told_recently(client, 1000.0 + FIRE_TOLD_SECONDS))
+        self.assertFalse(fire_told_recently(client, 1000.0, recovering=True))
+        client.state.stats["weapon_speed"] = 2.25
+        self.assertTrue(fire_told_recently(client, 1002.2))
+        self.assertFalse(fire_told_recently(client, 1002.25))
+
+    def test_her_client_notes_the_servers_word_not_a_players(self):
+        from .client import AtrinikClient, ClientConfig
+        from .self_improvement import PLAYER_CHANNELS
+
+        def line(msg_type, text):
+            payload = bytes((msg_type,)) + b"ffffff\0" + text.encode() + b"\0"
+            asyncio.run(client._handle_drawinfo(Cursor(payload), payload))
+
+        client = AtrinikClient(ClientConfig())
+        line(next(iter(PLAYER_CHANNELS)), "You are still recovering.")
+        line(0, "You feel fine.")
+        self.assertIsNone(client.fire_told)
+        line(0, "You are still recovering.")
+        self.assertEqual(client.fire_told, (self.clock.now, True))
+        line(0, "You lack the skill to use that.")
+        self.assertEqual(client.fire_told, (self.clock.now, False))
 
     def test_a_silent_drop_long_after_a_word_still_counts(self):
         client, server, policy = self.dropped_with_a_word(0.1)
@@ -51643,7 +51734,7 @@ class HealsLandInMeleeTests(unittest.TestCase):
                               name="potion of minor healing")
                 client, server, policy = self.cast_the_server_drops()
                 client.state.place_item(potion, 7)
-                client.state.add_message(0, "white", text)
+                server.say(text)
                 asyncio.run(policy.enforce(client))
                 self.assertEqual(self.heal_records(client), [
                     ("heal-refused", f"via minor healing: {text}")])
@@ -59569,22 +59660,18 @@ class FirestormPackTacticsTests(unittest.TestCase):
 
     def test_a_cone_the_server_said_it_dropped_is_no_silent_drop(self):
         # The server says why it dropped the FIRE (atrinik/classic pull
-        # request 702): dropped and cast again, but not counted as silence,
-        # nor is a cone or heal it drops without a word just after.
-        from .tasks import fire_told_recently
+        # request 702): dropped and cast again, but not counted as silence.
         client, task = self.farm((10, 8))
         client.state.stats["weapon_speed"] = self.SWING_TIME
         client.late_ack = True
         self.tick(client, task)
         self.assertEqual(len(self.casts(client)), 1)
         client.pending_acks.clear()
-        client.state.messages.append(
-            (time.time(), 0, "white", "You are still recovering."))
+        client.fire_told = (time.monotonic(), True)
         self.answer(client, self.SWING_TIME)
         self.assertFalse(task.cast_timer_ready(client))
         self.assertIn("cast-dropped", self.actions(client))
         self.assertEqual(client.refusals, [])
-        self.assertTrue(fire_told_recently(client, time.monotonic()))
 
     def test_cone_and_heal_answers_are_never_confused(self):
         client, task = self.farm((10, 8))

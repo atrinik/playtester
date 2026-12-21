@@ -765,7 +765,8 @@ What the server does (atrinik/classic, read in the code):
   that is about 37, 25 and 12 damage per monster per cast. Her own fire
   never hurts her.
 - **Timer.** A cast sets her action timer to 9 ticks (1.125 s). A fire that
-  arrives while it runs is dropped without a word (`socket_command_fire`).
+  arrives while it runs is dropped (`socket_command_fire`; an older server
+  says nothing, a newer one "You are still recovering.").
   There is no fumble and no interruption. A hit with no active target turns
   combat mode on and selects the attacker (`attack_player_retarget`); an
   automatic swing then switches her skill and holds the next cast for her
@@ -2420,9 +2421,11 @@ Now (`SafetyPolicy.enforce`, `_heal`):
     others for 20 s, as a refused device does (below).
 
   The server says it once per action timer, and at most once a second, so
-  a cast it drops just after gets no word. Such a cast
-  (`fire_told_recently`) is recorded as `heal-recovering` too. None of
-  these is a silent drop: they count neither towards the `heal_unanswered`
+  a cast it drops just after gets no word, whichever cast was told
+  (`note_fire_told`, on each server line). After "You are still
+  recovering." such a heal (`fire_told_recently`) is recorded as
+  `heal-recovering` too, once it has no answer for the same two ticks, and
+  sent again. None of these is a silent drop: they count neither towards the `heal_unanswered`
   draft nor towards the server-silence draft, and nor does a dropped cone
   the server said a word about.
 - **Only a true drop is feedback.** A heal with no answer, and for a cast

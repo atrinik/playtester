@@ -842,7 +842,8 @@ def silent_refusals(patterns: dict[str, dict], *, stats: dict[str, Any], at: flo
                 "Heals and spells she fired were dropped by the server without any "
                 "message, so her client had to infer the refusal from action-timer "
                 "updates (or their absence). A FIRE the server takes always gets a "
-                "new action timer; one it drops gets nothing, whatever the reason: no "
+                "new action timer; one that a server older than Classic pull request "
+                "702 drops gets nothing, whatever the reason: no "
                 "such spell or skill, a failed skill check, or an action timer still "
                 "running. A player sees the spell simply not happen."),
             "where": prose("The server's FIRE handler (", name("socket_command_fire"),
@@ -864,7 +865,8 @@ def silent_refusals(patterns: dict[str, dict], *, stats: dict[str, Any], at: flo
                 "command was dropped and why."),
             "server": [
                 prose(name("server/src/socket/request.c"), " lines 2785-2795 (",
-                      name("socket_command_fire"), "): return with no message when no "
+                      name("socket_command_fire"), ", before Classic pull request 702, "
+                      "which adds the message): return with no message when no "
                       "object matches, when ", name("check_skill_to_fire"), " fails, and "
                       "while ", name("pl->action_attack > global_round_tag"), "."),
                 prose(name("server/src/socket/request.c"), " lines 2818-2820: a FIRE "

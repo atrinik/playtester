@@ -2981,7 +2981,7 @@ there.
   says.
 - **Silent server refusals** (`silent_refusals`, subject
   `server-silence:fire`, `clarity` for `atrinik/classic`, labels
-  `enhancement`, `component: server`, type `Feature`). The server's FIRE
+  `enhancement`, `component: server`, type `Feature`). An older server's FIRE
   handler (`socket_command_fire`) returns with no message and no new
   action timer when no object matches, the skill check fails or her action
   timer still runs; a FIRE it takes always gets a new timer. Both readings
