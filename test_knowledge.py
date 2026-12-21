@@ -663,6 +663,22 @@ class CuriosityTests(unittest.TestCase):
         self.assertEqual(len(writes), 1)
         unresolved = [row for row in self.client.memory.leads("Sera", status="unresolved")]
         self.assertEqual(len(unresolved), 3)
+        # The next look tries the leads this one left out.
+        self.now[0] += curiosity.ERRAND_LOOK_SECONDS
+        first = set(checked)
+        checked.clear()
+        curiosity.next_errand(self.client, self.graph,
+                              lambda path: checked.append(path) and False)
+        self.assertEqual(len(checked), 3)
+        self.assertFalse(first & set(checked))
+
+    def test_an_attack_before_she_acts_does_not_end_the_outing(self):
+        from . import curiosity
+        import time as clock
+        self.client.state.messages = [
+            (clock.time() - 8, 2, "cc66ff", "wolf hit you for 5 damage.")]
+        self.assertFalse(curiosity._attacked(self.client, clock.time() - 2))
+        self.assertTrue(curiosity._attacked(self.client, clock.time() - 10))
 
     def test_unsafe_farming_ends_a_curious_phase_for_recovery(self):
         from . import autoplay as autoplay_module

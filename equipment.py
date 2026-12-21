@@ -1231,7 +1231,7 @@ class GearExaminer:
     SPACING = 2.0
     RETRY_AFTER = 300.0
     MAX_ATTEMPTS = 3
-    # This many examines in a row dropped by a clear count as one attempt.
+    # This many examines dropped by a clear count as one attempt.
     MAX_CLEARED = 6
     # How often the shadow comparison is recomputed and logged at most.
     SHADOW_INTERVAL = 30.0

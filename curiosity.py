@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import re
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -67,7 +68,8 @@ ERRAND_LOOK_SECONDS = 600.0
 ERRAND_KINDS = ("place", "quest", "npc_need")
 # Leads one look reads, and the walkable ones whose way it checks: a look
 # runs on the tick, so its work is bounded.
-ERRAND_LOOK_LEADS = 20
+ERRAND_LOOK_LEADS = 100
+ERRAND_RECHECK_SECONDS = 6 * 3600.0
 ERRAND_LOOK_ROUTES = 5
 _PLAIN_TAGS = frozenset({"message", "response"})
 
@@ -138,6 +140,9 @@ class Curiosity:
         self.last_errand = float("-inf")
         self.next_errand_look = float("-inf")
         self.errand_lead: int | None = None
+        # Leads whose way a look checked, and when: skipped for
+        # ERRAND_RECHECK_SECONDS so later leads get their turn.
+        self.checked: dict[int, float] = {}
 
     def due(self) -> bool:
         return self.clock() - self.last_outing >= OUTING_SECONDS
@@ -176,7 +181,11 @@ def _painting_names(client: Any) -> set[str]:
                                                 timeout=0.25)
     except Exception:
         return set()
-    return {str(row.get("name") or "").casefold() for row in rows if row.get("name")}
+    return {_bare(str(row.get("name") or "")) for row in rows if row.get("name")}
+
+
+def _bare(name: str) -> str:
+    return re.sub(r"^(?:an?|the)\s+", "", " ".join(name.split()).casefold())
 
 
 def _distance(client: Any, x: int, y: int) -> int:
@@ -200,8 +209,7 @@ def next_target(client: Any, graph: Any) -> Target | None:
             continue
         # Its image resource is unknown before the look: tried once a
         # process by name, and skipped once any painting of that name is in.
-        if any(item.name.casefold() in name or name in item.name.casefold()
-               for name in looked):
+        if _bare(item.name) in looked:
             continue
         return Target("painting", key, item.name, tag=item.tag)
     if cur.clock() - cur.last_talk >= TALK_SECONDS:
@@ -256,6 +264,9 @@ class CuriosityTask(BotTask):
         self.asked: list[str] = []
         self.pages = 0
         self.last_text = ""
+        # Wall-clock time she began to act there (message times are wall
+        # clock): only an attack after it ends the outing.
+        self.acting_since = float("inf")
 
     async def start(self, client: Any) -> None:
         await super().start(client)
@@ -274,10 +285,11 @@ class CuriosityTask(BotTask):
             await self._close(client)
             self.fail(f"curiosity outing ran over {OUTING_LIMIT_SECONDS:.0f} s")
             return
-        if self.stage != "approach" and _attacked(client):
-            # Something is attacking her where she stands: the outing ends
-            # and her rules take over.
+        if self.stage != "approach" and _attacked(client, self.acting_since):
+            # Something attacks her where she stands: the outing ends and
+            # her rules take over; the target may be tried again later.
             await self._close(client)
+            state(client).tried.discard(self.target.key)
             self.fail("attacked during a curious outing")
             return
         kind = self.target.kind
@@ -297,6 +309,7 @@ class CuriosityTask(BotTask):
                 return
             await client.apply(self.target.tag)
             self.stage, self.waited_from = "look", self.clock()
+            self.acting_since = time.time()
             return
         if self.clock() - self.waited_from >= PAINTING_WAIT_SECONDS:
             self.complete()
@@ -311,6 +324,7 @@ class CuriosityTask(BotTask):
         if _distance(client, self.target.x, self.target.y) <= near:
             self.child = None
             self.stage, self.waited_from = "act", self.clock()
+            self.acting_since = time.time()
             return
         if self.child is None:
             # The walk defends and heals itself as any other does.
@@ -334,9 +348,9 @@ class CuriosityTask(BotTask):
             self.asked.append("hello")
             self.waited_from = self.clock()
             return
+        # Any page after her hello is the NPC's answer, whatever its title.
         interface = client.state.interface
-        if interface is None or interface.title.casefold() != name.casefold() or \
-                interface.text == self.last_text:
+        if interface is None or interface.text == self.last_text:
             if self.clock() - self.waited_from > PAGE_WAIT_SECONDS:
                 await self._close(client)
                 if self.pages:
@@ -406,10 +420,26 @@ class CuriosityTask(BotTask):
             self.complete()
 
 
-def _attacked(client: Any) -> bool:
+class _Since:
+    """Her state, with only the messages after a moment."""
+
+    def __init__(self, state: Any, since: float):
+        self._state = state
+        self.messages = [entry for entry in getattr(state, "messages", ())
+                         if float(entry[0]) > since]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._state, name)
+
+
+def _attacked(client: Any, since: float) -> bool:
+    """Whether a creature acted on her after ``since`` (wall clock), by the
+    farm circuit's rule (FarmCircuitTask._attacked_recently)."""
+    from types import SimpleNamespace
     from .navigation import FarmCircuitTask
     try:
-        return FarmCircuitTask._attacked_recently(client)
+        view = SimpleNamespace(state=_Since(client.state, since))
+        return FarmCircuitTask._attacked_recently(view)
     except Exception:
         return False
 
@@ -489,9 +519,11 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
         if path == client.state.map.path:
             updates.append((lead["id"], "visited", f"already on {path}"))
             continue
-        if routes >= ERRAND_LOOK_ROUTES:
+        if routes >= ERRAND_LOOK_ROUTES or \
+                now - cur.checked.get(int(lead["id"]), float("-inf")) < ERRAND_RECHECK_SECONDS:
             continue
         routes += 1
+        cur.checked[int(lead["id"])] = now
         if usable(path):
             chosen = (lead, path, xy)
             break
