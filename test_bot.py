@@ -45531,7 +45531,7 @@ def lock_graph(drop=()):
         key_carriers={
             "underground_city_key1": [carrier("/uc/vlassa", 18, 3, "Vlassa",
                                               "Underground City Key 1")],
-            "underground_city_key_drow": [carrier("/uc/vlassa", 4, 17, "drow annihilator",
+            "underground_city_key_drow": [carrier("/uc/vlassa", 4, 17, "kobold shaman",
                                                   "Underground City Drow Key")],
             "uc_one_way": [carrier("/uc/vlassa", 5, 5, "drow", "one way key")],
             "brynknot_sewer": [carrier("/uc/vlassa", 6, 6, "rat", "sewer key")],
@@ -60165,6 +60165,107 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.assertEqual(self.casts(client), [])
 
 
+class MeleePackClearTests(unittest.TestCase):
+    """A build that is not a fielded cone caster clears a pack it wins
+    (owner report, 2026-12-21: on a melee circuit she never cast Firestorm,
+    healed at 64-82% and split every pack): her cone at the adds first,
+    her weapon on the adds, the dangerous caster last, and the graded
+    line, not the fixed 83-94%, for her heals."""
+
+    CASTER = 200
+
+    def melee(self, *kobolds, sp=86, cone=True, caster=(11, 8), hp=370):
+        base = FirestormPackTacticsTests()
+        client, _ = base.farm(*kobolds, hp=hp, sp=sp, fielded=False)
+        if not cone:
+            client.state.inventory[:] = [
+                item for item in client.state.inventory
+                if item.tag != base.FIRESTORM]
+        if caster is not None:
+            client.state.map.tile(*caster).objects[3] = MapObject(
+                3, 1, 0, 0, name="kobold shaman", target_id=self.CASTER,
+                target_hp=100)
+        task = FarmTask(zone="/test", target="kobold|kobold shaman",
+                        combat_skill="slash weapons")
+        node = QuestTests._open_farm(task, client)
+        node.caster_identities.add("kobold shaman")
+        return base, client, task
+
+    @staticmethod
+    def splits(client):
+        return [detail for action, detail in client.recorded
+                if action == "farm-pack-split"]
+
+    @staticmethod
+    def weaker(ids):
+        """NavigateThenTask.outclassed_in's shape: ``ids`` are clearly
+        weaker one by one (packs=False); as a pack (the default) none."""
+        return lambda client, threats, packs=True, **_: set() if packs else set(ids)
+
+    def test_her_cone_hits_the_adds_before_the_caster(self):
+        base, client, task = self.melee((9, 8), (10, 9), (10, 7))
+        base.tick(client, task)
+        self.assertEqual([tag for _, tag in client.fired], [base.FIRESTORM])
+        self.assertNotEqual(client.aimed, [self.CASTER])
+        self.assertIn(client.aimed[0], (100, 101, 102))
+        self.assertIn("farm-pack-cast", base.actions(client))
+        self.assertEqual(self.splits(client), [])
+        # Between casts her weapon takes the add beside her, never the
+        # caster (caster_first): combat on, that add selected.
+        task._last_action -= 0.5
+        base.tick(client, task)
+        self.assertEqual(len(base.casts(client)), 1)
+        self.assertEqual(client.targets[-1][2], 100)
+        self.assertTrue(client.combat[-1])
+        self.assertEqual(self.splits(client), [])
+        self.assertEqual(task._pack_mode[1], "melee")
+
+    def test_without_a_cone_only_weak_adds_are_fought(self):
+        # No cone, and the adds not known to be weaker than her: a blind
+        # outlook is no evidence, so she splits as before.
+        base, client, task = self.melee((9, 8), (10, 9), cone=False)
+        base.tick(client, task)
+        self.assertTrue(self.splits(client)[0].endswith(" reason=no-cone"))
+        # Clearly weaker adds (by authored level), the caster the one
+        # stronger member: she fights the add beside her.
+        base, client, task = self.melee((9, 8), (10, 9), cone=False)
+        task.outclassed_ids = self.weaker({100, 101})
+        base.tick(client, task)
+        self.assertEqual(self.splits(client), [])
+        self.assertEqual(client.targets[-1][2], 100)
+        self.assertTrue(client.combat[-1])
+
+    def test_a_pack_her_outlook_fails_is_still_split(self):
+        base, client, task = self.melee((9, 8), (10, 9), cone=False, caster=None)
+        task.outclassed_ids = self.weaker({100, 101})
+        # A learned kobold burst of nearly all her health.
+        client.state.combat_kinds = {"kobold": {"burst": 360, "at": time.time()}}
+        base.tick(client, task)
+        self.assertTrue(self.splits(client)[0].endswith(" reason=outlook"))
+
+    def test_on_the_graded_line_she_fights_on_at_81_percent(self):
+        """The live fight: lines 0.83/0.97 (her lessons), a pack of three
+        within four tiles (the fixed line 0.94), a minor healing she can
+        pay. At 81% she fought nothing and healed; now she fights."""
+        base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
+                                        caster=None, hp=300)
+        task.safety.flee_below, task.safety.heal_below = 0.83, 0.97
+        task.outclassed_ids = self.weaker({100, 101, 102})
+        base.tick(client, task)
+        self.assertNotIn(base.HEAL, [tag for _, tag in client.fired])
+        self.assertEqual(self.splits(client), [])
+        self.assertTrue(client.combat[-1])
+        self.assertIsNotNone(task._graded)
+        self.assertEqual(task._graded[1], task.GRADED_FLEE_MIN)
+        # At 40%, below the graded line, she heals.
+        base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
+                                        caster=None, hp=150)
+        task.safety.flee_below, task.safety.heal_below = 0.83, 0.97
+        task.outclassed_ids = self.weaker({100, 101, 102})
+        base.tick(client, task)
+        self.assertIn(base.HEAL, [tag for _, tag in client.fired])
+
+
 class StormWorld:
     """Monsters around her by the server's rules (atrinik/classic
     types/monster.c), for the storm pull planner's tests.
@@ -62297,6 +62398,58 @@ class InternalsTests(unittest.TestCase):
                          ["navigation-pack-split", "farm-pack-cast"])
         # Reading it changes nothing she decides with.
         self.assertEqual((farm._spell_budget_sp, farm._cone_cast_count), (None, 2))
+
+    def test_combat_shows_her_danger_and_lessons(self):
+        """Her graded danger and her lessons are visible (owner request,
+        2026-12-21): the outlook now, her last graded line and pack fight,
+        the cone she clears packs with, her worst learned bursts, and the
+        lesson thread's counters."""
+        from . import internals
+        farm = FarmTask()
+        farm._graded = (1.0, 0.5, "hp=80/100 burst=0")
+        farm._pack_mode = (2.0, "cast", 4)
+        self.engine.task = farm
+        state = self.client.state
+        state.stats.update(level=5, hp=80, maxhp=100, sp=30, maxsp=60)
+        state.player_tag = 70
+        cone = Item(4, item_type=c.TYPE_SPELL, name="firestorm",
+                    extra={"flags": c.SPELL_DESC_DIRECTION, "cost": 13})
+        state.items[cone.tag] = cone
+        state.inventories[70] = [cone.tag]
+        state.combat_kinds = {"ogre": {"burst": 20, "at": time.time()},
+                              "fire": {"burst": 45, "at": time.time()}}
+        danger_view = internals.combat(self.client, self.engine, self.graph)["danger"]
+        self.assertEqual(danger_view["outlook"]["survives"], True)
+        self.assertEqual(danger_view["graded"]["line"], 0.5)
+        self.assertEqual(danger_view["pack"], {"at": 2.0, "mode": "cast", "size": 4})
+        self.assertEqual(danger_view["pack_cone"], "firestorm")
+        self.assertEqual([row["name"] for row in danger_view["kinds"]], ["fire", "ogre"])
+        self.assertEqual(internals.combat(self.client, self.engine, self.graph)["lessons"],
+                         {"active": False})
+
+        class Reader:
+            active = True
+
+            @staticmethod
+            def status():
+                return {"active": True, "sent": 2, "notes": 3}
+
+        self.client.combat_lessons = Reader()
+        self.assertEqual(internals.combat(self.client, self.engine, self.graph)["lessons"],
+                         {"active": True, "sent": 2, "notes": 3})
+
+        class Broken:
+            active = True
+
+            @staticmethod
+            def status():
+                raise RuntimeError("boom")
+
+        # A broken readout costs only itself, never the section.
+        self.client.combat_lessons = Broken()
+        combat = internals.combat(self.client, self.engine, self.graph)
+        self.assertIn("error", combat["lessons"])
+        self.assertIn("lines", combat)
 
     def test_the_tree_follows_what_she_runs_not_what_she_paused(self):
         # A farm circuit on a service trip keeps its farm walk as child but
