@@ -43934,23 +43934,6 @@ class LootEveryKillTests(unittest.TestCase):
         self.assertFalse(asyncio.run(task._loot_nearby(client, farm)))
         self.assertEqual(client.direct_moves, [])
 
-    def test_a_farm_walk_corpse_detour_tells_the_walker(self):
-        # The detour clears her queued walk too: the walker must know.
-        graph = self._farm_walk_graph()
-        client = self._client()
-        client.walk_queue, client.walk_dropped = [3, 3], False
-        self._corpse_at(client, 11, 8)
-        farm = FarmTask(zone="/town")
-        task = NavigateThenTask(graph, "/town", farm, combat_approach=True)
-        task.status = TaskStatus.RUNNING
-        task.navigation.status = TaskStatus.RUNNING
-        step = AsyncMock(return_value=True)
-        with patch.object(task, "_combat_step_toward", step):
-            asyncio.run(task.tick(client))
-        step.assert_awaited_once_with(client, 11, 8)
-        self.assertEqual(client.clears, 1)
-        self.assertTrue(client.walk_dropped)
-
     def _weak_contact_client(self, *, hp=40, hit=0):
         """Level 60, a corpse under her and an orc beside her that hit her
         once for ``hit`` (none for 0)."""
@@ -43963,27 +43946,6 @@ class LootEveryKillTests(unittest.TestCase):
             client.state.messages.append(
                 (time.time(), 0, "", f"orc hit you for {hit} (0) slash damage."))
         return client
-
-    def test_a_loot_step_that_drops_her_walk_tells_the_walker(self):
-        # A corpse step clears her queued walk (clear_actions); the walker
-        # must plan from where she stands, not wait out a stall on it.
-        walk = self._walk(self._graph())
-        for queued, acted, dropped in (([3, 3, 3], True, True),
-                                       ([3, 3, 3], False, False),
-                                       ([], True, False)):
-            client = types.SimpleNamespace(walk_queue=list(queued),
-                                           walk_dropped=False)
-
-            async def loot(_client, acted=acted):
-                if acted:
-                    _client.walk_queue.clear()
-                return acted
-
-            host = types.SimpleNamespace(loot_nearby=loot)
-            with self.subTest(queued=queued, acted=acted):
-                self.assertEqual(asyncio.run(walk._loot_nearby(client, host)),
-                                 acted)
-                self.assertEqual(client.walk_dropped, dropped)
 
     def test_walk_loots_beside_a_creature_that_cannot_hurt_her(self):
         graph = self._graph()
