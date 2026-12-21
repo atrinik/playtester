@@ -11,13 +11,26 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request makes its older run moot: cancel it so the
+# runners go to the current head. Runs on main and in the merge queue get a
+# group of their own (the run id), so none waits on or replaces another.
+concurrency:
+  group: validate-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Independent parts run concurrently; "Playtester validation" stays the single
 # required check and passes only when every part succeeded.
 jobs:
   tests:
-    name: Build and unit tests
+    name: Build and unit tests (shard ${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      # Let every shard finish, so one run reports every failing test.
+      fail-fast: false
+      matrix:
+        # Keep in step with --shard below and the job name above.
+        shard: [0, 1, 2, 3]
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,13 +73,15 @@ jobs:
           python3 -m atrinik_bot dependencies --json
           python3 -m atrinik_bot doctor --preflight --json
 
-      # The world graph costs more than all tests together and is cached per
-      # process, so build it once and fork one worker per runner CPU.
-      - name: Run the unit test suite in parallel
+      # The world graph is costly and cached per process, so each shard builds
+      # it once and forks one worker per runner CPU. The shards split the
+      # suite by recorded test durations (.github/test-durations.json), so
+      # each gets about a quarter of the time, not of the test count.
+      - name: Run this shard of the unit test suite in parallel
         env:
           ATRINIK_PLAYTESTER_CACHE: ${{ runner.temp }}/atrinik-playtester-cache
           PYTHONPATH: ${{ github.workspace }}/build/playtester/python
-        run: python3 .github/scripts/run_tests_parallel.py
+        run: python3 .github/scripts/run_tests_parallel.py --shard "${{ matrix.shard }}/4"
 
   wheel:
     name: Wheel smoke test
@@ -123,6 +138,8 @@ jobs:
         run: |
           python3 -m unittest discover -v \
             -s .github/scripts -p 'test_check_pr_metadata.py'
+          python3 -m unittest discover -v \
+            -s .github/scripts -p 'test_run_tests_parallel.py'
           python3 -W error -m compileall -q -f .
           empty_tree=$(git hash-object -t tree /dev/null)
           git diff --check "${empty_tree}" HEAD
@@ -138,7 +155,9 @@ jobs:
   validate:
     name: Playtester validation
     needs: [tests, wheel, boundaries]
-    if: always()
+    # Report on failed or skipped parts too, but not on a run a newer push
+    # cancelled: that commit is no longer the head to merge.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

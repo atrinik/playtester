@@ -1,21 +1,46 @@
 #!/usr/bin/env python3
-"""Run atrinik_bot.test_bot across forked workers after one world-graph build.
+"""Run one shard of atrinik_bot.test_bot across forked workers.
 
-Building the world graph from the content bundle costs more than every test
-together, and ``built_graph()`` caches it only per process. Build it once,
-then fork: workers inherit the graph copy-on-write and each runs an
-interleaved slice of the suite, kept in original order so class fixtures run
-once per worker. Exits nonzero if any worker fails or reports a failure.
+Building the world graph from the content bundle is costly, and
+``built_graph()`` caches it only per process. Build it once, then fork:
+workers inherit the graph copy-on-write.
+
+A few dozen content-heavy tests take most of the suite's time, so splitting
+it evenly by count leaves one worker running long after the rest. Instead,
+every test gets a weight: its recorded duration in
+``.github/test-durations.json``, or a small default for a test that is not
+listed. The tests are packed, heaviest first, into ``shards x workers`` bins
+so that every bin gets about the same total; shard ``I`` runs bins
+``I*W .. I*W+W-1``. Each bin keeps the suite's original order, so class
+fixtures run once per class in each bin. Every shard computes the same
+packing from the same test list, so the shards together run every test
+exactly once.
+
+The durations only steer the balance: a stale or missing entry makes a shard
+slower, never skips or repeats a test. Refresh the file with
+``--write-durations`` after the slow tests change noticeably.
+
+Exits nonzero if any worker fails, exits abnormally or the shard ran fewer
+tests than it was given.
 """
 from __future__ import annotations
 
 import argparse
+import heapq
 import io
 import json
 import os
 import sys
 import time
 import unittest
+from pathlib import Path
+
+DURATIONS = Path(__file__).resolve().parent.parent / "test-durations.json"
+# Weight of a test the durations file does not list. Unlisted tests are the
+# fast ones: the file keeps every test at or above RECORD_THRESHOLD.
+DEFAULT_WEIGHT = 0.05
+RECORD_THRESHOLD = 0.5
+SLOWEST_SHOWN = 10
 
 
 def flatten(suite):
@@ -26,10 +51,79 @@ def flatten(suite):
             yield item
 
 
+def parse_shard(text: str) -> tuple[int, int]:
+    index, _, total = text.partition("/")
+    try:
+        shard, shards = int(index), int(total)
+    except ValueError:
+        shard, shards = -1, 0
+    if shards < 1 or not 0 <= shard < shards:
+        raise argparse.ArgumentTypeError(f"shard must be I/N with 0 <= I < N, not {text!r}")
+    return shard, shards
+
+
+def pack(test_ids: list[str], weights: dict[str, float], bins: int) -> list[list[int]]:
+    """Greedy longest-first packing of test indices into ``bins`` bins.
+
+    Ties break on the original index, so the packing is deterministic for a
+    given test list and weights. Each bin is returned in original order.
+    """
+    def weight(i: int) -> float:
+        return float(weights.get(test_ids[i], DEFAULT_WEIGHT))
+
+    order = sorted(range(len(test_ids)), key=lambda i: (-weight(i), i))
+    heap = [(0.0, b) for b in range(bins)]
+    packed: list[list[int]] = [[] for _ in range(bins)]
+    for i in order:
+        load, b = heapq.heappop(heap)
+        packed[b].append(i)
+        heapq.heappush(heap, (load + weight(i), b))
+    return [sorted(b) for b in packed]
+
+
+class TimedResult(unittest.TextTestResult):
+    durations: list[tuple[str, float]] = []
+
+    def startTest(self, test):
+        self._started = time.monotonic()
+        super().startTest(test)
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        self.durations.append((test.id(), time.monotonic() - self._started))
+
+
+def run_worker(tests, write_fd: int, index: int) -> None:
+    stream = io.StringIO()
+    TimedResult.durations = []
+    started = time.monotonic()
+    result = unittest.TextTestRunner(stream=stream, verbosity=1,
+                                     resultclass=TimedResult).run(unittest.TestSuite(tests))
+    report = {"index": index, "ran": result.testsRun, "output": stream.getvalue(),
+              "ok": result.wasSuccessful(), "elapsed": time.monotonic() - started,
+              "durations": TimedResult.durations}
+    with os.fdopen(write_fd, "w") as pipe:
+        json.dump(report, pipe)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 1)
+    parser.add_argument("--shard", type=parse_shard, default=(0, 1), metavar="I/N",
+                        help="run shard I of N (0-based); default 0/1, the whole suite")
+    parser.add_argument("--durations", type=Path, default=DURATIONS,
+                        help="recorded test durations used as packing weights")
+    parser.add_argument("--write-durations", type=Path, metavar="FILE",
+                        help="write this run's durations of tests taking at least "
+                             f"{RECORD_THRESHOLD}s, to refresh --durations")
     args = parser.parse_args()
+    shard, shards = args.shard
+    workers = max(1, args.workers)
+
+    weights: dict[str, float] = {}
+    if args.durations.exists():
+        weights = json.loads(args.durations.read_text())
 
     from atrinik_bot.compatibility import configure_cached_bundle, default_cache_root, load_lock
     configure_cached_bundle(default_cache_root(), load_lock())
@@ -40,25 +134,33 @@ def main() -> int:
     print(f"world graph built once in {time.monotonic() - started:.1f}s", flush=True)
 
     tests = list(flatten(unittest.defaultTestLoader.loadTestsFromName("atrinik_bot.test_bot")))
-    workers = max(1, min(args.workers, len(tests)))
+    ids = [test.id() for test in tests]
+    if len(set(ids)) != len(ids):
+        print("::error::duplicate test ids: the shards could not be told apart")
+        return 1
+    bins = pack(ids, weights, shards * workers)
+    mine = [b for b in bins[shard * workers:(shard + 1) * workers] if b]
+    expected = sum(len(b) for b in mine)
+    planned = max((sum(float(weights.get(ids[i], DEFAULT_WEIGHT)) for i in b) for b in mine),
+                  default=0.0)
+    print(f"shard {shard}/{shards}: {expected} of {len(tests)} tests in {len(mine)} workers, "
+          f"longest worker planned at {planned:.0f}s of recorded time", flush=True)
+
     children: dict[int, tuple[int, int]] = {}
-    for index in range(workers):
+    for index, indices in enumerate(mine):
         read_fd, write_fd = os.pipe()
         pid = os.fork()
         if pid == 0:
             os.close(read_fd)
-            mine = unittest.TestSuite(tests[index::workers])
-            stream = io.StringIO()
-            result = unittest.TextTestRunner(stream=stream, verbosity=1).run(mine)
-            report = {"index": index, "ran": result.testsRun, "output": stream.getvalue(),
-                      "ok": result.wasSuccessful()}
-            with os.fdopen(write_fd, "w") as pipe:
-                json.dump(report, pipe)
-            os._exit(0)
+            try:
+                run_worker([tests[i] for i in indices], write_fd, index)
+            finally:
+                os._exit(0)
         os.close(write_fd)
         children[pid] = (index, read_fd)
 
     ran, ok = 0, True
+    durations: list[tuple[str, float]] = []
     for pid, (index, read_fd) in children.items():
         with os.fdopen(read_fd) as pipe:
             payload = pipe.read()
@@ -70,12 +172,26 @@ def main() -> int:
         report = json.loads(payload)
         ran += report["ran"]
         ok = ok and report["ok"]
-        print(f"--- worker {index}: {report['ran']} tests, {'OK' if report['ok'] else 'FAILED'}")
+        durations.extend((name, seconds) for name, seconds in report["durations"])
+        print(f"--- worker {index}: {report['ran']} tests in {report['elapsed']:.1f}s, "
+              f"{'OK' if report['ok'] else 'FAILED'}")
         if not report["ok"]:
             print(report["output"])
-    print(f"Ran {ran} of {len(tests)} tests across {workers} workers in "
-          f"{time.monotonic() - started:.1f}s: {'OK' if ok and ran == len(tests) else 'FAILED'}")
-    return 0 if ok and ran == len(tests) else 1
+
+    durations.sort(key=lambda item: -item[1])
+    print(f"slowest {min(SLOWEST_SHOWN, len(durations))} tests in this shard:")
+    for name, seconds in durations[:SLOWEST_SHOWN]:
+        print(f"  {seconds:6.1f}s  {name}")
+    if args.write_durations:
+        slow = {name: round(seconds, 2) for name, seconds in sorted(durations)
+                if seconds >= RECORD_THRESHOLD}
+        args.write_durations.write_text(json.dumps(slow, indent=1, sort_keys=True) + "\n")
+        print(f"wrote {len(slow)} durations to {args.write_durations}")
+
+    passed = ok and ran == expected
+    print(f"Ran {ran} of {expected} tests (shard {shard}/{shards}) across {len(mine)} workers in "
+          f"{time.monotonic() - started:.1f}s: {'OK' if passed else 'FAILED'}")
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
