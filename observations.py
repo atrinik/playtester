@@ -416,9 +416,9 @@ class AuthoredContent:
             except ValueError:
                 return
             self.libraries.setdefault(key, []).append(square)
-            shown = obj.get("name") or defaults.get(arch, {}).get("name")
-            if shown:
-                self.library_names[(key, *square)] = str(shown)
+            # The server names an object without one after its archetype.
+            shown = obj.get("name") or base.get("name") or arch
+            self.library_names[(key, *square)] = str(shown)
             return
         if obj_type == c.TYPE_BOOK:
             self._add_book(obj.get("msg", base.get("msg", "")), str(name),
