@@ -2057,6 +2057,37 @@ is tried once (status `errand`, then `visited` or `failed`; `unresolved`
 when it names nothing she can walk to). Any of her safety rules ends the
 walk as it ends any other.
 
+**Reading trips (`reading.py`; owner request, 2026-12-21, "Send her to
+town to read some NPCs. There's also libraries ...").** Her outings read
+little, so the owner can send her to read: `/api/task` `reading_trip`
+with a destination, one of `reading.READING_SPOTS` (four towns, six
+libraries; the dashboard's Tasks tab lists them, and MCP's
+`task_reading_trip`) or any authored map path. A map above her level is
+refused. On each of the destination's maps she talks to every NPC whose
+interface answers hello with a plain page and whom she has not talked to
+this week (curiosity's talk: plain pages only, so no quest, item, money
+or move), bumps every unread authored sign, and reads every library
+bookcase she can stand on. A library bookcase is a container whose
+authored inventory holds a `random_read` treasure (arch/treasures.trs),
+so the server fills it with random books (readable.c: the message file,
+a bestiary, an artifact or a spell path) when the map loads
+(`AuthoredContent.libraries`). She stands on it, opens it, and applies
+each book inside where it lies: types/book.c reads a book in an open
+container on her square, so she takes nothing. A book above her literacy
+("beyond your comprehension") is counted, not read; her literacy is low,
+so the town libraries' books suit her best. The pages and books land in
+`knowledge` as any she meets (the client keeps every dialog page and
+every authored or server-written book), and each new row wakes the lead
+reader. Her safety policy runs between stops, every walk defends, heals
+and flees as any walk, an attack where she stands ends that stop and
+three end the trip; a trip ends after 45 minutes and a stop after 150 s.
+The trip ends with a summary (talks, pages, signs, bookcases, books by
+outcome, new knowledge rows by kind, what it skipped and why), in her
+actions and in `last_task.summary`, and then, unless the request says
+`return_after: false`, the engine restarts the task she had before
+(`TaskEngine._follow_up`, from the dashboard request that started it, or
+autoplay to its level); never after the owner's Stop or a new task.
+
 **Choices budget.** Medium answers often spent the whole 1,600-token
 budget on reasoning (about 1,240 "no answer" lines in two days), so
 `choices.MAX_TOKENS` is 3,072.

@@ -17,7 +17,7 @@ function applyStyles(root) {
 }
 
 const LIVE_KEYS = "phase,connected,character,stats,level_progress,target,current_action,task,last_task,map,inventory,inventory_ready,ground,messages,interface,economy,conditions,protections,skills,party,alerts,engine_error";
-const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,farm_spots,navigation_spots,unlocks,key_hunts,equipment,route_blocks,route_learned,dialogue_edges,route_shadow,interpreter,choices,embeddings,internals";
+const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,farm_spots,navigation_spots,reading_spots,unlocks,key_hunts,equipment,route_blocks,route_learned,dialogue_edges,route_shadow,interpreter,choices,embeddings,internals";
 // Server inventory also carries objects the real client keeps out of the bag.
 const HIDDEN_TYPES = new Set([29, 43, 105, 114]); // spell, skill, poisoning, force
 const CATEGORIES = [
@@ -646,7 +646,7 @@ $("#command-form").onsubmit = e => { e.preventDefault(); const v = $("#command-i
 // ---------- quests, places, tasks ----------
 let lastSlowSig = "";
 function renderSlowLists() {
-  const sig = JSON.stringify([slow.quests, slow.quest_journal, (slow.farm_spots || []).map(s => s.id), (slow.navigation_spots || []).length]);
+  const sig = JSON.stringify([slow.quests, slow.quest_journal, (slow.farm_spots || []).map(s => s.id), (slow.navigation_spots || []).length, (slow.reading_spots || []).length]);
   if (sig === lastSlowSig) return;
   lastSlowSig = sig;
   $("#quest-journal").innerHTML = (slow.quest_journal || []).map(q => `<div class="quest ${esc(q.status)}"><strong>${esc(q.name)}</strong><span class="flag">${esc(q.status)}</span></div>`).join("") || '<span class="muted">Journal not loaded — press Refresh.</span>';
@@ -657,6 +657,9 @@ function renderSlowLists() {
   const chosen = $("#farm-spot").dataset.chosen;
   if (chosen && (slow.farm_spots || []).some(s => s.id === chosen)) $("#farm-spot").value = chosen;
   $("#nav-spot").innerHTML = '<option value="">Known destinations…</option>' + (slow.navigation_spots || []).map(s => `<option value="${esc(s.id)}">${esc(s.name)} · ${esc(s.category)}</option>`).join("");
+  const reading = $("#reading-spot").value;
+  $("#reading-spot").innerHTML = '<option value="">Towns and libraries…</option>' + (slow.reading_spots || []).map(s => `<option value="${esc(s.id)}">${esc(s.name)} · ${esc(s.category)}${s.difficulty ? ` · level ${esc(s.difficulty)}` : ""}</option>`).join("");
+  $("#reading-spot").value = reading;
 }
 $("#farm-spot").onchange = () => ($("#farm-spot").dataset.chosen = $("#farm-spot").value);
 $("#nav-spot").onchange = () => { const s = (slow.navigation_spots || []).find(x => x.id === $("#nav-spot").value); if (s) { $("#nav-map").value = s.destination; $("#nav-x").value = s.x ?? ""; $("#nav-y").value = s.y ?? ""; } };
@@ -674,6 +677,30 @@ $("#run-farm").onclick = e => {
   task(e.target, `Farming ${s.name}`, { type: "farm_circuit", analyzer_spot: s.id, legs: s.circuit, ...common });
 };
 $("#run-nav").onclick = e => { const dest = $("#nav-map").value.trim(); if (!dest) return toast("Enter a map path or choose a destination", true); task(e.target, `Travelling to ${dest}`, { type: "navigate", destination: dest, x: $("#nav-x").value, y: $("#nav-y").value }); };
+$("#run-reading").onclick = e => {
+  const dest = $("#reading-map").value.trim() || $("#reading-spot").value;
+  if (!dest) return toast("Choose a town or library, or enter a map path", true);
+  const s = (slow.reading_spots || []).find(x => x.id === dest);
+  task(e.target, `Reading trip to ${s ? s.name : dest}`, { type: "reading_trip", destination: dest, return_after: $("#reading-return").checked });
+};
+// The last reading trip's summary (the engine's last task), as text.
+let lastReadingSig = "";
+function renderReadingLast() {
+  const last = live.last_task;
+  const summary = last && String(last.name || "").startsWith("reading-trip:") && last.summary;
+  const sig = summary ? `${last.ended_at}` : "";
+  if (!summary || sig === lastReadingSig) return;
+  lastReadingSig = sig;
+  const row = document.createElement("div");
+  row.className = "quest";
+  const name = document.createElement("strong");
+  name.textContent = `${summary.place} · ${last.status}`;
+  const note = document.createElement("small");
+  note.textContent = summary.text || "";
+  row.append(name, note);
+  if (last.error) { const why = document.createElement("small"); why.textContent = last.error; row.append(why); }
+  $("#reading-last").replaceChildren(row);
+}
 $("#bank").onclick = e => task(e.target, "Depositing money", { type: "bank", banker: $("#banker").value, amount: $("#bank-amount").value });
 $("#sell-junk").onclick = e => task(e.target, "Selling junk", { type: "sell_junk", merchant: "shop-floor", patterns: $("#junk-patterns").value.split("\n").map(x => x.trim()).filter(Boolean) });
 
@@ -2357,7 +2384,7 @@ async function pollLive() {
     if (!r.ok) throw Error(`${r.status} ${r.statusText}`);
     live = await r.json();
     if (Number.isInteger(live.map_revision)) pulseRevision = live.map_revision;
-    renderHeader(); renderAlerts(); renderVitals(); renderTask(); renderCharacter(); drawMap(); renderGround(); renderInventory(); renderChat(); renderSlowLists(); renderMindNow();
+    renderHeader(); renderAlerts(); renderVitals(); renderTask(); renderCharacter(); drawMap(); renderGround(); renderInventory(); renderChat(); renderSlowLists(); renderReadingLast(); renderMindNow();
   } catch (e) {
     $("#connection").textContent = `Dashboard offline (${e.message})`;
     $("#connection-dot").classList.remove("on");

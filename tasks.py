@@ -15796,10 +15796,35 @@ class TaskEngine:
             "started_at": task.started_at,
             "ended_at": time.time(),
         }
+        # A task that tells what it did (a reading trip: reading.py).
+        end_summary = getattr(task, "end_summary", None)
+        if callable(end_summary):
+            try:
+                self.last_task["summary"] = end_summary()
+            except Exception:
+                log.exception("task %s: its summary failed", task.name)
         recorder = getattr(self.client, "record_action", None)
         if recorder is not None:
             recorder("task-end", f"{task.name} {task.status.value}"
                      + (f": {task.error}" if task.error else ""))
+
+    async def _follow_up(self, task: BotTask) -> None:
+        """Start what an ended task hands on to (``follow_up``, an async
+        callable: a reading trip's return to the owner's task before it,
+        reading.py), once, and only while nothing else holds her: no new
+        task, no owner Stop, no operator assist."""
+        follow = getattr(task, "follow_up", None)
+        if follow is None:
+            return
+        task.follow_up = None
+        if self.task is not None or self.owner_stop_hold or self.operator_hold:
+            return
+        try:
+            await follow()
+        except ConnectionError:
+            raise
+        except Exception:
+            log.exception("task %s: its follow-up failed", task.name)
 
     async def _tick_task(self, task: BotTask) -> None:
         """Tick ``task`` once and end it once it completes or fails.
@@ -15849,6 +15874,7 @@ class TaskEngine:
             return
         if task.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
             self._end_task(task)
+            await self._follow_up(task)
 
     async def _step(self) -> None:
         if self.operator_hold:

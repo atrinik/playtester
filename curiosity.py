@@ -285,9 +285,14 @@ class CuriosityTask(BotTask):
     """One short outing (module docstring)."""
 
     def __init__(self, graph: Any, target: Target, *, clock=time.monotonic,
-                 safety: Any = None):
+                 safety: Any = None, limit_seconds: float = OUTING_LIMIT_SECONDS,
+                 outing: bool = True):
         super().__init__(f"curiosity:{target.kind}:{target.name}")
         self.safety = safety
+        self.limit_seconds = limit_seconds
+        # False: one stop of an owner's reading trip (reading.py), which
+        # neither spaces nor counts her own outings.
+        self.outing = outing
         self.graph = graph
         self.target = target
         self.clock = clock
@@ -319,10 +324,12 @@ class CuriosityTask(BotTask):
     async def start(self, client: Any) -> None:
         await super().start(client)
         self.started = self.clock()
-        cur = self._cur = state(client)
+        cur = state(client)
         cur.tried.add(self.target.key)
-        cur.last_outing = self.started
-        cur.counts["started"] += 1
+        if self.outing:
+            self._cur = cur
+            cur.last_outing = self.started
+            cur.counts["started"] += 1
         log.info("curiosity: %s %s on %s", self.target.kind, self.target.name,
                  client.state.map.path)
         recorder = getattr(client, "record_action", None)
@@ -332,9 +339,9 @@ class CuriosityTask(BotTask):
     async def tick(self, client: Any) -> None:
         if self.status == TaskStatus.READY:
             await self.start(client)
-        if self.clock() - self.started > OUTING_LIMIT_SECONDS:
+        if self.clock() - self.started > self.limit_seconds:
             await self._close(client)
-            self.fail(f"curiosity outing ran over {OUTING_LIMIT_SECONDS:.0f} s")
+            self.fail(f"curiosity outing ran over {self.limit_seconds:.0f} s")
             return
         if (self.stage != "approach" and self.target.kind != "painting" and
                 _attacked(client, self.acting_since)):

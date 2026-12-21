@@ -144,11 +144,12 @@ Selling is `raw-flagged` like dropping: a sold item is gone.
 | `get_farming` | read | analyzer ranking, farmed spot, measured yield, farm spots, build panel |
 | `search_knowledge` | read | lore books and NPC dialogue she has seen, by meaning (`/api/search`, scope `knowledge`; needs `--embed-url`) |
 | `find_similar_situations` | read | her past fights, deaths and route failures most like a query or her current situation; it informs and never decides (`/api/search`, scope `situations`; needs `--embed-url`) |
-| `get_routes` | read | navigation spots, route blocks, learned routes, shadow router, voyages, key hunts |
+| `get_routes` | read | navigation spots, reading spots, route blocks, learned routes, shadow router, voyages, key hunts |
 | `task_stop` | task | `/api/task` `stop` |
 | `task_autoplay` | task | `/api/task` `autoplay` |
 | `task_quest` | task | `/api/task` `quest` |
 | `task_navigate` | task | `/api/task` `navigate` |
+| `task_reading_trip` | task | `/api/task` `reading_trip` |
 | `task_farm` | task | `/api/task` `farm` |
 | `task_farm_circuit` | task | `/api/task` `farm_circuit` |
 | `task_sell_junk` | raw-flagged | `/api/task` `sell_junk` |

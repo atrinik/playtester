@@ -165,6 +165,8 @@ def store(client: Any, entry: Entry) -> int | None:
     except Exception:
         log.exception("knowledge not kept")
         return None
+    if new:
+        _count_new(client, entry.kind)
     learned = getattr(client, "knowledge_learned", None)
     if new and callable(learned):
         try:
@@ -172,6 +174,25 @@ def store(client: Any, entry: Entry) -> int | None:
         except Exception:
             log.exception("knowledge listener failed")
     return row_id if new else None
+
+
+def _count_new(client: Any, kind: str) -> None:
+    """Count a new row by kind on the client (``added``): a reading trip
+    (reading.py) tells what it learned from the counts before and after."""
+    counts = getattr(client, "knowledge_added", None)
+    if not isinstance(counts, dict):
+        counts = {}
+        try:
+            client.knowledge_added = counts
+        except AttributeError:
+            return
+    counts[kind] = counts.get(kind, 0) + 1
+
+
+def added(client: Any) -> dict[str, int]:
+    """New knowledge rows by kind since this process started."""
+    counts = getattr(client, "knowledge_added", None)
+    return dict(counts) if isinstance(counts, dict) else {}
 
 
 def _where(client: Any) -> dict[str, Any]:
