@@ -83,7 +83,10 @@ Every read result is screened, marked and capped before it leaves
 - **Hypotheses.** `get_knowledge` lists the offline interpreter's facts
   (parser `llm/...`) apart, under `hypotheses`, each with `label`
   "hypothesis", its parser, confidence and status, and a note that it is
-  an unconfirmed guess (owner decision, 2026-12-18; AGENTS.md).
+  an unconfirmed guess (owner decision, 2026-12-18; AGENTS.md). Its
+  `world` list holds what she heard, read and looked at (excerpts, by
+  `world_kind`), and `leads` the local model's leads from it, each
+  labelled as a model reading, not a fact (LEARNING_AND_FEEDBACK.md 4.17).
 - **Size.** A result over `MAX_RESULT_CHARS` (64,000 characters, about 20k
   tokens) is cut, the longest lists first (the newest entries of the
   oldest-first `actions`, `decisions` and `messages`, the first of any
@@ -135,7 +138,7 @@ Selling is `raw-flagged` like dropping: a sold item is gone.
 | `get_inventory` | read | carried items and the items underfoot, with tags |
 | `get_equipment` | read | the Equipment panel |
 | `get_quests` | read | formal quests, the journal, unlocks |
-| `get_knowledge` | read | observations, facts, and the interpreter's hypotheses, labelled |
+| `get_knowledge` | read | observations, facts, the interpreter's hypotheses (labelled), world knowledge and leads |
 | `get_metrics` | read | the Prometheus exposition (optionally by name prefix), optionally the day's trends |
 | `get_recent_activity` | read | newest actions, decisions, system and game messages, post-mortems |
 | `get_farming` | read | analyzer ranking, farmed spot, measured yield, farm spots, build panel |

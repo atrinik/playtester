@@ -105,6 +105,13 @@ def parser() -> argparse.ArgumentParser:
              "(default: off; the owner turns it on after a supervised voyage)",
     )
     p.add_argument(
+        "--no-curiosity", dest="curiosity", action="store_false",
+        default=os.getenv("ATRINIK_BOT_CURIOSITY", "1").strip().casefold()
+        not in ("0", "false", "no", "off"),
+        help="no curious outings (NPC talks, signs, paintings) and no errands "
+             "from leads (default: on)",
+    )
+    p.add_argument(
         "--learned-route-costs", action="store_true",
         default=os.getenv("ATRINIK_BOT_LEARNED_ROUTE_COSTS", "").strip().casefold()
         in ("1", "true", "yes", "on"),
@@ -858,6 +865,32 @@ def start_interpreter(client: Any, args: argparse.Namespace) -> None:
     logging.getLogger(__name__).info("interpreter on: %s", client.interpreter.tag)
 
 
+def start_leads(client: Any, args: argparse.Namespace) -> None:
+    """Start the lead reader (leads.py) with the interpreter's endpoint,
+    model and key, and the chat's for the daily digest; off without the
+    interpreter. A bad key file leaves it off with an error."""
+    from . import leads, local_model
+
+    url = str(getattr(args, "interpreter_url", "") or "")
+    if not url.strip() or not getattr(getattr(client, "interpreter", None), "active", False):
+        return
+    from . import interpreter, sera_chat
+    try:
+        client.leads = leads.build(
+            url, model=str(getattr(args, "interpreter_model", "") or interpreter.DEFAULT_MODEL),
+            key_file=getattr(args, "interpreter_key_file", None),
+            store=client._memory_store,
+            character=lambda: getattr(client, "_memory_character", "") or "",
+            digest_url=str(getattr(args, "chat_url", "") or ""),
+            digest_model=str(getattr(args, "chat_model", "") or sera_chat.DEFAULT_MODEL),
+            digest_key_file=getattr(args, "chat_key_file", None))
+    except (local_model.ConfigError, ValueError) as error:
+        logging.getLogger(__name__).error("leads off: %s", error)
+        return
+    client.leads.start()
+    logging.getLogger(__name__).info("leads on: %r", client.leads)
+
+
 def choices_endpoint(args: argparse.Namespace) -> tuple[str, Path | None]:
     """The choices endpoint and key file: its own, else with
     --choices-enabled the interpreter's; ("", None) when off."""
@@ -984,6 +1017,7 @@ async def main_async(args: argparse.Namespace) -> None:
         runtime_content_path=args.runtime_content,
         persist_tile_facts=args.persist_tile_facts,
         dialogue_edges=args.dialogue_edges,
+        curiosity=args.curiosity,
         learned_route_costs=args.learned_route_costs,
         route_variety_tolerance=args.route_variety_tolerance,
         operator_character=args.operator_character.strip(),
@@ -1097,6 +1131,7 @@ async def main_async(args: argparse.Namespace) -> None:
                 logging.getLogger(__name__).error(
                     "operator assist unavailable: %s", error)
         start_interpreter(client, args)
+        start_leads(client, args)
         start_choices(client, args, engine)
         start_embeddings(client, args, asyncio.get_running_loop())
         from .controls import controls_socket_path
@@ -1159,6 +1194,8 @@ async def main_async(args: argparse.Namespace) -> None:
         watching.cancel()
         if hasattr(getattr(client, "interpreter", None), "stop"):
             client.interpreter.stop()
+        if hasattr(getattr(client, "leads", None), "stop"):
+            client.leads.stop()
         if hasattr(getattr(client, "choices", None), "stop"):
             client.choices.stop()
         if hasattr(getattr(client, "embeddings", None), "stop"):

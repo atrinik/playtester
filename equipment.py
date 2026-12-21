@@ -1224,9 +1224,15 @@ class GearExaminer:
     """
 
     ANSWER_TIMEOUT = 5.0
+    # How long an examine given up is still read for its late answer.
+    LATE_WINDOW = 60.0
+    # How long before an examine a clear dropped is asked again.
+    CLEARED_RETRY = 30.0
     SPACING = 2.0
     RETRY_AFTER = 300.0
     MAX_ATTEMPTS = 3
+    # This many examines dropped by a clear count as one attempt.
+    MAX_CLEARED = 6
     # How often the shadow comparison is recomputed and logged at most.
     SHADOW_INTERVAL = 30.0
     SHADOW_LOG_SIZE = 50
@@ -1234,6 +1240,11 @@ class GearExaminer:
     def __init__(self, clock: Callable[[], float] = time.monotonic):
         self.clock = clock
         self.pending: tuple[int, str, int, float] | None = None
+        # The client's clear count when the pending examine was sent.
+        self.pending_clears = 0
+        # Examines given up, still read for a late answer (read_late):
+        # tag -> (shown name, message position, sent at, read until).
+        self.late: dict[int, tuple[str, int, float, float]] = {}
         self.last_sent = float("-inf")
         self.shadow_at = float("-inf")
         self.shadow_signature: tuple = ()
@@ -1265,11 +1276,12 @@ class GearExaminer:
         caller checks its own recall wand examine."""
         return any(item.extra.get("crystal_examine") for item in client.state.inventory)
 
-    def read_answer(self, client: Any) -> bool:
-        """Settle the pending examine: True once answered or given up."""
-        if self.pending is None:
-            return True
-        tag, name, start, sent_at = self.pending
+    def _find_answer(self, client: Any, tag: int, name: str, start: int,
+                     sent_at: float, *, late: bool = False) -> bool | None:
+        """Read the answer to an examine of ``tag`` sent at message
+        position ``start``: True once read and recorded, None while a
+        container's weight lines may still come, False when no line
+        answers it yet."""
         item = client.state.items.get(tag)
         prefix = f"That is {name}"
         # Only lines after this examine was sent; only server game lines,
@@ -1284,7 +1296,8 @@ class GearExaminer:
             if item is not None and item.item_type == c.TYPE_CONTAINER:
                 # An identified container's weight lines follow its name
                 # line and end with "It contains ..." (types/player.c);
-                # until that line is in, wait for it, up to ANSWER_TIMEOUT.
+                # until that line is in, wait for it, up to ANSWER_TIMEOUT
+                # after the name line came.
                 from .storage import read_bag_examine
                 lines = []
                 for line in entries[index + 1:]:
@@ -1293,8 +1306,8 @@ class GearExaminer:
                         if lines[-1].startswith("It contains "):
                             break
                 ended = any(line.startswith("It contains ") for line in lines)
-                if not ended and self.clock() - sent_at <= self.ANSWER_TIMEOUT:
-                    return False
+                if not ended and (late or self.clock() - sent_at <= self.ANSWER_TIMEOUT):
+                    return None
                 for line in lines:
                     read_bag_examine(item, line)
             text = re.sub(r"^That is an? ", "That is ", text)
@@ -1307,21 +1320,79 @@ class GearExaminer:
                     "base": base_to_json(parse_description(shown) or BaseStats()),
                     "at": time.time()}
                 item.extra.pop("gear_examine_attempts", None)
+                item.extra.pop("gear_examine_retry_at", None)
+                item.extra.pop("gear_examine_cleared", None)
+                if late:
+                    log.info("gear examine of %s answered late", name)
                 self._ask_conclusion(client, item, text)
+            return True
+        return False
+
+    def read_late(self, client: Any) -> None:
+        """Take a late answer to an examine already given up.
+
+        The server runs her buffered commands one at a time, each only once
+        her speed allows (socket/server.c), so at a slow speed behind a
+        loot or a walk an examine's answer can come well after
+        ``ANSWER_TIMEOUT``. Each examine given up is still read for
+        ``LATE_WINDOW`` seconds; an answer then counts as if on time."""
+        if not self.late:
+            return
+        now = self.clock()
+        for tag, (name, start, sent_at, until) in list(self.late.items()):
+            if self.pending is not None and self.pending[0] == tag:
+                continue
+            found = self._find_answer(client, tag, name, start, sent_at, late=True)
+            # A container whose "It contains" line never came keeps
+            # returning None: it, too, is dropped once its window ends.
+            if found or now > until:
+                del self.late[tag]
+
+    def read_answer(self, client: Any) -> bool:
+        """Settle the pending examine: True once answered or given up."""
+        if self.pending is None:
+            return True
+        tag, name, start, sent_at = self.pending
+        found = self._find_answer(client, tag, name, start, sent_at)
+        if found:
+            self.late.pop(tag, None)
             self.pending = None
             return True
         if self.clock() - sent_at <= self.ANSWER_TIMEOUT:
             return False
+        item = client.state.items.get(tag)
+        cleared = int(getattr(client, "clears_sent", 0) or 0) > self.pending_clears
+        content = getattr(client, "authored_content", None)
+        # A name that is not authored, even without its title, is most
+        # likely her own rename, which examine never shows: one try, clear
+        # or not.
+        renamed = item is not None and content is not None and looks_renamed(content, name)
+        if cleared and item is not None and not renamed:
+            # A clear sent since emptied the server's command buffer
+            # (S_CLEAR) with this examine still in it (had it run, its
+            # answer would be in): not the item's fault, so no attempt is
+            # counted until MAX_CLEARED such drops, which count as one (an
+            # answer that never matches must not be asked for forever).
+            # Asked again after CLEARED_RETRY, not at once: in a fight
+            # clears come every few seconds.
+            drops = int(item.extra.get("gear_examine_cleared", 0) or 0) + 1
+            if drops < self.MAX_CLEARED:
+                item.extra["gear_examine_cleared"] = drops
+                item.extra["gear_examine_retry_at"] = self.clock() + self.CLEARED_RETRY
+                log.debug("gear examine of %s dropped by a clear; asking again later",
+                          name)
+                self.pending = None
+                return True
+            item.extra.pop("gear_examine_cleared", None)
+        # Most likely still queued behind slower commands: read for
+        # LATE_WINDOW seconds more (read_late).
+        self.late[tag] = (name, start, sent_at, self.clock() + self.LATE_WINDOW)
         if item is not None:
-            # A name that is not authored, even without its title, is most
-            # likely her own rename, which examine never shows: one try.
-            content = getattr(client, "authored_content", None)
-            renamed = content is not None and looks_renamed(content, name)
             item.extra["gear_examine_attempts"] = (
                 self.MAX_ATTEMPTS if renamed else
                 int(item.extra.get("gear_examine_attempts", 0) or 0) + 1)
             item.extra["gear_examine_retry_at"] = self.clock() + self.RETRY_AFTER
-        log.info("gear examine of %s got no answer", name)
+            log.info("gear examine of %s got no answer", name)
         self.pending = None
         return True
 
@@ -1347,6 +1418,7 @@ class GearExaminer:
         source of hers works, as the equip loop weighs speed."""
         self.policy, self.old_score, self.recall = policy, old_score, recall
         settling = self.pending is not None
+        self.read_late(client)
         if not self.read_answer(client):
             return True
         if settling:
@@ -1372,7 +1444,7 @@ class GearExaminer:
             client.state.inventory,
             # What she wears first: the panel compares against it.
             key=lambda item: not item.flags & c.ITEM_APPLIED)
-            if self.wanted(item, policy) and
+            if self.wanted(item, policy) and item.tag not in self.late and
             now >= float(item.extra.get("gear_examine_retry_at", 0.0) or 0.0)]
         if not candidates:
             return False
@@ -1381,6 +1453,7 @@ class GearExaminer:
             # Which one is still being asked (EXAMINE_CHOICE_WAIT).
             return False
         self.pending = (item.tag, item.name, client.state.message_count, now)
+        self.pending_clears = int(getattr(client, "clears_sent", 0) or 0)
         self.last_sent = now
         await examine(item.tag)
         return True

@@ -750,6 +750,9 @@ class WorldGraph:
         # Kept out of node.edges: only a plan with a DialogueOffer (the
         # owner's dialogue_edges flag) uses them.
         self.voyages: list[dialogue_edges.Voyage] = []
+        # Every NPC with an interface (map, x, y, name, resource): where her
+        # curiosity finds someone to talk to (curiosity.py).
+        self.dialogue_npcs: list[tuple[str, int, int, str, str]] = []
         self.gated_exits: dict[tuple[str, int, int], Requirement] = {}
 
     # The derived caches the planners fill as they search; a planner view
@@ -1401,6 +1404,7 @@ class WorldGraph:
                 carrier for carrier in carriers
                 if carrier.key_name.casefold() in
                 self.access_item_names.get(lock_id, ())])}
+        self.dialogue_npcs = list(dict.fromkeys(npc_interfaces))
         dialogue_edges.compile_graph(
             self, npc_interfaces, quest_gates,
             lambda source, destination, x, y, dx, dy, npc: MapEdge(

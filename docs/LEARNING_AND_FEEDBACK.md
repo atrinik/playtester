@@ -1971,6 +1971,86 @@ open. Too high a one makes the dedupe do nothing. Situation texts are templated,
 their similarity. NPC dialogue is captured only from the dialogs she
 opens while embeddings are on.
 
+### 4.17 World knowledge, leads and curiosity
+
+Owner request, 2026-12-20: she should learn the world from what NPCs say,
+from books, signs, paintings and item descriptions, with the local models
+helping her understand it and make more varied choices. Owner decisions in
+the question UI the same day: capture all four kinds; "Moderate" model
+time (about one medium call a minute for new text, plus a daily large
+digest); "Short errands" (when idle, safe and within her level; her rules
+overrule); "Short detours" (up to about 15 squares off her way).
+
+**What she measured before.** In two days of her journal: hundreds of
+lore books read but only a handful kept as observations; NPC recall held
+a few NPCs' dialogue; no signs; paintings never looked at; and about 190
+gear examinations "got no answer". That last one was a bug: the server
+runs buffered commands only while her speed allows, and a cleared command
+buffer drops a queued examine. `equipment.GearExaminer` now counts no
+attempt when she cleared the buffer after sending, and keeps listening
+for a late answer (`LATE_WINDOW`) instead of re-examining at once.
+
+**The store (`knowledge.py`, memory table `knowledge`).** One row per
+source and text: NPC dialogue (`npc:{map}:{name}`), books (authored ones,
+and the generated bestiary-style books; signed and player-written books
+are dropped), signs and magic mouths (from the attributed observation),
+paintings (`C_PAINTING`, only once deciphered) and item stories from her
+examinations. Each row keeps the map and square, first and last seen, a
+seen count and a hash of the text, so the same text again only raises
+the count. Text is cleaned as her recorder does (her name becomes
+`{activator.name}`, text naming another player is dropped) and screened
+with her private terms (`<player>`). Each kind is capped (`CAPS`; the
+oldest by last seen go first). The store is private: the feedback filer
+and its producers never read it (a test checks), and it reaches only her
+dashboard, `/api/knowledge` (`world`, `world_counts`, `leads`), the
+embeddings' lore recall and Sera's chat and MCP `get_knowledge`.
+
+**Leads (`leads.py`, memory table `knowledge_leads`).** A `sera-leads`
+thread reads each new knowledge row once with the interpreter's endpoint,
+model (`medium`) and key, at most one call a minute, and asks for up to
+five leads: a place, a quest, an item, or an NPC's need, each with a
+subject quoted from the text. A lead whose subject is not in the text, or
+of another kind, is dropped. The request carries a strict JSON schema
+and no thinking field (the gateway's rule), at most 6,000 input
+characters and 3,072 output tokens, within the medium group's 16k
+context. Once a day the chat endpoint and model (`large`, 8k context)
+write a short digest of the newest knowledge and open leads, kept as
+knowledge kind `digest`. Errors back off (15 s doubling to 10 minutes); a
+text refused three times is marked read. The thread never touches the
+tick loop, so no model call blocks movement or combat. Without
+`--interpreter-url` there are no leads; without `--chat-url` no digest.
+It uses the existing keys, so it needs no new gateway key.
+
+**Curiosity (`curiosity.py`).** At the safe point between pulls where
+owner hints may run, and between tasks, at most one short outing every
+ten minutes (`--no-curiosity`, `ATRINIK_BOT_CURIOSITY=0`, turns it off):
+
+- look at a painting she carries;
+- walk to an NPC on her map within 15 squares whom she has not talked to
+  for a week, say hello and follow at most four topic links, then close
+  the dialog. Only an NPC whose authored interface answers hello with a
+  plain page qualifies (in the current content, 54 of the 130 NPCs with
+  interfaces), and only plain pages are followed: a page with any action,
+  code, check or inheritance is never asked for, so a curious talk cannot
+  start a quest, take an item or move her;
+- walk next to an authored sign within 15 squares that she has not read,
+  and bump it.
+
+An outing gives up after 90 seconds and never retries a target in the
+same process.
+
+**Errands.** A lead of kind place, quest or NPC need whose subject names
+exactly one map of her world graph, or one NPC with an interface, may
+become one walk there, at most one an hour, under the owner hints' trip
+rules and only to a map whose difficulty is at most her level. Each lead
+is tried once (status `errand`, then `visited` or `failed`; `unresolved`
+when it names nothing she can walk to). Any of her safety rules ends the
+walk as it ends any other.
+
+**Choices budget.** Medium answers often spent the whole 1,600-token
+budget on reasoning (about 1,240 "no answer" lines in two days), so
+`choices.MAX_TOKENS` is 3,072.
+
 ## 5. Concrete examples from the content
 
 All from the content maps (see "How the evidence was gathered").

@@ -1,0 +1,825 @@
+"""Her knowledge of the world: the gear examine that waits behind slow
+commands, and (knowledge.py) what she learns from what she reads, hears and
+looks at.
+
+test_bot imports these cases, so the parallel runner (which loads only
+test_bot) runs them too.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import unittest
+from unittest import mock
+from pathlib import Path
+
+from . import constants as c
+from .model import GameState, Item
+from .tasks import TaskStatus
+
+
+class _ExamineClient:
+    """Her inventory, the examines she sends and her clear count."""
+
+    def __init__(self):
+        self.state = GameState(player_tag=1)
+        self.state.stats["level"] = 60
+        self.faces = {}
+        self.recorded = []
+        self.sent = []
+        self.clears_sent = 0
+        for tag, name, item_type, worn in (
+                (11, "meteoric steel chausses +2", c.TYPE_PANTS, True),
+                (12, "steel scimitar +4", c.TYPE_WEAPON, True)):
+            self.state.place_item(Item(tag, item_type=item_type, name=name, quality=80,
+                                       condition=100,
+                                       flags=c.ITEM_APPLIED if worn else 0), 1)
+
+    async def examine(self, tag):
+        self.sent.append(tag)
+
+    def record_action(self, kind, detail):
+        self.recorded.append((kind, detail))
+
+    def say(self, text):
+        self.state.add_message(c.CHAT_TYPE_GAME, "ffffff", text)
+
+
+class SlowExamineTests(unittest.TestCase):
+    """At her 0.10 speed floor the server runs one buffered command every
+    1.25 s (socket/server.c), so an examine sent behind a loot answers late;
+    a clear drops it (live: 193 "got no answer" in two days)."""
+
+    def setUp(self):
+        from .equipment import GearExaminer
+        from .tasks import InventoryPolicy, carried_gear_score
+        self.client = _ExamineClient()
+        self.now = [100.0]
+        self.examiner = GearExaminer(clock=lambda: self.now[0])
+        self.policy = InventoryPolicy()
+        self.score = carried_gear_score(self.client, self.policy)
+
+    def tick(self):
+        return asyncio.run(self.examiner.tick(self.client, self.policy, self.score))
+
+    def test_a_late_answer_is_still_read(self):
+        from .equipment import GearExaminer, item_effective_stats
+        self.assertTrue(self.tick())
+        first = self.client.sent[0]
+        item = self.client.state.items[first]
+        self.now[0] += GearExaminer.ANSWER_TIMEOUT + 1
+        self.assertTrue(self.examiner.read_answer(self.client))
+        self.assertEqual(item.extra["gear_examine_attempts"], 1)
+        self.assertIn(first, self.examiner.late)
+        # The next item is asked meanwhile, never the late one again.
+        self.now[0] += GearExaminer.SPACING
+        self.assertTrue(self.tick())
+        self.assertNotEqual(self.client.sent[-1], first)
+        second = self.client.sent[-1]
+        # The first answer comes 11 s after it was sent: it is read.
+        self.now[0] += 3
+        self.client.say(f"That is {item.name} (worn) (ac+5) (Protections: slash +10%)")
+        self.tick()
+        self.assertIn("gear_examine", item.extra)
+        self.assertNotIn("gear_examine_attempts", item.extra)
+        self.assertEqual(item_effective_stats(self.client, item).source, "examine")
+        self.assertNotIn(first, self.examiner.late)
+        # The pending examine of the second item still waits for its own.
+        self.assertEqual(self.examiner.pending[0], second)
+
+    def test_a_late_answer_is_no_longer_read_after_the_window(self):
+        from .equipment import GearExaminer
+        self.tick()
+        first = self.client.sent[0]
+        self.now[0] += GearExaminer.ANSWER_TIMEOUT + 1
+        self.examiner.read_answer(self.client)
+        self.now[0] += GearExaminer.LATE_WINDOW + 1
+        self.examiner.read_late(self.client)
+        self.assertNotIn(first, self.examiner.late)
+
+    def test_an_examine_a_clear_dropped_costs_no_attempt(self):
+        from .equipment import GearExaminer
+        self.tick()
+        first = self.client.sent[0]
+        item = self.client.state.items[first]
+        # A walk preempted by a loot: S_CLEAR empties her command buffer.
+        self.client.clears_sent += 1
+        self.now[0] += GearExaminer.ANSWER_TIMEOUT + 1
+        self.examiner.read_answer(self.client)
+        self.assertNotIn("gear_examine_attempts", item.extra)
+        self.assertNotIn(first, self.examiner.late)
+        # Asked again, but not at once: clears come often in a fight.
+        self.assertEqual(item.extra["gear_examine_retry_at"],
+                         self.now[0] + GearExaminer.CLEARED_RETRY)
+        self.assertTrue(GearExaminer.wanted(item, self.policy))
+
+    def test_clear_drops_in_a_row_count_as_one_attempt(self):
+        from .equipment import GearExaminer
+        self.tick()
+        first = self.client.sent[0]
+        item = self.client.state.items[first]
+        for drop in range(GearExaminer.MAX_CLEARED):
+            self.examiner.pending = (first, item.name, len(self.client.state.messages),
+                                     self.now[0])
+            self.examiner.pending_clears = self.client.clears_sent
+            self.client.clears_sent += 1
+            self.now[0] += GearExaminer.ANSWER_TIMEOUT + 1
+            self.examiner.read_answer(self.client)
+        self.assertEqual(item.extra["gear_examine_attempts"], 1)
+        self.assertNotIn("gear_examine_cleared", item.extra)
+
+    def test_a_late_entry_that_never_settles_is_dropped(self):
+        from .equipment import GearExaminer
+        self.tick()
+        first = self.client.sent[0]
+        self.now[0] += GearExaminer.ANSWER_TIMEOUT + 1
+        self.examiner.read_answer(self.client)
+        # A container whose "It contains" line never comes: no verdict.
+        self.examiner._find_answer = lambda *args, **kwargs: None
+        self.examiner.read_late(self.client)
+        self.assertIn(first, self.examiner.late)
+        self.now[0] += GearExaminer.LATE_WINDOW + 1
+        self.examiner.read_late(self.client)
+        self.assertNotIn(first, self.examiner.late)
+
+    def test_the_client_counts_its_clears(self):
+        from .client import AtrinikClient, ClientConfig
+
+        class Writer:
+            def __init__(self):
+                self.data = []
+
+            def write(self, data):
+                self.data.append(data)
+
+            async def drain(self):
+                return None
+
+        client = AtrinikClient(ClientConfig())
+        client.writer = Writer()
+        asyncio.run(client.clear_actions())
+        self.assertEqual(client.clears_sent, 1)
+
+
+class _KnowledgeClient:
+    """Her state, her memory and her private terms."""
+
+    def __init__(self, directory: str, terms=("secret-account",)):
+        from .memory import BotMemory
+        from .observations import AuthoredContent
+        self.state = GameState(player_tag=1)
+        self.state.player_name = "Sera"
+        self.state.map.path = "/town/square"
+        self.state.map.world_x, self.state.map.world_y = 4, 5
+        self._memory_character = "Sera"
+        self.memory = BotMemory(Path(directory) / "memory.sqlite3", server="s", account="a")
+        self.terms = list(terms)
+        self.observations = None
+        self.authored_content = AuthoredContent()
+        self.learned = []
+
+    def _memory_store(self):
+        return self.memory
+
+    def feedback_private_terms(self):
+        return self.terms
+
+    def knowledge_learned(self, entry, row_id):
+        self.learned.append((entry.kind, row_id))
+
+
+class KnowledgeCaptureTests(unittest.TestCase):
+    """What she reads, hears and looks at is kept privately (knowledge.py)."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.client = _KnowledgeClient(directory.name)
+
+    def rows(self, kind=""):
+        return self.client.memory.knowledge("Sera", kinds=(kind,) if kind else ())
+
+    def test_dialogue_is_kept_once_with_place_and_count(self):
+        from . import knowledge
+        text = "[b]Welcome[/b], Sera! The old mill to the north hides a [a=:x]cellar[/a]."
+        self.assertIsNotNone(knowledge.capture_dialogue(self.client, "Miller Tom", text))
+        self.assertIsNone(knowledge.capture_dialogue(self.client, "Miller Tom", text))
+        (row,) = self.rows("npc")
+        self.assertEqual((row["name"], row["map"], row["x"], row["y"], row["seen"]),
+                         ("Miller Tom", "/town/square", 4, 5, 2))
+        self.assertEqual(row["text"], "Welcome, {activator.name}! The old mill to the "
+                                      "north hides a cellar.")
+        self.assertEqual(self.client.learned, [("npc", row["id"])])
+
+    def test_a_private_term_is_never_kept(self):
+        from . import knowledge
+        from .controls import PLACEHOLDER
+        knowledge.capture_dialogue(
+            self.client, "Banker", "Account secret-account holds 200 gold coins.")
+        (row,) = self.rows("npc")
+        self.assertNotIn("secret-account", row["text"])
+        self.assertIn(PLACEHOLDER, row["text"])
+
+    def test_another_players_name_keeps_nothing(self):
+        from . import knowledge
+        from .observations import ObservationRecorder
+        recorder = ObservationRecorder(lambda: self.client.authored_content)
+        recorder.player_names["kitty"] = 0.0
+        self.client.observations = recorder
+        self.assertIsNone(knowledge.capture_dialogue(
+            self.client, "Herald", "Kitty was the last to slay the dragon here."))
+        self.assertIsNotNone(knowledge.capture_dialogue(
+            self.client, "Herald", "Nobody has slain the dragon of the hills yet."))
+
+    def test_books_kept_by_origin(self):
+        from . import knowledge
+        from .observations import text_hash
+        authored = "The river spirit guards the ford by night and sleeps by day."
+        self.client.authored_content.texts.add(text_hash(authored))
+        self.client.authored_content.book_titles[text_hash(authored)] = {"River Lore"}
+        knowledge.capture_book(self.client, b"[book]Retitled[/book]" + authored.encode() + b"\0")
+        bestiary = ("[title]Bestiary[/title]\nHerein are detailed creatures found in the "
+                    "world around.\n\n[title]ogre[/title]\nA big brute.")
+        knowledge.capture_book(self.client, b"[book]paper tome[/book]" + bestiary.encode())
+        # A player's unsigned writing, and a signed book: never kept.
+        knowledge.capture_book(self.client, b"[book]note[/book]Meet me at the docks later.")
+        knowledge.capture_book(self.client, b"[book]River Lore[/book]" + authored.encode()
+                               + b"\0Kitty\0" + b"2026")
+        rows = {row["origin"]: row for row in self.rows("book")}
+        self.assertEqual(set(rows), {"authored", "generated"})
+        self.assertEqual(rows["authored"]["name"], "River Lore")
+        self.assertTrue(rows["generated"]["text"].startswith("Bestiary\nHerein are detailed"))
+
+    def test_a_painting_is_kept_once_identified(self):
+        from . import knowledge
+        knowledge.capture_painting(self.client, b"paintings/wolf.jpg\0painting\0[i][b]<You "
+                                   b"are unable to decipher the strange runes inscribed upon "
+                                   b"the frame of the painting...>[/b][/i]\0")
+        self.assertEqual(self.rows(), [])
+        knowledge.capture_painting(self.client, b"paintings/wolf.jpg\0painting of the Wolf\0"
+                                   b"The white wolf roams the far reaches of the cold North."
+                                   b"\n[font=pecita]A. Painter[/font]\0")
+        (row,) = self.rows("painting")
+        self.assertEqual((row["source_key"], row["name"]),
+                         ("painting:paintings/wolf.jpg", "painting of the Wolf"))
+        self.assertIn("cold North", row["text"])
+
+    def test_signs_and_item_stories_come_from_kept_observations(self):
+        from . import knowledge
+        knowledge.capture_observation(self.client, {
+            "source_kind": "sign", "source_key": "sign:/town/square:3,3",
+            "source_name": "sign", "text": "Beware: the bridge east is out.",
+            "map": "/town/square", "x": 3, "y": 3, "at": 1.0})
+        knowledge.capture_observation(self.client, {
+            "source_kind": "examine", "source_key": "examine:old sword",
+            "source_name": "old sword",
+            "text": "That is old sword\nThe object has a story:\nForged for the first "
+                    "king of the valley.", "map": "/town/square", "x": 4, "y": 5, "at": 2.0})
+        # An examine without a story teaches nothing new.
+        knowledge.capture_observation(self.client, {
+            "source_kind": "examine", "source_key": "examine:rope", "source_name": "rope",
+            "text": "That is rope\nIt weighs 1.0 kg.", "map": "", "at": 3.0})
+        self.assertEqual({row["kind"]: row["text"] for row in self.rows()},
+                         {"sign": "Beware: the bridge east is out.",
+                          "item": "Forged for the first king of the valley."})
+
+    def test_each_kind_is_kept_to_its_cap(self):
+        from . import knowledge
+        from unittest.mock import patch
+        with patch.dict(knowledge.CAPS, {knowledge.SIGN: 3}):
+            for number in range(60):
+                knowledge.store(self.client, knowledge.Entry(
+                    knowledge.SIGN, f"sign:{number}", "sign", "authored",
+                    f"Sign number {number} says hello.", at=float(number + 1)))
+            knowledge.store(self.client, knowledge.Entry(
+                knowledge.NPC, "npc:x", "Tom", "live", "Hello there traveller.", at=99.0))
+            # Pruned every 50 new rows: after the 50th, 3 signs; 10 more since.
+            self.assertLessEqual(len(self.rows("sign")), 13)
+            self.assertEqual(len(self.rows("npc")), 1)
+            newest = self.rows("sign")[0]["source_key"]
+            self.assertEqual(newest, "sign:59")
+
+    def test_world_knowledge_is_embedded_as_lore_but_not_twice(self):
+        from . import knowledge
+        from .embeddings import LORE, lore_docs
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.BOOK, "book:a", "River Lore", "authored", "An authored book text."))
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.BOOK, "book:b", "paper tome", "generated", "Bestiary of the hills."))
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.PAINTING, "painting:p", "painting", "live", "A waterfall at sunset."))
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.NPC, "npc:t", "Tom", "live", "Hello there traveller."))
+        docs = lore_docs(self.client.memory, "Sera")
+        self.assertEqual({doc.meta["source"] for doc in docs}, {"book", "painting"})
+        self.assertTrue(all(doc.kind == LORE for doc in docs))
+        self.assertEqual(len(docs), 2)
+
+    def test_the_client_keeps_paintings_books_and_dialogue(self):
+        from unittest.mock import patch
+        from .client import AtrinikClient, ClientConfig
+        client = AtrinikClient(ClientConfig())
+        client.state.phase = "playing"
+        calls = []
+        with patch("atrinik_bot.knowledge.capture_painting",
+                   lambda c_, raw: calls.append(("painting", raw))), \
+                patch("atrinik_bot.knowledge.capture_book",
+                      lambda c_, raw: calls.append(("book", raw))):
+            asyncio.run(client._dispatch(c.C_PAINTING, b"p.jpg\0painting\0Text here.\0"))
+            asyncio.run(client._dispatch(c.C_BOOK, b"[book]T[/book]Body"))
+        self.assertEqual([kind for kind, _ in calls], ["painting", "book"])
+
+    def test_nothing_that_drafts_or_files_feedback_reads_it(self):
+        # Dialogue and books hold quest solutions: the public feedback path
+        # must never read her world knowledge.
+        import pathlib
+        here = pathlib.Path(__file__).parent
+        for name in ("feedback.py", "feedback_filer.py", "feedback_producers.py",
+                     "lock_clarity.py"):
+            source = (here / name).read_text()
+            self.assertNotIn("knowledge_leads", source, name)
+            self.assertNotIn(".knowledge(", source, name)
+            self.assertNotIn("from . import knowledge", source, name)
+
+
+def _completion(content, finish="stop"):
+    import json
+    return json.dumps({"choices": [{"finish_reason": finish,
+                                    "message": {"role": "assistant",
+                                                "content": content}}]}).encode()
+
+
+class LeadReaderTests(unittest.TestCase):
+    """A local model reads each new text once, paced, off the loop (leads.py)."""
+
+    def setUp(self):
+        from . import knowledge, leads
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.client = _KnowledgeClient(directory.name)
+        self.now = [1_000_000.0]
+        self.sent = []
+        self.replies = []
+
+        def transport(url, headers, body, timeout):
+            import json
+            self.sent.append((url, json.loads(body)))
+            return self.replies.pop(0)
+
+        self.reader = leads.LeadReader(
+            "http://models.lab:11434/v1", model="medium", store=lambda: self.client.memory,
+            character=lambda: "Sera", transport=transport, clock=lambda: self.now[0])
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.NPC, "npc:mill", "Miller Tom", "live",
+            "The old mill to the north hides a cellar full of rats. Bring me "
+            "a rat tail and I will pay you.", at=self.now[0]))
+
+    def answer(self, data):
+        import json
+        self.replies.append((200, _completion(json.dumps(data))))
+
+    def test_a_text_is_read_once_into_a_summary_and_checked_leads(self):
+        self.answer({"summary": "The miller wants rat tails from his cellar.", "leads": [
+            {"kind": "quest", "subject": "rat tail", "detail": "the miller pays for one"},
+            {"kind": "place", "subject": "old mill", "detail": "north, rats in the cellar"},
+            # Not in the text, and not a kind: discarded.
+            {"kind": "place", "subject": "Dragon Peak", "detail": "invented"},
+            {"kind": "treasure", "subject": "cellar", "detail": ""}]})
+        self.assertEqual(self.reader.step(), self.reader.pace)
+        url, request = self.sent[0]
+        self.assertTrue(url.endswith("/v1/chat/completions"))
+        self.assertEqual(request["model"], "medium")
+        self.assertNotIn("think", request)
+        self.assertIn("Miller Tom", request["messages"][1]["content"])
+        leads = {(lead["kind"], lead["subject"]) for lead in self.client.memory.leads("Sera")}
+        self.assertEqual(leads, {("quest", "rat tail"), ("place", "old mill")})
+        (row,) = self.client.memory.knowledge("Sera")
+        self.assertEqual(row["summary"], "The miller wants rat tails from his cellar.")
+        self.assertEqual(self.reader.status()["discarded"], 2)
+        # Paced: nothing more is sent before PACE_SECONDS, and the row is
+        # never read again.
+        self.assertGreater(self.reader.step(), 0)
+        self.now[0] += self.reader.pace
+        self.reader.step()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_reasoning_only_answers_the_text_with_nothing(self):
+        self.replies.append((200, _completion("", finish="length")))
+        self.reader.step()
+        (row,) = self.client.memory.knowledge("Sera")
+        self.assertEqual(row["read_by"], self.reader.tag)
+        self.assertEqual(self.reader.status()["no_answer"], 1)
+
+    def test_an_endpoint_error_backs_off_and_keeps_the_text_unread(self):
+        from . import leads
+        self.replies.append((503, b"busy"))
+        self.assertEqual(self.reader.step(), self.reader.pace)
+        self.assertEqual(self.reader.backoff_until, self.now[0] + leads.BACKOFF_START)
+        (row,) = self.client.memory.knowledge("Sera")
+        self.assertEqual(row["read_by"], "")
+
+    def test_the_daily_digest_uses_the_large_model(self):
+        from . import knowledge, leads
+        from .local_model import endpoint_url
+        reader = self.reader
+        reader.digest_url = endpoint_url("http://chat.lab:4000/v1")
+        reader.digest_model = "large"
+        self.client.memory.record_lead("Sera", {"kind": "place", "subject": "old mill",
+                                                "detail": "north"}, cap=10)
+        self.replies.append((200, _completion("Today I heard of an old mill to the north.")))
+        reader.step()
+        url, request = self.sent[0]
+        self.assertTrue(url.startswith("http://chat.lab:4000/"))
+        self.assertEqual(request["model"], "large")
+        self.assertNotIn("think", request)
+        self.assertIn("old mill", request["messages"][1]["content"])
+        (digest,) = self.client.memory.knowledge("Sera", kinds=(leads.DIGEST,))
+        self.assertIn("old mill", digest["text"])
+        # Not due again for a day; the medium reader takes the next turn.
+        self.now[0] += reader.pace
+        self.answer({"summary": "s", "leads": []})
+        reader.step()
+        self.assertEqual(self.sent[-1][1]["model"], "medium")
+        self.assertGreater(reader.digest_due_at, self.now[0] + 3600)
+        # The digest is not a text the reader reads, nor lore.
+        self.assertNotIn(leads.DIGEST, knowledge.KINDS)
+
+    def test_a_digest_the_large_model_cannot_give_waits_an_hour(self):
+        from . import leads
+        from .local_model import endpoint_url
+        self.reader.digest_url = endpoint_url("http://chat.lab:4000/v1")
+        self.reader.digest_model = "large"
+        self.replies.append((502, b"game started"))
+        self.reader.step()
+        self.assertEqual(self.reader.digest_due_at, self.now[0] + leads.DIGEST_RETRY_SECONDS)
+        self.assertIsNone(self.reader.backoff_until)
+
+    def test_offer_is_only_a_wake(self):
+        self.reader.offer(1)
+        self.assertEqual(self.sent, [])
+
+
+INTERFACE_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<interfaces>
+  <interface npc="Old Tom">
+    <dialog name="hello">
+      <message>Welcome to the mill, {activator.name}.</message>
+      <response message="The mill?" destination="mill"/>
+      <response message="Any work?" destination="work"/>
+      <response message="Goodbye." action="close"/>
+    </dialog>
+    <dialog name="mill">
+      <message>The old mill grinds the valley's grain.</message>
+      <response message="Back" destination="hello"/>
+    </dialog>
+    <dialog name="work">
+      <message>Clear my cellar of rats.</message>
+      <action start="rats"/>
+    </dialog>
+  </interface>
+</interfaces>
+"""
+
+
+class _Graph:
+    def __init__(self, map_root, npcs, nodes=None):
+        self.map_root = map_root
+        self.dialogue_npcs = npcs
+        self.nodes = nodes or {}
+
+
+class CuriosityTests(unittest.TestCase):
+    """Short outings to learn the world, within limits (curiosity.py)."""
+
+    def setUp(self):
+        from . import curiosity
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        (self.root / "interfaces").mkdir()
+        (self.root / "interfaces" / "old_tom.xml").write_text(INTERFACE_XML)
+        (self.root / "interfaces" / "busy.xml").write_text(INTERFACE_XML.replace(
+            'npc="Old Tom">', 'npc="Busy"><code>x = 1</code>'))
+        curiosity.plain_dialogs.cache_clear()
+        self.client = _KnowledgeClient(directory.name)
+        self.client.talked = []
+        self.client.closed = 0
+        self.client.moves = []
+        self.client.applied = []
+        self.client.config = type("Config", (), {"curiosity": True})()
+        self.now = [5000.0]
+        self.client.curiosity = curiosity.Curiosity(clock=lambda: self.now[0])
+        self.graph = _Graph(str(self.root), [
+            ("/town/square", 10, 5, "Old Tom", "/interfaces/old_tom.xml"),
+            ("/town/square", 40, 40, "Far Away", "/interfaces/old_tom.xml"),
+            ("/elsewhere", 4, 5, "Elsewhere Ed", "/interfaces/old_tom.xml")])
+        client = self.client
+
+        async def talk(message, npc=None):
+            client.talked.append((message, npc))
+
+        async def send_talk_close():
+            client.closed += 1
+            client.state.interface = None
+
+        async def move(direction, run=False):
+            client.moves.append(direction)
+
+        async def apply(tag, action=0):
+            client.applied.append(tag)
+
+        client.talk, client.send_talk_close, client.move, client.apply = (
+            talk, send_talk_close, move, apply)
+
+    def test_only_plain_pages_count(self):
+        from . import curiosity
+        plain = curiosity.plain_dialogs(str(self.root / "interfaces" / "old_tom.xml"),
+                                        "Old Tom")
+        self.assertEqual(plain, {"hello", "mill"})
+        # Code in the interface: nothing is plain.
+        self.assertEqual(curiosity.plain_dialogs(
+            str(self.root / "interfaces" / "busy.xml"), "Busy"), frozenset())
+
+    def test_the_nearest_new_npc_on_her_map(self):
+        from . import curiosity
+        target = curiosity.next_target(self.client, self.graph)
+        self.assertEqual((target.kind, target.name, target.x, target.y),
+                         ("npc", "Old Tom", 10, 5))
+        # Talked to within the week: nobody new is near.
+        from . import knowledge
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.NPC, "npc:/town/square:old tom", "Old Tom", "live",
+            "Welcome to the mill, friend."))
+        self.assertIsNone(curiosity.next_target(self.client, self.graph))
+
+    def test_a_carried_painting_comes_first(self):
+        from . import curiosity
+        self.client.state.place_item(Item(50, item_type=c.TYPE_PAINTING,
+                                          name="painting of the Wolf"), 1)
+        target = curiosity.next_target(self.client, self.graph)
+        self.assertEqual((target.kind, target.tag), ("painting", 50))
+        task = curiosity.CuriosityTask(self.graph, target, clock=lambda: self.now[0])
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(self.client.applied, [50])
+        self.now[0] += curiosity.PAINTING_WAIT_SECONDS
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.COMPLETE)
+        # Tried once a process.
+        self.assertNotEqual(curiosity.next_target(self.client, self.graph).kind, "painting")
+
+    def test_a_talk_says_hello_and_follows_only_plain_topics(self):
+        from . import curiosity
+        from .model import InterfaceState
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        target = curiosity.next_target(self.client, self.graph)
+        task = curiosity.CuriosityTask(self.graph, target, clock=lambda: self.now[0])
+        tick = lambda: asyncio.run(task.tick(self.client))
+        tick()                                  # beside it already
+        tick()
+        self.assertEqual(self.client.talked, [("hello", "Old Tom")])
+        self.client.state.interface = InterfaceState(
+            title="Old Tom", text="Welcome to the mill.", links=[
+                "[a=:mill]The mill?[/a]", "[a=:work]Any work?[/a]",
+                "[a=close:]Goodbye.[/a]"])
+        tick()
+        # "work" starts a quest: never asked.
+        self.assertEqual(self.client.talked[-1], ("mill", "Old Tom"))
+        self.client.state.interface = InterfaceState(
+            title="Old Tom", text="The old mill grinds grain.",
+            links=["[a=:hello]Back[/a]"])
+        tick()
+        self.assertEqual(task.status, TaskStatus.COMPLETE)
+        self.assertEqual(self.client.closed, 1)
+        self.assertEqual(len(self.client.talked), 2)
+
+    def test_an_unanswered_hello_fails_and_closes_nothing(self):
+        from . import curiosity
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        task = curiosity.CuriosityTask(self.graph, curiosity.next_target(
+            self.client, self.graph), clock=lambda: self.now[0])
+        for _ in range(2):
+            asyncio.run(task.tick(self.client))
+        self.now[0] += curiosity.PAGE_WAIT_SECONDS + 1
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertEqual(self.client.closed, 0)
+
+    def test_an_attack_ends_a_talk_and_closes_the_dialog(self):
+        from . import curiosity
+        from .model import InterfaceState
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        task = curiosity.CuriosityTask(self.graph, curiosity.next_target(
+            self.client, self.graph), clock=lambda: self.now[0])
+        asyncio.run(task.tick(self.client))
+        asyncio.run(task.tick(self.client))
+        # The NPC answers under another title than its map name.
+        self.client.state.interface = InterfaceState(title="Tom the Miller",
+                                                     text="Welcome.", links=[])
+        with mock.patch.object(curiosity, "_attacked", return_value=True):
+            asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertEqual(self.client.closed, 1)
+
+    def test_a_dialog_open_before_hello_is_not_her_answer(self):
+        from . import curiosity
+        from .model import InterfaceState
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        self.client.state.interface = InterfaceState(title="Old Tom", text="Old page.",
+                                                     links=[])
+        task = curiosity.CuriosityTask(self.graph, curiosity.next_target(
+            self.client, self.graph), clock=lambda: self.now[0])
+        for _ in range(3):
+            asyncio.run(task.tick(self.client))
+        self.assertEqual(task.pages, 0)
+        self.client.state.interface = InterfaceState(title="Old Tom", text="Old page.",
+                                                     links=[])
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.pages, 1)
+
+    def test_an_attacked_target_is_retried_once(self):
+        from . import curiosity
+        from .model import InterfaceState
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        cur = curiosity.state(self.client)
+        for attempt in range(curiosity.ATTACKS_PER_TARGET):
+            target = curiosity.next_target(self.client, self.graph)
+            self.assertEqual(target.name, "Old Tom")
+            cur.last_talk = float("-inf")
+            task = curiosity.CuriosityTask(self.graph, target, clock=lambda: self.now[0])
+            asyncio.run(task.tick(self.client))
+            with mock.patch.object(curiosity, "_attacked", return_value=True):
+                asyncio.run(task.tick(self.client))
+            self.assertEqual(task.status, TaskStatus.FAILED)
+        cur.last_talk = float("-inf")
+        self.assertIsNone(curiosity.next_target(self.client, self.graph))
+
+    def test_an_unanswered_hello_leaves_an_older_dialog_open(self):
+        from . import curiosity
+        from .model import InterfaceState
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        self.client.state.interface = InterfaceState(title="Someone", text="x", links=[])
+        task = curiosity.CuriosityTask(self.graph, curiosity.next_target(
+            self.client, self.graph), clock=lambda: self.now[0])
+        asyncio.run(task.tick(self.client))
+        asyncio.run(task.tick(self.client))
+        self.now[0] += curiosity.PAGE_WAIT_SECONDS + 1
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertEqual(self.client.closed, 0)
+
+    def test_abandon_closes_only_a_dialog_she_opened(self):
+        from . import curiosity
+        from .model import InterfaceState
+        task = curiosity.CuriosityTask(self.graph, curiosity.next_target(
+            self.client, self.graph), clock=lambda: self.now[0])
+        self.client.state.interface = InterfaceState(title="Someone", text="x", links=[])
+        asyncio.run(task.abandon(self.client))
+        self.assertEqual(self.client.closed, 0)
+        task.asked.append("hello")
+        asyncio.run(task.abandon(self.client))
+        self.assertEqual(self.client.closed, 1)
+
+    def test_a_lead_look_checks_few_ways_and_writes_once(self):
+        from . import curiosity
+        node = type("Node", (), {})
+        self.graph.nodes = {}
+        self.client.state.stats["level"] = 20
+        for index in range(curiosity.ERRAND_LOOK_ROUTES + 3):
+            place = node()
+            place.name, place.difficulty = f"Place {index}", 1
+            self.graph.nodes[f"/p{index}"] = place
+            self.client.memory.record_lead("Sera", {"kind": "place",
+                                                    "subject": f"Place {index}"}, cap=50)
+        for index in range(3):
+            self.client.memory.record_lead("Sera", {"kind": "place",
+                                                    "subject": f"Nowhere {index}"}, cap=50)
+        checked = []
+        writes = []
+        real = self.client.memory.set_leads_status
+
+        def counted(*args, **kwargs):
+            writes.append(args)
+            return real(*args, **kwargs)
+
+        self.client.memory.set_leads_status = counted
+        found = curiosity.next_errand(self.client, self.graph,
+                                      lambda path: checked.append(path) and False)
+        self.assertIsNone(found)
+        self.assertEqual(len(checked), curiosity.ERRAND_LOOK_ROUTES)
+        self.assertEqual(len(writes), 1)
+        unresolved = [row for row in self.client.memory.leads("Sera", status="unresolved")]
+        self.assertEqual(len(unresolved), 3)
+        # The next look tries the leads this one left out.
+        self.now[0] += curiosity.ERRAND_LOOK_SECONDS
+        first = set(checked)
+        checked.clear()
+        curiosity.next_errand(self.client, self.graph,
+                              lambda path: checked.append(path) and False)
+        self.assertEqual(len(checked), 3)
+        self.assertFalse(first & set(checked))
+
+    def test_an_attack_before_she_acts_does_not_end_the_outing(self):
+        from . import curiosity
+        import time as clock
+        self.client.state.messages = [
+            (clock.time() - 8, 2, "cc66ff", "wolf hit you for 5 damage.")]
+        self.assertFalse(curiosity._attacked(self.client, clock.time() - 2))
+        self.assertTrue(curiosity._attacked(self.client, clock.time() - 10))
+
+    def test_unsafe_farming_ends_a_curious_phase_for_recovery(self):
+        from . import autoplay as autoplay_module
+        from .autoplay import AutoplayTask
+        from .client import AtrinikClient, ClientConfig
+        from .navigation import WorldGraph
+        from .tasks import BotTask
+
+        class Walk(BotTask):
+            ticks = 0
+
+            async def tick(self, client):
+                Walk.ticks += 1
+
+        client = AtrinikClient(ClientConfig())
+        client.state.phase = "playing"
+        task = AutoplayTask(WorldGraph(), target_level=115)
+        task.status = TaskStatus.RUNNING
+        recovered = []
+
+        async def recovery(client):
+            recovered.append(task.phase)
+
+        task._start_recovery = recovery
+        task._needs_temple_food = lambda client: False
+        for phase in ("curiosity", "lead-errand"):
+            task.phase, task.child = phase, Walk("walk")
+            with mock.patch.object(autoplay_module, "farming_unsafe_reason",
+                                   return_value="depleted"):
+                asyncio.run(task.tick(client))
+        self.assertEqual(recovered, ["curiosity", "lead-errand"])
+        self.assertEqual(Walk.ticks, 0)
+
+    def test_a_sign_is_bumped(self):
+        from . import curiosity
+        from .observations import AuthoredSource
+        self.graph.dialogue_npcs = []
+        sign = AuthoredSource("sign", "sign", "/town/square", 5, 6, "abc")
+        self.client.authored_content.sources[("/town/square", 5, 6)] = [sign]
+        target = curiosity.next_target(self.client, self.graph)
+        self.assertEqual((target.kind, target.key), ("sign", sign.key))
+        task = curiosity.CuriosityTask(self.graph, target, clock=lambda: self.now[0])
+        asyncio.run(task.tick(self.client))
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(self.client.moves, [4])    # south-east, onto (5, 6)
+
+    def test_outings_are_spaced(self):
+        from . import curiosity
+        self.client.state.map.world_x = 9
+        self.graph.dialogue_npcs.append(
+            ("/town/square", 12, 8, "Young Tom", "/interfaces/old_tom.xml"))
+        first = asyncio.run(curiosity.outing(self.client, self.graph))
+        asyncio.run(first.start(self.client))
+        self.assertIsNone(asyncio.run(curiosity.outing(self.client, self.graph)))
+        self.now[0] += curiosity.OUTING_SECONDS
+        self.assertIsNotNone(asyncio.run(curiosity.outing(self.client, self.graph)))
+        self.client.config.curiosity = False
+        self.now[0] += curiosity.OUTING_SECONDS
+        self.assertIsNone(asyncio.run(curiosity.outing(self.client, self.graph)))
+
+    def test_a_lead_becomes_one_errand_to_a_known_place(self):
+        from . import curiosity
+        node = type("Node", (), {})
+        mill, peak = node(), node()
+        mill.name, mill.difficulty = "Old Mill", 5
+        peak.name, peak.difficulty = "Dragon Peak", 90
+        self.graph.nodes = {"/valley/mill": mill, "/peak": peak}
+        self.client.state.stats["level"] = 20
+        memory = self.client.memory
+        for kind, subject in (("place", "Old Mill"), ("place", "Dragon Peak"),
+                              ("place", "Nowhere"), ("item", "Old Mill")):
+            memory.record_lead("Sera", {"kind": kind, "subject": subject}, cap=10)
+        found = curiosity.next_errand(self.client, self.graph, lambda path: True)
+        lead, path, xy = found
+        self.assertEqual((lead["subject"], path, xy), ("Old Mill", "/valley/mill", None))
+        statuses = {row["subject"]: row["status"] for row in memory.leads("Sera")
+                    if row["kind"] == "place"}
+        self.assertEqual(statuses, {"Old Mill": "open", "Dragon Peak": "open",
+                                    "Nowhere": "unresolved"})
+        curiosity.errand_started(self.client, lead, path)
+        # One errand an hour.
+        self.now[0] += curiosity.ERRAND_LOOK_SECONDS
+        self.assertIsNone(curiosity.next_errand(self.client, self.graph, lambda path: True))
+        curiosity.errand_ended(self.client, True, "arrived")
+        statuses = {row["subject"]: row["status"] for row in memory.leads("Sera")
+                    if row["kind"] == "place"}
+        self.assertEqual(statuses["Old Mill"], "visited")
+        # An NPC's need leads to the NPC.
+        memory.record_lead("Sera", {"kind": "npc_need", "subject": "Elsewhere Ed"}, cap=10)
+        self.now[0] += curiosity.ERRAND_SECONDS
+        self.graph.nodes["/elsewhere"] = mill
+        lead, path, xy = curiosity.next_errand(self.client, self.graph, lambda path: True)
+        self.assertEqual((path, xy), ("/elsewhere", (4, 5)))
+
+
+if __name__ == "__main__":
+    unittest.main()

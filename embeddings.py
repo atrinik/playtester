@@ -105,6 +105,9 @@ SITUATION_KINDS = (SITUATION,)
 # talk, which is never an observation: NPC dialogue is offered from her
 # dialog windows instead).
 LORE_SOURCES = ("book", "scroll", "journal")
+# Her world knowledge (knowledge.py) indexed as lore; its NPC dialogue is
+# offered live from her dialog windows (Embeddings.offer), as before.
+KNOWLEDGE_LORE_KINDS = ("book", "sign", "painting", "item")
 # Fact kinds never embedded: a door's spoken password is a spoiler, and
 # the word must never sit near her own credentials.
 FACT_KINDS_LEFT_OUT = frozenset({"password"})
@@ -377,7 +380,9 @@ def fact_docs(memory: Any, character: str) -> list[Doc]:
 
 
 def lore_docs(memory: Any, character: str) -> list[Doc]:
-    """Her authored readings, each cut into at most CHUNKS pieces."""
+    """Her authored readings and her world knowledge (knowledge.py: the
+    generated books, signs, paintings and item stories the readings do not
+    hold), each cut into at most CHUNKS pieces, newest first."""
     out = []
     for row in memory.reading_observations(character, LORE_SOURCES, limit=CAPS[LORE],
                                            timeout=5.0):
@@ -388,7 +393,27 @@ def lore_docs(memory: Any, character: str) -> list[Doc]:
                            float(row.get("last_at") or 0.0),
                            {"source": str(row.get("source_kind") or ""), "name": title,
                             "map": str(row.get("map") or ""), "observation": int(row["id"])}))
+    reader = getattr(memory, "knowledge", None)
+    if callable(reader):
+        from . import knowledge
+        for row in reader(character, kinds=KNOWLEDGE_LORE_KINDS, limit=CAPS[LORE],
+                          timeout=5.0):
+            if row.get("kind") == knowledge.BOOK and row.get("origin") == "authored":
+                # Her authored readings above hold it already.
+                continue
+            out.extend(knowledge_docs(LORE, row))
+    out.sort(key=lambda doc: doc.at, reverse=True)
     return out
+
+
+def knowledge_docs(kind: str, row: dict[str, Any]) -> list[Doc]:
+    """One knowledge row (knowledge.py) as docs of ``kind``."""
+    title = plain(row.get("name"))
+    return [Doc(kind, f"k{row['id']}:{index}", (f"{title}: " if title else "") + piece,
+                float(row.get("last_at") or 0.0),
+                {"source": str(row.get("kind") or ""), "name": title,
+                 "map": str(row.get("map") or ""), "knowledge": int(row["id"])})
+            for index, piece in enumerate(chunks(plain(row.get("text"))))]
 
 
 def feedback_text(item: dict[str, Any]) -> str:
