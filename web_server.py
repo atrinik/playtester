@@ -2183,6 +2183,10 @@ class WebControlServer:
                 if result.get("ok"):
                     self.client.record_action("reading-trip-return",
                                               str(result.get("task", "")))
+                else:
+                    log.info("reading trip: no return, the owner took over")
+                    self.client.record_action("reading-trip-return-skipped",
+                                              "the owner took over")
                 return
         finally:
             _RESUMING.reset(token)

@@ -84,10 +84,12 @@ class LibraryIndexTests(unittest.TestCase):
             (root / "arch").mkdir()
             (root / "arch" / "shelf.arc").write_text(SHELF_ARC)
             (root / "maps" / "town").mkdir(parents=True)
-            (root / "maps" / "town" / "library").write_text(LIBRARY_MAP)
+            (root / "maps" / "town" / "library").write_text(LIBRARY_MAP.replace(
+                "x 2\n", "name Magic Items\nx 2\n"))
             content = AuthoredContent.scan(root)
         # The cabinet holds other treasure and the last bookcase none.
         self.assertEqual(content.libraries, {"/town/library": [(2, 3)]})
+        self.assertEqual(content.library_names, {("/town/library", 2, 3): "Magic Items"})
         # Bookcases are no message sources (doors, levers, signs).
         self.assertEqual(content.sources, {})
 
@@ -226,8 +228,9 @@ class BookcaseTests(_ReadingBase):
         self.tick(task, 2)
         self.assertEqual((task.status, task.error),
                          (TaskStatus.FAILED, "no bookcase underfoot"))
-        # A corpse on the square is a container too: never opened.
+        # A corpse or a key on the square: never applied.
         self.client.state.place_item(Item(800, name="corpse of ogre"), 0)
+        self.client.state.place_item(Item(801, name="cabinet key"), 0)
         task = reading.BookcaseTask(self.graph, target, clock=lambda: self.now[0])
         self.tick(task, 2)
         self.assertEqual(task.error, "no bookcase underfoot")
@@ -240,6 +243,14 @@ class BookcaseTests(_ReadingBase):
         # Nothing inside: done, and nothing to close.
         self.assertEqual(task.status, TaskStatus.COMPLETE)
         self.assertEqual(self.client.calls, [("apply", case)])
+
+    def test_a_renamed_library_bookcase_is_found_by_its_authored_name(self):
+        from . import curiosity, reading
+        self.client.state.place_item(Item(905, name="Magic Items - NF"), 0)
+        target = curiosity.Target("bookcase", "k", "Magic Items - NF", "/town/square", 5, 5)
+        task = reading.BookcaseTask(self.graph, target, clock=lambda: self.now[0])
+        self.tick(task, 2)
+        self.assertEqual(self.client.calls, [("apply", 905)])
 
     def test_an_attack_while_reading_closes_the_case(self):
         from . import curiosity, reading
@@ -457,10 +468,13 @@ class TripReturnTests(unittest.TestCase):
         asyncio.run(server._set_task({"type": "reading_trip", "destination": "library_incuna",
                                       "return_after": False}))
         self.assertIsNone(engine.task.follow_up)
-        # Selling is never repeated unasked.
-        server._posted = (engine.task, {"type": "sell_junk", "patterns": ["rusty"]})
-        engine.task.resume = None
+        # Selling is never repeated unasked; a walk is.
+        selling = BotTask("sell-junk")
+        engine.set_task(selling)
+        server._posted = (selling, {"type": "sell_junk", "patterns": ["rusty"]})
         self.assertIsNone(server._resume_request())
+        server._posted = (selling, {"type": "navigate", "destination": "/farm"})
+        self.assertEqual(server._resume_request(), {"type": "navigate", "destination": "/farm"})
 
     def server(self):
         from . import reading
@@ -516,7 +530,7 @@ class TripReturnTests(unittest.TestCase):
         asyncio.run(server._resume_after_trip({"type": "navigate", "destination": "/farm"}))
         self.assertIsNone(engine.task)
         self.assertTrue(engine.owner_stop_hold)
-        self.assertNotIn("reading-trip-return", [a for a, _ in actions])
+        self.assertEqual([a for a, _ in actions], ["reading-trip-return-skipped"])
 
 
 if __name__ == "__main__":

@@ -64,8 +64,9 @@ BOOKS_PER_CASE = 12
 OPEN_WAIT_SECONDS = 3.0
 BOOK_WAIT_SECONDS = 3.0
 ATTACKS_PER_TRIP = 3
-# The names of library bookcases (arch/items/container/shelfs).
-CASE_NAMES = re.compile(r"\b(?:bookcases?|shelf|shelves|cabinets?)\b", re.I)
+# The stock names of library bookcases (arch/items/container/shelfs); a
+# map may rename one (AuthoredContent.library_names).
+CASE_NAMES = re.compile(r"(?:bookcase|shelf)", re.I)
 
 # What the server says when a book is not read (types/book.c apply_func).
 BOOK_REFUSALS = (
@@ -215,8 +216,9 @@ def plan(client: Any, graph: Any, path: str, *, talked: set[str] | None = None,
                     not node.walkable(x, y):
                 skipped["bookcases_unreachable"] += 1
                 continue
+            name = getattr(content, "library_names", {}).get((path, x, y), "bookcase")
             stops.append(curiosity.Target("bookcase", f"bookcase:{path}:{x},{y}",
-                                          "bookcase", path, x, y))
+                                          name, path, x, y))
     return stops, skipped
 
 
@@ -310,9 +312,11 @@ class BookcaseTask(BotTask):
         # By name: the server sends the items on her square without their
         # type (esrv_draw_look), as storage finds its chests
         # (DepositItemsTask). Never a corpse or a chest left on it.
+        own = " ".join(self.target.name.split()).casefold()
         case = next((item for item in client.state.ground
                      if item.item_type in (0, c.TYPE_CONTAINER) and
-                     CASE_NAMES.search(item.name)), None)
+                     (" ".join(item.name.split()).casefold() == own or
+                      CASE_NAMES.fullmatch(item.name.strip()))), None)
         if case is None:
             self.fail("no bookcase underfoot")
             return
