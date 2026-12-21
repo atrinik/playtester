@@ -43934,6 +43934,31 @@ class LootEveryKillTests(unittest.TestCase):
         self.assertFalse(asyncio.run(task._loot_nearby(client, farm)))
         self.assertEqual(client.direct_moves, [])
 
+    def test_a_corpse_detour_clears_her_walk_only_when_it_steps(self):
+        # A corpse she cannot reach must not drop her walk every tick
+        # (AtrinikClient.clear_actions tells the walker each time).
+        for reachable in (True, False):
+            with self.subTest(reachable=reachable):
+                graph = self._farm_walk_graph()
+                if not reachable:
+                    # A wall all round the corpse at view (11, 8).
+                    field = graph.nodes["/field"]
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            if dx or dy:
+                                field.terrain.pop((13 + dx, 10 + dy), None)
+                client = self._client()
+                self._corpse_at(client, 11, 8)
+                farm = FarmTask(zone="/town")
+                task = NavigateThenTask(graph, "/town", farm,
+                                        combat_approach=True)
+                task.status = TaskStatus.RUNNING
+                task.navigation.status = TaskStatus.RUNNING
+                with patch.object(task.navigation, "tick", AsyncMock()):
+                    asyncio.run(task.tick(client))
+                self.assertEqual(client.clears, int(reachable))
+                self.assertEqual(len(client.direct_moves), int(reachable))
+
     def _weak_contact_client(self, *, hp=40, hit=0):
         """Level 60, a corpse under her and an orc beside her that hit her
         once for ``hit`` (none for 0)."""

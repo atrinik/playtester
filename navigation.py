@@ -6921,8 +6921,12 @@ class NavigateThenTask(BotTask):
         return True
 
     async def _combat_step_toward(
-            self, client: AtrinikClient, view_x: int, view_y: int) -> bool:
-        """Take one authored step toward a target and learn live blockers."""
+            self, client: AtrinikClient, view_x: int, view_y: int, *,
+            clear_first: bool = False) -> bool:
+        """Take one authored step toward a target and learn live blockers.
+        ``clear_first`` clears her buffered actions (and with them her
+        walk) just before the step, and only when there is one: a detour
+        to a corpse she cannot reach must not drop her walk every tick."""
         m = client.state.map
         now = time.monotonic()
         if self._combat_attempt is not None:
@@ -6956,6 +6960,8 @@ class NavigateThenTask(BotTask):
             if delta == (dx, dy)), 0)
         if not direction:
             return False
+        if clear_first:
+            await client.clear_actions()
         await client.move(direction)
         self._combat_attempt = (m.path, *path[1], now)
         return True
@@ -9190,9 +9196,8 @@ class NavigateThenTask(BotTask):
                     corpses.append((distance, view_x, view_y))
                 if corpses:
                     _, view_x, view_y = min(corpses)
-                    await client.clear_actions()
                     if await self._combat_step_toward(
-                            client, view_x, view_y):
+                            client, view_x, view_y, clear_first=True):
                         return
         if await self._defend_while_navigating(client, own_walk=True):
             return

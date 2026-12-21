@@ -2066,6 +2066,8 @@ class AtrinikClient:
         # walker must know it.
         if self._walk_in_flight():
             self.walk_dropped = True
+        # Nothing of the old connection's steps is in flight any more.
+        self._step_sent_at = 0.0
         self.walk_queue.clear()
         self.walk_diverged = False
         self.walk_finished = None
