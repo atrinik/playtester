@@ -38424,7 +38424,7 @@ class FoodObsoleteTests(unittest.TestCase):
                  quantity=26),
             Item(2, item_type=c.TYPE_FOOD, name="apple", quantity=3),
             # Kept: a quest's food, a named food, locked and applied food,
-            # flesh and drink (quests ask for them).
+            # flesh (quests ask for it) and a named drink (an artifact).
             Item(3, item_type=c.TYPE_FOOD, quality=100,
                  name="wild white mushroom", quantity=70),
             Item(4, item_type=c.TYPE_FOOD, quality=100, name="Gimli's lembas"),
@@ -38432,7 +38432,7 @@ class FoodObsoleteTests(unittest.TestCase):
                  flags=c.ITEM_LOCKED),
             Item(6, item_type=c.TYPE_FLESH, quality=100,
                  name="sword spider's heart"),
-            Item(7, item_type=c.TYPE_DRINK, quality=100, name="booze"),
+            Item(7, item_type=c.TYPE_DRINK, quality=100, name="Charob beer"),
             Item(8, item_type=c.TYPE_FOOD, name="quest cake"),
         ]
         for item in items:
@@ -62550,6 +62550,9 @@ class InternalsTests(unittest.TestCase):
             self.assertFalse(forbidden in source, forbidden)
 
 
+# Inventory upkeep: smiths by level, provisions, books (test_upkeep.py).
+from .test_upkeep import (BookLockTests, ProvisionJunkTests,  # noqa: E402,F401
+                          SmithLevelTests, TooPowerfulIdentifyTests)
 # Lock, lever and sign trials (lock_trials.py) live in their own module.
 from .test_lock_trials import (LockMemoryTests, LockTrialClientTests,  # noqa: E402,F401
                                LockTrialPreconditionTests, LockTrialRankingTests,

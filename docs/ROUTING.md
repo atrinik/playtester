@@ -940,7 +940,7 @@ because it can cross Dragons Island maps.
   state is in memory only. A smith she could not reach is still passed
   over for 6 h (`smith_unreachable`), but arriving home from an errand
   trip clears those marks, so identify-all goes to the cheapest smith
-  she can reach from her savebed. Successive smiths refused from one map
+  she can reach from her savebed whose level covers what waits. Successive smiths refused from one map
   back off like any strict trip (120 s, 240 s, ...).
 - **Back-off.** A refused strict trip no longer retries every 120 s.
   Each refusal in a row of the same errand from the same map doubles

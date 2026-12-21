@@ -94,7 +94,8 @@ from .terrain import (DAMAGE_OVER_TIME, features as terrain_features,
                       tile_directions)
 from .tasks import (RECALL_REQUIRED_LEVEL, CasterProfile, gear_scorer, heal_consumables,
                     reads_scrolls, sellable_valuables, dead_weight_consumables,
-                    identify_payoff, weaker_than_her_cast, _quest_wanted_names,
+                    identify_kind, identify_payoff, weaker_than_her_cast,
+                    _quest_wanted_names,
                     own_force_names, HOME_WALK, RECALL_ERRAND,
                     RECALL_ERRAND_DROPPED)
 log = logging.getLogger(__name__)
@@ -9887,12 +9888,44 @@ def recall_alerts(client: AtrinikClient) -> list[dict[str, str]]:
                      "can afford it" + tail}]
 
 
-# Smiths selling identify-all (content maps/python/Smith.py: 200 + 50 x
-# the smith's level; no item cap), cheapest first: name, map, square, cost.
+# Smiths selling identify-all (content maps/python/generic/smith.py with
+# maps/python/Smith.py): name, map, square, cost, cheapest first. The fee
+# is 200 + 50 x the smith's level, and the smith identifies only items of
+# at most that level: the server's do_cast_identify (spell_effect.c) skips
+# a higher one ("The ... is too powerful for this identify!"). Gear is
+# mostly level 0; a looted potion or scroll is the loot's difficulty -20 to
+# +15, a wand or rod -20 to -5 (server types/potion.c, scroll.c, wand.c,
+# rod.c), so loot from her farms needs more than the cheapest smith. Left
+# out: Grimren in Morliana (a spawn point's level-1 smith) and the pirate
+# John in the Asteria sewers.
+IDENTIFY_SMITH_LEVELS: dict[str, int] = {
+    "Kulgar": 25,
+    "John Markor": 40,
+    "Conbran Strongfist": 60,
+    "Farah": 80,
+    "Falwynn": 115,
+    "Egiten Gauza": 115,
+}
+
+
+def smith_fee(level: int) -> int:
+    """A smith's identify-all fee in copper (Smith.py: 200 + 50 x level)."""
+    return 200 + 50 * int(level)
+
+
 IDENTIFY_SMITHS: tuple[tuple[str, str, tuple[int, int], int], ...] = (
-    ("Kulgar", "/shattered_islands/world_8_79", (4, 9), 1_450),
-    ("John Markor", "/shattered_islands/world_5_58", (2, 18), 2_200),
-    ("Conbran Strongfist", "/shattered_islands/world_0_69", (22, 11), 3_200),
+    ("Kulgar", "/shattered_islands/world_8_79", (4, 9),
+     smith_fee(IDENTIFY_SMITH_LEVELS["Kulgar"])),
+    ("John Markor", "/shattered_islands/world_5_58", (2, 18),
+     smith_fee(IDENTIFY_SMITH_LEVELS["John Markor"])),
+    ("Conbran Strongfist", "/shattered_islands/world_0_69", (22, 11),
+     smith_fee(IDENTIFY_SMITH_LEVELS["Conbran Strongfist"])),
+    ("Farah", "/shattered_islands/world_6_46", (17, 12),
+     smith_fee(IDENTIFY_SMITH_LEVELS["Farah"])),
+    ("Falwynn", "/shattered_islands/world_9_67", (15, 11),
+     smith_fee(IDENTIFY_SMITH_LEVELS["Falwynn"])),
+    ("Egiten Gauza", "/shattered_islands/world_12_63", (17, 15),
+     smith_fee(IDENTIFY_SMITH_LEVELS["Egiten Gauza"])),
 )
 # What she keeps in her wallet beyond the smith's fee.
 IDENTIFY_RESERVE = 1_000
@@ -9950,13 +9983,81 @@ def smith_unreachable(client: AtrinikClient) -> dict[str, float]:
     return until
 
 
-def identify_smith(client: AtrinikClient) -> tuple[str, str, tuple[int, int], int]:
-    """The cheapest smith not lately unreachable; the cheapest of all when
-    every one was."""
+def identify_floors(client: AtrinikClient) -> dict[tuple[int, str], int]:
+    """The smith level each kind of unknown item (type, name) needs at
+    least, learned from identify-alls that left it unknown
+    (note_too_powerful); in memory, for the process."""
+    floors = getattr(client, "identify_floors", None)
+    if floors is None:
+        floors = {}
+        _set_attr(client, "identify_floors", floors)
+    return floors
+
+
+def identify_signature(item: Item | dict) -> tuple[int, str]:
+    """What an unknown item is known by across relogs (its tag is not),
+    for a carried item or a stored row (tasks.identify_kind)."""
+    if isinstance(item, dict):
+        return identify_kind(int(item.get("type", 0) or 0), str(item.get("name", "")))
+    return identify_kind(item.item_type, item.name)
+
+
+def note_too_powerful(client: AtrinikClient, signatures: Iterable[tuple[int, str]],
+                      smith_level: int) -> None:
+    """A smith of ``smith_level`` left these unknown: they need a higher one."""
+    floors = identify_floors(client)
+    for signature in signatures:
+        floors[signature] = max(floors.get(signature, 0), int(smith_level) + 1)
+
+
+def _reachable_smiths(client: AtrinikClient) -> list[tuple[str, str, tuple[int, int], int]]:
+    """The smiths not lately unreachable; all of them when none is."""
     now = time.time()
     until = smith_unreachable(client)
-    return next((smith for smith in IDENTIFY_SMITHS if until.get(smith[0], 0.0) <= now),
-                IDENTIFY_SMITHS[0])
+    return ([smith for smith in IDENTIFY_SMITHS if until.get(smith[0], 0.0) <= now] or
+            list(IDENTIFY_SMITHS))
+
+
+def identify_reach(client: AtrinikClient) -> int:
+    """The highest item level a smith she can reach identifies."""
+    return max(IDENTIFY_SMITH_LEVELS[smith[0]] for smith in _reachable_smiths(client))
+
+
+def identifiable(client: AtrinikClient, item: Item | dict) -> bool:
+    """Whether a smith she can reach may identify this unknown item: none
+    has failed it at the level of the best of them (identify_floors)."""
+    floor = identify_floors(client).get(identify_signature(item), 0)
+    return floor <= identify_reach(client)
+
+
+def identify_level_needed(client: AtrinikClient) -> int:
+    """The smith level the unknown items waiting need (carried, and
+    stored rows an identify fetch takes out): the highest floor learned
+    for them that a reachable smith still covers; 0 when none is known."""
+    floors = identify_floors(client)
+    if not floors:
+        return 0
+    reach = identify_reach(client)
+    policy = InventoryPolicy()
+    waiting = [identify_signature(item) for item in client.state.inventory
+               if not policy.identified(item) and not item.flags & c.ITEM_UNPAID]
+    waiting += [identify_signature(row) for row in
+                storage.stored_unidentified(client.state, identify_fetch_types())]
+    needed = [floor for signature in waiting
+              if (floor := floors.get(signature, 0)) <= reach]
+    return max(needed, default=0)
+
+
+def identify_smith(client: AtrinikClient) -> tuple[str, str, tuple[int, int], int]:
+    """The cheapest smith she can reach whose level covers what waits
+    (identify_level_needed); the cheapest covering one when none of
+    those is reachable, the cheapest she can reach when none covers it."""
+    needed = identify_level_needed(client)
+    reachable = _reachable_smiths(client)
+    covering = [smith for smith in IDENTIFY_SMITHS
+                if IDENTIFY_SMITH_LEVELS[smith[0]] >= needed]
+    return next((smith for smith in covering if smith in reachable),
+                covering[0] if covering else reachable[0])
 
 
 def identify_gear_types() -> tuple[int, ...]:
@@ -9967,12 +10068,20 @@ def identify_gear_types() -> tuple[int, ...]:
             c.TYPE_CONTAINER, c.TYPE_WAND, c.TYPE_ROD)
 
 
+def stored_identifiable(client: AtrinikClient, types: Iterable[int]) -> list[dict]:
+    """Unknown rows of these types in her apartment index that a smith
+    she can reach may identify (identifiable)."""
+    return [row for row in storage.stored_unidentified(client.state, types)
+            if identifiable(client, row)]
+
+
 def unidentified_gear(client: AtrinikClient) -> list[Item]:
     """Unknown gear she carries."""
     policy, types = InventoryPolicy(), identify_gear_types()
     return [item for item in client.state.inventory
             if item.item_type in types and not policy.identified(item) and
-            not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID)]
+            not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID) and
+            identifiable(client, item)]
 
 
 def unidentified_valuables(client: AtrinikClient) -> list[Item]:
@@ -9981,7 +10090,8 @@ def unidentified_valuables(client: AtrinikClient) -> list[Item]:
     policy = InventoryPolicy()
     return [item for item in client.state.inventory
             if item.item_type in storage.GEM_TYPES and not policy.identified(item) and
-            not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID)]
+            not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID) and
+            identifiable(client, item)]
 
 
 def valuables_worth_identifying(client: AtrinikClient, fee: int, *,
@@ -9996,7 +10106,7 @@ def valuables_worth_identifying(client: AtrinikClient, fee: int, *,
     half is worth."""
     level = int((getattr(client.state, "stats", {}) or {}).get("level", 0) or 0)
     carried = unidentified_valuables(client)
-    rows = (storage.stored_unidentified(client.state, storage.GEM_TYPES)
+    rows = (stored_identifiable(client, storage.GEM_TYPES)
             if stored else [])
     carried_payoff = sum(identify_payoff(level, item.item_type, item.quantity)
                          for item in carried)
@@ -10014,7 +10124,7 @@ def stored_valuables_payoff(client: AtrinikClient,
     (``rows``, else her index's) adds to their sale."""
     level = int((getattr(client.state, "stats", {}) or {}).get("level", 0) or 0)
     if rows is None:
-        rows = storage.stored_unidentified(client.state, storage.GEM_TYPES)
+        rows = stored_identifiable(client, storage.GEM_TYPES)
     return sum(identify_payoff(level, int(row["type"]),
                                int(row.get("quantity", 1) or 1))
                for row in rows)
@@ -10037,8 +10147,7 @@ def pending_identify_fee(client: AtrinikClient) -> int:
     Stored rows count without the identify fetch's retry gate: the fee is
     only held back, never spent, while identifying waits."""
     _, _, _, cost = identify_smith(client)
-    if unidentified_gear(client) or storage.stored_unidentified(
-            client.state, identify_gear_types()):
+    if unidentified_gear(client) or stored_identifiable(client, identify_gear_types()):
         return cost
     _, carried, stored = valuables_worth_identifying(client, cost)
     return cost if carried or stored else 0
@@ -10055,7 +10164,7 @@ def identify_alerts(client: AtrinikClient) -> list[dict[str, str]]:
         # meanwhile but the cure's batch.
         return []
     carried = len(unidentified_gear(client))
-    stored = len(storage.stored_unidentified(client.state, identify_gear_types()))
+    stored = len(stored_identifiable(client, identify_gear_types()))
     name, _, _, cost = identify_smith(client)
     _, carried_valuables, stored_valuables = valuables_worth_identifying(client, cost)
     carried += carried_valuables
@@ -13830,7 +13939,6 @@ class FarmCircuitTask(BotTask):
     # The character level from which trips may cross the crocodile swamps.
     SWAMP_TRANSIT_LEVEL = 18
     MASS_IDENTIFY_BATCH_MINIMUM = 20
-    MASS_IDENTIFY_COST = 1_450
     # Hybrid progression is deliberately staged.  Level 10 wizardry improves
     # the existing heal, more than doubles the base mana multiplier compared
     # with an untrained caster, and satisfies greater-healing's level gate if
@@ -16139,9 +16247,11 @@ class FarmCircuitTask(BotTask):
     @staticmethod
     def _unidentified_items(client: AtrinikClient) -> list[Item]:
         policy = InventoryPolicy()
+        # Only what a smith she can reach may identify (identifiable): an
+        # item beyond them all is no reason for an urgent or cure trip.
         return [item for item in client.state.inventory
                 if policy.apartment_unidentified(item) and
-                not item.flags & c.ITEM_APPLIED]
+                not item.flags & c.ITEM_APPLIED and identifiable(client, item)]
 
     def _keep_unknown(self, client: AtrinikClient) -> bool:
         """Whether unknown items stay carried for an identify-all she can
@@ -16250,7 +16360,7 @@ class FarmCircuitTask(BotTask):
         if self._valuables_worth_identifying(client):
             return "payoff"
         carried = unidentified_gear(client)
-        stored = (storage.stored_unidentified(client.state, identify_gear_types())
+        stored = (stored_identifiable(client, identify_gear_types())
                   if self.clock() >= self._identify_fetch_retry_at else [])
         if not carried and not stored:
             _set_attr(client, "unknown_gear_since", None)
@@ -16752,15 +16862,16 @@ class FarmCircuitTask(BotTask):
                 types = identify_fetch_types()
         if (fetch and client is not None and
                 self.clock() >= self._identify_fetch_retry_at and
-                storage.stored_unidentified(client.state, types)):
+                stored_identifiable(client, types)):
             policy = InventoryPolicy()
-            unknown = {id(row) for row in storage.stored_unidentified(client.state, types)}
+            unknown = {id(row) for row in stored_identifiable(client, types)}
             spot = self._spot_holding(client, lambda row: id(row) in unknown)
             task = NavigateThenTask(
                 self.graph, self._apartment(client),
                 RetrieveItemsTask(
                     self._container_at(client, spot), predicate=lambda item: (
-                        item.item_type in types and not policy.identified(item)),
+                        item.item_type in types and not policy.identified(item) and
+                        identifiable(client, item)),
                     indexer=self._chest_indexer(spot),
                     max_weight_ratio=self.STOCK_RETRIEVAL_WEIGHT),
                 destination_xy=spot, combat_approach=True)
@@ -16772,7 +16883,8 @@ class FarmCircuitTask(BotTask):
         name, path, xy, cost = smith
         task = NavigateThenTask(
             self.graph, path, MassIdentifyTask(name, cost, cash_reserve=IDENTIFY_RESERVE,
-                                               reason=reason),
+                                               reason=reason,
+                                               smith_level=IDENTIFY_SMITH_LEVELS.get(name, 0)),
             destination_xy=xy, combat_approach=True)
         task.navigation.tolerance = 1
         task.navigation.strict_safety = True
@@ -17168,8 +17280,12 @@ class FarmCircuitTask(BotTask):
     def _storable_items(self, client: AtrinikClient, *,
                         keep_unknown: bool = False) -> list[Item]:
         # The cash buffer decides what is sold instead (_valuable_sale_tags).
+        # What a smith may identify (identifiable) decides what unknown
+        # items stay carried.
         return self._cached(client, ("storable", keep_unknown,
-                                     self._cash_short(client)),
+                                     self._cash_short(client),
+                                     identify_reach(client),
+                                     tuple(sorted(identify_floors(client).items()))),
                             lambda: self._find_storable(client, keep_unknown))
 
     def _find_storable(self, client: AtrinikClient, keep_unknown: bool) -> list[Item]:
@@ -17206,7 +17322,9 @@ class FarmCircuitTask(BotTask):
                                        c.TYPE_LIGHT_APPLY) or
                     InventoryPolicy.key_named(item) or storage.key_ring(item) or
                     any(word in name for word in ("quest", "talisman")) or
-                    (unknown and keep_unknown)):
+                    # Kept for the smith only if one she can reach may
+                    # identify it (identifiable); else it goes home.
+                    (unknown and keep_unknown and identifiable(client, item))):
                 continue
             if (item.item_type in policy.equipment_types or
                     item.item_type == c.TYPE_CONTAINER):
@@ -18073,14 +18191,15 @@ class FarmCircuitTask(BotTask):
     def _cure_identify_due(self, client: AtrinikClient) -> bool:
         """Short of the cure, with an identify-all batch carried and affordable.
 
-        The batch minimum is the routine one: identify-all costs 1,450, so a
-        stray unknown drop never buys it; only the carrying condition goes.
+        The batch minimum is the routine one: identify-all costs the chosen
+        smith's fee (identify_smith, 1,450 at Kulgar), so a stray unknown
+        drop never buys it; only the carrying condition goes.
         """
         return (self._cure_shortfall(client) and
                 len(self._unidentified_items(client)) >=
                 self.MASS_IDENTIFY_BATCH_MINIMUM and
                 BuyShopUpgradeTask.wallet_value(client) >=
-                self.MASS_IDENTIFY_COST + 1_000)
+                identify_smith(client)[3] + IDENTIFY_RESERVE)
 
     def _needs_cure_funding(self, client: AtrinikClient) -> bool:
         """Short of the cure, with nothing carried to sell or identify."""
@@ -18095,11 +18214,12 @@ class FarmCircuitTask(BotTask):
         unidentified stock too once identify-all is affordable."""
         policy = InventoryPolicy(plus_n_effect=live_plus_n_effect(client))
         identify = (BuyShopUpgradeTask.wallet_value(client) >=
-                    self.MASS_IDENTIFY_COST + 1_000)
+                    identify_smith(client)[3] + IDENTIFY_RESERVE)
         return lambda item: (
             policy.sellable_junk(item) or
             bool(dead_weight_consumables(client, [item])) or
-            (identify and policy.apartment_unidentified(item)))
+            (identify and policy.apartment_unidentified(item) and
+             identifiable(client, item)))
 
     def _new_cure_funding(self, client: AtrinikClient) -> NavigateThenTask:
         spot = self._spots(client)[0]
@@ -20025,6 +20145,19 @@ class FarmCircuitTask(BotTask):
                     self._identification_retry_at = self.clock() + 3600.0
                     self._identification = None
             elif self._identification.status == TaskStatus.COMPLETE:
+                served = getattr(trip, "task", None)
+                left = list(getattr(served, "too_powerful", ()) or ())
+                # Once: maintain_inventory below may hold this branch for
+                # several ticks.
+                if left and not getattr(served, "floors_noted", False):
+                    served.floors_noted = True
+                    # Above this smith's level: the next trip goes to one
+                    # who covers them (identify_smith), or they wait for
+                    # good once no smith she can reach does (identifiable).
+                    note_too_powerful(client, left, served.smith_level)
+                    log.info("mass identification at %s (level %d) left %d kind(s) "
+                             "of item too powerful for him", served.smith,
+                             served.smith_level, len(left))
                 # Evaluate the newly revealed batch before returning to a
                 # spawn map, where an immediate target could otherwise defer
                 # a weapon or armour upgrade indefinitely.
