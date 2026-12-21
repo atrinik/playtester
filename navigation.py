@@ -13994,8 +13994,11 @@ class FarmCircuitTask(BotTask):
     YIELD_SPIKE_HOURS = 0.5
     OPTIONAL_RARE_DETOUR_INTERVAL = 30 * 60
     # Margins for analyzer picks with aggressive residents, and for the rest.
-    AGGRESSIVE_SAFETY = (0.80, 0.95)
-    PASSIVE_SAFETY = (0.75, 0.90)
+    # Spot lessons raise them only within self_improvement's drift and caps
+    # (heal at most 88%): a 95% heal line healed her through packs she was
+    # winning (2026-12-21).
+    AGGRESSIVE_SAFETY = (0.80, 0.86)
+    PASSIVE_SAFETY = (0.75, 0.84)
 
     def __init__(self, graph: WorldGraph,
                  legs: Sequence[tuple[str, str]], *,
@@ -15977,7 +15980,7 @@ class FarmCircuitTask(BotTask):
                 self._adaptations.get(self._spot_key()))
             # The lines before any lesson: a recall only the raised lines
             # call is no spot lesson (FarmTask.emergency_recall's margin).
-            farm.margin_base = (flee, heal)
+            farm.margin_base = self_improvement.margins(0, flee, heal)
             flee, heal = self_improvement.margins(level, flee, heal)
             farm.safety.flee_below = flee
             farm.safety.heal_below = heal

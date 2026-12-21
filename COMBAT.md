@@ -706,7 +706,8 @@ steps away and keeps her distance. A fielded cone caster casts at packs by
   latest heal is no higher than at the first), healing has stopped keeping
   up (`healing_outpaced`). The hits that pushed her under the heal threshold
   came before the first heal and do not count. She then stops chaining
-  heals: from the heal threshold down she retreats with combat off
+  heals: from the heal threshold (or a higher pack flee line or burst
+  top-up, "Bounded lessons") down she retreats with combat off
   (`healing-outpaced`, 4 s at a time), and an emergency recall fires at the
   heal threshold instead of the flee threshold, when the danger is real
   ([recall for real danger](#recall-for-real-danger-2026-12-18)). At the flee threshold
@@ -2785,7 +2786,7 @@ The rules (`danger.py`, `tasks.FarmTask`):
   would leave her at or below the floor before any heal, a fielded cone
   caster under hostile contact raises her heal line for that tick
   (`SafetyPolicy.enforce` `heal_to`) to where it would not, plus 5%, at
-  most 98%, or to 90% when a `heal_first` lesson applies; the heal takes
+  most 98%, or to 85% when a `heal_first` lesson applies; the heal takes
   the tick, so the cast waits (`cone_fighting` returns False). Only with
   a timed heal she can use now (a healing spell she can afford, a rod
   or a wand): waiting for SP keeps her usual lines, so she never stands
@@ -2899,8 +2900,8 @@ caster (dry or not) or spell-only training (`graded_build`):
   `split` lesson, an out-of-league kind, a set-aside pull among them
   (`reason=set-aside`), a larger pack or a failing outlook
   (`reason=outlook`) still split it. A `heal_first` lesson (owner
-  decision "Tactics auto") still raises her heal line to 90% for its
-  kinds, for six hours.
+  decision "Tactics auto") no longer raises her heal line in a fight
+  her graded line holds ("Bounded lessons", below).
 - **Visible** (`/api/state` `internals.combat`). `danger` shows her
   outlook now (survives, headroom, burst, projected, floor), her last
   graded line, how she last fought a pack (`cast`, `hold` or `melee`,
@@ -2913,6 +2914,50 @@ Accepted limits: cone hits give Wizardry its share of the kill XP on a
 weapon circuit; the cone and the weapon share her action timer, so a cast
 waits for the swing before it; a fielded cone caster keeps the rules
 above unchanged.
+
+### Bounded lessons (2026-12-21, after v1.192.0)
+
+Live, on v1.192.0, her lines on the Underground City's second level read
+heal 0.95 and flee 0.80: the analyzer's lines for a spot with aggressive
+residents, before any lesson. On v1.190.0 one spot lesson had raised them
+to 0.83/0.97, and she healed again and again at 64-82% health instead of
+killing the pack. Once the lesson model answered every time, it also
+kept `heal_first` tactics for small kinds, each topping her up to 90%
+mid-fight, and suggested raising both lines on almost every turn. Now:
+
+- **Base lines.** A spot with aggressive residents starts at flee 80%,
+  heal 86% (`FarmCircuitTask.AGGRESSIVE_SAFETY`); the others at 75% and
+  84% (`PASSIVE_SAFETY`).
+- **Spot lessons are bounded** (`self_improvement.margins`). Each level
+  still adds 3% to the flee line and 2% to the heal line, but all levels
+  together at most `FLEE_DRIFT` (6%) and `HEAL_DRIFT` (4%), and never
+  above `FLEE_CAP` (80%) and `HEAL_CAP` (88%); a base line above its cap
+  is lowered to it. The bounds apply each time a farm trip reads its
+  spot's level, so a level stored before them is clamped too; it still
+  decays as before (`effective_level`).
+- **No lesson over the graded line.** In a fight her graded line holds
+  (`graded_fight_line`), a `heal_first` lesson no longer raises her heal
+  line (`heal_first` `lesson=False`): she heals only in the graded band,
+  or higher for the next burst's own top-up. A fielded cone caster's
+  top-up still heeds it, to `HEAL_FIRST_RATIO` (85%), under the heal cap;
+  other builds raise their heal line for the next burst only in a graded
+  fight, so the lesson no longer moves their lines at all.
+- **Heal at the flee line.** At or below her flee line the farm tick
+  heals up to that line before it steps away (`enforce` `heal_to`): a
+  pack's raised flee line (80% with two near, 94% with three, the cone
+  pack's 85%) can sit above her heal line now, and she would otherwise
+  step away from the pack unhealed. Heals that lose (`healing-outpaced`)
+  still disengage her first, up to the highest of her heal line, the
+  pack's raised flee line and the next burst's top-up (`heal_first`).
+- **Line suggestions stay suggestions.** The lesson model's flee and
+  heal changes are still only shown to the owner (`line_suggestions`);
+  nothing adds them up or applies them. An owner threshold override from
+  chat is the owner's line and is not capped here (it stays 0 to 0.95).
+
+Accepted limits: the flee line on an aggressive spot already sits at its
+cap, so spot lessons there raise only the heal line; `PULL_REST_HEALTH`
+(95%, the rest between pulls on a dangerous spot) is a rest target, not a
+fight line, and is unchanged.
 
 ## Operator assist: a held, idle square (owner decision, 2026-11-16)
 
@@ -3845,8 +3890,8 @@ attackers on her, and two corpse probes were queued mid-fight.
     the weakest attacker beside her. With two or more beside her she
     stands there where the farm map would split them. That is intended
     and bounded by the line: with two near, the line is at least 80%, so
-    on an aggressive spot (heal at 95%) the stand costs at most about 14%
-    of her health before she steps away;
+    the stand costs at most the share between her health when it starts
+    and that line before she steps away;
   - at or below that line she takes a step that gains distance, combat
     off, as the farm's retreat would. With none she is cornered and
     fights the attacker beside her.
