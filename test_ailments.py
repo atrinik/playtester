@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from . import ailments
 from . import constants as c
+from . import web_server
 from .client import AtrinikClient, ClientConfig
 from .model import GameState, Item
 from .navigation import PLANNING, FarmCircuitTask, WorldGraph
@@ -194,6 +195,50 @@ class AilmentCureTests(unittest.TestCase):
         self.assertEqual(self.noted()[-1],
                          "disease=tapeworms cost=food decision=trip")
 
+    def test_lost_food_is_no_cost_where_food_never_drains(self):
+        self.rich()
+        self.client.state.food_obsolete = "on"
+        self.suffer(("disease:tapeworms", "tapeworms", -1))
+        self.assertFalse(
+            self.circuit._needs_disease_cure_purchase(self.client))
+        self.suffer(("disease:flu", "flu", -1))
+        self.assertTrue(
+            self.circuit._needs_disease_cure_purchase(self.client))
+
+    def test_a_cursed_cure_does_not_stand_in_for_the_trip(self):
+        self.rich()
+        self.carry(21, "potion of cure illness (lvl 36)")
+        self.suffer(("disease:flu", "flu", -1))
+        self.assertFalse(
+            self.circuit._needs_disease_cure_purchase(self.client))
+        self.client.state.items[21].flags |= c.ITEM_CURSED
+        self.assertTrue(
+            self.circuit._needs_disease_cure_purchase(self.client))
+
+    def test_a_potion_keeps_a_longer_backoff(self):
+        self.carry(21, "potion of cure illness (lvl 36)")
+        self.suffer(("disease:flu", "flu", -1))
+        self.circuit._cure_retry_at = self.now[0] + 21_600
+        self.assertTrue(asyncio.run(
+            self.circuit._apply_disease_cure(self.client)))
+        self.assertEqual(self.circuit._cure_retry_at, self.now[0] + 21_600)
+
+    def test_the_dashboard_state_lists_them(self):
+        self.suffer(("disease:tapeworms", "tapeworms", -1),
+                    ("poison:4", "poison", 60))
+        self.assertEqual(web_server.ailment_report(self.client.state), [
+            {"kind": "disease", "name": "tapeworms", "cost": "food"},
+            {"kind": "poison", "name": "poison", "cost": ""}])
+
+    def test_a_repeated_poisoning_is_recorded_once(self):
+        for _ in range(3):
+            self.suffer(("poison:4", "poison", 60))
+            self.suffer()
+        self.assertEqual(len(self.noted()), 1)
+        self.now[0] += self.circuit.AILMENT_NOTE_SECONDS
+        self.suffer(("poison:5", "poison", 60))
+        self.assertEqual(len(self.noted()), 2)
+
     def test_the_trip_goes_to_a_priest_then_the_shop(self):
         self.rich()
         self.suffer(("disease:tapeworms", "tapeworms", -1))
@@ -209,7 +254,10 @@ class AilmentCureTests(unittest.TestCase):
         self.assertTrue(trip.task._condition_present(self.client))
         self.client.state.statuses = {}
         self.assertFalse(trip.task._condition_present(self.client))
-        with patch.object(self.circuit._plans, "get", return_value=None):
+        # A priest she could not reach: the shop, and a rebuilt circuit too.
+        self.circuit._temple_cure_retry_at = self.now[0] + 100
+        self.assertIn("_temple_cure_retry_at", self.circuit.backoffs())
+        with patch.object(self.circuit._plans, "get", return_value=priest):
             trip = self.circuit._disease_cure_trip(self.client)
         self.assertEqual(trip.navigation.destination,
                          "/shattered_islands/world_5_58")

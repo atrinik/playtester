@@ -7451,6 +7451,11 @@ class NavigateThenTask(BotTask):
             resolver = getattr(self.navigation.graph, "monster_level", None)
             level = resolver(obj.name, map_object_visual_name(client, obj),
                              map_path=m.path) if resolver else 0
+            rerolled = getattr(self.navigation.graph, "level_rerolled", None)
+            if (rerolled is not None and rerolled(
+                    obj.name, map_object_visual_name(client, obj),
+                    map_path=m.path)):
+                return None  # its authored level says nothing
             if (not 0 < level < int(stats.get("level", 0) or 0) +
                     self.DANGEROUS_LEVEL_GAP or
                     FarmTask.out_of_league(client, obj) or
@@ -14453,8 +14458,11 @@ class FarmCircuitTask(BotTask):
         # What it is, "" while only its symptoms' words show it.
         self._disease_name = ""
         self._ailment_notes: list[tuple[str, str]] = []
-        # The last temple trip for a cure failed: the shop's potion next.
-        self._temple_cure_failed = False
+        # Until when the shop's potion stands in for a priest whose trip
+        # failed.
+        self._temple_cure_retry_at = 0.0
+        # When each ailment note was last recorded (AILMENT_NOTE_SECONDS).
+        self._ailment_noted_at: dict[tuple[str, str], float] = {}
         self._restoration: NavigateThenTask | None = None
         self._restoration_retry_at = 0.0
         # Freeing cursed or damned gear at a temple (_uncurse_due): the
@@ -14533,7 +14541,8 @@ class FarmCircuitTask(BotTask):
         "_cure_funding_retry_at", "_banking_retry_at", "_bank_sync_retry_at",
         "_shopping_retry_at", "_recall_shopping_retry_at",
         "_utility_shopping_retry_at", "_ship_key_retry_at", "_spell_retry_at",
-        "_cure_retry_at", "_restoration_retry_at", "_heal_restock_retry_at",
+        "_cure_retry_at", "_temple_cure_retry_at", "_restoration_retry_at",
+        "_heal_restock_retry_at",
         "_recharge_read_until", "_storage_backoff_until",
         "_uncurse_retry_at", "_uncurse_fetch_retry_at",
     )
@@ -18015,6 +18024,8 @@ class FarmCircuitTask(BotTask):
     DISEASE_TRIP_SECONDS = 2 * 3600.0
     # What every priest asks (Temple.py), and what she keeps back.
     DISEASE_SERVICE_COST = 1_000
+    # The same ailment and decision is recorded once in this long.
+    AILMENT_NOTE_SECONDS = 600.0
 
     def _observe_disease(self, client: AtrinikClient) -> None:
         """Whether she is diseased, and with what: the server's status
@@ -18040,13 +18051,15 @@ class FarmCircuitTask(BotTask):
             # The one that costs her decides.
             self._disease_name = max(
                 (status.name for status in found),
-                key=lambda name: (bool(ailments.disease_cost(name)), name),
+                key=lambda name: (bool(ailments.disease_cost(
+                    name, food_obsolete(client))), name),
                 default="")
         self._note_ailments(client)
 
-    def _disease_costs(self) -> str:
+    def _disease_costs(self, client: AtrinikClient) -> str:
         """What her disease costs her, "" for nothing worth a trip."""
-        return (ailments.disease_cost(self._disease_name)
+        return (ailments.disease_cost(self._disease_name,
+                                      food_obsolete(client))
                 if self._disease_suspected else "")
 
     def _note_ailments(self, client: AtrinikClient) -> None:
@@ -18054,7 +18067,7 @@ class FarmCircuitTask(BotTask):
         changes (``ailment``)."""
         notes = []
         if self._disease_suspected:
-            cost = self._disease_costs()
+            cost = self._disease_costs(client)
             notes.append((f"disease={self._disease_name or 'unknown'} "
                           f"cost={cost or 'none'}", self._ailment_decision(
                               client, InventoryCapabilityTask.PURPOSE_DISEASE)
@@ -18075,9 +18088,16 @@ class FarmCircuitTask(BotTask):
             return
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
-            for what, decision in notes:
-                if (what, decision) not in self._ailment_notes:
-                    recorder("ailment", f"{what} decision={decision}")
+            # A new poisoning a fight, say, is not a new record each time.
+            now = self.clock()
+            self._ailment_noted_at = {
+                note: at for note, at in self._ailment_noted_at.items()
+                if now - at < self.AILMENT_NOTE_SECONDS}
+            for note in notes:
+                if (note not in self._ailment_notes and
+                        note not in self._ailment_noted_at):
+                    self._ailment_noted_at[note] = now
+                    recorder("ailment", f"{note[0]} decision={note[1]}")
         self._ailment_notes = notes
 
     def _ailment_decision(self, client: AtrinikClient, purpose: str) -> str:
@@ -18091,10 +18111,11 @@ class FarmCircuitTask(BotTask):
     @staticmethod
     def _disease_cures(client: AtrinikClient) -> list[Item]:
         return [item for item in client.state.inventory
-                if "cure illness" in item.name.casefold()]
+                if "cure illness" in item.name.casefold() and
+                not item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED)]
 
     def _needs_disease_cure_purchase(self, client: AtrinikClient) -> bool:
-        return (self._disease_suspected and bool(self._disease_costs()) and
+        return (self._disease_suspected and bool(self._disease_costs(client)) and
                 not self._disease_cures(client) and
                 BuyShopUpgradeTask.wallet_value(client) >= 3_000 and
                 self.clock() >= self._cure_retry_at)
@@ -18110,7 +18131,7 @@ class FarmCircuitTask(BotTask):
         """The trip that cures her: the nearest priest she can reach, whose
         cure is certain, ranked off the loop; else the shop's potion."""
         priest = None
-        if not self._temple_cure_failed:
+        if self.clock() >= self._temple_cure_retry_at:
             origin = apartment_exit_origin(client)
             priest = self._plans.get(
                 "disease-cure", self.graph, client,
@@ -18118,6 +18139,10 @@ class FarmCircuitTask(BotTask):
                     self.graph, proxy, origin=origin, essential="cure"))
             if priest is PLANNING:
                 return priest
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("ailment-trip", f"disease={self._disease_name or 'unknown'} " + (
+                f"priest={priest.name}" if priest is not None else "shop"))
         if priest is None:
             return self._new_disease_cure()
 
@@ -18136,10 +18161,6 @@ class FarmCircuitTask(BotTask):
             destination_xy=(priest.x, priest.y), combat_approach=True)
         task.navigation.tolerance = 2
         task.temple_cure = True
-        recorder = getattr(client, "record_action", None)
-        if recorder is not None:
-            recorder("ailment-trip", f"disease={self._disease_name} "
-                                     f"priest={priest.name}")
         return mark_essential(task, "cure")
 
     async def _apply_disease_cure(self, client: AtrinikClient) -> bool:
@@ -18158,7 +18179,8 @@ class FarmCircuitTask(BotTask):
         await client.set_combat(False)
         await client.apply(cure.tag)
         self._cure_apply_at = now
-        self._cure_retry_at = now + 30.0
+        # Never sooner than a trip's own backoff.
+        self._cure_retry_at = max(self._cure_retry_at, now + 30.0)
         log.info("applying identified cure-illness potion")
         return True
 
@@ -20272,24 +20294,23 @@ class FarmCircuitTask(BotTask):
                         # for nothing (the disease resisted him).
                         paid = self._cure.error.startswith(
                             "temple service took payment")
-                        self._temple_cure_failed = not paid
+                        if not paid:
+                            self._temple_cure_retry_at = (
+                                self.clock() + self.DISEASE_TRIP_SECONDS)
                         self._cure_retry_at = self.clock() + (
                             self.PAID_RESTORATION_RETRY_SECONDS if paid
                             else 60.0)
                     else:
-                        self._temple_cure_failed = False
                         self._cure_retry_at = self.clock() + 1800.0
                 elif getattr(self._cure, "temple_cure", False):
                     log.info("disease cured at the temple")
                     self._disease_suspected = False
                     self._disease_name = ""
-                    self._temple_cure_failed = False
                     # What gave it to her may give it again: not a trip each
                     # time.
                     self._cure_retry_at = (
                         self.clock() + self.DISEASE_TRIP_SECONDS)
                 else:
-                    self._temple_cure_failed = False
                     log.info("cure-illness potion acquired; leaving shop to pay")
                     self._cure_retry_at = self.clock() + 30.0
                 self._cure = None

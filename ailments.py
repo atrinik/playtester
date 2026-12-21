@@ -153,10 +153,14 @@ def disease_costs() -> dict[str, str]:
     return costs
 
 
-def disease_cost(name: str) -> str:
+def disease_cost(name: str, food_obsolete: bool = False) -> str:
     """What the disease ``name`` costs her; "unknown" for one the content
-    does not name, which counts as a cost."""
-    return disease_costs().get(plain(name), "unknown")
+    does not name, which counts as a cost. Lost food is no cost where food
+    never drains (hunger.food_obsolete)."""
+    cost = disease_costs().get(plain(name), "unknown")
+    if food_obsolete:
+        cost = "+".join(part for part in cost.split("+") if part != "food")
+    return cost
 
 
 _HIT = re.compile(r"^(?P<who>.+?) hit you for \d+\b", re.I)

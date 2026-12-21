@@ -392,8 +392,7 @@ def recent_hostile_attackers(client: AtrinikClient,
 
 @lru_cache(maxsize=1)
 def authored_monster_speeds() -> dict[str, float]:
-    """The fastest authored speed (moves a server tick, idle) of each
-    monster, by folded name; empty without content."""
+    """The fastest authored speed (moves a server tick) of each monster, by folded name; empty without content."""
     try:
         records = load_archetypes()
     except Exception as error:
@@ -4794,8 +4793,10 @@ class FarmTask(BotTask):
         self.patrol_stalled = False
         # When a retreat last noted holding her square (retreat-hold).
         self._retreat_hold_noted_at = float("-inf")
-        # Whether the last retreat held her square (retreat-hold).
+        # Whether the last retreat held her square (retreat-hold), and until
+        # when she farms on regardless of that far attacker (far_attackers).
         self._retreat_held = False
+        self._farm_on_until = float("-inf")
         # How often each patrol square was passed over for want of a way
         # round the kept-out squares, and those she presses on to (press_on).
         self._patrol_passed_over: dict[tuple[int, int], int] = {}
@@ -10398,6 +10399,8 @@ class FarmTask(BotTask):
     # heal line while the nearest threat is farther than this, in squares,
     # and no step gains on it; noted at most this often (seconds).
     RETREAT_HOLD_DISTANCE = 4
+    # After a hold she farms on this long past that attacker's last hit.
+    FARM_ON_SECONDS = 20.0
     RETREAT_HOLD_NOTE_SECONDS = 30.0
 
     async def low_health_retreat(self, client: AtrinikClient,
@@ -11735,6 +11738,46 @@ class FarmTask(BotTask):
             self._safe_position_history.append((*position, now))
             self._safe_position_history = self._safe_position_history[-12:]
 
+    def far_attackers(self, client: AtrinikClient) -> set[tuple[int, int]]:
+        """The squares within RETREAT_HOLD_DISTANCE of a creature that hit
+        her from farther off, while she farms on (_farm_on_until); else none.
+
+        Her patrol stays out of them: closer, the retreat would take her
+        back a step, and she would pace between the two."""
+        if time.monotonic() >= self._farm_on_until:
+            return set()
+        m = client.state.map
+        attackers = recent_hostile_attackers(client)
+        reach = self.RETREAT_HOLD_DISTANCE
+        return {
+            (px, py) for x, y, obj in m.targets(friendly=False)
+            if any(name in map_object_semantic(client, obj).casefold()
+                   for name in attackers)
+            for wx, wy in ((m.world_x + x - m.width // 2,
+                            m.world_y + y - m.height // 2),)
+            for px in range(wx - reach, wx + reach + 1)
+            for py in range(wy - reach, wy + reach + 1)}
+
+    def farms_on(self, client: AtrinikClient) -> bool:
+        """Whether the hold it was given (retreat-hold) still lets her farm
+        on: at or above her heal line, heals not losing, every recent
+        attacker in view and nothing within RETREAT_HOLD_DISTANCE."""
+        now = time.monotonic()
+        if now >= self._farm_on_until or self._outpaced_until > now:
+            return False
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        stats = client.state.stats
+        ratio = (int(stats.get("hp", 0) or 0) /
+                 max(1, int(stats.get("maxhp", 1) or 1)))
+        seen = [(max(abs(x - cx), abs(y - cy)),
+                 map_object_semantic(client, obj).casefold())
+                for x, y, obj in m.targets(friendly=False)]
+        return (ratio >= self.safety.heal_below and bool(seen) and
+                min(seen)[0] > self.RETREAT_HOLD_DISTANCE and
+                all(any(name in kind for _, kind in seen)
+                    for name in recent_hostile_attackers(client)))
+
     async def invisible_contact_retreat(self, client: AtrinikClient) -> bool:
         """Backtrack toward recent safe ground when an attacker is off-screen."""
         m = client.state.map
@@ -12469,16 +12512,21 @@ class FarmTask(BotTask):
                     return
                 self._last_threat_origin = (
                     m.path, m.world_x, m.world_y, now)
-            self._retreat_held = False
-            if (await self.low_health_retreat(client) and
-                    not self._retreat_held):
-                return
-            if not self._retreat_held:
-                await self.invisible_contact_retreat(client)
-                return
+            if not self.farms_on(client):
+                self._farm_on_until = float("-inf")
+                self._retreat_held = False
+                if (await self.low_health_retreat(client) and
+                        not self._retreat_held):
+                    return
+                if not self._retreat_held:
+                    await self.invisible_contact_retreat(client)
+                    return
             # Healthy, whatever hit her far off and in view, and no step
             # gaining on it: she farms on rather than stand and wait for it
-            # to leave. Her health lines below still turn her back.
+            # to leave. A step of hers toward it makes the step back a gain,
+            # so she does not ask again while it stays far (farms_on). Her
+            # health lines below still turn her back.
+            self._farm_on_until = now + self.FARM_ON_SECONDS
         fighters_near = [entry for entry in safety_threats
                          if entry[0] <= 4 and active_threat(entry)]
         dynamic_flee = self.pack_flee_line(client, fighters_near)
@@ -13127,6 +13175,9 @@ class FarmTask(BotTask):
                          self.pull_avoidance.get(goal, set()))
                 blocks = {(x, y) for path, x, y in self._patrol_blocked
                           if path == client.state.map.path}
+                # Never up to a far attacker she farms on from.
+                far = self.far_attackers(client)
+                avoid = avoid | far
                 # Round one that out-healed her, where a way goes round it:
                 # it is not fought, so its reach is no place to walk.
                 wary = {
@@ -13147,7 +13198,8 @@ class FarmTask(BotTask):
                 hold_reason = "no-step"
                 if not direction and avoid and here != goal:
                     direction, self._patrol_step_through = self.press_on(
-                        client, here, goal, blocks | wary, passer_squares,
+                        client, here, goal, blocks | wary | far,
+                        passer_squares,
                         safe=(ratio >= self.safety.heal_below and
                               not hostile_contact and
                               not any(active_threat(entry)

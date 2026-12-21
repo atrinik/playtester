@@ -4042,7 +4042,9 @@ disease never ends by itself; only a cure removes it (server `disease.c`).
   disease's symptom ("tapeworms hit you ...") counts.
 - **What it costs** (`disease_costs`), from the authored disease: food,
   mana, stats or health. One that costs next to nothing (warts) is harmless;
-  one the content does not name counts as a cost.
+  one the content does not name counts as a cost. Lost food is no cost
+  where food never drains (`food_obsolete`): tapeworms are then harmless,
+  cured with what she carries but not worth a trip.
 - **The cure she has comes first**, on the farm between fights and loot
   (`InventoryCapabilityTask`): spell, rod, wand, scroll, then potion. The
   content's potions are cure illness for a disease and cure sickness for
@@ -4054,13 +4056,16 @@ disease never ends by itself; only a cure removes it (server `disease.c`).
   1,000 copper), ranked off the loop while she farms on; if none, or that
   trip failed, the shop's potion of cure illness. After a temple cure no new
   trip for `DISEASE_TRIP_SECONDS` (2 h): what infected her may do so again.
+  A priest she paid for nothing is not paid again for 6 h.
   Poison is over before any trip would end.
 - **Recorded** as `ailment` (what, its cost, `decision=cure via=...`,
-  `trip` or `carry-on reason=...`) whenever one of these changes, and
-  `ailment-trip`. `/api/state` lists them under `conditions.ailments`.
+  `trip` or `carry-on reason=...`) whenever one of these changes, the same
+  note at most once in `AILMENT_NOTE_SECONDS` (10 min), and `ailment-trip`
+  (the priest or the shop). `/api/state` lists them under `conditions.ailments`.
 
 Accepted limits: the cures run in the farm circuit, so a quest walk does not
-stop for one, and she drinks none mid-fight.
+stop for one, and she drinks none mid-fight. The 6 h after a cure she paid
+for nothing do not outlast a restart of the bot.
 
 ## Patrols in her way (owner request, 2026-12-21)
 
@@ -4076,8 +4081,11 @@ She waited for things to leave. Where she is in no other danger she now acts.
   This also ends the endless wait on a patrol square of her own whose
   neighbours were shut. When it does not apply, the 180 s stall bound stands.
 - **An attacker far off** (`retreat-hold`, on the unseen-contact path): she
-  goes on with her patrol instead of standing until it leaves. Her health
-  lines still turn her back.
+  goes on with her patrol instead of standing until it leaves
+  (`farms_on`), and asks for no retreat while it stays farther than
+  `RETREAT_HOLD_DISTANCE`: one step toward it would make the step back a
+  gain, and she would pace between the two. Her patrol stays out of that
+  distance (`far_attackers`). Her health lines still turn her back.
 - **A kind that out-healed her** is not fought; her patrol goes round its
   detection radius where a way does.
 - **On a walk, one she outruns** (`_slips_by`, `tasks.outruns`). When a lone
@@ -4088,7 +4096,7 @@ She waited for things to leave. Where she is in no other danger she now acts.
 - **On a walk, one that stands in her way** (`_hostile_in_way`,
   `navigation-hostile-in-way`). No way goes round it: she fights it, hit or
   not, as she does a passer-by in her way. Only one in her league (its
-  authored level known and under `DANGEROUS_LEVEL_GAP` (4) above hers, not a
+  authored level known, not rerolled by its spawn, and under `DANGEROUS_LEVEL_GAP` (4) above hers, not a
   kind that out-healed her), with nothing else but passers-by within
   `PASSER_CLEAR`, at or above her heal line, and on no care crossing or
   critical escape. It stays her fight while alone and in reach, down to her

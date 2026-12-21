@@ -12295,6 +12295,42 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             [c.DIRECTION_DELTAS[move[0]][0] for move in client.direct_moves],
             [1])
 
+    def test_farm_patrol_from_a_far_attacker_never_paces(self):
+        # Each step toward it made the step back a gain: she paced between
+        # two squares for good. She walks to a square out of its reach, and
+        # not to one within her hold distance of it.
+        for attacker, last in ((28, 23), (26, 20)):
+            with self.subTest(attacker=attacker):
+                client = self._combat_client()
+                task = self._corridor_retreat(client)
+                task.patrol = [(23, 2)]
+                m = client.state.map
+                start = time.monotonic()
+                task._last_threat_origin = ("/test", 20, 2, start)
+                visited = [(m.world_x, m.world_y)]
+                for tick in range(12):
+                    now = start + tick * 2.1
+                    with patch("time.monotonic", lambda: now), patch(
+                            "time.time", lambda: 1_800_000_000.0 + now):
+                        client.state.messages = [
+                            (time.time(), 2, "ff0000", "skeleton priest hit "
+                             "you for 3 (0) magic damage.")]
+                        m.tiles.clear()
+                        m.tile(8 + attacker - m.world_x, 8 + 2 - m.world_y
+                               ).objects[3] = MapObject(
+                            3, 1, 0, 0, name="skeleton priest",
+                            target_id=300, target_hp=100)
+                        count = len(client.direct_moves)
+                        asyncio.run(task.tick(client))
+                    for direction, _ in client.direct_moves[count:]:
+                        dx, dy = c.DIRECTION_DELTAS[direction]
+                        m.world_x += dx
+                        m.world_y += dy
+                        visited.append((m.world_x, m.world_y))
+                columns = [x for x, _ in visited]
+                self.assertEqual(columns, sorted(columns))
+                self.assertEqual(columns[-1], last)
+
     def test_farm_tick_takes_no_retreat_for_an_ailment_tick(self):
         client = self._combat_client()
         task = self._corridor_retreat(client)
@@ -15385,7 +15421,11 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         def company(client, task):
             self._golem_at(client, 17, target_id=902)
 
-        for level, change in ((50, out_healed), (50, hurt), (50, company),
+        def rerolled(client, task):
+            task.navigation.graph.level_rerolled = (
+                lambda *names, **kwargs: True)
+
+        for level, change in ((50, rerolled), (50, out_healed), (50, hurt), (50, company),
                               (58, None), (0, None)):
             with self.subTest(level=level, change=change):
                 client, task = self._patrol_in_way(level)
@@ -38096,6 +38136,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
             "operator_assisted_copper": 0,
         })
         self.assertEqual(snapshot["conditions"]["depletion_threshold"], 3)
+        self.assertEqual(snapshot["conditions"]["ailments"], [])
         self.assertIn("suggested_level", snapshot["quests"][0])
 
         self.client.state.target_name = "Sera"
