@@ -64258,7 +64258,7 @@ from .test_knowledge import (CuriosityTests, KnowledgeCaptureTests,  # noqa: E40
 
 # Owner-started reading trips (test_reading.py).
 from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
-                           ReadingTripTests, TripReturnTests)
+                           ReadingTripRecallTests, ReadingTripTests, TripReturnTests)
 
 
 if __name__ == "__main__":

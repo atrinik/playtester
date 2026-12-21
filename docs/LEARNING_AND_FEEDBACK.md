@@ -2081,6 +2081,13 @@ every authored or server-written book), and each new row wakes the lead
 reader. Her safety policy runs between stops, every walk defends, heals
 and flees as any walk, an attack where she stands ends that stop and
 three end the trip; a trip ends after 45 minutes and a stop after 150 s.
+Each walk to the next map goes home first by a ready rod of word of
+recall when the walk from her savebed is the shorter or the only one
+(`navigation.recall_first_walk`, as a farm circuit's town trip): live,
+v1.197.0, trips posted while she farmed a deep underground city map ended
+in seconds with no walking route out. A trip that reached none of its
+maps fails with the reason (kept whole, not cut after the map path), so
+no caller reads it as done.
 The trip ends with a summary (talks, pages, signs, bookcases, books by
 outcome, new knowledge rows by kind, what it skipped and why), in her
 actions and in `last_task.summary`, and then, unless the request says
