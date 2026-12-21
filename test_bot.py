@@ -60394,6 +60394,10 @@ class MeleePackClearTests(unittest.TestCase):
                                         caster=None, hp=300)
         client.combat_lessons = Lessons()
         task.outclassed_ids = self.weaker({100, 101, 102})
+        # In the fight: a kobold's light blow (fight contact), the outlook
+        # still holding.
+        client.state.messages.append(
+            (time.time(), 2, "", "kobold hit you for 5 (-5) slash damage."))
         base.tick(client, task)
         self.assertIsNotNone(task._graded)
         self.assertNotIn(base.HEAL, [tag for _, tag in client.fired])
