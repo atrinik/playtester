@@ -779,9 +779,12 @@ class AutoplayTask(BotTask):
         task = await curiosity.outing(client, self.graph, self.safety)
         if task is None:
             return False
-        await client.clear_actions()
-        await client.set_combat(False)
-        await client.clear_target()
+        if task.target.kind != "painting":
+            # A look at a carried painting neither moves her nor drops her
+            # guard (curiosity.py).
+            await client.clear_actions()
+            await client.set_combat(False)
+            await client.clear_target()
         await self._set_child(client, "curiosity", task)
         return True
 
@@ -905,6 +908,9 @@ class AutoplayTask(BotTask):
                 and self.child.status not in (TaskStatus.COMPLETE, TaskStatus.FAILED):
             # Close the dialog a curious talk opened.
             await self.child.abandon(client)
+        if isinstance(self.child, FarmCircuitTask) and self.child is not child:
+            # Likewise for a curious talk where a town trip ended.
+            await self.child.end_town_curiosity(client)
         self.phase = phase
         self.child = child
         await child.start(client)

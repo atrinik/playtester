@@ -52,8 +52,11 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Sequence
 
 from . import self_improvement
-from .local_model import (NoAnswer, Refused, RetryableError, Transport, endpoint_url,
-                          public_host, read_key_file, send, urllib_transport)
+from .local_model import (BACKGROUND_GATE, BACKGROUND_MAX_TOKENS,
+                          BACKGROUND_TEMPERATURE, BACKGROUND_TIMEOUT,
+                          BackgroundGate, NoAnswer, Refused, RetryableError,
+                          Transport, background_wait, endpoint_url, public_host,
+                          read_key_file, send, urllib_transport)
 
 log = logging.getLogger(__name__)
 
@@ -362,8 +365,10 @@ LESSON_RETRY_SECONDS = 60.0
 FIGHT_NOTES = 40
 NOTE_KINDS = 6
 INPUT_CHARACTERS = 6000
-MAX_TOKENS = 3072
-REQUEST_TIMEOUT = 120.0
+# The medium model reasons long (local_model.BACKGROUND_MAX_TOKENS): at
+# 3,072 every lesson request live on 2026-12-21 gave no answer.
+MAX_TOKENS = BACKGROUND_MAX_TOKENS
+REQUEST_TIMEOUT = BACKGROUND_TIMEOUT
 BACKOFF_START = 60.0
 BACKOFF_MAX = 1800.0
 REASON_CHARACTERS = 160
@@ -453,7 +458,8 @@ def build_request(model: str, notes: Sequence[dict[str, Any]]) -> dict[str, Any]
         "model": model,
         "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                      {"role": "user", "content": "Recent fights:\n" + "\n".join(lines)}],
-        "temperature": 0,
+        # Not greedy decoding: local_model.BACKGROUND_TEMPERATURE.
+        "temperature": BACKGROUND_TEMPERATURE,
         "max_tokens": MAX_TOKENS,
         "stream": False,
         # No "think" field (local_model): the gateway keeps reasoning apart.
@@ -570,7 +576,8 @@ class LessonReader:
                  store: Callable[[], Any], character: Callable[[], str],
                  transport: Transport = urllib_transport,
                  clock: Callable[[], float] = time.time,
-                 pace: float = LESSON_SECONDS, timeout: float = REQUEST_TIMEOUT):
+                 pace: float = LESSON_SECONDS, timeout: float = REQUEST_TIMEOUT,
+                 gate: BackgroundGate = BACKGROUND_GATE):
         self.url = endpoint_url(url)
         self.model = model.strip()
         self.tag = f"lessons/{self.model}/{PROMPT_VERSION}"
@@ -578,6 +585,8 @@ class LessonReader:
         self.store, self.character = store, character
         self.transport, self.clock = transport, clock
         self.pace, self.timeout = pace, timeout
+        # The medium node is shared with the lead reader.
+        self.gate = gate
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -702,17 +711,23 @@ class LessonReader:
             fresh = min(self._new, len(notes))
         if not fresh or not notes:
             return LESSON_RETRY_SECONDS
-        with self._lock:
-            self.sent += 1
-            self._new = 0
+        began = self.clock()
+        wait = self.gate.acquire()
+        if wait:
+            return wait
         try:
+            with self._lock:
+                self.sent += 1
+                self._new = 0
             answer = send(self.transport, self.url, self.__key,
                           build_request(self.model, notes), self.timeout, label="lessons")
         except NoAnswer:
             with self._lock:
                 self.no_answer += 1
-            self.next_at = self.clock() + self.pace
-            return self.pace
+            log.info("lessons: no answer (reasoning took the token budget)")
+            wait = background_wait(self.pace, self.clock() - began)
+            self.next_at = self.clock() + wait
+            return wait
         except (Refused, RetryableError) as error:
             self.backoff = min(BACKOFF_MAX, max(BACKOFF_START, self.backoff * 2))
             with self._lock:
@@ -720,8 +735,12 @@ class LessonReader:
                 self.last_error = str(error)[:ERROR_LIMIT]
                 self.last_error_at = self.clock()
                 self._new = max(self._new, fresh)
-            self.next_at = self.clock() + self.backoff
-            return self.backoff
+            # A long failure (a timeout) is spaced like an answer.
+            wait = background_wait(self.backoff, self.clock() - began)
+            self.next_at = self.clock() + wait
+            return wait
+        finally:
+            self.gate.release()
         self.backoff = 0.0
         if self.character() != character:
             # She switched while the answer was on its way: not this one's.
@@ -750,8 +769,9 @@ class LessonReader:
                     f"{entry['line']} line {entry['delta']:+.2f} (owner to confirm): "
                     f"{entry['reason']}"))
             del self._records[:-2 * SUGGESTIONS]
-        self.next_at = self.clock() + self.pace
-        return self.pace
+        wait = background_wait(self.pace, self.clock() - began)
+        self.next_at = self.clock() + wait
+        return wait
 
 
 def build(url: str, *, model: str, key_file: Any, store: Callable[[], Any],

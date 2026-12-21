@@ -88,6 +88,15 @@ def _lead_status(client: Any) -> dict[str, Any]:
         return {"active": False}
 
 
+def _curiosity_status(client: Any) -> dict[str, Any]:
+    """Her curiosity's counters (curiosity.py), or nothing yet."""
+    found = getattr(client, "curiosity", None)
+    try:
+        return found.status() if found is not None else {}
+    except Exception:
+        return {}
+
+
 def _limit(params: dict[str, list[str]], key: str, default: int) -> int:
     """A count from the query string, within 1..WORLD_LIMIT."""
     try:
@@ -1742,6 +1751,7 @@ class WebControlServer:
                 "hypothesis_counts": hypothesis_counts,
                 "world": world, "world_counts": world_counts, "leads": leads,
                 "lead_reader": _lead_status(self.client),
+                "curiosity": _curiosity_status(self.client),
                 "persist_tile_facts": bool(getattr(
                     self.client.config, "persist_tile_facts", False)),
                 "authored_index": getattr(self.client, "authored_content", None) is not None}))

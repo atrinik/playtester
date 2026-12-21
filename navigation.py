@@ -14062,6 +14062,10 @@ class FarmCircuitTask(BotTask):
         self._unreachable_targets: dict[int, float] = {}
         self._resupply: NavigateThenTask | None = None
         self._resupply_retry_at = 0.0
+        # A curious outing where a town trip just ended (curiosity.py,
+        # _tick_town_curiosity), and the town trip it was offered after.
+        self._curious: BotTask | None = None
+        self._curious_after = None
         # Whether the running resupply is a shop purchase or temple food.
         self._resupply_kind = ""
         # Route rankings off the event loop (ROUTING 1.12): the temple's
@@ -18691,7 +18695,7 @@ class FarmCircuitTask(BotTask):
     def safe_for_progression_detour(self, client: AtrinikClient) -> bool:
         """Return whether autoplay may replace this circuit between pulls."""
         if (self._resupply is not None or not self.can_feed_her() or
-                self.child is None):
+                self.child is None or self._curious is not None):
             return False
         farm = self.child.task
         return (isinstance(farm, FarmTask) and
@@ -19701,6 +19705,64 @@ class FarmCircuitTask(BotTask):
             _set_attr(client, "town_trip_map", client.state.map.path)
         return ran
 
+    # A town trip that ended this long ago still offers its outing.
+    TOWN_CURIOSITY_SECONDS = 30.0
+
+    async def _tick_town_curiosity(self, client: AtrinikClient) -> bool:
+        """Where a town trip just ended, off her farm's maps, one short
+        curious outing (curiosity.py) before she walks back: her farm maps
+        seldom hold an NPC or a sign. Its spacing (OUTING_SECONDS), radius
+        and rules are curiosity.py's; nothing hostile may have touched her
+        lately, no trip of the circuit may be running, and it is offered
+        once per town trip. True while one runs."""
+        from . import curiosity
+        if self._curious is not None:
+            if (self._resupply is not None or not self.can_feed_her() or
+                    client.state.map.path in {path for path, _ in self.legs}):
+                # A trip of the circuit took over, or she is back on the farm.
+                await self.end_town_curiosity(client)
+                return False
+            await self._curious.tick(client)
+            if self._curious.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
+                if self._curious.status == TaskStatus.FAILED:
+                    log.info("%s ended: %s", self._curious.name, self._curious.error)
+                self._curious = None
+                await client.clear_actions()
+            return True
+        ended_at = getattr(client, "town_trip_at", None)
+        if (not isinstance(ended_at, (int, float)) or isinstance(ended_at, bool) or
+                ended_at == self._curious_after or
+                time.time() - ended_at > self.TOWN_CURIOSITY_SECONDS):
+            return False
+        where = client.state.map.path
+        if (where != getattr(client, "town_trip_map", None) or
+                where in {path for path, _ in self.legs} or
+                self._resupply is not None or not self.can_feed_her() or
+                getattr(client.state, "target_id", 0) or
+                recent_hostile_contact(client, 15.0)):
+            return False
+        self._curious_after = ended_at
+        # Its walk defends her by her farm's safety lines.
+        farm = self.child.task if self.child is not None else None
+        task = await curiosity.outing(client, self.graph,
+                                      farm.safety if isinstance(farm, FarmTask) else None)
+        if task is None:
+            return False
+        if task.target.kind != "painting":
+            await client.clear_actions()
+        self._curious = task
+        await task.tick(client)
+        return True
+
+    async def end_town_curiosity(self, client: AtrinikClient) -> None:
+        """Stop a town outing early, closing a dialog it opened."""
+        task, self._curious = self._curious, None
+        if task is not None and task.status not in (TaskStatus.COMPLETE,
+                                                     TaskStatus.FAILED):
+            abandon = getattr(task, "abandon", None)
+            if abandon is not None:
+                await abandon(client)
+
     def _start_identification(self, client: AtrinikClient) -> None:
         """Start the identify-all trip she is due for; from her farm's maps
         its time counts (_time_identify_trip)."""
@@ -20348,6 +20410,8 @@ class FarmCircuitTask(BotTask):
                      self.legs[self.leg_index][0])
             return
         if await self._tick_running_service(client):
+            return
+        if await self._tick_town_curiosity(client):
             return
         self._time_identify_trip(client)
         farm = self.child.task

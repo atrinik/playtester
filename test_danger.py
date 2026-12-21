@@ -241,12 +241,57 @@ class LessonReaderTests(unittest.TestCase):
         self.who = ["sera"]
         return danger.LessonReader("http://127.0.0.1:9/v1", model="medium",
                                    store=lambda: self.memory, character=lambda: self.who[0],
-                                   transport=transport, clock=lambda: self.clock[0])
+                                   transport=transport, clock=lambda: self.clock[0],
+                                   gate=danger.BackgroundGate(clock=lambda: self.clock[0]))
 
     def test_no_fight_no_request(self):
         reader = self.reader(answer="{}")
         self.assertEqual(reader.step(), danger.LESSON_RETRY_SECONDS)
         self.assertEqual(self.sent, [])
+
+    def test_a_slow_failure_is_spaced_like_an_answer(self):
+        """A timeout after four minutes waits twice that, not just the
+        back-off: the node it held is shared."""
+        from . import local_model
+        reader = self.reader(answer="{}")
+
+        def slow(url, headers, body, timeout):
+            self.sent.append(json.loads(body))
+            self.clock[0] += 240.0
+            raise TimeoutError()
+
+        reader.transport = slow
+        reader.offer(NOTES[0])
+        self.assertEqual(reader.step(), 480.0)
+        self.assertEqual(reader.next_at, self.clock[0] + 480.0)
+        self.assertEqual(reader.errors, 1)
+        self.assertEqual(reader.step(), 480.0)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_one_background_request_at_a_time(self):
+        """While the lead reader's request holds the shared node, the
+        lessons wait (local_model.BackgroundGate)."""
+        from . import local_model
+        now = [0.0]
+        gate = local_model.BackgroundGate(clock=lambda: now[0])
+        reader = self.reader(answer=json.dumps({"tactics": [], "lines": []}))
+        reader.gate = gate
+        reader.offer(NOTES[0])
+        self.assertEqual(gate.acquire(), 0.0)          # the lead reader's
+        self.assertEqual(reader.step(), local_model.BACKGROUND_BUSY_SECONDS)
+        self.assertEqual(self.sent, [])
+        now[0] += 60.0
+        gate.release()
+        # Twice its 60 s before the next background request.
+        self.assertEqual(reader.step(), 120.0)
+        now[0] += 120.0
+        reader.step()
+        self.assertEqual(len(self.sent), 1)
+        # A short request leaves no shared wait.
+        self.assertEqual(gate.acquire(), 0.0)
+        gate.release()
+        self.assertEqual(gate.acquire(), 0.0)
+        gate.release()
 
     def test_a_lesson_applies_tactics_and_only_suggests_lines(self):
         answer = json.dumps({
