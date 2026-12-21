@@ -437,10 +437,9 @@ class StallSampler:
 
     PERIOD_SECONDS = 0.1
     LATE_SECONDS = 0.25
-    # Deep enough to reach the task that asked: a whole-world search alone is
-    # five or six frames (grid_search < local_path < _transition <
-    # _expand_component_states < drain < ...). Live, six never named it.
-    DEPTH = 14
+    # Deep enough to reach the task that asked: a trip's plan is about 14
+    # frames from grid_search to _replan. Live, six never left the search.
+    DEPTH = 24
 
     def __init__(self, *, late: float = LATE_SECONDS,
                  period: float = PERIOD_SECONDS,
@@ -557,7 +556,7 @@ class LoopWatchdog:
     SAVE_TIMEOUT = 0.2
     # Garbage collection shorter than this is not worth a mention.
     GC_REPORT_SECONDS = 0.1
-    DETAIL_LIMIT = 960
+    DETAIL_LIMIT = 1600
 
     def __init__(self, client: Any = None, *,
                  describe: Callable[[], str] | None = None,

@@ -577,7 +577,8 @@ about 1,000 disconnects, heals cast on a dead connection, and six
 starvations.
 
 - **Rankings run on the planner worker** (`planner.py`). One daemon
-  thread runs submitted plans, survival first: food rankings (the temple
+  thread runs submitted plans, an essential or critical trip's own route
+  first, then survival: food rankings (the temple
   and food merchants), then the heal restock's, then the rest; within a
   priority in order. `BackgroundPlans.get` starts a
   ranking and answers `PLANNING` (falsy) until it is done; the tick
@@ -911,7 +912,7 @@ starvations.
     checks her new inputs' routes back, at the trip's own priority
     (`_voyage_offer`), she stands still.
 
-  A stall's record now keeps 14 frames (`StallSampler.DEPTH`), which reach
+  A stall's record now keeps 24 frames (`StallSampler.DEPTH`), which reach
   the task that asked, and her stall report names the last stall's callers.
 
 Still on the loop, and visible to the watchdog when it runs long: a plan

@@ -982,9 +982,16 @@ def farm_balance(patterns: dict[str, dict], *, stats: dict[str, Any], at: float,
 # blip never files.
 SELF_ITEMS = 20
 STALL_FRAMES = 3
-# The frames after those that a report names as the last stall's callers:
-# enough to pass a whole-world search and reach the task that asked for it.
+# The frames after those that a report names as the last stall's callers,
+# without the search's and the plan's own (STALL_PLUMBING), the same
+# whichever task asked.
 STALL_CALLERS = 8
+STALL_PLUMBING = frozenset(f"navigation.py {function}" for function in (
+    "_expand_component_states", "_component_states", "route_points_iter",
+    "route_points", "route_open_iter", "route_open", "graph_route_open_iter",
+    "_route_points", "_plan_avoiding", "_plan_strict", "_plan_learned",
+    "learned_route", "search", "_plan_tiers", "_plan", "_plan_here",
+    "_plan_off_loop")) | {"route_costs.py drain"}
 SELF_PATTERNS: dict[str, dict[str, Any]] = {
     "loop-stall": {
         "threshold": 10, "days": 2,
@@ -1083,7 +1090,8 @@ def self_pattern(action: str, detail: str, *, map_path: str = "", x: int = 0,
         # one item whichever task asked.
         return (f"self|loop-stall|{' < '.join(frames)}", "loop-stall",
                 {"frames": frames,
-                 "callers": stack[STALL_FRAMES:STALL_FRAMES + STALL_CALLERS]})
+                 "callers": [frame for frame in stack[STALL_FRAMES:]
+                             if frame not in STALL_PLUMBING][:STALL_CALLERS]})
     if action == "autoplay-farm-stall":
         where = public_map(map_path)
         if where is None:

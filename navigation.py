@@ -3187,6 +3187,10 @@ class NavigateTask(BotTask):
         if self._open_plans is None:
             plans = self._open_plans = BackgroundPlans()
             weakref.finalize(self, _forget_plans, plans)
+        if self._open_plans.queued("open") > self.URGENT_QUEUE_SECONDS:
+            # A hung worker: never leave her by the pack until it is replaced.
+            self._open_plans.forget("open")
+            return self.graph_route_open(client, set(excluded))
         twin = self._planning_copy()
         answer = self._open_plans.get(
             "open", self._graph, client,
@@ -11048,6 +11052,7 @@ def town_safely_reachable(client: AtrinikClient, graph: "WorldGraph",
     if key not in _town_reach_cache and len(_town_reach_cache) > 512:
         _town_reach_cache.clear()
         _town_reach_inputs.clear()
+    _town_reach_plans().sweep()
     results = _town_reach_cache.setdefault(key, {})
     for start in _farm_starts(graph, path) or [None]:
         for destination, xy, tolerance in TOWN_SERVICES:
@@ -13072,7 +13077,7 @@ def _plan_on_copy(twin: "NavigateTask", proxy: Any, *, vary: bool = False) -> tu
         twin._keep_search, twin._route_search = False, None
     twin._exclusion_verdict = None
     if (error is not None and planner.worker_generation() is not None and
-            twin._care_staging is None and not twin._exclusion_waited and twin._excluded_edges):
+            not twin._exclusion_waited and twin._excluded_edges):
         # Whether only exclusions closed it is asked of every failed
         # replan (_wait_for_exclusions): whole-world searches, answered
         # here off the loop (live, 25 event-loop stalls in three days,
@@ -13162,6 +13167,12 @@ class BackgroundPlans:
             self.forget(name)
             return False
         return plan is not None
+
+    def sweep(self) -> None:
+        """Drop every result left past RESULT_SECONDS: a name never asked
+        for again would keep its planning client for good."""
+        for name in list(self._plans):
+            self.planning(name)
 
     def queued(self, name: str) -> float:
         """How long ``name``'s plan has waited for the worker to start it;
@@ -17748,8 +17759,7 @@ class FarmCircuitTask(BotTask):
         in CT 130. Live on 2026-12-13 (v1.156.0) four steps in a row held
         the event loop 1.3-1.4 s each while she farmed
         ``underground_city_2_0`` (route_points_iter < drain). A step is a
-        brief job, like a route-death reach search (planner.submit), so an
-        urgent trip still plans behind it rather than on the loop. One
+        brief job, like a route-death reach search (planner.submit). One
         step runs at a time; a step of a search since replaced is dropped,
         and one that runs longer than SAVEBED_STEP_MAX_PENDING_SECONDS is
         given up (the worker replaced, planner.unstick), which restarts

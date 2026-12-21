@@ -46937,12 +46937,19 @@ class FeedbackPatternTests(unittest.TestCase):
         search = ("1.2s late in autoplay; blocked in pathfinding.py:5 grid_search < "
                   "navigation.py:6 local_path < navigation.py:7 _transition < "
                   "navigation.py:8 _expand_component_states < navigation.py:9 "
-                  "_begin_care_staging (9/9 samples)")
+                  "route_points_iter < route_costs.py:1 drain < navigation.py:10 "
+                  "route_points < navigation.py:11 _route_points < navigation.py:12 "
+                  "_plan_avoiding < navigation.py:13 _plan_tiers < navigation.py:14 "
+                  "_plan < navigation.py:15 _plan_here < navigation.py:16 "
+                  "_plan_off_loop < navigation.py:17 _begin_care_staging < "
+                  "navigation.py:18 _care_hold (9/9 samples)")
         key, _, info = fp.self_pattern("event-loop-stall", search)
         self.assertEqual(key, "self|loop-stall|pathfinding.py grid_search < "
                               "navigation.py local_path < navigation.py _transition")
         shown = fp._self_where("loop-stall", key, {
             name: fp._info_value(value) for name, value in info.items()})
+        self.assertEqual(info["callers"], ["navigation.py _begin_care_staging",
+                                           "navigation.py _care_hold"])
         self.assertIn("navigation.py _begin_care_staging", str(shown))
         self.assertIn(", last called from ", str(shown))
         self.assertNotIn("last called from", str(fp._self_where(
@@ -52431,6 +52438,8 @@ class PlanningOffLoopTests(unittest.TestCase):
 
     def test_a_held_exits_way_round_is_searched_on_the_worker(self):
         import threading
+        from . import planner as planner_module
+        from .navigation import PLANNING
 
         graph, client = blocks_graph(detour=False), self.blocks_client()
         searches = self.threads_of(WorldGraph, "_expand_component_states")
@@ -52448,6 +52457,19 @@ class PlanningOffLoopTests(unittest.TestCase):
         self.assertFalse(asyncio.run(trip._bypass_pack_blocked_exit(client)))
         self.assertIn(key, trip._pack_exit_kept)
         self.assertEqual(navigation.route, [edge])
+        self.assertTrue(searches)
+        self.assertNotIn(threading.main_thread(), searches)
+        # A question the worker never takes up is answered on the loop.
+        held = NavigateTask(blocks_graph(), "/goal")
+        release = threading.Event()
+        planner_module.submit(lambda: release.wait(5))
+        try:
+            self.assertIs(held.graph_route_open_off_loop(client, {key}), PLANNING)
+            held._open_plans._plans["open"].submitted_at -= held.URGENT_QUEUE_SECONDS + 1
+            self.assertIs(held.graph_route_open_off_loop(client, {key}), True)
+        finally:
+            release.set()
+        self.assertIn(threading.main_thread(), searches)
         # With a way round, the late answer excludes the exit.
         round_trip = NavigateThenTask(blocks_graph(), "/goal", ArrivedTask())
         round_trip.navigation.status = TaskStatus.RUNNING
@@ -52457,8 +52479,6 @@ class PlanningOffLoopTests(unittest.TestCase):
         self.wait_for(lambda: round_trip.navigation._open_plans._plans["open"].future.done())
         self.assertTrue(asyncio.run(round_trip._bypass_pack_blocked_exit(client)))
         self.assertIn(key, round_trip.navigation._excluded_edges)
-        self.assertTrue(searches)
-        self.assertNotIn(threading.main_thread(), searches)
 
     def test_the_walk_home_for_care_is_planned_on_the_worker(self):
         import threading
@@ -52485,6 +52505,15 @@ class PlanningOffLoopTests(unittest.TestCase):
         self.assertEqual([record["action"] for record in client.decision_history],
                          ["essential-care-staging"])
         self.assertTrue(searches)
+        self.assertNotIn(threading.main_thread(), searches)
+        # Under way, a replan only an exclusion closes waits for it, judged
+        # on the worker too.
+        task._exclude_edge(MapEdge("/start", "/home", 5, 0, 0, 0))
+        task._replan(client)
+        self.wait_for(lambda: task._route_plans._plans["route"].future.done())
+        task._replan(client)
+        self.assertEqual((task.status, task._exclusion_waited),
+                         (TaskStatus.RUNNING, True))
         self.assertNotIn(threading.main_thread(), searches)
         # No walk home: the trip goes on to wait where she stands.
         task = trip()
@@ -52527,6 +52556,11 @@ class PlanningOffLoopTests(unittest.TestCase):
         self.wait_for(lambda: all(plan.future.done() for plan in plans.values()))
         self.assertTrue(ask())
         self.assertTrue(ask(0))      # cached
+        # The other caller never came back: its answer is not kept for good.
+        for plan in plans.values():
+            plan.finished_at -= navigation.BackgroundPlans.RESULT_SECONDS + 1
+        self.assertTrue(ask(0))
+        self.assertEqual(plans, {})
         self.assertTrue(searches)
         self.assertNotIn(threading.main_thread(), searches)
 
