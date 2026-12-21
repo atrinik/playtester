@@ -482,6 +482,61 @@ def _threats(client: Any, graph: Any, farm: FarmTask | None,
     return rows, players
 
 
+# Learned burst kinds the danger readout lists, worst first.
+DANGER_KINDS = 8
+
+
+def _danger(client: Any, farm: FarmTask | None) -> dict[str, Any]:
+    """Her graded danger (FarmTask.danger_outlook; owner request,
+    2026-12-21: make it visible): her outlook now, her last graded fight
+    line and how she last fought a pack as a non-caster build
+    (melee_pack_fight), the cone she clears packs with, and her learned
+    bursts (GameState.combat_kinds), worst first."""
+    stats = client.state.stats
+    maxhp = max(1, int(stats.get("maxhp", 1) or 1))
+    view = None
+    if farm is not None and int(stats.get("maxhp", 0) or 0) > 0:
+        outlook = farm.danger_outlook(client, int(stats.get("hp", 0) or 0) / maxhp)
+        view = {"survives": bool(outlook.survives),
+                "burst_headroom": bool(outlook.burst_headroom),
+                "burst": int(outlook.burst), "projected": round(outlook.projected),
+                "floor_hp": round(outlook.floor_hp), "detail": outlook.detail()}
+    graded = getattr(farm, "_graded", None) if farm is not None else None
+    mode = getattr(farm, "_pack_mode", None) if farm is not None else None
+    spell = farm.pack_cone_spell(client) if farm is not None else None
+    kinds = getattr(client.state, "combat_kinds", None) or {}
+    worst = sorted(((str(name), int((entry or {}).get("burst", 0) or 0))
+                    for name, entry in list(kinds.items()) if isinstance(entry, dict)),
+                   key=lambda row: -row[1])[:DANGER_KINDS]
+    return {
+        "outlook": view,
+        "graded": ({"at": float(graded[0]), "line": float(graded[1]),
+                    "detail": str(graded[2])} if graded else None),
+        "pack": ({"at": float(mode[0]), "mode": str(mode[1]), "size": int(mode[2])}
+                 if mode else None),
+        "pack_cone": spell.name if spell is not None else None,
+        "kinds": [{"name": name, "burst": burst} for name, burst in worst],
+    }
+
+
+def _part(build: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """One readout of the combat section: its error, never the section's."""
+    try:
+        return build()
+    except Exception as error:
+        return {"error": f"{type(error).__name__}: {error}"[:200]}
+
+
+def _lessons(client: Any) -> dict[str, Any]:
+    """Her lessons between fights (danger.LessonReader.status), or
+    {"active": False} when they are off."""
+    lessons = getattr(client, "combat_lessons", None)
+    status = getattr(lessons, "status", None)
+    if lessons is None or not getattr(lessons, "active", False) or status is None:
+        return {"active": False}
+    return status()
+
+
 def combat(client: Any, engine: Any, graph: Any) -> dict[str, Any]:
     """Her heal and flee lines, the SP she keeps for heals and her local
     spell budget, her cone state (a farm's, or a walk's hidden cone
@@ -522,6 +577,8 @@ def combat(client: Any, engine: Any, graph: Any) -> dict[str, Any]:
         "threats": threats, "players_in_view": players,
         "casts": [{"time": float(at), "spell": str(spell)} for at, spell in reversed(casts)],
         "decisions": _decisions(client, COMBAT_ACTIONS),
+        "danger": _part(lambda: _danger(client, farm)),
+        "lessons": _part(lambda: _lessons(client)),
     }
 
 

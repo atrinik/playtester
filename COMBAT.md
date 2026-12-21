@@ -2851,6 +2851,69 @@ lets a pack with an authored caster be fought, though the cone's target
 choice still ranks by hits, not by the caster; with no heal spell and no
 potions the outlook is the raw damage, as before.
 
+### Every build (2026-12-21, after v1.190.0)
+
+Live, v1.190.0 changed nothing for her: the farm circuit had chosen a
+melee build for the Underground City's second level, and every rule
+above but the recall was a fielded cone caster's. In one pack fight she
+logged `safety heal` about forty times in two minutes at 64-82% health
+(her lessons had set her lines to 0.83/0.97, and three threats within
+four tiles raise the flee line to 0.94), lost two minor heals to her own
+swing, split a two-member pack thirteen times at full health and never
+cast the Firestorm she knows. Now, for any build that is not a fielded
+caster (dry or not) or spell-only training (`graded_build`):
+
+- **The graded line** (`graded_fight_line`). In a fight her outlook holds,
+  her flee line is the lower of the fixed one and what the next burst
+  needs: the floor plus that burst, or `BURST_MARGIN` plus the burst and
+  the steady damage until her first heal, plus 5%, never below
+  `GRADED_FLEE_MIN` (50%) (`enforce` `line`). Her heal line is
+  `GRADED_HEAL_BAND` (10%) above it (`enforce` `heal_line`), higher for
+  the next burst (`heal_first`): a heal in that band holds her square
+  while it waits for her timer, as before, instead of a retreat step.
+  Heals that lose (`healing-outpaced`) still disengage her at her fixed
+  lines: a fight her heals do not keep up with is not one she wins. When the outlook fails, the fixed lines decide as before, and the
+  recall rules after them.
+- **Her cone at the adds** (`melee_pack_fight`, `pack_cone_spell`). With
+  a cone spell she knows (Firestorm before Icestorm) and a pack the cone
+  rules would fight (`cone_pack_hopeless` is empty: up to 6 with SP for a
+  cast a member, casters in reach included), she casts it when her SP
+  beyond the healing reserve pays it and her timer allows, at the shot
+  covering the most adds (`best_cone_shot` `adds_first`: an authored
+  caster is never preferred as the target), covering at least two of
+  the fight. While such a cast is due (her SP pays it and the shot
+  exists) she holds combat off between casts, as a fielded caster does
+  (`hold_caster_combat_off`: a hit's retarget is answered at once and a
+  heal does not turn combat back on): her own swing would take the
+  action timer and the server would drop the cast. A cast that fails
+  otherwise (an unselectable target) falls to the weapon rule below. Without SP for it, or without such a shot, her weapon fights.
+- **Her weapon on the adds** (`pack_add_first`). She fights the pack
+  rather than split it while her outlook holds, when all but at most one
+  member are clearly weaker than her by authored level
+  (`weak_threat_count`; up to 4): the add she is on
+  while it stands beside her, else an add before a caster or an
+  out-of-league kind, beside her first, then the most wounded. That
+  overrides `caster_first` in a pack fight. A blind outlook (no hits yet)
+  with stronger members and no cone is no evidence: she splits
+  (`reason=no-cone`, `low-sp`, `no-shot` or the cone's reason). A
+  `split` lesson, an out-of-league kind, a set-aside pull among them
+  (`reason=set-aside`), a larger pack or a failing outlook
+  (`reason=outlook`) still split it. A `heal_first` lesson (owner
+  decision "Tactics auto") still raises her heal line to 90% for its
+  kinds, for six hours.
+- **Visible** (`/api/state` `internals.combat`). `danger` shows her
+  outlook now (survives, headroom, burst, projected, floor), her last
+  graded line, how she last fought a pack (`cast`, `hold` or `melee`,
+  its size),
+  her pack cone and her worst learned bursts; `lessons` shows the lesson
+  thread's counters, notes queued, next turn, tactics and line
+  suggestions (`{"active": false}` when off).
+
+Accepted limits: cone hits give Wizardry its share of the kill XP on a
+weapon circuit; the cone and the weapon share her action timer, so a cast
+waits for the swing before it; a fielded cone caster keeps the rules
+above unchanged.
+
 ## Operator assist: a held, idle square (owner decision, 2026-11-16)
 
 Sera needed 2,865 copper for the temple's remove-depletion prayer and had
