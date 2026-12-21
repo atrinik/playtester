@@ -90,6 +90,15 @@ class LibraryIndexTests(unittest.TestCase):
         # The cabinet holds other treasure and the last bookcase none.
         self.assertEqual(content.libraries, {"/town/library": [(2, 3)]})
         self.assertEqual(content.library_names, {("/town/library", 2, 3): "Magic Items"})
+        content.libraries["/town/library"].append((6, 3))
+        content.library_names[("/town/library", 6, 3)] = "locker"
+        # Her stops carry those names: the ground item she will open.
+        client = SimpleNamespace(authored_content=content, _memory_character="")
+        from . import reading
+        stops, _ = reading.plan(client, SimpleNamespace(dialogue_npcs=(), nodes={}),
+                                "/town/library", talked=set(), read=set())
+        self.assertEqual({(stop.x, stop.name) for stop in stops},
+                         {(2, "Magic Items"), (6, "locker")})
         # Bookcases are no message sources (doors, levers, signs).
         self.assertEqual(content.sources, {})
 

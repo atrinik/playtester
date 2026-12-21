@@ -240,7 +240,8 @@ class AuthoredContent:
     texts: set[str] = field(default_factory=set)
     sources: dict[tuple[str, int, int], list[AuthoredSource]] = field(default_factory=dict)
     libraries: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
-    # A library bookcase's authored name where a map renamed it.
+    # Each library container's name as the server shows it (a map may
+    # rename one, and a few are lockers).
     library_names: dict[tuple[str, int, int], str] = field(default_factory=dict)
     names: set[str] = field(default_factory=set)
     book_titles: dict[str, set[str]] = field(default_factory=dict)
@@ -415,8 +416,9 @@ class AuthoredContent:
             except ValueError:
                 return
             self.libraries.setdefault(key, []).append(square)
-            if obj.get("name"):
-                self.library_names[(key, *square)] = str(obj["name"])
+            shown = obj.get("name") or defaults.get(arch, {}).get("name")
+            if shown:
+                self.library_names[(key, *square)] = str(shown)
             return
         if obj_type == c.TYPE_BOOK:
             self._add_book(obj.get("msg", base.get("msg", "")), str(name),
