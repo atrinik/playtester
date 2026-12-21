@@ -27988,9 +27988,9 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         return [entry["action"] for entry in client.decision_history]
 
     def test_weak_blockers_with_little_damage_call_no_recall(self):
-        client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4)
-        # Her lessons raised the flee line above her health.
-        self.assertGreater(farm.safety.flee_below, 0.80)
+        # Under her flee line (at most self_improvement.FLEE_CAP, 80%).
+        client, circuit, farm, _ = self.blocked_by_weak(0.78, level=4)
+        self.assertGreater(farm.safety.flee_below, 0.78)
         threats = farm.transit_threats(client)
         self.assertEqual((len(threats), farm.weak_threat_count(client, threats)),
                          (2, 2))
@@ -27999,12 +27999,12 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn("emergency-recall-held", self.recall_actions(client))
         # The farm map's own rule is the same.
         self.assertFalse(asyncio.run(farm.emergency_recall(
-            client, ratio=0.80, nearby_count=2, hostile_contact=True,
+            client, ratio=0.78, nearby_count=2, hostile_contact=True,
             weak_count=2)))
         self.assertEqual(client.applied, [])
         # Not clearly weaker than her, the same two no longer call it alone
         # (graded danger, 2026-12-21): only real danger does.
-        client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4, weak=False)
+        client, circuit, farm, _ = self.blocked_by_weak(0.78, level=4, weak=False)
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
         self.assertEqual(client.applied, [])
 
@@ -28176,13 +28176,13 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         return calls
 
     def test_one_weak_blocker_is_fought_instead_of_fled(self):
-        """One weak blocker at 80%, under her lesson-raised flee line: no
-        recall line calls, and the walk's tick skips the low-health
-        retreat and reaches the walk's defence (its passer-by fight)."""
-        client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4)
+        """One weak blocker at 78%, under her flee line: no recall line
+        calls, and the walk's tick skips the low-health retreat and
+        reaches the walk's defence (its passer-by fight)."""
+        client, circuit, farm, _ = self.blocked_by_weak(0.78, level=4)
         m = client.state.map
         del m.tile(m.width // 2, m.height // 2 + 1).objects[3]
-        self.assertGreater(farm.safety.flee_below, 0.80)
+        self.assertGreater(farm.safety.flee_below, 0.78)
         self.assertEqual(self.transit_tick(client, circuit, farm), ["defend"])
         self.assertEqual(client.applied, [])
 
@@ -28311,6 +28311,22 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         farm = circuit.child.task
         self.assertEqual((farm.safety.flee_below, farm.safety.heal_below),
                          si.margins(1, *farm.margin_base))
+        # A stored level-4 lesson from just now (as kept before the lines
+        # were bounded) is clamped when the farm reads it.
+        client.state.farm_adaptations = {trees["path"]: {
+            "level": 4, "updated_at": time.time()}}
+        circuit = self.circuit(client, trees)
+        circuit._adaptations = client.state.farm_adaptations
+        circuit.child = circuit._new_child()
+        farm = circuit.child.task
+        self.assertLessEqual(farm.safety.flee_below, si.FLEE_CAP)
+        self.assertLessEqual(farm.safety.heal_below, si.HEAL_CAP)
+        self.assertLessEqual(farm.safety.heal_below - farm.margin_base[1],
+                             si.HEAL_DRIFT + 1e-9)
+        base = farm.margin_base
+        self.assertEqual((farm.safety.flee_below, farm.safety.heal_below),
+                         (min(si.FLEE_CAP, base[0] + si.FLEE_DRIFT),
+                          min(si.HEAL_CAP, base[1] + si.HEAL_DRIFT)))
 
     def test_no_damage_below_the_base_line_is_held_too(self):
         """Below the spot's base line, too, a threat that does not hurt her
@@ -35806,10 +35822,36 @@ class SelfImprovementTests(unittest.TestCase):
     def test_margins_tighten_per_level_up_to_their_caps(self):
         from . import self_improvement as si
 
-        self.assertEqual(si.margins(0, 0.80, 0.95), (0.80, 0.95))
-        self.assertEqual(tuple(round(v, 6) for v in si.margins(2, 0.80, 0.95)),
-                         (0.86, 0.98))
+        self.assertEqual(si.margins(0, 0.70, 0.80), (0.70, 0.80))
+        self.assertEqual(tuple(round(v, 6) for v in si.margins(1, 0.70, 0.80)),
+                         (0.73, 0.82))
+        # All lessons together move a line by at most its drift.
+        self.assertEqual(tuple(round(v, 6) for v in si.margins(4, 0.70, 0.80)),
+                         (0.76, 0.84))
+        self.assertEqual(si.margins(99, 0.70, 0.80), si.margins(4, 0.70, 0.80))
         self.assertEqual(si.margins(99, 0.80, 0.95), (si.FLEE_CAP, si.HEAL_CAP))
+
+    def test_spot_lessons_never_ratchet_her_lines_near_95_percent(self):
+        """Live, 2026-12-21: an aggressive spot's base heal line was 95%
+        and lessons had raised the lines to 0.83/0.97; she healed at
+        64-82% instead of killing packs. Whatever the level, stored before
+        these bounds or not, her lines stay under the caps."""
+        from . import self_improvement as si
+
+        self.assertLessEqual(si.HEAL_CAP, 0.88)
+        self.assertLessEqual(si.FLEE_CAP, 0.80)
+        for base in (FarmCircuitTask.AGGRESSIVE_SAFETY, FarmCircuitTask.PASSIVE_SAFETY):
+            self.assertLessEqual(base[0], si.FLEE_CAP)
+            self.assertLessEqual(base[1], si.HEAL_CAP)
+            for level in range(0, 10):
+                flee, heal = si.margins(level, *base)
+                self.assertLessEqual(flee, si.FLEE_CAP)
+                self.assertLessEqual(heal, si.HEAL_CAP)
+                self.assertLessEqual(flee - base[0], si.FLEE_DRIFT + 1e-9)
+                self.assertLessEqual(heal - base[1], si.HEAL_DRIFT + 1e-9)
+                self.assertGreater(heal, flee)
+        # Lines a lesson would have set past the caps come back under them.
+        self.assertEqual(si.margins(2, 0.83, 0.97), (si.FLEE_CAP, si.HEAL_CAP))
 
     def test_goals_aggregate_what_to_improve_across_spots(self):
         from .self_improvement import improvement_goals
@@ -60462,6 +60504,89 @@ class MeleePackClearTests(unittest.TestCase):
         task.outclassed_ids = self.weaker({100, 101, 102})
         base.tick(client, task)
         self.assertIn(base.HEAL, [tag for _, tag in client.fired])
+
+    def test_at_a_raised_pack_flee_line_she_heals_before_she_steps_away(self):
+        """Her heal line (at most self_improvement.HEAL_CAP) can sit under a
+        pack's flee line (94% with three near). At that line, with her
+        outlook failing (no graded line), she heals first, as she did when
+        her heal line was 95%, rather than step away unhealed."""
+        base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
+                                        caster=None, hp=333)
+        task.safety.flee_below, task.safety.heal_below = 0.80, 0.86
+        # A learned kobold burst of nearly all her health: no graded line.
+        client.state.combat_kinds = {"kobold": {"burst": 360, "at": time.time()}}
+        client.state.messages.append(
+            (time.time(), 2, "", "kobold hit you for 5 (-5) slash damage."))
+        base.tick(client, task)
+        self.assertIsNone(task._graded)
+        self.assertIn(base.HEAL, [tag for _, tag in client.fired])
+        self.assertEqual(client.direct_moves, [])
+        # With heals losing (healing_outpaced), the disengage still comes
+        # first up to that line: no heal chained before it.
+        base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
+                                        caster=None, hp=333)
+        task.safety.flee_below, task.safety.heal_below = 0.80, 0.86
+        client.state.combat_kinds = {"kobold": {"burst": 360, "at": time.time()}}
+        client.state.messages.append(
+            (time.time(), 2, "", "kobold hit you for 5 (-5) slash damage."))
+        with patch("atrinik_bot.tasks.healing_outpaced", lambda client: True):
+            base.tick(client, task)
+        self.assertNotIn(base.HEAL, [tag for _, tag in client.fired])
+        self.assertIn("healing-outpaced", base.actions(client))
+
+    def test_outpaced_heals_disengage_before_a_burst_top_up(self):
+        """A burst top-up (heal_first) above her capped heal line: with heals
+        losing (healing_outpaced) she disengages rather than chain top-up
+        heals, as she did under the old 95% heal line."""
+        base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
+                                        caster=None, hp=333)
+        task.safety.flee_below, task.safety.heal_below = 0.80, 0.86
+        task.outclassed_ids = self.weaker({100, 101, 102})
+        client.state.messages.append(
+            (time.time(), 2, "", "kobold hit you for 5 (-5) slash damage."))
+        task.heal_first = lambda client, fighters, lesson=True: 0.95
+        with patch("atrinik_bot.tasks.healing_outpaced", lambda client: True):
+            base.tick(client, task)
+        self.assertIsNotNone(task._graded)
+        self.assertNotIn(base.HEAL, [tag for _, tag in client.fired])
+        self.assertIn("healing-outpaced", base.actions(client))
+
+    def test_a_heal_first_lesson_never_lifts_the_graded_line(self):
+        """Live, 2026-12-21: "heal_first" lessons for small kinds (the
+        lesson model answers every time on the fast group) topped her up
+        to 90% in packs she was winning. On the graded line a lesson no
+        longer raises her heal line; off it, it tops her up, bounded."""
+
+        class Lessons:
+            active = True
+
+            @staticmethod
+            def tactic(name):
+                return "heal_first" if name == "kobold" else ""
+
+        base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
+                                        caster=None, hp=300)
+        client.combat_lessons = Lessons()
+        task.outclassed_ids = self.weaker({100, 101, 102})
+        # In the fight: a kobold's light blow (fight contact), the outlook
+        # still holding.
+        client.state.messages.append(
+            (time.time(), 2, "", "kobold hit you for 5 (-5) slash damage."))
+        base.tick(client, task)
+        self.assertIsNotNone(task._graded)
+        self.assertNotIn(base.HEAL, [tag for _, tag in client.fired])
+        self.assertTrue(client.combat[-1])
+        # Off the graded line (no fight her outlook holds) the lesson still
+        # tops her up, to HEAL_FIRST_RATIO, under the heal cap.
+        from . import self_improvement as si
+        self.assertLessEqual(task.HEAL_FIRST_RATIO, si.HEAL_CAP)
+        threats = [(1, 9, 8, client.state.map.tile(9, 8).objects[3])]
+        self.assertEqual(task.pack_tactics(client, threats), {"heal_first"})
+        spell = Item(31, item_type=c.TYPE_SPELL, name="minor healing", extra={"cost": 4})
+        policy = type(task.safety)
+        with patch.object(policy, "_usable_heal", lambda _self, _client: spell):
+            self.assertEqual(task.heal_first(client, threats), task.HEAL_FIRST_RATIO)
+            self.assertEqual(task.heal_first(client, threats, lesson=False), 0.0)
 
 
 class StormWorld:

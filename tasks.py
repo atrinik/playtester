@@ -7092,18 +7092,28 @@ class FarmTask(BotTask):
             return "low-sp"
         return ""
 
-    # A "heal_first" lesson tops her up to this share before she fights on.
-    HEAL_FIRST_RATIO = 0.90
+    # A "heal_first" lesson tops her up to this share before she fights on,
+    # under self_improvement.HEAL_CAP; never in a fight her graded line
+    # holds (heal_first ``lesson``).
+    HEAL_FIRST_RATIO = 0.85
     # The top-up for the next burst aims this share above what it needs.
     HEAL_FIRST_MARGIN = 0.05
 
-    def heal_first(self, client: AtrinikClient, fighters: list) -> float:
+    def heal_first(self, client: AtrinikClient, fighters: list, *,
+                   lesson: bool = True) -> float:
         """The health share she tops up to before she casts again
         (cone_fighting, FarmTask tick's SafetyPolicy.enforce ``heal_to``),
         or 0.0: enough that the next burst (the worst recent one, or a
         learned one of ``fighters``, what hits her or her map) leaves her
         above RECALL_HARD_FLOOR before any heal, or HEAL_FIRST_RATIO with a
-        "heal_first" lesson for them. The graded step before a recall:
+        "heal_first" lesson for them while ``lesson``. The tick passes
+        ``lesson=False`` in a fight her graded line holds
+        (graded_fight_line): a lesson never lifts her heal line above the
+        graded one while she is winning (live, 2026-12-21, "heal_first"
+        lessons for small kinds topped her up to 90% mid-pack); the next
+        burst's own top-up still applies. So only a fielded cone caster's
+        top-up (cone_fighting, and the tick's) heeds the lesson. The
+        graded step before a recall:
         heal, then rejoin. Never above 0.98, and 0.0 unless the heal she
         would use now is a timed heal she can use (a healing spell she can
         afford, a rod or a wand): she fights on rather than wait idle for
@@ -7120,7 +7130,7 @@ class FarmTask(BotTask):
         target = 0.0
         if not view.burst_headroom:
             target = (view.floor_hp + view.burst) / maxhp + self.HEAL_FIRST_MARGIN
-        if "heal_first" in self.pack_tactics(client, fighters):
+        if lesson and "heal_first" in self.pack_tactics(client, fighters):
             target = max(target, self.HEAL_FIRST_RATIO)
         target = min(0.98, target)
         return target if target > ratio else 0.0
@@ -12135,7 +12145,8 @@ class FarmTask(BotTask):
         # (heal_first): to where that burst leaves her above the floor.
         heal_to = (self.heal_first(client, [
             entry for entry in initial_threats
-            if entry[0] <= self.CONE_MAX_RANGE and active_threat(entry)])
+            if entry[0] <= self.CONE_MAX_RANGE and active_threat(entry)],
+            lesson=graded is None)
             if fight_contact and (graded is not None or
                                   self.cone_caster_spell(client) is not None)
             else 0.0)
@@ -12149,7 +12160,12 @@ class FarmTask(BotTask):
             # Shot at by a caster she is not going for: out of its line.
             return
         if (outpaced and
-                self.safety.flee_below < ratio <= self.safety.heal_below):
+                self.safety.flee_below < ratio <=
+                max(self.safety.heal_below, dynamic_flee, heal_to)):
+            # Up to the pack's raised flee line and the next burst's
+            # top-up too: her capped heal line can sit under them, and
+            # neither heal below may chain heals before this disengage
+            # (COMBAT.md, "Bounded lessons").
             # Heals no longer keep up with the damage (healing_outpaced):
             # chaining more of them only spends the health she needs to
             # get away. Disengage now; at the flee threshold healing
@@ -12166,7 +12182,10 @@ class FarmTask(BotTask):
             # A storm pull gives way to the escape rules (storm-pull-abort).
             self.storm_pull_abort(client, "health")
             heal_action = self.safety._heal_action
-            await self.safety.enforce(client)
+            # At her flee line she heals before she steps away, the pack's
+            # raised line included: her heal line may sit under it now
+            # (self_improvement.HEAL_CAP; COMBAT.md, "Bounded lessons").
+            await self.safety.enforce(client, heal_to=dynamic_flee)
             if self.safety._heal_action != heal_action:
                 self._last_action = time.monotonic()
                 return
