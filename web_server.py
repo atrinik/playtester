@@ -68,6 +68,8 @@ STATIC = Path(__file__).with_name("web_static")
 # no plugins, no framing and no <base> rewriting.
 # The longest the Knowledge tab waits for a locked database (seconds).
 KNOWLEDGE_READ_TIMEOUT = 0.25
+# Characters of each world knowledge row /api/knowledge sends.
+WORLD_EXCERPT = 400
 # /api/search (embeddings.py): its scopes and the longest query.
 SEARCH_SCOPES = {"knowledge": embeddings.KNOWLEDGE_KINDS,
                  "situations": embeddings.SITUATION_KINDS}
@@ -1675,6 +1677,9 @@ class WebControlServer:
             # Facts too (facts.py): ?fact_kind=KIND&fact_limit=N.
             observations, counts, busy = [], {}, False
             facts, fact_counts, hypothesis_counts = [], {}, {}
+            # Her world knowledge (knowledge.py): ?world_kind=KIND&world_limit=N,
+            # and her leads. Screened with her private terms when kept.
+            world, world_counts, leads = [], {}, []
             if character:
                 memory = self.client._memory_store()
                 try:
@@ -1693,13 +1698,29 @@ class WebControlServer:
                         character, timeout=KNOWLEDGE_READ_TIMEOUT)
                     hypothesis_counts = memory.fact_counts(
                         character, hypotheses=True, timeout=KNOWLEDGE_READ_TIMEOUT)
+                    world_kind = (params.get("world_kind") or [""])[0]
+                    world = memory.knowledge(
+                        character, kinds=(world_kind,) if world_kind else (),
+                        limit=int((params.get("world_limit") or ["20"])[0]),
+                        timeout=KNOWLEDGE_READ_TIMEOUT)
+                    # A short excerpt each: the chat's context is small, and
+                    # search_knowledge finds the full text by meaning.
+                    world = [{**row, "text": str(row.get("text") or "")[:WORLD_EXCERPT]}
+                             for row in world]
+                    world_counts = memory.knowledge_counts(
+                        character, timeout=KNOWLEDGE_READ_TIMEOUT)
+                    leads = memory.leads(
+                        character, limit=int((params.get("lead_limit") or ["30"])[0]),
+                        timeout=KNOWLEDGE_READ_TIMEOUT)
                 except sqlite3.OperationalError:
                     observations, counts, busy = [], {}, True
                     facts, fact_counts, hypothesis_counts = [], {}, {}
+                    world, world_counts, leads = [], {}, []
             await self._reply(writer, 200, _json_bytes({
                 "observations": observations, "counts": counts, "busy": busy,
                 "facts": facts, "fact_counts": fact_counts,
                 "hypothesis_counts": hypothesis_counts,
+                "world": world, "world_counts": world_counts, "leads": leads,
                 "persist_tile_facts": bool(getattr(
                     self.client.config, "persist_tile_facts", False)),
                 "authored_index": getattr(self.client, "authored_content", None) is not None}))

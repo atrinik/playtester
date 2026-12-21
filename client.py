@@ -37,6 +37,7 @@ from . import embeddings
 from .interpreter import NullInterpreter, SOURCES as _INTERPRETER_SOURCES
 from . import feedback
 from . import feedback_producers
+from . import knowledge
 from . import lock_clarity
 from .observations import AuthoredContent, Observation, ObservationRecorder, text_hash
 from . import post_mortem
@@ -2320,6 +2321,7 @@ class AtrinikClient:
             c.C_MAPSTATS: self._handle_mapstats,
             c.C_INTERFACE: self._handle_interface,
             c.C_BOOK: self._handle_book,
+            c.C_PAINTING: self._handle_painting,
             c.C_PARTY: self._handle_party,
             c.C_KEEPALIVE: self._handle_keepalive,
         }
@@ -2858,6 +2860,10 @@ class AtrinikClient:
                 log.exception("observation not kept")
                 continue
             self._feedback_from_observation(observation.row())
+            try:
+                knowledge.capture_observation(self, observation.row())
+            except Exception:
+                log.exception("observation not kept as knowledge")
             if not found and observation.authored:
                 self._offer_interpreter(character, observation, row_id)
             if self.metrics is not None:
@@ -4498,6 +4504,7 @@ class AtrinikClient:
         interface.text = "".join(texts)
         self.state.interface = interface
         self._offer_dialogue(interface)
+        self._learn_dialogue(interface)
         if update_bank_balance(self.state, interface.text):
             self.set_bank_balance(self.state.bank_balance)
         await self.emit("interface", interface)
@@ -4513,9 +4520,31 @@ class AtrinikClient:
         service.offer(embeddings.NPC, f"npc:{digest}", f"{title}: {interface.text}",
                       {"source": "npc", "name": title, "map": self.state.map.path})
 
+    def _learn_dialogue(self, interface: InterfaceState) -> None:
+        """An NPC's dialog page for her world knowledge (knowledge.py)."""
+        if not interface.title or not interface.text.strip():
+            return
+        try:
+            knowledge.capture_dialogue(self, interface.title, interface.text)
+        except Exception:
+            log.exception("dialogue not kept as knowledge")
+
+    async def _handle_painting(self, cur: Cursor, raw: bytes) -> None:
+        """A painting she looked at (types/painting.c): its text is world
+        knowledge (knowledge.py). The image itself is never fetched."""
+        try:
+            knowledge.capture_painting(self, raw)
+        except Exception:
+            log.exception("painting not kept as knowledge")
+        await self.emit("painting", knowledge.parse_painting(raw))
+
     async def _handle_book(self, cur: Cursor, raw: bytes) -> None:
         self.state.books.append(raw)
         del self.state.books[:-20]
+        try:
+            knowledge.capture_book(self, raw)
+        except Exception:
+            log.exception("book not kept as knowledge")
         self._observe(lambda recorder: recorder.on_book(self.state, raw))
         if b"Quest List" in raw or b"No quests to speak of" in raw:
             # Quest catalog loading depends on verified content tooling. Keep

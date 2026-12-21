@@ -695,8 +695,59 @@ class BotMemory:
             db.execute(
                 """CREATE INDEX IF NOT EXISTS embeddings_by_kind
                    ON embeddings (server, account, character, kind, model, at)""")
+            # What she learned of the world (knowledge.py): NPC dialogue,
+            # book, sign and painting text and item stories, screened with
+            # her private terms. Private: nothing that drafts or files
+            # feedback reads this table. One row a (source, text); a repeat
+            # raises its seen count. At most knowledge.CAPS[kind] rows a
+            # kind, the least recently seen evicted first.
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS knowledge (
+                       id INTEGER PRIMARY KEY,
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       kind TEXT NOT NULL,
+                       source_key TEXT NOT NULL,
+                       name TEXT NOT NULL DEFAULT '',
+                       origin TEXT NOT NULL DEFAULT '',
+                       map TEXT NOT NULL DEFAULT '',
+                       x INTEGER, y INTEGER,
+                       first_at REAL NOT NULL,
+                       last_at REAL NOT NULL,
+                       seen INTEGER NOT NULL DEFAULT 1,
+                       text_hash TEXT NOT NULL,
+                       text TEXT NOT NULL,
+                       read_by TEXT NOT NULL DEFAULT '',
+                       UNIQUE (server, account, character, kind, source_key, text_hash)
+                   )""")
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS knowledge_by_kind
+                   ON knowledge (server, account, character, kind, last_at)""")
+            # Leads a model drew from that knowledge (knowledge.py): a place,
+            # a quest, an item hint or an NPC's need, with the row it came
+            # from. Suggestions only until an errand takes one up.
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS knowledge_leads (
+                       id INTEGER PRIMARY KEY,
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       kind TEXT NOT NULL,
+                       subject TEXT NOT NULL,
+                       detail TEXT NOT NULL DEFAULT '',
+                       map TEXT NOT NULL DEFAULT '',
+                       knowledge_id INTEGER,
+                       model TEXT NOT NULL DEFAULT '',
+                       created_at REAL NOT NULL,
+                       updated_at REAL NOT NULL,
+                       status TEXT NOT NULL DEFAULT 'open',
+                       note TEXT NOT NULL DEFAULT '',
+                       UNIQUE (server, account, character, kind, subject)
+                   )""")
         self._chat_appends = 0
         self._observation_inserts = 0
+        self._knowledge_inserts = 0
         self._fact_inserts = 0
         self._fight_inserts = 0
         self._owner_observation_inserts = 0
@@ -963,6 +1014,182 @@ class BotMemory:
                     ORDER BY first_at, id""",
                 (self.server, self.account, character.casefold(), *keys)).fetchall()
         return [dict(zip(columns, row)) for row in rows]
+
+    def record_knowledge(self, character: str, row: dict[str, Any], *,
+                         caps: dict[str, int], prune_every: int = 50,
+                         timeout: float = OBSERVATION_SAVE_TIMEOUT) -> tuple[int, bool]:
+        """Store one knowledge row (knowledge.Entry.row()), or raise its
+        seen count when the same text came from the same source; returns
+        the row id and whether it is new. Every ``prune_every`` new rows
+        each kind is cut to its cap, the least recently seen first."""
+        folded = character.casefold()
+        at = float(row["at"])
+        with self._connect(timeout) as db:
+            db.execute(
+                """INSERT INTO knowledge
+                       (server, account, character, kind, source_key, name, origin,
+                        map, x, y, first_at, last_at, seen, text_hash, text)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                   ON CONFLICT(server, account, character, kind, source_key, text_hash)
+                   DO UPDATE SET seen = seen + 1,
+                                 last_at = max(last_at, excluded.last_at),
+                                 map = excluded.map, x = excluded.x, y = excluded.y""",
+                (self.server, self.account, folded, str(row["kind"]),
+                 str(row["source_key"])[:300], str(row.get("name") or "")[:200],
+                 str(row.get("origin") or ""), str(row.get("map") or ""),
+                 row.get("x"), row.get("y"), at, at, str(row["text_hash"]),
+                 str(row["text"])[:OBSERVATION_TEXT_LIMIT]))
+            row_id, seen = db.execute(
+                """SELECT id, seen FROM knowledge
+                   WHERE server = ? AND account = ? AND character = ? AND kind = ?
+                     AND source_key = ? AND text_hash = ?""",
+                (self.server, self.account, folded, str(row["kind"]),
+                 str(row["source_key"])[:300], str(row["text_hash"]))).fetchone()
+            if seen == 1:
+                self._knowledge_inserts += 1
+                if self._knowledge_inserts % max(1, prune_every) == 0:
+                    self._prune_knowledge(db, folded, caps)
+        return int(row_id), seen == 1
+
+    def _prune_knowledge(self, db: sqlite3.Connection, character: str,
+                         caps: dict[str, int]) -> None:
+        scope = (self.server, self.account, character)
+        for kind, cap in caps.items():
+            db.execute(
+                """DELETE FROM knowledge WHERE id IN (
+                       SELECT id FROM knowledge
+                       WHERE server = ? AND account = ? AND character = ? AND kind = ?
+                       ORDER BY last_at DESC, id DESC LIMIT -1 OFFSET ?)""",
+                (*scope, kind, max(0, int(cap))))
+
+    KNOWLEDGE_COLUMNS = ("id", "kind", "source_key", "name", "origin", "map", "x", "y",
+                         "first_at", "last_at", "seen", "text", "read_by")
+
+    def knowledge(self, character: str, *, kinds: Iterable[str] = (), limit: int = 100,
+                  unread_by: str = "", newest_first: bool = True,
+                  timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Her knowledge rows, most recently seen first (or oldest first);
+        ``unread_by``: only rows that reader (a model and prompt version)
+        has not read."""
+        query = f"""SELECT {", ".join(self.KNOWLEDGE_COLUMNS)} FROM knowledge
+                    WHERE server = ? AND account = ? AND character = ?"""
+        params: list[Any] = [self.server, self.account, character.casefold()]
+        wanted = [str(kind) for kind in kinds]
+        if wanted:
+            query += f" AND kind IN ({', '.join('?' for _ in wanted)})"
+            params.extend(wanted)
+        if unread_by:
+            query += " AND read_by != ?"
+            params.append(unread_by)
+        query += (" ORDER BY last_at DESC, id DESC" if newest_first
+                  else " ORDER BY first_at, id") + " LIMIT ?"
+        params.append(max(1, min(int(limit), 5000)))
+        with self._connect(timeout) as db:
+            rows = db.execute(query, params).fetchall()
+        return [dict(zip(self.KNOWLEDGE_COLUMNS, row)) for row in rows]
+
+    def knowledge_sources(self, character: str, kind: str, *,
+                          since: float = 0.0, timeout: float = 10.0) -> set[str]:
+        """The source keys of one kind she has knowledge of, seen since."""
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                """SELECT DISTINCT source_key FROM knowledge
+                   WHERE server = ? AND account = ? AND character = ? AND kind = ?
+                     AND last_at >= ?""",
+                (self.server, self.account, character.casefold(), kind,
+                 float(since))).fetchall()
+        return {str(key) for (key,) in rows}
+
+    def knowledge_counts(self, character: str, *, timeout: float = 10.0) -> dict[str, int]:
+        """Stored knowledge rows by kind."""
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                """SELECT kind, count(*) FROM knowledge
+                   WHERE server = ? AND account = ? AND character = ?
+                   GROUP BY kind""",
+                (self.server, self.account, character.casefold())).fetchall()
+        return {kind: int(count) for kind, count in rows}
+
+    def mark_knowledge_read(self, character: str, ids: Iterable[int], reader: str, *,
+                            timeout: float = 10.0) -> None:
+        """Mark rows read by a reader (a model and prompt version)."""
+        marked = [(reader, self.server, self.account, character.casefold(), int(i))
+                  for i in ids]
+        if not marked:
+            return
+        with self._connect(timeout) as db:
+            db.executemany(
+                """UPDATE knowledge SET read_by = ?
+                   WHERE server = ? AND account = ? AND character = ? AND id = ?""",
+                marked)
+
+    LEAD_COLUMNS = ("id", "kind", "subject", "detail", "map", "knowledge_id", "model",
+                    "created_at", "updated_at", "status", "note")
+
+    def record_lead(self, character: str, lead: dict[str, Any], *, cap: int,
+                    timeout: float = 10.0) -> tuple[int, bool]:
+        """Store one lead, or refresh one with the same kind and subject
+        (its detail, map and source updated, its status kept); at most
+        ``cap`` leads, the least recently updated closed ones evicted first,
+        then the oldest. Returns its id and whether it is new."""
+        folded = character.casefold()
+        now = float(lead.get("at") or time.time())
+        with self._connect(timeout) as db:
+            existing = db.execute(
+                """SELECT id FROM knowledge_leads
+                   WHERE server = ? AND account = ? AND character = ? AND kind = ?
+                     AND subject = ?""",
+                (self.server, self.account, folded, str(lead["kind"]),
+                 str(lead["subject"])[:200])).fetchone()
+            if existing:
+                db.execute(
+                    """UPDATE knowledge_leads SET detail = ?, map = ?, knowledge_id = ?,
+                              model = ?, updated_at = ? WHERE id = ?""",
+                    (str(lead.get("detail") or "")[:400], str(lead.get("map") or ""),
+                     lead.get("knowledge_id"), str(lead.get("model") or ""), now,
+                     int(existing[0])))
+                return int(existing[0]), False
+            cursor = db.execute(
+                """INSERT INTO knowledge_leads
+                       (server, account, character, kind, subject, detail, map,
+                        knowledge_id, model, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (self.server, self.account, folded, str(lead["kind"]),
+                 str(lead["subject"])[:200], str(lead.get("detail") or "")[:400],
+                 str(lead.get("map") or ""), lead.get("knowledge_id"),
+                 str(lead.get("model") or ""), now, now))
+            db.execute(
+                """DELETE FROM knowledge_leads WHERE id IN (
+                       SELECT id FROM knowledge_leads
+                       WHERE server = ? AND account = ? AND character = ?
+                       ORDER BY status = 'open' DESC, updated_at DESC, id DESC
+                       LIMIT -1 OFFSET ?)""",
+                (self.server, self.account, folded, max(1, int(cap))))
+            return int(cursor.lastrowid), True
+
+    def leads(self, character: str, *, status: str = "", limit: int = 100,
+              timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Her leads, most recently updated first; one status, or all."""
+        query = f"""SELECT {", ".join(self.LEAD_COLUMNS)} FROM knowledge_leads
+                    WHERE server = ? AND account = ? AND character = ?"""
+        params: list[Any] = [self.server, self.account, character.casefold()]
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY updated_at DESC, id DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 1000)))
+        with self._connect(timeout) as db:
+            rows = db.execute(query, params).fetchall()
+        return [dict(zip(self.LEAD_COLUMNS, row)) for row in rows]
+
+    def set_lead_status(self, character: str, lead_id: int, status: str, note: str = "", *,
+                        timeout: float = 10.0) -> None:
+        with self._connect(timeout) as db:
+            db.execute(
+                """UPDATE knowledge_leads SET status = ?, note = ?, updated_at = ?
+                   WHERE server = ? AND account = ? AND character = ? AND id = ?""",
+                (status, str(note)[:200], time.time(), self.server, self.account,
+                 character.casefold(), int(lead_id)))
 
     def observation_counts(self, character: str, *,
                            timeout: float = 10.0) -> dict[str, int]:

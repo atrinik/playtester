@@ -9,7 +9,9 @@ test_bot) runs them too.
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import unittest
+from pathlib import Path
 
 from . import constants as c
 from .model import GameState, Item
@@ -127,6 +129,187 @@ class SlowExamineTests(unittest.TestCase):
         client.writer = Writer()
         asyncio.run(client.clear_actions())
         self.assertEqual(client.clears_sent, 1)
+
+
+class _KnowledgeClient:
+    """Her state, her memory and her private terms."""
+
+    def __init__(self, directory: str, terms=("secret-account",)):
+        from .memory import BotMemory
+        from .observations import AuthoredContent
+        self.state = GameState(player_tag=1)
+        self.state.player_name = "Sera"
+        self.state.map.path = "/town/square"
+        self.state.map.world_x, self.state.map.world_y = 4, 5
+        self._memory_character = "Sera"
+        self.memory = BotMemory(Path(directory) / "memory.sqlite3", server="s", account="a")
+        self.terms = list(terms)
+        self.observations = None
+        self.authored_content = AuthoredContent()
+        self.learned = []
+
+    def _memory_store(self):
+        return self.memory
+
+    def feedback_private_terms(self):
+        return self.terms
+
+    def knowledge_learned(self, entry, row_id):
+        self.learned.append((entry.kind, row_id))
+
+
+class KnowledgeCaptureTests(unittest.TestCase):
+    """What she reads, hears and looks at is kept privately (knowledge.py)."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.client = _KnowledgeClient(directory.name)
+
+    def rows(self, kind=""):
+        return self.client.memory.knowledge("Sera", kinds=(kind,) if kind else ())
+
+    def test_dialogue_is_kept_once_with_place_and_count(self):
+        from . import knowledge
+        text = "[b]Welcome[/b], Sera! The old mill to the north hides a [a=:x]cellar[/a]."
+        self.assertIsNotNone(knowledge.capture_dialogue(self.client, "Miller Tom", text))
+        self.assertIsNone(knowledge.capture_dialogue(self.client, "Miller Tom", text))
+        (row,) = self.rows("npc")
+        self.assertEqual((row["name"], row["map"], row["x"], row["y"], row["seen"]),
+                         ("Miller Tom", "/town/square", 4, 5, 2))
+        self.assertEqual(row["text"], "Welcome, {activator.name}! The old mill to the "
+                                      "north hides a cellar.")
+        self.assertEqual(self.client.learned, [("npc", row["id"])])
+
+    def test_a_private_term_is_never_kept(self):
+        from . import knowledge
+        from .controls import PLACEHOLDER
+        knowledge.capture_dialogue(
+            self.client, "Banker", "Account secret-account holds 200 gold coins.")
+        (row,) = self.rows("npc")
+        self.assertNotIn("secret-account", row["text"])
+        self.assertIn(PLACEHOLDER, row["text"])
+
+    def test_another_players_name_keeps_nothing(self):
+        from . import knowledge
+        from .observations import ObservationRecorder
+        recorder = ObservationRecorder(lambda: self.client.authored_content)
+        recorder.player_names["kitty"] = 0.0
+        self.client.observations = recorder
+        self.assertIsNone(knowledge.capture_dialogue(
+            self.client, "Herald", "Kitty was the last to slay the dragon here."))
+        self.assertIsNotNone(knowledge.capture_dialogue(
+            self.client, "Herald", "Nobody has slain the dragon of the hills yet."))
+
+    def test_books_kept_by_origin(self):
+        from . import knowledge
+        from .observations import text_hash
+        authored = "The river spirit guards the ford by night and sleeps by day."
+        self.client.authored_content.texts.add(text_hash(authored))
+        self.client.authored_content.book_titles[text_hash(authored)] = {"River Lore"}
+        knowledge.capture_book(self.client, b"[book]Retitled[/book]" + authored.encode() + b"\0")
+        bestiary = ("[title]Bestiary[/title]\nHerein are detailed creatures found in the "
+                    "world around.\n\n[title]ogre[/title]\nA big brute.")
+        knowledge.capture_book(self.client, b"[book]paper tome[/book]" + bestiary.encode())
+        # A player's unsigned writing, and a signed book: never kept.
+        knowledge.capture_book(self.client, b"[book]note[/book]Meet me at the docks later.")
+        knowledge.capture_book(self.client, b"[book]River Lore[/book]" + authored.encode()
+                               + b"\0Kitty\0" + b"2026")
+        rows = {row["origin"]: row for row in self.rows("book")}
+        self.assertEqual(set(rows), {"authored", "generated"})
+        self.assertEqual(rows["authored"]["name"], "River Lore")
+        self.assertTrue(rows["generated"]["text"].startswith("Bestiary\nHerein are detailed"))
+
+    def test_a_painting_is_kept_once_identified(self):
+        from . import knowledge
+        knowledge.capture_painting(self.client, b"paintings/wolf.jpg\0painting\0[i][b]<You "
+                                   b"are unable to decipher the strange runes inscribed upon "
+                                   b"the frame of the painting...>[/b][/i]\0")
+        self.assertEqual(self.rows(), [])
+        knowledge.capture_painting(self.client, b"paintings/wolf.jpg\0painting of the Wolf\0"
+                                   b"The white wolf roams the far reaches of the cold North."
+                                   b"\n[font=pecita]A. Painter[/font]\0")
+        (row,) = self.rows("painting")
+        self.assertEqual((row["source_key"], row["name"]),
+                         ("painting:paintings/wolf.jpg", "painting of the Wolf"))
+        self.assertIn("cold North", row["text"])
+
+    def test_signs_and_item_stories_come_from_kept_observations(self):
+        from . import knowledge
+        knowledge.capture_observation(self.client, {
+            "source_kind": "sign", "source_key": "sign:/town/square:3,3",
+            "source_name": "sign", "text": "Beware: the bridge east is out.",
+            "map": "/town/square", "x": 3, "y": 3, "at": 1.0})
+        knowledge.capture_observation(self.client, {
+            "source_kind": "examine", "source_key": "examine:old sword",
+            "source_name": "old sword",
+            "text": "That is old sword\nThe object has a story:\nForged for the first "
+                    "king of the valley.", "map": "/town/square", "x": 4, "y": 5, "at": 2.0})
+        # An examine without a story teaches nothing new.
+        knowledge.capture_observation(self.client, {
+            "source_kind": "examine", "source_key": "examine:rope", "source_name": "rope",
+            "text": "That is rope\nIt weighs 1.0 kg.", "map": "", "at": 3.0})
+        self.assertEqual({row["kind"]: row["text"] for row in self.rows()},
+                         {"sign": "Beware: the bridge east is out.",
+                          "item": "Forged for the first king of the valley."})
+
+    def test_each_kind_is_kept_to_its_cap(self):
+        from . import knowledge
+        from unittest.mock import patch
+        with patch.dict(knowledge.CAPS, {knowledge.SIGN: 3}):
+            for number in range(60):
+                knowledge.store(self.client, knowledge.Entry(
+                    knowledge.SIGN, f"sign:{number}", "sign", "authored",
+                    f"Sign number {number} says hello.", at=float(number + 1)))
+            knowledge.store(self.client, knowledge.Entry(
+                knowledge.NPC, "npc:x", "Tom", "live", "Hello there traveller.", at=99.0))
+            # Pruned every 50 new rows: after the 50th, 3 signs; 10 more since.
+            self.assertLessEqual(len(self.rows("sign")), 13)
+            self.assertEqual(len(self.rows("npc")), 1)
+            newest = self.rows("sign")[0]["source_key"]
+            self.assertEqual(newest, "sign:59")
+
+    def test_world_knowledge_is_embedded_as_lore_but_not_twice(self):
+        from . import knowledge
+        from .embeddings import LORE, lore_docs
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.BOOK, "book:a", "River Lore", "authored", "An authored book text."))
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.BOOK, "book:b", "paper tome", "generated", "Bestiary of the hills."))
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.PAINTING, "painting:p", "painting", "live", "A waterfall at sunset."))
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.NPC, "npc:t", "Tom", "live", "Hello there traveller."))
+        docs = lore_docs(self.client.memory, "Sera")
+        self.assertEqual({doc.meta["source"] for doc in docs}, {"book", "painting"})
+        self.assertTrue(all(doc.kind == LORE for doc in docs))
+        self.assertEqual(len(docs), 2)
+
+    def test_the_client_keeps_paintings_books_and_dialogue(self):
+        from unittest.mock import patch
+        from .client import AtrinikClient, ClientConfig
+        client = AtrinikClient(ClientConfig())
+        client.state.phase = "playing"
+        calls = []
+        with patch("atrinik_bot.knowledge.capture_painting",
+                   lambda c_, raw: calls.append(("painting", raw))), \
+                patch("atrinik_bot.knowledge.capture_book",
+                      lambda c_, raw: calls.append(("book", raw))):
+            asyncio.run(client._dispatch(c.C_PAINTING, b"p.jpg\0painting\0Text here.\0"))
+            asyncio.run(client._dispatch(c.C_BOOK, b"[book]T[/book]Body"))
+        self.assertEqual([kind for kind, _ in calls], ["painting", "book"])
+
+    def test_nothing_that_drafts_or_files_feedback_reads_it(self):
+        # Dialogue and books hold quest solutions: the public feedback path
+        # must never read her world knowledge.
+        import pathlib
+        here = pathlib.Path(__file__).parent
+        for name in ("feedback.py", "feedback_filer.py", "feedback_producers.py",
+                     "lock_clarity.py"):
+            source = (here / name).read_text()
+            self.assertNotIn("knowledge_leads", source, name)
+            self.assertNotIn(".knowledge(", source, name)
+            self.assertNotIn("from . import knowledge", source, name)
 
 
 if __name__ == "__main__":
