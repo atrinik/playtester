@@ -2945,7 +2945,8 @@ mid-fight, and suggested raising both lines on almost every turn. Now:
   heals up to that line before it steps away (`enforce` `heal_to`): a
   pack's raised flee line (80% with two near, 94% with three, the cone
   pack's 85%) can sit above her heal line now, and she would otherwise
-  step away from the pack unhealed.
+  step away from the pack unhealed. Heals that lose (`healing-outpaced`)
+  still disengage her first, up to the higher of the two lines.
 - **Line suggestions stay suggestions.** The lesson model's flee and
   heal changes are still only shown to the owner (`line_suggestions`);
   nothing adds them up or applies them. An owner threshold override from

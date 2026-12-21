@@ -60397,6 +60397,18 @@ class MeleePackClearTests(unittest.TestCase):
         self.assertIsNone(task._graded)
         self.assertIn(base.HEAL, [tag for _, tag in client.fired])
         self.assertEqual(client.direct_moves, [])
+        # With heals losing (healing_outpaced), the disengage still comes
+        # first up to that line: no heal chained before it.
+        base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
+                                        caster=None, hp=333)
+        task.safety.flee_below, task.safety.heal_below = 0.80, 0.86
+        client.state.combat_kinds = {"kobold": {"burst": 360, "at": time.time()}}
+        client.state.messages.append(
+            (time.time(), 2, "", "kobold hit you for 5 (-5) slash damage."))
+        with patch("atrinik_bot.tasks.healing_outpaced", lambda client: True):
+            base.tick(client, task)
+        self.assertNotIn(base.HEAL, [tag for _, tag in client.fired])
+        self.assertIn("healing-outpaced", base.actions(client))
 
     def test_a_heal_first_lesson_never_lifts_the_graded_line(self):
         """Live, 2026-12-21: "heal_first" lessons for small kinds (the
