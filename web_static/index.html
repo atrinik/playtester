@@ -5,11 +5,17 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#121618">
   <title>Atrinik Observer</title>
-  <link rel="stylesheet" href="/style.css?v=25">
+  <link rel="stylesheet" href="/style.css?v=26">
 </head>
-<body>
+<body class="view-mind">
   <header class="topbar">
     <div class="brand"><b>Atrinik</b> observer <span id="build" class="build" title="Playtester build"></span></div>
+    <!-- Two views (docs/DASHBOARD.md): Mind, a read-only overview, and
+         Live & controls, the map with every panel and control. -->
+    <div class="view-switch" role="group" aria-label="View">
+      <button type="button" data-view="mind" aria-pressed="true" title="Her status, decisions, knowledge and lessons">Mind</button>
+      <button type="button" data-view="live" aria-pressed="false" title="The live map with every panel and control">Live<span class="wide-only"> &amp; controls</span></button>
+    </div>
     <div class="who">
       <strong id="character">No character</strong>
       <span id="level-chip" class="chip">LV —</span>
@@ -19,6 +25,68 @@
     <div class="status"><i id="connection-dot"></i><span id="connection">Connecting…</span></div>
     <div id="alerts" class="alerts" role="status" aria-live="polite"></div>
   </header>
+
+  <!-- Mind: read-only. Every text from her memory is set as text, never
+       as markup; nothing here changes what she does. -->
+  <main id="mind" class="mind" aria-label="Her mind">
+    <!-- Her status and the graph on top; the other cards in balanced
+         columns below. -->
+    <div class="mind-top">
+      <section class="card m-now" aria-labelledby="m-now-title">
+        <h2 id="m-now-title">Now</h2>
+        <div class="m-now-grid">
+          <div>
+            <div id="m-vitals" class="m-vitals"></div>
+            <dl id="m-status" class="m-facts"></dl>
+          </div>
+          <button type="button" id="m-map-open" class="m-map" title="Open the live map and controls" aria-label="Open the live map and controls"><canvas id="m-map" width="320" height="200"></canvas><span>Open live map</span></button>
+        </div>
+      </section>
+      <section class="card m-graph" aria-labelledby="m-graph-title">
+        <div class="row between"><h2 id="m-graph-title">Knowledge graph</h2><span id="m-graph-count" class="muted small"></span></div>
+        <div id="m-graph-kinds" class="chips" role="group" aria-label="Kinds shown in the graph"></div>
+        <div id="m-graph-wrap" class="m-graph-wrap"><svg id="m-graph" role="group" aria-label="Knowledge graph: places, what she read there, the leads it gave and her combat lessons. Arrow keys move between nodes, Enter shows one."></svg></div>
+        <div id="m-graph-detail" class="m-detail"><span class="muted small">Tap a node to see what she knows about it and what it links to.</span></div>
+      </section>
+    </div>
+    <div class="mind-cols">
+      <section class="card m-decisions" aria-labelledby="m-decisions-title">
+        <h2 id="m-decisions-title">Decisions</h2>
+        <p id="m-choices-summary" class="muted small"></p>
+        <div id="m-choices" class="list"><span class="muted">Loading…</span></div>
+        <div class="row between"><h3>What she did and why</h3><label class="small muted"><input type="checkbox" id="m-routine"> Show routine</label></div>
+        <div id="m-ledger" class="list"><span class="muted">Loading…</span></div>
+      </section>
+      <section class="card m-lore" aria-labelledby="m-lore-title">
+        <div class="row between"><h2 id="m-lore-title">Knowledge and lore</h2><input id="m-lore-search" type="search" placeholder="Search her knowledge" autocomplete="off" aria-label="Search her knowledge"></div>
+        <p id="m-lore-summary" class="muted small"></p>
+        <div id="m-lore" class="m-lore-groups"><span class="muted">Loading…</span></div>
+      </section>
+      <section class="card m-combat" aria-labelledby="m-combat-title">
+        <h2 id="m-combat-title">Combat</h2>
+        <div id="m-danger" class="list"></div>
+        <h3>Lessons</h3>
+        <p id="m-lessons-summary" class="muted small"></p>
+        <div id="m-lessons" class="list"><span class="muted">Loading…</span></div>
+        <h3>Recent deaths</h3>
+        <div id="m-deaths" class="list"><span class="muted">None recorded.</span></div>
+      </section>
+      <section class="card m-models" aria-labelledby="m-models-title">
+        <h2 id="m-models-title">Model calls</h2>
+        <div id="m-models" class="m-models-table"><span class="muted">Loading…</span></div>
+      </section>
+      <section class="card m-feedback" aria-labelledby="m-feedback-title">
+        <h2 id="m-feedback-title">Feedback she filed</h2>
+        <p id="m-feedback-summary" class="muted small"></p>
+        <div id="m-feedback" class="list"><span class="muted">Loading…</span></div>
+      </section>
+      <section class="card m-guidance" aria-labelledby="m-guidance-title">
+        <h2 id="m-guidance-title">Your guidance</h2>
+        <div id="m-guidance" class="list"><span class="muted">Loading…</span></div>
+        <p class="muted small">Read-only here: remove guidance in Live &amp; controls → Sera.</p>
+      </section>
+    </div>
+  </main>
 
   <!-- The map is the page; every other panel is a drawer the dock opens.
        Wide screens keep the drawers beside the map; narrower ones slide them
@@ -129,9 +197,13 @@
         <div id="sera-turns" class="sera-turns scroll"></div>
         <div id="sera-proposals" class="list"></div>
         <form id="sera-form" class="row"><input id="sera-input" placeholder="Ask Sera, give a hint, a goal or feedback" autocomplete="off" maxlength="2000"><button>Send</button></form>
-        <h3>Her guidance</h3>
-        <p class="muted small">Hints, goals and told facts apply without Confirm; overrides of her safety rules apply only after Confirm. Remove any of them here or ask Sera to. Anyone who can open this dashboard can chat and confirm.</p>
-        <div id="sera-guidance" class="list"></div>
+        <!-- Folded to one line so the chat keeps its room. -->
+        <details id="sera-guidance-box" class="guidance-strip">
+          <summary id="sera-guidance-summary">Her guidance</summary>
+          <p class="muted small">Hints, goals and told facts apply without Confirm; overrides of her safety rules apply only after Confirm. Remove any of them here or ask Sera to. Anyone who can open this dashboard can chat and confirm.</p>
+          <div id="sera-guidance" class="list"></div>
+          <details id="sera-guidance-ended" class="guidance-ended"><summary id="sera-guidance-ended-summary">Ended</summary><div id="sera-guidance-old" class="list"></div></details>
+        </details>
       </div>
 
       <div id="tab-quests" class="tab scroll">
@@ -280,6 +352,6 @@
     </nav>
   </main>
   <div id="toast" role="status"></div>
-  <script src="/app.js?v=57"></script>
+  <script src="/app.js?v=58"></script>
 </body>
 </html>

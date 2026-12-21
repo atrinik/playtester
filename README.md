@@ -164,6 +164,10 @@ carries a Content-Security-Policy (`default-src 'self'; script-src 'self';
 object-src 'none'; frame-ancestors 'none'; base-uri 'none'`): the page loads
 nothing from elsewhere, runs no inline script, and sets element styles
 through CSSOM rather than inline `style` attributes, which the policy refuses.
+The page opens on **Mind**, a read-only overview of her status, decisions,
+knowledge graph, lore, combat lessons, model calls, feedback and guidance;
+**Live & controls** holds the map and every panel and control
+([docs/DASHBOARD.md](docs/DASHBOARD.md)).
 The page reads her position, vitals, action and task four times a second
 from `GET /api/live`. That light pulse reads only her state's attributes, and
 it sends the map's tiles only when a map update came since the page's
