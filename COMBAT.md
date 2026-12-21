@@ -706,7 +706,8 @@ steps away and keeps her distance. A fielded cone caster casts at packs by
   latest heal is no higher than at the first), healing has stopped keeping
   up (`healing_outpaced`). The hits that pushed her under the heal threshold
   came before the first heal and do not count. She then stops chaining
-  heals: from the heal threshold down she retreats with combat off
+  heals: from the heal threshold (or a higher pack flee line or burst
+  top-up, "Bounded lessons") down she retreats with combat off
   (`healing-outpaced`, 4 s at a time), and an emergency recall fires at the
   heal threshold instead of the flee threshold, when the danger is real
   ([recall for real danger](#recall-for-real-danger-2026-12-18)). At the flee threshold
@@ -2946,7 +2947,8 @@ mid-fight, and suggested raising both lines on almost every turn. Now:
   pack's raised flee line (80% with two near, 94% with three, the cone
   pack's 85%) can sit above her heal line now, and she would otherwise
   step away from the pack unhealed. Heals that lose (`healing-outpaced`)
-  still disengage her first, up to the higher of the two lines.
+  still disengage her first, up to the highest of her heal line, that
+  line and the next burst's top-up (`heal_first`).
 - **Line suggestions stay suggestions.** The lesson model's flee and
   heal changes are still only shown to the owner (`line_suggestions`);
   nothing adds them up or applies them. An owner threshold override from

@@ -27988,9 +27988,9 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         return [entry["action"] for entry in client.decision_history]
 
     def test_weak_blockers_with_little_damage_call_no_recall(self):
-        client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4)
-        # Her lessons raised the flee line above her health.
-        self.assertGreater(farm.safety.flee_below, 0.80)
+        # Under her flee line (at most self_improvement.FLEE_CAP, 80%).
+        client, circuit, farm, _ = self.blocked_by_weak(0.78, level=4)
+        self.assertGreater(farm.safety.flee_below, 0.78)
         threats = farm.transit_threats(client)
         self.assertEqual((len(threats), farm.weak_threat_count(client, threats)),
                          (2, 2))
@@ -27999,12 +27999,12 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn("emergency-recall-held", self.recall_actions(client))
         # The farm map's own rule is the same.
         self.assertFalse(asyncio.run(farm.emergency_recall(
-            client, ratio=0.80, nearby_count=2, hostile_contact=True,
+            client, ratio=0.78, nearby_count=2, hostile_contact=True,
             weak_count=2)))
         self.assertEqual(client.applied, [])
         # Not clearly weaker than her, the same two no longer call it alone
         # (graded danger, 2026-12-21): only real danger does.
-        client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4, weak=False)
+        client, circuit, farm, _ = self.blocked_by_weak(0.78, level=4, weak=False)
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
         self.assertEqual(client.applied, [])
 
@@ -28176,13 +28176,13 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         return calls
 
     def test_one_weak_blocker_is_fought_instead_of_fled(self):
-        """One weak blocker at 80%, under her lesson-raised flee line: no
-        recall line calls, and the walk's tick skips the low-health
-        retreat and reaches the walk's defence (its passer-by fight)."""
-        client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4)
+        """One weak blocker at 78%, under her flee line: no recall line
+        calls, and the walk's tick skips the low-health retreat and
+        reaches the walk's defence (its passer-by fight)."""
+        client, circuit, farm, _ = self.blocked_by_weak(0.78, level=4)
         m = client.state.map
         del m.tile(m.width // 2, m.height // 2 + 1).objects[3]
-        self.assertGreater(farm.safety.flee_below, 0.80)
+        self.assertGreater(farm.safety.flee_below, 0.78)
         self.assertEqual(self.transit_tick(client, circuit, farm), ["defend"])
         self.assertEqual(client.applied, [])
 

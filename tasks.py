@@ -12161,11 +12161,11 @@ class FarmTask(BotTask):
             return
         if (outpaced and
                 self.safety.flee_below < ratio <=
-                max(self.safety.heal_below, dynamic_flee)):
-            # Up to the pack's raised flee line too: her capped heal line
-            # can sit under it, and the flee line's heal below must not
-            # chain heals before this disengage (COMBAT.md, "Bounded
-            # lessons").
+                max(self.safety.heal_below, dynamic_flee, heal_to)):
+            # Up to the pack's raised flee line and the next burst's
+            # top-up too: her capped heal line can sit under them, and
+            # neither heal below may chain heals before this disengage
+            # (COMBAT.md, "Bounded lessons").
             # Heals no longer keep up with the damage (healing_outpaced):
             # chaining more of them only spends the health she needs to
             # get away. Disengage now; at the flee threshold healing
