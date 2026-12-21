@@ -105,6 +105,13 @@ def parser() -> argparse.ArgumentParser:
              "(default: off; the owner turns it on after a supervised voyage)",
     )
     p.add_argument(
+        "--no-curiosity", dest="curiosity", action="store_false",
+        default=os.getenv("ATRINIK_BOT_CURIOSITY", "1").strip().casefold()
+        not in ("0", "false", "no", "off"),
+        help="no curious outings (NPC talks, signs, paintings) and no errands "
+             "from leads (default: on)",
+    )
+    p.add_argument(
         "--learned-route-costs", action="store_true",
         default=os.getenv("ATRINIK_BOT_LEARNED_ROUTE_COSTS", "").strip().casefold()
         in ("1", "true", "yes", "on"),
@@ -1010,6 +1017,7 @@ async def main_async(args: argparse.Namespace) -> None:
         runtime_content_path=args.runtime_content,
         persist_tile_facts=args.persist_tile_facts,
         dialogue_edges=args.dialogue_edges,
+        curiosity=args.curiosity,
         learned_route_costs=args.learned_route_costs,
         route_variety_tolerance=args.route_variety_tolerance,
         operator_character=args.operator_character.strip(),

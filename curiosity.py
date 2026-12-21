@@ -1,0 +1,482 @@
+"""Her curiosity: short detours to learn the world, and errands from leads
+(owner request, 2026-12-20: "Short detours", "Short errands").
+
+**Curiosity** (``CuriosityTask``). Between pulls, when her farm circuit
+says a progression detour is safe (the rule owner hints use), and between
+tasks, autoplay may hand her one short outing (``outing``), at most one
+every ``OUTING_SECONDS``. Each outing does one thing:
+
+- look at a painting she carries that she has not looked at (an apply; the
+  server sends its text, knowledge.py keeps it);
+- walk to an NPC on her map at most ``RADIUS`` squares away whom she has
+  not talked to for ``NPC_AGAIN_SECONDS``, say ``hello`` and follow at most
+  ``MAX_PAGES`` topic links, then close the dialog. Only an NPC whose
+  authored interface (dialogue_edges' module rules) answers ``hello`` with
+  a plain page is chosen, and only plain pages are followed: a page with
+  any action (a teleport, a quest step, an item, an enemy, code, a check)
+  is never asked for, so a curious talk never changes her quests, money or
+  position. At most one talk every ``TALK_SECONDS``;
+- walk next to an authored sign on her map at most ``RADIUS`` squares away
+  that she has not read, and bump it; the observation filter attributes
+  its text (her own bump) and knowledge.py keeps it.
+
+An outing gives up after ``OUTING_LIMIT_SECONDS``, and a target tried once
+is not tried again in this process.
+
+**Errands** (``lead_errand``). A lead (leads.py) of kind place, quest or
+NPC need whose subject names a map of her world graph, or an NPC with an
+interface, may become one walk there, at most one every
+``ERRAND_SECONDS``, under the owner hints' rules (autoplay: prepared for
+trips, not funding a cure, a ready recall, the map not owner-blocked, its
+residents not out of her league, no recent death or pack failure on the
+way) and only to a map whose difficulty is at most her level. A lead is
+tried once (its status: errand, then visited or failed; unresolved when it
+names nothing she can walk to). Her curiosity looks around when she
+arrives. Her rules overrule both: any unsafe state ends the walk as it
+ends any other.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from . import constants as c
+from . import knowledge
+from .tasks import BotTask, TaskStatus
+
+log = logging.getLogger(__name__)
+
+RADIUS = 15
+NPC_AGAIN_SECONDS = 7 * 24 * 3600.0
+OUTING_SECONDS = 600.0
+TALK_SECONDS = 180.0
+OUTING_LIMIT_SECONDS = 90.0
+MAX_PAGES = 4
+PAGE_WAIT_SECONDS = 4.0
+SIGN_WAIT_SECONDS = 2.0
+PAINTING_WAIT_SECONDS = 2.0
+ERRAND_SECONDS = 3600.0
+# After a look found no usable lead, the next look waits this long.
+ERRAND_LOOK_SECONDS = 600.0
+ERRAND_KINDS = ("place", "quest", "npc_need")
+_PLAIN_TAGS = frozenset({"message", "response"})
+
+
+@dataclass(frozen=True)
+class Target:
+    kind: str           # painting | npc | sign
+    key: str
+    name: str
+    map: str = ""
+    x: int = 0
+    y: int = 0
+    tag: int = 0
+    plain: frozenset[str] = frozenset()
+
+
+@functools.lru_cache(maxsize=4096)
+def plain_dialogs(xml_path: str, npc: str) -> frozenset[str]:
+    """The dialogue names an NPC's interface answers with only a plain
+    page: messages and responses (topic links, or close), nothing else, in
+    every interface the server's module for this NPC holds. Empty when the
+    interface does anything the module rules do not model (dispatch, code,
+    regex dialogues, inheritance)."""
+    from .dialogue_edges import compiled_module, server_module
+    path = Path(xml_path)
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return frozenset()
+    module = server_module(path, npc)
+    mine = [interface for interface in root.iter("interface")
+            if compiled_module(path, interface) == module]
+    if not mine:
+        return frozenset()
+    plain: dict[str, bool] = {}
+    for interface in mine:
+        if interface.get("inherit") is not None or \
+                any(child.tag != "dialog" for child in interface):
+            return frozenset()
+        for dialog in interface.findall("dialog"):
+            if dialog.get("regex") is not None or dialog.get("inherit") is not None:
+                return frozenset()
+            name = (dialog.get("name") or "").casefold()
+            ok = bool(name) and all(_plain_child(child) for child in dialog) and \
+                any(child.tag == "message" for child in dialog)
+            plain[name] = plain.get(name, True) and ok
+    return frozenset(name for name, ok in plain.items() if ok)
+
+
+def _plain_child(child: ET.Element) -> bool:
+    if child.tag not in _PLAIN_TAGS:
+        return False
+    if child.tag == "message":
+        return not len(child)
+    if set(child.attrib) - {"destination", "message", "action"}:
+        return False
+    return (child.get("action") or "") in ("", "close") and not len(child)
+
+
+class Curiosity:
+    """Her curiosity's state for one connection (``state(client)``)."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.last_outing = float("-inf")
+        self.last_talk = float("-inf")
+        self.tried: set[str] = set()
+        self.last_errand = float("-inf")
+        self.next_errand_look = float("-inf")
+        self.errand_lead: int | None = None
+
+    def due(self) -> bool:
+        return self.clock() - self.last_outing >= OUTING_SECONDS
+
+
+def state(client: Any) -> Curiosity:
+    found = getattr(client, "curiosity", None)
+    if found is None:
+        found = client.curiosity = Curiosity()
+    return found
+
+
+def enabled(client: Any) -> bool:
+    return bool(getattr(getattr(client, "config", None), "curiosity", True))
+
+
+def _known(client: Any, kind: str, since: float = 0.0) -> set[str]:
+    character = getattr(client, "_memory_character", "")
+    if not character:
+        return set()
+    try:
+        return client._memory_store().knowledge_sources(character, kind, since=since,
+                                                        timeout=0.25)
+    except Exception:
+        return set()
+
+
+def _distance(client: Any, x: int, y: int) -> int:
+    m = client.state.map
+    return max(abs(m.world_x - x), abs(m.world_y - y))
+
+
+def next_target(client: Any, graph: Any) -> Target | None:
+    """Her next curious look, nearest first: a carried painting, then an
+    NPC, then a sign; None when nothing new is near."""
+    cur = state(client)
+    m = client.state.map
+    if not m.path:
+        return None
+    looked = {key.split(":", 1)[1] for key in _known(client, knowledge.PAINTING)}
+    for item in client.state.inventory:
+        if item.item_type != c.TYPE_PAINTING or item.flags & c.ITEM_UNPAID:
+            continue
+        key = f"painting-item:{item.name.casefold()}"
+        if key in cur.tried or not item.name:
+            continue
+        # Its image resource is unknown before the look: tried once a
+        # process by name, and skipped once any painting of that name is in.
+        if any(item.name.casefold() in name for name in looked):
+            continue
+        return Target("painting", key, item.name, tag=item.tag)
+    if cur.clock() - cur.last_talk >= TALK_SECONDS:
+        talked = _known(client, knowledge.NPC, since=time.time() - NPC_AGAIN_SECONDS)
+        map_root = Path(getattr(graph, "map_root", "") or ".")
+        npcs = []
+        for source, x, y, name, resource in getattr(graph, "dialogue_npcs", ()):
+            if source != m.path or _distance(client, x, y) > RADIUS:
+                continue
+            key = f"npc:{source}:{name.casefold()}"
+            if key in talked or key in cur.tried:
+                continue
+            plain = plain_dialogs(str(map_root / resource.lstrip("/")), name)
+            if "hello" not in plain:
+                continue
+            npcs.append((_distance(client, x, y), Target("npc", key, name, source, x, y,
+                                                         plain=plain)))
+        if npcs:
+            return min(npcs, key=lambda pair: pair[0])[1]
+    content = getattr(client, "authored_content", None)
+    if content is not None:
+        read = _known(client, knowledge.SIGN)
+        signs = []
+        for (source, x, y), found in content.sources.items():
+            if source != m.path or _distance(client, x, y) > RADIUS:
+                continue
+            for item in found:
+                if item.kind != "sign" or not item.msg_hash or item.key in read or \
+                        item.key in cur.tried:
+                    continue
+                signs.append((_distance(client, x, y),
+                              Target("sign", item.key, item.name, source, x, y)))
+        if signs:
+            return min(signs, key=lambda pair: pair[0])[1]
+    return None
+
+
+class CuriosityTask(BotTask):
+    """One short outing (module docstring)."""
+
+    def __init__(self, graph: Any, target: Target, *, clock=time.monotonic):
+        super().__init__(f"curiosity:{target.kind}:{target.name}")
+        self.graph = graph
+        self.target = target
+        self.clock = clock
+        self.child: BotTask | None = None
+        self.stage = "approach"
+        self.started = 0.0
+        self.waited_from = 0.0
+        self.asked: list[str] = []
+        self.pages = 0
+        self.last_text = ""
+
+    async def start(self, client: Any) -> None:
+        await super().start(client)
+        self.started = self.clock()
+        cur = state(client)
+        cur.tried.add(self.target.key)
+        cur.last_outing = self.started
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("curiosity", f"{self.target.kind}: {self.target.name}")
+
+    async def tick(self, client: Any) -> None:
+        if self.status == TaskStatus.READY:
+            await self.start(client)
+        if self.clock() - self.started > OUTING_LIMIT_SECONDS:
+            await self._close(client)
+            self.fail(f"curiosity outing ran over {OUTING_LIMIT_SECONDS:.0f} s")
+            return
+        kind = self.target.kind
+        if kind == "painting":
+            await self._painting(client)
+        elif self.stage == "approach":
+            await self._approach(client)
+        elif kind == "npc":
+            await self._talk(client)
+        else:
+            await self._sign(client)
+
+    async def _painting(self, client: Any) -> None:
+        if self.stage == "approach":
+            if self.target.tag not in client.state.items:
+                self.fail("the painting is gone")
+                return
+            await client.apply(self.target.tag)
+            self.stage, self.waited_from = "look", self.clock()
+            return
+        if self.clock() - self.waited_from >= PAINTING_WAIT_SECONDS:
+            self.complete()
+
+    async def _approach(self, client: Any) -> None:
+        from .navigation import NavigateTask
+        m = client.state.map
+        if m.path != self.target.map:
+            self.fail("she left the map")
+            return
+        near = 2 if self.target.kind == "npc" else 1
+        if _distance(client, self.target.x, self.target.y) <= near:
+            self.child = None
+            self.stage, self.waited_from = "act", self.clock()
+            return
+        if self.child is None:
+            self.child = NavigateTask(self.graph, self.target.map,
+                                      (self.target.x, self.target.y), tolerance=near)
+        await self.child.tick(client)
+        if self.child.status == TaskStatus.FAILED:
+            self.fail(f"could not walk there: {self.child.error}")
+        elif self.child.status == TaskStatus.COMPLETE and \
+                _distance(client, self.target.x, self.target.y) > near:
+            self.fail("the walk ended short of it")
+
+    async def _talk(self, client: Any) -> None:
+        name = self.target.name
+        if not self.asked:
+            state(client).last_talk = self.clock()
+            await client.talk("hello", name)
+            self.asked.append("hello")
+            self.waited_from = self.clock()
+            return
+        interface = client.state.interface
+        if interface is None or interface.title.casefold() != name.casefold() or \
+                interface.text == self.last_text:
+            if self.clock() - self.waited_from > PAGE_WAIT_SECONDS:
+                await self._close(client)
+                if self.pages:
+                    self.complete()
+                else:
+                    self.fail(f"{name} did not answer")
+            return
+        self.last_text = interface.text
+        self.pages += 1
+        topic = self._next_topic(interface.links)
+        if topic is None or self.pages >= MAX_PAGES:
+            await self._close(client)
+            self.complete()
+            return
+        await client.talk(topic, name)
+        self.asked.append(topic.casefold())
+        self.waited_from = self.clock()
+
+    def _next_topic(self, links: list[str]) -> str | None:
+        import re
+        for link in links:
+            match = re.search(r"\[a=([^:\]]*):([^\]]*)\]", link)
+            if not match:
+                continue
+            action, destination = match.groups()
+            topic = destination.strip()
+            if action or not topic or topic.startswith("/"):
+                continue
+            if topic.casefold() in self.target.plain and topic.casefold() not in self.asked:
+                return topic
+        return None
+
+    async def _close(self, client: Any) -> None:
+        interface = client.state.interface
+        if self.target.kind != "npc" or interface is None or \
+                interface.title.casefold() != self.target.name.casefold():
+            return
+        try:
+            await client.send_talk_close()
+        except ConnectionError:
+            raise
+        except Exception:
+            log.debug("curiosity: closing the dialog failed", exc_info=True)
+
+    async def _sign(self, client: Any) -> None:
+        if self.stage == "act":
+            m = client.state.map
+            dx, dy = self.target.x - m.world_x, self.target.y - m.world_y
+            step = (max(-1, min(1, dx)), max(-1, min(1, dy)))
+            if step == (0, 0):
+                # On its square already: stepping on was the read.
+                self.complete()
+                return
+            direction = next((d for d, delta in c.DIRECTION_DELTAS.items()
+                              if delta == step), 0)
+            # A bump into it (or a step onto it): the observation filter
+            # attributes its text to her own move.
+            await client.move(direction)
+            self.stage, self.waited_from = "read", self.clock()
+            return
+        if self.clock() - self.waited_from >= SIGN_WAIT_SECONDS:
+            self.complete()
+
+
+async def outing(client: Any, graph: Any) -> CuriosityTask | None:
+    """Her next outing when one is due and something new is near."""
+    if not enabled(client):
+        return None
+    cur = state(client)
+    if not cur.due():
+        return None
+    target = next_target(client, graph)
+    if target is None:
+        # Nothing new here: look again after the usual spacing.
+        cur.last_outing = cur.clock()
+        return None
+    return CuriosityTask(graph, target, clock=cur.clock)
+
+
+# Errands from leads.
+
+def resolve_lead(graph: Any, lead: dict[str, Any]) -> tuple[str, tuple[int, int] | None] | None:
+    """Where a lead's subject is: an NPC with an interface (its map and
+    square), else a map whose name it is; None when ambiguous or unknown."""
+    subject = " ".join(str(lead.get("subject") or "").split()).casefold()
+    if not subject:
+        return None
+    npcs = {(source, x, y) for source, x, y, name, _ in getattr(graph, "dialogue_npcs", ())
+            if name.casefold() == subject}
+    if len(npcs) == 1:
+        source, x, y = next(iter(npcs))
+        return source, (x, y)
+    if npcs:
+        return None
+    maps = sorted(path for path, node in graph.nodes.items()
+                  if node.name and node.name.casefold() == subject)
+    if len(maps) == 1:
+        return maps[0], None
+    return None
+
+
+def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | None] | None:
+    """The next open lead she may walk to (``usable(path)`` applies the
+    owner hints' safety rules), marking leads that name nothing walkable
+    unresolved; None when none, or one ran within ERRAND_SECONDS."""
+    if not enabled(client):
+        return None
+    cur = state(client)
+    now = cur.clock()
+    if now - cur.last_errand < ERRAND_SECONDS or now < cur.next_errand_look:
+        return None
+    cur.next_errand_look = now + ERRAND_LOOK_SECONDS
+    character = getattr(client, "_memory_character", "")
+    if not character:
+        return None
+    memory = client._memory_store()
+    try:
+        leads = memory.leads(character, status="open", limit=50, timeout=0.25)
+    except Exception:
+        return None
+    level = int(client.state.stats.get("level", 0) or 0)
+    for lead in leads:
+        if lead.get("kind") not in ERRAND_KINDS:
+            continue
+        found = resolve_lead(graph, lead)
+        if found is None:
+            _set_status(client, lead["id"], "unresolved", "names no map or NPC she knows")
+            continue
+        path, xy = found
+        node = graph.nodes.get(path)
+        if node is None or (node.difficulty and node.difficulty > level):
+            continue
+        if path == client.state.map.path:
+            _set_status(client, lead["id"], "visited", f"already on {path}")
+            continue
+        if not usable(path):
+            continue
+        return lead, path, xy
+    return None
+
+
+def _set_status(client: Any, lead_id: int, status: str, note: str) -> None:
+    character = getattr(client, "_memory_character", "")
+    if not character:
+        return
+    try:
+        client._memory_store().set_lead_status(character, lead_id, status, note,
+                                               timeout=0.25)
+    except Exception:
+        log.debug("lead status not kept", exc_info=True)
+
+
+def errand_started(client: Any, lead: dict[str, Any], path: str) -> None:
+    cur = state(client)
+    cur.last_errand = cur.clock()
+    cur.errand_lead = int(lead["id"])
+    _set_status(client, lead["id"], "errand", f"walking to {path}")
+    recorder = getattr(client, "record_action", None)
+    if recorder is not None:
+        recorder("lead-errand", f"{lead['kind']}: {lead['subject']} -> {path}")
+
+
+def errand_ended(client: Any, ok: bool, detail: str) -> None:
+    cur = state(client)
+    if cur.errand_lead is None:
+        return
+    _set_status(client, cur.errand_lead, "visited" if ok else "failed", detail)
+    recorder = getattr(client, "record_action", None)
+    if recorder is not None:
+        recorder("lead-errand-done" if ok else "lead-errand-failed",
+                 f"{cur.errand_lead}: {detail}")
+    cur.errand_lead = None
+    # Look around where she arrived at once.
+    cur.last_outing = float("-inf")

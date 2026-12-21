@@ -229,6 +229,10 @@ class ClientConfig:
     # exits (dialogue_edges.py). Off (the default) plans exactly as before;
     # the owner turns it on after one supervised voyage.
     dialogue_edges: bool = False
+    # Her curiosity (curiosity.py): short outings to talk to NPCs, read
+    # signs and look at paintings, and errands from leads. On by default
+    # (owner decision, 2026-12-20); --no-curiosity turns it off.
+    curiosity: bool = True
     # docs/ROUTING.md P6/P7: plan with learned route costs, errand budgets
     # and the essential override (route_costs.py). Off (the default), plans
     # and farm choices are as before and the learned ones run in the shadow
@@ -4842,6 +4846,12 @@ class AtrinikClient:
                                     match.group(3))
             return
         await self.command(command)
+
+    async def send_talk_close(self) -> None:
+        """End the open NPC dialog (TALK_CLOSE), as a close link does."""
+        await self.send(Packet(c.S_TALK).u8(c.TALK_CLOSE))
+        self.state.interface = None
+        await self.emit("interface_closed", None)
 
     async def choose_interface_link(self, index: int) -> None:
         interface = self.state.interface

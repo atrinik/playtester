@@ -62621,7 +62621,8 @@ from .test_movement import (DoorStepTests, LivePulseTests,  # noqa: E402,F401
 
 
 # Her knowledge of the world and the slow gear examine (test_knowledge.py).
-from .test_knowledge import (KnowledgeCaptureTests, LeadReaderTests,  # noqa: E402,F401
+from .test_knowledge import (CuriosityTests, KnowledgeCaptureTests,  # noqa: E402,F401
+                             LeadReaderTests,
                              SlowExamineTests)
 
 

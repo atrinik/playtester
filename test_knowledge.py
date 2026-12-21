@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import constants as c
 from .model import GameState, Item
+from .tasks import TaskStatus
 
 
 class _ExamineClient:
@@ -427,6 +428,213 @@ class LeadReaderTests(unittest.TestCase):
     def test_offer_is_only_a_wake(self):
         self.reader.offer(1)
         self.assertEqual(self.sent, [])
+
+
+INTERFACE_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<interfaces>
+  <interface npc="Old Tom">
+    <dialog name="hello">
+      <message>Welcome to the mill, {activator.name}.</message>
+      <response message="The mill?" destination="mill"/>
+      <response message="Any work?" destination="work"/>
+      <response message="Goodbye." action="close"/>
+    </dialog>
+    <dialog name="mill">
+      <message>The old mill grinds the valley's grain.</message>
+      <response message="Back" destination="hello"/>
+    </dialog>
+    <dialog name="work">
+      <message>Clear my cellar of rats.</message>
+      <action start="rats"/>
+    </dialog>
+  </interface>
+</interfaces>
+"""
+
+
+class _Graph:
+    def __init__(self, map_root, npcs, nodes=None):
+        self.map_root = map_root
+        self.dialogue_npcs = npcs
+        self.nodes = nodes or {}
+
+
+class CuriosityTests(unittest.TestCase):
+    """Short outings to learn the world, within limits (curiosity.py)."""
+
+    def setUp(self):
+        from . import curiosity
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        (self.root / "interfaces").mkdir()
+        (self.root / "interfaces" / "old_tom.xml").write_text(INTERFACE_XML)
+        (self.root / "interfaces" / "busy.xml").write_text(INTERFACE_XML.replace(
+            'npc="Old Tom">', 'npc="Busy"><code>x = 1</code>'))
+        curiosity.plain_dialogs.cache_clear()
+        self.client = _KnowledgeClient(directory.name)
+        self.client.talked = []
+        self.client.closed = 0
+        self.client.moves = []
+        self.client.applied = []
+        self.client.config = type("Config", (), {"curiosity": True})()
+        self.now = [5000.0]
+        self.client.curiosity = curiosity.Curiosity(clock=lambda: self.now[0])
+        self.graph = _Graph(str(self.root), [
+            ("/town/square", 10, 5, "Old Tom", "/interfaces/old_tom.xml"),
+            ("/town/square", 40, 40, "Far Away", "/interfaces/old_tom.xml"),
+            ("/elsewhere", 4, 5, "Elsewhere Ed", "/interfaces/old_tom.xml")])
+        client = self.client
+
+        async def talk(message, npc=None):
+            client.talked.append((message, npc))
+
+        async def send_talk_close():
+            client.closed += 1
+            client.state.interface = None
+
+        async def move(direction, run=False):
+            client.moves.append(direction)
+
+        async def apply(tag, action=0):
+            client.applied.append(tag)
+
+        client.talk, client.send_talk_close, client.move, client.apply = (
+            talk, send_talk_close, move, apply)
+
+    def test_only_plain_pages_count(self):
+        from . import curiosity
+        plain = curiosity.plain_dialogs(str(self.root / "interfaces" / "old_tom.xml"),
+                                        "Old Tom")
+        self.assertEqual(plain, {"hello", "mill"})
+        # Code in the interface: nothing is plain.
+        self.assertEqual(curiosity.plain_dialogs(
+            str(self.root / "interfaces" / "busy.xml"), "Busy"), frozenset())
+
+    def test_the_nearest_new_npc_on_her_map(self):
+        from . import curiosity
+        target = curiosity.next_target(self.client, self.graph)
+        self.assertEqual((target.kind, target.name, target.x, target.y),
+                         ("npc", "Old Tom", 10, 5))
+        # Talked to within the week: nobody new is near.
+        from . import knowledge
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.NPC, "npc:/town/square:old tom", "Old Tom", "live",
+            "Welcome to the mill, friend."))
+        self.assertIsNone(curiosity.next_target(self.client, self.graph))
+
+    def test_a_carried_painting_comes_first(self):
+        from . import curiosity
+        self.client.state.place_item(Item(50, item_type=c.TYPE_PAINTING,
+                                          name="painting of the Wolf"), 1)
+        target = curiosity.next_target(self.client, self.graph)
+        self.assertEqual((target.kind, target.tag), ("painting", 50))
+        task = curiosity.CuriosityTask(self.graph, target, clock=lambda: self.now[0])
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(self.client.applied, [50])
+        self.now[0] += curiosity.PAINTING_WAIT_SECONDS
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.COMPLETE)
+        # Tried once a process.
+        self.assertNotEqual(curiosity.next_target(self.client, self.graph).kind, "painting")
+
+    def test_a_talk_says_hello_and_follows_only_plain_topics(self):
+        from . import curiosity
+        from .model import InterfaceState
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        target = curiosity.next_target(self.client, self.graph)
+        task = curiosity.CuriosityTask(self.graph, target, clock=lambda: self.now[0])
+        tick = lambda: asyncio.run(task.tick(self.client))
+        tick()                                  # beside it already
+        tick()
+        self.assertEqual(self.client.talked, [("hello", "Old Tom")])
+        self.client.state.interface = InterfaceState(
+            title="Old Tom", text="Welcome to the mill.", links=[
+                "[a=:mill]The mill?[/a]", "[a=:work]Any work?[/a]",
+                "[a=close:]Goodbye.[/a]"])
+        tick()
+        # "work" starts a quest: never asked.
+        self.assertEqual(self.client.talked[-1], ("mill", "Old Tom"))
+        self.client.state.interface = InterfaceState(
+            title="Old Tom", text="The old mill grinds grain.",
+            links=["[a=:hello]Back[/a]"])
+        tick()
+        self.assertEqual(task.status, TaskStatus.COMPLETE)
+        self.assertEqual(self.client.closed, 1)
+        self.assertEqual(len(self.client.talked), 2)
+
+    def test_an_unanswered_hello_fails_and_closes_nothing(self):
+        from . import curiosity
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        task = curiosity.CuriosityTask(self.graph, curiosity.next_target(
+            self.client, self.graph), clock=lambda: self.now[0])
+        for _ in range(2):
+            asyncio.run(task.tick(self.client))
+        self.now[0] += curiosity.PAGE_WAIT_SECONDS + 1
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertEqual(self.client.closed, 0)
+
+    def test_a_sign_is_bumped(self):
+        from . import curiosity
+        from .observations import AuthoredSource
+        self.graph.dialogue_npcs = []
+        sign = AuthoredSource("sign", "sign", "/town/square", 5, 6, "abc")
+        self.client.authored_content.sources[("/town/square", 5, 6)] = [sign]
+        target = curiosity.next_target(self.client, self.graph)
+        self.assertEqual((target.kind, target.key), ("sign", sign.key))
+        task = curiosity.CuriosityTask(self.graph, target, clock=lambda: self.now[0])
+        asyncio.run(task.tick(self.client))
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(self.client.moves, [4])    # south-east, onto (5, 6)
+
+    def test_outings_are_spaced(self):
+        from . import curiosity
+        self.client.state.map.world_x = 9
+        self.graph.dialogue_npcs.append(
+            ("/town/square", 12, 8, "Young Tom", "/interfaces/old_tom.xml"))
+        first = asyncio.run(curiosity.outing(self.client, self.graph))
+        asyncio.run(first.start(self.client))
+        self.assertIsNone(asyncio.run(curiosity.outing(self.client, self.graph)))
+        self.now[0] += curiosity.OUTING_SECONDS
+        self.assertIsNotNone(asyncio.run(curiosity.outing(self.client, self.graph)))
+        self.client.config.curiosity = False
+        self.now[0] += curiosity.OUTING_SECONDS
+        self.assertIsNone(asyncio.run(curiosity.outing(self.client, self.graph)))
+
+    def test_a_lead_becomes_one_errand_to_a_known_place(self):
+        from . import curiosity
+        node = type("Node", (), {})
+        mill, peak = node(), node()
+        mill.name, mill.difficulty = "Old Mill", 5
+        peak.name, peak.difficulty = "Dragon Peak", 90
+        self.graph.nodes = {"/valley/mill": mill, "/peak": peak}
+        self.client.state.stats["level"] = 20
+        memory = self.client.memory
+        for kind, subject in (("place", "Old Mill"), ("place", "Dragon Peak"),
+                              ("place", "Nowhere"), ("item", "Old Mill")):
+            memory.record_lead("Sera", {"kind": kind, "subject": subject}, cap=10)
+        found = curiosity.next_errand(self.client, self.graph, lambda path: True)
+        lead, path, xy = found
+        self.assertEqual((lead["subject"], path, xy), ("Old Mill", "/valley/mill", None))
+        statuses = {row["subject"]: row["status"] for row in memory.leads("Sera")
+                    if row["kind"] == "place"}
+        self.assertEqual(statuses, {"Old Mill": "open", "Dragon Peak": "open",
+                                    "Nowhere": "unresolved"})
+        curiosity.errand_started(self.client, lead, path)
+        # One errand an hour.
+        self.now[0] += curiosity.ERRAND_LOOK_SECONDS
+        self.assertIsNone(curiosity.next_errand(self.client, self.graph, lambda path: True))
+        curiosity.errand_ended(self.client, True, "arrived")
+        statuses = {row["subject"]: row["status"] for row in memory.leads("Sera")
+                    if row["kind"] == "place"}
+        self.assertEqual(statuses["Old Mill"], "visited")
+        # An NPC's need leads to the NPC.
+        memory.record_lead("Sera", {"kind": "npc_need", "subject": "Elsewhere Ed"}, cap=10)
+        self.now[0] += curiosity.ERRAND_SECONDS
+        self.graph.nodes["/elsewhere"] = mill
+        lead, path, xy = curiosity.next_errand(self.client, self.graph, lambda path: True)
+        self.assertEqual((path, xy), ("/elsewhere", (4, 5)))
 
 
 if __name__ == "__main__":
