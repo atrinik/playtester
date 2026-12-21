@@ -61,8 +61,12 @@ log = logging.getLogger(__name__)
 # spell lands as several lines in a tick or two (a cone's rings, a storm).
 BURST_SECONDS = 1.5
 # Blows of one name this close together are one server tick's: a kind's
-# pack landing together, not one creature's burst (one_hitter).
-SAME_TICK_SECONDS = 0.15
+# pack landing together, not one creature's burst (one_hitter). Half the
+# classic server's 125 ms tick (config.h MAX_TIME), so consecutive ticks
+# stay apart. After a lag stall several ticks can arrive at once and
+# collapse: a learned burst may then be low, but it only ever adds to the
+# live burst in the outlook, never lowers it.
+SAME_TICK_SECONDS = 0.06
 # The worst burst is remembered this long: the caster that threw it is
 # still there between its casts.
 BURST_MEMORY_SECONDS = 30.0
@@ -419,7 +423,7 @@ def fight_note(row: dict[str, Any], messages: Iterable[Sequence[Any]], *,
     for name in {event[2] for event in events}:
         own = [event for event in events if event[2] == name]
         kinds[name] = {"hits": len(own), "damage": sum(e[1] for e in own),
-                       "burst": worst_burst(own)[0]}
+                       "burst": worst_burst(one_hitter(own))[0]}
     top = sorted(kinds.items(), key=lambda item: -item[1]["damage"])[:NOTE_KINDS]
     note = {"ended": ended, "place": _clean(area or row.get("map", ""), 80),
             "outcome": _clean(row.get("outcome", ""), 20),

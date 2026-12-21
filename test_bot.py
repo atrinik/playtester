@@ -28065,9 +28065,13 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertGreater(target, farm.safety.heal_below)
         # With no heal she can use now she fights on: no raised line, and a
         # raised line never makes her wait for SP mid-fight.
-        potion = Item(32, item_type=c.TYPE_POTION, name="potion of healing")
-        with patch.object(policy, "_usable_heal", lambda _self, _client: potion):
-            self.assertEqual(farm.heal_first(client, threats), 0.0)  # potions wait
+        rod = Item(33, item_type=c.TYPE_ROD, name="rod of healing")
+        with patch.object(policy, "_usable_heal", lambda _self, _client: rod):
+            self.assertAlmostEqual(farm.heal_first(client, threats), target)
+        for held in (Item(32, item_type=c.TYPE_POTION, name="potion of healing"),
+                     Item(34, item_type=c.TYPE_SCROLL, name="scroll of healing")):
+            with patch.object(policy, "_usable_heal", lambda _self, _client: held):
+                self.assertEqual(farm.heal_first(client, threats), 0.0)  # for the flee line
         with patch.object(policy, "_usable_heal", lambda _self, _client: None), \
                 patch.object(policy, "_known_heal", lambda _self, _client: object()):
             self.assertEqual(farm.heal_first(client, threats), 0.0)

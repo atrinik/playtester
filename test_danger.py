@@ -89,6 +89,13 @@ class OutlookTests(unittest.TestCase):
         kobolds = danger.damage_events(
             [hit(NOW - 1.0 + 1e-4 * i, "kobold", 60, "slash") for i in range(4)], NOW, 30.0)
         self.assertEqual(danger.worst_single_hitter_burst(kobolds), 60)
+        # Within half a tick merges; a tick apart does not; groups never chain.
+        def grouped(*offsets):
+            return [amount for _, amount, _ in danger.one_hitter(
+                [(NOW + offset, 10 + i, "kobold") for i, offset in enumerate(offsets)])]
+        self.assertEqual(grouped(0.0, 0.05), [11])
+        self.assertEqual(grouped(0.0, 0.125), [10, 11])
+        self.assertEqual(grouped(0.0, 0.05, 0.1), [11, 12])
         # One spell's lines 0.4 s apart are one caster's burst, still summed.
         self.assertEqual(danger.worst_single_hitter_burst(
             danger.damage_events(LIVE, NOW, 30.0)), 190)

@@ -2807,10 +2807,12 @@ The rules (`danger.py`, `tasks.FarmTask`):
   `KIND_BURST_SHARE` (20%) of her maximum health keeps its worst burst
   for a day, and so does the map (`danger.map_key`) for the fight's worst
   burst by one hitter (a pack's blows landing together, of one kind or
-  several, are not summed: one name's blows within 0.15 s are one tick's,
-  kept as the biggest, for kinds and the map alike):
-  a spell's hit line names the spell, not its caster (classic
-  `send_attack_msg` prints the hitter, the spell object). Lookups use the
+  several, are not summed: one name's blows within 0.06 s, half a server
+  tick, are one tick's, kept as the biggest, for kinds and the map
+  alike; after a lag stall several ticks may collapse, but a learned
+  burst only adds to the live one, never lowers it): a spell's hit line
+  names the spell, not its caster (classic `send_attack_msg` prints the
+  hitter, the spell object). Lookups use the
   plain names of the creatures near her, what hit her in the last 30 s
   and her map (`danger_names`), so on that map, or near that creature,
   the burst counts in her outlook before it lands and she meets it topped
