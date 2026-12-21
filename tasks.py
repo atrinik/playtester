@@ -12,7 +12,7 @@ import random
 import re
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import lru_cache
@@ -24,7 +24,7 @@ except ModuleNotFoundError:
     from world_content_audit import load_archetypes
 
 from . import constants as c
-from . import self_improvement
+from . import danger, self_improvement
 from .targeting import select_target, target_set_aside
 from .client import (COIN_VALUES, MAGIC_CAST_TYPES, AtrinikClient,
                      format_money, map_object_visual_name,
@@ -4041,6 +4041,11 @@ class FarmTask(BotTask):
     # pack as before.
     PACK_CAST_MIN_CASTS = 2
     PACK_CAST_MAX_PACK = 4
+    # A pack she wins (cone_pack_hopeless: outlook holds, a cast for every
+    # member) is fought up to this size, its authored casters within reach
+    # included (owner request, 2026-12-21: clear packs with Firestorm
+    # rather than flee them).
+    PACK_CAST_STRONG_MAX = 6
     # A fielded cone caster's flee line with three or more active threats
     # within 4 tiles (pack_flee_line; owner decision, 2026-12-06): above it
     # she casts into the pack, at or below it she heals or splits it. Other
@@ -7012,23 +7017,80 @@ class FarmTask(BotTask):
                 abort[0] not in self.STORM_HANDBACK_REASONS and
                 time.monotonic() < abort[1]):
             return f"storm-{abort[0]}"
-        if len(pack) > self.PACK_CAST_MAX_PACK:
+        tactics = {self.kind_tactic(client, entry[3]) for entry in pack}
+        if "split" in tactics:
+            return "lesson-split"
+        cost = max(1, int(spell.extra.get("cost", 0) or 0))
+        spare = (self._sync_offensive_spell_budget(client) -
+                 self.healing_mana_reserve(client))
+        # Casts her SP beyond the healing reserve and her crystal pay for
+        # (types/power_crystal.c: a draw gives min(missing, stored)).
+        casts = (max(0, spare) + max(0, ManaCrystal.known_charge(client) or 0)) // cost
+        # Clear the pack rather than run (owner request, 2026-12-21) when
+        # she wins it: her outlook holds and her SP pays a cast for every
+        # member (PACK_CAST_STRONG_CASTS; an "engage" lesson,
+        # PACK_CAST_MIN_CASTS).
+        engage = "engage" in tactics
+        strong = (len(pack) <= self.PACK_CAST_STRONG_MAX and
+                  casts >= (self.PACK_CAST_MIN_CASTS if engage else
+                            max(self.PACK_CAST_MIN_CASTS + 1, len(pack))) and
+                  self.pack_outlook_holds(client, pack))
+        if len(pack) > self.PACK_CAST_MAX_PACK and not strong:
             return f"pack-of-{len(pack)}"
         for entry in pack:
             obj = entry[3]
-            if self.authored_caster(client, obj):
+            # An authored caster within her cone's reach is fought first
+            # (best_cone_shot covers it) when she wins the pack.
+            if self.authored_caster(client, obj) and not (
+                    strong and entry[0] <= self.CONE_MAX_RANGE):
                 return "caster"
             if self.out_of_league(client, obj):
                 return "out-of-league"
         if all(self.cone_useless(client, entry[3]) for entry in pack):
             return "futile"
-        cost = int(spell.extra.get("cost", 0) or 0)
-        spare = (self._sync_offensive_spell_budget(client) -
-                 self.healing_mana_reserve(client))
         if (spare < cost * self.PACK_CAST_MIN_CASTS and
                 not ManaCrystal.has_charge(client)):
             return "low-sp"
         return ""
+
+    # A "heal_first" lesson tops her up to this share before she fights on.
+    HEAL_FIRST_RATIO = 0.90
+
+    def heal_first(self, client: AtrinikClient, fighters: list) -> bool:
+        """Whether she tops up before she casts again (cone_fighting):
+        the next burst (the worst recent one, or a learned kind's among
+        ``fighters``) would leave her at or below RECALL_HARD_FLOOR before
+        any heal, or a "heal_first" lesson covers one of them below
+        HEAL_FIRST_RATIO. The graded step before a recall: heal, then
+        rejoin."""
+        stats = client.state.stats
+        ratio = (int(stats.get("hp", 0) or 0) /
+                 max(1, int(stats.get("maxhp", 1) or 1)))
+        if ratio < self.HEAL_FIRST_RATIO and any(
+                self.kind_tactic(client, entry[3]) == "heal_first"
+                for entry in fighters):
+            return True
+        view = self.danger_outlook(client, ratio, names=[
+            map_object_semantic(client, entry[3]) for entry in fighters])
+        return not view.burst_headroom
+
+    def kind_tactic(self, client: AtrinikClient, obj) -> str:
+        """Her lesson for this creature's kind (danger.LessonReader.tactic;
+        owner decision, 2026-12-21, "Tactics auto"), or ""."""
+        lessons = getattr(client, "combat_lessons", None)
+        if lessons is None or not getattr(lessons, "active", False):
+            return ""
+        return lessons.tactic(map_object_semantic(client, obj))
+
+    def pack_outlook_holds(self, client: AtrinikClient, pack: list) -> bool:
+        """Whether her outlook (danger_outlook, the pack's learned kinds
+        included) holds with room for the next burst before any heal."""
+        stats = client.state.stats
+        ratio = (int(stats.get("hp", 0) or 0) /
+                 max(1, int(stats.get("maxhp", 1) or 1)))
+        view = self.danger_outlook(client, ratio, names=[
+            map_object_semantic(client, entry[3]) for entry in pack])
+        return view.survives and view.burst_headroom
 
     async def cone_pack_cast(self, client: AtrinikClient, pack: list,
                              spell: Item, fight_ids: set[int], *,
@@ -7193,6 +7255,8 @@ class FarmTask(BotTask):
             return False
         fighters = [entry for entry in threats
                     if entry[0] <= self.CONE_MAX_RANGE and active(entry)]
+        if fighters and self.heal_first(client, fighters):
+            return False
         if len(fighters) >= 2:
             if self.cone_pack_hopeless(client, fighters, spell):
                 return False
@@ -10475,17 +10539,57 @@ class FarmTask(BotTask):
     # A held recall is recorded at most this often.
     RECALL_HELD_NOTE_SECONDS = 10.0
 
+    def danger_outlook(self, client: AtrinikClient, ratio: float, *,
+                       names: Iterable[str] = ()) -> "danger.Outlook":
+        """Her outlook (danger.outlook; owner decision 2026-12-21, "Survive
+        the next burst"): one more of the worst burst of the last
+        danger.BURST_MEMORY_SECONDS, or a learned kind's among ``names``
+        when larger, plus the steady damage of RECALL_DAMAGE_WINDOW_SECONDS
+        for RECALL_DAMAGE_HORIZON_SECONDS, against RECALL_HARD_FLOOR after
+        the heals her SP (a healing spell, at her measured heal) and at
+        most danger.POTIONS_COUNTED potions or scrolls still pay for."""
+        stats = client.state.stats
+        maxhp = max(1, int(stats.get("maxhp", 1) or 1))
+        now = time.time()
+        messages = list(getattr(client.state, "messages", ()))
+        heal_costs = [
+            int(item.extra.get("cost", 0) or 0)
+            for item in client.state.inventory
+            if item.item_type == c.TYPE_SPELL and
+            re.search(r"heal", item.name, re.I) and
+            int(item.extra.get("cost", 0) or 0) > 0]
+        kit = getattr(getattr(client, "farm_analyzer", None), "profile", None)
+        amount = danger.observed_heal_amount(messages, now) or float(
+            getattr(kit, "heal_amount", 0.0) or 0.0)
+        delay = float(getattr(kit, "heal_delay", 0.0) or 0.0)
+        patterns = self.safety.healing_patterns
+        potions = [heal_estimate(item.name)
+                   for item in client.state.inventory
+                   if item.item_type in (c.TYPE_POTION, c.TYPE_SCROLL) and
+                   usable_heal_item(client, item, patterns)
+                   for _ in range(min(danger.POTIONS_COUNTED,
+                                      max(1, int(item.quantity or 1))))]
+        kinds = getattr(client.state, "combat_kinds", None) or {}
+        return danger.outlook(
+            messages, now=now, hp=round(ratio * maxhp), maxhp=maxhp,
+            floor=self.RECALL_HARD_FLOOR,
+            window=self.RECALL_DAMAGE_WINDOW_SECONDS,
+            horizon=self.RECALL_DAMAGE_HORIZON_SECONDS,
+            sp=int(stats.get("sp", 0) or 0), heal_cost=min(heal_costs, default=0),
+            heal_amount=amount, heal_delay=delay, potions=potions,
+            spells=not spell_blocked_here(client),
+            known_burst=danger.known_burst(kinds, names))
+
     def fast_damage(self, client: AtrinikClient,
                     ratio: float) -> tuple[bool, int, int]:
-        """Whether the hits of the last RECALL_DAMAGE_WINDOW_SECONDS, kept
-        up for RECALL_DAMAGE_HORIZON_SECONDS with no heal counted, would
-        take her from ``ratio`` to RECALL_HARD_FLOOR; with that damage and
-        her maximum health."""
-        maxhp = max(1, int(client.state.stats.get("maxhp", 1) or 1))
-        damage = recent_damage_taken(client, self.RECALL_DAMAGE_WINDOW_SECONDS)
-        projected = ratio - (damage / maxhp * self.RECALL_DAMAGE_HORIZON_SECONDS /
-                             self.RECALL_DAMAGE_WINDOW_SECONDS)
-        return projected <= self.RECALL_HARD_FLOOR, damage, maxhp
+        """Whether the danger is real by her outlook (danger_outlook): one
+        more worst burst and the steady damage until a recall lands would
+        take her to RECALL_HARD_FLOOR even after the heals she can pay for;
+        with the window's damage and her maximum health. Live, on
+        2026-12-21, one fire burst of about 190, projected as a rate, made
+        her recall at 68% health with 205 SP."""
+        view = self.danger_outlook(client, ratio)
+        return not view.survives, view.window_damage, view.maxhp
 
     def only_weak_blockers(self, client: AtrinikClient, threats, *,
                            ratio: float, hostile_contact: bool) -> bool:
@@ -10525,22 +10629,18 @@ class FarmTask(BotTask):
         """Start Word of Recall during a likely-fatal retreat.
 
         Critical, under hostile contact, is health at or below
-        RECALL_HARD_FLOOR, always; or, when the danger is real, health at
-        or below the flee line with ``nearby_count`` (two or more) threats
-        near or no mana for the next heal, or at or below the heal line
-        with ``healing_outpaced``. The danger is real when the damage she
-        took in the last RECALL_DAMAGE_WINDOW_SECONDS, kept up for
-        RECALL_DAMAGE_HORIZON_SECONDS with no heal at all, would take her
-        to the hard floor, or when not every nearby threat is clearly
-        weaker than her (``weak_count`` of them are: weak_threat_count).
-        Live, on 2026-12-18, she recalled at 87% health in the Underground
-        City, blocked by creatures well below her level that barely hurt
-        her: her lessons had raised the flee line to 87%, and nothing
-        asked whether they could hurt her. Each recall records its
-        trigger: ``floor``, ``damage`` (the rate alone), ``threat``, or
-        ``margin`` when only lines above the spot's base
-        (``margin_base``: raised by lessons or an owner override) called it; a margin recall is no spot lesson
-        (it is judged again when the server confirms it).
+        RECALL_HARD_FLOOR, always. Above it (owner decision, 2026-12-21,
+        "Survive the next burst"), at or below the flee line, or the heal
+        line with ``healing_outpaced``, she recalls only when her outlook
+        fails (danger_outlook): one more of the worst recent burst and the
+        steady damage until the recall lands would take her to the floor
+        even after the heals she can still pay for. Otherwise she steps
+        back, heals and rejoins, and ``emergency-recall-held`` records the
+        outlook (at most every RECALL_HELD_NOTE_SECONDS). Live, on
+        2026-12-21, one fire burst projected as a rate recalled her at 68%
+        and 78% health with 125 to 219 SP; on 2026-12-18, weak blockers at
+        87%. Each recall records its trigger: ``floor`` or ``damage``.
+        ``nearby_count`` and ``weak_count`` are only recorded now.
 
         The server's recall force keeps building while the player moves and
         takes damage, so subsequent ticks continue normal retreat instead of
@@ -10640,34 +10740,30 @@ class FarmTask(BotTask):
                     healing_outpaced and ratio <= heal)
 
         floor = ratio <= self.RECALL_HARD_FLOOR
-        called = lines_call(self.safety.flee_below, self.safety.heal_below)
+        # At or below her flee line any real danger may call it, one
+        # attacker's burst included; the heal line only when healing no
+        # longer keeps up.
+        called = (lines_call(self.safety.flee_below, self.safety.heal_below) or
+                  ratio <= self.safety.flee_below)
         if not floor and not called:
             return False
-        # Whether the danger is real: the damage rate (raw hits, no heal
-        # counted) would reach the hard floor before the recall lands, or
-        # a threat near her is not clearly weaker. Weak creatures never
-        # hold back a recall while she is losing health that fast.
-        fast, damage, maxhp = self.fast_damage(client, ratio)
-        all_weak = 0 < nearby_count <= weak_count
-        if not floor and not fast and all_weak:
+        # Above the floor, only real danger recalls (owner decision,
+        # 2026-12-21, "Survive the next burst"): her outlook
+        # (danger_outlook) must fail. Otherwise she steps back, heals and
+        # rejoins: the caller's retreat and heals run on. Creatures clearly
+        # weaker than her, or a strong one that does not hurt her fast,
+        # never call it alone any more.
+        view = self.danger_outlook(client, ratio)
+        if not floor and view.survives:
             if now - self._recall_held_noted_at >= self.RECALL_HELD_NOTE_SECONDS:
                 self._recall_held_noted_at = now
                 recorder = getattr(client, "record_action", None)
                 if recorder is not None:
                     recorder("emergency-recall-held",
                              f"hp={ratio:.0%} nearby={nearby_count} "
-                             f"weak={weak_count} damage={damage}/{maxhp} "
-                             f"in {self.RECALL_DAMAGE_WINDOW_SECONDS:.0f} s")
+                             f"weak={weak_count} sp={sp} {view.detail()}")
             return False
-        if floor:
-            trigger = "floor"
-        elif fast:
-            trigger = "damage"
-        elif (self.margin_base is not None and
-              not lines_call(*self.margin_base)):
-            trigger = "margin"
-        else:
-            trigger = "threat"
+        trigger = "floor" if floor else "damage"
         candidates = self.emergency_recall_candidates(client)
         # Every recall source is magic: none works where magic is blocked.
         if not candidates or spell_blocked_here(client):
@@ -14822,6 +14918,58 @@ def fight_view(client: AtrinikClient, recorder: terrain.FightRecorder
         ignored=ignored)
 
 
+# A kind's single burst counts as learned (danger.learn_bursts) at this
+# share of her maximum health: a burst that alone costs a fifth of her bar.
+KIND_BURST_SHARE = 0.20
+
+
+def learn_from_fight(client: AtrinikClient, row: dict) -> None:
+    """After a fight (observe_fight): the kinds whose bursts hurt her
+    (GameState.combat_kinds), and a note for her lessons between fights
+    (danger.LessonReader, its own thread); then record the lessons that
+    thread produced, on this loop."""
+    state = client.state
+    if row.get("character") != state.player_name:
+        return
+    messages = list(getattr(state, "messages", ()))
+    maxhp = max(1, int(state.stats.get("maxhp", 1) or 1))
+    ended = float(row.get("ended", 0.0) or 0.0)
+    seconds = max(1.0, ended - float(row.get("started", ended) or ended) + 2.0)
+    # Only authored names (monsters, their spells): never a player's.
+    content = getattr(client, "authored_content", None)
+    names = getattr(content, "names", None)
+
+    def authored(name: str) -> bool:
+        return names is not None and name in names
+
+    kinds = getattr(state, "combat_kinds", None) or {}
+    learned = danger.learn_bursts(kinds, messages, now=ended, seconds=seconds,
+                                  maxhp=maxhp, share=KIND_BURST_SHARE)
+    learned = {name: entry for name, entry in learned.items()
+               if name in kinds or authored(name)}
+    if learned != kinds:
+        setter = getattr(client, "set_combat_kinds", None)
+        if setter is not None:
+            setter(learned)
+        else:
+            state.combat_kinds = learned
+    lessons = getattr(client, "combat_lessons", None)
+    if lessons is None or not getattr(lessons, "active", False):
+        return
+    sp_max = int(state.stats.get("maxsp", 0) or 0)
+    note = danger.fight_note(
+        row, messages,
+        area=str(row.get("map", "")).rsplit("/", 1)[-1],
+        sp_ratio=(int(state.stats.get("sp", 0) or 0) / sp_max) if sp_max else None)
+    note["kinds"] = {name: value for name, value in note["kinds"].items()
+                     if authored(name)}
+    lessons.offer(note)
+    recorder = getattr(client, "record_action", None)
+    for action, detail in lessons.drain():
+        if recorder is not None:
+            recorder(action, detail)
+
+
 def observe_fight(client: AtrinikClient) -> int:
     """Feed one engine step to her fight recorder (terrain.py) and keep the
     fights that ended; returns how many were kept. Recording changes nothing
@@ -14835,7 +14983,10 @@ def observe_fight(client: AtrinikClient) -> int:
         view = fight_view(client, recorder)
         if view is None:
             return 0
-        kept = sum(bool(client.store_fight(row)) for row in recorder.observe(view))
+        rows = recorder.observe(view)
+        kept = sum(bool(client.store_fight(row)) for row in rows)
+        for row in rows:
+            learn_from_fight(client, row)
     except Exception:
         # A broken recorder must not keep failing: forget its fight. A
         # repeated failure is logged once in full, then counted.

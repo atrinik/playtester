@@ -27992,6 +27992,42 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
         self.assertEqual(client.applied, [77])
 
+    def burst_on_the_road(self, *, sp: int):
+        """The 2026-12-21 recall, scaled to her 244 health: at 68%, lines
+        raised by lessons, two creatures not weaker than her, one spell
+        burst of 100 (two lines in a second) just now, a minor healing
+        spell (4 SP, 20 a cast by her lines) and ``sp``."""
+        client, circuit, farm, wand = self.blocked_by_weak(0.68, hits=(), level=4,
+                                                            weak=False)
+        spell = Item(31, item_type=c.TYPE_SPELL, name="minor healing",
+                     extra={"cost": 4})
+        client.state.place_item(spell, client.state.player_tag)
+        client.state.stats["sp"] = sp
+        client.state.add_message(2, "ffffff", "The spell heals you for 20 hp!")
+        for _ in range(2):
+            client.state.add_message(2, "ff0000", "fire hit you for 50 (-50) fire damage.")
+        self.assertLess(0.68, farm.safety.flee_below)
+        return client, circuit, farm, wand
+
+    def test_a_burst_her_heals_outlast_holds_the_recall(self):
+        client, circuit, farm, _ = self.burst_on_the_road(sp=200)
+        view = farm.danger_outlook(client, 0.68)
+        self.assertEqual((view.burst, view.credit), (100, 160))
+        self.assertTrue(view.survives)
+        self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        self.assertEqual(client.applied, [])
+        held = [entry["detail"] for entry in client.decision_history
+                if entry["action"] == "emergency-recall-held"]
+        self.assertTrue(held)
+        self.assertIn("burst=100", held[-1])
+
+    def test_the_same_burst_without_heals_recalls_for_damage(self):
+        client, circuit, farm, _ = self.burst_on_the_road(sp=0)
+        self.assertFalse(farm.danger_outlook(client, 0.68).survives)
+        self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        self.assertEqual(client.applied, [77])
+        self.assertEqual(farm._emergency_recall_trigger, "damage")
+
     def test_weak_blockers_still_call_a_recall_at_the_hard_floor(self):
         client, circuit, farm, _ = self.blocked_by_weak(0.30)
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
@@ -62623,6 +62659,11 @@ from .test_embeddings import (ChatOffParityTests, ChatRecallTests,  # noqa: E402
 from .test_movement import (DoorStepTests, LivePulseTests,  # noqa: E402,F401
                             WalkAheadTests, WalkQueueClientTests,
                             WalkSimulationTests)
+
+# Graded danger (danger.py): the outlook, kinds, lessons and repulses.
+from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
+                          LessonReaderTests, LessonValidationTests, OutlookTests,
+                          RepulseTests)
 
 
 if __name__ == "__main__":

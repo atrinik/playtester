@@ -100,6 +100,16 @@
   assist, feedback screening or credentials. Choices never read
   hypotheses. The endpoint client (`local_model.py`) is shared with the
   interpreter and imports nothing of the game.
+- Combat lessons (COMBAT.md, "Graded danger"; owner decision,
+  2026-12-21, "Tactics auto, lines suggest") run only with the
+  interpreter, on their own thread (`danger.LessonReader`), never the
+  tick loop. They may set only per-kind tactics from `danger.TACTICS`
+  for kinds in her own fight notes, validated and expiring; that is the
+  one model answer that reaches a fight, and never past her limits: a
+  tactic never lifts the recall floor, the outlook, the SP budget, an
+  out-of-league split or any safety line. Flee and heal line changes
+  stay suggestions for an owner override. Only authored names go into
+  a note or her learned kinds, never a player's.
 - The dashboard chat with Sera (docs/CHAT.md, `sera_chat.py`) stays off
   unless the owner sets `--chat-url`; its model calls run on their own
   thread, never the tick loop, and its key comes only from an owner-only
