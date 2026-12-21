@@ -180,7 +180,9 @@ class _ReadingBase(unittest.TestCase):
         self.fail("the task never got there")
 
     def case_underfoot(self, tag=900):
-        self.client.state.place_item(Item(tag, item_type=c.TYPE_CONTAINER, name="bookcase"), 0)
+        # As the server sends it: the items on her square come without
+        # their type (esrv_draw_look).
+        self.client.state.place_item(Item(tag, name="bookcase"), 0)
         return tag
 
     def books_in(self, case, *tags):
@@ -224,6 +226,12 @@ class BookcaseTests(_ReadingBase):
         self.tick(task, 2)
         self.assertEqual((task.status, task.error),
                          (TaskStatus.FAILED, "no bookcase underfoot"))
+        # A corpse on the square is a container too: never opened.
+        self.client.state.place_item(Item(800, name="corpse of ogre"), 0)
+        task = reading.BookcaseTask(self.graph, target, clock=lambda: self.now[0])
+        self.tick(task, 2)
+        self.assertEqual(task.error, "no bookcase underfoot")
+        self.assertEqual(self.client.calls, [])
         case = self.case_underfoot()
         task = reading.BookcaseTask(self.graph, target, clock=lambda: self.now[0])
         self.tick(task, 2)
@@ -346,6 +354,9 @@ class ReadingTripTests(_ReadingBase):
             reading.resolve(graph, "brynknot", 64)
         with self.assertRaisesRegex(ValueError, "not an authored map"):
             reading.resolve(graph, "/nowhere", 64)
+        # Her level not loaded yet (a reconnect): nothing is accepted.
+        with self.assertRaisesRegex(ValueError, "level is not known"):
+            reading.resolve(graph, "library_brynknot", 0)
 
 
 class _Ending(BotTask):
@@ -379,11 +390,23 @@ class TripReturnTests(unittest.TestCase):
         asyncio.run(engine._tick_task(task))
         self.assertEqual(followed, [True])
         self.assertEqual(engine.last_task["summary"], {"text": "read 3 books"})
-        # The owner's Stop wins over a return.
+        # The owner's Stop, an operator assist, or a task she already has
+        # (the follow-up of another) win over a return.
         engine.owner_stop_hold = True
         task = _Ending(follow)
         engine.set_task(task)
         asyncio.run(engine._tick_task(task))
+        engine.owner_stop_hold = False
+        engine.operator_hold = "assist"
+        task = _Ending(follow)
+        engine.set_task(task)
+        asyncio.run(engine._tick_task(task))
+        engine.operator_hold = ""
+        task = _Ending(follow)
+        engine.set_task(task)
+        engine._end_task(task)
+        engine.set_task(BotTask("other"))
+        asyncio.run(engine._follow_up(task))
         self.assertEqual(followed, [True])
 
     def test_the_dashboard_returns_to_the_task_she_had(self):
@@ -399,8 +422,14 @@ class TripReturnTests(unittest.TestCase):
         engine.client.state.stats["level"] = 64
         farm = {"type": "farm_circuit", "legs": [{"zone": "/farm", "target": ""}]}
         previous = BotTask("farm-circuit:x")
-        server._posting = farm
-        asyncio.run(server._replace_task(previous))
+        from . import web_server
+
+        async def post_farm():
+            # As _set_task does for the request it serves.
+            web_server._POSTING.set(farm)
+            await server._replace_task(previous)
+
+        asyncio.run(post_farm())
         result = asyncio.run(server._set_task({"type": "reading_trip",
                                                "destination": "library_incuna"}))
         trip = engine.task
@@ -428,6 +457,66 @@ class TripReturnTests(unittest.TestCase):
         asyncio.run(server._set_task({"type": "reading_trip", "destination": "library_incuna",
                                       "return_after": False}))
         self.assertIsNone(engine.task.follow_up)
+        # Selling is never repeated unasked.
+        server._posted = (engine.task, {"type": "sell_junk", "patterns": ["rusty"]})
+        engine.task.resume = None
+        self.assertIsNone(server._resume_request())
+
+    def server(self):
+        from . import reading
+        from .navigation import WorldGraph
+        from .web_server import WebControlServer
+        engine = self.engine()
+        graph = WorldGraph()
+        for path in (*reading.spot("library_incuna").maps, "/farm"):
+            graph.nodes[path] = SimpleNamespace(difficulty=1, width=10, height=10)
+        engine.client.state.stats["level"] = 64
+        actions = []
+        engine.client.record_action = lambda action, detail="": actions.append(
+            (action, detail))
+        return engine, WebControlServer(engine.client, engine, graph), actions
+
+    def test_the_return_reposts_the_request_and_falls_back_to_legs(self):
+        from .navigation import NavigateTask
+        engine, server, actions = self.server()
+        asyncio.run(server._resume_after_trip({"type": "navigate", "destination": "/farm"}))
+        self.assertIsInstance(engine.task, NavigateTask)
+        self.assertEqual(actions[-1][0], "reading-trip-return")
+        # A spot gone from the ranking: its legs instead; both bad: logged.
+        engine.set_task(None)
+        attempts = []
+        original = server._set_task
+
+        async def spy(data):
+            attempts.append(dict(data))
+            return await original(data)
+
+        with mock.patch.object(server, "_set_task", side_effect=spy):
+            asyncio.run(server._resume_after_trip({
+                "type": "farm_circuit", "analyzer_spot": "gone",
+                "legs": [{"zone": "/nowhere", "target": ""}]}))
+        self.assertEqual([("analyzer_spot" in a) for a in attempts], [True, False])
+        self.assertIsNone(engine.task)
+        self.assertEqual([a for a, _ in actions[-2:]],
+                         ["reading-trip-return-failed", "reading-trip-return-failed"])
+
+    def test_a_stop_during_the_return_wins(self):
+        engine, server, actions = self.server()
+        engine.client.state.phase = "playing"
+
+        async def clear_actions():
+            # The owner presses Stop while the return clears her actions.
+            engine.owner_stop_hold = True
+
+        async def nothing(*args, **kwargs):
+            return None
+
+        engine.client.clear_actions = clear_actions
+        engine.client.set_combat = engine.client.clear_target = nothing
+        asyncio.run(server._resume_after_trip({"type": "navigate", "destination": "/farm"}))
+        self.assertIsNone(engine.task)
+        self.assertTrue(engine.owner_stop_hold)
+        self.assertNotIn("reading-trip-return", [a for a, _ in actions])
 
 
 if __name__ == "__main__":

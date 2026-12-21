@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import errno
 import functools
 import ipaddress
@@ -62,6 +63,17 @@ from .tasks import (BankTask, BotTask, BuyShopUpgradeTask, DepositItemsTask,
                     carried_gear_score, working_recall)
 
 log = logging.getLogger(__name__)
+
+# The /api/task request a handler is serving (_set_task), and whether it is
+# a reading trip's return (_resume_after_trip): per asyncio task, so one
+# connection's request never leaks into another's.
+_POSTING: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
+    "dashboard_posting", default={})
+_RESUMING: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "dashboard_resuming", default=False)
+# The tasks a reading trip returns to. Selling, banking and storage are
+# never repeated unasked: they act on whatever she carries by then.
+RESUMABLE_TASKS = frozenset({"autoplay", "quest", "navigate", "farm", "farm_circuit"})
 STATIC = Path(__file__).with_name("web_static")
 # Every response's Content-Security-Policy (docs/LEARNING_AND_FEEDBACK.md
 # 4.10.5): scripts, styles, images and requests only from the dashboard
@@ -1468,10 +1480,8 @@ class WebControlServer:
         self._key_refusals_logged_at = 0.0
         # Whether the unpersistable-Stop warning was logged (once).
         self._unkept_stop_warned = False
-        # The request being handled (_set_task), and the last task the
-        # dashboard started with the request that built it: a reading
-        # trip returns to it (_resume_request).
-        self._posting: dict[str, Any] = {}
+        # The last task the dashboard started, with the request that built
+        # it: a reading trip returns to it (_resume_request).
         self._posted: tuple[BotTask, dict[str, Any]] | None = None
         self._key_refusals_unlogged = 0
         client.metrics.attach(engine)
@@ -2113,8 +2123,12 @@ class WebControlServer:
         survival = getattr(self.engine, "idle_survival", None)
         if survival is not None:
             survival.drop()
-        # Any task the dashboard starts ends the owner's Stop hold.
-        self.engine.owner_stop_hold = False
+        request = dict(_POSTING.get())
+        resuming = _RESUMING.get()
+        if not resuming:
+            # Any task the dashboard starts ends the owner's Stop hold; a
+            # reading trip's return never does (_resume_after_trip).
+            self.engine.owner_stop_hold = False
         previous = self.engine.task
         if previous is not None:
             previous.fail("replaced by operator")
@@ -2122,8 +2136,13 @@ class WebControlServer:
             await self.client.clear_actions()
             await self.client.set_combat(False)
             await self.client.clear_target()
+        if resuming and (self.engine.task is not None or self.engine.owner_stop_hold or
+                         getattr(self.engine, "operator_hold", "")):
+            # The owner stopped her, or started something, meanwhile.
+            task.fail("not resumed: the owner took over")
+            return {"ok": False, "task": None}
         self.engine.set_task(task)
-        self._posted = (task, dict(self._posting))
+        self._posted = (task, request)
         return {"ok": True, "task": task.name}
 
     def _resume_request(self) -> dict[str, Any] | None:
@@ -2136,7 +2155,7 @@ class WebControlServer:
         if isinstance(current, reading.ReadingTripTask):
             return current.resume
         if self._posted is not None and self._posted[0] is current and \
-                self._posted[1].get("type") not in (None, "", "stop", "reading_trip"):
+                self._posted[1].get("type") in RESUMABLE_TASKS:
             return dict(self._posted[1])
         if isinstance(current, AutoplayTask):
             return {"type": "autoplay", "until_level": current.target_level}
@@ -2150,16 +2169,23 @@ class WebControlServer:
             # The spot may have left the ranking meanwhile: its legs then.
             attempts.append({key: value for key, value in request.items()
                              if key != "analyzer_spot"})
-        for attempt in attempts:
-            try:
-                result = await self._set_task(attempt)
-            except ValueError as error:
-                log.warning("reading trip: could not return to %s: %s",
-                            attempt.get("type"), error)
-                self.client.record_action("reading-trip-return-failed", str(error)[:200])
-                continue
-            self.client.record_action("reading-trip-return", str(result.get("task", "")))
-            return
+        token = _RESUMING.set(True)
+        try:
+            for attempt in attempts:
+                try:
+                    result = await self._set_task(attempt)
+                except ValueError as error:
+                    log.warning("reading trip: could not return to %s: %s",
+                                attempt.get("type"), error)
+                    self.client.record_action("reading-trip-return-failed",
+                                              str(error)[:200])
+                    continue
+                if result.get("ok"):
+                    self.client.record_action("reading-trip-return",
+                                              str(result.get("task", "")))
+                return
+        finally:
+            _RESUMING.reset(token)
 
     def _ranked_spot(self, spot_id: str) -> dict[str, Any]:
         """A spot from the analyzer's current ranking, for any objective,
@@ -2175,7 +2201,9 @@ class WebControlServer:
 
     async def _set_task(self, data: dict[str, Any]) -> dict[str, Any]:
         kind = str(data.get("type", ""))
-        self._posting = data if isinstance(data, dict) else {}
+        # This request, for _replace_task (per handler: a concurrent post
+        # never sees another's).
+        _POSTING.set(data if isinstance(data, dict) else {})
         if getattr(self.engine, "operator_hold", "") and kind != "stop":
             raise ValueError("an operator assist is running; start tasks after it ends")
         if kind == "stop":

@@ -43,6 +43,7 @@ The dashboard refuses a map above her level, the trip ends after
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,6 +64,8 @@ BOOKS_PER_CASE = 12
 OPEN_WAIT_SECONDS = 3.0
 BOOK_WAIT_SECONDS = 3.0
 ATTACKS_PER_TRIP = 3
+# The names of library bookcases (arch/items/container/shelfs).
+CASE_NAMES = re.compile(r"\b(?:bookcases?|shelf|shelves|cabinets?)\b", re.I)
 
 # What the server says when a book is not read (types/book.c apply_func).
 BOOK_REFUSALS = (
@@ -156,7 +159,9 @@ def resolve(graph: Any, destination: str, level: int) -> tuple[str, tuple[str, .
         node = nodes.get(path)
         if node is None:
             raise ValueError(f"{path} is not an authored map path")
-        if node.difficulty and level and node.difficulty > level:
+        if level <= 0:
+            raise ValueError("her level is not known yet; try again in a moment")
+        if node.difficulty and node.difficulty > level:
             raise ValueError(f"{path} is above her level ({node.difficulty} > {level})")
     return label, tuple(maps)
 
@@ -166,15 +171,18 @@ def _distance(client: Any, x: int, y: int) -> int:
     return max(abs(m.world_x - x), abs(m.world_y - y))
 
 
-def plan(client: Any, graph: Any, path: str) -> tuple[list[curiosity.Target], dict[str, int]]:
+def plan(client: Any, graph: Any, path: str, *, talked: set[str] | None = None,
+         read: set[str] | None = None) -> tuple[list[curiosity.Target], dict[str, int]]:
     """Her stops on one map: every NPC with a plain greeting she has not
-    talked to this week, every unread authored sign and every library
-    bookcase she can stand on; and what was skipped, by reason."""
+    talked to this week (``talked``), every unread authored sign (``read``)
+    and every library bookcase she can stand on; and what was skipped, by
+    reason. ``talked`` and ``read`` are looked up when not given."""
     skipped = {"npcs_heard": 0, "npcs_not_plain": 0, "signs_read": 0,
                "bookcases_unreachable": 0}
     stops: list[curiosity.Target] = []
-    talked = curiosity._known(client, knowledge.NPC,
-                              since=time.time() - curiosity.NPC_AGAIN_SECONDS)
+    if talked is None:
+        talked = curiosity._known(client, knowledge.NPC,
+                                  since=time.time() - curiosity.NPC_AGAIN_SECONDS)
     map_root = Path(getattr(graph, "map_root", "") or ".")
     for source, x, y, name, resource in getattr(graph, "dialogue_npcs", ()):
         if source != path:
@@ -189,7 +197,8 @@ def plan(client: Any, graph: Any, path: str) -> tuple[list[curiosity.Target], di
             stops.append(curiosity.Target("npc", key, name, source, x, y, plain=plain))
     content = getattr(client, "authored_content", None)
     if content is not None:
-        read = curiosity._known(client, knowledge.SIGN)
+        if read is None:
+            read = curiosity._known(client, knowledge.SIGN)
         for (source, x, y), found in content.sources.items():
             if source != path:
                 continue
@@ -298,12 +307,12 @@ class BookcaseTask(BotTask):
                 if self.case and item.location == self.case]
 
     async def _open(self, client: Any) -> None:
-        # The bookcase, not a corpse or a chest someone left on it.
-        containers = [item for item in client.state.ground
-                      if item.item_type == c.TYPE_CONTAINER]
-        case = next((item for item in containers
-                     if any(word in item.name.casefold() for word in ("bookcase", "shelf"))),
-                    containers[0] if len(containers) == 1 else None)
+        # By name: the server sends the items on her square without their
+        # type (esrv_draw_look), as storage finds its chests
+        # (DepositItemsTask). Never a corpse or a chest left on it.
+        case = next((item for item in client.state.ground
+                     if item.item_type in (0, c.TYPE_CONTAINER) and
+                     CASE_NAMES.search(item.name)), None)
         if case is None:
             self.fail("no bookcase underfoot")
             return
@@ -383,8 +392,12 @@ class ReadingTripTask(BotTask):
         await super().start(client)
         self.started = self.clock()
         self.knowledge_before = knowledge.added(client)
+        # Her memory is asked once a trip (on the tick: bounded waits).
+        talked = curiosity._known(client, knowledge.NPC,
+                                  since=time.time() - curiosity.NPC_AGAIN_SECONDS)
+        read = curiosity._known(client, knowledge.SIGN)
         for path in self.maps:
-            stops, skipped = plan(client, self.graph, path)
+            stops, skipped = plan(client, self.graph, path, talked=talked, read=read)
             self.stops[path] = stops
             for reason, count in skipped.items():
                 self.skipped[reason] = self.skipped.get(reason, 0) + count
