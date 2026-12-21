@@ -346,6 +346,10 @@ class FightNoteTests(unittest.TestCase):
         self.assertEqual(note["kinds"]["fire"], {"hits": 2, "damage": 190, "burst": 190})
         self.assertEqual(note["outcome"], "recalled")
         self.assertEqual(note["mana"], 0.9)
+        # A kind's pack in one tick is one blow in the note's burst.
+        pack = [hit(NOW - 1.0, "kobold", 60, "slash"), hit(NOW - 0.997, "kobold", 40, "slash")]
+        note = danger.fight_note(row, pack, area="uc_5_2", sp_ratio=None)
+        self.assertEqual(note["kinds"]["kobold"]["burst"], 60)
 
 
 class RepulseTests(unittest.TestCase):
