@@ -621,6 +621,22 @@ class CuriosityTests(unittest.TestCase):
         self.assertEqual(task.status, TaskStatus.FAILED)
         self.assertEqual(self.client.closed, 1)
 
+    def test_a_dialog_open_before_hello_is_not_her_answer(self):
+        from . import curiosity
+        from .model import InterfaceState
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        self.client.state.interface = InterfaceState(title="Old Tom", text="Old page.",
+                                                     links=[])
+        task = curiosity.CuriosityTask(self.graph, curiosity.next_target(
+            self.client, self.graph), clock=lambda: self.now[0])
+        for _ in range(3):
+            asyncio.run(task.tick(self.client))
+        self.assertEqual(task.pages, 0)
+        self.client.state.interface = InterfaceState(title="Old Tom", text="Old page.",
+                                                     links=[])
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.pages, 1)
+
     def test_abandon_closes_only_a_dialog_she_opened(self):
         from . import curiosity
         from .model import InterfaceState

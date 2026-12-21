@@ -70,6 +70,8 @@ ERRAND_KINDS = ("place", "quest", "npc_need")
 # runs on the tick, so its work is bounded.
 ERRAND_LOOK_LEADS = 100
 ERRAND_RECHECK_SECONDS = 6 * 3600.0
+# An outing cut short by an attack is tried again, at most this many times.
+ATTACKS_PER_TARGET = 2
 ERRAND_LOOK_ROUTES = 5
 _PLAIN_TAGS = frozenset({"message", "response"})
 
@@ -143,6 +145,7 @@ class Curiosity:
         # Leads whose way a look checked, and when: skipped for
         # ERRAND_RECHECK_SECONDS so later leads get their turn.
         self.checked: dict[int, float] = {}
+        self.attacked: dict[str, int] = {}
 
     def due(self) -> bool:
         return self.clock() - self.last_outing >= OUTING_SECONDS
@@ -264,6 +267,7 @@ class CuriosityTask(BotTask):
         self.asked: list[str] = []
         self.pages = 0
         self.last_text = ""
+        self.before: Any = None
         # Wall-clock time she began to act there (message times are wall
         # clock): only an attack after it ends the outing.
         self.acting_since = float("inf")
@@ -289,7 +293,10 @@ class CuriosityTask(BotTask):
             # Something attacks her where she stands: the outing ends and
             # her rules take over; the target may be tried again later.
             await self._close(client)
-            state(client).tried.discard(self.target.key)
+            cur = state(client)
+            cur.attacked[self.target.key] = cur.attacked.get(self.target.key, 0) + 1
+            if cur.attacked[self.target.key] < ATTACKS_PER_TARGET:
+                cur.tried.discard(self.target.key)
             self.fail("attacked during a curious outing")
             return
         kind = self.target.kind
@@ -344,13 +351,16 @@ class CuriosityTask(BotTask):
         name = self.target.name
         if not self.asked:
             state(client).last_talk = self.clock()
+            # A dialog already open is not her answer.
+            self.before = client.state.interface
             await client.talk("hello", name)
             self.asked.append("hello")
             self.waited_from = self.clock()
             return
         # Any page after her hello is the NPC's answer, whatever its title.
         interface = client.state.interface
-        if interface is None or interface.text == self.last_text:
+        if interface is None or interface is self.before or \
+                interface.text == self.last_text:
             if self.clock() - self.waited_from > PAGE_WAIT_SECONDS:
                 await self._close(client)
                 if self.pages:
@@ -492,6 +502,8 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
     if now - cur.last_errand < ERRAND_SECONDS or now < cur.next_errand_look:
         return None
     cur.next_errand_look = now + ERRAND_LOOK_SECONDS
+    cur.checked = {lead: at for lead, at in cur.checked.items()
+                   if now - at < ERRAND_RECHECK_SECONDS}
     character = getattr(client, "_memory_character", "")
     if not character:
         return None
