@@ -425,12 +425,11 @@ class GameState:
     # upgrade_purchases: one she no longer owns is never bought again
     # (atrinik/playtester issue 235).
     upgrade_purchases: dict[str, float] = field(default_factory=dict)
-    # Unpaid shop stock in her pack (tag -> its purchase identity and the
-    # tags of paid copies she carried when it was seen), until paid or
-    # gone (BuyShopUpgradeTask.note_paid). Not kept across restarts: the
-    # next sweep sees unpaid stock afresh.
-    unpaid_stock: dict[int, tuple[str, frozenset[int]]] = field(
-        default_factory=dict)
+    # Unpaid shop stock in her pack (tag -> its purchase identity and how
+    # many paid copies she carried when it was seen), until paid or gone
+    # (BuyShopUpgradeTask.note_paid). Not kept across restarts: the next
+    # sweep sees unpaid stock afresh.
+    unpaid_stock: dict[int, tuple[str, int]] = field(default_factory=dict)
     farm_zone_quarantine: dict[str, float] = field(default_factory=dict)
     # Analyzer spot path -> its live-XP record (navigation.FarmCircuitTask.
     # _observe_underperforming_spot): open window seconds and XP, last

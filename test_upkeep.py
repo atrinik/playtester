@@ -439,7 +439,7 @@ class RepeatedItemTests(unittest.TestCase):
         self.assertEqual(task.purchase_identity_sent, identity)
         # Picked up, not yet paid: not hers yet.
         BuyShopUpgradeTask.note_paid(client)
-        self.assertEqual(client.state.unpaid_stock, {20: (identity, frozenset())})
+        self.assertEqual(client.state.unpaid_stock, {20: (identity, 0)})
         self.assertEqual(client.state.upgrade_purchases, {})
         # She crosses the shop mat.
         client.state.items[20].flags &= ~c.ITEM_UNPAID
@@ -486,7 +486,21 @@ class RepeatedItemTests(unittest.TestCase):
         client.state.remove_item(25)
         BuyShopUpgradeTask.note_paid(client)
         self.assertEqual(client.state.upgrade_purchases, {})
+        # A login renumbers every tag: the unpaid stock and her paid copy
+        # come back under new ones, nothing paid.
+        unpaid_stock(client, 26)
+        BuyShopUpgradeTask.note_paid(client)
+        copy = client.state.items[24]
         client.state.remove_item(24)
+        client.state.remove_item(26)
+        copy.tag = 27
+        client.state.place_item(copy, 7)
+        unpaid_stock(client, 28)
+        BuyShopUpgradeTask.note_paid(client)
+        self.assertEqual(client.state.upgrade_purchases, {})
+        client.state.remove_item(27)
+        client.state.remove_item(28)
+        BuyShopUpgradeTask.note_paid(client)
         # Paid with no buyer of this process watching: an inherited
         # checkout after a restart, or a pickup slower than the buyer's
         # 2.5 s wait (live: "shop upgrade did not enter inventory").
