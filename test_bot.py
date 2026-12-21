@@ -27809,6 +27809,10 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
                 entry["time"] -= navigation.ROUTE_DEATH_VERDICT_WAIT_SECONDS + 1
         client.state.add_message(2, "ff0000",
                                  "orc berserker hit you for 10 (-10) physical damage.")
+        # The fight is the hit just now (_contact_this_life reads its age by
+        # the wall clock): the clock stands still while the graph build and
+        # searches below take real time.
+        self.enterContext(patch("time.time", return_value=time.time()))
         self.assertTrue(circuit._busy_finishing_fight_or_loot(client, farm))
         graph = built_graph()
         # Rate limited: still undecided, nothing chosen, still held.
@@ -27859,6 +27863,10 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
                 entry["time"] -= navigation.ROUTE_DEATH_VERDICT_WAIT_SECONDS + 1
         client.state.add_message(2, "ff0000",
                                  "orc berserker hit you for 10 (-10) physical damage.")
+        # The fight is the hit just now (_contact_this_life reads its age
+        # by the wall clock): the clock stands still while the searches
+        # below take real time, which on a slow runner passed its 5 s.
+        now = time.time()
         calls = []
         real = navigation.analyzer_farm_choice
 
@@ -27866,7 +27874,8 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
             calls.append((kwargs.get("search"), kwargs.get("search_verdict")))
             return real(*args, **kwargs)
 
-        with patch.object(navigation, "analyzer_farm_choice", side_effect=spy):
+        with patch.object(navigation, "analyzer_farm_choice", side_effect=spy), \
+                patch("time.time", return_value=now):
             # Overdue and undecided: the verdict alone is searched; town
             # routes are not planned mid-fight.
             circuit._upgrade_progression(client, farm)
