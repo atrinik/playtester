@@ -17,11 +17,6 @@ import re
 import time
 from typing import Any, Iterable
 
-try:
-    from tools.world_content_audit import load_archetypes
-except ImportError:
-    from world_content_audit import load_archetypes
-
 from . import constants as c
 from .observations import plain
 from .protocol import Cursor, ProtocolError
@@ -124,6 +119,11 @@ def disease_costs() -> dict[str, str]:
     for one that takes next to nothing (a single point of damage every minute
     or two). Loaded once; empty without content."""
     try:
+        # Not at import: the client imports this module without the content.
+        try:
+            from tools.world_content_audit import load_archetypes
+        except ImportError:
+            from world_content_audit import load_archetypes
         records = load_archetypes()
     except Exception as error:  # content missing: every disease costs her
         log.warning("disease costs unavailable: %s", error)
