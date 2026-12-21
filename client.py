@@ -603,6 +603,10 @@ class AtrinikClient:
         # When she last sent a buffered command other than a step: it may
         # still wait in the server's buffer (buffered_command_age).
         self._other_sent_at = float("-inf")
+        # S_CLEAR packets sent this process: a clear empties the server's
+        # whole command buffer, so a reader of an earlier buffered command
+        # (an examine) knows its command may never have run.
+        self.clears_sent = 0
         # Whether the square recorded with the last cast (spell_cast) is
         # uncertain that way.
         self._spell_cast_uncertain = False
@@ -2245,6 +2249,8 @@ class AtrinikClient:
                 # A clear that drops a stray step costs nothing; one that
                 # drops a heal, a cast or food does.
                 self._other_sent_at = time.monotonic()
+        if packet.packet_type == c.S_CLEAR:
+            self.clears_sent += 1
         writer = self.writer
         try:
             writer.write(packet.encode())
