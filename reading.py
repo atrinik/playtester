@@ -33,7 +33,7 @@ get new text. The trip ends with a summary (``summary()``: who she talked
 to, what she read, the new knowledge rows by kind, what she skipped and
 why), recorded as an action and kept in the engine's last task. A trip
 that reached none of the maps it planned stops on fails with the first
-reason (``unreached``), so a caller never reads it as done. With
+reason it could not reach one, so a caller never reads it as done. With
 ``follow_up`` the engine then restarts the task she had before
 (web_server builds it from that task's own request).
 

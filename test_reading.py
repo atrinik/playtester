@@ -554,10 +554,6 @@ class TripReturnTests(unittest.TestCase):
         self.assertEqual([a for a, _ in actions], ["reading-trip-return-skipped"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ReadingTripRecallTests(unittest.TestCase):
     """A reading trip from a deep map goes home first by rod (live, v1.197.0,
     2026-12-21: both trips posted while she farmed a deep underground city
@@ -568,21 +564,22 @@ class ReadingTripRecallTests(unittest.TestCase):
     TOWN = "/shattered_islands/world_1_67"
 
     def setUp(self):
-        from . import navigation
         from .test_bot import RouteDeathReachIsolation, UnsafeFarmingTests
 
         # Her farm tests' client: savebed by the bank, a rod of recall.
         self.farm = UnsafeFarmingTests()
         RouteDeathReachIsolation.setUp(self.farm)
         self.addCleanup(self.farm.doCleanups)
-        navigation.recall_first_verdicts(SimpleNamespace()).clear()
 
     def trip(self, client, maps):
         from . import curiosity, reading
         from .test_bot import built_graph
 
-        stop = curiosity.Target("sign", "sign", "sign", map=maps[0], x=3, y=3)
-        with mock.patch.object(reading, "plan", return_value=([stop], {})), \
+        def plan(client, graph, path, **kwargs):
+            # One sign on each map.
+            return [curiosity.Target("sign", path, "sign", map=path, x=3, y=3)], {}
+
+        with mock.patch.object(reading, "plan", side_effect=plan), \
                 mock.patch.object(curiosity, "_known", return_value=set()):
             # Her real policy: the walk's own holds and retreats use it.
             task = reading.ReadingTripTask(built_graph(), maps, label="Brynknot",
@@ -638,15 +635,27 @@ class ReadingTripRecallTests(unittest.TestCase):
         # No stop ran, so none failed.
         self.assertEqual(task.summary()["failed"], 0)
 
-    def test_a_trip_that_reached_a_map_completes(self):
+    def test_a_trip_that_reached_one_of_its_maps_completes(self):
+        other = "/shattered_islands/world_1_68"
         client = self.deep_client()
-        task = self.trip(client, (self.TOWN,))
+        task = self.trip(client, (self.TOWN, other))
+        # She reaches the town and reads there...
         task.child = None
         task.walking_to = ""
         client.state.map.path = self.TOWN
-        task.stops[self.TOWN] = task.stops[self.TOWN][:1]
         asyncio.run(task.tick(client))
+        self.assertIn(self.TOWN, task.reached)
         task.child.fail("attacked")
+        asyncio.run(task.tick(client))
+        asyncio.run(task.tick(client))
+        # ...but never the next map.
+        self.assertEqual(task.walking_to, other)
+        task.child.fail("no component route")
         for _ in range(3):
             asyncio.run(task.tick(client))
         self.assertEqual(task.status, TaskStatus.COMPLETE)
+        self.assertEqual(task.summary()["unreached"], [other])
+
+
+if __name__ == "__main__":
+    unittest.main()

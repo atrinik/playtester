@@ -2086,7 +2086,7 @@ recall when the walk from her savebed is the shorter or the only one
 (`navigation.recall_first_walk`, as a farm circuit's town trip): live,
 v1.197.0, trips posted while she farmed a deep underground city map ended
 in seconds with no walking route out. A trip that reached none of its
-maps fails with the reason (kept whole, not cut after the map path), so
+maps fails with the reason (kept up to 240 characters, not 60, so the part after a map path stays), so
 no caller reads it as done.
 The trip ends with a summary (talks, pages, signs, bookcases, books by
 outcome, new knowledge rows by kind, what it skipped and why), in her
