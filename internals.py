@@ -74,6 +74,7 @@ COMBAT_ACTIONS = frozenset({
     "emergency-recall-held",
     "out-healed-disengage", "healing-outpaced", "heal-failed",
     "heal-unconfirmed", "heal-lost-to-swing", "heal-went-to-target",
+    "heal-recovering", "heal-refused",
     "caster-out-of-mana", "storm-pull-cast", "storm-pull-abort",
     "storm-pull-done",
 })

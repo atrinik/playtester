@@ -354,6 +354,32 @@ def load_quarantine_history(entries: Any, now: float) -> dict[str, list[float]]:
     return history
 
 
+# What the server answers a FIRE it drops, since
+# https://github.com/atrinik/classic/pull/702 (socket_command_fire_refuse,
+# server/src/socket/request.c); an older server drops it without a word.
+# Recovering: her action timer still ran. Not hers: no such spell or skill,
+# or her skill cannot fire it, which no retry soon changes.
+FIRE_RECOVERING_MESSAGE = re.compile(r"^You are still recovering\.", re.I)
+FIRE_NOT_HERS_MESSAGE = re.compile(
+    r"^You (?:don't have that spell or skill|"
+    r"lack the skill to use that)\.", re.I)
+# A FIRE that named nothing, with nothing readied (a recall's fire(0)): no
+# heal's answer, but it starts the server's quiet time as the others do.
+FIRE_NOTHING_MESSAGE = re.compile(
+    r"^You have nothing readied to fire\.", re.I)
+
+
+def note_fire_told(client: Any, text: str, now: float) -> None:
+    """Keep when the server last said why it dropped a FIRE, whichever cast
+    sent it, and whether her action timer was why: it says so once per
+    action timer, so one it drops just after gets no word
+    (tasks.fire_told_recently). ``text`` is a server line."""
+    recovering = FIRE_RECOVERING_MESSAGE.match(text) is not None
+    if (recovering or FIRE_NOT_HERS_MESSAGE.match(text) or
+            FIRE_NOTHING_MESSAGE.match(text)):
+        client.fire_told = (now, recovering)
+
+
 class AtrinikClient:
     BANK_BALANCE_CACHE_SECONDS = 6 * 60 * 60
     # Prometheus activity metrics; None on a client built without __init__.
@@ -436,6 +462,9 @@ class AtrinikClient:
         # The square, message position and wall-clock time of the last
         # spell cast.
         self.spell_cast: tuple[tuple[str, int, int], int, float] | None = None
+        # When the server last said why it dropped a FIRE, and whether her
+        # action timer was why (note_fire_told).
+        self.fire_told: tuple[float, bool] | None = None
         # Health, SP and food samples, and the deaths reviewed from them.
         self.vitals: deque[list[float]] = deque(maxlen=post_mortem.MAX_LIVE_VITALS)
         # Creature kinds whose hits outpaced her heals, until when
@@ -2641,6 +2670,8 @@ class AtrinikClient:
         self.state.add_message(msg_type, color, text)
         self._note_tile_refusal_line(text)
         self._note_server_release(msg_type, text)
+        if from_server(self.state.messages[-1]):
+            note_fire_told(self, text.strip(), time.monotonic())
         # Only what a review reads (time, type, text), bounded in size as well
         # as count: a report's own text length of each line, and no other
         # server field (a frame can be megabytes).

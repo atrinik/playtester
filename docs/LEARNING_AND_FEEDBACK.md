@@ -2981,7 +2981,7 @@ there.
   says.
 - **Silent server refusals** (`silent_refusals`, subject
   `server-silence:fire`, `clarity` for `atrinik/classic`, labels
-  `enhancement`, `component: server`, type `Feature`). The server's FIRE
+  `enhancement`, `component: server`, type `Feature`). An older server's FIRE
   handler (`socket_command_fire`) returns with no message and no new
   action timer when no object matches, the skill check fails or her action
   timer still runs; a FIRE it takes always gets a new timer. Both readings
@@ -2994,7 +2994,10 @@ there.
   wand or a cone cast that no timer and no recognised text answered
   (`heal-unconfirmed` for a FIRE, `cast-dropped` with no update). A cone
   answered by another timer may be a cast refused with a word and never
-  counts, nor does a potion or scroll. A cause is drafted once it counted
+  counts, nor does a potion or scroll. Nor does a FIRE the server said it
+  dropped ("You are still recovering." and the like, since
+  https://github.com/atrinik/classic/pull/702), or one dropped just after
+  such a word, which it says once per action timer. A cause is drafted once it counted
   5 or more on 3 or more days of the last 14: one aggregate draft, an item
   per cause with its total, days and the authored spell names (an item
   only as "a heal item"). It differs from `heal_unanswered`

@@ -26,7 +26,8 @@ except ModuleNotFoundError:
 from . import constants as c
 from . import danger, self_improvement
 from .targeting import select_target, target_set_aside
-from .client import (COIN_VALUES, MAGIC_CAST_TYPES, AtrinikClient,
+from .client import (COIN_VALUES, FIRE_NOT_HERS_MESSAGE,
+                     FIRE_RECOVERING_MESSAGE, MAGIC_CAST_TYPES, AtrinikClient,
                      format_money, map_object_visual_name,
                      update_bank_balance)
 from .equipment import (MAGIC_HIDDEN_TYPES, WEIGHT_NONE, WEIGHT_UNOWNED, BaseStats,
@@ -1504,7 +1505,8 @@ NO_HARM_MESSAGE = re.compile(
     r"^Powerful countermagic cancels all harmful magic here!", re.I)
 # A Word of Recall that really started: cast_wor (server/spell_effect.c)
 # answers with this as it inserts the delayed recall force. Without it no
-# recall is coming. The server drops a fire without a word while the
+# recall is coming. The server drops a fire (an older one without a
+# word: FIRE_RECOVERING_MESSAGE) while the
 # previous action is still recovering (socket_command_fire's action_attack
 # check), and refuses one with a message on a blocked square or map,
 # without mana, or from a device that cannot fire now.
@@ -1925,6 +1927,21 @@ def dead_weight_consumables(client: AtrinikClient,
 # What the server answers a heal that it ran but that healed nothing
 # (cast_heal, server/spell_effect.c): the cast still landed.
 HEAL_FAILED_MESSAGE = re.compile(r"^The healing spell fails!", re.I)
+# The server says why it dropped a FIRE (FIRE_RECOVERING_MESSAGE,
+# FIRE_NOT_HERS_MESSAGE) once per action timer, and at most once a second
+# otherwise: a FIRE dropped again in that time gets no word
+# (fire_told_recently). A cast's timer, nine ticks, and one tick; her
+# swing's timer when that is longer.
+FIRE_TOLD_SECONDS = 1.25
+# A heal refused while her timer ran on the server, though hers had run out,
+# is sent again after two server ticks, usually the clocks' difference.
+HEAL_RECOVERING_RETRY_SECONDS = 0.25
+# In the time the server says it no more, a heal with no answer for this
+# long is taken as dropped again, and sent again. Longer than a slow round
+# trip (200 ms) and the server tick that runs the cast: sooner, a heal still
+# being answered would be sent twice, and the second one's refusal would
+# start that time anew.
+HEAL_TOLD_WAIT_SECONDS = 0.5
 # One server tick (max_time, 125 ms): a healing cast waits this long past
 # the end of her action timer as the client counts it down.
 HEAL_TIMER_MARGIN = 0.125
@@ -2008,6 +2025,34 @@ def swing_timer(client: AtrinikClient) -> float:
     return math.floor(speed / SERVER_TICK_SECONDS + 1e-6) * SERVER_TICK_SECONDS
 
 
+def fire_refusal(client: AtrinikClient, position: int) -> str | None:
+    """What the server said of a FIRE it dropped, in a message from
+    ``position`` on (FIRE_RECOVERING_MESSAGE, FIRE_NOT_HERS_MESSAGE); None
+    while it said nothing."""
+    state = client.state
+    messages = list(getattr(state, "messages", ()) or ())
+    offset = int(getattr(state, "message_offset", 0) or 0)
+    for entry in messages[max(0, position - offset):]:
+        if not self_improvement.from_server(entry):
+            continue
+        text = str(entry[-1]).strip()
+        if (FIRE_RECOVERING_MESSAGE.match(text) or
+                FIRE_NOT_HERS_MESSAGE.match(text)):
+            return text
+    return None
+
+
+def fire_told_recently(client: AtrinikClient, sent_at: float,
+                       recovering: bool = False) -> bool:
+    """Whether a FIRE sent at ``sent_at`` was dropped with a word, or fell
+    in the time the server keeps quiet after saying why it dropped another
+    (client.note_fire_told, whichever cast that was): it is no silent drop.
+    ``recovering``: only if her action timer was why."""
+    told = getattr(client, "fire_told", None)
+    return bool(told and (told[1] or not recovering) and
+                sent_at < told[0] + max(FIRE_TOLD_SECONDS, swing_timer(client)))
+
+
 def heal_timer_answer(client: AtrinikClient,
                       pending: tuple[float, int, int, int, int],
                       within: float) -> str | None:
@@ -2022,7 +2067,7 @@ def heal_timer_answer(client: AtrinikClient,
       healing spell, but it healed no one, without a refusal she reads (a
       rod or wand never answers so: HEAL_FAILED_TIMER_TICKS).
     - "swing": her automatic swing's timer (swing_timer): the FIRE was
-      dropped without a word, and her swing answered instead: the known
+      dropped, and her swing answered instead: the known
       race (COMBAT.md, "Heals in melee"), the swing having taken her timer
       as it ran out, so the FIRE found it running again. A FIRE dropped
       for another reason (no such spell, a failed skill check) is followed
@@ -2061,9 +2106,10 @@ def heal_landed(client: AtrinikClient,
     once the potion or scroll it applied is used up (its quantity fell, or
     it is gone); the refusal's text when the server refused it with a word
     (no mana, a blocked square, a device that cannot fire now, an empty
-    wand's "says poof"); None while unanswered. A FIRE the server drops
-    gets no answer at all; its action timer (heal_timer_answer) tells
-    the rest.
+    wand's "says poof", or a FIRE it dropped: fire_refusal); None while
+    unanswered. An older server drops a FIRE without any answer, and so
+    does a newer one just after it said why (fire_told_recently); its
+    action timer (heal_timer_answer) tells the rest.
     """
     _, position, tag, item_type, quantity = pending
     state = client.state
@@ -2081,11 +2127,12 @@ def heal_landed(client: AtrinikClient,
                 (poof := WAND_EMPTY_MESSAGE.match(text)) and
                 wand_poof_names(client, tag, poof)):
             return text
-    if item_type not in (c.TYPE_SPELL, c.TYPE_ROD, c.TYPE_WAND):
-        item = next((item for item in getattr(state, "inventory", ())
-                     if item.tag == tag), None)
-        if item is None or int(item.quantity or 1) < quantity:
-            return True
+    if item_type in TIMED_HEAL_TYPES:
+        return fire_refusal(client, position)
+    item = next((item for item in getattr(state, "inventory", ())
+                 if item.tag == tag), None)
+    if item is None or int(item.quantity or 1) < quantity:
+        return True
     return None
 
 
@@ -2169,6 +2216,9 @@ class SafetyPolicy:
         default=None, init=False, repr=False)
     # No heal before this: the server refused the last one with a word.
     _heal_retry_at: float = field(default=0.0, init=False, repr=False)
+    # Combat stays off until then: the retry of a heal her action timer
+    # refused, which her swing would otherwise beat to the timer's end.
+    _heal_hold_until: float = field(default=0.0, init=False, repr=False)
     # A heal device being readied: (tag, applied at).
     _heal_readied: tuple[int, float] | None = field(
         default=None, init=False, repr=False)
@@ -2272,7 +2322,8 @@ class SafetyPolicy:
         spellcasting, nor while a recall waits for her action timer
         (recall_waiting). Only a heal she can use (usable_heal_item); no
         wand known empty, and no device that said it cannot fire now
-        within RECALL_DEVICE_RETRY_SECONDS (the recall's back-off, shared).
+        within RECALL_DEVICE_RETRY_SECONDS (the recall's back-off, shared),
+        nor a spell or skill the server said is not hers.
         """
         retry = getattr(client, "recall_device_retry_at", None) or {}
         now = time.monotonic()
@@ -2334,7 +2385,15 @@ class SafetyPolicy:
         word, or taken but failed without one (one tick): the next waits
         out the cooldown. Lost to her swing: the known race, recorded as
         heal-lost-to-swing, and the next allowed tick sends another
-        without waiting out the cooldown. No answer and no timer for
+        without waiting out the cooldown. Told that her action timer still
+        ran (FIRE_RECOVERING_MESSAGE): the same race if her swing's timer
+        answered too, else recorded as heal-recovering and sent again after
+        HEAL_RECOVERING_RETRY_SECONDS, combat off meanwhile; a heal with no answer just after
+        (fire_told_recently) is recorded the same after
+        HEAL_TOLD_WAIT_SECONDS, and sent again at once. Told that the spell
+        or skill is not hers (FIRE_NOT_HERS_MESSAGE): recorded as
+        heal-refused, and that heal gives way to her others as a refused
+        device does. No answer and no timer for
         heal_confirm_seconds: the server dropped it with no swing of hers
         in the way, a true drop; it is recorded as heal-unconfirmed,
         counted towards the playtester's heal feedback
@@ -2344,10 +2403,21 @@ class SafetyPolicy:
         if pending is None:
             return
         answer = heal_landed(client, pending)
+        recovering = (isinstance(answer, str) and
+                      FIRE_RECOVERING_MESSAGE.match(answer) is not None)
         timer = (heal_timer_answer(client, pending, self.heal_confirm_seconds)
-                 if answer is None else None)
-        if (answer is None and timer is None and
-                now - pending[0] < self.heal_confirm_seconds):
+                 if answer is None or recovering else None)
+        if recovering and timer in ("taken", "failed"):
+            # The cast's own timer: the word was for an earlier FIRE.
+            answer, recovering = None, False
+        # Just after the server said her timer still runs it says nothing if
+        # it drops another, so she does not wait the full time for a word.
+        again = (answer is None and timer is None and
+                 pending[3] in TIMED_HEAL_TYPES and
+                 fire_told_recently(client, pending[0], recovering=True))
+        if (answer is None and timer is None and now - pending[0] <
+                (HEAL_TOLD_WAIT_SECONDS if again
+                 else self.heal_confirm_seconds)):
             return
         self._heal_pending = None
         items = getattr(client.state, "items", None) or {}
@@ -2358,6 +2428,10 @@ class SafetyPolicy:
         via = (name if item is not None and pending[3] == c.TYPE_SPELL
                else "a heal item")
         refusal = getattr(client, "note_silent_refusal", None)
+        told = fire_told_recently(client, pending[0])
+        if told:
+            # The server said why, or just had: no silent drop.
+            refusal = None
         if timer == "swing":
             log.info("heal via %s lost to her swing (the melee race); "
                      "retrying", name)
@@ -2367,6 +2441,15 @@ class SafetyPolicy:
                 # The server dropped the FIRE without a word while her
                 # action timer ran (the server-silence draft).
                 refusal("timer", via)
+            return
+        if recovering or again:
+            log.info("heal via %s came while her action timer still ran on "
+                     "the server; retrying", name)
+            if recovering:
+                self._heal_retry_at = now + HEAL_RECOVERING_RETRY_SECONDS
+                self._heal_hold_until = self._heal_retry_at
+            if recorder is not None:
+                recorder("heal-recovering", f"via {name}")
             return
         if answer is True or timer == "taken":
             self._last_heal = pending[0]
@@ -2380,7 +2463,12 @@ class SafetyPolicy:
             self._heal_retry_at = now + self.heal_cooldown
             if WAND_EMPTY_MESSAGE.match(answer):
                 wand_charges(client)[pending[2]] = 0
-            elif RECALL_DEVICE_REFUSED_MESSAGE.match(answer):
+            elif (RECALL_DEVICE_REFUSED_MESSAGE.match(answer) or
+                  FIRE_NOT_HERS_MESSAGE.match(answer)):
+                if FIRE_NOT_HERS_MESSAGE.match(answer):
+                    log.warning("heal via %s refused: %s", name, answer)
+                    if recorder is not None:
+                        recorder("heal-refused", f"via {name}: {answer}")
                 retry = getattr(client, "recall_device_retry_at", None)
                 if retry is None:
                     retry = {}
@@ -2399,12 +2487,27 @@ class SafetyPolicy:
         if recorder is not None:
             recorder("heal-unconfirmed", f"via {name}")
         noter = getattr(client, "note_heal_unanswered", None)
-        if callable(noter):
+        if callable(noter) and not (told and pending[3] in TIMED_HEAL_TYPES):
             noter(via)
         if callable(refusal) and pending[3] in TIMED_HEAL_TYPES:
             # A FIRE (not a potion or scroll applied) with no timer and no
             # word: one of the server's silent drops.
             refusal("unanswered", via)
+
+    @staticmethod
+    async def _heal_combat_off(client: AtrinikClient) -> None:
+        """Turn combat off while a heal waits for her action timer, keeping
+        what to restore (_restore_heal_combat)."""
+        if not getattr(client.state, "combat", False):
+            return
+        # A hit turns combat mode back on (attack_player_retarget), so this
+        # repeats on each tick of the wait. Any other combat-off drops the
+        # restore (AtrinikClient.set_combat): it is set after this one.
+        force = getattr(client, "heal_combat_force", None)
+        if force is None:
+            force = bool(getattr(client.state, "combat_force", False))
+        await client.set_combat(False)
+        _set_client(client, "heal_combat_force", force)
 
     async def _restore_heal_combat(self, client: AtrinikClient) -> None:
         """Turn combat back on if a heal turned it off for her action timer.
@@ -2433,7 +2536,7 @@ class SafetyPolicy:
         (or its device readied): only then is the tick the heal's.
 
         A spell, rod or wand goes through FIRE, which the server drops
-        without a word while her action timer runs (socket_command_fire's
+        while her action timer runs (socket_command_fire's
         action_attack check), and each auto-swing restarts that timer for
         her weapon speed. So combat goes off first and the cast waits for
         the timer to run out, as emergency_recall does; once the cast is
@@ -2463,16 +2566,7 @@ class SafetyPolicy:
             # that answers the cast is kept as it arrives (_settle_heal).
             install_caster_combat_guard(client)
             install_action_timer_log(client)
-            if getattr(client.state, "combat", False):
-                # A hit turns combat mode back on (attack_player_retarget),
-                # so this repeats on each tick of the wait. Any other
-                # combat-off drops the restore (AtrinikClient.set_combat):
-                # it is set after this one.
-                force = getattr(client, "heal_combat_force", None)
-                if force is None:
-                    force = bool(getattr(client.state, "combat_force", False))
-                await client.set_combat(False)
-                _set_client(client, "heal_combat_force", force)
+            await self._heal_combat_off(client)
             # One server tick of margin on a running timer: the client's
             # countdown can run out just before the server's.
             if (float(client.state.stats.get("action_time", 0) or 0) > 0 and
@@ -2552,6 +2646,11 @@ class SafetyPolicy:
                 # fighting).
                 if await self._heal(client, heal, now):
                     self._heal_action = now
+            elif now < self._heal_hold_until:
+                # Her timer refused the last one: the retry goes in two
+                # server ticks, before her swing can take the timer.
+                await self._heal_combat_off(client)
+                _set_client(client, "heal_waiting_until", self._heal_hold_until)
             else:
                 # Between heals she fights back as before: combat off
                 # without a real retreat left surrounded characters
@@ -4124,7 +4223,7 @@ class FarmTask(BotTask):
     STORM_STEP_ID = -1
     # A cone cast the server has not answered with a new action timer this
     # long was dropped (socket_command_fire drops a fire while the timer
-    # runs, without a word): it is sent again (cast_timer_ready).
+    # runs): it is sent again (cast_timer_ready).
     CAST_ACK_SECONDS = 0.5
     # The cone fight cadence (cone_cast_due) applies this long after her
     # last cone cast.
@@ -6779,7 +6878,7 @@ class FarmTask(BotTask):
                          now: float | None = None) -> bool:
         """Whether the server takes a fielded cone caster's cast now.
 
-        The server drops a fire, without a word, while her action timer
+        The server drops a fire while her action timer
         runs (socket_command_fire), and answers one it takes with a new
         timer (the action_time stat). So a cast sent and not yet answered
         holds the next one for CAST_ACK_SECONDS. Only an answer of the
@@ -6849,7 +6948,8 @@ class FarmTask(BotTask):
         feedback and line, so it neither holds the finisher nor counts as a
         cast that did nothing. ``silent`` ("timer" or "unanswered") counts
         it as a FIRE the server dropped without a word
-        (client.note_silent_refusal)."""
+        (client.note_silent_refusal), unless the server said why or just
+        had (fire_told_recently)."""
         sent_at, _, target_id = sent
         self._refund_cone_cast(sent)
         effect = self._cone_effect
@@ -6867,7 +6967,8 @@ class FarmTask(BotTask):
                      f"target={target_id}: no answer of its own timer "
                      f"within {self.CAST_ACK_SECONDS:g} s; casting again")
         refusal = getattr(client, "note_silent_refusal", None)
-        if silent and callable(refusal):
+        if (silent and callable(refusal) and
+                not fire_told_recently(client, sent_at)):
             refusal(silent, "a cone spell")
 
     def cone_cast_due(self, client: AtrinikClient, now: float) -> bool:
@@ -10901,7 +11002,7 @@ class FarmTask(BotTask):
         A fire counts only once the server answers it (RECALL_BUILDING_MESSAGE
         within RECALL_CONFIRM_SECONDS): only then is the emergency-recall
         decision recorded and the RECALL_IN_FLIGHT_SECONDS guard held. The
-        server drops a fire without a word while her previous action is
+        server drops a fire while her previous action is
         still recovering (socket_command_fire's action_attack check), so
         none is sent before her action timer has run out; meanwhile she
         keeps retreating and drinking potions, but casts no healing spell
@@ -12873,7 +12974,8 @@ class BuyGroundItemsTask(BotTask):
         feedback = "\n".join(
             entry[3].casefold() for entry in
             client.state.messages_since(self._feedback_start) if len(entry) > 3)
-        if re.search(r"\b(you lack|not enough money|cannot afford)\b",
+        # "You lack the skill to use that." is a dropped cast, no shop's.
+        if re.search(r"\b(you lack(?! the skill)|not enough money|cannot afford)\b",
                      feedback):
             # A server can place an unaffordable item in inventory but refuse
             # every shop exit. Return it immediately instead of declaring the
