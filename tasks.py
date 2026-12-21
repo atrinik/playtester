@@ -281,14 +281,43 @@ def corpse_tile_standable(node, path: str, x: int, y: int) -> bool:
     return point not in node.terrain or bool(node.terrain[point] & 1)
 
 
+# The server names an internal hit after its hitter (attack.c), and only
+# her own forces deal internal damage: a disease's symptom, an ailment
+# such as a parasite ("<disease> hit you for N (M) internal damage.").
+_AILMENT_HIT = re.compile(r"^(?P<who>.+?) hit you for \d+\b(?P<rest>.*)$",
+                          re.I | re.S)
+
+
+def ailment_hit(client: AtrinikClient, text: str) -> bool:
+    """Whether a "<who> hit you" line is damage over time from her own
+    forces, not an attacker: internal damage, or a hitter named as one of
+    her forces or an authored disease (own_force_names). Live on
+    2026-12-21 a parasite's tick every two minutes, at full health, read
+    as hostile contact and sent her retreating from a creature eight
+    squares away she was not fighting."""
+    match = _AILMENT_HIT.match(text.strip())
+    if match is None:
+        return False
+    if re.search(r"\binternal damage\b", match.group("rest"), re.I):
+        return True
+    who = plain(match.group("who"))
+    state = client.state
+    if getattr(state, "inventory", None) is None:
+        return who in disease_names()
+    return who in own_force_names(state)
+
+
 def recent_hostile_contact(client: AtrinikClient, seconds: float = 5.0) -> bool:
-    """Whether combat messages prove an enemy is still acting on the player."""
+    """Whether combat messages prove an enemy is still acting on the player.
+    Her own ailments' ticks (ailment_hit) are no enemy."""
     cutoff = time.time() - seconds
     for timestamp, _, _, raw in reversed(
             getattr(client.state, "messages", ())):
         if timestamp < cutoff:
             break
         text = raw.casefold()
+        if ailment_hit(client, text):
+            continue
         if (" hit you" in text or " misses you" in text or
                 text.startswith(("you block ", "you dodge ", "you parry "))):
             return True
@@ -297,13 +326,16 @@ def recent_hostile_contact(client: AtrinikClient, seconds: float = 5.0) -> bool:
 
 def unresolved_hostile_contact(client: AtrinikClient,
                                seconds: float = 5.0) -> bool:
-    """Whether the newest encounter evidence is hostile contact, not a kill."""
+    """Whether the newest encounter evidence is hostile contact, not a kill
+    (nor her own ailments' ticks, ailment_hit)."""
     cutoff = time.time() - seconds
     for timestamp, _, _, raw in reversed(
             getattr(client.state, "messages", ())):
         if timestamp < cutoff:
             break
         text = raw.casefold()
+        if ailment_hit(client, text):
+            continue
         if (" hit you" in text or " misses you" in text or
                 text.startswith(("you block ", "you dodge ", "you parry "))):
             return True
@@ -330,7 +362,8 @@ def _same_semantic_identity(first: str, second: str) -> bool:
 
 def recent_hostile_attackers(client: AtrinikClient,
                              seconds: float = 10.0) -> set[str]:
-    """Names of creatures whose combat text proves they attacked recently."""
+    """Names of creatures whose combat text proves they attacked recently
+    (her own ailments are none: ailment_hit)."""
     cutoff = time.time() - seconds
     attackers = set()
     for timestamp, _, _, raw in reversed(
@@ -338,6 +371,8 @@ def recent_hostile_attackers(client: AtrinikClient,
         if timestamp < cutoff:
             break
         text = raw.casefold()
+        if ailment_hit(client, text):
+            continue
         match = re.match(r"(.+?) (?:hit|misses) you\b", text)
         if match:
             attackers.add(match.group(1).strip())
@@ -4048,6 +4083,10 @@ class FarmTask(BotTask):
     # She forgets the squares learned as blocked that cut her patrol's way
     # at most this often (patrol-blocks-reset).
     PATROL_BLOCK_RESET_SECONDS = 60.0
+    # A patrol with no step to any square for this long (patrol_stall)
+    # routes through the squares the pull plan keeps out of, and once no
+    # way is left even so, gives up the patrol (patrol_stalled).
+    PATROL_STALL_SECONDS = 180.0
     FINISHER_FEEDBACK_GRACE_SECONDS = 2.0
     WIZARD_FINISHER_CAST_LIMIT = 6
     # Spell-only training holds its target this far away between casts:
@@ -4568,6 +4607,15 @@ class FarmTask(BotTask):
         # last forgot learned blocks (patrol-blocks-reset).
         self._patrol_hold_noted_at = float("-inf")
         self._patrol_blocks_reset_at = float("-inf")
+        # Since when her patrol has found no step (None: it steps, or she
+        # fights), the patrol squares she routes to through the pull
+        # plan's kept-out squares, and whether no way is left at all
+        # (patrol_stall; FarmCircuitTask moves on).
+        self._patrol_stall_since: float | None = None
+        self._patrol_relaxed: set[tuple[int, int]] = set()
+        self.patrol_stalled = False
+        # When a retreat last noted holding her square (retreat-hold).
+        self._retreat_hold_noted_at = float("-inf")
         self.map_bounds: tuple[int, int] | None = None
         # Filled by NavigateThenTask from the authored world graph. Keeping
         # the node here lets combat distinguish ground the player can enter
@@ -10159,6 +10207,12 @@ class FarmTask(BotTask):
                 return max(self.safety.flee_below, self.CONE_PACK_FLEE)
         return self.pack_flee(self.safety.flee_below, near)
 
+    # A retreat holds rather than shuffles (low_health_retreat) above her
+    # heal line while the nearest threat is farther than this, in squares,
+    # and no step gains on it; noted at most this often (seconds).
+    RETREAT_HOLD_DISTANCE = 4
+    RETREAT_HOLD_NOTE_SECONDS = 30.0
+
     async def low_health_retreat(self, client: AtrinikClient,
                                  gain_only: bool = False) -> bool:
         """Run one tile away from the visible pack, learning blocked steps.
@@ -10476,6 +10530,27 @@ class FarmTask(BotTask):
         (viable, _, unhazard, _, on_trail, separation, escape_depth,
          escape_area, _, _, direction, world_x, world_y) = max(choices)
         recorder = getattr(client, "record_action", None)
+        if (not gain_only and not out_healed and
+                self._safe_route_note is None and
+                separation <= nearest_now and
+                nearest_now > self.RETREAT_HOLD_DISTANCE and
+                ratio >= self.safety.heal_below and
+                self._outpaced_until <= now):
+            # Above her heal line, with nothing within RETREAT_HOLD_DISTANCE
+            # and no step that gains on the nearest threat, a step only
+            # shuffles her (live 2026-12-21: twenty minutes between two
+            # squares at full health, eight squares from a creature she was
+            # not fighting). She holds her square; healing, the flee line
+            # and the fight rules still run, and the retreat resumes once
+            # one comes near or her health falls.
+            if (recorder is not None and now - self._retreat_hold_noted_at >=
+                    self.RETREAT_HOLD_NOTE_SECONDS):
+                self._retreat_hold_noted_at = now
+                recorder("retreat-hold",
+                         f"nearest={nearest_now} hp={ratio:.0%} "
+                         f"reason=no-gain")
+            self._last_action = now
+            return True
         hp = int(client.state.stats.get("hp", 0) or 0)
         maxhp = max(1, int(client.state.stats.get("maxhp", 1) or 1))
         healing_costs = [
@@ -11630,6 +11705,54 @@ class FarmTask(BotTask):
         return (here not in self.storm_groups or
                 not self.storm_patrol_skip(client, here))
 
+    def patrol_stall(self, client: AtrinikClient, here: tuple[int, int],
+                     now: float, passer_squares) -> bool:
+        """Bound a patrol hold (patrol-hold, reason no-step): count it, and
+        once she has found no step for PATROL_STALL_SECONDS, decide.
+
+        Live on 2026-12-21 the pull plan's kept-out squares (pull_avoidance:
+        every targeted spawn's radius, the pulled one's own included) filled
+        a three-square corridor between her and her patrol square, and she
+        held for minutes. The first patrol square, from the current one on,
+        with a way to it once those squares are let in becomes one she
+        routes to that way for the rest of this farm (patrol-stall
+        decision=route-through): a resident it wakes is one of the kinds
+        she farms, fought under her danger, graded-line and pack rules.
+        With no way to any square even so, the patrol is given up
+        (patrol_stalled, decision=move-on): the circuit takes its next leg
+        or spot. Returns whether a route was chosen (the patrol index then
+        names its square)."""
+        if self._patrol_stall_since is None:
+            self._patrol_stall_since = now
+            return False
+        held = now - self._patrol_stall_since
+        if held < self.PATROL_STALL_SECONDS:
+            return False
+        self._patrol_stall_since = now
+        recorder = getattr(client, "record_action", None)
+        count = len(self.patrol)
+        for offset in range(count):
+            index = (self._patrol_index + offset) % count
+            goal = tuple(self.patrol[index])
+            if (goal == here or goal in self._patrol_relaxed or
+                    self.storm_patrol_skip(client, goal)):
+                continue
+            direction, _ = self.patrol_step(here, goal, set(), passer_squares)
+            if not direction:
+                continue
+            self._patrol_relaxed.add(goal)
+            self._patrol_index = index
+            if recorder is not None:
+                recorder("patrol-stall",
+                         f"decision=route-through goal={goal[0]},{goal[1]} "
+                         f"held={held:.0f}s reason=kept-out-squares")
+            return True
+        if not self.patrol_stalled and recorder is not None:
+            recorder("patrol-stall",
+                     f"decision=move-on held={held:.0f}s reason=no-route")
+        self.patrol_stalled = True
+        return False
+
     def patrol_step(self, here: tuple[int, int], goal: tuple[int, int],
                     excluded: set[tuple[int, int]],
                     passer_squares) -> tuple[int, bool]:
@@ -12315,6 +12438,9 @@ class FarmTask(BotTask):
         engaged_id = self._engaged_target[0] if self._engaged_target else 0
         engaged = next((entry for entry in threats
                         if entry[3].target_id == engaged_id), None)
+        if engaged is not None:
+            # A fight is progress: the patrol's stall clock starts over.
+            self._patrol_stall_since = None
         # A fielded cone caster gathers a fresh group of chasers into one
         # cone before the pack rules fight it (storm_pull_tick).
         if await self.storm_pull_tick(client, threats):
@@ -12740,12 +12866,14 @@ class FarmTask(BotTask):
                              client.state.map.world_y),
                     (world_x, world_y)):
                 self._patrol_index += 1
+                self._patrol_stall_since = None
                 self._last_action = time.monotonic()
                 return
             if self.map_node is not None:
                 here = (client.state.map.world_x, client.state.map.world_y)
                 goal = (world_x, world_y)
-                avoid = self.pull_avoidance.get(goal, set())
+                avoid = (set() if goal in self._patrol_relaxed else
+                         self.pull_avoidance.get(goal, set()))
                 blocks = {(x, y) for path, x, y in self._patrol_blocked
                           if path == client.state.map.path}
                 direction, self._patrol_step_through = self.patrol_step(
@@ -12776,6 +12904,7 @@ class FarmTask(BotTask):
                                      f"goal={world_x},{world_y} "
                                      f"count={len(blocks)}")
                 if direction:
+                    self._patrol_stall_since = None
                     self.note_storm_plan(client, (world_x, world_y))
                     await client.clear_actions()
                     mover = getattr(client, "move", None)
@@ -12792,6 +12921,12 @@ class FarmTask(BotTask):
                         dx, dy = c.DIRECTION_DELTAS[direction]
                         await client.move_to_view(cx + dx, cy + dy)
                 else:
+                    if (here != goal and self.patrol_stall(
+                            client, here, now, passer_squares)):
+                        # A way through the kept-out squares: on it from
+                        # the next tick.
+                        self._last_action = time.monotonic()
+                        return
                     # No step to it: she holds where she stands, noted at
                     # most once a minute so a long hold shows. On it (one
                     # patrol square: a wait for respawns) she does not.

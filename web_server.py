@@ -2233,12 +2233,32 @@ class WebControlServer:
             return await self._replace_task(task)
         if kind == "farm_circuit":
             spot = None
+            ignored = False
             if data.get("analyzer_spot"):
                 spot = self._ranked_spot(str(data["analyzer_spot"]))
-                # The server's own ranking is authoritative for analyzer spots.
-                data = dict(data, legs=[
-                    {"zone": zone, "target": target}
-                    for zone, target in analyzer_spot_legs(spot, self.graph)])
+                # The server's own ranking is authoritative for analyzer
+                # spots: posted legs are replaced by the spot's own. Legs
+                # that differ (the dashboard sends the spot's own) are
+                # said to be ignored, in the answer and her decisions:
+                # live on 2026-12-21 a target added to a leg was dropped
+                # without a word. Other legs are a circuit without
+                # analyzer_spot.
+                ranked = [{"zone": zone, "target": target}
+                          for zone, target in analyzer_spot_legs(
+                              spot, self.graph)]
+                posted = data.get("legs")
+                ignored = bool(posted) and (not isinstance(posted, list) or [
+                    {"zone": str(raw.get("zone", "")),
+                     "target": str(raw.get("target", ""))}
+                    if isinstance(raw, dict) else raw
+                    for raw in posted] != ranked)
+                if ignored:
+                    recorder = getattr(self.client, "record_action", None)
+                    if recorder is not None:
+                        recorder("farm-circuit-legs-ignored",
+                                 f"spot={spot.get('path', '')} "
+                                 f"legs={len(ranked)}")
+                data = dict(data, legs=ranked)
             raw_legs = data.get("legs", [])
             if not isinstance(raw_legs, list) or not raw_legs:
                 raise ValueError("farm circuit requires at least one leg")
@@ -2254,7 +2274,7 @@ class WebControlServer:
                 if target:
                     re.compile(target)
                 legs.append((zone, target))
-            return await self._replace_task(FarmCircuitTask(
+            result = await self._replace_task(FarmCircuitTask(
                 self.graph, legs,
                 dwell_seconds=float(data.get("dwell_seconds", 90)),
                 level_until=max(0, int(data.get("until_level", 0))),
@@ -2265,6 +2285,12 @@ class WebControlServer:
                 clear_hostile_route=bool(data.get(
                     "clear_hostile_route", False)),
                 spot=spot))
+            if ignored:
+                result = dict(result, legs_ignored=True, note=(
+                    "posted legs differ from the analyzer spot's own and "
+                    "were ignored; post legs without analyzer_spot to "
+                    "farm other targets"))
+            return result
         if kind == "sell_junk":
             merchant = str(data.get("merchant", "shop-floor")).strip() or "shop-floor"
             patterns = tuple(str(value) for value in data.get("patterns", []) if value)

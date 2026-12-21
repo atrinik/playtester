@@ -6308,6 +6308,61 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
         asyncio.run(scenario())
 
+    def test_farm_circuit_leaves_a_farm_whose_patrol_stalled(self):
+        # A patrol with no way to any square, even through the pull plan's
+        # kept-out squares (FarmTask.patrol_stall), is left: for the next
+        # leg, else (not analyzer driven) the circuit ends, saying why.
+        class FakeClient:
+            def __init__(self):
+                self.state = GameState(phase="playing")
+                self.state.map.path = "/a"
+                self.state.place_item(
+                    Item(990, name="staple food", quantity=10),
+                    self.state.player_tag)
+                self.combat = []
+                self.recorded = []
+
+            async def clear_actions(self):
+                pass
+
+            async def set_combat(self, enabled, force=False):
+                self.combat.append(enabled)
+
+            def record_action(self, action, detail=""):
+                self.recorded.append((action, detail))
+
+        async def scenario(legs):
+            graph = WorldGraph()
+            graph.nodes["/a"] = MapNode("/a", width=20, height=20)
+            graph.nodes["/b"] = MapNode("/b", width=20, height=20)
+            task = FarmCircuitTask(graph, legs, dwell_seconds=900,
+                                   clock=lambda: 1.0)
+            client = FakeClient()
+            await task.start(client)
+            task.child.navigation.complete()
+            task.child.status = TaskStatus.RUNNING
+
+            async def idle_tick(_client):
+                return None
+
+            task.child.tick = idle_tick
+            await task.tick(client)
+            self.assertEqual(task.leg_index, 0)
+            task.child.task.patrol_stalled = True
+            await task.tick(client)
+            return task, client
+
+        task, client = asyncio.run(scenario([("/a", "rat"), ("/b", "bat")]))
+        self.assertEqual(task.leg_index, 1)
+        self.assertEqual(task.child.navigation.destination, "/b")
+        self.assertIn(("patrol-stall-leave",
+                       "decision=next-leg from=/a to=/b"), client.recorded)
+        task, client = asyncio.run(scenario([("/a", "rat")]))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertIn("patrol stalled on /a", task.error)
+        self.assertIn(("patrol-stall-leave", "decision=end from=/a"),
+                      client.recorded)
+
     def test_hungry_she_asks_a_temple_first_and_honours_each_retry(self):
         now = [10.0]
         graph = WorldGraph()
@@ -7491,6 +7546,70 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             asyncio.run(task.tick(client))
         self.assertEqual(client.direct_moves, [])
         self.assertEqual(holds(), [])
+
+    def test_farm_patrol_stall_routes_through_kept_out_squares(self):
+        # Live on 2026-12-21 the pull plan's kept-out squares (the pulled
+        # spawn's own radius among them) filled the corridor between her and
+        # her one reachable patrol square: patrol-hold reason=no-step every
+        # minute, for good. After PATROL_STALL_SECONDS she routes there
+        # through them, says why, and keeps doing so on this farm.
+        client = self._combat_client()
+        task = self._patrol_farm(client)
+        task.pull_avoidance = {(7, 9): {(4, y) for y in range(14)}}
+        for _ in range(3):
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+        self.assertEqual(client.direct_moves, [])
+        self.assertIn(("patrol-hold", "goal=7,9 reason=no-step"),
+                      client.recorded)
+        self.assertIsNotNone(task._patrol_stall_since)
+        task._patrol_stall_since -= task.PATROL_STALL_SECONDS
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        stalls = [entry for entry in client.recorded
+                  if entry[0] == "patrol-stall"]
+        self.assertEqual(len(stalls), 1)
+        self.assertTrue(stalls[0][1].startswith(
+            "decision=route-through goal=7,9 held="), stalls)
+        self.assertTrue(stalls[0][1].endswith("reason=kept-out-squares"))
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertIsNone(task._patrol_stall_since)
+        self.assertFalse(task.patrol_stalled)
+        # Steps on keep going through them, with no new stall to wait out.
+        task._patrol_step_attempt = None
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertEqual(len(client.direct_moves), 2)
+
+    def test_farm_patrol_stall_with_no_way_at_all_gives_the_patrol_up(self):
+        client = self._combat_client()
+        task = self._patrol_farm(client)
+        task.map_node.blocked.update(
+            (1 + dx, 11 + dy) for dx, dy in c.DIRECTION_DELTAS.values()
+            if (dx, dy) != (0, 0))
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertFalse(task.patrol_stalled)
+        task._patrol_stall_since -= task.PATROL_STALL_SECONDS
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertTrue(task.patrol_stalled)
+        self.assertEqual(client.direct_moves, [])
+        stalls = [detail for action, detail in client.recorded
+                  if action == "patrol-stall"]
+        self.assertEqual(len(stalls), 1)
+        self.assertTrue(stalls[0].startswith("decision=move-on held="))
+        self.assertTrue(stalls[0].endswith("reason=no-route"))
+        # A fight restarts the stall clock: one is progress.
+        task._patrol_stall_since = time.monotonic()
+        client.state.map.tile(9, 8).objects[3] = MapObject(
+            3, 1, 0, 0, name="kobold chief", target_id=100, target_hp=100)
+        task.remember_engagement(client, 9, 8, 100)
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertIsNone(task._patrol_stall_since)
 
     def test_farm_patrol_holds_between_neighbouring_squares(self):
         # Live on 2026-12-11 she paced between two neighbouring patrol
@@ -11862,6 +11981,106 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn("trail=1", next(
             detail for action, detail in client.recorded
             if action == "retreat-choice"))
+
+    def test_ailment_ticks_are_no_hostile_contact(self):
+        # Live on 2026-12-21 a parasite's tick every two minutes ("internal
+        # damage": the server sends it only for her own forces) read as an
+        # attack and sent her retreating, at full health.
+        from . import tasks as tasks_module
+
+        client = self._combat_client()
+        now = time.time()
+        client.state.messages = [
+            (now, 2, "ff0000",
+             "tapeworms hit you for 1 (0) internal damage.")]
+        self.assertFalse(tasks_module.recent_hostile_contact(client, 10.0))
+        self.assertFalse(
+            tasks_module.unresolved_hostile_contact(client, 10.0))
+        self.assertEqual(tasks_module.recent_hostile_attackers(client), set())
+        # A force she carries hits under its own name, whatever the type.
+        client.state.inventory = [Item(
+            41, name="Spell burn", item_type=c.TYPE_FORCE)]
+        client.state.messages = [
+            (now, 2, "ff0000", "spell burn hit you for 3 (0) fire damage.")]
+        self.assertFalse(tasks_module.recent_hostile_contact(client, 10.0))
+        # A creature's hit still counts, next to an ailment's.
+        client.state.messages = [
+            (now - 1, 2, "ff0000",
+             "skeleton priest hit you for 20 (0) magic damage."),
+            (now, 2, "ff0000",
+             "tapeworms hit you for 1 (0) internal damage.")]
+        self.assertTrue(tasks_module.recent_hostile_contact(client, 10.0))
+        self.assertTrue(tasks_module.unresolved_hostile_contact(client, 10.0))
+        self.assertEqual(tasks_module.recent_hostile_attackers(client),
+                         {"skeleton priest"})
+
+    def _corridor_retreat(self, client):
+        """She at (20, 2) of a three-square corridor, a wall west of her,
+        full health, a creature she does not farm eight squares east, over
+        the map's seam (live, 2026-12-21)."""
+        client.state.map.tiles.clear()
+        client.state.stats.update(hp=598, maxhp=598, sp=230, maxsp=230)
+        self._record_actions(client)
+        m = client.state.map
+        m.world_x, m.world_y = 20, 2
+        m.tile(16, 8).objects[3] = MapObject(
+            3, 1, 0, 0, name="skeleton priest", target_id=300,
+            target_hp=100)
+        task = FarmTask(zone="/test", target="ghoul|lost soul")
+        node = MapNode(path="/test", width=24, height=24)
+        node.terrain = {(x, y): 1 for x in range(24) for y in (1, 2, 3)
+                        if x != 19}
+        task.map_node = node
+        task.map_bounds = (24, 24)
+        return task
+
+    def test_farm_retreat_holds_at_full_health_when_no_step_gains(self):
+        # Every step left only shuffles her beside the creature's distance:
+        # above her heal line, with it farther than RETREAT_HOLD_DISTANCE,
+        # she holds her square and says so (live: twenty minutes between
+        # (20, 2) and (20, 3), separation 8, at 598/598).
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        for _ in range(4):
+            task._last_retreat_step_at = 0.0
+            self.assertTrue(asyncio.run(task.low_health_retreat(client)))
+        self.assertEqual(client.direct_moves, [])
+        actions = [action for action, _ in client.recorded]
+        self.assertNotIn("retreat-choice", actions)
+        self.assertEqual(actions.count("retreat-hold"), 1)
+        self.assertIn(("retreat-hold", "nearest=8 hp=100% reason=no-gain"),
+                      client.recorded)
+        # Under her heal line, the retreat steps as before.
+        client.state.stats["hp"] = int(598 * task.safety.heal_below) - 1
+        task._last_retreat_step_at = 0.0
+        self.assertTrue(asyncio.run(task.low_health_retreat(client)))
+        self.assertEqual(len(client.direct_moves), 1)
+        # So does one with the creature near.
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        m = client.state.map
+        m.tiles.clear()
+        m.tile(12, 8).objects[3] = MapObject(
+            3, 1, 0, 0, name="skeleton priest", target_id=300,
+            target_hp=100)
+        task._last_retreat_step_at = 0.0
+        self.assertTrue(asyncio.run(task.low_health_retreat(client)))
+        self.assertEqual(len(client.direct_moves), 1)
+
+    def test_farm_tick_takes_no_retreat_for_an_ailment_tick(self):
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        client.state.messages = [
+            (time.time(), 2, "ff0000",
+             "tapeworms hit you for 1 (0) internal damage.")]
+        for _ in range(3):
+            task._last_action = 0
+            task._last_retreat_step_at = 0.0
+            asyncio.run(task.tick(client))
+        actions = [action for action, _ in client.recorded]
+        self.assertNotIn("retreat-choice", actions)
+        self.assertNotIn("retreat-hold", actions)
+        self.assertNotIn("invisible-retreat", actions)
 
     def test_farm_retreat_keeps_clear_of_a_visible_idle_hostile(self):
         # A hostile in view but not in the fight wakes within its detection
@@ -37192,6 +37411,9 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
             "type": "farm_circuit", "analyzer_spot": spot["path"],
             "legs": [{"zone": "/tampered", "target": "x"}]})
         self.assertEqual(status, 200, payload)
+        # Legs other than the spot's own are said to be ignored (live on
+        # 2026-12-21 a target added to a leg was dropped without a word).
+        self.assertTrue(json.loads(payload)["legs_ignored"])
         circuit = self.engine.task
         self.assertIsInstance(circuit, FarmCircuitTask)
         self.assertIs(circuit.spot, spot)
@@ -37203,6 +37425,13 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         status, _ = await self.request("POST", "/api/task", {
             "type": "farm_circuit", "analyzer_spot": "gone", "legs": []})
         self.assertEqual(status, 400)
+        # The spot's own legs, as the dashboard posts them, are not.
+        status, payload = await self.request("POST", "/api/task", {
+            "type": "farm_circuit", "analyzer_spot": spot["path"],
+            "legs": [{"zone": "/shattered_islands/world_14_79",
+                      "target": "evil treant"}]})
+        self.assertEqual(status, 200, payload)
+        self.assertNotIn("legs_ignored", json.loads(payload))
 
     async def test_dashboard_serves_the_chat_log(self):
         from .memory import BotMemory

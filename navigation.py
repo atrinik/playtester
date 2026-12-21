@@ -14967,6 +14967,40 @@ class FarmCircuitTask(BotTask):
         return any(str(entry[-1]).casefold().startswith("you killed ")
                    for entry in state.messages_since(position))
 
+    async def _leave_stalled_patrol(self, client: AtrinikClient,
+                                    farm: FarmTask, level: int) -> None:
+        """Move on from a farm whose patrol has no way to any of its squares,
+        even through the pull plan's kept-out squares (FarmTask.patrol_stall):
+        to the next ready leg; on an analyzer spot with none, to another
+        spot (the map quarantined, as for a farm with no XP); otherwise the
+        circuit ends, saying why, rather than hold there for good."""
+        path = self.child.navigation.destination
+        next_leg = self._next_ready_leg(self.leg_index + 1, level)
+        recorder = getattr(client, "record_action", None)
+        await client.clear_actions()
+        await client.set_combat(False)
+        if next_leg != self.leg_index:
+            if recorder is not None:
+                recorder("patrol-stall-leave",
+                         f"decision=next-leg from={path} "
+                         f"to={self.legs[next_leg][0]}")
+            self._mark_current_optional_check(client)
+            self.leg_index = next_leg
+            self.child = self._new_child()
+            self._farm_started_at = 0.0
+            self._empty_spawn_since = 0.0
+            return
+        if self.analyzer_driven:
+            self._quarantine_farm_path(client, path, "patrol stalled")
+            if recorder is not None:
+                recorder("patrol-stall-leave",
+                         f"decision=next-spot from={path}")
+            if self._upgrade_progression(client, farm):
+                return
+        if recorder is not None:
+            recorder("patrol-stall-leave", f"decision=end from={path}")
+        self.fail(f"patrol stalled on {path}: no way to any patrol square")
+
     def _observe_stalled_farm(self, client: AtrinikClient,
                               farm: FarmTask) -> bool:
         """Exclude an analyzer pick which produces no character XP for ten
@@ -21005,6 +21039,10 @@ class FarmCircuitTask(BotTask):
             return
         if self.child.navigation.status != TaskStatus.COMPLETE:
             self._farm_started_at = 0.0
+            return
+        if (isinstance(farm, FarmTask) and farm.patrol_stalled and
+                not self._busy_finishing_fight_or_loot(client, farm)):
+            await self._leave_stalled_patrol(client, farm, level)
             return
         if (isinstance(farm, FarmTask) and
                 (self._observe_stalled_farm(client, farm) or

@@ -1071,7 +1071,8 @@ The rules:
   the patrol. With no step to a patrol square she is not on she holds
   and records `patrol-hold` (goal, `reason=no-step` or
   `reason=learned-blocks`) at most once a minute; on her one patrol
-  square (a wait for respawns) she records nothing.
+  square (a wait for respawns) she records nothing. Such a hold is
+  bounded: see "A patrol hold and a retreat that never end".
   - Live, on 2026-12-18 (v1.165.0), after 15 minutes of fighting at
     Torathog's outpost, the squares so marked cut every way to her one
     patrol square, and she stood silent at (18, 17) for 46 minutes until
@@ -3912,6 +3913,83 @@ needlessly; she still disengages at high health when heals are outpaced,
 now along safer steps; the trail is per farm task and starts again on a
 new leg; transit hold-fire after anything other than the farm's own seam
 step is unchanged.
+
+## A patrol hold and a retreat that never end (2026-12-21, after v1.194.0)
+
+Live on `underground_city_4_5_-1` (Underground City II), farming its
+ghouls, lost souls and skeletons at 598/598, she made no kill for about
+six minutes. Every two minutes she took five `retreat-choice` steps between
+(20, 2) and (20, 3) (`separation=8 continuation=1 trail=1`), and once a
+minute she recorded `patrol-hold goal=22,2 reason=no-step`. The dashboard
+showed her waiting for a patrol to pass. Resending the task started a new
+farm, and a respawn reached her soon after.
+
+- **Why she retreated.** Each burst began with `tapeworms hit you for 1 (0)
+  internal damage.`, a parasite's tick. The server sends internal damage
+  only for her own forces (attack.c names the hitter), never for a
+  creature. The contact checks read it as an attack. Seeing no creature of
+  the farm map, the unseen-contact retreat stepped her away from the only
+  hostile in view: a skeleton priest standing eight squares east, on the
+  next map, which she does not farm. No step gained on it, so each step
+  only shuffled her sideways, ten seconds at a time.
+- **Why the patrol had no step.** The pull plan keeps her patrol out of the
+  radius of every targeted spawn (`pull_avoidance`), the pulled spawn's own
+  included. The square (22, 2), from which she pulls the lost soul at
+  (19, 1), lies in a three-square corridor, and the radii fill every
+  column of it from x 15 to 22. From the west she has no way to it, and
+  none to (9, 2) either.
+
+What she does now:
+
+- **Ailments are no contact** (`ailment_hit`). A "`<who>` hit you" line
+  for internal damage, or one whose hitter is a force she carries or an
+  authored disease (`own_force_names`), counts as neither hostile contact
+  nor an attacker (`recent_hostile_contact`,
+  `unresolved_hostile_contact`, `recent_hostile_attackers`). The fight
+  recorder already ignored such lines.
+- **A retreat at full health holds rather than shuffles**
+  (`low_health_retreat`). A step that gains nothing on the nearest threat
+  is not taken when she is at or above her heal line, that threat is
+  farther than `RETREAT_HOLD_DISTANCE` (4), she is not walking to a safe
+  square, and her heals are keeping up. She holds her square and records
+  `retreat-hold` (`nearest=`, `hp=`, `reason=no-gain`), at most once every
+  30 s. Healing, the flee line and the fight rules run as before, and the
+  retreat steps again once a threat comes within 4 squares or her health
+  falls below the heal line.
+- **A patrol hold is bounded** (`FarmTask.patrol_stall`). The stall clock
+  starts at the first hold with no step to a patrol square she is not on.
+  A patrol step, a hold beside a pull square (`patrol_holds`) or a fight
+  with her engaged target starts it over; a retreat step does not. After
+  `PATROL_STALL_SECONDS` (180 s) she takes the first patrol square, from
+  the current one on, that has a way to it once the kept-out squares are
+  let in. She routes to that square that way for the rest of this farm and
+  records `patrol-stall decision=route-through goal=x,y held=Ns
+  reason=kept-out-squares`. A resident she wakes on the way is one of the
+  kinds she farms, and she fights it under her danger, graded-line and pack
+  rules. If no patrol square has a way to it even then, she records
+  `patrol-stall decision=move-on held=Ns reason=no-route` and gives up the
+  patrol (`patrol_stalled`). The circuit then moves on
+  (`_leave_stalled_patrol`, `patrol-stall-leave`): to the next ready leg
+  (`decision=next-leg`). On an analyzer-driven circuit with no next leg,
+  the map is quarantined (reason `patrol stalled`) and she moves to another
+  spot (`decision=next-spot`). Otherwise the circuit ends with
+  `patrol stalled on <map>: no way to any patrol square`
+  (`decision=end`). It never moves on mid-fight or mid-loot.
+- **Posted legs with an analyzer spot.** `/api/task` `farm_circuit` with
+  `analyzer_spot` always farms the spot's own ranked legs, as before. A
+  `legs` list that differs from them used to be dropped without a word.
+  Now the answer carries `legs_ignored: true` and a note, and her decisions
+  record `farm-circuit-legs-ignored`. To farm other targets, post `legs`
+  without `analyzer_spot`. The MCP tool already refuses both together. The
+  dashboard posts the spot's own legs, so its answer is unchanged.
+
+Accepted limits: on this spot each farm trip still holds about three
+minutes before routing through, because the pull plan's own-radius
+avoidance is unchanged; a lone pull square reachable only through its own
+spawn's radius is a planner question, left for a follow-up. A real unseen
+attacker at full health with a far, non-attacking hostile in view now gets
+a hold, not a sideways step; the unseen-contact retreat and the heal line
+still apply.
 
 ## Safe squares and approach discipline (2026-11-26)
 
