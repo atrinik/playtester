@@ -1601,7 +1601,7 @@ function renderMindNow() {
   copyMiniMap();
   // Rebuilt only when what it shows changes, not on every pulse.
   const t0 = live.task, a0 = live.current_action, tg0 = live.target;
-  const sig = JSON.stringify([s.hp, s.maxhp, s.sp, s.maxsp, s.food, s.level, s.speed, s.weapon_speed, s.weight_limit, lp.progress_percent, live.character, live.phase, m.name, m.region, m.x, m.y,
+  const sig = JSON.stringify([s.hp, s.maxhp, s.sp, s.maxsp, s.food, s.level, s.speed, s.weapon_speed, s.weight_limit, lp.progress_percent, lp.next_experience, lp.remaining_experience, live.character, live.phase, m.name, m.region, m.x, m.y,
     t0 && [t0.name, t0.status, t0.error, (t0.trace || []).map(x => x.name)], live.last_task && [live.last_task.name, live.last_task.status], a0 && [a0.action, a0.detail], tg0 && [tg0.id, tg0.name, tg0.hp, tg0.combat], (live.inventory || []).length, carriedLoad()]);
   if (sig === mind.nowSig) return;
   mind.nowSig = sig;
@@ -1936,7 +1936,7 @@ function renderGraphChips(model) {
     const b = node("button", `chip kind-${kind}`, `${KNOW_KINDS[kind][0]} ${counts[kind]}`);
     b.type = "button";
     b.setAttribute("aria-pressed", String(!mind.hidden.has(kind)));
-    b.onclick = () => { if (mind.hidden.has(kind)) mind.hidden.delete(kind); else mind.hidden.add(kind); mind.graphSig = ""; renderGraph(); };
+    b.onclick = () => { if (mind.hidden.has(kind)) mind.hidden.delete(kind); else mind.hidden.add(kind); mind.graphSig = ""; renderGraph(); renderLore(); };
     return b;
   });
   $("#m-graph-kinds").replaceChildren(...chips);
@@ -1975,6 +1975,8 @@ function drawGraph(model) {
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
   const selected = mind.selected && shown.has(mind.selected) ? model.nodes.get(mind.selected) : null;
   const near = selected ? new Set([selected.id, ...selected.links]) : null;
+  // The one tab stop: the chosen node if drawn, else where she is, else the first.
+  const stop = selected ? selected.id : at.has(model.here) ? model.here : (list[0] || {}).id;
   const lines = svgNode("g", { class: "edges" }), dots = svgNode("g", { class: "nodes" });
   for (const [a, b] of edges) {
     const p = at.get(a), q = at.get(b);
@@ -1982,7 +1984,7 @@ function drawGraph(model) {
   }
   for (const v of list) {
     const p = at.get(v.id), big = v.kind === "place" || v.hub;
-    const g = svgNode("g", { class: `gnode kind-${v.kind}${v.hub ? " hub" : ""}${v.id === model.here ? " here" : ""}${near ? (near.has(v.id) ? (v.id === mind.selected ? " selected" : " near") : " dim") : ""}`, transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`, tabindex: v.id === (mind.selected || model.here || list[0].id) ? "0" : "-1", role: "button" });
+    const g = svgNode("g", { class: `gnode kind-${v.kind}${v.hub ? " hub" : ""}${v.id === model.here ? " here" : ""}${near ? (near.has(v.id) ? (v.id === mind.selected ? " selected" : " near") : " dim") : ""}`, transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`, tabindex: v.id === stop ? "0" : "-1", role: "button" });
     g.dataset.id = v.id;
     g.setAttribute("aria-label", `${KNOW_KINDS[v.kind][0]}: ${v.label}`);
     const title = svgNode("title", {});
@@ -2092,7 +2094,7 @@ function renderLore() {
 }
 // Only a node the graph draws (its kind on, within the cap, or hidden by
 // its chip, which the Graph button switches on).
-mind.graphable = v => !!mind.layout && (mind.layout.at.has(v.id) || (mind.hidden.has(v.kind) && v.links.size > 0));
+mind.graphable = v => !!mind.layout && (mind.layout.at.has(v.id) || mind.hidden.has(v.kind));
 $("#m-lore-search").oninput = renderLore;
 
 // ----- polling and redraws -----
@@ -2117,6 +2119,8 @@ async function pollMind(now = false) {
   } finally { mind.busy = false; }
 }
 function renderMindKnowledge() {
+  // Never loaded: the "unavailable" note stays until an answer comes.
+  if (!mind.knowledge) return;
   mind.model = knowledgeModel();
   const sig = JSON.stringify([...mind.model.nodes.values()].map(v => [v.id, v.label, v.texts.length, v.at, v.status, v.links.size]));
   if (sig === mind.loreSig) return;
