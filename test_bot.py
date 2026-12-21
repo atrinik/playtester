@@ -60212,8 +60212,19 @@ class MeleePackClearTests(unittest.TestCase):
         self.assertEqual(self.splits(client), [])
         # While her timer runs she holds combat off for the next cast: her
         # own swing would take the timer and the server drop the cast.
+        # Her weapon had just turned combat on (melee_intended): the cone
+        # still takes over at once.
+        client.state.combat = client.server_combat = True
+        client.combat_on_requested_at = time.monotonic()
         task._last_action -= 0.5
         base.tick(client, task)
+        self.assertIs(client.combat[-1], False)
+        hold = client.caster_combat_hold_until
+        self.assertGreater(hold, time.monotonic())
+        # A throttled tick keeps the hold.
+        asyncio.run(task.tick(client))
+        self.assertEqual(client.caster_combat_hold_until, hold)
+        client.combat[:] = [False]  # the orders below start from the hold
         self.assertEqual(len(base.casts(client)), 1)
         self.assertNotIn(True, client.combat)
         self.assertEqual(task._pack_mode[1], "hold")

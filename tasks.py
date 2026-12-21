@@ -7288,8 +7288,12 @@ class FarmTask(BotTask):
                 # swing would take the timer and the server drop the cast
                 # (cast_timer_ready). As a fielded caster holds
                 # (hold_caster_combat_off): a hit's retarget is answered at
-                # once and a heal does not turn combat back on. The tick
-                # lifts the hold on every tick it is not renewed.
+                # once and a heal does not turn combat back on. Her own
+                # swing's combat order (melee_intended) yields to the
+                # cone: the guard would otherwise stand aside for it. The
+                # hold lapses CASTER_HOLD_SECONDS after the last renewal.
+                _set_client(client, "combat_on_requested_at", 0.0)
+                self._melee_fallback_at = float("-inf")
                 await self.hold_caster_combat_off(client, time.monotonic())
                 self._pack_mode = (time.time(), "hold", len(pack))
                 return "hold"
@@ -11940,8 +11944,13 @@ class FarmTask(BotTask):
             _set_client(client, "engine_wake_at", self._cone_wake_at(client, now))
         else:
             # Not (or no longer) able to cast: no hold, so her weapon's
-            # rules may turn combat on (a dry caster).
-            _set_client(client, "caster_combat_hold_until", 0.0)
+            # rules may turn combat on (a dry caster). Another build's
+            # pack cone hold (melee_pack_fight) lasts until it expires
+            # (CASTER_HOLD_SECONDS), so a throttled tick keeps it.
+            mode = self._pack_mode
+            if not (mode and mode[1] == "hold" and
+                    time.time() - mode[0] < self.CASTER_HOLD_SECONDS):
+                _set_client(client, "caster_combat_hold_until", 0.0)
             _set_client(client, "engine_wake_at", 0.0)
         if now - self._last_action < 0.30 and not cone_cast_due:
             return
