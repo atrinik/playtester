@@ -836,8 +836,9 @@ function panelShown(name) {
   layoutChanged();
 }
 function activeTab() { const b = $(".tabs button.active"); return b ? b.dataset.tab : "inventory"; }
-// Shown to the owner: its tab is the active one and its drawer is open.
-function tabVisible(name) { return document.body.classList.contains("right-open") && activeTab() === name; }
+// Shown to the owner: the Live view shows, its tab is the active one and
+// its drawer is open.
+function tabVisible(name) { return !mindShown() && document.body.classList.contains("right-open") && activeTab() === name; }
 $$(".tabs button").forEach(b => (b.onclick = () => { showTab(b.dataset.tab); saveLayout(); }));
 
 // ---------- layout: the map and its drawers ----------
@@ -1528,6 +1529,592 @@ function renderFeedback(f) {
 $("#feedback-kind").onchange = pollFeedback;
 $("#feedback-repo").onchange = pollFeedback;
 
+// ---------- Mind (the read-only overview; docs/DASHBOARD.md) ----------
+// Her status, decisions, knowledge, lessons, model health, feedback and
+// guidance on one page. Built with node() and textContent only, never
+// markup: every text here comes from her memory or the server. Nothing
+// here posts anything.
+const VIEW_KEY = "observer.view";
+const mind = { knowledge: null, feedback: null, sera: null, busy: false, at: 0, graph: null, selected: "", hidden: new Set(["fact", "reading"]), positions: new Map(), graphSig: "", loreSig: "", slowSig: "" };
+function mindShown() { return document.body.classList.contains("view-mind"); }
+function setView(view, save = true, init = false) {
+  const showMind = view !== "live";
+  document.body.classList.toggle("view-mind", showMind);
+  document.body.classList.toggle("view-live", !showMind);
+  $$("[data-view]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.view === (showMind ? "mind" : "live"))));
+  if (save) { try { localStorage.setItem(VIEW_KEY, showMind ? "mind" : "live"); } catch { /* private mode: not kept */ } }
+  if (showMind) { mind.slowSig = ""; renderMindNow(); renderMindSlow(); pollMind(true); return; }
+  // Back to the map: it refits, and an open panel refreshes (and an open
+  // Chat panel is read), as when a drawer opens. At load, classes only:
+  // the panels poll on their own once the script has loaded.
+  applyZoom();
+  if (init) return;
+  if (document.body.classList.contains("right-open")) panelShown(activeTab());
+  else layoutChanged();
+}
+$$("[data-view]").forEach(b => (b.onclick = () => setView(b.dataset.view)));
+$("#m-map-open").onclick = () => setView("live");
+
+const when = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const clock = t => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+// A map path as a place name: its last part, words spaced.
+// A map path as a place name: the map's own name once she has stood on
+// it, else its file name, words spaced.
+const mapNames = new Map();
+const placeName = path => { if (mapNames.has(path)) return mapNames.get(path); const last = String(path || "").split("/").filter(Boolean).pop() || ""; return last.replace(/_/g, " ") || "Unknown place"; };
+function ago(t) {
+  const s = Math.max(0, Date.now() / 1000 - t);
+  return s < 90 ? `${Math.round(s)} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 172800 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
+}
+function span(s) { s = Math.max(0, s); return s < 5400 ? `${Math.round(s / 60)} min` : `${Math.round(s / 3600)} h`; }
+const empty = text => node("span", "muted", text);
+function fill(el, rows, none) { el.replaceChildren(...(rows.length ? rows : [empty(none)])); }
+// A labelled row: <dt>label</dt><dd>value</dd>.
+function fact(dl, label, value, cls) { if (value == null || value === "") return; dl.append(node("dt", "", label), node("dd", cls || "", value)); }
+
+// ----- Now -----
+const miniMap = $("#m-map"), miniCtx = miniMap.getContext("2d");
+// The small map is the live map's own drawing, copied.
+function copyMiniMap() {
+  if (!mindShown() || !canvas.width) return;
+  if (miniMap.width !== canvas.width || miniMap.height !== canvas.height) { miniMap.width = canvas.width; miniMap.height = canvas.height; }
+  miniCtx.drawImage(canvas, 0, 0);
+}
+// bar() as nodes: a label and a bar whose width is set through CSSOM.
+function vitalNode(label, value, max, cls) {
+  const pct = Math.max(0, Math.min(100, ((+value || 0) / Math.max(1, +max || 1)) * 100));
+  const row = node("div", "vital"), track = node("div", `bar ${cls}${cls === "hp" && pct < 30 ? " low" : ""}`), fillBar = node("i");
+  fillBar.style.width = `${pct}%`;
+  track.append(fillBar, node("span", "", `${value ?? "—"} / ${max ?? "—"}`));
+  row.append(node("b", "", label), track);
+  return row;
+}
+function carriedLoad() {
+  const carried = (live.inventory || []).reduce((sum, i) => sum + (+i.weight || 0) * Math.max(1, +i.quantity || 1), 0);
+  const limit = +(live.stats || {}).weight_limit || 0;
+  return limit > 0 ? `${carried.toFixed(1)} of ${limit.toFixed(0)} kg (${Math.round((carried / limit) * 100)}%)` : `${carried.toFixed(1)} kg`;
+}
+function renderMindNow() {
+  const s = live.stats || {}, m = live.map || {}, lp = live.level_progress || {};
+  if (m.path && m.name) mapNames.set(m.path, clean(m.name));
+  if (!mindShown()) return;
+  $("#m-vitals").replaceChildren(vitalNode("HP", s.hp, s.maxhp, "hp"), vitalNode("SP", s.sp, s.maxsp, "sp"), vitalNode("Food", s.food, 999, "food"));
+  const dl = $("#m-status");
+  dl.replaceChildren();
+  fact(dl, "Character", `${live.character || "No character"} · ${live.phase === "playing" ? "playing" : live.phase || "offline"}`);
+  fact(dl, "Level", s.level == null ? "" : `${s.level}${lp.next_experience == null ? "" : ` · ${lp.progress_percent ?? 0}% to the next (${(+lp.remaining_experience || 0).toLocaleString()} XP to go)`}`);
+  fact(dl, "Where", m.name ? `${clean(m.name)}${m.region ? ` · ${m.region}` : ""}${m.x == null ? "" : ` (${m.x}, ${m.y})`}` : "No map");
+  const t = live.task, steps = t && t.trace || [], leaf = steps[steps.length - 1];
+  fact(dl, "Task", t ? `${t.name} · ${t.status}${leaf && leaf !== steps[0] ? ` · ${leaf.name}` : ""}${t.error ? ` · ${t.error}` : ""}` : `Idle${live.last_task ? ` (last: ${live.last_task.name}, ${live.last_task.status})` : ""}`, t && t.error ? "warn-text" : "");
+  const a = live.current_action;
+  fact(dl, "Doing", a ? `${decisionWords(a.action)}${a.detail ? ` · ${a.detail}` : ""}` : "");
+  const tg = live.target;
+  fact(dl, "Target", tg && tg.id ? `${tg.name} · ${tg.hp ?? "?"}% HP${tg.combat ? " · fighting" : ""}` : "");
+  fact(dl, "Speed", s.speed == null ? "" : `${(+s.speed).toFixed(2)} moves${s.weapon_speed ? ` · a weapon swing every ${(+s.weapon_speed).toFixed(1)} s` : ""}`);
+  fact(dl, "Load", carriedLoad());
+  copyMiniMap();
+}
+
+// ----- Decisions -----
+// Her ledger's codes in plain words; an unknown code is shown spaced out.
+const DECISION_WORDS = {
+  "retreat-choice": "Chose where to retreat", "melee-kite": "Stepped back from a melee attacker",
+  "melee-kite-gap": "Kept her distance from a melee attacker", "farm-pack-split": "Split a pack to fight fewer at once",
+  "combat-lesson": "Learned a combat lesson", "combat-lesson-suggestion": "Suggested a change to her heal or flee line",
+  "navigation-occupant-blocked": "A creature stood in her way", "navigation-door-step": "Stepped through a door",
+  "navigation-target-commit": "Committed to a target on her way", "navigation-transit-hold-fire": "Held fire while passing through",
+  "navigation-cornered-fight": "Fought because she was cornered", "navigation-pack-avoid": "Walked around a pack",
+  "threat-origin-retired": "Stopped watching an old threat", "corpse-probe-queued": "Queued a corpse to loot",
+  "route-shadow-diverge": "Her learned route costs would have chosen another way", "gear-shadow": "Compared her gear by its real stats",
+  "patrol-hold": "Waited for a patrol to pass", "emergency-recall-held": "Held back an emergency recall",
+  "pursued-stand": "Turned to fight a pursuer", "progress-checkpoint": "Saved her progress", "recall-wand-charges": "Counted her recall charges",
+  "lock-trial-shadow": "Weighed trying a lock", "farm-underperforming": "Noticed a farm spot paying less than expected",
+  "farm-spot-selected": "Chose a farm spot", "farm-spot-encounter": "Met something at her farm spot", "build-choice": "Chose a combat build",
+  "route-variety": "Took a different route for variety", "task-start": "Started a task", death: "Died", command: "Ran a command",
+};
+// Steps she takes many times a minute: folded unless "Show routine" is on.
+const ROUTINE = new Set(["navigation-occupant-blocked", "navigation-door-step", "melee-kite", "melee-kite-gap", "command", "corpse-probe-queued", "patrol-hold", "threat-origin-retired", "route-shadow-diverge", "gear-shadow", "lock-trial-shadow", "recall-wand-charges", "navigation-target-commit"]);
+function decisionWords(code) {
+  const text = DECISION_WORDS[code] || String(code || "").replace(/[-_]+/g, " ");
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+const CHOICE_KINDS = { examine: "What to examine next", conclusion: "What to do with an item", gear: "What to wear", farm: "Where to farm", build: "Which combat build" };
+const CHOICE_SOURCES = { model: "her model", rules: "her rules", owner: "your override" };
+function renderMindChoices() {
+  const c = slow.choices;
+  if (!c) { $("#m-choices-summary").textContent = ""; fill($("#m-choices"), [], "No model choices yet."); return; }
+  const total = k => Object.values(c.counts || {}).reduce((n, v) => n + (v[k] || 0), 0);
+  $("#m-choices-summary").textContent = c.active
+    ? `Choices within her safe bounds: ${total("model")} by her model (${c.model}), ${total("rules")} by her rules, ${total("owner")} by you.`
+    : "Model choices are off: her rules decide.";
+  const rows = (c.recent || []).slice(0, 6).map(r => {
+    const row = node("div", "reading m-choice");
+    const head = node("div", "reading-head");
+    head.append(node("b", "", CHOICE_KINDS[r.kind] || r.kind), node("span", "", r.did || r.pick), node("span", `flag${r.source === "model" ? " good" : ""}`, CHOICE_SOURCES[r.source] || r.source), node("time", "", clock(r.at)));
+    row.append(head);
+    if (r.reason) row.append(node("p", "", `Why: ${clean(r.reason)}`));
+    const options = (r.options || []).map(o => o.label + (o.bound ? ` (not allowed: ${o.bound})` : "")).join(" · ");
+    const differs = r.rules_pick && r.model_pick && r.rules_pick !== r.model_pick;
+    const ruled = differs ? (r.options || []).find(o => o.id === r.rules_pick) : null;
+    if (differs) row.append(node("small", "", `Her rules would have picked ${ruled ? ruled.label : r.rules_pick}.`));
+    // The options, folded: a long list of gear would bury the reasons.
+    const more = node("details", "m-options");
+    more.append(node("summary", "", `${(r.options || []).length} options${r.cause ? ` · ${r.cause}` : ""}`), node("small", "", options));
+    row.append(more);
+    return row;
+  });
+  fill($("#m-choices"), rows, "No model choices yet.");
+}
+function renderMindLedger() {
+  const routine = $("#m-routine").checked;
+  // Newest first; a run of the same step collapses into one row.
+  const rows = [];
+  let last = null;
+  for (const d of [...(slow.decisions || [])].reverse()) {
+    if (!routine && ROUTINE.has(d.action)) continue;
+    if (last && last.action === d.action && last.detail === d.detail) { last.n += Math.max(1, +d.count || 1); continue; }
+    if (rows.length >= 40) break;
+    last = { ...d, n: Math.max(1, +d.count || 1) };
+    rows.push(last);
+  }
+  fill($("#m-ledger"), rows.map(d => {
+    const row = node("div", `act m-act${d.action === "death" ? " bad" : ""}`);
+    row.append(node("time", "", clock(d.time)), node("b", "", `${decisionWords(d.action)}${d.n > 1 ? ` ×${d.n}` : ""}`));
+    const why = node("span", "", d.detail || "");
+    if (d.map) why.append(node("span", "muted", `${d.detail ? " · " : ""}${placeName(d.map)}`));
+    row.append(why);
+    row.title = d.task ? `${d.action} · ${d.task}` : d.action;
+    return row;
+  }), routine ? "No decisions yet." : "No decisions beyond routine steps yet; tick Show routine.");
+}
+$("#m-routine").onchange = renderMindLedger;
+
+// ----- Combat -----
+const TACTIC_WORDS = { split: "Split the pack", engage: "Engage", heal_first: "Heal first" };
+function renderMindCombat() {
+  const k = (slow.internals || {}).combat || {}, danger = k.danger || {}, outlook = danger.outlook, lines = k.lines || {};
+  const rows = [];
+  if (outlook) rows.push(node("div", `m-line ${outlook.survives ? "good" : "bad"}`, outlook.survives
+    ? `She expects to survive what she sees: about ${outlook.projected} HP left at worst, her floor is ${outlook.floor_hp}.`
+    : `Danger: what she sees could take her below her floor (${outlook.floor_hp} HP).`));
+  if (lines.heal_below != null) rows.push(node("div", "m-line", `She heals below ${Math.round(lines.heal_below * 100)}% HP and flees below ${Math.round((lines.flee_below || 0) * 100)}%${lines.potion_first != null ? `, drinking a potion first below ${Math.round(lines.potion_first * 100)}%` : ""}.`));
+  const threats = (k.threats || []).map(t => `${t.name} (level ${t.level}, ${t.rating}${t.target ? ", her target" : ""}, ${t.distance} away)`);
+  rows.push(node("div", "m-line muted", threats.length ? `In view: ${threats.join(" · ")}` : "No hostiles in view."));
+  fill($("#m-danger"), rows, "");
+  const l = k.lessons || {};
+  $("#m-lessons-summary").textContent = l.active
+    ? `Her model (${l.model}) read ${l.sent || 0} batches of fights: ${l.applied || 0} lessons applied, ${l.suggested || 0} suggested, ${l.rejected || 0} turned down${l.next_at ? ` · next reading ${l.next_at > Date.now() / 1000 ? `in ${span(l.next_at - Date.now() / 1000)}` : "due"}` : ""}.`
+    : "Combat lessons are off.";
+  const now = Date.now() / 1000;
+  const tactics = [...(l.tactics || [])].sort((a, b) => b.at - a.at).map(t => {
+    const row = node("div", "reading");
+    const head = node("div", "reading-head");
+    head.append(node("b", "", t.kind), node("span", `flag ${t.tactic === "engage" ? "" : "warn"}`.trim(), TACTIC_WORDS[t.tactic] || t.tactic), node("time", "", t.until > now ? `for ${span(t.until - now)} more` : "ended"));
+    row.append(head);
+    if (t.reason && t.reason !== t.tactic) row.append(node("p", "", clean(t.reason)));
+    return row;
+  });
+  const suggestions = [...(l.line_suggestions || [])].slice(-3).reverse().map(s => {
+    const row = node("div", "reading");
+    row.append(node("div", "reading-head"));
+    row.firstChild.append(node("b", "", `${s.line === "flee" ? "Flee" : "Heal"} line ${s.delta > 0 ? "+" : ""}${Math.round(s.delta * 100)}%`), node("span", "flag", "suggested"), node("time", "", clock(s.at)));
+    if (s.reason) row.append(node("p", "", clean(s.reason)));
+    return row;
+  });
+  fill($("#m-lessons"), [...tactics, ...suggestions], "No combat lessons yet.");
+  const deaths = (slow.post_mortems || []).slice(0, 5).map(pm => {
+    const row = node("div", "reading");
+    const head = node("div", "reading-head");
+    head.append(node("b", "", placeName(pm.map)), node("span", "flag bad", `${pm.damage_taken} damage`), node("time", "", when(pm.time)));
+    row.append(head, node("p", "", clean(pm.detail || pm.cause || "")));
+    const by = Object.entries(pm.attackers || {}).map(([name, n]) => `${name}${n > 1 ? ` ×${n}` : ""}`).join(", ");
+    if (by) row.append(node("small", "", `Attackers: ${by} · at most ${pm.peak_attackers} at once`));
+    return row;
+  });
+  fill($("#m-deaths"), deaths, "No deaths recorded.");
+}
+
+// ----- Model calls -----
+function renderMindModels() {
+  const k = mind.knowledge || {}, i = slow.interpreter, c = slow.choices, lead = k.lead_reader, lessons = ((slow.internals || {}).combat || {}).lessons, chat = mind.sera && mind.sera.status, emb = slow.embeddings;
+  // [who, what it does, its counters]: sent, answered, no answer, errors.
+  const users = [
+    ["Interpreter", "reads books and signs for facts", i && { active: i.active, model: i.model, sent: i.sent, answered: i.answered, none: i.no_answer, errors: i.errors, last: i.last_error, extra: i.rejected ? `${i.rejected} turned down` : "" }],
+    ["Choices", "picks within her safe bounds", c && { active: c.active, model: c.model, sent: c.sent, answered: c.answered, none: c.dropped, errors: c.errors, last: c.last_error }],
+    ["Leads", "reads NPC talk and lore for leads", lead && { active: lead.active, model: lead.model, sent: lead.sent, answered: lead.read, none: lead.no_answer, errors: lead.errors, last: lead.last_error, extra: `${lead.leads || 0} leads · ${lead.digests || 0} journal entries` }],
+    ["Lessons", "learns from her fights", lessons && { active: lessons.active, model: lessons.model, sent: lessons.sent, answered: Math.max(0, (lessons.sent || 0) - (lessons.no_answer || 0) - (lessons.errors || 0)), none: lessons.no_answer, errors: lessons.errors, last: lessons.last_error, extra: `${lessons.applied || 0} applied` }],
+    ["Chat", "answers you in the Sera tab", chat && { active: chat.active, model: chat.model, sent: chat.sent, answered: chat.answered, none: 0, errors: chat.errors, last: chat.last_error }],
+    ["Embeddings", "files texts by meaning", emb && { active: emb.active, model: emb.model, sent: emb.sent, answered: emb.embedded, none: emb.dropped, errors: emb.errors, last: emb.last_error }],
+  ];
+  const table = node("table", "m-models");
+  const head = node("tr");
+  ["", "Sent", "Answered", "No answer", "Errors"].forEach(h => head.append(node("th", "", h)));
+  table.append(node("thead"), node("tbody"));
+  table.firstChild.append(head);
+  for (const [name, what, v] of users) {
+    const row = node("tr");
+    const who = node("td", "m-model-name");
+    const state = !v ? ["muted", "—"] : !v.active ? ["muted", "off"] : (v.errors || 0) > 0 || (v.none || 0) > (v.sent || 0) / 5 ? ["warn", "check"] : ["good", "ok"];
+    who.append(node("span", `flag ${state[0]}`, state[1]), node("b", "", name), node("small", "", ` ${v && v.active ? v.model : what}`));
+    if (v && v.active && (v.extra || v.last)) who.append(node("small", "m-model-note", [v.extra, v.last ? `last error: ${v.last}` : ""].filter(Boolean).join(" · ")));
+    row.append(who);
+    for (const n of v && v.active ? [v.sent, v.answered, v.none, v.errors] : ["", "", "", ""]) row.append(node("td", "num", n == null ? "—" : Number(n).toLocaleString()));
+    table.lastChild.append(row);
+  }
+  $("#m-models").replaceChildren(table);
+}
+
+// ----- Feedback and guidance -----
+const GITHUB_ISSUE = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+$/;
+function renderMindFeedback() {
+  const f = mind.feedback;
+  if (!f) return;
+  const counts = f.counts || {}, total = s => Object.values(counts[s] || {}).reduce((a, b) => a + b, 0);
+  $("#m-feedback-summary").textContent = Object.keys(counts).filter(total).map(s => `${total(s)} ${FEEDBACK_STATUS_LABELS[s] || s}`).join(" · ") || "Nothing queued or filed yet.";
+  fill($("#m-feedback"), (f.items || []).slice(0, 12).map(x => {
+    const row = node("div", "reading");
+    const head = node("div", "reading-head");
+    head.append(node("b", "", FEEDBACK_KIND_LABELS[x.kind] || x.kind), node("span", "", x.withheld ? "(withheld: names a private term)" : x.title), node("span", `flag${x.withheld || FEEDBACK_WARN.has(x.status) ? " warn" : ""}`, x.withheld ? "withheld" : (FEEDBACK_STATUS_LABELS[x.status] || x.status)), node("span", "flag", `×${x.occurrences}`));
+    row.append(head);
+    const where = node("small", "", `${x.repo} · last seen ${when(x.last_seen)}`);
+    if (x.issue_url && GITHUB_ISSUE.test(x.issue_url)) {
+      const link = node("a", "", "issue");
+      link.href = x.issue_url; link.target = "_blank"; link.rel = "noopener noreferrer";
+      where.append(" · ", link);
+    }
+    row.append(where);
+    return row;
+  }), f.busy ? "Her memory is busy; trying again shortly." : "Nothing queued or filed yet.");
+}
+const GUIDANCE_ORDER = { active: 0 };
+function renderMindGuidance() {
+  const s = mind.sera;
+  if (!s) return;
+  const items = [...(s.guidance || [])].sort((a, b) => (GUIDANCE_ORDER[a.status] ?? 1) - (GUIDANCE_ORDER[b.status] ?? 1) || b.updated_at - a.updated_at);
+  fill($("#m-guidance"), items.slice(0, 12).map(g => {
+    const row = node("div", `reading${g.status === "active" ? "" : " ended"}`);
+    const head = node("div", "reading-head");
+    head.append(node("b", "", SERA_KIND_LABELS[g.kind] || g.kind), node("span", `flag${g.status === "active" ? " good" : ""}`, g.status), node("time", "", when(g.updated_at || g.created_at)));
+    row.append(head, node("p", "", g.text));
+    if (g.data && g.data.outcome) row.append(node("small", "", g.data.outcome));
+    return row;
+  }), "No guidance yet.");
+}
+
+// ----- Knowledge: one model for the graph and the cards -----
+const KNOW_KINDS = {
+  place: ["Places", "place"], npc: ["NPC dialogue", "npc"], book: ["Books", "book"], painting: ["Paintings", "painting"], sign: ["Signs", "sign"],
+  journal: ["Journal", "journal"], lead: ["Leads", "lead"], quest: ["Quests", "quest"], lesson: ["Combat lessons", "lesson"], fact: ["Facts", "fact"], reading: ["Readings", "reading"],
+};
+const LEAD_KINDS = { item: "Item", place: "Place", npc_need: "Someone needs", quest: "Quest", npc: "NPC" };
+// Nodes keyed by id: {id, kind, label, title, text, meta, links:Set}.
+function knowledgeModel() {
+  const k = mind.knowledge || {}, nodes = new Map();
+  const add = (id, kind, label, extra = {}) => { let n = nodes.get(id); if (!n) { n = { id, kind, label, texts: [], meta: [], links: new Set(), ...extra }; nodes.set(id, n); } return n; };
+  const link = (a, b) => { if (a && b && a !== b) { nodes.get(a).links.add(b); nodes.get(b).links.add(a); } };
+  const place = path => (path ? add(`place:${path}`, "place", placeName(path), { meta: [path] }).id : "");
+  const here = (live.map || {}).path;
+  if (here) place(here);
+  const byWorld = new Map();
+  for (const w of k.world || []) {
+    const kind = w.kind === "digest" ? "journal" : KNOW_KINDS[w.kind] ? w.kind : "reading";
+    const id = kind === "journal" ? `journal:${w.id}` : `${kind}:${w.source_key || w.id}`;
+    const n = add(id, kind, kind === "journal" ? `Journal, ${when(w.first_at)}` : (w.name || placeName(w.map)));
+    n.texts.push({ text: w.summary || w.text, full: w.text, at: w.last_at, by: w.read_by });
+    n.at = Math.max(n.at || 0, w.last_at || 0);
+    if (w.map) { n.map = w.map; link(id, place(w.map)); } else if (kind === "journal") link(id, add("hub:journal", "journal", "Journal", { hub: true }).id);
+    byWorld.set(w.id, id);
+  }
+  for (const l of k.leads || []) {
+    const id = `lead:${l.id}`;
+    const n = add(id, "lead", l.subject, { status: l.status });
+    n.texts.push({ text: l.detail !== l.subject ? l.detail : "", at: l.updated_at, by: l.model });
+    n.meta.push(`${LEAD_KINDS[l.kind] || l.kind} · ${l.status}${l.note ? ` · ${l.note}` : ""}`);
+    n.at = l.updated_at; n.map = l.map;
+    const from = byWorld.get(l.knowledge_id);
+    if (from) link(id, from); else if (l.map) link(id, place(l.map));
+  }
+  for (const q of slow.quest_journal || []) {
+    const id = `quest:${q.name}`;
+    const n = add(id, "quest", q.name, { status: q.status });
+    for (const p of q.parts || []) n.texts.push({ text: `${p.name} (${p.status})${p.description ? `: ${p.description}` : ""}` });
+    link(id, add("hub:quest", "quest", "Quests", { hub: true }).id);
+  }
+  const lessons = (((slow.internals || {}).combat || {}).lessons || {}).tactics || [];
+  for (const t of lessons) {
+    const id = `lesson:${t.kind}`;
+    const n = add(id, "lesson", t.kind);
+    n.texts.push({ text: `${TACTIC_WORDS[t.tactic] || t.tactic}${t.reason && t.reason !== t.tactic ? `: ${t.reason}` : ""}`, at: t.at });
+    n.at = t.at;
+    link(id, add("hub:combat", "lesson", "Combat", { hub: true }).id);
+  }
+  for (const f of k.facts || []) {
+    const id = `fact:${f.id}`;
+    const n = add(id, "fact", `${FACT_LABELS[f.kind] || f.kind}: ${f.value || f.subject}`);
+    n.texts.push({ text: f.detail || f.subject, at: f.updated_at, by: f.parser });
+    n.meta.push(`${f.status} · ${Math.round((f.confidence || 0) * 100)}%${String(f.parser || "").startsWith("llm/") ? " · hypothesis" : ""}`);
+    n.at = f.updated_at;
+    if (f.map) { n.map = f.map; link(id, place(f.map)); }
+  }
+  for (const o of k.observations || []) {
+    const id = `reading:${o.source_key}`;
+    const n = add(id, "reading", o.source_name || KIND_LABELS[o.source_kind] || o.source_kind);
+    if (n.texts.length < 5) n.texts.push({ text: o.text, at: o.last_at, by: KIND_LABELS[o.source_kind] || o.source_kind });
+    n.at = Math.max(n.at || 0, o.last_at || 0);
+    if (o.map) { n.map = o.map; link(id, place(o.map)); }
+  }
+  return { nodes, here: here ? `place:${here}` : "" };
+}
+
+// ----- the graph: SVG drawn with createElementNS, laid out by a small force simulation -----
+const SVG = "http://www.w3.org/2000/svg";
+const svgNode = (tag, attrs) => { const e = document.createElementNS(SVG, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
+// A fixed number from a string: the same node starts in the same place.
+function hash(text) { let h = 2166136261; for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0) / 4294967296; }
+function layoutGraph(list, edges, width, height) {
+  const n = list.length, area = width * height, k = Math.sqrt(area / Math.max(1, n)) * 0.5;
+  const index = new Map(list.map((v, i) => [v.id, i]));
+  const pos = list.map(v => {
+    const kept = mind.positions.get(v.id);
+    if (kept) return { x: kept.x * width, y: kept.y * height };
+    // New: near a neighbour already placed, else anywhere.
+    const near = [...v.links].map(id => mind.positions.get(id)).find(Boolean);
+    const jx = hash(v.id) - 0.5, jy = hash(`${v.id}y`) - 0.5;
+    return near ? { x: near.x * width + jx * k, y: near.y * height + jy * k } : { x: (0.5 + jx * 0.9) * width, y: (0.5 + jy * 0.9) * height };
+  });
+  const warm = list.every(v => mind.positions.has(v.id));
+  const steps = warm ? 60 : 260;
+  let temperature = warm ? k * 0.3 : Math.min(width, height) / 6;
+  const pairs = edges.map(([a, b]) => [index.get(a), index.get(b)]);
+  for (let step = 0; step < steps; step++) {
+    const dx = new Float64Array(n), dy = new Float64Array(n);
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+      let x = pos[i].x - pos[j].x, y = pos[i].y - pos[j].y, d2 = x * x + y * y;
+      if (d2 < 0.01) { x = hash(`${i}:${j}`) - 0.5; y = 0.5 - hash(`${j}:${i}`); d2 = x * x + y * y; }
+      const f = (k * k) / d2;
+      dx[i] += x * f; dy[i] += y * f; dx[j] -= x * f; dy[j] -= y * f;
+    }
+    for (const [a, b] of pairs) {
+      const x = pos[a].x - pos[b].x, y = pos[a].y - pos[b].y, d = Math.sqrt(x * x + y * y) || 0.01, f = d / k;
+      dx[a] -= x * f; dy[a] -= y * f; dx[b] += x * f; dy[b] += y * f;
+    }
+    for (let i = 0; i < n; i++) {
+      // Gravity keeps the unlinked islands off the edges, weaker across a
+      // wide graph so the islands spread to its width.
+      dx[i] += (width / 2 - pos[i].x) * 1.5 * Math.min(1, height / width); dy[i] += (height / 2 - pos[i].y) * 1.5 * Math.min(1, width / height);
+      const d = Math.sqrt(dx[i] * dx[i] + dy[i] * dy[i]) || 1, move = Math.min(d, temperature);
+      pos[i].x = Math.min(width - 14, Math.max(14, pos[i].x + (dx[i] / d) * move));
+      pos[i].y = Math.min(height - 14, Math.max(14, pos[i].y + (dy[i] / d) * move));
+    }
+    temperature *= warm ? 0.95 : 0.975;
+  }
+  list.forEach((v, i) => mind.positions.set(v.id, { x: pos[i].x / width, y: pos[i].y / height }));
+  return pos;
+}
+function graphSize() {
+  const wrap = $("#m-graph-wrap");
+  return [Math.max(280, wrap.clientWidth || 600), Math.max(260, wrap.clientHeight || 380)];
+}
+function renderGraphChips(model) {
+  const counts = {};
+  for (const v of model.nodes.values()) if (!v.hub) counts[v.kind] = (counts[v.kind] || 0) + 1;
+  const chips = Object.keys(KNOW_KINDS).filter(kind => counts[kind]).map(kind => {
+    const b = node("button", `chip kind-${kind}`, `${KNOW_KINDS[kind][0]} ${counts[kind]}`);
+    b.type = "button";
+    b.setAttribute("aria-pressed", String(!mind.hidden.has(kind)));
+    b.onclick = () => { if (mind.hidden.has(kind)) mind.hidden.delete(kind); else mind.hidden.add(kind); mind.graphSig = ""; renderGraph(); };
+    return b;
+  });
+  $("#m-graph-kinds").replaceChildren(...chips);
+}
+function renderGraph() {
+  const model = mind.model;
+  if (!model) return;
+  renderGraphChips(model);
+  // Shown: the kinds switched on; a place only with something shown on it.
+  const shownKind = v => !mind.hidden.has(v.kind);
+  let list = [...model.nodes.values()].filter(v => v.kind !== "place" && shownKind(v));
+  const ids = new Set(list.map(v => v.id));
+  for (const v of model.nodes.values()) if (v.kind === "place" && (v.id === model.here || [...v.links].some(id => ids.has(id)))) list.push(v);
+  // The newest first when there are too many for a readable graph.
+  list.sort((a, b) => (b.kind === "place") - (a.kind === "place") || !!b.hub - !!a.hub || (b.at || 0) - (a.at || 0));
+  list = list.slice(0, 180);
+  const shown = new Set(list.map(v => v.id));
+  const edges = [];
+  for (const v of list) for (const id of v.links) if (shown.has(id) && v.id < id) edges.push([v.id, id]);
+  const [width, height] = graphSize();
+  const sig = JSON.stringify([[...shown].sort(), edges, width, height]);
+  $("#m-graph-count").textContent = `${list.length} nodes · ${edges.length} links`;
+  // A new layout only when what is shown or the room changes; a choice
+  // only redraws.
+  if (sig !== mind.graphSig || !mind.layout) {
+    mind.graphSig = sig;
+    const pos = layoutGraph(list, edges, width, height);
+    mind.layout = { list, edges, width, height, at: new Map(list.map((v, i) => [v.id, pos[i]])) };
+  }
+  drawGraph(model);
+}
+function drawGraph(model) {
+  const { list, edges, width, height, at } = mind.layout;
+  const shown = at;
+  const svg = $("#m-graph");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  const selected = mind.selected && shown.has(mind.selected) ? model.nodes.get(mind.selected) : null;
+  const near = selected ? new Set([selected.id, ...selected.links]) : null;
+  const lines = svgNode("g", { class: "edges" }), dots = svgNode("g", { class: "nodes" });
+  for (const [a, b] of edges) {
+    const p = at.get(a), q = at.get(b);
+    lines.append(svgNode("line", { x1: p.x.toFixed(1), y1: p.y.toFixed(1), x2: q.x.toFixed(1), y2: q.y.toFixed(1), class: near && near.has(a) && near.has(b) ? "on" : near ? "dim" : "" }));
+  }
+  for (const v of list) {
+    const p = at.get(v.id), big = v.kind === "place" || v.hub;
+    const g = svgNode("g", { class: `gnode kind-${v.kind}${v.hub ? " hub" : ""}${v.id === model.here ? " here" : ""}${near ? (near.has(v.id) ? (v.id === mind.selected ? " selected" : " near") : " dim") : ""}`, transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`, tabindex: "0", role: "button" });
+    g.dataset.id = v.id;
+    g.setAttribute("aria-label", `${KNOW_KINDS[v.kind][0]}: ${v.label}`);
+    const title = svgNode("title", {});
+    title.textContent = v.label;
+    g.append(title, svgNode("circle", { r: big ? (v.id === model.here ? 9 : 7) : 4.5 }));
+    // Labels: hubs and where she is always, places where there is room
+    // (not on a phone), the rest when chosen or beside the choice.
+    if (v.hub || v.id === model.here || (big && width >= 560) || (near && near.has(v.id))) {
+      // Anchored inward near the sides, so no label runs off the graph.
+      const anchor = p.x < 90 ? "start" : p.x > width - 90 ? "end" : "middle";
+      const label = svgNode("text", { x: anchor === "start" ? -6 : anchor === "end" ? 6 : 0, y: big ? -11 : -8, "text-anchor": anchor });
+      label.textContent = v.label.length > 28 ? `${v.label.slice(0, 27)}…` : v.label;
+      g.append(label);
+    }
+    dots.append(g);
+  }
+  svg.replaceChildren(lines, dots);
+  renderGraphDetail();
+}
+function selectNode(id, scroll) {
+  mind.selected = mind.selected === id ? "" : id;
+  renderGraph();
+  if (scroll && mind.selected) $("#m-graph-wrap").scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+$("#m-graph").addEventListener("click", e => {
+  const g = e.target.closest(".gnode");
+  if (g) selectNode(g.dataset.id); else if (mind.selected) selectNode(mind.selected);
+});
+$("#m-graph").addEventListener("keydown", e => {
+  const g = e.target.closest(".gnode");
+  if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); selectNode(g.dataset.id); requestAnimationFrame(() => { const again = [...$$("#m-graph .gnode")].find(x => x.dataset.id === g.dataset.id); if (again) again.focus(); }); }
+});
+function renderGraphDetail() {
+  const box = $("#m-graph-detail"), model = mind.model, v = model && mind.selected ? model.nodes.get(mind.selected) : null;
+  if (!v) { box.replaceChildren(node("span", "muted small", "Tap a node to see what she knows about it and what it links to.")); return; }
+  const head = node("div", "reading-head");
+  head.append(node("b", "", KNOW_KINDS[v.kind][0].replace(/s$/, "")), node("strong", "", v.label));
+  if (v.id === model.here) head.append(node("span", "flag good", "she is here"));
+  if (v.at) head.append(node("time", "", when(v.at)));
+  const parts = [head];
+  for (const m of v.meta) parts.push(node("small", "", m));
+  for (const t of v.texts.slice(0, 6)) if (t.text) parts.push(node("p", "", clean(t.text)));
+  const links = [...v.links].map(id => model.nodes.get(id)).filter(Boolean);
+  if (links.length) {
+    const row = node("div", "m-links");
+    row.append(node("small", "muted", "Linked: "));
+    for (const other of links.slice(0, 24)) {
+      const b = node("button", `chip kind-${other.kind}`, other.label.length > 32 ? `${other.label.slice(0, 31)}…` : other.label);
+      b.type = "button";
+      b.onclick = () => { if (mind.hidden.has(other.kind)) { mind.hidden.delete(other.kind); } mind.selected = ""; selectNode(other.id); };
+      row.append(b);
+    }
+    parts.push(row);
+  }
+  box.replaceChildren(...parts);
+}
+new ResizeObserver(() => { if (mindShown() && mind.model) { mind.graphSig = ""; renderGraph(); } }).observe($("#m-graph-wrap"));
+
+// ----- Knowledge and lore: the same nodes as grouped cards -----
+const LORE_ORDER = ["lead", "journal", "quest", "npc", "book", "painting", "sign", "lesson", "fact", "reading"];
+const loreOpen = new Set(["lead", "journal"]);
+function renderLore() {
+  const model = mind.model;
+  if (!model) return;
+  const q = $("#m-lore-search").value.trim().toLowerCase();
+  const matches = v => !q || [v.label, ...v.meta, ...v.texts.map(t => t.text), placeName(v.map)].join(" ").toLowerCase().includes(q);
+  const groups = LORE_ORDER.map(kind => [kind, [...model.nodes.values()].filter(v => v.kind === kind && !v.hub && matches(v)).sort((a, b) => (b.at || 0) - (a.at || 0))]).filter(([, list]) => list.length);
+  const k = mind.knowledge || {};
+  const wc = k.world_counts || {}, total = Object.values(wc).reduce((a, b) => a + b, 0);
+  $("#m-lore-summary").textContent = `${total.toLocaleString()} texts read (${Object.entries(wc).map(([x, n]) => `${n} ${x === "digest" ? "journal" : x}`).join(", ") || "none yet"}) · ${(k.leads || []).length} leads · ${Object.values(k.fact_counts || {}).reduce((a, b) => a + b, 0)} facts${k.busy ? " · her memory is busy; trying again shortly" : ""}`;
+  const sections = groups.map(([kind, list]) => {
+    const box = node("details", `m-group kind-${kind}`);
+    box.open = !!q || loreOpen.has(kind);
+    box.ontoggle = () => { if (q) return; if (box.open) loreOpen.add(kind); else loreOpen.delete(kind); };
+    box.append(node("summary", "", `${KNOW_KINDS[kind][0]} (${list.length})`));
+    const inner = node("div", "list");
+    for (const v of list.slice(0, 40)) {
+      const row = node("div", `reading${v.status === "open" || v.status === "active" ? " open" : ""}`);
+      const head = node("div", "reading-head");
+      head.append(node("b", "", v.label));
+      if (v.status) head.append(node("span", `flag${v.status === "open" || v.status === "active" ? " good" : ""}`, v.status));
+      if (v.map) head.append(node("span", "muted", placeName(v.map)));
+      if (v.at) head.append(node("time", "", when(v.at)));
+      if (mind.graphable(v)) {
+        const show = node("button", "secondary small", "Graph");
+        show.type = "button"; show.title = "Show it in the graph";
+        show.onclick = () => { mind.hidden.delete(v.kind); mind.selected = ""; selectNode(v.id, true); };
+        head.append(show);
+      }
+      row.append(head);
+      for (const m of v.meta) row.append(node("small", "", m));
+      for (const t of v.texts.slice(0, 3)) if (t.text) row.append(node("p", "", clean(t.text)));
+      inner.append(row);
+    }
+    if (list.length > 40) inner.append(node("small", "muted", `Showing the newest 40 of ${list.length}.`));
+    box.append(inner);
+    return box;
+  });
+  fill($("#m-lore"), sections, q ? "Nothing matches." : "She has not read anything yet.");
+}
+mind.graphable = v => !!mind.model && mind.model.nodes.has(v.id);
+$("#m-lore-search").oninput = renderLore;
+
+// ----- polling and redraws -----
+async function pollMind(now = false) {
+  if (!mindShown() || mind.busy) return;
+  if (!now && Date.now() - mind.at < 15000) return;
+  mind.busy = true;
+  mind.at = Date.now();
+  try {
+    const [k, f] = await Promise.all([
+      fetch("/api/knowledge?limit=60&fact_limit=60&world_limit=100&lead_limit=100", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
+      fetch("/api/feedback?limit=30", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
+    ]);
+    if (k) mind.knowledge = k;
+    if (f) mind.feedback = f;
+    renderMindKnowledge();
+    renderMindFeedback();
+    renderMindModels();
+  } finally { mind.busy = false; }
+}
+function renderMindKnowledge() {
+  mind.model = knowledgeModel();
+  const sig = JSON.stringify([...mind.model.nodes.values()].map(v => [v.id, v.texts.length, v.at, v.status, v.links.size]));
+  if (sig === mind.loreSig) return;
+  mind.loreSig = sig;
+  mind.graphSig = "";
+  renderGraph();
+  renderLore();
+}
+function renderMindSlow() {
+  if (!mindShown()) return;
+  const sig = JSON.stringify([slow.choices && slow.choices.recent, (slow.decisions || []).slice(-60), slow.internals && slow.internals.combat, slow.post_mortems, slow.interpreter, slow.embeddings, slow.quest_journal]);
+  if (sig === mind.slowSig) return;
+  mind.slowSig = sig;
+  renderMindChoices(); renderMindLedger(); renderMindCombat(); renderMindModels();
+  if (mind.knowledge) renderMindKnowledge();
+}
+// The Sera poll hands its answer here: guidance and the chat's counters.
+function mindSera(s) { mind.sera = s; if (mindShown()) { renderMindGuidance(); renderMindModels(); } }
+(function initView() {
+  let saved = "mind";
+  try { saved = localStorage.getItem(VIEW_KEY) || "mind"; } catch { /* private mode */ }
+  setView(saved === "live" ? "live" : "mind", false, true);
+})();
+
 // ---------- Sera (the owner's chat with her) ----------
 // Text nodes only: chat, proposals and guidance are shown with node() and
 // textContent, never as HTML. Nothing runs until Confirm is pressed.
@@ -1593,6 +2180,7 @@ function seraPost(path, data, label) {
     .catch(e => { toast(`${label || "Sera"} failed: ${e.message}`, true); pollSera(); return null; });
 }
 function renderSera(s) {
+  mindSera(s);
   const sig = JSON.stringify([s, Math.floor(Date.now() / 5000)]);
   if (sig === sera.sig) return;
   sera.sig = sig;
@@ -1681,7 +2269,9 @@ function renderSera(s) {
     if (!hovered) { entry.card.remove(); sera.cards.delete(id); }
   }
   $("#sera-badge").textContent = live.size ? String(live.size) : "";
-  const items = (s.guidance || []).map(g => {
+  // Her guidance, folded to one line: the active items, then the ended
+  // ones under their own toggle.
+  const guidanceRow = g => {
     const row = node("div", "sera-guidance");
     const text = node("div");
     text.append(node("span", `flag ${g.kind === "override" ? "bad" : ""}`.trim(), SERA_KIND_LABELS[g.kind] || g.kind), node("span", "", g.text));
@@ -1695,8 +2285,13 @@ function renderSera(s) {
       row.append(remove);
     }
     return row;
-  });
-  $("#sera-guidance").replaceChildren(...(items.length ? items : [node("span", "muted", "No guidance yet.")]));
+  };
+  const current = (s.guidance || []).filter(g => g.status === "active"), ended = (s.guidance || []).filter(g => g.status !== "active");
+  $("#sera-guidance").replaceChildren(...(current.length ? current.map(guidanceRow) : [node("span", "muted", ended.length ? "No active guidance." : "No guidance yet.")]));
+  $("#sera-guidance-old").replaceChildren(...ended.map(guidanceRow));
+  $("#sera-guidance-ended").hidden = !ended.length;
+  $("#sera-guidance-ended-summary").textContent = `Ended (${ended.length})`;
+  $("#sera-guidance-summary").textContent = `Her guidance · ${current.length} active${ended.length ? ` · ${ended.length} ended` : ""}`;
 }
 $("#sera-form").addEventListener("submit", e => {
   e.preventDefault();
@@ -1730,7 +2325,7 @@ async function pollLive() {
     if (!r.ok) throw Error(`${r.status} ${r.statusText}`);
     live = await r.json();
     if (Number.isInteger(live.map_revision)) pulseRevision = live.map_revision;
-    renderHeader(); renderAlerts(); renderVitals(); renderTask(); renderCharacter(); drawMap(); renderGround(); renderInventory(); renderChat(); renderSlowLists();
+    renderHeader(); renderAlerts(); renderVitals(); renderTask(); renderCharacter(); drawMap(); renderGround(); renderInventory(); renderChat(); renderSlowLists(); renderMindNow();
   } catch (e) {
     $("#connection").textContent = `Dashboard offline (${e.message})`;
     $("#connection-dot").classList.remove("on");
@@ -1745,6 +2340,8 @@ async function pollSlow() {
     if (tabVisible("knowledge")) pollKnowledge();
     if (tabVisible("farming")) { pollTerrain(); pollOwnerWatch(); }
     if (tabVisible("feedback")) pollFeedback();
+    // The Mind view: its slow cards, and its knowledge every 15 s.
+    if (mindShown()) { renderMindSlow(); pollMind(); }
     // The proposal badge shows on every tab.
     if (!tabVisible("sera")) pollSera();
   } finally { slowBusy = false; }
@@ -1765,7 +2362,7 @@ async function pollPulse() {
   if (pulse.map) pulseRevision = pulse.map_revision;
   delete pulse.map_revision;
   Object.assign(live, pulse);
-  renderHeader(); renderVitals(); renderTask(); if (pulse.map) drawMap();
+  renderHeader(); renderVitals(); renderTask(); if (pulse.map) drawMap(); renderMindNow();
 }
 (function pulseTick() {
   setTimeout(() => pollPulse().catch(() => {}).finally(pulseTick), PULSE_MS);

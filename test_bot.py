@@ -37488,8 +37488,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=57", page)
-        self.assertIn(b"/style.css?v=25", page)
+        self.assertIn(b"/app.js?v=58", page)
+        self.assertIn(b"/style.css?v=26", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -40778,6 +40778,126 @@ class FactTests(unittest.TestCase):
         self.assertFalse(ClientConfig().persist_tile_facts)
 
 
+class MindViewTests(unittest.IsolatedAsyncioTestCase):
+    """The Mind view (docs/DASHBOARD.md): a read-only overview the page
+    opens on, with the map and every control behind the Live switch."""
+    asyncSetUp = WebTests.asyncSetUp
+    asyncTearDown = WebTests.asyncTearDown
+    request = WebTests.request
+
+    @staticmethod
+    def static():
+        from .web_server import STATIC
+        return ((STATIC / "index.html").read_text(), (STATIC / "app.js").read_text(),
+                (STATIC / "style.css").read_text())
+
+    @staticmethod
+    def mind_section(script):
+        start = script.index("// ---------- Mind")
+        return script[start:script.index("// ---------- Sera", start)]
+
+    def test_the_page_opens_on_the_mind_view_with_every_card(self):
+        import re
+        html, script, css = self.static()
+        self.assertIn('<body class="view-mind">', html)
+        switch = html[html.index('<div class="view-switch"'):html.index("</div>", html.index('<div class="view-switch"'))]
+        self.assertEqual(re.findall(r'data-view="([a-z]+)"', switch), ["mind", "live"])
+        mind = html[html.index('<main id="mind"'):html.index("</main>", html.index('<main id="mind"'))]
+        # Status, decisions, the graph and the lore, combat, model calls,
+        # feedback and guidance, and the small live map.
+        for element in ('id="m-vitals"', 'id="m-status"', 'id="m-map"', 'id="m-choices"',
+                        'id="m-ledger"', 'id="m-graph"', 'id="m-graph-kinds"',
+                        'id="m-graph-detail"', 'id="m-lore"', 'id="m-lore-search"',
+                        'id="m-danger"', 'id="m-lessons"', 'id="m-deaths"', 'id="m-models"',
+                        'id="m-feedback"', 'id="m-guidance"'):
+            self.assertIn(element, mind)
+        # No control of hers lives on the Mind page: only the view switch,
+        # the map card that opens Live, the routine toggle, the search and
+        # the graph's own chips.
+        self.assertNotRegex(mind, r"<form|<select|<textarea")
+        self.assertEqual(re.findall(r'<button[^>]*\sid="([^"]+)"', mind), ["m-map-open"])
+        # One view at a time; the choice is kept per device, Mind by default.
+        self.assertIn("body.view-mind .layout, body:not(.view-mind) .mind { display: none; }", css)
+        section = self.mind_section(script)
+        self.assertIn('const VIEW_KEY = "observer.view";', section)
+        self.assertIn('setView(saved === "live" ? "live" : "mind", false, true);', section)
+        # At load the Live view only sets classes: its panels poll once the
+        # script has loaded (the Sera panel's state is defined after this).
+        self.assertIn("if (init) return;", section)
+        # The page asks for the new versions, which the home-lab role pins.
+        self.assertIn("/app.js?v=58", html)
+        self.assertIn("/style.css?v=26", html)
+
+    def test_every_control_keeps_its_element_and_handler(self):
+        html, script, _ = self.static()
+        layout = html[html.index('<main class="layout">'):html.index("</main>", html.index('<main class="layout">'))]
+        for control in ("resume", "stop", "stop-quick", "run-auto", "run-farm", "run-nav",
+                        "bank", "sell-junk", "block-add", "block-here", "refresh-quests",
+                        "run-all", "chat-form", "command-form", "sera-form", "sera-new",
+                        "inv-search", "farm-spot", "nav-spot"):
+            self.assertIn(f'id="{control}"', layout, control)
+            self.assertRegex(script, rf'\$\("#{control}"\)\.(onclick|onsubmit|onchange|oninput|addEventListener)', control)
+        # Panels poll only when their tab shows in the Live view.
+        self.assertIn('function tabVisible(name) { return !mindShown() && document.body.classList.contains("right-open") && activeTab() === name; }', script)
+
+    def test_the_mind_section_is_read_only_text(self):
+        import re
+        _, script, _ = self.static()
+        section = self.mind_section(script)
+        self.assertNotIn("innerHTML", section)
+        self.assertNotIn("insertAdjacentHTML", section)
+        self.assertNotIn("outerHTML", section)
+        self.assertIn("node(", section)
+        # The graph is SVG built element by element; its labels are text.
+        self.assertIn("document.createElementNS(SVG, tag)", section)
+        self.assertIn("label.textContent =", section)
+        # It only reads: no POST, no task or action, no Sera write.
+        self.assertNotRegex(section, r"\bpost\(|\b(task|action|act|seraPost)\(|method:")
+        self.assertEqual(sorted(set(re.findall(r'fetch\("(/api/[a-z-]+)', section))),
+                         ["/api/feedback", "/api/knowledge"])
+        # An issue link is made only for a GitHub issue address.
+        self.assertIn("GITHUB_ISSUE.test(x.issue_url)", section)
+        self.assertIn('link.rel = "noopener noreferrer"', section)
+
+    def test_the_mind_view_polls_what_it_shows(self):
+        _, script, _ = self.static()
+        section = self.mind_section(script)
+        # Knowledge and feedback every 15 s, and only while Mind shows.
+        self.assertIn("if (!mindShown() || mind.busy) return;", section)
+        self.assertIn("Date.now() - mind.at < 15000", section)
+        polling = script[script.index("// ---------- polling"):]
+        self.assertIn("if (mindShown()) { renderMindSlow(); pollMind(); }", polling)
+        self.assertIn("renderMindNow();", polling)
+        # Sera's poll hands its guidance and counters to the Mind view.
+        sera = script[script.index("// ---------- Sera"):script.index("// ---------- polling")]
+        self.assertIn("mindSera(s);", sera)
+
+    def test_the_chat_keeps_its_room_with_guidance_folded(self):
+        html, script, css = self.static()
+        tab = html[html.index('<div id="tab-sera"'):html.index('<div id="tab-quests"')]
+        strip = tab[tab.index('<details id="sera-guidance-box"'):]
+        self.assertNotIn(" open", strip[:strip.index(">")])
+        for element in ('id="sera-guidance-summary"', 'id="sera-guidance"', 'id="sera-guidance-old"'):
+            self.assertIn(element, strip)
+        sera = script[script.index("// ---------- Sera"):script.index("// ---------- polling")]
+        self.assertIn('(s.guidance || []).filter(g => g.status === "active")', sera)
+        self.assertIn('$("#sera-guidance-old").replaceChildren(...ended.map(guidanceRow));', sera)
+        # Remove still works on active and ended items alike.
+        self.assertIn('seraPost("/api/sera/guidance", { action: "remove", id: g.id }, "Removed")', sera)
+        self.assertIn(".guidance-strip {", css)
+
+    async def test_the_reads_the_page_makes_answer(self):
+        import re
+        _, script, _ = self.static()
+        section = self.mind_section(script)
+        paths = re.findall(r'fetch\("(/api/[^"]+)"', section)
+        self.assertEqual(len(paths), 2)
+        for path in paths:
+            status, payload = await self.request("GET", path)
+            self.assertEqual(status, 200, path)
+            self.assertIsInstance(json.loads(payload), dict, path)
+
+
 class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = WebTests.asyncSetUp
     asyncTearDown = WebTests.asyncTearDown
@@ -40868,7 +40988,8 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
         # the script has chosen.
         self.assertIn('id="stop-quick"', stage)
         self.assertIn('$("#stop-quick").onclick', script)
-        self.assertIn("<body>", html)
+        # The body opens on the Mind view (docs/DASHBOARD.md), no drawer open.
+        self.assertIn('<body class="view-mind">', html)
         self.assertIn('e.key !== "Escape"', layout)
         self.assertIn("try { localStorage.setItem(LAYOUT_KEY", layout)
         self.assertIn("new MutationObserver(mirrorBadges)", layout)
