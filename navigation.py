@@ -14976,15 +14976,18 @@ class FarmCircuitTask(BotTask):
         circuit ends, saying why, rather than hold there for good. A farm
         task outside a circuit only records the stall and holds."""
         path = self.child.navigation.destination
-        next_leg = self._next_ready_leg(self.leg_index + 1, level)
+        # The next ready leg on another map: one on this same map would
+        # only stall again.
+        next_leg = next((
+            index for index in (
+                (self.leg_index + offset) % len(self.legs)
+                for offset in range(1, len(self.legs)))
+            if self.legs[index][0] != path and
+            self._leg_ready(index, level)), self.leg_index)
         recorder = getattr(client, "record_action", None)
         await client.clear_actions()
         await client.set_combat(False)
-        # Another leg, ready, on another map: a leg on this same map would
-        # only stall again.
-        if (next_leg != self.leg_index and
-                self._leg_ready(next_leg, level) and
-                self.legs[next_leg][0] != path):
+        if next_leg != self.leg_index:
             if recorder is not None:
                 recorder("patrol-stall-leave",
                          f"decision=next-leg from={path} "

@@ -6362,11 +6362,17 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn("patrol stalled on /a", task.error)
         self.assertIn(("patrol-stall-leave", "decision=end from=/a"),
                       client.recorded)
-        # A next leg on the same map would only stall again.
+        # A next leg on the same map would only stall again: she takes a
+        # ready one on another map after it, or ends.
         task, client = asyncio.run(scenario([("/a", "rat"), ("/a", "bat")]))
         self.assertEqual(task.status, TaskStatus.FAILED)
         self.assertIn(("patrol-stall-leave", "decision=end from=/a"),
                       client.recorded)
+        task, client = asyncio.run(scenario(
+            [("/a", "rat"), ("/a", "bat"), ("/b", "x")]))
+        self.assertEqual(task.leg_index, 2)
+        self.assertIn(("patrol-stall-leave",
+                       "decision=next-leg from=/a to=/b"), client.recorded)
         # Never mid-rest, as the dwell exit.
         with patch.object(FarmCircuitTask, "_farm_resting",
                           lambda self, client, farm: True):
@@ -7664,24 +7670,32 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                              [])
         self.assertFalse(task.patrol_stalled)
 
-    def test_farm_patrol_stall_leaves_learned_blocks_to_their_reset(self):
-        # Learned blocks alone cut the way: the stall neither routes
-        # through (the blocks would still cut it) nor gives up.
+    def test_farm_patrol_stall_clears_learned_blocks_on_the_kept_out_way(self):
+        # Kept-out squares and stale learned blocks cut every way together
+        # (the reset probe still keeps the kept-out squares out, so it never
+        # fires): the stall routes through, and the reset then clears the
+        # blocks and she steps.
         client = self._combat_client()
         task = self._patrol_farm(client)
+        task.pull_avoidance = {(7, 9): {(4, y) for y in range(14)}}
         ring = {("/test", 1 + dx, 11 + dy) for dx, dy in
                 c.DIRECTION_DELTAS.values() if (dx, dy) != (0, 0)}
         task._patrol_blocked = set(ring)
-        task._patrol_blocks_reset_at = time.monotonic()
-        task._last_action = 0
-        asyncio.run(task.tick(client))
+        for _ in range(3):
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+        self.assertEqual(client.direct_moves, [])
+        self.assertEqual(task._patrol_blocked, ring)
         task._patrol_stall_since -= task.PATROL_STALL_SECONDS
-        task._patrol_blocked = set(ring)
         task._last_action = 0
         asyncio.run(task.tick(client))
-        self.assertNotIn("patrol-stall",
-                         [action for action, _ in client.recorded])
+        self.assertIn("patrol-stall", [a for a, _ in client.recorded])
         self.assertFalse(task.patrol_stalled)
+        task._patrol_blocks_reset_at -= task.PATROL_BLOCK_RESET_SECONDS
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertIn("patrol-blocks-reset", [a for a, _ in client.recorded])
+        self.assertEqual(len(client.direct_moves), 1)
 
     def test_farm_patrol_holds_between_neighbouring_squares(self):
         # Live on 2026-12-11 she paced between two neighbouring patrol

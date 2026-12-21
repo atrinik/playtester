@@ -3971,9 +3971,10 @@ What she does now:
   records `patrol-stall decision=route-through goal=x,y held=Ns
   reason=kept-out-squares`. A resident she wakes on the way is one of the
   kinds she farms, and she fights it under her danger, graded-line and pack
-  rules. Learned blocked squares stay out of that route; when only they
-  cut it, their own reset (`patrol-blocks-reset`) comes first. If no
-  patrol square has a way to it even then, she records
+  rules. Learned blocked squares do not count against that route: any that
+  still cut it are cleared by the patrol's own reset
+  (`patrol-blocks-reset`). If no patrol square has a way to it even then,
+  she records
   `patrol-stall decision=move-on held=Ns reason=no-route` and gives up the
   patrol (`patrol_stalled`). The circuit then moves on
   (`_leave_stalled_patrol`, `patrol-stall-leave`): to the next ready leg

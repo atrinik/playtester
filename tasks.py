@@ -11746,23 +11746,19 @@ class FarmTask(BotTask):
         last, self._patrol_stall_last_hold = (
             self._patrol_stall_last_hold, now)
         on_patrol = any(tuple(point) == here for point in self.patrol)
+        gained, self._patrol_stall_exp = exp > self._patrol_stall_exp, exp
         if (self._patrol_stall_since is None or on_patrol or
-                now - last > self.PATROL_STALL_GAP_SECONDS or
-                exp > self._patrol_stall_exp):
+                now - last > self.PATROL_STALL_GAP_SECONDS or gained):
             # Standing on a patrol square she farms from it (the others
             # may wait); time not spent holding, or a kill's experience,
             # is no stall.
             self._patrol_stall_since = now
-            self._patrol_stall_exp = exp
             return False
         held = now - self._patrol_stall_since
         if held < self.PATROL_STALL_SECONDS:
             return False
         self._patrol_stall_since = now
         recorder = getattr(client, "record_action", None)
-        blocks = {(x, y) for path, x, y in self._patrol_blocked
-                  if path == client.state.map.path}
-        cut_by_blocks = False
         count = len(self.patrol)
         for offset in range(count):
             index = (self._patrol_index + offset) % count
@@ -11770,12 +11766,11 @@ class FarmTask(BotTask):
             if (goal == here or goal in self._patrol_relaxed or
                     self.storm_patrol_skip(client, goal)):
                 continue
-            # Learned blocks stay: they have their own reset
-            # (patrol-blocks-reset); only the kept-out squares are let in.
-            direction, _ = self.patrol_step(here, goal, blocks, passer_squares)
+            # Learned blocks are left out of the probe too: once the goal is
+            # let through the kept-out squares, the patrol's own reset
+            # (patrol-blocks-reset) clears any that still cut the way.
+            direction, _ = self.patrol_step(here, goal, set(), passer_squares)
             if not direction:
-                cut_by_blocks = cut_by_blocks or bool(self.patrol_step(
-                    here, goal, set(), passer_squares)[0])
                 continue
             self._patrol_relaxed.add(goal)
             self._patrol_index = index
@@ -11784,9 +11779,6 @@ class FarmTask(BotTask):
                          f"decision=route-through goal={goal[0]},{goal[1]} "
                          f"held={held:.0f}s reason=kept-out-squares")
             return True
-        if cut_by_blocks:
-            # Only learned blocks cut the way: their reset comes first.
-            return False
         if not self.patrol_stalled and recorder is not None:
             recorder("patrol-stall",
                      f"decision=move-on held={held:.0f}s reason=no-route")
