@@ -297,11 +297,15 @@ def learn_bursts(kinds: dict, messages: Iterable[Sequence[Any]], *, now: float,
 
 def worst_single_hitter_burst(events: Sequence[tuple[float, int, str]]) -> int:
     """The worst burst (worst_burst) thrown by any one hitter alone: a
-    pack's blows landing together are never summed."""
-    by_name: dict[str, list[tuple[float, int, str]]] = {}
-    for event in events:
-        by_name.setdefault(event[2], []).append(event)
-    return max((worst_burst(own)[0] for own in by_name.values()), default=0)
+    pack's blows landing together are never summed, whether of different
+    names or of one kind's pack (same-name blows in one tick count as the
+    biggest of them)."""
+    by_name: dict[str, dict[float, int]] = {}
+    for stamp, amount, name in events:
+        ticks = by_name.setdefault(name, {})
+        ticks[stamp] = max(ticks.get(stamp, 0), amount)
+    return max((worst_burst([(stamp, amount, name) for stamp, amount in ticks.items()])[0]
+                for name, ticks in by_name.items()), default=0)
 
 
 def map_key(path: str) -> str:
@@ -582,6 +586,8 @@ class LessonReader:
     # The game's side: no I/O.
 
     def offer(self, note: dict[str, Any]) -> None:
+        # Each note is hers: kept with the character it was offered for.
+        note = dict(note, character=self.character())
         with self._lock:
             self._notes.append(note)
             del self._notes[:-FIGHT_NOTES]
@@ -641,11 +647,12 @@ class LessonReader:
             self._wake.wait(max(0.5, wait))
             self._wake.clear()
 
-    def _install(self, lessons: dict[str, Any]) -> None:
+    def _install(self, lessons: dict[str, Any], character: str) -> None:
         with self._lock:
             self._lessons = lessons
             self._tactics = {entry["kind"]: (entry["tactic"], entry["until"])
                              for entry in lessons["tactics"]}
+            self._loaded_for = character
 
     def step(self) -> float:
         """One turn; the seconds until the next."""
@@ -656,20 +663,22 @@ class LessonReader:
             return LESSON_RETRY_SECONDS
         if self._loaded_for != character:
             if self._loaded_for:
-                # Another character: her notes and lessons are not this one's.
+                # Another character: the last one's notes, lessons and
+                # records are not this one's (her own notes stay).
                 with self._lock:
-                    self._notes.clear()
-                    self._new = 0
+                    self._notes = [note for note in self._notes
+                                   if note.get("character") == character]
+                    self._new = min(self._new, len(self._notes))
                     self._records.clear()
                 self.next_at = 0.0
             self._install(load_lessons(memory.load(character, MEMORY_KIND, {}, timeout=5.0),
-                                       now))
-            with self._lock:
-                self._loaded_for = character
+                                       now), character)
         if now < self.next_at:
             return self.next_at - now
         with self._lock:
-            notes, fresh = list(self._notes), self._new
+            notes = [{key: value for key, value in note.items() if key != "character"}
+                     for note in self._notes if note.get("character") == character]
+            fresh = min(self._new, len(notes))
         if not fresh or not notes:
             return LESSON_RETRY_SECONDS
         with self._lock:
@@ -703,7 +712,7 @@ class LessonReader:
         lessons = load_lessons({"tactics": current["tactics"] + tactics,
                                 "lines": current["lines"] + lines}, now)
         memory.save(character, MEMORY_KIND, lessons, timeout=5.0)
-        self._install(lessons)
+        self._install(lessons, character)
         with self._lock:
             self.applied += len(tactics)
             self.suggested += len(lines)

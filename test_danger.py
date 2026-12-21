@@ -85,6 +85,10 @@ class OutlookTests(unittest.TestCase):
         events = danger.damage_events(
             LIVE + [hit(NOW - 2.8, "kobold", 60, "slash"),
                     hit(NOW - 2.8, "goblin", 60, "slash")], NOW, 30.0)
+        # Nor one of a kind's pack: blows in one tick are one blow each.
+        kobolds = danger.damage_events(
+            [hit(NOW - 1.0, "kobold", 60, "slash") for _ in range(4)], NOW, 30.0)
+        self.assertEqual(danger.worst_single_hitter_burst(kobolds), 60)
         self.assertEqual(danger.worst_burst(events)[0], 310)
         self.assertEqual(danger.worst_single_hitter_burst(events), 190)
         self.assertEqual(danger.worst_single_hitter_burst([]), 0)
@@ -279,13 +283,19 @@ class LessonReaderTests(unittest.TestCase):
         reader.step()
         self.assertEqual(reader.tactic("fire"), "split")
         # The game switches: at once, before the thread reloads, no tactic.
+        reader.offer(dict(NOTES[0], place="sera's"))
         self.who[0] = "other"
         self.assertEqual(reader.tactic("fire"), "")
-        reader.offer(NOTES[0])
-        reader.step()  # reloads for "other": her notes are dropped
-        self.assertEqual(len(self.sent), 1)
-        self.assertEqual(reader.tactic("fire"), "")
-        self.assertNotIn(("other", danger.MEMORY_KIND), self.memory.saved)
+        reader.offer(dict(NOTES[0], place="other's"))
+        reader.step()  # reloads for "other", then sends only its own note
+        self.assertEqual(len(self.sent), 2)
+        prompt = self.sent[1]["messages"][1]["content"]
+        self.assertIn("other's", prompt)
+        self.assertNotIn("sera's", prompt)
+        self.assertNotIn('"character"', prompt)
+        self.assertEqual(reader.tactic("fire"), "split")  # its own lesson
+        self.assertEqual(
+            self.memory.saved[("sera", danger.MEMORY_KIND)]["tactics"][0]["kind"], "fire")
 
     def test_an_answer_that_lands_after_a_switch_is_dropped(self):
         answer = json.dumps({"tactics": [{"kind": "fire", "tactic": "split",

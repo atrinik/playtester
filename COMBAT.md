@@ -2787,8 +2787,9 @@ The rules (`danger.py`, `tasks.FarmTask`):
   (`SafetyPolicy.enforce` `heal_to`) to where it would not, plus 5%, at
   most 98%, or to 90% when a `heal_first` lesson applies; the heal takes
   the tick, so the cast waits (`cone_fighting` returns False). Only with
-  a heal she can use now: waiting for SP keeps her usual lines, so she
-  never stands idle mid-fight for a heal she cannot pay.
+  a healing spell she can afford now: waiting for SP keeps her usual
+  lines, so she never stands idle mid-fight for a heal she cannot pay,
+  and her potions stay for the flee line.
 - **Clear packs she wins** (`cone_pack_hopeless`). A pack of up to
   `PACK_CAST_STRONG_MAX` (6), authored casters within her cone's reach
   included, is fought with the cone instead of split when her outlook
@@ -2796,7 +2797,7 @@ The rules (`danger.py`, `tasks.FarmTask`):
   paid only from the healing reserve) and her SP beyond that reserve plus
   her crystal's charge (at most one full bar: a draw gives what she is
   missing) pay a cast for every member (at least three). An `engage`
-  lesson lets a pack of up to `PACK_CAST_MAX_PACK` with a caster in reach
+  lesson lets a pack of up to `PACK_CAST_MAX_PACK` (4), casters or not,
   be fought on three casts; a larger pack always needs one a member. A
   `split` lesson splits the pack (`reason=lesson-split`). Out-of-league
   kinds, futile casts and low SP still split it.
@@ -2804,7 +2805,8 @@ The rules (`danger.py`, `tasks.FarmTask`):
   When a fight ends, each authored hitter name whose own burst reached
   `KIND_BURST_SHARE` (20%) of her maximum health keeps its worst burst
   for a day, and so does the map (`danger.map_key`) for the fight's worst
-  burst by one hitter (a pack's blows landing together are not summed):
+  burst by one hitter (a pack's blows landing together, of one kind or
+  several, are not summed):
   a spell's hit line names the spell, not its caster (classic
   `send_attack_msg` prints the hitter, the spell object). Lookups use the
   plain names of the creatures near her, what hit her in the last 30 s

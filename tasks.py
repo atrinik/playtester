@@ -7044,7 +7044,7 @@ class FarmTask(BotTask):
         # member (PACK_CAST_STRONG_CASTS; an "engage" lesson,
         # PACK_CAST_MIN_CASTS).
         # A pack beyond PACK_CAST_MAX_PACK always needs a cast a member; an
-        # "engage" lesson lets a smaller one with a caster in reach be
+        # "engage" lesson lets a smaller one (casters or not) be
         # fought on PACK_CAST_MIN_CASTS + 1.
         engage = "engage" in tactics and len(pack) <= self.PACK_CAST_MAX_PACK
         needed = (self.PACK_CAST_MIN_CASTS + 1 if engage else
@@ -7081,9 +7081,12 @@ class FarmTask(BotTask):
         learned one of ``fighters``, what hits her or her map) leaves her
         above RECALL_HARD_FLOOR before any heal, or HEAL_FIRST_RATIO with a
         "heal_first" lesson for them. The graded step before a recall:
-        heal, then rejoin. Never above 0.98, and 0.0 with no heal she can
-        use now: she fights on rather than wait idle for SP."""
-        if self.safety._usable_heal(client) is None:
+        heal, then rejoin. Never above 0.98, and 0.0 unless the heal she
+        would use now is a healing spell she can afford: she fights on
+        rather than wait idle for SP, and never drinks her potions to top
+        up past her usual lines (those stay for the flee line)."""
+        heal = self.safety._usable_heal(client)
+        if heal is None or heal.item_type != c.TYPE_SPELL:
             return 0.0
         stats = client.state.stats
         maxhp = max(1, int(stats.get("maxhp", 1) or 1))
@@ -11976,8 +11979,7 @@ class FarmTask(BotTask):
         # Without a top-up (cone_fighting) safety still settles heals and
         # feeds her; the flee line above still heals or retreats.
         if (not finish_before_healing and not isolated_kite and
-                not await self.safety.enforce(client, top_up=top_up or bool(heal_to),
-                                              heal_to=heal_to)):
+                not await self.safety.enforce(client, top_up=top_up, heal_to=heal_to)):
             self._last_action = time.monotonic()
             return
         # Safety has had its say: a passer-by's hit that turned combat on

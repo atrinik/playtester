@@ -108,8 +108,8 @@
   one model answer that reaches a fight, and never past her limits: a
   tactic never lifts the recall floor, the outlook, the three-cast
   minimum, an out-of-league split or any safety line (`engage` only lets
-  a pack of up to four with a caster in reach be fought on three casts). Flee and heal line changes
-  stay suggestions for an owner override. Only authored names go into
+  a pack of up to four be fought on three casts). Flee and heal line
+  changes stay suggestions for an owner override. Only authored names go into
   a note or her learned kinds, never a player's.
 - World knowledge (docs/LEARNING_AND_FEEDBACK.md 4.17, `knowledge.py`,
   `leads.py`, `curiosity.py`; owner decisions, 2026-12-20) is private:

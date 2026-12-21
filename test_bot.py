@@ -28057,13 +28057,17 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.combat_kinds = {danger.map_key(client.state.map.path): {
             "burst": int(0.6 * maxhp), "at": time.time()}}
         policy = type(farm.safety)
-        with patch.object(policy, "_usable_heal", lambda _self, _client: object()):
-            target = farm.heal_first(client, threats)  # a heal in hand
+        spell = Item(31, item_type=c.TYPE_SPELL, name="minor healing", extra={"cost": 4})
+        with patch.object(policy, "_usable_heal", lambda _self, _client: spell):
+            target = farm.heal_first(client, threats)  # a spell she can pay
         self.assertAlmostEqual(target, min(0.98, 0.35 + 0.6 + farm.HEAL_FIRST_MARGIN),
                                places=2)
         self.assertGreater(target, farm.safety.heal_below)
         # With no heal she can use now she fights on: no raised line, and a
         # raised line never makes her wait for SP mid-fight.
+        potion = Item(32, item_type=c.TYPE_POTION, name="potion of healing")
+        with patch.object(policy, "_usable_heal", lambda _self, _client: potion):
+            self.assertEqual(farm.heal_first(client, threats), 0.0)  # potions wait
         with patch.object(policy, "_usable_heal", lambda _self, _client: None), \
                 patch.object(policy, "_known_heal", lambda _self, _client: object()):
             self.assertEqual(farm.heal_first(client, threats), 0.0)
