@@ -83,6 +83,18 @@ def pack(test_ids: list[str], weights: dict[str, float], bins: int) -> list[list
     return [sorted(b) for b in packed]
 
 
+def plan(test_ids: list[str], weights: dict[str, float], shard: int, shards: int,
+         workers: int) -> list[list[int]]:
+    """Suite indices each of this shard's workers runs, empty workers left out.
+
+    Shard membership comes from packing the whole suite into ``shards`` bins,
+    so it never depends on ``workers``; only the split within the shard does.
+    """
+    shard_tests = pack(test_ids, weights, shards)[shard]
+    return [[shard_tests[j] for j in b]
+            for b in pack([test_ids[i] for i in shard_tests], weights, workers) if b]
+
+
 class TimedResult(unittest.TextTestResult):
     durations: list[tuple[str, float]] = []
 
@@ -140,10 +152,8 @@ def main() -> int:
     if len(set(ids)) != len(ids):
         print("::error::duplicate test ids: the shards could not be told apart")
         return 1
-    shard_tests = pack(ids, weights, shards)[shard]
-    mine = [[shard_tests[j] for j in b]
-            for b in pack([ids[i] for i in shard_tests], weights, workers) if b]
-    expected = len(shard_tests)
+    mine = plan(ids, weights, shard, shards, workers)
+    expected = sum(len(b) for b in mine)
     planned = max((sum(float(weights.get(ids[i], DEFAULT_WEIGHT)) for i in b) for b in mine),
                   default=0.0)
     print(f"shard {shard}/{shards}: {expected} of {len(tests)} tests in {len(mine)} workers, "

@@ -23,13 +23,19 @@ class PackTests(unittest.TestCase):
 
     def test_shards_cover_the_suite_whatever_each_runner_has_for_workers(self):
         shards = 4
-        packed = runner.pack(self.IDS, self.WEIGHTS, shards)
         seen = []
         for shard, workers in zip(range(shards), (4, 2, 8, 1)):
-            mine = packed[shard]
-            for b in runner.pack([self.IDS[i] for i in mine], self.WEIGHTS, workers):
-                seen.extend(mine[j] for j in b)
+            mine = runner.plan(self.IDS, self.WEIGHTS, shard, shards, workers)
+            self.assertLessEqual(len(mine), workers)
+            for b in mine:
+                self.assertEqual(b, sorted(b))
+                seen.extend(b)
         self.assertEqual(sorted(seen), list(range(len(self.IDS))))
+        # A shard's members do not change with its worker count.
+        for workers in (1, 3, 16):
+            self.assertEqual(
+                sorted(i for b in runner.plan(self.IDS, self.WEIGHTS, 1, shards, workers) for i in b),
+                runner.pack(self.IDS, self.WEIGHTS, shards)[1])
 
     def test_packing_is_deterministic_and_keeps_original_order(self):
         first = runner.pack(self.IDS, self.WEIGHTS, 16)
