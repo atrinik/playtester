@@ -7165,9 +7165,8 @@ class FarmTask(BotTask):
     # The graded fight line (graded_fight_line) never drops below this:
     # below it the fixed lines decide, whatever the outlook says.
     GRADED_FLEE_MIN = 0.50
-    # Her flee line in a graded fight is this far under the graded line
-    # (her heal line there), never below RECALL_HARD_FLOOR plus
-    # HEAL_FIRST_MARGIN: a heal in between holds her square.
+    # Her heal line in a graded fight is this far above the graded line
+    # (her flee line there): a heal in between holds her square.
     GRADED_HEAL_BAND = 0.10
 
     def graded_build(self, client: AtrinikClient) -> bool:
@@ -7178,16 +7177,17 @@ class FarmTask(BotTask):
 
     def graded_fight_line(self, client: AtrinikClient,
                           fighters: list) -> float | None:
-        """Her heal line in a fight her outlook holds (owner report,
+        """Her flee line in a fight her outlook holds (owner report,
         2026-12-21: she healed at 64-82% in a pack she could win): the
         share the next burst of ``fighters`` (danger_outlook, their
         learned kinds included) needs to leave her above
         RECALL_HARD_FLOOR and danger.BURST_MARGIN before her first heal,
         plus HEAL_FIRST_MARGIN, never below GRADED_FLEE_MIN; or None
         without fighters or when the outlook fails (then the fixed lines
-        decide, and the recall rules after them). The farm tick heals at
-        it (SafetyPolicy.enforce ``heal_line``) or for the next burst
-        (heal_first), and flees GRADED_HEAL_BAND under it."""
+        decide, and the recall rules after them). The farm tick flees at
+        it and heals up to GRADED_HEAL_BAND above it (SafetyPolicy.enforce
+        ``line`` and ``heal_line``), or higher for the next burst
+        (heal_first)."""
         if not fighters:
             return None
         stats = client.state.stats
@@ -7283,15 +7283,19 @@ class FarmTask(BotTask):
                 self._pack_split_reason = ""
                 self._pack_mode = (time.time(), "cast", len(pack))
                 return "cast"
-            # Her timer runs: combat off until the cast goes, or her own
-            # swing would take the timer and the server drop the cast
-            # (cast_timer_ready), as a fielded caster holds.
-            if getattr(client.state, "combat", False):
-                await client.set_combat(False)
-            self._pack_split_reason = ""
-            self._pack_mode = (time.time(), "hold", len(pack))
-            return "hold"
-        if self.weak_threat_count(client, pack) < len(pack) - 1:
+            if not self._pack_split_reason:
+                # Her timer runs: combat off until the cast goes, or her own
+                # swing would take the timer and the server drop the cast
+                # (cast_timer_ready). As a fielded caster holds
+                # (hold_caster_combat_off): a hit's retarget is answered at
+                # once and a heal does not turn combat back on. The tick
+                # lifts the hold on every tick it is not renewed.
+                await self.hold_caster_combat_off(client, time.monotonic())
+                self._pack_mode = (time.time(), "hold", len(pack))
+                return "hold"
+            # The cast failed otherwise (unselectable): no cone this tick.
+            hopeless = self._pack_split_reason
+        if hopeless and self.weak_threat_count(client, pack) < len(pack) - 1:
             # No cone for it, and more than one member not clearly weaker
             # than her: a blind outlook (no hits yet) is no evidence.
             self._pack_split_reason = hopeless
@@ -12091,11 +12095,10 @@ class FarmTask(BotTask):
                   if (fight_contact or fighters_near) and
                   self.graded_build(client) else None)
         if graded is not None:
-            # She heals at the graded line and flees GRADED_HEAL_BAND under
-            # it: a heal in the band holds her square, as before.
-            dynamic_flee = min(dynamic_flee, max(
-                self.RECALL_HARD_FLOOR + self.HEAL_FIRST_MARGIN,
-                graded - self.GRADED_HEAL_BAND))
+            # She flees at the graded line, never under what the next burst
+            # needs, and heals up to GRADED_HEAL_BAND above it: a heal in
+            # the band holds her square, as before.
+            dynamic_flee = min(dynamic_flee, graded)
         isolated_kite = bool(
             self.neutral_targets and nearby_count == 1 and
             self._engaged_target is not None and
@@ -12166,7 +12169,9 @@ class FarmTask(BotTask):
         # feeds her; the flee line above still heals or retreats.
         if (not finish_before_healing and not isolated_kite and
                 not await self.safety.enforce(
-                    client, top_up=top_up, heal_to=heal_to, heal_line=graded,
+                    client, top_up=top_up, heal_to=heal_to,
+                    heal_line=(graded + self.GRADED_HEAL_BAND
+                               if graded is not None else None),
                     line=(dynamic_flee if graded is not None else None))):
             self._last_action = time.monotonic()
             return

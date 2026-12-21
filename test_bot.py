@@ -60217,6 +60217,11 @@ class MeleePackClearTests(unittest.TestCase):
         self.assertEqual(len(base.casts(client)), 1)
         self.assertNotIn(True, client.combat)
         self.assertEqual(task._pack_mode[1], "hold")
+        # A hit turns combat on and selects the attacker (the server's
+        # retarget): the hold's guard turns it off again at once.
+        orders = len(client.combat)
+        asyncio.run(base.hit(client, 101))
+        self.assertEqual(client.combat[orders:], [False])
         # Once the server takes a cast, the next goes, none dropped.
         base.wait(client, task, damage=12)
         base.tick(client, task)
@@ -60287,10 +60292,10 @@ class MeleePackClearTests(unittest.TestCase):
         self.assertTrue(client.combat[-1])
         self.assertIsNotNone(task._graded)
         self.assertEqual(task._graded[1], task.GRADED_FLEE_MIN)
-        # At 45%, in the band under the graded heal line and above its
-        # flee line, she heals with no retreat step.
+        # At 56%, in the band above the graded flee line and under its
+        # heal line, she heals with no retreat step.
         base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
-                                        caster=None, hp=166)
+                                        caster=None, hp=207)
         task.safety.flee_below, task.safety.heal_below = 0.83, 0.97
         task.outclassed_ids = self.weaker({100, 101, 102})
         base.tick(client, task)
@@ -60299,7 +60304,7 @@ class MeleePackClearTests(unittest.TestCase):
         # The same, her swing's timer running: the heal waits for it, and
         # she holds her square rather than step away (no flee).
         base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
-                                        caster=None, hp=166)
+                                        caster=None, hp=207)
         task.safety.flee_below, task.safety.heal_below = 0.83, 0.97
         task.outclassed_ids = self.weaker({100, 101, 102})
         base.answer(client, 2.0)
