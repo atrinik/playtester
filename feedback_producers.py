@@ -982,6 +982,16 @@ def farm_balance(patterns: dict[str, dict], *, stats: dict[str, Any], at: float,
 # blip never files.
 SELF_ITEMS = 20
 STALL_FRAMES = 3
+# The frames after those that a report names as the last stall's callers,
+# without the search's and the plan's own (STALL_PLUMBING), the same
+# whichever task asked.
+STALL_CALLERS = 8
+STALL_PLUMBING = frozenset(f"navigation.py {function}" for function in (
+    "_expand_component_states", "_component_states", "route_points_iter",
+    "route_points", "route_open_iter", "route_open", "graph_route_open_iter",
+    "_route_points", "_plan_avoiding", "_plan_strict", "_plan_learned",
+    "learned_route", "search", "_plan_tiers", "_plan", "_plan_here",
+    "_plan_off_loop")) | {"route_costs.py drain"}
 SELF_PATTERNS: dict[str, dict[str, Any]] = {
     "loop-stall": {
         "threshold": 10, "days": 2,
@@ -1045,9 +1055,9 @@ def _general(text: str, limit: int) -> str:
     return " ".join(_DIGITS.sub("#", text).split())[:limit]
 
 
-def stall_frames(detail: str) -> list[str]:
-    """The innermost ``STALL_FRAMES`` sampled frames of an event-loop-stall
-    record ("file.py function", no line numbers); none without samples. A
+def stall_stack(detail: str) -> list[str]:
+    """The sampled frames of an event-loop-stall record, innermost first
+    ("file.py function", no line numbers); none without samples. A
     record cut at LoopWatchdog.DETAIL_LIMIT loses its samples suffix and
     perhaps half its last frame, which is dropped."""
     stack = _STALL_STACK.search(str(detail or ""))
@@ -1062,7 +1072,7 @@ def stall_frames(detail: str) -> list[str]:
         if match is None:
             break
         frames.append(f"{match.group(1)} {match.group(2)}")
-    return frames[:STALL_FRAMES]
+    return frames
 
 
 def self_pattern(action: str, detail: str, *, map_path: str = "", x: int = 0,
@@ -1072,10 +1082,16 @@ def self_pattern(action: str, detail: str, *, map_path: str = "", x: int = 0,
     the authored archetype name of an item record's item, when known."""
     detail = str(detail or "")
     if action == "event-loop-stall":
-        frames = stall_frames(detail)
+        stack = stall_stack(detail)
+        frames = stack[:STALL_FRAMES]
         if not frames:
             return None
-        return (f"self|loop-stall|{' < '.join(frames)}", "loop-stall", {"frames": frames})
+        # Callers are shown, never part of the signature: one cause keeps
+        # one item whichever task asked.
+        return (f"self|loop-stall|{' < '.join(frames)}", "loop-stall",
+                {"frames": frames,
+                 "callers": [frame for frame in stack[STALL_FRAMES:]
+                             if frame not in STALL_PLUMBING][:STALL_CALLERS]})
     if action == "autoplay-farm-stall":
         where = public_map(map_path)
         if where is None:
@@ -1110,6 +1126,12 @@ def self_pattern(action: str, detail: str, *, map_path: str = "", x: int = 0,
     return None
 
 
+def _chain(frames: list[str]) -> list[Any]:
+    """Stack frames as prose parts, joined by " < "."""
+    return [part for index, frame in enumerate(frames)
+            for part in ((" < " if index else ""), name(frame))]
+
+
 def _self_where(pattern: str, key: str, info: dict[str, Any]) -> list[Any] | None:
     """What a self-bug item says of where it happened; None when it may
     no longer name its map (``public_map`` again, on loaded values)."""
@@ -1118,9 +1140,11 @@ def _self_where(pattern: str, key: str, info: dict[str, Any]) -> list[Any] | Non
             if isinstance(info.get("frames"), list) else []
         if not frames:
             return None
+        callers = [frame for frame in info.get("callers") or [] if isinstance(frame, str)] \
+            if isinstance(info.get("callers"), list) else []
         return prose("Held in (innermost first) ",
-                     *[part for index, frame in enumerate(frames)
-                       for part in ((" < " if index else ""), name(frame))])
+                     *_chain(frames),
+                     *((", last called from ", *_chain(callers)) if callers else ()))
     if pattern in ("farm-stall", "farm-quarantine"):
         where = public_map(info.get("map"))
         if where is None:

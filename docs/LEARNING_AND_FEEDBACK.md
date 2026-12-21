@@ -3019,9 +3019,11 @@ there.
   signature (the 20 most frequent), so at most five drafts exist: from her
   own records (`client.record_action`, `self_pattern`):
   `event-loop-stall` by its innermost three sampled frames without line
-  numbers (a record cut at the watchdog's 480 characters still parses; its
+  numbers (a record cut at the watchdog's 1600 characters still parses; its
   cut last frame is dropped; a stall with no stack samples, garbage
-  collection alone or a suspended process, is not counted), 10 or more;
+  collection alone or a suspended process, is not counted), 10 or more,
+  shown with the last one's next eight frames, the callers, without the
+  search's and plan's own;
   `autoplay-farm-stall` by authored map (the last square shown), 3 or
   more; `navigation-route-failure-escape` by authored map and error
   (numbers and a player's map path generalised), 10 or more;

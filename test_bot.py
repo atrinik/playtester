@@ -46925,10 +46925,35 @@ class FeedbackPatternTests(unittest.TestCase):
             "event-loop-stall", self.stall().replace("save", "load"))[0])
         self.assertEqual(first[2]["frames"], ["encoder.py iterencode", "storage.py save",
                                               "client.py record_action"])
+        # What called them is shown, but never part of the signature.
+        self.assertEqual(first[2]["callers"], ["tasks.py tick"])
+        self.assertEqual(first[0], fp.self_pattern(
+            "event-loop-stall", self.stall().replace("tick", "other"))[0])
         # A detail cut at DETAIL_LIMIT still parses; its cut frame is dropped.
         cut = self.stall()[:self.stall().index("record_action") + 4]
         self.assertEqual(fp.self_pattern("event-loop-stall", cut)[2]["frames"],
                          ["encoder.py iterencode", "storage.py save"])
+        # The report names the task that asked for a whole-world search.
+        search = ("1.2s late in autoplay; blocked in pathfinding.py:5 grid_search < "
+                  "navigation.py:6 local_path < navigation.py:7 _transition < "
+                  "navigation.py:8 _expand_component_states < navigation.py:9 "
+                  "route_points_iter < route_costs.py:1 drain < navigation.py:10 "
+                  "route_points < navigation.py:11 _route_points < navigation.py:12 "
+                  "_plan_avoiding < navigation.py:13 _plan_tiers < navigation.py:14 "
+                  "_plan < navigation.py:15 _plan_here < navigation.py:16 "
+                  "_plan_off_loop < navigation.py:17 _begin_care_staging < "
+                  "navigation.py:18 _care_hold (9/9 samples)")
+        key, _, info = fp.self_pattern("event-loop-stall", search)
+        self.assertEqual(key, "self|loop-stall|pathfinding.py grid_search < "
+                              "navigation.py local_path < navigation.py _transition")
+        shown = fp._self_where("loop-stall", key, {
+            name: fp._info_value(value) for name, value in info.items()})
+        self.assertEqual(info["callers"], ["navigation.py _begin_care_staging",
+                                           "navigation.py _care_hold"])
+        self.assertIn("navigation.py _begin_care_staging", str(shown))
+        self.assertIn(", last called from ", str(shown))
+        self.assertNotIn("last called from", str(fp._self_where(
+            "loop-stall", key, {"frames": info["frames"]})))
         # A stall with no stack samples (garbage collection alone, a
         # suspended process) is no playtester bug.
         for detail in ("1.5s late in idle; gc 0.3s", "30.0s late in autoplay: farm",
@@ -52207,29 +52232,43 @@ class PlanningOffLoopTests(unittest.TestCase):
 
     def test_an_essential_or_critical_walk_never_waits_behind_a_ranking(self):
         # The worker runs one job at a time and a ranking can take 45 s:
-        # a walk home or an expedition's retreat plans on the loop instead.
+        # a walk home or an expedition's retreat is planned inside it,
+        # between two of its searches.
         import threading
         from . import planner as planner_module
 
-        release = threading.Event()
-        planner_module.submit(lambda: release.wait(5))
+        started, release = threading.Event(), threading.Event()
+
+        def ranking():
+            started.set()
+            while not release.wait(0.01):
+                planner_module.serve_urgent()
+
+        job = planner_module.submit(ranking)
         try:
-            self.wait_for(planner_module.busy)
+            self.assertTrue(started.wait(5))
             for essential, critical in (("home", False), ("", True)):
                 client = self.client()
                 walk = NavigateTask(built_graph(), "/shattered_islands/world_8_78",
                                     (4, 9), tolerance=1)
                 walk.essential, walk.critical = essential, critical
                 asyncio.run(walk.tick(client))
+                self.assertTrue(walk.planning)
+                self.wait_for(lambda: walk._route_plans._plans["route"].future.done(), 20)
+                asyncio.run(walk.tick(client))
                 self.assertFalse(walk.planning)
                 self.assertTrue(walk.route)
-            # An optional trip queues as before.
+            # An optional trip waits for the ranking to end.
             trip = NavigateTask(built_graph(), "/shattered_islands/world_8_78",
                                 (4, 9), tolerance=1)
             asyncio.run(trip.tick(self.client()))
             self.assertTrue(trip.planning)
+            time.sleep(0.1)
+            self.assertFalse(trip._route_plans._plans["route"].future.done())
+            self.assertFalse(job.done())
         finally:
             release.set()
+            job.result(5)
 
     def test_a_care_crossing_finished_meanwhile_stays_finished(self):
         import threading
@@ -52255,6 +52294,378 @@ class PlanningOffLoopTests(unittest.TestCase):
             asyncio.run(task.tick(client))
         self.assertFalse(task.planning)
         self.assertTrue(task.care.finished)
+
+    def test_an_urgent_plan_runs_between_a_rankings_searches(self):
+        # Live, an essential trip was planned on the loop while a ranking
+        # held the worker (event-loop stalls "grid_search < local_path <
+        # _transition"). It runs inside the ranking now, between two of its
+        # searches; a survival ranking still waits for the job to end.
+        import threading
+        from . import planner as planner_module
+
+        started, go, go_on = threading.Event(), threading.Event(), threading.Event()
+        order, clocks = [], []
+
+        def ranking():
+            started.set()
+            go.wait(5)
+            order.append("first search")
+            before = planner_module.worker().started_at
+            planner_module.serve_urgent()
+            clocks.append(planner_module.worker().started_at - before)
+            go_on.wait(5)
+            order.append("second search")
+            return "ranked"
+
+        def urgent():
+            order.append("urgent")
+            # Never interrupted by another urgent job.
+            planner_module.serve_urgent()
+            time.sleep(0.05)
+            order.append("urgent done")
+
+        outer = planner_module.submit(ranking)
+        self.assertTrue(started.wait(5))
+        heal = planner_module.submit(lambda: order.append("heal"),
+                                     priority=planner_module.PRIORITY_HEAL)
+        first = planner_module.submit(urgent, priority=planner_module.PRIORITY_URGENT)
+        second = planner_module.submit(lambda: order.append("second urgent"),
+                                       priority=planner_module.PRIORITY_URGENT)
+        go.set()
+        second.result(5)
+        self.assertTrue(first.done())
+        self.assertFalse(outer.done() or heal.done())
+        # The dashboard and unstick see the ranking again, without the time
+        # the urgent jobs took.
+        self.wait_for(lambda: clocks)
+        self.assertIs(planner_module.worker().future, outer)
+        self.assertGreaterEqual(clocks[0], 0.05)
+        go_on.set()
+        self.assertEqual(outer.result(5), "ranked")
+        heal.result(5)
+        self.assertEqual(order, ["first search", "urgent", "urgent done",
+                                 "second urgent", "second search", "heal"])
+        # Off the worker it does nothing.
+        planner_module.serve_urgent()
+
+    def test_a_worker_replaced_inside_an_urgent_plan_settles_both_jobs(self):
+        import threading
+        from . import planner as planner_module
+
+        inside, release = threading.Event(), threading.Event()
+
+        def urgent():
+            inside.set()
+            release.wait(5)
+
+        def ranking():
+            nested.append(planner_module.submit(
+                urgent, priority=planner_module.PRIORITY_URGENT))
+            planner_module.serve_urgent()
+
+        nested = []
+        # submit goes to the current worker, whichever that is.
+        with patch.object(planner_module, "submit",
+                          lambda *a, **k: planner_module.worker().submit(*a, **k)):
+            outer = planner_module.submit(ranking)
+            self.assertTrue(inside.wait(5))
+            with self.assertLogs("atrinik_bot.planner", "WARNING"):
+                self.assertTrue(planner_module.unstick(-1.0))
+            self.assertNotIn(outer, planner_module._outstanding)
+            self.assertNotIn(nested[0], planner_module._outstanding)
+            self.assertEqual(planner_module.submit(lambda: "fresh").result(5), "fresh")
+            release.set()
+            outer.result(5)
+
+    def blocks_client(self, *, xy=(1, 0)):
+        client = self.client()
+        client.state.map.path = "/start"
+        client.state.map.world_x, client.state.map.world_y = xy
+        return client
+
+    def threads_of(self, owner, name):
+        """Record the thread of every call of ``owner.name``."""
+        import threading
+
+        real, threads = getattr(owner, name), []
+
+        def called(*args, **kwargs):
+            threads.append(threading.current_thread())
+            return real(*args, **kwargs)
+
+        self.enterContext(patch.object(owner, name, called))
+        return threads
+
+    def test_an_essential_trip_never_plans_on_the_loop_behind_a_ranking(self):
+        import threading
+        from . import planner as planner_module
+        from .navigation import PLANNING
+
+        graph, client = blocks_graph(), self.blocks_client()
+        searches = self.threads_of(WorldGraph, "_expand_component_states")
+        started, go, release = threading.Event(), threading.Event(), threading.Event()
+
+        def ranking():
+            started.set()
+            go.wait(5)
+            planner_module.serve_urgent()
+            release.wait(5)
+
+        job = planner_module.submit(ranking)
+        self.assertTrue(started.wait(5))
+        trip = NavigateTask(graph, "/goal")
+        trip.essential = "food"
+        trip.status = TaskStatus.RUNNING
+        self.assertIs(trip._plan_off_loop(client), PLANNING)
+        go.set()
+        self.wait_for(lambda: trip._route_plans._plans["route"].future.done())
+        self.assertFalse(job.done())
+        self.assertEqual(trip._plan_off_loop(client)[-1].destination, "/goal")
+        self.assertTrue(searches)
+        self.assertNotIn(threading.main_thread(), searches)
+        # A job that never lets it in: after URGENT_QUEUE_SECONDS she plans
+        # on the loop rather than wait for minutes.
+        self.assertIs(trip._plan_off_loop(client), PLANNING)
+        queued = trip._route_plans._plans["route"]
+        self.assertIs(trip._plan_off_loop(client), PLANNING)
+        queued.submitted_at -= trip.URGENT_QUEUE_SECONDS + 1
+        with self.assertLogs("atrinik_bot.navigation", "WARNING"):
+            self.assertEqual(trip._plan_off_loop(client)[-1].destination, "/goal")
+        self.assertIn(threading.main_thread(), searches)
+        self.assertTrue(queued.future.cancelled())
+        release.set()
+        job.result(5)
+
+    def test_a_held_exits_way_round_is_searched_on_the_worker(self):
+        import threading
+        from . import planner as planner_module
+        from .navigation import PLANNING
+
+        graph, client = blocks_graph(detour=False), self.blocks_client()
+        searches = self.threads_of(WorldGraph, "_expand_component_states")
+        trip = NavigateThenTask(graph, "/goal", ArrivedTask())
+        navigation = trip.navigation
+        navigation.status = TaskStatus.RUNNING
+        edge = MapEdge("/start", "/blocked", 9, 0, 0, 0)
+        navigation.route = [edge]
+        key = (edge.source, edge.destination, edge.x, edge.y)
+        trip._pack_exit_stall = (key, time.monotonic() - 20)
+        self.assertFalse(asyncio.run(trip._bypass_pack_blocked_exit(client)))
+        # Undecided: neither kept nor excluded yet, and asked again.
+        self.assertEqual((trip._pack_exit_kept, navigation._excluded_edges), ({}, set()))
+        self.wait_for(lambda: navigation._open_plans._plans["open"].future.done())
+        self.assertFalse(asyncio.run(trip._bypass_pack_blocked_exit(client)))
+        self.assertIn(key, trip._pack_exit_kept)
+        self.assertEqual(navigation.route, [edge])
+        self.assertTrue(searches)
+        self.assertNotIn(threading.main_thread(), searches)
+        # A question the worker never takes up is answered on the loop.
+        held = NavigateTask(blocks_graph(), "/goal")
+        release = threading.Event()
+        planner_module.submit(lambda: release.wait(5))
+        try:
+            self.assertIs(held.graph_route_open_off_loop(client, {key}), PLANNING)
+            held._open_plans._plans["open"].submitted_at -= held.URGENT_QUEUE_SECONDS + 1
+            self.assertIs(held.graph_route_open_off_loop(client, {key}), True)
+        finally:
+            release.set()
+        self.assertIn(threading.main_thread(), searches)
+        # With a way round, the late answer excludes the exit.
+        round_trip = NavigateThenTask(blocks_graph(), "/goal", ArrivedTask())
+        round_trip.navigation.status = TaskStatus.RUNNING
+        round_trip.navigation.route = [edge]
+        round_trip._pack_exit_stall = (key, time.monotonic() - 20)
+        self.assertFalse(asyncio.run(round_trip._bypass_pack_blocked_exit(client)))
+        self.wait_for(lambda: round_trip.navigation._open_plans._plans["open"].future.done())
+        self.assertTrue(asyncio.run(round_trip._bypass_pack_blocked_exit(client)))
+        self.assertIn(key, round_trip.navigation._excluded_edges)
+
+    def test_the_walk_home_for_care_is_planned_on_the_worker(self):
+        import threading
+        from . import navigation as navigation_module
+
+        graph, client = blocks_graph(), self.blocks_client()
+        client.state.savebed_map, client.state.savebed_xy = "/home", (2, 0)
+        searches = self.threads_of(WorldGraph, "_expand_component_states")
+
+        def trip():
+            task = NavigateTask(graph, "/goal", (1, 0))
+            task.essential = "cure"
+            task.status = TaskStatus.RUNNING
+            return task
+
+        task = trip()
+        self.assertTrue(task._begin_care_staging(client))
+        self.assertEqual((task.planning, task.route, task.destination),
+                         (True, [], "/home"))
+        self.wait_for(lambda: task._route_plans._plans["route"].future.done())
+        task._replan(client)
+        self.assertFalse(task.planning)
+        self.assertEqual(task.route[-1].destination, "/home")
+        self.assertEqual([record["action"] for record in client.decision_history],
+                         ["essential-care-staging"])
+        self.assertTrue(searches)
+        self.assertNotIn(threading.main_thread(), searches)
+        # Under way, a replan only an exclusion closes waits for it, judged
+        # on the worker too.
+        task._exclude_edge(MapEdge("/start", "/home", 5, 0, 0, 0))
+        task._replan(client)
+        self.wait_for(lambda: task._route_plans._plans["route"].future.done())
+        task._replan(client)
+        self.assertEqual((task.status, task._exclusion_waited),
+                         (TaskStatus.RUNNING, True))
+        self.assertNotIn(threading.main_thread(), searches)
+        # No walk home: the trip goes on to wait where she stands.
+        task = trip()
+        # Live exclusions judge the trip's own route, never this walk.
+        task._exclude_edge(MapEdge("/start", "/blocked", 9, 0, 0, 0))
+        with patch.object(navigation_module.NavigateTask, "_plan",
+                          side_effect=ValueError("no component route")):
+            self.assertTrue(task._begin_care_staging(client))
+            self.wait_for(lambda: task._route_plans._plans["route"].future.done())
+            task._replan(client)
+        self.assertEqual((task.status, task.planning, task.destination),
+                         (TaskStatus.RUNNING, False, "/goal"))
+        self.assertIsNone(task._care_staging)
+        self.assertIsNone(task._exclusion_verdict)
+        self.assertFalse(task._begin_care_staging(client))   # not again at once
+
+    def test_strict_town_routes_are_planned_on_the_worker(self):
+        import threading
+        from . import navigation
+
+        graph, client = blocks_graph(), self.blocks_client()
+        searches = self.threads_of(WorldGraph, "_expand_component_states")
+        self.enterContext(patch.object(navigation, "TOWN_SERVICES", (("/goal", None, 0),)))
+        self.enterContext(patch.object(navigation, "_farm_starts",
+                                       lambda graph, path: [(1, 0)]))
+        self.enterContext(patch.dict(navigation._town_reach_cache, clear=True))
+
+        def ask(budget=1):
+            return navigation.town_safely_reachable(client, graph, "/start", [budget])
+
+        self.enterContext(patch.dict(navigation._town_reach_inputs, clear=True))
+        plans = navigation._town_reach_plans()._plans
+        self.enterContext(patch.dict(plans, clear=True))
+        self.assertIsNone(ask(0))
+        self.assertEqual(plans, {})
+        self.assertIsNone(ask())
+        # Another caller asking about another spot does not drop it.
+        self.assertIsNone(navigation.town_safely_reachable(client, graph, "/home", [1]))
+        self.assertEqual(len(plans), 2)
+        self.wait_for(lambda: all(plan.future.done() for plan in plans.values()))
+        self.assertTrue(ask())
+        self.assertTrue(ask(0))      # cached
+        # The other caller never came back: its answer is not kept for good.
+        for plan in plans.values():
+            plan.finished_at -= navigation.BackgroundPlans.RESULT_SECONDS + 1
+        self.assertTrue(ask(0))
+        self.assertEqual(plans, {})
+        self.assertTrue(searches)
+        self.assertNotIn(threading.main_thread(), searches)
+
+    def test_the_key_containers_way_is_searched_on_the_worker(self):
+        import threading
+        from .catalog_quest_tasks import KeyThenContainerTask, Action, Place
+
+        graph, client = blocks_graph(detour=False), self.blocks_client()
+        searches = self.threads_of(WorldGraph, "_expand_component_states")
+        task = KeyThenContainerTask(graph, Action(
+            "container", place=Place("/goal", 1, 0), item="talisman"))
+        self.assertIsNone(task._way_open(client))
+        self.wait_for(lambda: task._key_plans._plans["way"].future.done())
+        self.assertIs(task._way_open(client), True)
+        task.action = Action("container", place=Place("/nowhere", 1, 0), item="talisman")
+        self.assertIsNone(task._way_open(client))
+        self.wait_for(lambda: task._key_plans._plans["way"].future.done())
+        self.assertIs(task._way_open(client), False)
+        self.assertTrue(searches)
+        self.assertNotIn(threading.main_thread(), searches)
+
+    def test_a_voyages_route_back_check_runs_inside_a_ranking(self):
+        import threading
+        from . import dialogue_edges, navigation
+        from . import planner as planner_module
+
+        graph, client = blocks_graph(), self.blocks_client()
+        edge = MapEdge("/start", "/goal", 5, 0, 1, 0, "dialogue")
+        task = NavigateTask(graph, "/goal")
+        task.essential = "food"
+        task.status = TaskStatus.RUNNING
+        task.route = [edge]
+        checked, release, started = [], threading.Event(), threading.Event()
+        settled = dialogue_edges.DialogueOffer((), frozenset(), {}, {}, None)
+
+        def routable(*args):
+            checked.append(threading.current_thread())
+            return settled, [], {}
+
+        self.enterContext(patch.object(dialogue_edges, "enabled", lambda client: True))
+        self.enterContext(patch.object(dialogue_edges, "_routable", routable))
+        graph.voyages = [object()]
+        self.enterContext(patch.object(
+            dialogue_edges, "_candidates",
+            lambda client, graph: ([], {}, [], frozenset(), "", frozenset())))
+
+        def ranking():
+            started.set()
+            while not release.wait(0.01):
+                planner_module.serve_urgent()
+
+        job = planner_module.submit(ranking)
+        self.assertTrue(started.wait(5))
+        try:
+            with patch.object(task, "_replan") as replan:
+                asyncio.run(task._take_voyage(client, edge))
+                # She stands still: neither dropped nor planned again.
+                self.assertEqual((replan.called, task.route), (False, [edge]))
+                self.wait_for(lambda: task._open_plans._plans["offer"].future.done())
+                self.assertFalse(job.done())
+                # Answered: this voyage is no longer offered, so she replans.
+                asyncio.run(task._take_voyage(client, edge))
+                replan.assert_called_once()
+            self.assertEqual(len(checked), 1)
+            self.assertIsNot(checked[0], threading.main_thread())
+            # The dashboard's job for the same check, still queued, is
+            # answered by it too.
+            self.assertIs(task._voyage_offer(client), settled)
+            self.assertIsNone(client._dialogue_offer_job)
+            self.assertEqual(len(checked), 1)
+        finally:
+            release.set()
+            job.result(5)
+
+    def test_a_trip_that_waits_for_care_walks_home_once_it_is_planned(self):
+        from .navigation import CARE_OWNER_BLOCK, CareCrossing
+
+        graph, client = blocks_graph(), self.blocks_client()
+        client.state.savebed_map, client.state.savebed_xy = "/home", (2, 0)
+        task = NavigateTask(graph, "/goal")
+        task.essential = "cure"
+        task.status = TaskStatus.RUNNING
+        task.route = [MapEdge("/start", "/blocked", 9, 0, 0, 0)]
+        task.care = CareCrossing(CARE_OWNER_BLOCK, ("map:/blocked",),
+                                 time.monotonic(), key=("cure", "map:/blocked"))
+        clicked = []
+
+        async def click(client, x, y, **kwargs):
+            clicked.append((x, y))
+            return True
+
+        with patch.object(task, "_hostile_map", return_value=True), \
+                patch.object(task, "_care_missing", return_value=["full HP"]), \
+                patch("atrinik_bot.navigation.hungry", return_value=False), \
+                patch("atrinik_bot.navigation.route_blocks.active_subjects",
+                      return_value={"map:/blocked"}), \
+                patch.object(task, "_click_path", click):
+            asyncio.run(task.tick(client))
+            self.assertEqual((task.planning, clicked), (True, []))
+            self.wait_for(lambda: task._route_plans._plans["route"].future.done())
+            asyncio.run(task.tick(client))
+            self.assertEqual((task.planning, task.destination, clicked),
+                             (False, "/home", []))
+            asyncio.run(task.tick(client))
+        self.assertEqual(clicked, [(5, 0)])
 
     def test_a_worker_never_takes_a_signal_meant_for_the_main_thread(self):
         # CI: with a worker alive, a SIGTERM the feedback filer held blocked
@@ -52596,10 +53007,9 @@ class PlanningOffLoopTests(unittest.TestCase):
         self.wait_for(job[1].done)
         self.assertNotIn(origin[0], {key[1] for key in navigation._reach_cache})
 
-    def test_a_reach_search_never_sends_an_urgent_trip_to_the_loop(self):
-        # An essential or critical trip plans on the loop while the worker
-        # is busy (NavigateTask._plan_route); a reach search of about a
-        # second is brief and never counts.
+    def test_a_reach_search_never_makes_the_planner_busy(self):
+        # A reach search of about a second is brief: it never makes the
+        # planner busy, and an essential or critical trip runs after it.
         from . import navigation
         from . import planner as planner_module
 
