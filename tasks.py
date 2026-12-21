@@ -7111,7 +7111,9 @@ class FarmTask(BotTask):
         (graded_fight_line): a lesson never lifts her heal line above the
         graded one while she is winning (live, 2026-12-21, "heal_first"
         lessons for small kinds topped her up to 90% mid-pack); the next
-        burst's own top-up still applies. The graded step before a recall:
+        burst's own top-up still applies. So only a fielded cone caster's
+        top-up (cone_fighting, and the tick's) heeds the lesson. The
+        graded step before a recall:
         heal, then rejoin. Never above 0.98, and 0.0 unless the heal she
         would use now is a timed heal she can use (a healing spell she can
         afford, a rod or a wand): she fights on rather than wait idle for
@@ -12175,7 +12177,10 @@ class FarmTask(BotTask):
             # A storm pull gives way to the escape rules (storm-pull-abort).
             self.storm_pull_abort(client, "health")
             heal_action = self.safety._heal_action
-            await self.safety.enforce(client)
+            # At her flee line she heals before she steps away, the pack's
+            # raised line included: her heal line may sit under it now
+            # (self_improvement.HEAL_CAP; COMBAT.md, "Bounded lessons").
+            await self.safety.enforce(client, heal_to=dynamic_flee)
             if self.safety._heal_action != heal_action:
                 self._last_action = time.monotonic()
                 return

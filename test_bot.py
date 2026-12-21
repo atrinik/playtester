@@ -28323,6 +28323,10 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertLessEqual(farm.safety.heal_below, si.HEAL_CAP)
         self.assertLessEqual(farm.safety.heal_below - farm.margin_base[1],
                              si.HEAL_DRIFT + 1e-9)
+        base = farm.margin_base
+        self.assertEqual((farm.safety.flee_below, farm.safety.heal_below),
+                         (min(si.FLEE_CAP, base[0] + si.FLEE_DRIFT),
+                          min(si.HEAL_CAP, base[1] + si.HEAL_DRIFT)))
 
     def test_no_damage_below_the_base_line_is_held_too(self):
         """Below the spot's base line, too, a threat that does not hurt her
@@ -60376,6 +60380,23 @@ class MeleePackClearTests(unittest.TestCase):
         task.outclassed_ids = self.weaker({100, 101, 102})
         base.tick(client, task)
         self.assertIn(base.HEAL, [tag for _, tag in client.fired])
+
+    def test_at_a_raised_pack_flee_line_she_heals_before_she_steps_away(self):
+        """Her heal line (at most self_improvement.HEAL_CAP) can sit under a
+        pack's flee line (94% with three near). At that line, with her
+        outlook failing (no graded line), she heals first, as she did when
+        her heal line was 95%, rather than step away unhealed."""
+        base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
+                                        caster=None, hp=333)
+        task.safety.flee_below, task.safety.heal_below = 0.80, 0.86
+        # A learned kobold burst of nearly all her health: no graded line.
+        client.state.combat_kinds = {"kobold": {"burst": 360, "at": time.time()}}
+        client.state.messages.append(
+            (time.time(), 2, "", "kobold hit you for 5 (-5) slash damage."))
+        base.tick(client, task)
+        self.assertIsNone(task._graded)
+        self.assertIn(base.HEAL, [tag for _, tag in client.fired])
+        self.assertEqual(client.direct_moves, [])
 
     def test_a_heal_first_lesson_never_lifts_the_graded_line(self):
         """Live, 2026-12-21: "heal_first" lessons for small kinds (the

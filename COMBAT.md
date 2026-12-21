@@ -2933,14 +2933,19 @@ mid-fight, and suggested raising both lines on almost every turn. Now:
   above `FLEE_CAP` (80%) and `HEAL_CAP` (88%); a base line above its cap
   is lowered to it. The bounds apply each time a farm trip reads its
   spot's level, so a level stored before them is clamped too; it still
-  decays as before (`effective_level`). `FarmTask.margin_base` is the
-  clamped base.
+  decays as before (`effective_level`).
 - **No lesson over the graded line.** In a fight her graded line holds
   (`graded_fight_line`), a `heal_first` lesson no longer raises her heal
   line (`heal_first` `lesson=False`): she heals only in the graded band,
-  or higher for the next burst's own top-up. Elsewhere (no graded fight,
-  or a fielded cone caster), it tops her up to `HEAL_FIRST_RATIO` (85%),
-  under the heal cap.
+  or higher for the next burst's own top-up. A fielded cone caster's
+  top-up still heeds it, to `HEAL_FIRST_RATIO` (85%), under the heal cap;
+  other builds raise their heal line for the next burst only in a graded
+  fight, so the lesson no longer moves their lines at all.
+- **Heal at the flee line.** At or below her flee line the farm tick
+  heals up to that line before it steps away (`enforce` `heal_to`): a
+  pack's raised flee line (80% with two near, 94% with three, the cone
+  pack's 85%) can sit above her heal line now, and she would otherwise
+  step away from the pack unhealed.
 - **Line suggestions stay suggestions.** The lesson model's flee and
   heal changes are still only shown to the owner (`line_suggestions`);
   nothing adds them up or applies them. An owner threshold override from
@@ -3882,8 +3887,8 @@ attackers on her, and two corpse probes were queued mid-fight.
     the weakest attacker beside her. With two or more beside her she
     stands there where the farm map would split them. That is intended
     and bounded by the line: with two near, the line is at least 80%, so
-    on an aggressive spot the stand costs at most about 14%
-    of her health before she steps away;
+    the stand costs at most the share between her health when it starts
+    and that line before she steps away;
   - at or below that line she takes a step that gains distance, combat
     off, as the farm's retreat would. With none she is cornered and
     fights the attacker beside her.
