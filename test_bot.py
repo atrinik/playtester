@@ -60410,6 +60410,23 @@ class MeleePackClearTests(unittest.TestCase):
         self.assertNotIn(base.HEAL, [tag for _, tag in client.fired])
         self.assertIn("healing-outpaced", base.actions(client))
 
+    def test_outpaced_heals_disengage_before_a_burst_top_up(self):
+        """A burst top-up (heal_first) above her capped heal line: with heals
+        losing (healing_outpaced) she disengages rather than chain top-up
+        heals, as she did under the old 95% heal line."""
+        base, client, task = self.melee((9, 8), (10, 9), (10, 7), cone=False,
+                                        caster=None, hp=333)
+        task.safety.flee_below, task.safety.heal_below = 0.80, 0.86
+        task.outclassed_ids = self.weaker({100, 101, 102})
+        client.state.messages.append(
+            (time.time(), 2, "", "kobold hit you for 5 (-5) slash damage."))
+        task.heal_first = lambda client, fighters, lesson=True: 0.95
+        with patch("atrinik_bot.tasks.healing_outpaced", lambda client: True):
+            base.tick(client, task)
+        self.assertIsNotNone(task._graded)
+        self.assertNotIn(base.HEAL, [tag for _, tag in client.fired])
+        self.assertIn("healing-outpaced", base.actions(client))
+
     def test_a_heal_first_lesson_never_lifts_the_graded_line(self):
         """Live, 2026-12-21: "heal_first" lessons for small kinds (the
         lesson model answers every time on the fast group) topped her up
