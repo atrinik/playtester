@@ -69,6 +69,26 @@ class OutlookTests(unittest.TestCase):
         self.assertFalse(view.survives)
         self.assertFalse(live_outlook(hp=150, sp=10_000).survives)
 
+    def test_a_heavy_hitter_in_view_is_still_a_burst(self):
+        # A creature in view lands half her health every 4 s: its blows are
+        # steady, but its single blow is a burst, so at 45% she is in real
+        # danger.
+        ogre = [hit(NOW - 4.5, "ogre", 291, "slash"), hit(NOW - 0.5, "ogre", 291, "slash")]
+        view = live_outlook(messages=ogre, hp=262, sp=205, sustained=("Ogre",))
+        self.assertEqual(view.burst, 291)
+        self.assertFalse(view.survives)
+        # Two of a pack hitting in one tick are not summed into a burst.
+        pack = [hit(NOW - 1.0, "kobold", 40, "slash"), hit(NOW - 1.0, "kobold", 40, "slash")]
+        self.assertEqual(live_outlook(messages=pack, sustained=("kobold",)).burst, 40)
+
+    def test_one_hitters_worst_burst_is_never_a_pack_summed(self):
+        events = danger.damage_events(
+            LIVE + [hit(NOW - 2.8, "kobold", 60, "slash"),
+                    hit(NOW - 2.8, "goblin", 60, "slash")], NOW, 30.0)
+        self.assertEqual(danger.worst_burst(events)[0], 310)
+        self.assertEqual(danger.worst_single_hitter_burst(events), 190)
+        self.assertEqual(danger.worst_single_hitter_burst([]), 0)
+
     def test_a_map_keeps_its_spell_bursts(self):
         self.assertEqual(danger.map_key("/a/B_1"), "@/a/b_1")
         self.assertEqual(len(danger.map_key("/x" * 100)), danger.KIND_CHARACTERS)
@@ -200,8 +220,9 @@ class LessonReaderTests(unittest.TestCase):
             return 200, json.dumps(reply).encode()
 
         self.memory = _Memory()
+        self.who = ["sera"]
         return danger.LessonReader("http://127.0.0.1:9/v1", model="medium",
-                                   store=lambda: self.memory, character=lambda: "sera",
+                                   store=lambda: self.memory, character=lambda: self.who[0],
                                    transport=transport, clock=lambda: self.clock[0])
 
     def test_no_fight_no_request(self):
@@ -249,6 +270,42 @@ class LessonReaderTests(unittest.TestCase):
             {"kind": "fire", "tactic": "split", "at": NOW, "until": NOW + 60}]}
         reader.step()
         self.assertEqual(reader.tactic("fire"), "split")
+
+    def test_another_character_never_gets_her_lessons(self):
+        answer = json.dumps({"tactics": [{"kind": "fire", "tactic": "split",
+                                          "reason": "burst"}], "lines": []})
+        reader = self.reader(answer=answer)
+        reader.offer(NOTES[0])
+        reader.step()
+        self.assertEqual(reader.tactic("fire"), "split")
+        # The game switches: at once, before the thread reloads, no tactic.
+        self.who[0] = "other"
+        self.assertEqual(reader.tactic("fire"), "")
+        reader.offer(NOTES[0])
+        reader.step()  # reloads for "other": her notes are dropped
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(reader.tactic("fire"), "")
+        self.assertNotIn(("other", danger.MEMORY_KIND), self.memory.saved)
+
+    def test_an_answer_that_lands_after_a_switch_is_dropped(self):
+        answer = json.dumps({"tactics": [{"kind": "fire", "tactic": "split",
+                                          "reason": "burst"}], "lines": []})
+        reader = self.reader(answer=answer)
+        reader.step()
+        sent = reader.transport
+
+        def switching(*args):
+            self.who[0] = "other"
+            return sent(*args)
+
+        reader.transport = switching
+        reader.offer(NOTES[0])
+        reader.step()
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn(("sera", danger.MEMORY_KIND), self.memory.saved)
+        self.assertEqual(reader.drain(), [])
+        self.who[0] = "sera"
+        self.assertEqual(reader.tactic("fire"), "")
 
     def test_off_without_an_endpoint(self):
         off = danger.build("", model="medium", key_file=None, store=lambda: None,

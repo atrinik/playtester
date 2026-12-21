@@ -2760,7 +2760,10 @@ The rules (`danger.py`, `tasks.FarmTask`):
 - **Her outlook** (`danger_outlook`; owner decision "Survive the next
   burst"). The worst burst is the most damage within `BURST_SECONDS`
   (1.5 s) of the last `BURST_MEMORY_SECONDS` (30 s). The steady rate is
-  the hits of `RECALL_DAMAGE_WINDOW_SECONDS` (8 s) less that burst. Her
+  the hits of `RECALL_DAMAGE_WINDOW_SECONDS` (8 s) less that burst. Blows
+  of the creatures in view (by plain name) are steady damage rather than
+  summed into the burst, but each one's single biggest blow is still a
+  burst, so a heavy hitter in view is never spread thin. Her
   heal credit is the healing casts her timer allows and her SP pays for
   within `RECALL_DAMAGE_HORIZON_SECONDS` (12 s), at her measured heal (the
   median of her heal lines of the last 10 minutes, else the analyzer's),
@@ -2783,7 +2786,9 @@ The rules (`danger.py`, `tasks.FarmTask`):
   caster under hostile contact raises her heal line for that tick
   (`SafetyPolicy.enforce` `heal_to`) to where it would not, plus 5%, at
   most 98%, or to 90% when a `heal_first` lesson applies; the heal takes
-  the tick, so the cast waits (`cone_fighting` returns False).
+  the tick, so the cast waits (`cone_fighting` returns False). Only with
+  a heal she can use now: waiting for SP keeps her usual lines, so she
+  never stands idle mid-fight for a heal she cannot pay.
 - **Clear packs she wins** (`cone_pack_hopeless`). A pack of up to
   `PACK_CAST_STRONG_MAX` (6), authored casters within her cone's reach
   included, is fought with the cone instead of split when her outlook
@@ -2799,7 +2804,8 @@ The rules (`danger.py`, `tasks.FarmTask`):
   When a fight ends, each authored hitter name whose own burst reached
   `KIND_BURST_SHARE` (20%) of her maximum health keeps its worst burst
   for a day, and so does the map (`danger.map_key`) for the fight's worst
-  burst: a spell's hit line names the spell, not its caster (classic
+  burst by one hitter (a pack's blows landing together are not summed):
+  a spell's hit line names the spell, not its caster (classic
   `send_attack_msg` prints the hitter, the spell object). Lookups use the
   plain names of the creatures near her, what hit her in the last 30 s
   and her map (`danger_names`), so on that map, or near that creature,

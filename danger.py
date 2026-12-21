@@ -17,11 +17,17 @@ reads them:
   hard floor she recalls only when one more of the worst burst of the last
   ``BURST_MEMORY_SECONDS``, plus the steady damage (the window's hits less
   that burst) until the recall lands, would take her to the floor even
-  after the heals her SP and potions still pay for within that time.
+  after the heals her SP and potions still pay for within that time, or
+  the burst alone, before her first heal, would leave her under
+  ``BURST_MARGIN``. Blows of the creatures in view count as steady damage
+  rather than summed into a burst, but each one's single biggest blow is
+  still a burst.
 - **Kinds she learned** (``learn_bursts``, ``known_burst``). The worst
   burst each attacker name did to her, from her own hit lines, kept
   ``KIND_MEMORY_SECONDS``. With such a kind near, she tops up before she
-  fights on (``heal_first_needed``) rather than meet its burst low.
+  fights on (``tasks.FarmTask.heal_first``) rather than meet its burst
+  low. A spell's hit line names the spell, so one hitter's worst burst is
+  also kept for the map (``map_key``).
 - **Lessons** (``LessonReader``; owner decision "Tactics auto, lines
   suggest"). Every ``LESSON_SECONDS``, on its own thread, the interpreter's
   endpoint and model read her recent fights and answer strict JSON:
@@ -209,10 +215,17 @@ def outlook(messages: Iterable[Sequence[Any]], *, now: float, hp: int, maxhp: in
     when larger), the steady rate of the last ``window``, and the heals
     she can pay for within ``horizon``. Hits of a ``sustained`` hitter (the
     creatures in view, by plain name: a monster's spell line names the
-    spell, never the monster) are steady damage, not a burst."""
+    spell, never the monster) are steady damage, not summed into a burst;
+    the single biggest of them is still a burst."""
     events = damage_events(messages, now, max(window, BURST_MEMORY_SECONDS))
-    keep = {str(name).strip().casefold() for name in sustained}
+    keep = {str(name).strip().casefold()[:KIND_CHARACTERS] for name in sustained}
+    # A sustained hitter's blows are steady, not summed into a burst, but
+    # its single biggest blow still is one: a heavy hitter in view is never
+    # hidden by spreading its blows over the steady window.
     burst = max(worst_burst([event for event in events if event[2] not in keep])[0],
+                max((amount for stamp, amount, name in events
+                     if name in keep and stamp >= now - BURST_MEMORY_SECONDS),
+                    default=0),
                 int(known_burst))
     return Outlook(
         hp=int(hp), maxhp=max(1, int(maxhp)), floor=float(floor), burst=burst,
@@ -280,6 +293,15 @@ def learn_bursts(kinds: dict, messages: Iterable[Sequence[Any]], *, now: float,
         updated[name] = {"burst": max(int(burst), int(_number(old.get("burst")))),
                          "at": now}
     return load_kinds(updated, now)
+
+
+def worst_single_hitter_burst(events: Sequence[tuple[float, int, str]]) -> int:
+    """The worst burst (worst_burst) thrown by any one hitter alone: a
+    pack's blows landing together are never summed."""
+    by_name: dict[str, list[tuple[float, int, str]]] = {}
+    for event in events:
+        by_name.setdefault(event[2], []).append(event)
+    return max((worst_burst(own)[0] for own in by_name.values()), default=0)
 
 
 def map_key(path: str) -> str:
@@ -576,7 +598,11 @@ class LessonReader:
         """Her current model-taught tactic for ``kind`` (folded), or ""."""
         name = str(kind).strip().casefold()[:KIND_CHARACTERS]
         with self._lock:
+            # Another character's lessons until the thread reloads: none.
+            loaded = self._loaded_for
             entry = self._tactics.get(name)
+        if not loaded or loaded != self.character():
+            return ""
         if not entry:
             return ""
         tactic, until = entry
@@ -635,9 +661,11 @@ class LessonReader:
                     self._notes.clear()
                     self._new = 0
                     self._records.clear()
+                self.next_at = 0.0
             self._install(load_lessons(memory.load(character, MEMORY_KIND, {}, timeout=5.0),
                                        now))
-            self._loaded_for = character
+            with self._lock:
+                self._loaded_for = character
         if now < self.next_at:
             return self.next_at - now
         with self._lock:
@@ -665,6 +693,10 @@ class LessonReader:
             self.next_at = self.clock() + self.backoff
             return self.backoff
         self.backoff = 0.0
+        if self.character() != character:
+            # She switched while the answer was on its way: not this one's.
+            self.next_at = 0.0
+            return 0.5
         now = self.clock()
         tactics, lines, rejected = validate(answer, notes, now)
         current = load_lessons(self._lessons, now)

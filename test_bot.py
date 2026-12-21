@@ -28056,10 +28056,35 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         maxhp = int(client.state.stats["maxhp"])
         client.state.combat_kinds = {danger.map_key(client.state.map.path): {
             "burst": int(0.6 * maxhp), "at": time.time()}}
-        target = farm.heal_first(client, threats)
+        policy = type(farm.safety)
+        with patch.object(policy, "_usable_heal", lambda _self, _client: object()):
+            target = farm.heal_first(client, threats)  # a heal in hand
         self.assertAlmostEqual(target, min(0.98, 0.35 + 0.6 + farm.HEAL_FIRST_MARGIN),
                                places=2)
         self.assertGreater(target, farm.safety.heal_below)
+        # With no heal she can use now she fights on: no raised line, and a
+        # raised line never makes her wait for SP mid-fight.
+        with patch.object(policy, "_usable_heal", lambda _self, _client: None), \
+                patch.object(policy, "_known_heal", lambda _self, _client: object()):
+            self.assertEqual(farm.heal_first(client, threats), 0.0)
+            farm.safety.heal_below, farm.safety.flee_below = 0.5, 0.3
+            self.assertTrue(asyncio.run(farm.safety.enforce(client, heal_to=0.98)))
+
+    def test_a_map_keeps_one_hitters_burst_never_a_pack_summed(self):
+        client, circuit, farm, _ = self.blocked_by_weak(0.90, hits=(), weak=False)
+        now = time.time()
+        client.state.messages[:] = [
+            (now - 2.0, 2, "", "fire hit you for 95 (-95) fire damage."),
+            (now - 1.8, 2, "", "fire hit you for 95 (-95) fire damage."),
+            (now - 1.8, 2, "", "brown cave pudding hit you for 60 (-60) acid damage."),
+            (now - 1.8, 2, "", "brown cave pudding hit you for 60 (-60) acid damage.")]
+        client.state.combat_kinds = {}
+        from . import tasks as tasks_module
+        tasks_module.learn_from_fight(client, {"character": client.state.player_name,
+                                               "started": now - 5.0, "ended": now,
+                                               "map": client.state.map.path})
+        key = danger.map_key(client.state.map.path)
+        self.assertEqual(client.state.combat_kinds[key]["burst"], 190)
 
     def test_weak_blockers_still_call_a_recall_at_the_hard_floor(self):
         client, circuit, farm, _ = self.blocked_by_weak(0.30)

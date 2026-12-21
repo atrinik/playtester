@@ -2515,7 +2515,10 @@ class SafetyPolicy:
         heal_below = (self.heal_below if top_up else
                       min(self.heal_below, self.flee_below))
         # A higher line for this tick: room for the next burst
-        # (FarmTask.heal_first).
+        # (FarmTask.heal_first). It raises only a heal she can use now:
+        # waiting for SP keeps the usual line, so she never stands idle
+        # mid-fight for a heal she cannot pay.
+        wait_below = heal_below
         heal_below = max(heal_below, min(0.98, float(heal_to or 0.0)))
         stats = client.state.stats
         hp, maxhp = stats.get("hp", 0), stats.get("maxhp", 0)
@@ -2557,7 +2560,7 @@ class SafetyPolicy:
         # walking deeper into the next encounter below the recovery margin.
         # A spell blocked on this square is no reason to wait here.
         waiting = ratio <= self.flee_below or (
-            ratio <= heal_below and
+            ratio <= wait_below and
             self._known_heal(client) is not None)
         if ratio <= self.flee_below:
             now = time.monotonic()
@@ -7078,7 +7081,10 @@ class FarmTask(BotTask):
         learned one of ``fighters``, what hits her or her map) leaves her
         above RECALL_HARD_FLOOR before any heal, or HEAL_FIRST_RATIO with a
         "heal_first" lesson for them. The graded step before a recall:
-        heal, then rejoin. Never above 0.98."""
+        heal, then rejoin. Never above 0.98, and 0.0 with no heal she can
+        use now: she fights on rather than wait idle for SP."""
+        if self.safety._usable_heal(client) is None:
+            return 0.0
         stats = client.state.stats
         maxhp = max(1, int(stats.get("maxhp", 1) or 1))
         ratio = int(stats.get("hp", 0) or 0) / maxhp
@@ -7124,8 +7130,9 @@ class FarmTask(BotTask):
                  max(1, int(stats.get("maxhp", 1) or 1)))
         # Her heals may spend only the healing reserve: the rest of her SP
         # pays the casts (cone_pack_hopeless).
+        sp = int(stats.get("sp", 0) or 0)
         view = self.danger_outlook(client, ratio, names=self.danger_names(client, pack),
-                                   sp=self.healing_mana_reserve(client))
+                                   sp=min(sp, self.healing_mana_reserve(client)))
         return view.survives and view.burst_headroom
 
     async def cone_pack_cast(self, client: AtrinikClient, pack: list,
@@ -14997,8 +15004,10 @@ def learn_from_fight(client: AtrinikClient, row: dict) -> None:
     learned = {name: entry for name, entry in learned.items()
                if name in kinds or authored(name)}
     # A spell's hit line names the spell, not its caster: the fight's worst
-    # burst is kept for the map too (danger.map_key).
-    burst = danger.worst_burst(danger.damage_events(messages, ended, seconds))[0]
+    # burst by one hitter (a spell's name, or one creature; never a pack's
+    # blows summed) is kept for the map too (danger.map_key).
+    burst = danger.worst_single_hitter_burst(
+        danger.damage_events(messages, ended, seconds))
     key = danger.map_key(str(row.get("map", "")))
     if row.get("map") and burst >= KIND_BURST_SHARE * maxhp:
         old = learned.get(key) or kinds.get(key) or {}
