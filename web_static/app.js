@@ -942,7 +942,7 @@ function restoreDrawers() {
 // whose panel refreshes (and an open Chat panel is read).
 function crossedWidth() {
   restoreDrawers();
-  if (document.body.classList.contains("right-open")) panelShown(activeTab());
+  if (!mindShown() && document.body.classList.contains("right-open")) panelShown(activeTab());
 }
 if (docked.addEventListener) docked.addEventListener("change", crossedWidth);
 else docked.addListener(crossedWidth); // Safari before 14
@@ -1543,7 +1543,7 @@ function setView(view, save = true, init = false) {
   document.body.classList.toggle("view-live", !showMind);
   $$("[data-view]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.view === (showMind ? "mind" : "live"))));
   if (save) { try { localStorage.setItem(VIEW_KEY, showMind ? "mind" : "live"); } catch { /* private mode: not kept */ } }
-  if (showMind) { mind.slowSig = ""; renderMindNow(); renderMindSlow(); pollMind(true); return; }
+  if (showMind) { mind.slowSig = ""; mind.nowSig = ""; renderMindNow(); renderMindSlow(); renderMindGuidance(); pollMind(true); return; }
   // Back to the map: it refits, and an open panel refreshes (and an open
   // Chat panel is read), as when a drawer opens. At load, classes only:
   // the panels poll on their own once the script has loaded.
@@ -1598,6 +1598,13 @@ function renderMindNow() {
   const s = live.stats || {}, m = live.map || {}, lp = live.level_progress || {};
   if (m.path && m.name) mapNames.set(m.path, clean(m.name));
   if (!mindShown()) return;
+  copyMiniMap();
+  // Rebuilt only when what it shows changes, not on every pulse.
+  const t0 = live.task, a0 = live.current_action, tg0 = live.target;
+  const sig = JSON.stringify([s.hp, s.maxhp, s.sp, s.maxsp, s.food, s.level, s.speed, s.weapon_speed, s.weight_limit, lp.progress_percent, live.character, live.phase, m.name, m.region, m.x, m.y,
+    t0 && [t0.name, t0.status, t0.error, (t0.trace || []).map(x => x.name)], live.last_task && [live.last_task.name, live.last_task.status], a0 && [a0.action, a0.detail], tg0 && [tg0.id, tg0.name, tg0.hp, tg0.combat], (live.inventory || []).length, carriedLoad()]);
+  if (sig === mind.nowSig) return;
+  mind.nowSig = sig;
   $("#m-vitals").replaceChildren(vitalNode("HP", s.hp, s.maxhp, "hp"), vitalNode("SP", s.sp, s.maxsp, "sp"), vitalNode("Food", s.food, 999, "food"));
   const dl = $("#m-status");
   dl.replaceChildren();
@@ -1612,7 +1619,6 @@ function renderMindNow() {
   fact(dl, "Target", tg && tg.id ? `${tg.name} · ${tg.hp ?? "?"}% HP${tg.combat ? " · fighting" : ""}` : "");
   fact(dl, "Speed", s.speed == null ? "" : `${(+s.speed).toFixed(2)} moves${s.weapon_speed ? ` · a weapon swing every ${(+s.weapon_speed).toFixed(1)} s` : ""}`);
   fact(dl, "Load", carriedLoad());
-  copyMiniMap();
 }
 
 // ----- Decisions -----
@@ -1698,7 +1704,7 @@ function renderMindCombat() {
     ? `She expects to survive what she sees: about ${outlook.projected} HP left at worst, her floor is ${outlook.floor_hp}.`
     : `Danger: what she sees could take her below her floor (${outlook.floor_hp} HP).`));
   if (lines.heal_below != null) rows.push(node("div", "m-line", `She heals below ${Math.round(lines.heal_below * 100)}% HP and flees below ${Math.round((lines.flee_below || 0) * 100)}%${lines.potion_first != null ? `, drinking a potion first below ${Math.round(lines.potion_first * 100)}%` : ""}.`));
-  const threats = (k.threats || []).map(t => `${t.name} (level ${t.level}, ${t.rating}${t.target ? ", her target" : ""}, ${t.distance} away)`);
+  const threats = (k.threats || []).map(t => `${t.name} (${t.level == null ? "" : `level ${t.level}, `}${t.rating}${t.target ? ", her target" : ""}, ${t.distance} away)`);
   rows.push(node("div", "m-line muted", threats.length ? `In view: ${threats.join(" · ")}` : "No hostiles in view."));
   fill($("#m-danger"), rows, "");
   const l = k.lessons || {};
@@ -1739,12 +1745,12 @@ function renderMindModels() {
   const k = mind.knowledge || {}, i = slow.interpreter, c = slow.choices, lead = k.lead_reader, lessons = ((slow.internals || {}).combat || {}).lessons, chat = mind.sera && mind.sera.status, emb = slow.embeddings;
   // [who, what it does, its counters]: sent, answered, no answer, errors.
   const users = [
-    ["Interpreter", "reads books and signs for facts", i && { active: i.active, model: i.model, sent: i.sent, answered: i.answered, none: i.no_answer, errors: i.errors, last: i.last_error, extra: i.rejected ? `${i.rejected} turned down` : "" }],
-    ["Choices", "picks within her safe bounds", c && { active: c.active, model: c.model, sent: c.sent, answered: c.answered, none: c.dropped, errors: c.errors, last: c.last_error }],
-    ["Leads", "reads NPC talk and lore for leads", lead && { active: lead.active, model: lead.model, sent: lead.sent, answered: lead.read, none: lead.no_answer, errors: lead.errors, last: lead.last_error, extra: `${lead.leads || 0} leads · ${lead.digests || 0} journal entries` }],
-    ["Lessons", "learns from her fights", lessons && { active: lessons.active, model: lessons.model, sent: lessons.sent, answered: Math.max(0, (lessons.sent || 0) - (lessons.no_answer || 0) - (lessons.errors || 0)), none: lessons.no_answer, errors: lessons.errors, last: lessons.last_error, extra: `${lessons.applied || 0} applied` }],
+    ["Interpreter", "reads books and signs for facts", i && { active: i.active, model: i.model, sent: i.sent, answered: i.answered, none: i.no_answer, errors: i.errors, errorAt: i.last_error_at, last: i.last_error, extra: i.rejected ? `${i.rejected} turned down` : "" }],
+    ["Choices", "picks within her safe bounds", c && { active: c.active, model: c.model, sent: c.sent, answered: c.answered, none: c.dropped, errors: c.errors, errorAt: c.last_error_at, last: c.last_error }],
+    ["Leads", "reads NPC talk and lore for leads", lead && { active: lead.active, model: lead.model, sent: lead.sent, answered: lead.read, none: lead.no_answer, errors: lead.errors, errorAt: lead.last_error_at, last: lead.last_error, extra: `${lead.leads || 0} leads · ${lead.digests || 0} journal entries` }],
+    ["Lessons", "learns from her fights", lessons && { active: lessons.active, model: lessons.model, sent: lessons.sent, answered: Math.max(0, (lessons.sent || 0) - (lessons.no_answer || 0) - (lessons.errors || 0)), none: lessons.no_answer, errors: lessons.errors, errorAt: lessons.last_error_at, last: lessons.last_error, extra: `${lessons.applied || 0} applied` }],
     ["Chat", "answers you in the Sera tab", chat && { active: chat.active, model: chat.model, sent: chat.sent, answered: chat.answered, none: 0, errors: chat.errors, last: chat.last_error }],
-    ["Embeddings", "files texts by meaning", emb && { active: emb.active, model: emb.model, sent: emb.sent, answered: emb.embedded, none: emb.dropped, errors: emb.errors, last: emb.last_error }],
+    ["Embeddings", "files texts by meaning", emb && { active: emb.active, model: emb.model, sent: emb.sent, answered: emb.embedded, none: emb.dropped, errors: emb.errors, errorAt: emb.last_error_at, last: emb.last_error }],
   ];
   const table = node("table", "m-models");
   const head = node("tr");
@@ -1754,7 +1760,10 @@ function renderMindModels() {
   for (const [name, what, v] of users) {
     const row = node("tr");
     const who = node("td", "m-model-name");
-    const state = !v ? ["muted", "—"] : !v.active ? ["muted", "off"] : (v.errors || 0) > 0 || (v.none || 0) > (v.sent || 0) / 5 ? ["warn", "check"] : ["good", "ok"];
+    // "check": an error in the last hour (or ever, where no time is kept),
+    // or more than one in five requests unanswered.
+    const recentError = (v && v.errors || 0) > 0 && (v.errorAt == null || Date.now() / 1000 - v.errorAt < 3600);
+    const state = !v ? ["muted", "—"] : !v.active ? ["muted", "off"] : recentError || (v.none || 0) > (v.sent || 0) / 5 ? ["warn", "check"] : ["good", "ok"];
     who.append(node("span", `flag ${state[0]}`, state[1]), node("b", "", name), node("small", "", ` ${v && v.active ? v.model : what}`));
     if (v && v.active && (v.extra || v.last)) who.append(node("small", "m-model-note", [v.extra, v.last ? `last error: ${v.last}` : ""].filter(Boolean).join(" · ")));
     row.append(who);
@@ -1786,15 +1795,17 @@ function renderMindFeedback() {
     return row;
   }), f.busy ? "Her memory is busy; trying again shortly." : "Nothing queued or filed yet.");
 }
-const GUIDANCE_ORDER = { active: 0 };
+// Guidance still acting on her: active, or removable (a used one-shot
+// override holds its farm spot until it expires).
+const inForce = g => g.status === "active" || !!g.removable;
 function renderMindGuidance() {
   const s = mind.sera;
   if (!s) return;
-  const items = [...(s.guidance || [])].sort((a, b) => (GUIDANCE_ORDER[a.status] ?? 1) - (GUIDANCE_ORDER[b.status] ?? 1) || b.updated_at - a.updated_at);
+  const items = [...(s.guidance || [])].sort((a, b) => inForce(b) - inForce(a) || b.updated_at - a.updated_at);
   fill($("#m-guidance"), items.slice(0, 12).map(g => {
-    const row = node("div", `reading${g.status === "active" ? "" : " ended"}`);
+    const row = node("div", `reading${inForce(g) ? "" : " ended"}`);
     const head = node("div", "reading-head");
-    head.append(node("b", "", SERA_KIND_LABELS[g.kind] || g.kind), node("span", `flag${g.status === "active" ? " good" : ""}`, g.status), node("time", "", when(g.updated_at || g.created_at)));
+    head.append(node("b", "", SERA_KIND_LABELS[g.kind] || g.kind), node("span", `flag${inForce(g) ? " good" : ""}`, g.status), node("time", "", when(g.updated_at || g.created_at)));
     row.append(head, node("p", "", g.text));
     if (g.data && g.data.outcome) row.append(node("small", "", g.data.outcome));
     return row;
@@ -1803,7 +1814,7 @@ function renderMindGuidance() {
 
 // ----- Knowledge: one model for the graph and the cards -----
 const KNOW_KINDS = {
-  place: ["Places", "place"], npc: ["NPC dialogue", "npc"], book: ["Books", "book"], painting: ["Paintings", "painting"], sign: ["Signs", "sign"],
+  place: ["Places", "place"], npc: ["NPC dialogue", "npc"], item: ["Items", "item"], book: ["Books", "book"], painting: ["Paintings", "painting"], sign: ["Signs", "sign"],
   journal: ["Journal", "journal"], lead: ["Leads", "lead"], quest: ["Quests", "quest"], lesson: ["Combat lessons", "lesson"], fact: ["Facts", "fact"], reading: ["Readings", "reading"],
 };
 const LEAD_KINDS = { item: "Item", place: "Place", npc_need: "Someone needs", quest: "Quest", npc: "NPC" };
@@ -1882,9 +1893,12 @@ function layoutGraph(list, edges, width, height) {
     const jx = hash(v.id) - 0.5, jy = hash(`${v.id}y`) - 0.5;
     return near ? { x: near.x * width + jx * k, y: near.y * height + jy * k } : { x: (0.5 + jx * 0.9) * width, y: (0.5 + jy * 0.9) * height };
   });
-  const warm = list.every(v => mind.positions.has(v.id));
+  // Most nodes placed already: a short run in which the kept nodes barely
+  // move and the new ones (started beside a neighbour) settle in.
+  const kept = list.map(v => mind.positions.has(v.id));
+  const warm = kept.filter(Boolean).length >= n * 0.6;
   const steps = warm ? 60 : 260;
-  let temperature = warm ? k * 0.3 : Math.min(width, height) / 6;
+  let temperature = warm ? k : Math.min(width, height) / 6;
   const pairs = edges.map(([a, b]) => [index.get(a), index.get(b)]);
   for (let step = 0; step < steps; step++) {
     const dx = new Float64Array(n), dy = new Float64Array(n);
@@ -1902,7 +1916,7 @@ function layoutGraph(list, edges, width, height) {
       // Gravity keeps the unlinked islands off the edges, weaker across a
       // wide graph so the islands spread to its width.
       dx[i] += (width / 2 - pos[i].x) * 1.5 * Math.min(1, height / width); dy[i] += (height / 2 - pos[i].y) * 1.5 * Math.min(1, width / height);
-      const d = Math.sqrt(dx[i] * dx[i] + dy[i] * dy[i]) || 1, move = Math.min(d, temperature);
+      const d = Math.sqrt(dx[i] * dx[i] + dy[i] * dy[i]) || 1, move = Math.min(d, temperature) * (warm && kept[i] ? 0.15 : 1);
       pos[i].x = Math.min(width - 14, Math.max(14, pos[i].x + (dx[i] / d) * move));
       pos[i].y = Math.min(height - 14, Math.max(14, pos[i].y + (dy[i] / d) * move));
     }
@@ -1968,7 +1982,7 @@ function drawGraph(model) {
   }
   for (const v of list) {
     const p = at.get(v.id), big = v.kind === "place" || v.hub;
-    const g = svgNode("g", { class: `gnode kind-${v.kind}${v.hub ? " hub" : ""}${v.id === model.here ? " here" : ""}${near ? (near.has(v.id) ? (v.id === mind.selected ? " selected" : " near") : " dim") : ""}`, transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`, tabindex: "0", role: "button" });
+    const g = svgNode("g", { class: `gnode kind-${v.kind}${v.hub ? " hub" : ""}${v.id === model.here ? " here" : ""}${near ? (near.has(v.id) ? (v.id === mind.selected ? " selected" : " near") : " dim") : ""}`, transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`, tabindex: v.id === (mind.selected || model.here || list[0].id) ? "0" : "-1", role: "button" });
     g.dataset.id = v.id;
     g.setAttribute("aria-label", `${KNOW_KINDS[v.kind][0]}: ${v.label}`);
     const title = svgNode("title", {});
@@ -1999,6 +2013,13 @@ $("#m-graph").addEventListener("click", e => {
 });
 $("#m-graph").addEventListener("keydown", e => {
   const g = e.target.closest(".gnode");
+  // Arrow keys move along the nodes (one tab stop for the whole graph).
+  if (g && /^Arrow/.test(e.key)) {
+    e.preventDefault();
+    const all = $$("#m-graph .gnode"), i = all.indexOf(g), next = all[(i + (e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : all.length - 1)) % all.length];
+    g.setAttribute("tabindex", "-1"); next.setAttribute("tabindex", "0"); next.focus();
+    return;
+  }
   if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); selectNode(g.dataset.id); requestAnimationFrame(() => { const again = [...$$("#m-graph .gnode")].find(x => x.dataset.id === g.dataset.id); if (again) again.focus(); }); }
 });
 function renderGraphDetail() {
@@ -2028,7 +2049,7 @@ function renderGraphDetail() {
 new ResizeObserver(() => { if (mindShown() && mind.model) { mind.graphSig = ""; renderGraph(); } }).observe($("#m-graph-wrap"));
 
 // ----- Knowledge and lore: the same nodes as grouped cards -----
-const LORE_ORDER = ["lead", "journal", "quest", "npc", "book", "painting", "sign", "lesson", "fact", "reading"];
+const LORE_ORDER = ["lead", "journal", "quest", "npc", "book", "painting", "sign", "item", "lesson", "fact", "reading"];
 const loreOpen = new Set(["lead", "journal"]);
 function renderLore() {
   const model = mind.model;
@@ -2069,7 +2090,9 @@ function renderLore() {
   });
   fill($("#m-lore"), sections, q ? "Nothing matches." : "She has not read anything yet.");
 }
-mind.graphable = v => !!mind.model && mind.model.nodes.has(v.id);
+// Only a node the graph draws (its kind on, within the cap, or hidden by
+// its chip, which the Graph button switches on).
+mind.graphable = v => !!mind.layout && (mind.layout.at.has(v.id) || (mind.hidden.has(v.kind) && v.links.size > 0));
 $("#m-lore-search").oninput = renderLore;
 
 // ----- polling and redraws -----
@@ -2085,6 +2108,9 @@ async function pollMind(now = false) {
     ]);
     if (k) mind.knowledge = k;
     if (f) mind.feedback = f;
+    // Never answered yet: say so rather than leave "Loading…".
+    if (!mind.knowledge) fill($("#m-lore"), [], "Her knowledge is unavailable; trying again shortly.");
+    if (!mind.feedback) fill($("#m-feedback"), [], "Her feedback is unavailable; trying again shortly.");
     renderMindKnowledge();
     renderMindFeedback();
     renderMindModels();
@@ -2092,7 +2118,7 @@ async function pollMind(now = false) {
 }
 function renderMindKnowledge() {
   mind.model = knowledgeModel();
-  const sig = JSON.stringify([...mind.model.nodes.values()].map(v => [v.id, v.texts.length, v.at, v.status, v.links.size]));
+  const sig = JSON.stringify([...mind.model.nodes.values()].map(v => [v.id, v.label, v.texts.length, v.at, v.status, v.links.size]));
   if (sig === mind.loreSig) return;
   mind.loreSig = sig;
   mind.graphSig = "";
@@ -2286,7 +2312,9 @@ function renderSera(s) {
     }
     return row;
   };
-  const current = (s.guidance || []).filter(g => g.status === "active"), ended = (s.guidance || []).filter(g => g.status !== "active");
+  // In force: active, or still removable (a used one-shot override holds
+  // its farm spot until it expires).
+  const current = (s.guidance || []).filter(inForce), ended = (s.guidance || []).filter(g => !inForce(g));
   $("#sera-guidance").replaceChildren(...(current.length ? current.map(guidanceRow) : [node("span", "muted", ended.length ? "No active guidance." : "No guidance yet.")]));
   $("#sera-guidance-old").replaceChildren(...ended.map(guidanceRow));
   $("#sera-guidance-ended").hidden = !ended.length;

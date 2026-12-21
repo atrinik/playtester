@@ -40880,7 +40880,9 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         for element in ('id="sera-guidance-summary"', 'id="sera-guidance"', 'id="sera-guidance-old"'):
             self.assertIn(element, strip)
         sera = script[script.index("// ---------- Sera"):script.index("// ---------- polling")]
-        self.assertIn('(s.guidance || []).filter(g => g.status === "active")', sera)
+        # In force: active, or a used one-shot override still removable.
+        self.assertIn('const inForce = g => g.status === "active" || !!g.removable;', script)
+        self.assertIn("(s.guidance || []).filter(inForce)", sera)
         self.assertIn('$("#sera-guidance-old").replaceChildren(...ended.map(guidanceRow));', sera)
         # Remove still works on active and ended items alike.
         self.assertIn('seraPost("/api/sera/guidance", { action: "remove", id: g.id }, "Removed")', sera)
@@ -40980,8 +40982,9 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
         # the last panel the dock has no button of.
         self.assertIn("if (TAB_NAMES.includes(saved.tab)) selectTab(saved.tab);", layout)
         self.assertIn('const tab = which === "more" ? moreTab : which;', layout)
-        # Widening reopens the remembered drawers and refreshes their panel.
-        self.assertIn("if (document.body.classList.contains(\"right-open\")) panelShown(activeTab());", layout)
+        # Widening reopens the remembered drawers and refreshes their panel
+        # (in the Live view; the Mind view leaves hidden panels alone).
+        self.assertIn("if (!mindShown() && document.body.classList.contains(\"right-open\")) panelShown(activeTab());", layout)
         # The drawers and the toast both see the measured dock height.
         self.assertIn('document.documentElement.style.setProperty("--dock-h"', layout)
         # Stop stays one tap away above the map; nothing starts open before

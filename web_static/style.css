@@ -425,7 +425,7 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
 .chips .chip[aria-pressed="true"] { color: var(--text); border-color: currentColor; }
 .chip.kind-place { --k: var(--gold); } .chip.kind-npc { --k: var(--green); } .chip.kind-book, .chip.kind-sign { --k: var(--blue); }
 .chip.kind-painting { --k: var(--violet); } .chip.kind-journal { --k: #d8d0b8; } .chip.kind-lead { --k: #e3c55b; }
-.chip.kind-quest { --k: #5bc8b8; } .chip.kind-lesson { --k: var(--red); } .chip.kind-fact, .chip.kind-reading { --k: var(--muted); }
+.chip.kind-quest { --k: #5bc8b8; } .chip.kind-item { --k: #c9a27a; } .chip.kind-lesson { --k: var(--red); } .chip.kind-fact, .chip.kind-reading { --k: var(--muted); }
 .chips .chip[aria-pressed="true"], .m-links .chip { box-shadow: inset 3px 0 var(--k, var(--muted)); }
 .m-graph-wrap { position: relative; height: 400px; background: #0b0e10; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 #m-graph { display: block; width: 100%; height: 100%; touch-action: manipulation; }
@@ -438,7 +438,7 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
 .gnode.kind-place circle { fill: var(--gold); } .gnode.kind-npc circle { fill: var(--green); }
 .gnode.kind-book circle, .gnode.kind-sign circle { fill: var(--blue); } .gnode.kind-painting circle { fill: var(--violet); }
 .gnode.kind-journal circle { fill: #d8d0b8; } .gnode.kind-lead circle { fill: #e3c55b; } .gnode.kind-quest circle { fill: #5bc8b8; }
-.gnode.kind-lesson circle { fill: var(--red); } .gnode.kind-fact circle, .gnode.kind-reading circle { fill: #6d7774; }
+.gnode.kind-lesson circle { fill: var(--red); } .gnode.kind-item circle { fill: #c9a27a; } .gnode.kind-fact circle, .gnode.kind-reading circle { fill: #6d7774; }
 .gnode.hub circle { stroke: var(--text); stroke-width: 1.5; }
 .gnode.here circle { stroke: var(--gold); stroke-width: 3; }
 .gnode.selected circle { stroke: var(--text); stroke-width: 3; }

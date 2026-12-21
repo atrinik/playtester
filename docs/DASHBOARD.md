@@ -36,13 +36,16 @@ two on tablets and one on phones. The cards, in reading order:
    words. Repetitive steps (a creature in the way, a door step, kiting)
    are folded behind "Show routine".
 3. **Knowledge graph**: places are hubs. The NPCs, books, paintings,
-   signs and journal entries she read there hang off each place; leads
-   hang off the text they came from; facts hang off their place. Monsters
-   with a combat lesson hang off a "Combat" hub. Tap a node to see its
-   text and its links. Kind chips hide or show each kind.
+   signs and items she read there hang off each place; leads hang off the
+   text they came from; facts and readings hang off the place of the
+   reading they came from. Journal entries, quests and monsters with a
+   combat lesson hang off their own hubs. Tap a node to see its text and
+   its links; arrow keys move between nodes. Kind chips hide or show each
+   kind (facts and readings start hidden).
 4. **Knowledge and lore**: the same knowledge as cards grouped by kind
-   (leads, journal, NPC dialogue, books, paintings, signs, facts and
-   readings), with one search box over all of them.
+   (leads, journal, quests, NPC dialogue, books, paintings, signs, items,
+   combat lessons, facts and readings), with one search box over all of
+   them.
 5. **Combat**: her danger outlook, the hostiles she rates, her combat
    lessons (tactic, reason and how long it lasts) and her recent deaths.
 6. **Model calls**: one row for each model user (interpreter, choices,
@@ -50,7 +53,8 @@ two on tablets and one on phones. The cards, in reading order:
    counts and its last error.
 7. **Feedback**: what she queued or filed, with its status and issue link.
 8. **Guidance**: the owner's hints, goals, told facts and overrides
-   (read-only here; remove them in the Sera tab).
+   (read-only here; remove them in the Sera tab). Guidance in force (active,
+   or a used one-shot override until it expires) comes first.
 
 ## Data and polling
 
@@ -68,8 +72,10 @@ route.
 Everything the page shows from her memory is built as DOM nodes with
 `textContent`, never as HTML. The graph is SVG made with
 `createElementNS`. Its layout is a fixed number of steps of a small
-force simulation, run once for each change in the data. Each node keeps
-its position across refreshes.
+force simulation, run when the nodes shown or the graph's size change.
+Each node keeps its position across refreshes: when most nodes are
+already placed, a short run settles the new ones while the rest barely
+move. Selecting a node only redraws.
 
 ## Constraints kept
 
