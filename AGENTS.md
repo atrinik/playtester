@@ -100,6 +100,17 @@
   assist, feedback screening or credentials. Choices never read
   hypotheses. The endpoint client (`local_model.py`) is shared with the
   interpreter and imports nothing of the game.
+- Combat lessons (COMBAT.md, "Graded danger"; owner decision,
+  2026-12-21, "Tactics auto, lines suggest") run only with the
+  interpreter, on their own thread (`danger.LessonReader`), never the
+  tick loop. They may set only per-kind tactics from `danger.TACTICS`
+  for kinds in her own fight notes, validated and expiring; that is the
+  one model answer that reaches a fight, and never past her limits: a
+  tactic never lifts the recall floor, the outlook, the three-cast
+  minimum, an out-of-league split or any safety line (`engage` only lets
+  a pack of up to four be fought on three casts). Flee and heal line
+  changes stay suggestions for an owner override. Only authored names go into
+  a note or her learned kinds, never a player's.
 - World knowledge (docs/LEARNING_AND_FEEDBACK.md 4.17, `knowledge.py`,
   `leads.py`, `curiosity.py`; owner decisions, 2026-12-20) is private:
   the feedback filer and its producers never read the `knowledge` or

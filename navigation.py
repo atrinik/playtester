@@ -14598,7 +14598,9 @@ class FarmCircuitTask(BotTask):
             maps=[leg for leg, _ in self.legs], map_damage=on_map,
             # One area: the leg's the failure counts for. A circuit across
             # two areas does not hazard both for a failure in one.
-            areas=map_areas(self.graph, (path,)))
+            areas=map_areas(self.graph, (path,)),
+            trigger=(match.group(1) if (match := re.search(
+                r"\btrigger=(\w+)", str(failure.get("detail", "")))) else ""))
         setter = getattr(client, "set_farm_adaptation", None)
         if setter is not None:
             setter(key, record)
@@ -14646,8 +14648,9 @@ class FarmCircuitTask(BotTask):
                 recorder("farm-kit-hazard",
                          f"{(self.spot or {}).get('name', key)}: "
                          f"{self_improvement.KIT_HAZARD_FAILURES} pack, "
-                         "out-damaged or approach-death failures in this "
-                         "area with this kit")
+                         "out-damaged or approach-death failures, or "
+                         f"{self_improvement.REPULSE_FAILURES} real-danger "
+                         "recalls, in this area with this kit")
             return True
         return False
 

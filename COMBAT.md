@@ -2730,6 +2730,127 @@ flee line, so with only weak creatures hurting her, no fast damage and
 health above the floor she fights the blocker even when the owner asked
 for more caution (the floor and the fast-damage gate still hold).
 
+## Graded danger (owner decisions, 2026-12-21)
+
+Live (v1.187.0, 2026-12-21) she recalled 8 to 19 times a day with no
+death since 2026-12-08. Twice in four minutes on the Underground City's
+second level she recalled at 78% and 68% health with 125 to 219 SP: one
+spell burst of about 190 damage, counted over 8 s and projected over 12 s
+as a rate, read as fast damage. Three minutes later she walked back to
+the same maps. She also split packs she could have cleared with
+Firestorm (`farm-pack-split` `caster`, `pack-of-5`, `pack-of-6`) with
+most of her SP and a charged crystal unused.
+
+What the server does (atrinik/classic, read in the code):
+
+- **Monster spells come in bursts.** A monster casts on its move with a
+  chance set by its Dex, then waits its casting delay (`op->magic` plus
+  the spell's `last_grace` move turns), and each cast spends its own mana
+  (`types/monster.c`, `monster_cast_spell`). Damage from a caster is a
+  series of separate bursts, not a steady rate.
+- **The recall force** (`cast_wor`, `server/spell_effect.c`) is a force
+  with speed `0.002 * (duration + level adjustment)` that starts at
+  `speed_left -1`; nothing in `types/word_of_recall.c` cancels it on
+  damage or movement.
+- **The mana crystal** (`types/power_crystal.c`) gives `min(missing,
+  stored)` when applied below full mana.
+
+The rules (`danger.py`, `tasks.FarmTask`):
+
+- **Her outlook** (`danger_outlook`; owner decision "Survive the next
+  burst"). The worst burst is the most damage within `BURST_SECONDS`
+  (1.5 s) of the last `BURST_MEMORY_SECONDS` (30 s). The steady rate is
+  the hits of `RECALL_DAMAGE_WINDOW_SECONDS` (8 s) less that burst. Blows
+  of the creatures in view (by plain name) are steady damage rather than
+  summed into the burst, but each one's single biggest blow is still a
+  burst, so a heavy hitter in view is never spread thin. Her
+  heal credit is the healing casts her timer allows and her SP pays for
+  within `RECALL_DAMAGE_HORIZON_SECONDS` (12 s), at her measured heal (the
+  median of her heal lines of the last 10 minutes, else the analyzer's),
+  plus at most two potions or scrolls (`heal_estimate`); no spell credit
+  where magic is blocked. The outlook holds when her health less one more
+  burst, less the steady rate over the horizon, plus the credit stays
+  above `RECALL_HARD_FLOOR` (35%), and the burst itself, with the steady
+  rate until her first heal lands, leaves her at least `BURST_MARGIN`
+  (10%) of her health: no heal follows a burst that kills her.
+- **Recall only for real danger.** At or below the floor under hostile
+  contact she recalls, as before. Above it, at or below her flee line, or
+  the heal line with healing outpaced, she recalls only when the outlook
+  fails (`trigger=damage`). Otherwise `emergency-recall-held` records the
+  outlook (at most every 10 s) and the retreat, heals and potions run on:
+  she steps back, heals and rejoins. Weak creatures, and a strong one
+  that does not hurt her fast, no longer call a recall alone; the
+  `threat` and `margin` triggers are gone.
+- **Heal before the next burst** (`heal_first`). When the next burst
+  would leave her at or below the floor before any heal, a fielded cone
+  caster under hostile contact raises her heal line for that tick
+  (`SafetyPolicy.enforce` `heal_to`) to where it would not, plus 5%, at
+  most 98%, or to 90% when a `heal_first` lesson applies; the heal takes
+  the tick, so the cast waits (`cone_fighting` returns False). Only with
+  a timed heal she can use now (a healing spell she can afford, a rod
+  or a wand): waiting for SP keeps her usual lines, so she never stands
+  idle mid-fight for a heal she cannot pay, and her potions and scrolls
+  stay for the flee line.
+- **Clear packs she wins** (`cone_pack_hopeless`). A pack of up to
+  `PACK_CAST_STRONG_MAX` (6), authored casters within her cone's reach
+  included, is fought with the cone instead of split when her outlook
+  holds with room for the next burst (its learned bursts counted, heals
+  paid only from the healing reserve) and her SP beyond that reserve plus
+  her crystal's charge (at most one full bar: a draw gives what she is
+  missing) pay a cast for every member (at least three). An `engage`
+  lesson lets a pack of up to `PACK_CAST_MAX_PACK` (4), casters or not,
+  be fought on three casts; a larger pack always needs one a member. A
+  `split` lesson splits the pack (`reason=lesson-split`). Out-of-league
+  kinds, futile casts and low SP still split it.
+- **Bursts she learned** (`learn_from_fight`, `GameState.combat_kinds`).
+  When a fight ends, each authored hitter name whose own burst reached
+  `KIND_BURST_SHARE` (20%) of her maximum health keeps its worst burst
+  for a day, and so does the map (`danger.map_key`) for the fight's worst
+  burst by one hitter (a pack's blows landing together, of one kind or
+  several, are not summed: one name's blows within 0.06 s, half a server
+  tick, are one tick's, kept as the biggest, for kinds and the map
+  alike; after a lag stall several ticks may collapse, but a learned
+  burst only adds to the live one, never lowers it): a spell's hit line
+  names the spell, not its caster (classic `send_attack_msg` prints the
+  hitter, the spell object). Lookups use the
+  plain names of the creatures near her, what hit her in the last 30 s
+  and her map (`danger_names`), so on that map, or near that creature,
+  the burst counts in her outlook before it lands and she meets it topped
+  up. Player names are never kept.
+- **Not the same trip again** (`self_improvement.repulse`). Each emergency
+  recall now keeps its trigger with the kit failure. Two `floor` or
+  `damage` recalls in one area within 24 hours with the same kit
+  (`REPULSE_FAILURES`), on the spot or on the way, make the area
+  hazardous for her kit (`farm-kit-hazard`): she leaves it until she is
+  stronger (the kit test of the hazard rule). Recalls stored before this
+  change have no trigger and count as before.
+- **Lessons between fights** (`danger.LessonReader`; owner decision
+  "Tactics auto, lines suggest"). With the interpreter configured, a
+  daemon thread (`sera-lessons`) sends her last 40 fight notes (place,
+  outcome, seconds, peak attackers, damage, and per authored kind its
+  hits, damage and worst burst; her mana) to the interpreter's endpoint
+  and model at most every 5 minutes, only after a new fight. The strict
+  JSON answer may name per-kind tactics, `split`, `engage` or
+  `heal_first`, for kinds in the notes (a creature or a spell name; a
+  spell's tactic applies while that spell hits her); each applies at once and expires
+  after 6 hours (`combat-lesson`). A flee or heal line change within
+  ±0.05 is only a suggestion (`combat-lesson-suggestion`, "owner to
+  confirm"), stored and shown in her decisions; it applies only as an
+  owner override from the Sera chat. No answer, an invalid one or a down
+  endpoint changes nothing; errors back off from 1 to 30 minutes. The
+  game only queues notes and reads a dictionary; records of a lesson are
+  made on the loop at the next fight's end.
+
+Accepted limits: the heal credit assumes she heals rather than casts
+during the horizon (the outlook decides whether she recalls, not what
+she does next); a recall waiting on her action timer casts no healing
+spell (`recall_waiting`), so a recall the outlook calls has only potions
+until it lands; the burst slice groups hits by time, so two casters
+bursting in the same 1.5 s read as one larger burst; the caster rule now
+lets a pack with an authored caster be fought, though the cone's target
+choice still ranks by hits, not by the caster; with no heal spell and no
+potions the outlook is the raw damage, as before.
+
 ## Operator assist: a held, idle square (owner decision, 2026-11-16)
 
 Sera needed 2,865 copper for the temple's remove-depletion prayer and had

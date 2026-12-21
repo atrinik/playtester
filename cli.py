@@ -891,6 +891,28 @@ def start_leads(client: Any, args: argparse.Namespace) -> None:
     logging.getLogger(__name__).info("leads on: %r", client.leads)
 
 
+def start_lessons(client: Any, args: argparse.Namespace) -> None:
+    """Start her lessons between fights (danger.LessonReader) with the
+    interpreter's endpoint, model and key; off without the interpreter. A
+    bad key file leaves them off with an error, and the game goes on."""
+    from . import danger, interpreter, local_model
+
+    url = str(getattr(args, "interpreter_url", "") or "")
+    if not url.strip() or not getattr(getattr(client, "interpreter", None), "active", False):
+        return
+    try:
+        client.combat_lessons = danger.build(
+            url, model=str(getattr(args, "interpreter_model", "") or interpreter.DEFAULT_MODEL),
+            key_file=getattr(args, "interpreter_key_file", None),
+            store=client._memory_store,
+            character=lambda: getattr(client, "_memory_character", "") or "")
+    except (local_model.ConfigError, ValueError) as error:
+        logging.getLogger(__name__).error("combat lessons off: %s", error)
+        return
+    client.combat_lessons.start()
+    logging.getLogger(__name__).info("combat lessons on: %r", client.combat_lessons)
+
+
 def choices_endpoint(args: argparse.Namespace) -> tuple[str, Path | None]:
     """The choices endpoint and key file: its own, else with
     --choices-enabled the interpreter's; ("", None) when off."""
@@ -1132,6 +1154,7 @@ async def main_async(args: argparse.Namespace) -> None:
                     "operator assist unavailable: %s", error)
         start_interpreter(client, args)
         start_leads(client, args)
+        start_lessons(client, args)
         start_choices(client, args, engine)
         start_embeddings(client, args, asyncio.get_running_loop())
         from .controls import controls_socket_path
@@ -1196,6 +1219,8 @@ async def main_async(args: argparse.Namespace) -> None:
             client.interpreter.stop()
         if hasattr(getattr(client, "leads", None), "stop"):
             client.leads.stop()
+        if hasattr(getattr(client, "combat_lessons", None), "stop"):
+            client.combat_lessons.stop()
         if hasattr(getattr(client, "choices", None), "stop"):
             client.choices.stop()
         if hasattr(getattr(client, "embeddings", None), "stop"):

@@ -36,6 +36,7 @@ from .navigation import (BuySpellTask, FarmCircuitTask, FoodProfile,
 from . import requirements as req
 from . import feedback as feedback_queue
 from . import unlocks
+from . import danger
 from .catalog_quest_tasks import (ApplyAtTask, ApplyGroundTask, ArrivedTask,
                                   CatalogQuestTask, DialogAtTask,
                                   AcquireContainerItemTask,
@@ -12232,6 +12233,11 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.inventory = [rod]
         client.state.items[rod.tag] = rod
         task = FarmTask(zone="/test")
+        # A burst that would leave her almost nothing: real danger.
+        maxhp = int(client.state.stats.get("maxhp", 100) or 100)
+        client.state.messages = [(time.time() - 0.5, 2, "ff0000",
+                                  f"fireball hit you for {int(maxhp * 0.6)} "
+                                  f"(-{int(maxhp * 0.6)}) fire damage.")]
         self.assertFalse(asyncio.run(task.emergency_recall(
             client, ratio=0.65, nearby_count=1, hostile_contact=True)))
         self.assertTrue(asyncio.run(task.emergency_recall(
@@ -27987,10 +27993,106 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
             client, ratio=0.80, nearby_count=2, hostile_contact=True,
             weak_count=2)))
         self.assertEqual(client.applied, [])
-        # Not clearly weaker than her, the same two still call it.
+        # Not clearly weaker than her, the same two no longer call it alone
+        # (graded danger, 2026-12-21): only real danger does.
         client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4, weak=False)
+        self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        self.assertEqual(client.applied, [])
+
+    def burst_on_the_road(self, *, sp: int):
+        """The 2026-12-21 recall, scaled to her 244 health: at 68%, lines
+        raised by lessons, two creatures not weaker than her, one spell
+        burst of 100 (two lines in a second) just now, a minor healing
+        spell (4 SP, 20 a cast by her lines) and ``sp``."""
+        client, circuit, farm, wand = self.blocked_by_weak(0.68, hits=(), level=4,
+                                                            weak=False)
+        spell = Item(31, item_type=c.TYPE_SPELL, name="minor healing",
+                     extra={"cost": 4})
+        client.state.place_item(spell, client.state.player_tag)
+        client.state.stats["sp"] = sp
+        client.state.add_message(2, "ffffff", "The spell heals you for 20 hp!")
+        for _ in range(2):
+            client.state.add_message(2, "ff0000", "fire hit you for 50 (-50) fire damage.")
+        self.assertLess(0.68, farm.safety.flee_below)
+        return client, circuit, farm, wand
+
+    def test_a_burst_her_heals_outlast_holds_the_recall(self):
+        client, circuit, farm, _ = self.burst_on_the_road(sp=200)
+        view = farm.danger_outlook(client, 0.68)
+        self.assertEqual((view.burst, view.credit), (100, 160))
+        self.assertTrue(view.survives)
+        self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        self.assertEqual(client.applied, [])
+        held = [entry["detail"] for entry in client.decision_history
+                if entry["action"] == "emergency-recall-held"]
+        self.assertTrue(held)
+        self.assertIn("burst=100", held[-1])
+
+    def test_the_same_burst_without_heals_recalls_for_damage(self):
+        client, circuit, farm, _ = self.burst_on_the_road(sp=0)
+        self.assertFalse(farm.danger_outlook(client, 0.68).survives)
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
         self.assertEqual(client.applied, [77])
+        self.assertEqual(farm._emergency_recall_trigger, "damage")
+
+    def test_learned_bursts_and_lessons_match_creatures_by_plain_name(self):
+        """Kinds and lessons are looked up by a creature's plain name, what
+        hits her and her map, never the alias string."""
+        client, circuit, farm, _ = self.blocked_by_weak(0.90, hits=(), weak=False)
+        threats = farm.transit_threats(client)
+        self.assertIn("brown cave pudding", farm.danger_names(client, threats))
+
+        class Lessons:
+            active = True
+
+            @staticmethod
+            def tactic(name):
+                return "split" if name == "brown cave pudding" else ""
+
+        client.combat_lessons = Lessons()
+        self.assertEqual(farm.pack_tactics(client, threats), {"split"})
+        # A learned spell burst on her map counts before it lands: she tops
+        # up to room for it (heal_first), above her heal line.
+        maxhp = int(client.state.stats["maxhp"])
+        client.state.combat_kinds = {danger.map_key(client.state.map.path): {
+            "burst": int(0.6 * maxhp), "at": time.time()}}
+        policy = type(farm.safety)
+        spell = Item(31, item_type=c.TYPE_SPELL, name="minor healing", extra={"cost": 4})
+        with patch.object(policy, "_usable_heal", lambda _self, _client: spell):
+            target = farm.heal_first(client, threats)  # a spell she can pay
+        self.assertAlmostEqual(target, min(0.98, 0.35 + 0.6 + farm.HEAL_FIRST_MARGIN),
+                               places=2)
+        self.assertGreater(target, farm.safety.heal_below)
+        # With no heal she can use now she fights on: no raised line, and a
+        # raised line never makes her wait for SP mid-fight.
+        rod = Item(33, item_type=c.TYPE_ROD, name="rod of healing")
+        with patch.object(policy, "_usable_heal", lambda _self, _client: rod):
+            self.assertAlmostEqual(farm.heal_first(client, threats), target)
+        for held in (Item(32, item_type=c.TYPE_POTION, name="potion of healing"),
+                     Item(34, item_type=c.TYPE_SCROLL, name="scroll of healing")):
+            with patch.object(policy, "_usable_heal", lambda _self, _client: held):
+                self.assertEqual(farm.heal_first(client, threats), 0.0)  # for the flee line
+        with patch.object(policy, "_usable_heal", lambda _self, _client: None), \
+                patch.object(policy, "_known_heal", lambda _self, _client: object()):
+            self.assertEqual(farm.heal_first(client, threats), 0.0)
+            farm.safety.heal_below, farm.safety.flee_below = 0.5, 0.3
+            self.assertTrue(asyncio.run(farm.safety.enforce(client, heal_to=0.98)))
+
+    def test_a_map_keeps_one_hitters_burst_never_a_pack_summed(self):
+        client, circuit, farm, _ = self.blocked_by_weak(0.90, hits=(), weak=False)
+        now = time.time()
+        client.state.messages[:] = [
+            (now - 2.0, 2, "", "fire hit you for 95 (-95) fire damage."),
+            (now - 1.8, 2, "", "fire hit you for 95 (-95) fire damage."),
+            (now - 1.8, 2, "", "brown cave pudding hit you for 60 (-60) acid damage."),
+            (now - 1.8, 2, "", "brown cave pudding hit you for 60 (-60) acid damage.")]
+        client.state.combat_kinds = {}
+        from . import tasks as tasks_module
+        tasks_module.learn_from_fight(client, {"character": client.state.player_name,
+                                               "started": now - 5.0, "ended": now,
+                                               "map": client.state.map.path})
+        key = danger.map_key(client.state.map.path)
+        self.assertEqual(client.state.combat_kinds[key]["burst"], 190)
 
     def test_weak_blockers_still_call_a_recall_at_the_hard_floor(self):
         client, circuit, farm, _ = self.blocked_by_weak(0.30)
@@ -28107,21 +28209,14 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.remove_item(wand.tag)
         self.assertEqual(self.transit_tick(client, circuit, farm), ["retreat"])
 
-    def test_fast_damage_while_the_force_builds_records_a_damage_recall(self):
-        client, circuit, farm, wand = self.blocked_by_weak(0.77, level=2, weak=False)
-        self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(farm._emergency_recall_trigger, "margin")
-        wand.flags |= c.ITEM_APPLIED
-        self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        for _ in range(3):
-            client.state.add_message(
-                2, "ff0000", "brown cave pudding hit you for 40 (-40) acid damage.")
-        client.state.add_message(
-            0, "ffffff", "You feel a force starting to build up inside you.")
+    def test_little_damage_at_a_raised_line_is_held_not_a_margin_recall(self):
+        """Graded danger (2026-12-21): lines raised by lessons no longer
+        call a recall without real danger; the margin trigger is gone."""
+        client, circuit, farm, _ = self.blocked_by_weak(0.77, level=2, weak=False)
+        self.assertGreater(farm.safety.flee_below, 0.77)
         self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        detail = next(entry["detail"] for entry in client.decision_history
-                      if entry["action"] == "emergency-recall")
-        self.assertIn("trigger=damage", detail)
+        self.assertEqual(client.applied, [])
+        self.assertIn("emergency-recall-held", self.recall_actions(client))
 
     def test_three_weak_blockers_doing_little_damage_call_no_recall(self):
         """The walk's pack rule (three outclassed count again) does not
@@ -28153,9 +28248,10 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertGreater(0.80, farm.safety.flee_below)
         self.assertLessEqual(0.80, farm.safety.heal_below)
         self.assertFalse(farm.fast_damage(client, 0.80)[0])
-        self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-        self.assertEqual(client.applied, [77])
-        self.assertEqual(farm._emergency_recall_trigger, "threat")
+        # Graded danger (2026-12-21): outpaced but far from the floor, she
+        # steps back and heals; no recall.
+        self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        self.assertEqual(client.applied, [])
 
     def test_an_unknown_level_beside_a_weak_blocker_is_not_held(self):
         client, circuit, farm, _ = self.blocked_by_weak(0.80, level=4)
@@ -28170,6 +28266,12 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         threats = farm.transit_threats(client)
         self.assertEqual((len(threats), farm.weak_threat_count(client, threats)),
                          (2, 1))
+        # Not held for weakness, but no real danger either (graded danger).
+        self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
+        self.assertEqual(client.applied, [])
+        # Once it hurts her that fast, the unknown one no longer holds it.
+        for _ in range(3):
+            client.state.add_message(2, "ff0000", "shadow hit you for 40 (-40) cold damage.")
         self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
         self.assertEqual(client.applied, [77])
 
@@ -28201,37 +28303,13 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual((farm.safety.flee_below, farm.safety.heal_below),
                          si.margins(1, *farm.margin_base))
 
-    def test_a_recall_called_by_raised_margins_alone_teaches_nothing(self):
-        from . import self_improvement as si
-
-        def recall(ratio):
-            client, circuit, farm, wand = self.blocked_by_weak(
-                ratio, level=2, weak=False)
-            self.assertGreater(farm.safety.flee_below, farm.margin_base[0])
-            self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-            wand.flags |= c.ITEM_APPLIED
-            self.assertTrue(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-            client.state.add_message(
-                0, "ffffff", "You feel a force starting to build up inside you.")
+    def test_no_damage_below_the_base_line_is_held_too(self):
+        """Below the spot's base line, too, a threat that does not hurt her
+        fast is no recall (it was the "threat" trigger)."""
+        for ratio in (0.77, 0.70):
+            client, circuit, farm, _ = self.blocked_by_weak(ratio, level=2, weak=False)
             self.assertFalse(asyncio.run(circuit._transit_emergency_recall(client, farm)))
-            circuit._observe_farm_death(client)
-            key = circuit._spot_key()
-            return client, si.effective_level(client.state.farm_adaptations[key])
-
-        # Between the spot's base flee line (75%) and its raised one: no
-        # real damage, nothing below the base lines.
-        client, level = recall(0.77)
-        detail = next(entry["detail"] for entry in client.decision_history
-                      if entry["action"] == "emergency-recall")
-        self.assertIn("trigger=margin", detail)
-        self.assertEqual(level, 2)
-        self.assertIn("farm-failure-review-skipped", self.recall_actions(client))
-        # Below the base line it is a lesson, as before.
-        client, level = recall(0.70)
-        self.assertIn("trigger=threat", next(
-            entry["detail"] for entry in client.decision_history
-            if entry["action"] == "emergency-recall"))
-        self.assertEqual(level, 3)
+            self.assertEqual(client.applied, [])
 
     def test_transit_threats_count_only_active_ones(self):
         client, trees, _ = self.recall_client()
@@ -28885,7 +28963,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(client.state.route_hazards, {})
 
     def test_player_chat_never_teaches_a_route_hazard(self):
-        from . import self_improvement
+        from . import danger, self_improvement
 
         # Anyone can type a hit line or a death notice; only the server's own
         # lines count, so chat cannot mark a map hazardous.
@@ -58623,10 +58701,12 @@ class FirestormPackTacticsTests(unittest.TestCase):
         for name, kobolds, sp, casters, reason in (
                 ("one cast of SP and no crystal", ((9, 8), (10, 9)), 25, (),
                  "low-sp"),
-                ("an authored caster", ((9, 8), (10, 9)), 86, ("kobold",),
+                # SP for too few casts to win it (graded danger: a pack she
+                # wins is fought, a_pack_she_wins_is_cleared below).
+                ("an authored caster", ((9, 8), (10, 9)), 40, ("kobold",),
                  "caster"),
                 ("five of them", ((9, 8), (10, 9), (10, 7), (7, 10), (6, 8)),
-                 86, (), "pack-of-5")):
+                 40, (), "pack-of-5")):
             with self.subTest(name):
                 client, task = self.farm(*kobolds, sp=sp)
                 task.map_node.caster_identities.update(casters)
@@ -58647,6 +58727,35 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.tick(client, task)
         self.assertIn("mana-crystal-draw", self.actions(client))
         self.assertNotIn("farm-pack-split", self.actions(client))
+
+    def test_a_pack_she_wins_is_cleared_with_the_cone(self):
+        """Graded danger (2026-12-21): with SP for a cast a member and her
+        outlook holding, five, or two with an authored caster in reach,
+        are fought with the cone, not split; a "split" lesson splits."""
+        for name, kobolds, casters in (
+                ("an authored caster", ((9, 8), (10, 9)), ("kobold",)),
+                ("five of them", ((9, 8), (10, 9), (10, 7), (7, 10), (6, 8)), ())):
+            with self.subTest(name):
+                client, task = self.farm(*kobolds, sp=86)
+                task.map_node.caster_identities.update(casters)
+                self.tick(client, task)
+                self.assertNotIn("farm-pack-split", self.actions(client))
+                self.assertEqual(self.casts(client)[0][1], self.FIRESTORM)
+
+        class Lessons:
+            active = True
+
+            @staticmethod
+            def tactic(name):
+                return "split" if name == "kobold" else ""
+
+        client, task = self.farm((9, 8), (10, 9), sp=86)
+        client.combat_lessons = Lessons()
+        self.tick(client, task)
+        self.assertEqual(self.casts(client), [])
+        self.assertTrue(any(detail.endswith(" reason=lesson-split")
+                            for action, detail in client.recorded
+                            if action == "farm-pack-split"))
 
     def test_a_farm_without_the_fielded_build_still_splits_packs(self):
         client, task = self.farm((9, 8), (10, 9), fielded=False)
@@ -58811,7 +58920,8 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.assertEqual(fired(315, (14, 8)), [self.HEAL])
         # So she does by a pack she will only split (here with a caster),
         # since no cast follows.
-        client, task = self.farm((9, 8), (10, 9), hp=315)
+        # (SP for too few casts to win it: graded danger fights one she wins.)
+        client, task = self.farm((9, 8), (10, 9), hp=315, sp=40)
         task.safety.heal_below, task.safety.flee_below = 0.95, 0.80
         task.map_node.caster_identities.add("kobold")
         self.tick(client, task)
@@ -59039,14 +59149,19 @@ class FirestormPackTacticsTests(unittest.TestCase):
         # and as a bare count; so does a farm without the fielded build.
         task.map_node.caster_identities.add("kobold")
         task._seam_cache = None
+        # (SP for too few casts to win it: graded danger fights one she wins.)
+        sp = client.state.stats["sp"]
+        client.state.stats["sp"] = 40
         self.assertEqual(task.pack_flee_line(client, pack), 0.94)
+        client.state.stats["sp"] = sp
         task.map_node.caster_identities.clear()
         task._seam_cache = None
         self.assertEqual(task.pack_flee_line(client, 3), 0.94)
         task.fielded_caster = False
         self.assertEqual(task.pack_flee_line(client, pack), 0.94)
-        # In the tick: 88% by three casters is below their 0.94 line.
-        client, task = self.farm((9, 8), (10, 9), (10, 7), hp=325)
+        # In the tick: 88% by three casters she cannot out-cast is below
+        # their 0.94 line.
+        client, task = self.farm((9, 8), (10, 9), (10, 7), hp=325, sp=40)
         task.safety.heal_below, task.safety.flee_below = 0.95, 0.80
         task.map_node.caster_identities.add("kobold")
         self.tick(client, task)
@@ -59411,13 +59526,15 @@ class FirestormPackTacticsTests(unittest.TestCase):
         walk's cornered fight casts Firestorm at them (cone_stand) instead
         of the sword, and never turns combat on: below the cone pack line
         (80%), and with a pack too big to cast into (pack-of-5)."""
-        for name, kobolds, hp, split in (
-                ("below the pack line", self.CORNER, 296, None),
-                ("five of them", self.CORNER + ((10, 6), (6, 10)), 370,
+        # (Five with SP for fewer casts than kobolds: graded danger fights a
+        # pack she wins with the pack cast.)
+        for name, kobolds, hp, sp, split in (
+                ("below the pack line", self.CORNER, 296, 86, None),
+                ("five of them", self.CORNER + ((10, 6), (6, 10)), 370, 55,
                  "reason=pack-of-5")):
             with self.subTest(name):
                 client, task, walk = self.walk(
-                    *kobolds, transit=True, walls=self.CORNER_WALLS, hp=hp)
+                    *kobolds, transit=True, walls=self.CORNER_WALLS, hp=hp, sp=sp)
                 self.kobold_hits(client)
                 QuestTests._corner(walk, client)
                 self.assertTrue(self.defend(client, walk))
@@ -59579,7 +59696,7 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.assertEqual(task.cone_shot(client, 9, 8, 100, {100, 101}).covered,
                          (100, 101))
         client, task, walk = self.walk(*self.CORNER, transit=True,
-                                       walls=self.CORNER_WALLS)
+                                       walls=self.CORNER_WALLS, sp=40)
         walk.navigation.graph.nodes["/road"].caster_identities.add("kobold")
         self.kobold_hits(client)
         QuestTests._corner(walk, client)
@@ -60734,9 +60851,10 @@ class StormPullPlannerTests(unittest.TestCase):
 
     def test_a_caster_among_the_chasers_aborts_the_pull(self):
         # One known to be a caster from the start: she never waits for it
-        # or gathers it; the pack rules split it.
+        # or gathers it; the pack rules split it (with too little mana to
+        # win the pack outright: one she wins she clears with the cone).
         orcs = (StormWorld.orc(100, 23, 18), StormWorld.orc(101, 17, 22))
-        client, task, world = self.farm(*orcs)
+        client, task, world = self.farm(*orcs, sp=40, crystal=0)
         task.map_node.caster_identities.add("orc")
         self.run_world(client, task, world, 1.0)
         self.assertFalse([action for action, _ in client.recorded
@@ -62610,6 +62728,11 @@ from .test_embeddings import (ChatOffParityTests, ChatRecallTests,  # noqa: E402
 from .test_movement import (DoorStepTests, LivePulseTests,  # noqa: E402,F401
                             WalkAheadTests, WalkQueueClientTests,
                             WalkSimulationTests)
+
+# Graded danger (danger.py): the outlook, kinds, lessons and repulses.
+from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
+                          LessonReaderTests, LessonValidationTests, OutlookTests,
+                          RepulseTests)
 
 
 # Her knowledge of the world and the slow gear examine (test_knowledge.py).

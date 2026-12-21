@@ -70,6 +70,16 @@ KIT_HAZARD_CAUSES = frozenset({"pack", "out-damaged"})
 # circuit whose casters and orcs killed her at 19:13; counted, the two
 # failures were one short of the hazard.
 ROUTE_PACK_ATTACKERS = 3
+# An emergency recall called by real danger (its trigger, recorded since
+# 2026-12-21: the hard floor, or an outlook that failed, tasks.FarmTask.
+# danger_outlook) is a repulse, on the spot or on the way. This many in an
+# area within KIT_HAZARD_WINDOW_SECONDS, with her kit the same, make it
+# hazardous for that kit until she is stronger (owner request, 2026-12-21:
+# not the same trip again). Live, on 2026-12-21, she walked back into the
+# Underground City's second level three minutes after a recall, to the
+# same casters.
+REPULSE_TRIGGERS = frozenset({"floor", "damage"})
+REPULSE_FAILURES = 2
 # A map she died on while travelling to a farm spot stays a farm-selection
 # hazard this long (route_death_maps): every spot routed through it is
 # skipped, as long as navigation avoids a map where a route death took
@@ -356,7 +366,7 @@ def remedies(review: FailureReview) -> tuple[str, ...]:
 def learn(record: dict, review: FailureReview, *, now: float | None = None,
           kit: dict | None = None, maps: Iterable[str] = (),
           map_damage: int | None = None,
-          areas: Iterable[str] = ()) -> tuple[dict, bool]:
+          areas: Iterable[str] = (), trigger: str = "") -> tuple[dict, bool]:
     """Fold a review into a spot's adaptation record; return (record, pause).
 
     ``kit`` describes the combat profile she failed with (the analyzer's),
@@ -395,6 +405,9 @@ def learn(record: dict, review: FailureReview, *, now: float | None = None,
                "kit": dict(kit or {})}
     if map_damage is not None:
         failure["map_damage"] = int(map_damage)
+    if trigger:
+        # What called an emergency recall (repulse).
+        failure["trigger"] = str(trigger)[:16]
     areas = sorted(set(areas))
     if areas:
         # Each failure counts for its own area (kit_hazard), not for every
@@ -432,6 +445,13 @@ def hazard_failure(entry: dict, record: dict | None = None) -> bool:
         return True
     return (entry.get("kind") == "emergency-recall" and
             _peak_individuals(entry, record) >= ROUTE_PACK_ATTACKERS)
+
+
+def repulse(entry: dict) -> bool:
+    """Whether a kit failure is an emergency recall real danger called
+    (REPULSE_TRIGGERS)."""
+    return (entry.get("kind") == "emergency-recall" and
+            entry.get("trigger") in REPULSE_TRIGGERS)
 
 
 def _peak_individuals(entry: dict, record: dict | None) -> int:
@@ -540,7 +560,8 @@ def kit_hazard(adaptations: dict | None, key: str, maps: Iterable[str],
     """Whether the area of spot ``key`` on ``maps`` is hazardous for a kit.
 
     True after KIT_HAZARD_FAILURES qualifying failures (hazard_failure:
-    pack recalls on the way included)
+    pack recalls on the way included), or REPULSE_FAILURES real-danger
+    recalls (repulse)
     within the window, each with a kit ``same_kit`` judges the same as hers
     now, summed over the spot's own record and every record whose spot
     shares a map with ``maps`` or an area with ``areas``. The analyzer
@@ -555,7 +576,7 @@ def kit_hazard(adaptations: dict | None, key: str, maps: Iterable[str],
     now = time.time() if now is None else now
     maps = set(maps)
     areas = set(areas)
-    count = 0
+    count = repulses = 0
     for record_key, record in (adaptations or {}).items():
         if not isinstance(record, dict):
             continue
@@ -574,13 +595,15 @@ def kit_hazard(adaptations: dict | None, key: str, maps: Iterable[str],
                    else record_areas(record))
             return bool(own & areas)
 
-        count += sum(
-            1 for entry in record.get("kit_failures", ())
-            if isinstance(entry, dict) and counts(entry) and
-            hazard_failure(entry, record) and
-            now - float(entry.get("time", 0.0) or 0.0) <= KIT_HAZARD_WINDOW_SECONDS and
-            same_kit(entry.get("kit") or {}))
-    return count >= KIT_HAZARD_FAILURES
+        for entry in record.get("kit_failures", ()):
+            if not (isinstance(entry, dict) and counts(entry) and
+                    now - float(entry.get("time", 0.0) or 0.0) <=
+                    KIT_HAZARD_WINDOW_SECONDS and
+                    same_kit(entry.get("kit") or {})):
+                continue
+            count += hazard_failure(entry, record)
+            repulses += repulse(entry)
+    return count >= KIT_HAZARD_FAILURES or repulses >= REPULSE_FAILURES
 
 
 def improvement_goals(adaptations: dict) -> dict[str, Any]:

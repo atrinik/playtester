@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from . import builds
+from . import danger
 from . import constants as c
 from .access_codes import normalize_access_code
 from .farm_analyzer import DEFAULT_OBJECTIVE, OBJECTIVES
@@ -478,6 +479,8 @@ class AtrinikClient:
         # no-op) unless the owner configures an endpoint; ``_observe`` only
         # offers it readings, it never waits on it.
         self.interpreter = NullInterpreter()
+        # Her lessons between fights (danger.py), off until cli starts them.
+        self.combat_lessons: Any = danger.NullLessons()
         # Her model-made choices within safe bounds (choices.py, 4.15): off
         # (her rules' picks, no thread) unless the owner configures an
         # endpoint. Owner overrides reach it through ``choices.overrides``
@@ -830,6 +833,7 @@ class AtrinikClient:
             else:
                 self.state.farm_zone_quarantine = {}
             self.state.farm_xp_yield = load_xp_yield(record.get("farm_xp_yield", {}))
+            self.state.combat_kinds = danger.load_kinds(record.get("combat_kinds", {}))
             holds = record.get("farm_train_holds", {})
             now = time.time()
             self.state.farm_train_holds = {
@@ -969,6 +973,7 @@ class AtrinikClient:
             self.state.vendor_quotes = {}
             self.state.farm_zone_quarantine = {}
             self.state.farm_xp_yield = {}
+            self.state.combat_kinds = {}
             self.state.farm_train_holds = {}
             self.state.farm_quarantine_history = {}
             self.state.farm_zone_last_checked = {}
@@ -1671,6 +1676,17 @@ class AtrinikClient:
             return
         self._runtime_memory.setdefault(character, {})["farm_xp_yield"] = {
             key: dict(value) for key, value in self.state.farm_xp_yield.items()}
+        self._persist_character_memory()
+
+    def set_combat_kinds(self, kinds: dict) -> None:
+        """Persist the kinds she learned bursts from (danger.load_kinds
+        bounds them)."""
+        self.state.combat_kinds = danger.load_kinds(kinds)
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})["combat_kinds"] = {
+            key: dict(value) for key, value in self.state.combat_kinds.items()}
         self._persist_character_memory()
 
     def note_farm_train_hold(self, path: str, at: float) -> None:
