@@ -647,7 +647,8 @@ def stall_history(decisions: Iterable[dict], now: float,
 # Where her tasks keep their BackgroundPlans (navigation.py): a trip's
 # route plans, a circuit's rankings, a walk's recall-first and checkout
 # plans, and the temple-food planner's (autoplay's and a circuit's).
-PLAN_HOLDERS = ("_route_plans", "_plans", "_recall_first_plans", "_checkout_plans")
+PLAN_HOLDERS = ("_route_plans", "_plans", "_recall_first_plans", "_checkout_plans",
+                "_open_plans", "_key_plans")
 FOOD_PLANNERS = ("food_planner", "_food_planner")
 
 

@@ -743,12 +743,9 @@ starvations.
     (`weakref.finalize`): queued it never runs, running it stops at its
     next tier (`_check_cancelled` in `_route_points`).
   - Essential and critical trips (`critical`: an aborted expedition's
-    retreat) plan at `PRIORITY_HEAL`, and while the worker runs or queues
-    another job (`planner.busy`: a job counts from its submission until it
-    ends, a dropped one still queued never; a ranking can take 45 s) they
-    plan on the loop, as before; a trip not started plans there as itself
-    too (a live plan, `_plan_here`). An optional trip waits behind such a job, and
-    she stands still that long.
+    retreat) plan at `PRIORITY_URGENT`, before anything else queued and
+    inside a ranking under way (*Every search a tick asked for*, below). An optional trip waits behind such a job, and she stands
+    still that long.
 - **Plans made before a trip serve its start.** `NavigateTask.prepare`
   plans a trip that has not started, off the loop, as the trip itself (a
   live plan, with its care and learned-cost decisions, not a ranking's
@@ -791,8 +788,7 @@ starvations.
   ranking's does; a search that has itself run
   `ROUTE_DEATH_SEARCH_MAX_PENDING_SECONDS` (300 s) is given up, and a
   failed one is logged and searched again. The search is a `brief` job
-  (`planner.submit`): it never makes the worker `busy`, so an urgent trip
-  still plans there behind it, not on the loop. A planner on the worker
+  (`planner.submit`): it never makes the worker `busy`. A planner on the worker
   that asks searches there and then. Queued behind a ranking, a verdict,
   and the circuit's hold on it, can take a minute longer. The same three-recall verdict offline: the
   longest call on the loop 694 ms before, 1 ms now; the worst loop lag
@@ -831,8 +827,9 @@ starvations.
     still checked on the loop when no dashboard read came first, or
     before the worker has answered one (queued behind a ranking).
     Superseded for background plans and reach verdicts by the next
-    bullet (2026-12-18): only a plan on the loop, a voyage about to be
-    taken and the exclusion wait still check there.
+    bullet (2026-12-18), and for a voyage about to be taken by the last
+    one (2026-12-21): only a plan on the loop and its exclusion wait still
+    check there.
 - **Her reach verdicts and plans' offers too (2026-12-18).** Live on
   v1.167.0 with `dialogue_edges` on, she stalled 21 times in 18 hours,
   1.0 to 2.4 s each, in the same `_component_states` chain: whenever her
@@ -866,7 +863,8 @@ starvations.
   the loop (an urgent trip while the worker is busy, a care walk), a
   voyage about to be taken (`_take_voyage`) and the exclusion wait's
   open-route checks; by then a farm tick or plan has mostly had the
-  worker check her new inputs.
+  worker check her new inputs. (Since 2026-12-21 a voyage, a care walk and
+  an urgent trip wait for the worker's answer: last bullet.)
 - **Learned-cost reads off the loop (2026-12-18).** The same day, seven
   more stalls over a second were SQLite reads of her learned rows on the
   loop, each with a fresh connection: three of her learned model's
@@ -880,15 +878,48 @@ starvations.
   memory store is made on the loop, and each read opens its own
   connection.
 
-Still on the loop, each measured offline from `world_7_79` and visible to
-the watchdog when it runs long: a care crossing's walk to her savebed
-(`_begin_care_staging`); an essential or critical trip's plan while the
-worker is busy; the other direct `_plan` probes outside a trip's start
-and replan; a loop plan's, voyage's or exclusion wait's first dialogue
-offer after her keys or journal change when the worker has not checked
-them yet (0.7 s cold, cached on her client after); `town_safely_reachable`, which
-caps its new strict plans per call; and `graph_route_open` in
-`_wait_for_exclusions` (cooperative only in `graph_route_open_async`).
+- **Every search a tick asked for (2026-12-21).** The stalls "blocked in
+  `grid_search` < `local_path` < `_transition`" went on after the exclusion
+  wait moved to the worker (https://github.com/atrinik/playtester/issues/220).
+  The record held six frames, and a whole-world search alone fills them, so
+  it never named the caller. Offline from `world_7_79` each search still on
+  the loop took 0.75 to 1.3 s on a desktop. All of them now run on the
+  worker:
+  - *An essential or critical trip's plan while the worker ran another job.*
+    `planner.serve_urgent` runs the queued `PRIORITY_URGENT` jobs inside the
+    job under way, between two of its searches (`_between_searches`: before
+    each plan and each hazard tier), on the same thread and planner view, so
+    such a trip waits for one or a few searches, not for a ranking. An
+    urgent job is never interrupted by another, and its time does not count
+    towards the limit at which `unstick` abandons the worker (it does count
+    in the outer plan's own `MAX_PENDING_SECONDS`). One the worker has not started after
+    `URGENT_QUEUE_SECONDS` (15 s: a hung job, or one that never lets it in)
+    is planned on the loop, logged: a stall beats a survival trip that waits
+    for minutes.
+  - *A care crossing's walk to her savebed* (`_begin_care_staging`) is
+    planned as any route of the trip (`_planning` is "staging"); she stands
+    still meanwhile, and with no walk she waits where she is, as before.
+  - *Whether a pack-held exit is the last way on*
+    (`graph_route_open_off_loop`, asked by `_bypass_pack_blocked_exit`). The
+    cooperative search it replaces handed the loop back every 200 states:
+    offline, up to 1.1 s apart on a cold cache. One or two searches, so it
+    runs at `PRIORITY_URGENT` for any trip.
+  - *The strict town check while she is depleted* (`town_safely_reachable`):
+    undecided until it has answered.
+  - *A key quest's way to its chest* (`KeyThenContainerTask._way_open`).
+  - *The dialogue offer for a voyage about to be taken*: while the worker
+    checks her new inputs' routes back, at the trip's own priority
+    (`_voyage_offer`), she stands still.
+
+  A stall's record now keeps 14 frames (`StallSampler.DEPTH`), which reach
+  the task that asked, and her stall report names the last stall's callers.
+
+Still on the loop, and visible to the watchdog when it runs long: a plan
+the worker did not start within `URGENT_QUEUE_SECONDS`, with its dialogue
+offer and its exclusion wait's `graph_route_open`; the settlement goals of a
+shop's mats (`_checkout_goals`: paths on her map and its neighbours, no
+route search); autoplay's map-level hop counts (`WorldGraph.route`); and
+the shadow planner (`route_shadow.py`), a few milliseconds a tick.
 
 ### 1.13 Strict errands from a farm (2026-12-11)
 

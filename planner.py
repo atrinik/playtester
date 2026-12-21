@@ -11,9 +11,10 @@ So expensive planning runs here, on one worker thread:
 
 - ``submit`` hands a planner to the single worker and returns its
   ``concurrent.futures.Future`` at once. A tick polls ``done()`` and
-  carries on with safety and combat until it is. Survival plans run
-  first (``PRIORITY_FOOD``, then ``PRIORITY_HEAL``); ``unstick`` replaces
-  a worker stuck in one job.
+  carries on with safety and combat until it is. An essential or critical
+  trip's own route runs first (``PRIORITY_URGENT``), inside a ranking under
+  way too (``serve_urgent``), then survival rankings (``PRIORITY_FOOD``,
+  ``PRIORITY_HEAL``); ``unstick`` replaces a worker stuck in one job.
 - The worker never reads live state. ``PlanningClient`` is her client as
   it stood when the plan was asked for: a copy of her game state, with
   attribute writes kept on the copy and ``record_action`` calls kept for
@@ -62,7 +63,10 @@ from .alerts import LOOP_STALL_ACTION as STALL_ACTION
 log = logging.getLogger(__name__)
 
 
-# Queue priorities: survival rankings first (food, then heals), then the rest.
+# Queue priorities: an essential or critical trip's own route first (it also
+# runs between the searches of a job under way, serve_urgent), then survival
+# rankings (food, then heals), then the rest.
+PRIORITY_URGENT = -1
 PRIORITY_FOOD = 0
 PRIORITY_HEAL = 1
 PRIORITY_OTHER = 2
@@ -115,6 +119,8 @@ class _Worker:
         # The job it runs, and since when (time.monotonic()).
         self.future: concurrent.futures.Future | None = None
         self.started_at = 0.0
+        # The jobs waiting under it while it serves an urgent one.
+        self.suspended: list[concurrent.futures.Future] = []
         self._thread = threading.Thread(
             target=self._run, name=f"sera-planner-{generation}", daemon=True)
 
@@ -140,28 +146,58 @@ class _Worker:
     def _run(self) -> None:
         _block_signals()
         _local.generation = self.generation
+        _local.worker = self
         while _worker is self:
             item = _jobs.get()
             if _worker is not self:
                 # Replaced while it waited: the job is its successor's.
                 _jobs.put(item)
                 return
-            future, fn, args, kwargs = item[2]
-            if not future.set_running_or_notify_cancel():
-                _settle(future)
-                continue
-            # Its start first: status() reads the future, then the start.
-            self.started_at = time.monotonic()
-            self.future = future
+            self._execute(*item[2])
+
+    def _execute(self, future: concurrent.futures.Future, fn: Callable[..., Any],
+                 args: tuple, kwargs: dict) -> None:
+        if not future.set_running_or_notify_cancel():
+            _settle(future)
+            return
+        # Its start first: status() reads the future, then the start.
+        self.started_at = time.monotonic()
+        self.future = future
+        try:
+            result = fn(*args, **kwargs)
+        except BaseException as exc:  # handed to whoever polls it
+            future.set_exception(exc)
+        else:
+            future.set_result(result)
+        finally:
+            self.future = None
+            _settle(future)
+
+    def serve_urgent(self) -> None:
+        """Run the urgent jobs queued now, inside the job under way."""
+        outer, started = self.future, self.started_at
+        if outer is None or self.suspended:
+            # An urgent job is never interrupted by another.
+            return
+        while _worker is self:
             try:
-                result = fn(*args, **kwargs)
-            except BaseException as exc:  # handed to whoever polls it
-                future.set_exception(exc)
-            else:
-                future.set_result(result)
+                item = _jobs.get_nowait()
+            except queue.Empty:
+                return
+            if item[0] != PRIORITY_URGENT:
+                # It keeps its place: its order number goes back with it.
+                _jobs.put(item)
+                return
+            began = time.monotonic()
+            self.suspended.append(outer)
+            try:
+                self._execute(*item[2])
             finally:
-                self.future = None
-                _settle(future)
+                # The time it took is not the outer job's (unstick).
+                started += time.monotonic() - began
+                self.started_at = started
+                self.future = outer
+                self.suspended.pop()
 
 
 _worker: _Worker | None = None
@@ -201,8 +237,9 @@ def unstick(limit: float) -> str:
         _worker.start()
         # Its job's result is never read: it no longer makes the planner
         # busy.
-        if current.future is not None:
-            _settle(current.future)
+        for future in (current.future, *current.suspended):
+            if future is not None:
+                _settle(future)
     note = (f"planner worker {current.generation} ran one job for more than "
             f"{limit:.0f} s; worker {_generation} started")
     log.warning("%s", note)
@@ -225,12 +262,23 @@ def on_worker() -> bool:
     return worker_generation() is not None
 
 
+def serve_urgent() -> None:
+    """Called by a job on the worker between two of its searches, when it
+    reads no graph cache: run the urgent jobs (PRIORITY_URGENT) queued now,
+    then carry on. So an essential or critical trip's route waits for at
+    most one search of a ranking that takes most of a minute, never for the
+    whole ranking, and never has to be planned on the event loop. Nothing
+    off the worker, or on one that was replaced."""
+    current = getattr(_local, "worker", None)
+    if current is not None:
+        current.serve_urgent()
+
+
 def busy() -> bool:
-    """Whether a job is running or queued that a plan submitted now would
-    wait for: a dropped (cancelled) job still queued does not count. A job
-    counts from its submission until it ends, with no gap while the
-    worker takes it from the queue. A ``brief`` job (submit) never counts:
-    waiting about a second behind one beats planning on the loop."""
+    """Whether a job is running or queued: a dropped (cancelled) job still
+    queued does not count. A job counts from its submission until it ends,
+    with no gap while the worker takes it from the queue. A ``brief`` job
+    (submit) never counts."""
     with _outstanding_lock:
         return any(not future.cancelled() for future in _outstanding)
 
@@ -260,8 +308,7 @@ def submit(fn: Callable[..., Any], /, *args: Any,
            **kwargs: Any) -> concurrent.futures.Future:
     """Run ``fn(*args, **kwargs)`` on the planner worker. A ``brief`` job,
     about a second at most (a route-death reach search), does not make the
-    worker ``busy``, so an urgent trip still plans here behind it rather
-    than on the loop."""
+    worker ``busy``."""
     return worker().submit(fn, *args, priority=priority, brief=brief, **kwargs)
 
 
@@ -390,7 +437,10 @@ class StallSampler:
 
     PERIOD_SECONDS = 0.1
     LATE_SECONDS = 0.25
-    DEPTH = 6
+    # Deep enough to reach the task that asked: a whole-world search alone is
+    # five or six frames (grid_search < local_path < _transition <
+    # _expand_component_states < drain < ...). Live, six never named it.
+    DEPTH = 14
 
     def __init__(self, *, late: float = LATE_SECONDS,
                  period: float = PERIOD_SECONDS,
@@ -507,7 +557,7 @@ class LoopWatchdog:
     SAVE_TIMEOUT = 0.2
     # Garbage collection shorter than this is not worth a mention.
     GC_REPORT_SECONDS = 0.1
-    DETAIL_LIMIT = 480
+    DETAIL_LIMIT = 960
 
     def __init__(self, client: Any = None, *,
                  describe: Callable[[], str] | None = None,

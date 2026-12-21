@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import re
 import time
+import weakref
 from dataclasses import dataclass
 
 from . import builds
 from . import constants as c
+from . import planner
 from .client import AtrinikClient
-from .navigation import (FarmCircuitTask, NavigateTask, NavigateThenTask,
-                         WorldGraph, farm_spawn_plan)
+from .navigation import (PLANNING, BackgroundPlans, FarmCircuitTask, NavigateTask,
+                         NavigateThenTask, WorldGraph, farm_spawn_plan)
 from .quest_tasks import DialogTask, EscapingDesertedIslandTask
 from .quests import (QuestDefinition, QuestObjective, dialogue_choices,
                      flatten_parts, load_catalog)
@@ -1115,6 +1117,34 @@ class KeyThenContainerTask(BotTask):
         self.graph, self.action = graph, action
         self.child: BotTask | None = None
         self.acquiring = False
+        # Whether the chest is reachable without her keys, asked on the
+        # planner worker (ROUTING 1.12).
+        self._key_plans = BackgroundPlans()
+        weakref.finalize(self, self._key_plans.forget, "way")
+
+    def _way_open(self, client: AtrinikClient) -> bool | None:
+        """Whether an unlocked route leads to the chest from where she
+        stands: a whole-world search, so on the planner worker; None until
+        it has answered."""
+        graph, place = self.graph, self.action.place
+        start = (client.state.map.path,
+                 (client.state.map.world_x, client.state.map.world_y))
+
+        def search(_proxy) -> bool:
+            try:
+                graph.planner_view(planner.worker_generation()).route_points(
+                    *start, place.map_path, [(place.x, place.y)],
+                    allow_locked=False)
+            except ValueError:
+                return False
+            return True
+
+        answer = self._key_plans.get("way", graph, client, search,
+                                     # A push within the same part of the
+                                     # map changes nothing.
+                                     key=(start[0], min(graph._component(*start),
+                                                        default=start[1])))
+        return None if answer is PLANNING else answer
 
     async def tick(self, client: AtrinikClient) -> None:
         if self.status == TaskStatus.READY:
@@ -1145,15 +1175,10 @@ class KeyThenContainerTask(BotTask):
                 self.action.choices)
             return
         assert self.action.place is not None
-        try:
-            self.graph.route_points(
-                client.state.map.path,
-                (client.state.map.world_x, client.state.map.world_y),
-                self.action.place.map_path,
-                [(self.action.place.x, self.action.place.y)],
-                allow_locked=False,
-            )
-        except ValueError:
+        way_open = self._way_open(client)
+        if way_open is None:
+            return
+        if not way_open:
             # Incuna's north gate legitimately needs the key already in the
             # inventory, while the south shortcut is locked by the key the
             # chief drops. First cross the city gate and enter the tunnels
