@@ -70,7 +70,8 @@ ERRAND_KINDS = ("place", "quest", "npc_need")
 # runs on the tick, so its work is bounded.
 ERRAND_LOOK_LEADS = 100
 ERRAND_RECHECK_SECONDS = 6 * 3600.0
-# An outing cut short by an attack is tried again, at most this many times.
+# Outings at one target that an attack may cut short in all (the first is
+# retried, the last is not).
 ATTACKS_PER_TARGET = 2
 ERRAND_LOOK_ROUTES = 5
 _PLAIN_TAGS = frozenset({"message", "response"})
@@ -401,7 +402,7 @@ class CuriosityTask(BotTask):
         # Any dialog open after her hello is the one she opened (an NPC may
         # answer under another title than its map name).
         if self.target.kind != "npc" or not self.asked or \
-                client.state.interface is None:
+                client.state.interface is None or client.state.interface is self.before:
             return
         try:
             await client.send_talk_close()

@@ -637,6 +637,37 @@ class CuriosityTests(unittest.TestCase):
         asyncio.run(task.tick(self.client))
         self.assertEqual(task.pages, 1)
 
+    def test_an_attacked_target_is_retried_once(self):
+        from . import curiosity
+        from .model import InterfaceState
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        cur = curiosity.state(self.client)
+        for attempt in range(curiosity.ATTACKS_PER_TARGET):
+            target = curiosity.next_target(self.client, self.graph)
+            self.assertEqual(target.name, "Old Tom")
+            cur.last_talk = float("-inf")
+            task = curiosity.CuriosityTask(self.graph, target, clock=lambda: self.now[0])
+            asyncio.run(task.tick(self.client))
+            with mock.patch.object(curiosity, "_attacked", return_value=True):
+                asyncio.run(task.tick(self.client))
+            self.assertEqual(task.status, TaskStatus.FAILED)
+        cur.last_talk = float("-inf")
+        self.assertIsNone(curiosity.next_target(self.client, self.graph))
+
+    def test_an_unanswered_hello_leaves_an_older_dialog_open(self):
+        from . import curiosity
+        from .model import InterfaceState
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        self.client.state.interface = InterfaceState(title="Someone", text="x", links=[])
+        task = curiosity.CuriosityTask(self.graph, curiosity.next_target(
+            self.client, self.graph), clock=lambda: self.now[0])
+        asyncio.run(task.tick(self.client))
+        asyncio.run(task.tick(self.client))
+        self.now[0] += curiosity.PAGE_WAIT_SECONDS + 1
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertEqual(self.client.closed, 0)
+
     def test_abandon_closes_only_a_dialog_she_opened(self):
         from . import curiosity
         from .model import InterfaceState
