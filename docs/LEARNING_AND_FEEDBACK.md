@@ -2012,8 +2012,9 @@ five leads: a place, a quest, an item, or an NPC's need, each with a
 subject quoted from the text. A lead whose subject is not in the text, or
 of another kind, is dropped. The request carries a strict JSON schema
 and no thinking field (the gateway's rule), at most 6,000 input
-characters and 3,072 output tokens, within the medium group's 16k
-context. Once a day the chat endpoint and model (`large`, 8k context)
+characters and `local_model.BACKGROUND_MAX_TOKENS` (12,288) output
+tokens at temperature 0.6, within the medium group's 16k context. After
+each request the next waits at least twice as long as it took. Once a day the chat endpoint and model (`large`, 8k context)
 write a short digest of the newest knowledge and open leads, kept as
 knowledge kind `digest`. Errors back off (15 s doubling to 10 minutes); a
 text refused three times is marked read. The thread never touches the
@@ -2022,10 +2023,13 @@ tick loop, so no model call blocks movement or combat. Without
 It uses the existing keys, so it needs no new gateway key.
 
 **Curiosity (`curiosity.py`).** At the safe point between pulls where
-owner hints may run, and between tasks, at most one short outing every
-ten minutes (`--no-curiosity`, `ATRINIK_BOT_CURIOSITY=0`, turns it off):
+owner hints may run, between tasks, and where a town trip of her farm
+circuit (a bank, a shop, a smith) just ended before she walks back, at
+most one short outing every ten minutes (`--no-curiosity`,
+`ATRINIK_BOT_CURIOSITY=0`, turns it off):
 
-- look at a painting she carries;
+- look at a painting she carries (her combat and target stay, and an
+  attack does not end the look);
 - walk to an NPC on her map within 15 squares whom she has not talked to
   for a week, say hello and follow at most four topic links, then close
   the dialog. Only an NPC whose authored interface answers hello with a
@@ -2037,7 +2041,8 @@ ten minutes (`--no-curiosity`, `ATRINIK_BOT_CURIOSITY=0`, turns it off):
   and bump it.
 
 An outing gives up after 90 seconds and never retries a target in the
-same process.
+same process. `/api/knowledge` `curiosity` counts how often she looked,
+found nothing new near, went, finished and failed (with the reasons).
 
 **Errands.** A lead of kind place, quest or NPC need whose subject names
 exactly one map of her world graph, or one NPC with an interface, may
@@ -2050,6 +2055,22 @@ walk as it ends any other.
 **Choices budget.** Medium answers often spent the whole 1,600-token
 budget on reasoning (about 1,240 "no answer" lines in two days), so
 `choices.MAX_TOKENS` is 3,072.
+
+**Live after v1.190.0 (2026-12-21).** In the first 38 minutes every lead
+and combat lesson request ran to its 3,072-token limit and gave no answer.
+The gateway's `medium` is qwen3:4b in its thinking-only form: its
+template always opens a reasoning block, so no request field turns the
+reasoning off, and it reasons long. A probe with a made-up two-sentence
+sign and the leads prompt reasoned about 5,800 tokens (57 s) at
+temperature 0.6 and answered; at temperature 0 it was still reasoning at
+6,000. So the background readers (leads, `danger.LessonReader`) ask for
+12,288 tokens at 0.6, wait up to 240 s, and space their requests by
+twice their length. Choices keep 3,072 within their 45 s wait, so most
+still get no answer: a model without the long reasoning is the fix
+there, a gateway decision. In the same window she read no book because
+she looted none (her lore reading counts grew by 8 in two days), talked
+to no NPC and read one sign: the farm-only curiosity checks found only a
+painting, hence the outing after town trips.
 
 ## 5. Concrete examples from the content
 

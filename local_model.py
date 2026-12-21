@@ -66,6 +66,35 @@ _THINK_CLOSE = re.compile(r"</think>", re.I)
 # the answer.
 REASONING_FIELDS = ("reasoning_content", "reasoning")
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
+# Budget for a background reader (leads, combat lessons) on the gateway's
+# ``medium`` group. That group is qwen3:4b in its thinking-only form (its
+# template always opens ``<think>``, so no field turns the reasoning off),
+# and it reasons long: live on 2026-12-21 every lead and lesson request
+# ran to its 3,072-token limit (about 28 s each) and gave no answer. Its
+# context is 16,384 tokens: this budget plus a 6,000-character input and
+# the system prompt stays inside it. At about 100 tokens a second a full
+# budget takes about two minutes; BACKGROUND_TIMEOUT leaves room for a
+# wait behind other requests and stays under the gateway's 300 s.
+# A probe on 2026-12-21 (the medium node, a made-up two-sentence sign and
+# the leads prompt): at temperature 0.6 it reasoned about 5,800 tokens
+# (57 s) and answered valid JSON; at temperature 0 it was still reasoning
+# at 6,000. Greedy decoding is what Qwen warns against for thinking
+# models (endless repetition), so background readers send
+# BACKGROUND_TEMPERATURE, the model's own default; each answer is
+# validated strictly anyway.
+BACKGROUND_MAX_TOKENS = 12288
+BACKGROUND_TIMEOUT = 240.0
+BACKGROUND_TEMPERATURE = 0.6
+# After each background request, the reader waits at least this many
+# times as long as the request took, so one reader holds a node that
+# serves one request at a time for at most about a third of the time.
+BACKGROUND_SHARE = 2.0
+
+
+def background_wait(pace: float, took: float) -> float:
+    """The wait after a background request that took ``took`` seconds:
+    at least ``pace``, and at least BACKGROUND_SHARE times ``took``."""
+    return max(pace, BACKGROUND_SHARE * max(0.0, took))
 
 
 class ConfigError(ValueError):

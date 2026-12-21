@@ -411,6 +411,53 @@ class LeadReaderTests(unittest.TestCase):
         self.assertEqual(row["read_by"], self.reader.tag)
         self.assertEqual(self.reader.status()["no_answer"], 1)
 
+    def test_requests_leave_room_for_long_reasoning(self):
+        """The medium model always reasons, often for thousands of tokens
+        (local_model.BACKGROUND_MAX_TOKENS): leads and lessons ask with
+        that budget, within its 16k context, and not greedily."""
+        from . import danger, leads, local_model
+        self.answer({"summary": "A miller.", "leads": []})
+        self.reader.step()
+        request = self.sent[0][1]
+        self.assertEqual(request["max_tokens"], local_model.BACKGROUND_MAX_TOKENS)
+        self.assertEqual(request["temperature"], local_model.BACKGROUND_TEMPERATURE)
+        self.assertGreater(request["temperature"], 0)
+        self.assertEqual(self.reader.timeout, local_model.BACKGROUND_TIMEOUT)
+        # Room in the 16k context for the longest input (at worst about
+        # three characters a token) and the system prompt.
+        for module in (leads, danger):
+            self.assertLess(module.MAX_TOKENS + (module.INPUT_CHARACTERS
+                                                 + len(module.SYSTEM_PROMPT)) // 3, 16384)
+        lesson = danger.build_request("medium", [{"kind": "wolf", "hp": 50}])
+        self.assertEqual(lesson["max_tokens"], local_model.BACKGROUND_MAX_TOKENS)
+        self.assertEqual(lesson["temperature"], local_model.BACKGROUND_TEMPERATURE)
+        self.assertNotIn("think", lesson)
+
+    def test_a_slow_answer_spaces_the_next_request(self):
+        """After a request that took long the next waits twice as long, so
+        the reader holds the model's node at most about a third of the time."""
+        from . import knowledge, local_model
+        import json
+
+        def slow(url, headers, body, timeout):
+            self.sent.append((url, json.loads(body)))
+            self.now[0] += 90.0
+            return 200, _completion(json.dumps({"summary": "A miller.", "leads": []}))
+
+        self.reader.transport = slow
+        knowledge.store(self.client, knowledge.Entry(
+            knowledge.SIGN, "sign:mill", "a sign", "live",
+            "The mill is closed until the rats are gone from its cellar.", at=self.now[0]))
+        wait = self.reader.step()
+        self.assertEqual(wait, local_model.background_wait(self.reader.pace, 90.0))
+        self.assertEqual(wait, 180.0)
+        self.now[0] += 179.0
+        self.reader.step()
+        self.assertEqual(len(self.sent), 1)
+        self.now[0] += 1.0
+        self.reader.step()
+        self.assertEqual(len(self.sent), 2)
+
     def test_an_endpoint_error_backs_off_and_keeps_the_text_unread(self):
         from . import leads
         self.replies.append((503, b"busy"))
@@ -758,6 +805,102 @@ class CuriosityTests(unittest.TestCase):
                 asyncio.run(task.tick(client))
         self.assertEqual(recovered, ["curiosity", "lead-errand"])
         self.assertEqual(Walk.ticks, 0)
+
+    def test_counts_say_how_often_she_looked_and_went(self):
+        from . import curiosity
+        cur = self.client.curiosity
+        self.client.state.map.world_x, self.client.state.map.world_y = 70, 70
+        self.assertIsNone(asyncio.run(curiosity.outing(self.client, self.graph)))
+        self.assertEqual((cur.counts["looked"], cur.counts["nothing_near"]), (1, 1))
+        self.now[0] += curiosity.OUTING_SECONDS
+        self.client.state.map.world_x, self.client.state.map.world_y = 9, 5
+        task = asyncio.run(curiosity.outing(self.client, self.graph))
+        for _ in range(2):
+            asyncio.run(task.tick(self.client))
+        self.now[0] += curiosity.PAGE_WAIT_SECONDS + 1
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        task.fail("again")                       # counted once
+        status = cur.status()
+        self.assertEqual((status["looked"], status["started"], status["failed"]), (2, 1, 1))
+        self.assertEqual(sum(status["endings"].values()), 1)
+        self.assertEqual(status["completed"], 0)
+
+    def test_a_painting_look_keeps_her_guard(self):
+        """An attack does not end a look at a carried painting, and autoplay
+        neither stops her nor drops her target for one."""
+        from . import autoplay as autoplay_module
+        from . import curiosity
+        from .autoplay import AutoplayTask
+        from .navigation import WorldGraph
+        self.client.state.place_item(Item(50, item_type=c.TYPE_PAINTING,
+                                          name="painting of the Wolf"), 1)
+        target = curiosity.next_target(self.client, self.graph)
+        task = curiosity.CuriosityTask(self.graph, target, clock=lambda: self.now[0])
+        with mock.patch.object(curiosity, "_attacked", return_value=True):
+            asyncio.run(task.tick(self.client))
+            self.now[0] += curiosity.PAINTING_WAIT_SECONDS
+            asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.COMPLETE)
+
+        auto = AutoplayTask(WorldGraph(), target_level=115)
+        client = mock.Mock()
+        client.clear_actions = mock.AsyncMock()
+        client.set_combat = mock.AsyncMock()
+        client.clear_target = mock.AsyncMock()
+        auto._set_child = mock.AsyncMock()
+        look = curiosity.CuriosityTask(self.graph, target)
+        with mock.patch.object(autoplay_module, "cure_funding_farm", return_value=False), \
+                mock.patch.object(autoplay_module, "cure_funding_farm_home",
+                                  return_value=False), \
+                mock.patch.object(autoplay_module, "unprepared_for_trips", return_value=True), \
+                mock.patch.object(curiosity, "outing", mock.AsyncMock(return_value=look)):
+            self.assertTrue(asyncio.run(auto._start_curious(client)))
+        client.set_combat.assert_not_awaited()
+        client.clear_target.assert_not_awaited()
+        client.clear_actions.assert_not_awaited()
+        auto._set_child.assert_awaited_once_with(client, "curiosity", look)
+
+    def test_a_town_trip_offers_one_outing_before_the_walk_back(self):
+        """Her farm maps seldom hold an NPC: where a town trip ended, off
+        the farm, the circuit offers one outing, once per trip."""
+        import time as clock
+        from . import curiosity
+        from .navigation import FarmCircuitTask
+        client = self.client
+        client.clear_actions = mock.AsyncMock()
+        client.state.map.world_x, client.state.map.world_y = 9, 5
+        circuit = FarmCircuitTask(self.graph, [("/farm", "rat")])
+        # No town trip yet: nothing.
+        self.assertFalse(asyncio.run(circuit._tick_town_curiosity(client)))
+        client.town_trip_at, client.town_trip_map = clock.time(), "/town/square"
+        self.assertTrue(asyncio.run(circuit._tick_town_curiosity(client)))
+        self.assertIsInstance(circuit._curious, curiosity.CuriosityTask)
+        self.assertEqual(circuit._curious.target.name, "Old Tom")
+        self.assertFalse(circuit.safe_for_progression_detour(client))
+        # Taken over (autoplay replaces the circuit): her dialog is closed.
+        from .model import InterfaceState
+        asyncio.run(circuit._tick_town_curiosity(client))   # hello said
+        client.state.interface = InterfaceState(title="Old Tom", text="Hi.", links=[])
+        asyncio.run(circuit.end_town_curiosity(client))
+        self.assertIsNone(circuit._curious)
+        self.assertEqual(client.closed, 1)
+        # Once per town trip, even after the spacing.
+        self.now[0] += curiosity.OUTING_SECONDS
+        self.assertFalse(asyncio.run(circuit._tick_town_curiosity(client)))
+        # Not where the trip ended, nor on the farm, nor after a hit.
+        for where, ended in (("/elsewhere", "/town/square"), ("/farm", "/farm")):
+            client.state.map.path = where
+            client.town_trip_at, client.town_trip_map = clock.time() + 1, ended
+            self.assertFalse(asyncio.run(circuit._tick_town_curiosity(client)))
+        client.state.map.path = "/town/square"
+        client.town_trip_at, client.town_trip_map = clock.time() + 2, "/town/square"
+        client.state.messages = [(clock.time(), 2, "cc66ff", "wolf hit you for 5 damage.")]
+        self.assertFalse(asyncio.run(circuit._tick_town_curiosity(client)))
+        # A stale town trip offers nothing.
+        client.state.messages = []
+        client.town_trip_at = clock.time() - FarmCircuitTask.TOWN_CURIOSITY_SECONDS - 1
+        self.assertFalse(asyncio.run(circuit._tick_town_curiosity(client)))
 
     def test_a_sign_is_bumped(self):
         from . import curiosity

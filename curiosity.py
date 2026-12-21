@@ -4,10 +4,16 @@
 **Curiosity** (``CuriosityTask``). Between pulls, when her farm circuit
 says a progression detour is safe (the rule owner hints use), and between
 tasks, autoplay may hand her one short outing (``outing``), at most one
-every ``OUTING_SECONDS``. Each outing does one thing:
+every ``OUTING_SECONDS``. Her farm maps seldom hold an NPC or a sign, so
+her farm circuit also offers one where a town trip (a bank, a shop, a
+smith) just ended, before she walks back (``FarmCircuitTask``; live on
+2026-12-21 the farm-only checks found one painting in 38 minutes). Each
+outing does one thing:
 
 - look at a painting she carries that she has not looked at (an apply; the
-  server sends its text, knowledge.py keeps it);
+  server sends its text, knowledge.py keeps it). It neither moves her nor
+  drops her guard: her combat and target stay, and an attack does not end
+  it;
 - walk to an NPC on her map at most ``RADIUS`` squares away whom she has
   not talked to for ``NPC_AGAIN_SECONDS``, say ``hello`` and follow at most
   ``MAX_PAGES`` topic links, then close the dialog. Only an NPC whose
@@ -21,7 +27,9 @@ every ``OUTING_SECONDS``. Each outing does one thing:
   its text (her own bump) and knowledge.py keeps it.
 
 An outing gives up after ``OUTING_LIMIT_SECONDS``, and a target tried once
-is not tried again in this process.
+is not tried again in this process. ``Curiosity.counts`` (the dashboard's
+knowledge status) says how often she looked, found nothing new near, went
+and finished.
 
 **Errands** (``lead_errand``). A lead (leads.py) of kind place, quest or
 NPC need whose subject names a map of her world graph, or an NPC with an
@@ -147,6 +155,27 @@ class Curiosity:
         # ERRAND_RECHECK_SECONDS so later leads get their turn.
         self.checked: dict[int, float] = {}
         self.attacked: dict[str, int] = {}
+        # How often she looked for an outing (outing), found nothing new
+        # near, went, finished, and why outings ended early.
+        self.counts = {"looked": 0, "nothing_near": 0, "started": 0, "completed": 0,
+                       "failed": 0}
+        self.endings: dict[str, int] = {}
+
+    def ended(self, task: "CuriosityTask") -> None:
+        """Count an outing's end."""
+        if task.status == TaskStatus.COMPLETE:
+            self.counts["completed"] += 1
+        elif task.status == TaskStatus.FAILED:
+            self.counts["failed"] += 1
+            reason = str(task.error or "failed")[:60]
+            self.endings[reason] = self.endings.get(reason, 0) + 1
+            if len(self.endings) > 20:
+                self.endings.pop(min(self.endings, key=self.endings.get))
+
+    def status(self) -> dict[str, Any]:
+        return {**self.counts, "endings": dict(self.endings),
+                "last_outing_ago": (None if self.last_outing == float("-inf")
+                                    else round(self.clock() - self.last_outing, 1))}
 
     def due(self) -> bool:
         return self.clock() - self.last_outing >= OUTING_SECONDS
@@ -272,13 +301,29 @@ class CuriosityTask(BotTask):
         # Wall-clock time she began to act there (message times are wall
         # clock): only an attack after it ends the outing.
         self.acting_since = float("inf")
+        self._cur: Curiosity | None = None
+
+    def complete(self) -> None:
+        counted = self.status in (TaskStatus.COMPLETE, TaskStatus.FAILED)
+        super().complete()
+        if self._cur is not None and not counted:
+            self._cur.ended(self)
+
+    def fail(self, reason: str) -> None:
+        counted = self.status in (TaskStatus.COMPLETE, TaskStatus.FAILED)
+        super().fail(reason)
+        if self._cur is not None and not counted:
+            self._cur.ended(self)
 
     async def start(self, client: Any) -> None:
         await super().start(client)
         self.started = self.clock()
-        cur = state(client)
+        cur = self._cur = state(client)
         cur.tried.add(self.target.key)
         cur.last_outing = self.started
+        cur.counts["started"] += 1
+        log.info("curiosity: %s %s on %s", self.target.kind, self.target.name,
+                 client.state.map.path)
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("curiosity", f"{self.target.kind}: {self.target.name}")
@@ -290,7 +335,8 @@ class CuriosityTask(BotTask):
             await self._close(client)
             self.fail(f"curiosity outing ran over {OUTING_LIMIT_SECONDS:.0f} s")
             return
-        if self.stage != "approach" and _attacked(client, self.acting_since):
+        if (self.stage != "approach" and self.target.kind != "painting" and
+                _attacked(client, self.acting_since)):
             # Something attacks her where she stands: the outing ends and
             # her rules take over; the target may be tried again later.
             await self._close(client)
@@ -462,9 +508,11 @@ async def outing(client: Any, graph: Any, safety: Any = None) -> CuriosityTask |
     cur = state(client)
     if not cur.due():
         return None
+    cur.counts["looked"] += 1
     target = next_target(client, graph)
     if target is None:
         # Nothing new here: look again after the usual spacing.
+        cur.counts["nothing_near"] += 1
         cur.last_outing = cur.clock()
         return None
     return CuriosityTask(graph, target, clock=cur.clock, safety=safety)

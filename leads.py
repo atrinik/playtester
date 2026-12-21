@@ -21,7 +21,11 @@ last one.
   backs off ``BACKOFF_START`` doubling to ``BACKOFF_MAX``.
 - **Budgets.** A text sent is at most ``INPUT_CHARACTERS`` (the medium
   model's context is 16k tokens), with ``MAX_TOKENS`` for qwen3's reasoning
-  and the answer; the digest's input is at most ``DIGEST_INPUT_CHARACTERS``
+  and the answer (that model always reasons, often for thousands of
+  tokens); after a request the next waits at least twice as long as it
+  took (``local_model.background_wait``), so the reader holds the model's
+  node, which serves one request at a time, at most about a third of the
+  time; the digest's input is at most ``DIGEST_INPUT_CHARACTERS``
   within the large model's 8k context. No ``think`` field is ever sent.
 - **Validation.** Strict JSON; a lead is kept only when its kind is one of
   ``LEAD_KINDS`` and its subject appears in the text it came from. Leads
@@ -44,8 +48,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import knowledge
-from .local_model import (NoAnswer, Refused, RetryableError, Transport, endpoint_url,
-                          public_host, read_key_file, send, urllib_transport)
+from .local_model import (BACKGROUND_MAX_TOKENS, BACKGROUND_TEMPERATURE,
+                          BACKGROUND_TIMEOUT, NoAnswer, Refused, RetryableError,
+                          Transport, background_wait, endpoint_url, public_host,
+                          read_key_file, send, urllib_transport)
 
 log = logging.getLogger(__name__)
 
@@ -55,8 +61,10 @@ LEADS_PER_TEXT = 5
 # Leads kept; the open ones last.
 LEAD_CAP = 500
 INPUT_CHARACTERS = 6000
-MAX_TOKENS = 3072
-REQUEST_TIMEOUT = 120.0
+# The medium model reasons long (local_model.BACKGROUND_MAX_TOKENS): at
+# 3,072 every request live on 2026-12-21 gave no answer.
+MAX_TOKENS = BACKGROUND_MAX_TOKENS
+REQUEST_TIMEOUT = BACKGROUND_TIMEOUT
 PACE_SECONDS = 60.0
 IDLE_SECONDS = 60.0
 BACKOFF_START = 15.0
@@ -124,7 +132,8 @@ def build_request(model: str, row: dict[str, Any]) -> dict[str, Any]:
         "model": model,
         "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                      {"role": "user", "content": user}],
-        "temperature": 0,
+        # Not greedy decoding: local_model.BACKGROUND_TEMPERATURE.
+        "temperature": BACKGROUND_TEMPERATURE,
         "max_tokens": MAX_TOKENS,
         "stream": False,
         # No "think" field (local_model): the gateway keeps qwen3's
@@ -313,15 +322,20 @@ class LeadReader:
             return IDLE_SECONDS
         if self._digest_due(memory, character, now):
             self._digest(memory, character, now)
-            self.next_at = self.clock() + self.pace
-            return self.pace
+            return self._paced(now)
         rows = memory.knowledge(character, kinds=knowledge.KINDS, unread_by=self.tag,
                                 limit=1, timeout=5.0)
         if not rows:
             return IDLE_SECONDS
         self._read(memory, character, rows[0])
-        self.next_at = self.clock() + self.pace
-        return self.pace
+        return self._paced(now)
+
+    def _paced(self, began: float) -> float:
+        """Set the next turn after a request that began at ``began``
+        (local_model.background_wait); the seconds until it."""
+        wait = background_wait(self.pace, self.clock() - began)
+        self.next_at = self.clock() + wait
+        return wait
 
     def _read(self, memory: Any, character: str, row: dict[str, Any]) -> None:
         with self._lock:
@@ -332,6 +346,8 @@ class LeadReader:
         except NoAnswer:
             with self._lock:
                 self.no_answer += 1
+            log.info("leads: no answer for a %s (reasoning took the token budget)",
+                     row.get("kind", ""))
             memory.mark_knowledge_read(character, [row["id"]], self.tag, timeout=5.0)
             self._ok()
             return
@@ -359,6 +375,8 @@ class LeadReader:
             self.read += 1
             self.leads += len(found)
             self.discarded += discarded
+        log.info("leads: read a %s: %d lead(s), %d discarded", row.get("kind", ""),
+                 len(found), discarded)
 
     def _digest_due(self, memory: Any, character: str, now: float) -> bool:
         if not self.digest_url:
