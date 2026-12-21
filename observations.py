@@ -59,6 +59,9 @@ PLAYER_NAME_COLORS = frozenset({WHITE, "00ff00", "ff3030"})
 
 # Authored object types whose message she can receive.
 TYPE_DOOR, TYPE_HANDLE, TYPE_SIGN = 20, 93, 98
+# The treasure list a library bookcase is filled from (arch/treasures.trs:
+# random books; readable.c writes their text).
+RANDOM_BOOKS = "random_read"
 
 # Fixed server phrasings that confirm the kind of source (door.c,
 # handle.c, sign.c). A door's own refusal text is its authored ``msg``.
@@ -225,7 +228,10 @@ class AuthoredContent:
 
     ``texts`` holds the hash of every authored message (maps, archetypes,
     artifacts and the book message file); ``sources`` the doors, levers,
-    signs and magic mouths by square; ``names`` every authored object and
+    signs and magic mouths by square; ``libraries`` the library bookcases
+    by map: the containers the server fills with random books when the map
+    loads (a ``random_read`` treasure inside, readable.c), as (x, y);
+    ``names`` every authored object and
     archetype name, case folded, so a creature in view is told from a
     player and an examined item is known to be authored; ``book_titles``
     the authored names of the books carrying each message; ``materials``
@@ -233,6 +239,7 @@ class AuthoredContent:
     """
     texts: set[str] = field(default_factory=set)
     sources: dict[tuple[str, int, int], list[AuthoredSource]] = field(default_factory=dict)
+    libraries: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
     names: set[str] = field(default_factory=set)
     book_titles: dict[str, set[str]] = field(default_factory=dict)
     materials: set[str] = field(default_factory=set)
@@ -378,7 +385,8 @@ class AuthoredContent:
             elif word == "end":
                 if stack:
                     self._map_object(key, stack.pop(), stack, defaults)
-            elif stack and word in ("type", "name", "name_pl", "title", "x", "y", "sys_object"):
+            elif stack and word in ("type", "name", "name_pl", "title", "x", "y", "sys_object",
+                                    "randomitems"):
                 stack[-1][word] = value
 
     def _map_object(self, key: str, obj: dict[str, Any], parents: list[dict[str, Any]],
@@ -386,6 +394,10 @@ class AuthoredContent:
         arch = obj.get("arch", "")
         if arch == "map":
             return
+        if parents and (obj.get("randomitems") == RANDOM_BOOKS or obj.get("random_books")):
+            # A random book treasure inside: its top-level container is a
+            # library bookcase (marked before it ends: children end first).
+            parents[0]["random_books"] = True
         base = defaults.get(arch, {})
         name = obj.get("name") or base.get("name") or arch.replace("_", " ")
         for shown in (name, obj.get("name_pl")):
@@ -394,6 +406,13 @@ class AuthoredContent:
         try:
             obj_type = int(obj.get("type") or base.get("type") or 0)
         except ValueError:
+            return
+        if obj_type == c.TYPE_CONTAINER and not parents and obj.get("random_books"):
+            try:
+                square = (int(obj.get("x") or 0), int(obj.get("y") or 0))
+            except ValueError:
+                return
+            self.libraries.setdefault(key, []).append(square)
             return
         if obj_type == c.TYPE_BOOK:
             self._add_book(obj.get("msg", base.get("msg", "")), str(name),

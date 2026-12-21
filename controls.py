@@ -713,7 +713,8 @@ async def get_farming(backend, args):
 
 
 async def get_routes(backend, args):
-    return await _state(backend, "navigation_spots", "route_blocks", "route_learned",
+    return await _state(backend, "navigation_spots", "reading_spots", "route_blocks",
+                        "route_learned",
                         "route_shadow", "dialogue_edges", "key_hunts")
 
 
@@ -803,7 +804,8 @@ TOOLS: tuple[Tool, ...] = (
               "limit": _integer("Most situations to return (default 8).", minimum=1,
                                 maximum=20)}),
     _read("get_routes", "Routes",
-          "Named navigation spots (destinations for task_navigate), the owner's "
+          "Named navigation spots (destinations for task_navigate), reading spots "
+          "(towns and libraries, destinations for task_reading_trip), the owner's "
           "route blocks, routes she learned, the shadow router, voyages and "
           "quest-gated exits, and key hunts.", get_routes),
 
@@ -828,6 +830,18 @@ TOOLS: tuple[Tool, ...] = (
                 "x": _integer("Optional tile x on that map (with y).", minimum=0),
                 "y": _integer("Optional tile y on that map (with x).", minimum=0)},
             ["destination"], dependentRequired={"x": ["y"], "y": ["x"]}),
+    _action("task", "reading_trip", "task_reading_trip", "Reading trip", TASK,
+            "Send her to read: she walks to a town or library (or any authored map), "
+            "talks to every NPC there whose greeting is a plain page, reads unread "
+            "signs and the books in library bookcases where they lie, then by "
+            "default returns to the task she had. Her safety rules still apply; a "
+            "map above her level is refused.", {
+                "destination": _string("A reading spot 'id' from get_routes' "
+                                       "reading_spots, or an authored map path.",
+                                       minLength=1),
+                "return_after": {"type": "boolean", "description":
+                                 "Return to her current task afterwards (default true)."}},
+            ["destination"]),
     _action("task", "farm", "task_farm", "Farm here or on a map", TASK,
             "Farm monsters on one map (walking there first if zone is a map path), "
             "or here when zone is empty.", {

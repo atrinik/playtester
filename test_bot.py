@@ -37530,8 +37530,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=58", page)
-        self.assertIn(b"/style.css?v=26", page)
+        self.assertIn(b"/app.js?v=59", page)
+        self.assertIn(b"/style.css?v=27", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -40867,8 +40867,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=58", html)
-        self.assertIn("/style.css?v=26", html)
+        self.assertIn("/app.js?v=59", html)
+        self.assertIn("/style.css?v=27", html)
 
     def test_every_control_keeps_its_element_and_handler(self):
         html, script, _ = self.static()
@@ -63625,6 +63625,10 @@ from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
 from .test_knowledge import (CuriosityTests, KnowledgeCaptureTests,  # noqa: E402,F401
                              LeadReaderTests,
                              SlowExamineTests)
+
+# Owner-started reading trips (test_reading.py).
+from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
+                           ReadingTripTests, TripReturnTests)
 
 
 if __name__ == "__main__":

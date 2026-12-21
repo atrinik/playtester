@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#121618">
   <title>Atrinik Observer</title>
-  <link rel="stylesheet" href="/style.css?v=26">
+  <link rel="stylesheet" href="/style.css?v=27">
 </head>
 <body class="view-mind">
   <header class="topbar">
@@ -299,6 +299,13 @@
           <div class="row"><input id="nav-map" placeholder="/map/path"><input id="nav-x" type="number" placeholder="X"><input id="nav-y" type="number" placeholder="Y"><button id="run-nav">Go</button></div>
         </section>
         <section class="form">
+          <h2>Reading trip</h2>
+          <p class="muted small">She walks to a town or library, talks to each NPC whose greeting is a plain page, reads unread signs and the books in library bookcases where they lie, then goes back to her task. Her safety rules still apply; a map above her level is refused. What she reads goes to her knowledge.</p>
+          <select id="reading-spot" aria-label="Reading destination"></select>
+          <div class="row"><input id="reading-map" placeholder="or /map/path" autocomplete="off"><label><input id="reading-return" type="checkbox" checked> Return to her task</label><button id="run-reading">Read</button></div>
+          <div id="reading-last" class="list"><span class="muted">No reading trip yet.</span></div>
+        </section>
+        <section class="form">
           <h2>Unlocks</h2>
           <p class="muted small">Keys she carries and the gates they open on her routes. Keys in a closed container count once she opens it. Read-only.</p>
           <div id="unlocks" class="list"><span class="muted">Loading…</span></div>
@@ -352,6 +359,6 @@
     </nav>
   </main>
   <div id="toast" role="status"></div>
-  <script src="/app.js?v=58"></script>
+  <script src="/app.js?v=59"></script>
 </body>
 </html>

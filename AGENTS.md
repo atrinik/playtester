@@ -117,7 +117,11 @@
   `knowledge_leads` tables. Leads are a model's reading, labelled as
   such, and only ever become a walk under the owner hints' trip rules; a
   curious talk follows only plain dialog pages (no action, code, check or
-  inheritance), so it never changes her quests, items or position.
+  inheritance), so it never changes her quests, items or position. An
+  owner's reading trip (`reading.py`, owner request 2026-12-21) talks by
+  the same rule, reads library books where they lie in their bookcase
+  (never takes one) and keeps every safety rule; only the owner starts
+  one.
 - The dashboard chat with Sera (docs/CHAT.md, `sera_chat.py`) stays off
   unless the owner sets `--chat-url`; its model calls run on their own
   thread, never the tick loop, and its key comes only from an owner-only

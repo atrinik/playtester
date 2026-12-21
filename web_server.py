@@ -46,6 +46,7 @@ from . import embeddings, internals, route_events, route_shadow, sera_chat, stor
 from .choices import ChoiceBroker
 from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
+from . import reading
 from .observations import is_player, plain
 from .controls import ROUTES as CONTROLS_ROUTES
 from .controls import peer_uid as controls_peer_uid
@@ -742,6 +743,8 @@ class DashboardState:
             if destination_xy is not None:
                 entry["coordinates"] = list(destination_xy)
             now = time.monotonic()
+            if isinstance(current, reading.ReadingTripTask):
+                entry["detail"] = current.detail()
             if isinstance(current, FarmCircuitTask):
                 minute = current.server_clock.game_minute()
                 clock_text = (f"{int(minute) // 60:02d}:"
@@ -1170,6 +1173,7 @@ class DashboardState:
             "skills": sorted(skills, key=lambda skill: (-skill["level"], skill["name"])),
             "farm_spots": self.analyzer_farm_spots(),
             "navigation_spots": navigation_spot_catalog(self.graph),
+            "reading_spots": reading.catalog(self.graph),
             "actions": self.client.action_history[-200:],
             "decisions": self.client.decision_history[-500:],
             "current_action": (self.client.action_history[-1]
@@ -1464,6 +1468,11 @@ class WebControlServer:
         self._key_refusals_logged_at = 0.0
         # Whether the unpersistable-Stop warning was logged (once).
         self._unkept_stop_warned = False
+        # The request being handled (_set_task), and the last task the
+        # dashboard started with the request that built it: a reading
+        # trip returns to it (_resume_request).
+        self._posting: dict[str, Any] = {}
+        self._posted: tuple[BotTask, dict[str, Any]] | None = None
         self._key_refusals_unlogged = 0
         client.metrics.attach(engine)
         # The Sera tab's chat (sera_chat.py): off unless the owner set --chat-url.
@@ -2114,7 +2123,43 @@ class WebControlServer:
             await self.client.set_combat(False)
             await self.client.clear_target()
         self.engine.set_task(task)
+        self._posted = (task, dict(self._posting))
         return {"ok": True, "task": task.name}
+
+    def _resume_request(self) -> dict[str, Any] | None:
+        """The request that restarts her current task after a reading
+        trip: the one the dashboard started it with; for autoplay started
+        at launch, autoplay to its level; a running trip's own; else None."""
+        current = self.engine.task
+        if current is None:
+            return None
+        if isinstance(current, reading.ReadingTripTask):
+            return current.resume
+        if self._posted is not None and self._posted[0] is current and \
+                self._posted[1].get("type") not in (None, "", "stop", "reading_trip"):
+            return dict(self._posted[1])
+        if isinstance(current, AutoplayTask):
+            return {"type": "autoplay", "until_level": current.target_level}
+        return None
+
+    async def _resume_after_trip(self, request: dict[str, Any]) -> None:
+        """Restart the task she had before a reading trip (the engine's
+        follow-up, TaskEngine._follow_up), as the dashboard would."""
+        attempts = [dict(request)]
+        if request.get("analyzer_spot") and request.get("legs"):
+            # The spot may have left the ranking meanwhile: its legs then.
+            attempts.append({key: value for key, value in request.items()
+                             if key != "analyzer_spot"})
+        for attempt in attempts:
+            try:
+                result = await self._set_task(attempt)
+            except ValueError as error:
+                log.warning("reading trip: could not return to %s: %s",
+                            attempt.get("type"), error)
+                self.client.record_action("reading-trip-return-failed", str(error)[:200])
+                continue
+            self.client.record_action("reading-trip-return", str(result.get("task", "")))
+            return
 
     def _ranked_spot(self, spot_id: str) -> dict[str, Any]:
         """A spot from the analyzer's current ranking, for any objective,
@@ -2130,6 +2175,7 @@ class WebControlServer:
 
     async def _set_task(self, data: dict[str, Any]) -> dict[str, Any]:
         kind = str(data.get("type", ""))
+        self._posting = data if isinstance(data, dict) else {}
         if getattr(self.engine, "operator_hold", "") and kind != "stop":
             raise ValueError("an operator assist is running; start tasks after it ends")
         if kind == "stop":
@@ -2190,6 +2236,17 @@ class WebControlServer:
             if data.get("x") not in (None, "") and data.get("y") not in (None, ""):
                 xy = (int(data["x"]), int(data["y"]))
             return await self._replace_task(NavigateTask(self.graph, destination, xy))
+        if kind == "reading_trip":
+            label, maps = reading.resolve(
+                self.graph, str(data.get("destination", "")),
+                int(self.client.state.stats.get("level", 0) or 0))
+            resume = (self._resume_request()
+                      if data.get("return_after", True) not in (False, "false", "0", 0)
+                      else None)
+            return await self._replace_task(reading.ReadingTripTask(
+                self.graph, maps, label=label, resume=resume,
+                follow_up=(functools.partial(self._resume_after_trip, resume)
+                           if resume else None)))
         if kind == "farm":
             zone, target, item = (str(data.get(key, ""))
                                   for key in ("zone", "target", "item"))
