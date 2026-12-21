@@ -446,9 +446,11 @@ def heal_unanswered(heal: str, count: int, *, stats: dict[str, Any],
                 "A heal she sent got no answer from the server (no heal, no "
                 "refusal and, for a cast, no new action timer) and was sent "
                 "again. No swing of hers answered in its place, so it was not "
-                "the known melee race. The server drops a cast without a word "
-                "when it finds no such spell or skill, or her action timer "
-                "still runs; which one is not known from her side."),
+                "the known melee race. A server older than Classic pull "
+                "request 702 drops a cast without a word when it finds no "
+                "such spell or skill, or her action timer still runs; a "
+                "newer one says which, so there a cast with no word is "
+                "another fault."),
             "where": prose("Her safety policy (tasks.py ", name("SafetyPolicy._heal"),
                            ", ", name("SafetyPolicy._settle_heal"), "); the server's ",
                            name("socket/request.c"), " FIRE checks."),
@@ -764,7 +766,10 @@ def _signature(text: str) -> str:
 # handler (socket_command_fire) returns without a word, and without a new
 # action timer, when it finds no such spell, skill or ranged weapon, when
 # the skill check fails, and while her action timer still runs; a FIRE it
-# takes always gets a new timer. Her records show two readings (owner
+# takes always gets a new timer. Since
+# https://github.com/atrinik/classic/pull/702 the server says why it drops
+# one, and a drop it said a word about, or one just after such a word
+# (tasks.fire_told_recently), never counts. Her records show two readings (owner
 # decision, 2026-12-17: both are filed): a heal or cone cast followed by
 # her automatic swing's action timer and no message ("timer"), and one
 # that no timer and no recognised text answered at all ("unanswered").

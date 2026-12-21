@@ -2405,6 +2405,26 @@ Now (`SafetyPolicy.enforce`, `_heal`):
   before the send. While a cast waits for its answer, a fielded cone
   caster's next cone waits too, for up to `heal_confirm_seconds`
   (`cast_timer_ready`), so the cone's timer never answers for the heal.
+- **The server says why it drops a cast** (2026-12-21,
+  https://github.com/atrinik/classic/pull/702; an older server says
+  nothing, and all of the above holds as it was). `fire_refusal` reads its
+  words as the cast's answer:
+  - "You are still recovering.": her action timer still ran on the server.
+    If her swing's timer answered too it is the race above
+    (`heal-lost-to-swing`). Otherwise the client's countdown ended before
+    the server's: it is recorded as `heal-recovering` and sent again after
+    two server ticks (`HEAL_RECOVERING_RETRY_SECONDS`), not after a second
+    of waiting for an answer;
+  - "You don't have that spell or skill." or "You lack the skill to use
+    that.": recorded as `heal-refused`, and that heal gives way to her
+    others for 20 s, as a refused device does (below).
+
+  The server says it once per action timer, and at most once a second, so
+  a cast it drops just after gets no word. Such a cast
+  (`fire_told_recently`) is recorded as `heal-recovering` too. None of
+  these is a silent drop: they count neither towards the `heal_unanswered`
+  draft nor towards the server-silence draft, and nor does a dropped cone
+  the server said a word about.
 - **Only a true drop is feedback.** A heal with no answer, and for a cast
   no timer either, for `heal_confirm_seconds` (1 s) was dropped with no
   swing of hers in the way (an unknown item, a failed skill check, or a

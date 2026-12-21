@@ -2994,7 +2994,10 @@ there.
   wand or a cone cast that no timer and no recognised text answered
   (`heal-unconfirmed` for a FIRE, `cast-dropped` with no update). A cone
   answered by another timer may be a cast refused with a word and never
-  counts, nor does a potion or scroll. A cause is drafted once it counted
+  counts, nor does a potion or scroll. Nor does a FIRE the server said it
+  dropped ("You are still recovering." and the like, since
+  https://github.com/atrinik/classic/pull/702), or one dropped just after
+  such a word, which it says once per action timer. A cause is drafted once it counted
   5 or more on 3 or more days of the last 14: one aggregate draft, an item
   per cause with its total, days and the authored spell names (an item
   only as "a heal item"). It differs from `heal_unanswered`
