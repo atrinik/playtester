@@ -23,6 +23,7 @@ try:
 except ModuleNotFoundError:
     from world_content_audit import load_archetypes
 
+from . import ailments
 from . import constants as c
 from . import danger, self_improvement
 from .targeting import select_target, target_set_aside
@@ -387,6 +388,52 @@ def recent_hostile_attackers(client: AtrinikClient,
         if match:
             attackers.add(match.group(1).strip())
     return attackers
+
+
+@lru_cache(maxsize=1)
+def authored_monster_speeds() -> dict[str, float]:
+    """The fastest authored speed (moves a server tick, idle) of each
+    monster, by folded name; empty without content."""
+    try:
+        records = load_archetypes()
+    except Exception as error:
+        log.warning("monster speeds unavailable: %s", error)
+        return {}
+    speeds: dict[str, float] = {}
+    for arch, record in records.items():
+        attrs = record.get("attrs", {})
+        if str(attrs.get("monster", "0")).strip() != "1":
+            continue
+        try:
+            speed = abs(float(attrs.get("speed", 0) or 0))
+        except (TypeError, ValueError):
+            continue
+        name = plain(str(attrs.get("name") or arch))
+        speeds[name] = max(speeds.get(name, 0.0), speed)
+    return speeds
+
+
+# A monster with an enemy moves at four times its authored speed (server
+# living.c, set_mobile_speed: its base speed, once more unless slowed, and
+# twice more while it has an enemy).
+CHASE_SPEED_FACTOR = 4.0
+# She outruns one this many times slower than her: a step lost to a door or
+# a corner does not let it catch up.
+OUTRUN_MARGIN = 1.25
+
+
+def outruns(client: AtrinikClient, obj, authored: float = 0.0) -> bool:
+    """Whether she is fast enough to pass this creature and leave it behind:
+    her live speed against its chase speed. ``authored``: a faster speed its
+    spawn gives it. One whose speed the content does not name is not
+    outrun."""
+    speeds = authored_monster_speeds()
+    speed = max(authored, *(
+        speeds.get(plain(name), 0.0) for name in
+        (obj.name, map_object_visual_name(client, obj)) if name), 0.0)
+    hers = float(client.state.stats.get("speed", 0) or 0)
+    return bool(speed and
+                hers >= speed * CHASE_SPEED_FACTOR * OUTRUN_MARGIN)
 
 
 # Passers-by (COMBAT.md, "Passers-by on the way", owner decisions
@@ -3990,12 +4037,15 @@ class InventoryCapabilityTask(BotTask):
 
     PURPOSE_IDENTIFY = "identify"
     PURPOSE_DISEASE = "disease"
+    PURPOSE_POISON = "poison"
+    PURPOSE_CONFUSION = "confusion"
     PURPOSE_DEPLETION = "depletion"
     TIMEOUT_SECONDS = 8.0
 
     def __init__(self, purpose: str):
         if purpose not in (
                 self.PURPOSE_IDENTIFY, self.PURPOSE_DISEASE,
+                self.PURPOSE_POISON, self.PURPOSE_CONFUSION,
                 self.PURPOSE_DEPLETION):
             raise ValueError(f"unknown inventory capability {purpose!r}")
         super().__init__(f"inventory-capability:{purpose}")
@@ -4022,11 +4072,16 @@ class InventoryCapabilityTask(BotTask):
         spell_names = {
             cls.PURPOSE_IDENTIFY: ("identify",),
             cls.PURPOSE_DISEASE: ("cure disease", "restoration"),
+            cls.PURPOSE_POISON: ("cure poison", "restoration"),
+            cls.PURPOSE_CONFUSION: ("cure confusion", "restoration"),
             cls.PURPOSE_DEPLETION: ("remove depletion",),
         }[purpose]
         item_names = {
             cls.PURPOSE_IDENTIFY: ("identify",),
             cls.PURPOSE_DISEASE: ("cure illness", "cure disease"),
+            # The content's cure for poison is the potion of cure sickness.
+            cls.PURPOSE_POISON: ("cure sickness", "cure poison"),
+            cls.PURPOSE_CONFUSION: ("cure confusion",),
             cls.PURPOSE_DEPLETION: ("remove depletion",),
         }[purpose]
         sp = int(client.state.stats.get("sp", 0) or 0)
@@ -4076,7 +4131,10 @@ class InventoryCapabilityTask(BotTask):
                 item.item_type == c.TYPE_FORCE and
                 item.name.casefold() == "depletion"
                 for item in client.state.inventory)
-        return "you are healed from disease" in self._feedback(client)
+        if (getattr(client.state, "statuses_known", False) and
+                not ailments.active(client.state, self.purpose)):
+            return True
+        return ailments.cured_text(self.purpose, [self._feedback(client)])
 
     async def _finish_after_device_restore(
             self, client: AtrinikClient, success: bool, reason: str) -> None:
@@ -4195,6 +4253,11 @@ class FarmTask(BotTask):
     # routes through the squares the pull plan keeps out of, and once no
     # way is left even so, gives up the patrol (patrol_stalled).
     PATROL_STALL_SECONDS = 180.0
+    # A patrol square with no way round the kept-out squares is passed over
+    # this often before she walks through them (press_on), never where this
+    # many spawns would wake at once.
+    PATROL_PASS_OVERS = 1
+    PATROL_CROWD = 3
     # Patrol ticks farther apart than this (seconds: a fight, a rest, loot,
     # a detour in between) are no one stall.
     PATROL_STALL_GAP_SECONDS = 15.0
@@ -4731,6 +4794,12 @@ class FarmTask(BotTask):
         self.patrol_stalled = False
         # When a retreat last noted holding her square (retreat-hold).
         self._retreat_hold_noted_at = float("-inf")
+        # Whether the last retreat held her square (retreat-hold).
+        self._retreat_held = False
+        # How often each patrol square was passed over for want of a way
+        # round the kept-out squares, and those she presses on to (press_on).
+        self._patrol_passed_over: dict[tuple[int, int], int] = {}
+        self._patrol_pressed: set[tuple[int, int]] = set()
         self.map_bounds: tuple[int, int] | None = None
         # Filled by NavigateThenTask from the authored world graph. Keeping
         # the node here lets combat distinguish ground the player can enter
@@ -9988,7 +10057,8 @@ class FarmTask(BotTask):
         value = re.sub(r"\.\d+$", "", str(value).casefold().replace("_", " "))
         return " ".join(sorted(value.split()))
 
-    def out_of_league(self, client: AtrinikClient, obj) -> bool:
+    @classmethod
+    def out_of_league(cls, client: AtrinikClient, obj) -> bool:
         """Whether this creature's kind out-healed her lately (out_healed).
 
         The kind is matched exactly, by its name or visual name (a mark for
@@ -10003,9 +10073,9 @@ class FarmTask(BotTask):
         for kind, until in list(store.items()):
             if until <= now:
                 store.pop(kind, None)
-        names = {self._kind_key(obj.name),
-                 self._kind_key(map_object_visual_name(client, obj))}
-        return any(self._kind_key(kind) in names for kind in store)
+        names = {cls._kind_key(obj.name),
+                 cls._kind_key(map_object_visual_name(client, obj))}
+        return any(cls._kind_key(kind) in names for kind in store)
 
     def out_of_league_idle(self, client: AtrinikClient, obj,
                            hostile_contact: bool) -> bool:
@@ -10670,6 +10740,7 @@ class FarmTask(BotTask):
                 recorder("retreat-hold",
                          f"nearest={nearest_now} hp={ratio:.0%} "
                          f"reason=no-gain")
+            self._retreat_held = True
             self._last_action = now
             return True
         hp = int(client.state.stats.get("hp", 0) or 0)
@@ -11882,6 +11953,43 @@ class FarmTask(BotTask):
         self.patrol_stalled = True
         return False
 
+    def press_on(self, client: AtrinikClient, here: tuple[int, int],
+                 goal: tuple[int, int], excluded: set[tuple[int, int]],
+                 passer_squares, *, safe: bool) -> tuple[int, bool]:
+        """Her step to a patrol square with no way round the kept-out
+        squares (patrol_step's answer), through them.
+
+        Those squares are the plan's, not a creature's: waiting never opens
+        them. The other squares get their turn first; one passed over
+        PATROL_PASS_OVERS times is walked to while she is ``safe`` (at or
+        above her heal line, nothing hitting her or awake to her), but never
+        where PATROL_CROWD spawns or more would wake at once. Whatever does
+        is fought under her danger, graded-line and pack rules. Otherwise
+        she holds, and patrol_stall bounds that."""
+        if not safe:
+            return 0, False
+        if goal not in self._patrol_pressed:
+            passed = self._patrol_passed_over.get(goal, 0) + 1
+            self._patrol_passed_over[goal] = passed
+            if passed <= self.PATROL_PASS_OVERS:
+                return 0, False
+        reached: dict[tuple[int, int], int] = {}
+        for x, y, radius in {*self.resident_spawns}:
+            for px in range(x - radius, x + radius + 1):
+                for py in range(y - radius, y + radius + 1):
+                    reached[(px, py)] = reached.get((px, py), 0) + 1
+        crowded = {point for point, count in reached.items()
+                   if count >= self.PATROL_CROWD}
+        direction, through = self.patrol_step(
+            here, goal, excluded | crowded, passer_squares)
+        if direction and goal not in self._patrol_pressed:
+            self._patrol_pressed.add(goal)
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder("patrol-press-on", f"goal={goal[0]},{goal[1]} "
+                                            "reason=kept-out-squares")
+        return direction, through
+
     def patrol_step(self, here: tuple[int, int], goal: tuple[int, int],
                     excluded: set[tuple[int, int]],
                     passer_squares) -> tuple[int, bool]:
@@ -12361,10 +12469,16 @@ class FarmTask(BotTask):
                     return
                 self._last_threat_origin = (
                     m.path, m.world_x, m.world_y, now)
-            if await self.low_health_retreat(client):
+            self._retreat_held = False
+            if (await self.low_health_retreat(client) and
+                    not self._retreat_held):
                 return
-            await self.invisible_contact_retreat(client)
-            return
+            if not self._retreat_held:
+                await self.invisible_contact_retreat(client)
+                return
+            # Healthy, whatever hit her far off and in view, and no step
+            # gaining on it: she farms on rather than stand and wait for it
+            # to leave. Her health lines below still turn her back.
         fighters_near = [entry for entry in safety_threats
                          if entry[0] <= 4 and active_threat(entry)]
         dynamic_flee = self.pack_flee_line(client, fighters_near)
@@ -13013,9 +13127,31 @@ class FarmTask(BotTask):
                          self.pull_avoidance.get(goal, set()))
                 blocks = {(x, y) for path, x, y in self._patrol_blocked
                           if path == client.state.map.path}
-                direction, self._patrol_step_through = self.patrol_step(
-                    here, goal, blocks | avoid, passer_squares)
+                # Round one that out-healed her, where a way goes round it:
+                # it is not fought, so its reach is no place to walk.
+                wary = {
+                    (px, py) for distance, x, y, obj in threats
+                    if self.out_of_league(client, obj)
+                    for reach in (self.detection_radius(client, obj),)
+                    for px in range(m.world_x + x - cx - reach,
+                                    m.world_x + x - cx + reach + 1)
+                    for py in range(m.world_y + y - cy - reach,
+                                    m.world_y + y - cy + reach + 1)}
+                direction = 0
+                if wary:
+                    direction, self._patrol_step_through = self.patrol_step(
+                        here, goal, blocks | avoid | wary, passer_squares)
+                if not direction:
+                    direction, self._patrol_step_through = self.patrol_step(
+                        here, goal, blocks | avoid, passer_squares)
                 hold_reason = "no-step"
+                if not direction and avoid and here != goal:
+                    direction, self._patrol_step_through = self.press_on(
+                        client, here, goal, blocks | wary, passer_squares,
+                        safe=(ratio >= self.safety.heal_below and
+                              not hostile_contact and
+                              not any(active_threat(entry)
+                                      for entry in safety_threats)))
                 if not direction and blocks:
                     # Live on 2026-12-18 squares learned as blocked cut
                     # every way to her one patrol square at Torathog's

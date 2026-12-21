@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from . import ailments
 from . import builds
 from . import constants as c
 from .catalog_quest_tasks import (AllFormalQuestsTask, CatalogQuestTask,
@@ -1162,6 +1163,13 @@ class DashboardState:
                 int(state.stats.get("exp", 0) or 0)),
             "target": self.target(),
             "conditions": {
+                # Diseases, poison and passing effects on her (ailments).
+                "ailments": [
+                    {"kind": status.kind, "name": status.name,
+                     "cost": (ailments.disease_cost(status.name)
+                              if status.kind == ailments.DISEASE else "")}
+                    for status in ailments.active(state)],
+                "ailments_known": state.statuses_known,
                 "depletion_points": state.depletion_points,
                 "depletion_points_known": state.depletion_points_known,
                 "depletion_threshold":

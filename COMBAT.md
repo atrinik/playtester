@@ -4020,13 +4020,82 @@ What she does now:
   without `analyzer_spot`. The MCP tool already refuses both together. The
   dashboard posts the spot's own legs, so its answer is unchanged.
 
-Accepted limits: on this spot each farm trip still holds about three
-minutes before routing through, because the pull plan's own-radius
-avoidance is unchanged; a lone pull square reachable only through its own
-spawn's radius is a planner question, left for a follow-up. A real unseen
+Since then she no longer waits those three minutes where it is safe to walk
+on ("Patrols in her way", below).
+
+Accepted limits: a real unseen
 attacker at full health with a far, non-attacking hostile in view now gets
 a hold, not a sideways step; the unseen-contact retreat and the heal line
 still apply.
+
+## Ailments (owner request, 2026-12-21)
+
+Live she had tapeworms for hours, a potion of cure illness in her pack: her
+disease check knew a few messages by heart, and theirs was not one. A
+disease never ends by itself; only a cure removes it (server `disease.c`).
+
+- **Told apart by the server** (`ailments.py`). PLAYER_STATUS names each
+  effect on her: a disease, poison, confusion, blindness, slowness,
+  paralysis, and the seconds it has left. Its snapshot at login makes it the
+  authority (`GameState.statuses_known`). Before that, or after a malformed
+  packet (ignored, the connection kept), her messages stand in: any authored
+  disease's symptom ("tapeworms hit you ...") counts.
+- **What it costs** (`disease_costs`), from the authored disease: food,
+  mana, stats or health. One that costs next to nothing (warts) is harmless;
+  one the content does not name counts as a cost.
+- **The cure she has comes first**, on the farm between fights and loot
+  (`InventoryCapabilityTask`): spell, rod, wand, scroll, then potion. The
+  content's potions are cure illness for a disease and cure sickness for
+  poison. Any disease is cured that way, harmless or not; poison only with
+  `POISON_CURE_SECONDS` (15 s) or more left. Blindness, slowness and
+  paralysis have no cure and wear off.
+- **Else a trip, for a disease that costs her** (`_disease_cure_trip`), with
+  3,000 copper or more: the nearest priest she can reach (cure disease,
+  1,000 copper), ranked off the loop while she farms on; if none, or that
+  trip failed, the shop's potion of cure illness. After a temple cure no new
+  trip for `DISEASE_TRIP_SECONDS` (2 h): what infected her may do so again.
+  Poison is over before any trip would end.
+- **Recorded** as `ailment` (what, its cost, `decision=cure via=...`,
+  `trip` or `carry-on reason=...`) whenever one of these changes, and
+  `ailment-trip`. `/api/state` lists them under `conditions.ailments`.
+
+Accepted limits: the cures run in the farm circuit, so a quest walk does not
+stop for one, and she drinks none mid-fight.
+
+## Patrols in her way (owner request, 2026-12-21)
+
+She waited for things to leave. Where she is in no other danger she now acts.
+
+- **Squares only the pull plan keeps shut** (`FarmTask.press_on`). No
+  waiting opens them. A patrol square with no way round them is passed over
+  once, so squares with an open way get their turn, and then walked to
+  through them (`patrol-press-on`, once per square and farm), while she is
+  at or above her heal line with nothing hitting her or awake to her. She
+  keeps out of any square where `PATROL_CROWD` (3) spawns would wake at
+  once. What wakes is fought under her danger, graded-line and pack rules.
+  This also ends the endless wait on a patrol square of her own whose
+  neighbours were shut. When it does not apply, the 180 s stall bound stands.
+- **An attacker far off** (`retreat-hold`, on the unseen-contact path): she
+  goes on with her patrol instead of standing until it leaves. Her health
+  lines still turn her back.
+- **A kind that out-healed her** is not fought; her patrol goes round its
+  detection radius where a way does.
+- **On a walk, one she outruns** (`_slips_by`, `tasks.outruns`). When a lone
+  creature's halo alone closes her way, she runs past at once
+  (`navigation-halo-yield`) rather than wait `HALO_YIELD_SECONDS`, if her
+  live speed is `OUTRUN_MARGIN` (1.25) times its chase speed: four times the
+  authored one (server `set_mobile_speed`). An unknown speed waits.
+- **On a walk, one that stands in her way** (`_hostile_in_way`,
+  `navigation-hostile-in-way`). No way goes round it: she fights it, hit or
+  not, as she does a passer-by in her way. Only one in her league (its
+  authored level known and under `DANGEROUS_LEVEL_GAP` (4) above hers, not a
+  kind that out-healed her), with nothing else but passers-by within
+  `PASSER_CLEAR`, at or above her heal line, and on no care crossing or
+  critical escape. It stays her fight while alone and in reach, down to her
+  flee line.
+
+Accepted limit: on the farm she does not run past a kind that out-healed
+her, as she would stay on its map with it behind her.
 
 ## Safe squares and approach discipline (2026-11-26)
 

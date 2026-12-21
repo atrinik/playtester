@@ -104,6 +104,7 @@ C_SOUND_AMBIENT = int(ServerToClientCommand.SOUND_AMBIENT)
 C_INTERFACE = int(ServerToClientCommand.INTERFACE)
 C_NOTIFICATION = int(ServerToClientCommand.NOTIFICATION)
 C_KEEPALIVE = int(ServerToClientCommand.KEEPALIVE)
+C_PLAYER_STATUS = int(ServerToClientCommand.PLAYER_STATUS)
 C_ACCESS_RESULT = int(ServerToClientCommand.ACCESS_RESULT)
 C_ACCESS_POLICY = int(ServerToClientCommand.ACCESS_POLICY)
 

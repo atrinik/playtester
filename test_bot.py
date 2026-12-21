@@ -7586,6 +7586,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client = self._combat_client()
         task = self._patrol_farm(client)
         task.pull_avoidance = {(7, 9): {(4, y) for y in range(14)}}
+        # Three spawns reach every square between: too many to press on.
+        task.resident_spawns = [(4, y, 7) for y in (6, 7, 8)]
         for _ in range(3):
             task._last_action = 0
             asyncio.run(task.tick(client))
@@ -7615,6 +7617,71 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIsNone(task._patrol_stall_since)
         # Steps on keep going through them, with no new stall to wait out.
         self.assertEqual(len(client.direct_moves), 2)
+
+    def test_farm_patrol_presses_on_through_the_plans_kept_out_squares(self):
+        # Live on 2026-12-21 (Underground City II) she held three minutes a
+        # farm trip, and for good on a patrol square, for squares only the
+        # pull plan keeps shut. Safe, she passes the square over once, then
+        # walks through them.
+        client = self._combat_client()
+        task = self._patrol_farm(client)
+        task.pull_avoidance = {(7, 9): {(4, y) for y in range(14)}}
+        task.resident_spawns = [(4, 9, 3), (7, 6, 3)]
+        for _ in range(2):
+            self.assertEqual(client.direct_moves, [])
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertEqual(
+            [entry for entry in client.recorded
+             if entry[0] == "patrol-press-on"],
+            [("patrol-press-on", "goal=7,9 reason=kept-out-squares")])
+        self.assertNotIn("patrol-stall",
+                         [action for action, _ in client.recorded])
+
+    def test_farm_patrol_presses_on_only_while_safe(self):
+        def tick(**stats):
+            client = self._combat_client()
+            client.state.stats.update(hp=100, maxhp=100, **stats)
+            task = self._patrol_farm(client)
+            task.pull_avoidance = {(7, 9): {(4, y) for y in range(14)}}
+            return client, task, task.press_on
+
+        client, task, press_on = tick()
+        for _ in range(3):
+            self.assertEqual(press_on(client, (1, 11), (7, 9), set(), {},
+                                      safe=False), (0, False))
+        # Nor where three spawns would wake at once.
+        task.resident_spawns = [(4, y, 7) for y in (6, 7, 8)]
+        for _ in range(3):
+            self.assertEqual(press_on(client, (1, 11), (7, 9), set(), {},
+                                      safe=True), (0, False))
+        task.resident_spawns = [(4, 7, 7)]
+        self.assertTrue(press_on(client, (1, 11), (7, 9), set(), {},
+                                 safe=True)[0])
+
+    def test_farm_patrol_goes_round_a_kind_that_out_healed_her(self):
+        client = self._combat_client()
+        client.state.stats.update(hp=100, maxhp=100)
+        task = self._patrol_farm(client, at=(1, 5), goal=(11, 5))
+        # A troll five squares east on her row; it is not fought.
+        client.state.map.tile(13, 8).objects[3] = MapObject(
+            3, 1, 0, 0, name="cave troll", target_id=300, target_hp=100)
+        task.aggressive_detection_ranges = {"cave troll": 3}
+        task._last_action = 0
+        client.out_of_league_kinds = {"cave troll": time.monotonic() + 600}
+        steps = []
+        for _ in range(3):
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+            steps.append(c.DIRECTION_DELTAS[client.direct_moves[-1][0]])
+            m = client.state.map
+            m.world_x += steps[-1][0]
+            m.world_y += steps[-1][1]
+            m.tiles.clear()
+            m.tile(8 + 6 - m.world_x, 8 + 5 - m.world_y).objects[3] = MapObject(
+                3, 1, 0, 0, name="cave troll", target_id=300, target_hp=100)
+            self.assertGreater(max(abs(m.world_x - 6), abs(m.world_y - 5)), 3)
 
     def test_farm_patrol_stall_with_no_way_at_all_gives_the_patrol_up(self):
         client = self._combat_client()
@@ -7659,6 +7726,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client = self._combat_client()
         task = self._patrol_farm(client)
         task.pull_avoidance = {(7, 9): {(4, y) for y in range(14)}}
+        # Three spawns reach every square between: too many to press on.
+        task.resident_spawns = [(4, y, 7) for y in (6, 7, 8)]
         asyncio.run(task.tick(client))
         task._patrol_stall_since -= task.PATROL_STALL_SECONDS
         task._patrol_ticked_at -= task.PATROL_STALL_GAP_SECONDS + 1
@@ -7693,6 +7762,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client = self._combat_client()
         task = self._patrol_farm(client)
         task.pull_avoidance = {(7, 9): {(4, y) for y in range(14)}}
+        # Three spawns reach every square between: too many to press on.
+        task.resident_spawns = [(4, y, 7) for y in (6, 7, 8)]
         ring = {("/test", 1 + dx, 11 + dy) for dx, dy in
                 c.DIRECTION_DELTAS.values() if (dx, dy) != (0, 0)}
         task._patrol_blocked = set(ring)
@@ -12207,6 +12278,23 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(asyncio.run(task.low_health_retreat(client)))
         self.assertEqual(client.direct_moves, [])
 
+    def test_farm_tick_farms_on_rather_than_hold_from_a_far_attacker(self):
+        # Shot at from over the seam, at full health, with no step gaining:
+        # she patrols on rather than stand until it leaves.
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        task.patrol = [(23, 2)]
+        client.state.messages = [
+            (time.time(), 2, "ff0000",
+             "skeleton priest hit you for 3 (0) magic damage.")]
+        task._last_threat_origin = ("/test", 20, 2, time.monotonic())
+        asyncio.run(task.tick(client))
+        self.assertIn("retreat-hold",
+                      [action for action, _ in client.recorded])
+        self.assertEqual(
+            [c.DIRECTION_DELTAS[move[0]][0] for move in client.direct_moves],
+            [1])
+
     def test_farm_tick_takes_no_retreat_for_an_ailment_tick(self):
         client = self._combat_client()
         task = self._corridor_retreat(client)
@@ -15258,6 +15346,78 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                     self.assertEqual(client.combat[-1], True)
                     self.assertIn(("navigation-passer-in-way", "target=901"),
                                   client.decisions)
+
+    def _patrol_in_way(self, level=50, golem_x=19):
+        """The dry row with a wandering golem of her own league on it, once
+        her own plan has found no way on."""
+        client, task = self._passer_corridor("/farm")
+        task.navigation.graph.monster_levels["lava golem"] = level
+        self._golem_at(client, golem_x)
+        asyncio.run(task._defend_while_navigating(client))
+        asyncio.run(task.navigation._click_path(client, 0, 13))
+        self.assertTrue(task.navigation._no_route_since)
+        task._last_defense_action = 0.0
+        return client, task
+
+    def test_a_wandering_hostile_in_her_way_is_fought(self):
+        """Owner request, 2026-12-21: a patrol in her league that stands in
+        her way is dealt with, not waited out, though it never hit her."""
+        client, task = self._patrol_in_way()
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets[-1][2], 901)
+        self.assertEqual(client.combat[-1], True)
+        self.assertIn(("navigation-hostile-in-way", "target=901 level=50"),
+                      client.decisions)
+        # Hers while it is alone; a second one near ends that.
+        self._golem_at(client, 18, target_id=902)
+        asyncio.run(task._defend_while_navigating(client))
+        self.assertEqual(task._way_blocker_id, 0)
+
+    def test_a_hostile_in_her_way_is_left_out_of_her_league_or_in_danger(self):
+        def out_healed(client, task):
+            client.out_of_league_kinds = {
+                "lava golem": time.monotonic() + 600}
+
+        def hurt(client, task):
+            client.state.stats["hp"] = int(
+                330 * task.safety.heal_below) - 1
+
+        def company(client, task):
+            self._golem_at(client, 17, target_id=902)
+
+        for level, change in ((50, out_healed), (50, hurt), (50, company),
+                              (58, None), (0, None)):
+            with self.subTest(level=level, change=change):
+                client, task = self._patrol_in_way(level)
+                if change is not None:
+                    change(client, task)
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertNotIn(
+                    "navigation-hostile-in-way",
+                    [action for action, _ in client.decisions])
+
+    def test_she_runs_past_a_lone_slower_creature_at_once(self):
+        """Its halo alone closes her way and she outruns it: no wait."""
+        for speed, company, passes in ((0.9, False, True), (0.1, False, False),
+                                       (0.9, True, False)):
+            with self.subTest(speed=speed, company=company):
+                client, task = self._shore_corridor()
+                client.state.stats["speed"] = speed
+                client.state.map.tile(4, 7).objects[3] = MapObject(
+                    3, 1, 0, 0, name="brown bat", target_id=900,
+                    target_hp=100)
+                if company:
+                    client.state.map.tile(2, 8).objects[3] = MapObject(
+                        3, 2, 0, 0, name="brown bat", target_id=901,
+                        target_hp=100)
+                with patch("atrinik_bot.tasks.authored_monster_speeds",
+                           return_value={"brown bat": 0.06}):
+                    for _ in range(2):
+                        self.assertFalse(asyncio.run(
+                            task._defend_while_navigating(client)))
+                self.assertEqual(
+                    ("navigation-halo-yield", "targets=900")
+                    in client.decisions, passes)
 
     def test_a_passer_by_blocking_her_stays_her_fight_as_it_steps(self):
         """The golem blocking the dry row steps towards her mid-fight: it
@@ -64255,6 +64415,9 @@ from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
 from .test_knowledge import (CuriosityTests, KnowledgeCaptureTests,  # noqa: E402,F401
                              LeadReaderTests,
                              SlowExamineTests)
+
+# Diseases, poison and their cures (test_ailments.py).
+from .test_ailments import (AilmentCureTests, StatusPacketTests)  # noqa: E402,F401
 
 # Owner-started reading trips (test_reading.py).
 from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
