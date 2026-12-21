@@ -829,6 +829,7 @@ class AtrinikClient:
                 if isinstance(key, str) and key and
                 isinstance(at, (int, float)) and not isinstance(at, bool) and
                 math.isfinite(at) and at > 0), key=lambda entry: entry[1]))
+            self.state.unpaid_stock = {}
             quarantine = record.get("farm_zone_quarantine", {})
             if isinstance(quarantine, dict):
                 now = time.time()
@@ -980,6 +981,7 @@ class AtrinikClient:
             self.state.route_map_visits, self.state.route_edge_uses = {}, {}
             self.state.vendor_quotes = {}
             self.state.upgrade_purchases = {}
+            self.state.unpaid_stock = {}
             self.state.farm_zone_quarantine = {}
             self.state.farm_xp_yield = {}
             self.state.combat_kinds = {}

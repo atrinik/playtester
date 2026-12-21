@@ -13009,32 +13009,42 @@ class BuyShopUpgradeTask(BotTask):
         return at is not None and time.time() - at < self.PURCHASE_MEMORY_SECONDS
 
     @classmethod
-    def note_paid(cls, client: AtrinikClient, unpaid: dict[int, str]) -> None:
-        """Remember each purchase once it is paid for. ``unpaid``: the
-        caller's (UpgradeShopSweepTask's) unpaid stock in her pack, tag ->
-        purchase_identity, updated here every tick. Stock is hers only
+    def note_paid(cls, client: AtrinikClient) -> None:
+        """Remember each purchase once it is paid for. Stock is hers only
         once she crosses the shop mat: one that clears ITEM_UNPAID is
         remembered (``client.note_upgrade_purchase``); one that leaves her
-        pack unpaid (back to the shop) is not. Pickup timing does not
-        matter, nor whether this process saw the pickup."""
+        pack unpaid (back to the shop) is not. Her unpaid stock is kept in
+        ``client.state.unpaid_stock`` (tag -> identity and the tags of the
+        paid copies she carried then), so a sweep that ends or fails
+        before she pays leaves it to the next one, which checks before it
+        buys anything. Pickup timing does not matter, nor whether this
+        process saw the pickup. ShopUpgradeSweepTask calls it each tick
+        and after its checkout."""
+        unpaid = getattr(client.state, "unpaid_stock", None)
+        if unpaid is None:
+            return
         noter = getattr(client, "note_upgrade_purchase", None)
         carried = {item.tag: item for item in client.state.inventory}
-        for tag, identity in tuple(unpaid.items()):
+        for tag, (identity, copies) in tuple(unpaid.items()):
             item = carried.get(tag)
             if item is not None and item.flags & c.ITEM_UNPAID:
                 continue
             del unpaid[tag]
-            # Paid under its tag, or (should the server swap it) a paid
-            # item of that identity she did not carry unpaid.
+            # Paid under its tag, or merged (paid) into a new stack: a
+            # paid item of that identity she did not carry before.
             paid = (item is not None or any(
-                not other.flags & c.ITEM_UNPAID and other.tag not in unpaid and
+                not other.flags & c.ITEM_UNPAID and other.tag not in copies and
                 cls.purchase_identity(client, other) == identity
                 for other in carried.values()))
             if paid and identity and noter is not None:
                 noter(identity)
         for item in carried.values():
             if item.flags & c.ITEM_UNPAID and item.tag not in unpaid:
-                unpaid[item.tag] = cls.purchase_identity(client, item)
+                identity = cls.purchase_identity(client, item)
+                unpaid[item.tag] = (identity, frozenset(
+                    other.tag for other in carried.values()
+                    if not other.flags & c.ITEM_UNPAID and
+                    cls.purchase_identity(client, other) == identity))
 
     def _skip_bought_before(self, client: AtrinikClient) -> None:
         """Set aside the stock she bought before, recording each one this
