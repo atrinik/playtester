@@ -7082,11 +7082,12 @@ class FarmTask(BotTask):
         above RECALL_HARD_FLOOR before any heal, or HEAL_FIRST_RATIO with a
         "heal_first" lesson for them. The graded step before a recall:
         heal, then rejoin. Never above 0.98, and 0.0 unless the heal she
-        would use now is a healing spell she can afford: she fights on
-        rather than wait idle for SP, and never drinks her potions to top
-        up past her usual lines (those stay for the flee line)."""
+        would use now is a timed heal she can use (a healing spell she can
+        afford, a rod or a wand): she fights on rather than wait idle for
+        SP, and never drinks her potions or reads her scrolls to top up
+        past her usual lines (those stay for the flee line)."""
         heal = self.safety._usable_heal(client)
-        if heal is None or heal.item_type != c.TYPE_SPELL:
+        if heal is None or heal.item_type not in TIMED_HEAL_TYPES:
             return 0.0
         stats = client.state.stats
         maxhp = max(1, int(stats.get("maxhp", 1) or 1))

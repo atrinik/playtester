@@ -87,8 +87,11 @@ class OutlookTests(unittest.TestCase):
                     hit(NOW - 2.8, "goblin", 60, "slash")], NOW, 30.0)
         # Nor one of a kind's pack: blows in one tick are one blow each.
         kobolds = danger.damage_events(
-            [hit(NOW - 1.0, "kobold", 60, "slash") for _ in range(4)], NOW, 30.0)
+            [hit(NOW - 1.0 + 1e-4 * i, "kobold", 60, "slash") for i in range(4)], NOW, 30.0)
         self.assertEqual(danger.worst_single_hitter_burst(kobolds), 60)
+        # One spell's lines 0.4 s apart are one caster's burst, still summed.
+        self.assertEqual(danger.worst_single_hitter_burst(
+            danger.damage_events(LIVE, NOW, 30.0)), 190)
         self.assertEqual(danger.worst_burst(events)[0], 310)
         self.assertEqual(danger.worst_single_hitter_burst(events), 190)
         self.assertEqual(danger.worst_single_hitter_burst([]), 0)
@@ -132,6 +135,10 @@ class LearnedKindsTests(unittest.TestCase):
         kinds = danger.learn_bursts({}, LIVE, now=NOW, seconds=10.0, maxhp=582, share=0.2)
         self.assertEqual(set(kinds), {"fire"})
         self.assertEqual(kinds["fire"]["burst"], 190)
+        # Four of a kind in one tick are a pack, not one kobold's burst.
+        pack = [hit(NOW - 1.0 + 1e-4 * i, "kobold", 40, "slash") for i in range(4)]
+        self.assertNotIn("kobold", danger.learn_bursts(
+            {}, pack, now=NOW, seconds=10.0, maxhp=582, share=0.2))
         self.assertEqual(danger.known_burst(kinds, ["Fire", "drow guard"]), 190)
         # A smaller burst later keeps the worst.
         later = danger.learn_bursts(kinds, [hit(NOW + 5, "fire", 130)], now=NOW + 6,

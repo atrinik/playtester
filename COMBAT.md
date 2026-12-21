@@ -2787,9 +2787,10 @@ The rules (`danger.py`, `tasks.FarmTask`):
   (`SafetyPolicy.enforce` `heal_to`) to where it would not, plus 5%, at
   most 98%, or to 90% when a `heal_first` lesson applies; the heal takes
   the tick, so the cast waits (`cone_fighting` returns False). Only with
-  a healing spell she can afford now: waiting for SP keeps her usual
-  lines, so she never stands idle mid-fight for a heal she cannot pay,
-  and her potions stay for the flee line.
+  a timed heal she can use now (a healing spell she can afford, a rod
+  or a wand): waiting for SP keeps her usual lines, so she never stands
+  idle mid-fight for a heal she cannot pay, and her potions and scrolls
+  stay for the flee line.
 - **Clear packs she wins** (`cone_pack_hopeless`). A pack of up to
   `PACK_CAST_STRONG_MAX` (6), authored casters within her cone's reach
   included, is fought with the cone instead of split when her outlook
@@ -2806,7 +2807,8 @@ The rules (`danger.py`, `tasks.FarmTask`):
   `KIND_BURST_SHARE` (20%) of her maximum health keeps its worst burst
   for a day, and so does the map (`danger.map_key`) for the fight's worst
   burst by one hitter (a pack's blows landing together, of one kind or
-  several, are not summed):
+  several, are not summed: one name's blows within 0.15 s are one tick's,
+  kept as the biggest, for kinds and the map alike):
   a spell's hit line names the spell, not its caster (classic
   `send_attack_msg` prints the hitter, the spell object). Lookups use the
   plain names of the creatures near her, what hit her in the last 30 s

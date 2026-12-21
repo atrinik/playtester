@@ -60,6 +60,9 @@ log = logging.getLogger(__name__)
 # Hits within this many seconds of each other are one burst: a monster's
 # spell lands as several lines in a tick or two (a cone's rings, a storm).
 BURST_SECONDS = 1.5
+# Blows of one name this close together are one server tick's: a kind's
+# pack landing together, not one creature's burst (one_hitter).
+SAME_TICK_SECONDS = 0.15
 # The worst burst is remembered this long: the caster that threw it is
 # still there between its casts.
 BURST_MEMORY_SECONDS = 30.0
@@ -275,6 +278,21 @@ def load_kinds(value: Any, now: float | None = None) -> dict[str, dict[str, floa
     return {name: {"burst": burst, "at": at} for at, name, burst in kept[-MAX_KINDS:]}
 
 
+def one_hitter(events: Sequence[tuple[float, int, str]]) -> list[tuple[float, int, str]]:
+    """``events`` of one name with each server tick's blows as one: blows
+    within SAME_TICK_SECONDS of a group's first are a kind's pack landing
+    together (each drawinfo line is stamped on arrival), kept as the
+    biggest of them."""
+    grouped: list[tuple[float, int, str]] = []
+    for stamp, amount, name in sorted(events):
+        if grouped and stamp - grouped[-1][0] <= SAME_TICK_SECONDS:
+            first, biggest, _ = grouped[-1]
+            grouped[-1] = (first, max(biggest, amount), name)
+        else:
+            grouped.append((stamp, amount, name))
+    return grouped
+
+
 def learn_bursts(kinds: dict, messages: Iterable[Sequence[Any]], *, now: float,
                  seconds: float, maxhp: int, share: float) -> dict[str, dict[str, float]]:
     """``kinds`` with each attacker's worst burst of the last ``seconds``
@@ -286,7 +304,7 @@ def learn_bursts(kinds: dict, messages: Iterable[Sequence[Any]], *, now: float,
         by_kind.setdefault(event[2], []).append(event)
     updated = dict(kinds)
     for name, own in by_kind.items():
-        burst = worst_burst(own)[0]
+        burst = worst_burst(one_hitter(own))[0]
         if burst < share * max(1, maxhp):
             continue
         old = updated.get(name) or {}
@@ -298,14 +316,11 @@ def learn_bursts(kinds: dict, messages: Iterable[Sequence[Any]], *, now: float,
 def worst_single_hitter_burst(events: Sequence[tuple[float, int, str]]) -> int:
     """The worst burst (worst_burst) thrown by any one hitter alone: a
     pack's blows landing together are never summed, whether of different
-    names or of one kind's pack (same-name blows in one tick count as the
-    biggest of them)."""
-    by_name: dict[str, dict[float, int]] = {}
-    for stamp, amount, name in events:
-        ticks = by_name.setdefault(name, {})
-        ticks[stamp] = max(ticks.get(stamp, 0), amount)
-    return max((worst_burst([(stamp, amount, name) for stamp, amount in ticks.items()])[0]
-                for name, ticks in by_name.items()), default=0)
+    names or of one kind's pack (one_hitter)."""
+    by_name: dict[str, list[tuple[float, int, str]]] = {}
+    for event in events:
+        by_name.setdefault(event[2], []).append(event)
+    return max((worst_burst(one_hitter(own))[0] for own in by_name.values()), default=0)
 
 
 def map_key(path: str) -> str:
