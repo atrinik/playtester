@@ -16,16 +16,17 @@ last one.
 - **Off the event loop.** One daemon thread (``sera-leads``) does every
   request and database call. The game's only call is ``offer``: an event
   set, never I/O. Requests are one at a time and at least ``PACE_SECONDS``
-  apart (about one a minute), so the gateway's per-key limits and the
+  apart (at most one a minute; longer after a long one, see Budgets), so the gateway's per-key limits and the
   chat and choices sharing the models keep their room; an endpoint error
   backs off ``BACKOFF_START`` doubling to ``BACKOFF_MAX``.
 - **Budgets.** A text sent is at most ``INPUT_CHARACTERS`` (the medium
   model's context is 16k tokens), with ``MAX_TOKENS`` for qwen3's reasoning
   and the answer (that model always reasons, often for thousands of
   tokens); after a request the next waits at least twice as long as it
-  took (``local_model.background_wait``), so the reader holds the model's
-  node, which serves one request at a time, at most about a third of the
-  time; the digest's input is at most ``DIGEST_INPUT_CHARACTERS``
+  took (``local_model.background_wait``), and the lesson reader too
+  (``local_model.BackgroundGate``), so the background readers together
+  hold the model's node, which serves one request at a time, at most
+  about a third of the time; the digest's input is at most ``DIGEST_INPUT_CHARACTERS``
   within the large model's 8k context. No ``think`` field is ever sent.
 - **Validation.** Strict JSON; a lead is kept only when its kind is one of
   ``LEAD_KINDS`` and its subject appears in the text it came from. Leads
@@ -48,8 +49,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import knowledge
-from .local_model import (BACKGROUND_MAX_TOKENS, BACKGROUND_TEMPERATURE,
-                          BACKGROUND_TIMEOUT, NoAnswer, Refused, RetryableError,
+from .local_model import (BACKGROUND_GATE, BACKGROUND_MAX_TOKENS,
+                          BACKGROUND_TEMPERATURE, BACKGROUND_TIMEOUT,
+                          BackgroundGate, NoAnswer, Refused, RetryableError,
                           Transport, background_wait, endpoint_url, public_host,
                           read_key_file, send, urllib_transport)
 
@@ -237,7 +239,8 @@ class LeadReader:
                  digest_url: str = "", digest_model: str = "", digest_key: str = "",
                  transport: Transport = urllib_transport,
                  clock: Callable[[], float] = time.time,
-                 pace: float = PACE_SECONDS, timeout: float = REQUEST_TIMEOUT):
+                 pace: float = PACE_SECONDS, timeout: float = REQUEST_TIMEOUT,
+                 gate: BackgroundGate = BACKGROUND_GATE):
         self.url = endpoint_url(url)
         self.model = model.strip()
         self.tag = f"leads/{self.model}/{PROMPT_VERSION}"
@@ -248,6 +251,7 @@ class LeadReader:
         self.store, self.character = store, character
         self.transport, self.clock = transport, clock
         self.pace, self.timeout = pace, timeout
+        self.gate = gate
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -327,7 +331,16 @@ class LeadReader:
                                 limit=1, timeout=5.0)
         if not rows:
             return IDLE_SECONDS
-        self._read(memory, character, rows[0])
+        # The medium node is shared with the lesson reader
+        # (local_model.BackgroundGate).
+        wait = self.gate.acquire()
+        if wait:
+            return wait
+        now = self.clock()
+        try:
+            self._read(memory, character, rows[0])
+        finally:
+            self.gate.release()
         return self._paced(now)
 
     def _paced(self, began: float) -> float:

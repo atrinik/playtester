@@ -19742,7 +19742,10 @@ class FarmCircuitTask(BotTask):
                 recent_hostile_contact(client, 15.0)):
             return False
         self._curious_after = ended_at
-        task = await curiosity.outing(client, self.graph)
+        # Its walk defends her by her farm's safety lines.
+        farm = self.child.task if self.child is not None else None
+        task = await curiosity.outing(client, self.graph,
+                                      farm.safety if isinstance(farm, FarmTask) else None)
         if task is None:
             return False
         if task.target.kind != "painting":

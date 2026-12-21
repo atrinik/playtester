@@ -2014,7 +2014,9 @@ of another kind, is dropped. The request carries a strict JSON schema
 and no thinking field (the gateway's rule), at most 6,000 input
 characters and `local_model.BACKGROUND_MAX_TOKENS` (12,288) output
 tokens at temperature 0.6, within the medium group's 16k context. After
-each request the next waits at least twice as long as it took. Once a day the chat endpoint and model (`large`, 8k context)
+each request the next waits at least twice as long as it took, and the
+combat lesson reader, which shares the node, waits as long too
+(`local_model.BackgroundGate`: one background request at a time). Once a day the chat endpoint and model (`large`, 8k context)
 write a short digest of the newest knowledge and open leads, kept as
 knowledge kind `digest`. Errors back off (15 s doubling to 10 minutes); a
 text refused three times is marked read. The thread never touches the
@@ -2064,8 +2066,8 @@ reasoning off, and it reasons long. A probe with a made-up two-sentence
 sign and the leads prompt reasoned about 5,800 tokens (57 s) at
 temperature 0.6 and answered; at temperature 0 it was still reasoning at
 6,000. So the background readers (leads, `danger.LessonReader`) ask for
-12,288 tokens at 0.6, wait up to 240 s, and space their requests by
-twice their length. Choices keep 3,072 within their 45 s wait, so most
+12,288 tokens at 0.6, wait up to 240 s, send one request at a time
+between them, and space requests by twice their length. Choices keep 3,072 within their 45 s wait, so most
 still get no answer: a model without the long reasoning is the fix
 there, a gateway decision. In the same window she read no book because
 she looted none (her lore reading counts grew by 8 in two days), talked

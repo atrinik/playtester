@@ -52,8 +52,9 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Sequence
 
 from . import self_improvement
-from .local_model import (BACKGROUND_MAX_TOKENS, BACKGROUND_TEMPERATURE,
-                          BACKGROUND_TIMEOUT, NoAnswer, Refused, RetryableError,
+from .local_model import (BACKGROUND_GATE, BACKGROUND_MAX_TOKENS,
+                          BACKGROUND_TEMPERATURE, BACKGROUND_TIMEOUT,
+                          BackgroundGate, NoAnswer, Refused, RetryableError,
                           Transport, background_wait, endpoint_url, public_host,
                           read_key_file, send, urllib_transport)
 
@@ -575,7 +576,8 @@ class LessonReader:
                  store: Callable[[], Any], character: Callable[[], str],
                  transport: Transport = urllib_transport,
                  clock: Callable[[], float] = time.time,
-                 pace: float = LESSON_SECONDS, timeout: float = REQUEST_TIMEOUT):
+                 pace: float = LESSON_SECONDS, timeout: float = REQUEST_TIMEOUT,
+                 gate: BackgroundGate = BACKGROUND_GATE):
         self.url = endpoint_url(url)
         self.model = model.strip()
         self.tag = f"lessons/{self.model}/{PROMPT_VERSION}"
@@ -583,6 +585,8 @@ class LessonReader:
         self.store, self.character = store, character
         self.transport, self.clock = transport, clock
         self.pace, self.timeout = pace, timeout
+        # The medium node is shared with the lead reader.
+        self.gate = gate
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -705,6 +709,9 @@ class LessonReader:
             fresh = min(self._new, len(notes))
         if not fresh or not notes:
             return LESSON_RETRY_SECONDS
+        wait = self.gate.acquire()
+        if wait:
+            return wait
         with self._lock:
             self.sent += 1
             self._new = 0
@@ -726,8 +733,12 @@ class LessonReader:
                 self.last_error = str(error)[:ERROR_LIMIT]
                 self.last_error_at = self.clock()
                 self._new = max(self._new, fresh)
-            self.next_at = self.clock() + self.backoff
-            return self.backoff
+            # A long failure (a timeout) is spaced like an answer.
+            wait = background_wait(self.backoff, self.clock() - began)
+            self.next_at = self.clock() + wait
+            return wait
+        finally:
+            self.gate.release()
         self.backoff = 0.0
         if self.character() != character:
             # She switched while the answer was on its way: not this one's.

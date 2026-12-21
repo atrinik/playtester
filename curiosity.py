@@ -174,8 +174,9 @@ class Curiosity:
 
     def status(self) -> dict[str, Any]:
         return {**self.counts, "endings": dict(self.endings),
-                "last_outing_ago": (None if self.last_outing == float("-inf")
-                                    else round(self.clock() - self.last_outing, 1))}
+                # Since she last looked for an outing (one found or not).
+                "last_look_ago": (None if self.last_outing == float("-inf")
+                                  else round(self.clock() - self.last_outing, 1))}
 
     def due(self) -> bool:
         return self.clock() - self.last_outing >= OUTING_SECONDS
@@ -441,8 +442,11 @@ class CuriosityTask(BotTask):
         return None
 
     async def abandon(self, client: Any) -> None:
-        """Another phase takes over: close the dialog she opened."""
+        """Another phase takes over: close the dialog she opened; the
+        outing ends (counted) as taken over."""
         await self._close(client)
+        if self.status not in (TaskStatus.COMPLETE, TaskStatus.FAILED):
+            self.fail("taken over")
 
     async def _close(self, client: Any) -> None:
         # Any dialog open after her hello is the one she opened (an NPC may

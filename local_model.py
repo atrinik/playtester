@@ -47,6 +47,7 @@ import json
 import os
 import re
 import stat
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -86,15 +87,62 @@ BACKGROUND_MAX_TOKENS = 12288
 BACKGROUND_TIMEOUT = 240.0
 BACKGROUND_TEMPERATURE = 0.6
 # After each background request, the reader waits at least this many
-# times as long as the request took, so one reader holds a node that
-# serves one request at a time for at most about a third of the time.
+# times as long as the request took (background_wait), and every
+# background reader waits as long after any of them (BackgroundGate), so
+# together they hold a node that serves one request at a time for at most
+# about a third of the time.
 BACKGROUND_SHARE = 2.0
+# A request this short barely held the node: no shared wait after it.
+BACKGROUND_GATE_MIN_SECONDS = 1.0
+# How long a reader waits to look again while another's request runs.
+BACKGROUND_BUSY_SECONDS = 5.0
 
 
 def background_wait(pace: float, took: float) -> float:
     """The wait after a background request that took ``took`` seconds:
     at least ``pace``, and at least BACKGROUND_SHARE times ``took``."""
     return max(pace, BACKGROUND_SHARE * max(0.0, took))
+
+
+class BackgroundGate:
+    """One background request at a time across the readers that share the
+    medium node (leads, combat lessons), and after each one that took
+    ``took`` seconds none for BACKGROUND_SHARE times ``took``: the readers'
+    own spacing alone would let two of them hold it twice as long. Real
+    time (``clock``), whatever clock a reader keeps. Thread-safe; never
+    blocks."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic):
+        self.clock = clock
+        self._lock = threading.Lock()
+        self._busy_since: float | None = None
+        self._free_at = float("-inf")
+
+    def acquire(self) -> float:
+        """0 when the caller may send now (it must ``release`` after),
+        else the seconds to wait before asking again."""
+        with self._lock:
+            now = self.clock()
+            if self._busy_since is not None:
+                return BACKGROUND_BUSY_SECONDS
+            if now < self._free_at:
+                return max(0.5, self._free_at - now)
+            self._busy_since = now
+            return 0.0
+
+    def release(self) -> None:
+        with self._lock:
+            if self._busy_since is None:
+                return
+            now = self.clock()
+            took = now - self._busy_since
+            self._busy_since = None
+            if took >= BACKGROUND_GATE_MIN_SECONDS:
+                self._free_at = now + BACKGROUND_SHARE * took
+
+
+# The one gate of this process's background readers.
+BACKGROUND_GATE = BackgroundGate()
 
 
 class ConfigError(ValueError):

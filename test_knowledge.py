@@ -423,11 +423,11 @@ class LeadReaderTests(unittest.TestCase):
         self.assertEqual(request["temperature"], local_model.BACKGROUND_TEMPERATURE)
         self.assertGreater(request["temperature"], 0)
         self.assertEqual(self.reader.timeout, local_model.BACKGROUND_TIMEOUT)
-        # Room in the 16k context for the longest input (at worst about
-        # three characters a token) and the system prompt.
+        # Room in the 16k context for the longest input (digit-dense notes
+        # run about two characters a token) and the system prompt.
         for module in (leads, danger):
             self.assertLess(module.MAX_TOKENS + (module.INPUT_CHARACTERS
-                                                 + len(module.SYSTEM_PROMPT)) // 3, 16384)
+                                                 + len(module.SYSTEM_PROMPT)) // 2, 16384)
         lesson = danger.build_request("medium", [{"kind": "wolf", "hp": 50}])
         self.assertEqual(lesson["max_tokens"], local_model.BACKGROUND_MAX_TOKENS)
         self.assertEqual(lesson["temperature"], local_model.BACKGROUND_TEMPERATURE)
@@ -861,6 +861,25 @@ class CuriosityTests(unittest.TestCase):
         client.clear_actions.assert_not_awaited()
         auto._set_child.assert_awaited_once_with(client, "curiosity", look)
 
+    def _town(self, legs=(("/farm", "rat"),)):
+        """A fresh circuit and curiosity, a town trip that just ended on
+        /town/square, and her beside Old Tom with nothing hostile near."""
+        import time as clock
+        from . import curiosity
+        from .navigation import FarmCircuitTask
+        client = self.client
+        client.clear_actions = mock.AsyncMock()
+        client.curiosity = curiosity.Curiosity(clock=lambda: self.now[0])
+        client.state.map.path = "/town/square"
+        client.state.map.world_x, client.state.map.world_y = 9, 5
+        client.state.messages = []
+        client.state.target_id = 0
+        client.town_trip_at, client.town_trip_map = clock.time(), "/town/square"
+        return FarmCircuitTask(self.graph, list(legs))
+
+    def _offered(self, circuit):
+        return asyncio.run(circuit._tick_town_curiosity(self.client))
+
     def test_a_town_trip_offers_one_outing_before_the_walk_back(self):
         """Her farm maps seldom hold an NPC: where a town trip ended, off
         the farm, the circuit offers one outing, once per trip."""
@@ -868,39 +887,76 @@ class CuriosityTests(unittest.TestCase):
         from . import curiosity
         from .navigation import FarmCircuitTask
         client = self.client
-        client.clear_actions = mock.AsyncMock()
-        client.state.map.world_x, client.state.map.world_y = 9, 5
-        circuit = FarmCircuitTask(self.graph, [("/farm", "rat")])
-        # No town trip yet: nothing.
-        self.assertFalse(asyncio.run(circuit._tick_town_curiosity(client)))
-        client.town_trip_at, client.town_trip_map = clock.time(), "/town/square"
-        self.assertTrue(asyncio.run(circuit._tick_town_curiosity(client)))
+        circuit = self._town()
+        client.town_trip_at = None
+        self.assertFalse(self._offered(circuit))            # no town trip yet
+        circuit = self._town()
+        self.assertTrue(self._offered(circuit))
         self.assertIsInstance(circuit._curious, curiosity.CuriosityTask)
         self.assertEqual(circuit._curious.target.name, "Old Tom")
-        self.assertFalse(circuit.safe_for_progression_detour(client))
-        # Taken over (autoplay replaces the circuit): her dialog is closed.
-        from .model import InterfaceState
-        asyncio.run(circuit._tick_town_curiosity(client))   # hello said
-        client.state.interface = InterfaceState(title="Old Tom", text="Hi.", links=[])
+        # Once per town trip: the same trip again offers nothing, even to
+        # a fresh curiosity; the next trip does.
         asyncio.run(circuit.end_town_curiosity(client))
+        client.curiosity = curiosity.Curiosity(clock=lambda: self.now[0])
+        self.assertFalse(self._offered(circuit))
+        client.town_trip_at = clock.time()
+        self.assertTrue(self._offered(circuit))
+        # Each guard, against a fresh setup that offers one.
+        guards = {
+            "stale": lambda: setattr(client, "town_trip_at", clock.time()
+                                     - FarmCircuitTask.TOWN_CURIOSITY_SECONDS - 1),
+            "elsewhere": lambda: setattr(client, "town_trip_map", "/elsewhere"),
+            "a target": lambda: setattr(client.state, "target_id", 77),
+            "hit": lambda: setattr(client.state, "messages", [
+                (clock.time(), 2, "cc66ff", "wolf hit you for 5 damage.")]),
+        }
+        for name, trip in guards.items():
+            with self.subTest(name):
+                self.assertTrue(self._offered(self._town()))
+                circuit = self._town()
+                trip()
+                self.assertFalse(self._offered(circuit))
+        # On a farm map: none there, though an NPC is near.
+        self.graph.dialogue_npcs.append(
+            ("/farm", 9, 5, "Farm Fred", "/interfaces/old_tom.xml"))
+        for legs, offered in ((("/elsewhere", "rat"),), True), ((("/farm", "rat"),), False):
+            circuit = self._town(legs)
+            client.state.map.path = client.town_trip_map = "/farm"
+            self.assertEqual(self._offered(circuit), offered)
+
+    def test_a_town_outing_holds_detours_and_closes_when_taken_over(self):
+        from . import autoplay as autoplay_module
+        from .autoplay import AutoplayTask
+        from .model import InterfaceState
+        from .navigation import FarmCircuitTask, WorldGraph
+        from .tasks import BotTask, FarmTask
+        client = self.client
+        circuit = self._town()
+        farm = mock.Mock(spec=FarmTask)
+        farm.safety = object()
+        circuit.child = mock.Mock(task=farm)
+        with mock.patch.object(FarmCircuitTask, "_busy_finishing_fight_or_loot",
+                               return_value=False):
+            self.assertTrue(circuit.safe_for_progression_detour(client))
+            self.assertTrue(self._offered(circuit))
+            # Its walk uses her farm's safety lines.
+            self.assertIs(circuit._curious.safety, farm.safety)
+            self.assertFalse(circuit.safe_for_progression_detour(client))
+        self._offered(circuit)                       # hello said
+        client.state.interface = InterfaceState(title="Old Tom", text="Hi.", links=[])
+        outing = circuit._curious
+
+        class Walk(BotTask):
+            async def tick(self, client):
+                return None
+
+        auto = AutoplayTask(WorldGraph(), target_level=115)
+        auto.phase, auto.child = "adaptive-farming", circuit
+        asyncio.run(auto._set_child(client, "recovery", Walk("walk")))
         self.assertIsNone(circuit._curious)
         self.assertEqual(client.closed, 1)
-        # Once per town trip, even after the spacing.
-        self.now[0] += curiosity.OUTING_SECONDS
-        self.assertFalse(asyncio.run(circuit._tick_town_curiosity(client)))
-        # Not where the trip ended, nor on the farm, nor after a hit.
-        for where, ended in (("/elsewhere", "/town/square"), ("/farm", "/farm")):
-            client.state.map.path = where
-            client.town_trip_at, client.town_trip_map = clock.time() + 1, ended
-            self.assertFalse(asyncio.run(circuit._tick_town_curiosity(client)))
-        client.state.map.path = "/town/square"
-        client.town_trip_at, client.town_trip_map = clock.time() + 2, "/town/square"
-        client.state.messages = [(clock.time(), 2, "cc66ff", "wolf hit you for 5 damage.")]
-        self.assertFalse(asyncio.run(circuit._tick_town_curiosity(client)))
-        # A stale town trip offers nothing.
-        client.state.messages = []
-        client.town_trip_at = clock.time() - FarmCircuitTask.TOWN_CURIOSITY_SECONDS - 1
-        self.assertFalse(asyncio.run(circuit._tick_town_curiosity(client)))
+        self.assertEqual(outing.error, "taken over")
+        self.assertEqual(client.curiosity.status()["endings"], {"taken over": 1})
 
     def test_a_sign_is_bumped(self):
         from . import curiosity
