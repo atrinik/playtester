@@ -182,6 +182,42 @@ class WalkQueueClientTests(unittest.IsolatedAsyncioTestCase):
                 # Her walk learns that its step in flight is gone.
                 self.assertTrue(client.walk_dropped)
 
+    async def test_a_clear_that_drops_her_walk_tells_the_walker(self):
+        # Another task's clear_actions (a corpse step, a retreat) drops
+        # whatever of her walk is left; her walk must learn of it.
+        async def queued(cl):
+            await cl.walk([(3, ("/sim", 2, 2)), (3, ("/sim", 3, 2))])
+
+        async def one_step(cl):
+            # A slow walker's single step, still in the server's buffer.
+            await cl.move(3)
+
+        async def finished(cl):
+            # She walked it all; her walk has yet to read where it ended.
+            await queued(cl)
+            await cl.land(3, 2)
+
+        for name, before in (("queued", queued), ("one step", one_step),
+                             ("finished", finished)):
+            with self.subTest(name):
+                client = WireClient(self.directory)
+                await before(client)
+                self.assertFalse(client.walk_dropped)
+                await client.clear_actions()
+                self.assertTrue(client.walk_dropped)
+                self.assertEqual(client.walk_queue, [])
+                self.assertIsNone(client.walk_finished)
+
+    async def test_a_clear_with_nothing_of_her_walk_left_drops_nothing(self):
+        client = WireClient(self.directory)
+        await client.clear_actions()
+        self.assertFalse(client.walk_dropped)
+        # A step she has taken is no step in flight.
+        await client.move(3)
+        await client.land(2, 2)
+        await client.clear_actions()
+        self.assertFalse(client.walk_dropped)
+
     async def test_a_read_only_request_leaves_her_walk(self):
         client = WireClient(self.directory)
         await client.walk([(3, ("/sim", 2, 2))])
@@ -309,6 +345,38 @@ class WalkAheadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.walk_queue, [])
         self.assertEqual(task._runtime_blocked, set())
 
+    async def test_her_own_clear_is_no_drop(self):
+        # A new goal: her walk clears the old walk itself and walks on;
+        # the next tick must not read its own clear as another's.
+        client = WireClient(self.directory)
+        task = NavigateTask(_corridor(), "/elsewhere")
+        await task._click_path(client, 20, 2)
+        task._last_action = 0.0
+        await task._click_path(client, 20, 3)
+        self.assertIn(c.S_CLEAR, client.kinds())
+        self.assertFalse(client.walk_dropped)
+        self.assertEqual(task._issued_goal, ("/sim", 20, 3))
+
+    async def test_a_clear_after_her_walk_ended_never_reads_as_a_stall(self):
+        # She walked all of a queued walk; a corpse step's clear_actions
+        # comes before her walk's next tick. Before, the clear forgot
+        # where the walk ended and her walk waited on a step long taken.
+        client = WireClient(self.directory)
+        task = NavigateTask(_corridor(), "/elsewhere")
+        await task._click_path(client, 20, 2)
+        end = client.walk_queue[-1]
+        self.assertGreater(len(client.walk_queue), 1)
+        await client.land(*end[1:])
+        task._record_progress(client)
+        await client.clear_actions()
+        client.sent.clear()
+        task._last_action = 0.0
+        await task._click_path(client, 20, 2)
+        # A new walk east from where she is, at once.
+        self.assertEqual(set(client.kinds()), {c.S_MOVE})
+        self.assertEqual(client.walk_queue[0], ("/sim", end[1] + 1, 2))
+        self.assertEqual(task._runtime_blocked, set())
+
     async def test_a_queue_is_one_straight_run(self):
         # East then north-east: a refused east step must never let the
         # north-east one run from her own square, onto a square nobody
@@ -384,7 +452,7 @@ class WalkSimulationTests(unittest.IsolatedAsyncioTestCase):
         self.directory = self.enterContext(tempfile.TemporaryDirectory())
 
     async def walk(self, speed, door=False, length=30, interrupt_at=None,
-                   refuse=()):
+                   refuse=(), interrupt=None):
         width, height = length + 4, 5
         start, goal = (1, 2), (1 + length, 2)
         door_x = 1 + length // 2
@@ -455,7 +523,10 @@ class WalkSimulationTests(unittest.IsolatedAsyncioTestCase):
                         here[0] >= interrupt_at):
                     # Another task's command mid-walk: food on the way.
                     interrupted = True
-                    await client.apply(7)
+                    if interrupt is None:
+                        await client.apply(7)
+                    else:
+                        await interrupt(client)
                 if clock.t >= next_engine - 1e-9:
                     task._record_progress(client)
                     await task._click_path(client, *goal)
@@ -485,6 +556,19 @@ class WalkSimulationTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(tiles_per_second, 5.0)
         self.assertEqual(self.runtime_blocked, set())
         self.assertEqual({y for _, y in self.visited}, {2})
+
+    async def test_a_clear_mid_walk_costs_her_no_stall_and_no_detour(self):
+        # Another task's clear_actions (a corpse step, a retreat) at either
+        # pace: a queued walk, or a slow walker's single step in flight.
+        async def clear(client):
+            await client.clear_actions()
+
+        for speed in (0.85, 0.1):
+            with self.subTest(speed=speed):
+                tiles_per_second, _ = await self.walk(
+                    speed, length=16, interrupt_at=6, interrupt=clear)
+                self.assertEqual(self.runtime_blocked, set())
+                self.assertEqual({y for _, y in self.visited}, {2})
 
     async def test_a_refused_step_costs_her_a_step_not_a_stall(self):
         # The server spends a refused step; her straight run walks on one

@@ -2062,9 +2062,12 @@ class AtrinikClient:
         self._reset_target_identity()
         self._map_pending = None
         # A new connection starts with an empty server command buffer: a
-        # walk still queued is dropped, and the walker must know it.
-        if self.walk_queue:
+        # walk still queued, or a step in flight, is dropped, and the
+        # walker must know it.
+        if self._walk_in_flight():
             self.walk_dropped = True
+        # Nothing of the old connection's steps is in flight any more.
+        self._step_sent_at = 0.0
         self.walk_queue.clear()
         self.walk_diverged = False
         self.walk_finished = None
@@ -4564,9 +4567,23 @@ class AtrinikClient:
         self._step_sent_at = time.monotonic()
         await self.send(Packet(c.S_MOVE_PATH).u8(x).u8(y))
 
+    def _walk_in_flight(self) -> bool:
+        """Whether a clear now drops something of NavigateTask's walk: a
+        queued step, a single step sent since a map update last moved her
+        (it may still wait in the server's buffer), or the square a
+        finished walk ended on, which the walker has yet to read
+        (walk_finished)."""
+        return bool(self.walk_queue or self.walk_finished is not None or
+                    self._step_sent_at > self._position_at)
+
     async def clear_actions(self) -> None:
-        """Cancel buffered commands, queued click paths and persistent run."""
+        """Cancel buffered commands, queued click paths and persistent run.
+        A clear that drops her walk tells NavigateTask (walk_dropped), which
+        plans from where she stands instead of waiting out a stall on it;
+        its own clears keep the flag as it was (navigation._walker_clear)."""
         self.record_action("clear", "cancel queued movement/actions")
+        if self._walk_in_flight():
+            self.walk_dropped = True
         self.walk_queue.clear()
         self.walk_diverged = False
         self.walk_finished = None
