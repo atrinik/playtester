@@ -113,8 +113,10 @@ class StarterArmourTests(unittest.TestCase):
     plain leather armour because its examine had just been read."""
 
     # face -> what the archetype gives.
-    BASES = {"mail.101": equipment.BaseStats(ac=7, protections=(("slash", 30.0),)),
-             "hide.101": equipment.BaseStats(ac=3, protections=(("slash", 15.0),))}
+    BASES = {"mail.101": equipment.BaseStats(source="archetype", ac=7,
+                                         protections=(("slash", 30.0),)),
+             "hide.101": equipment.BaseStats(source="archetype", ac=3,
+                                         protections=(("slash", 15.0),))}
 
     def client(self, name="reed mail +3"):
         state = GameState(phase="playing", player_tag=7)
