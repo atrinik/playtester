@@ -2008,6 +2008,29 @@ and its producers never read it (a test checks), and it reaches only her
 dashboard, `/api/knowledge` (`world`, `world_counts`, `leads`), the
 embeddings' lore recall and Sera's chat and MCP `get_knowledge`.
 
+**What belongs to a place (owner request, 2026-12-22: "the books she
+reads or items she learns about in books or even examines in her inventory
+often have no ties to the actual map she found them in").** Every row
+stores the map she was on, but that says where a thing belongs only when
+the thing stands there. `knowledge.placed` decides it:
+
+| Source | Belongs to |
+| --- | --- |
+| NPCs, signs, magic mouths, doors, gates, levers, server lines about a map | The map she met them on |
+| A key or special drop | The one map the content places it on (on the ground, in a container or on a creature), wherever she examined it (`AuthoredContent.item_home`): a key, a quest's item, or an item under a name of the map's own |
+| Books, scrolls, paintings | Nothing |
+| Any other item: looted, bought, carried; under an archetype's name, on several maps, in a treasure list or in a shop's stock | Nothing (when unsure, no tie) |
+| A lead or a fact | Where the text or reading it came from belongs; nothing once that is no longer kept |
+
+The rule runs when rows are read, never when they are written, so it also
+covers what she learned before it, and nothing stored changes. A row then
+has `map` (where it belongs, or empty) and, when she was somewhere else,
+`read_on` (map, x, y: where she was). `/api/knowledge`, and so Sera's chat
+and MCP `get_knowledge`, and `/api/search` answer this way. The stored map
+never took part in what recall finds: a vector is made from a text's name
+and words only. But each hit named that map, so a book looked like
+knowledge about the library it was read in.
+
 **Leads (`leads.py`, memory table `knowledge_leads`).** A `sera-leads`
 thread reads each new knowledge row once with the interpreter's endpoint,
 model and key, at most one call a minute, and asks for a summary and up to
@@ -2320,7 +2343,7 @@ server:
   (`arch/materials`). The server's other generated books (bestiary,
   artifact and spell path texts, `readable.c`) are not indexed, so they are
   dropped as unmatched, like player-edited books. The index is scanned once
-  when `web` or `autoplay` starts (about 1.3 s); without it only
+  when `web` or `autoplay` starts (about 2 s); without it only
   unattributed fact lines are kept.
 - "Characters she has seen" are chat senders, `/who` names and players in
   view since the process started; they are kept only in memory, so the set
