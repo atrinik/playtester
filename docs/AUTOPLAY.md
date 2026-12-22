@@ -85,8 +85,8 @@ records what she would try at each one, and tries them only with the owner's
 ## Places with no way back
 
 Some places can only be left by a key found there, or not on foot at all.
-`agenda.one_way_maps` finds them: the maps she can walk to from her savebed but
-not back from. She goes there only with a ready rod of recall, which her walk
+`agenda.round_trip_maps` finds the maps she can walk to from her savebed and
+back; every other map in reach is one of these. She goes there only with a ready rod of recall, which her walk
 home uses, and does such a quest in one go: the walk out may need its reward.
 The search runs on the planner worker, once per set of keys.
 

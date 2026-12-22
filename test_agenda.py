@@ -73,8 +73,8 @@ class AgendaFixture(unittest.TestCase):
         patches = ExitStack()
         patches.enter_context(mock.patch.object(
             planner.Answers, "ask",
-            lambda answers, fn, *args: (
-                True, None if fn is quest_keys.next_key else frozenset(self.one_way))))
+            lambda answers, fn, *args: (True, None if fn is quest_keys.next_key else
+                                        frozenset(self.graph.nodes) - self.one_way)))
         patches.enter_context(mock.patch.object(
             navigation, "route_death_origin", lambda client, graph: (HOME, None, 0, None)))
         patches.enter_context(mock.patch.object(
@@ -276,7 +276,7 @@ class QuestKeyTests(AgendaFixture):
 
         def ask(fn, *args):
             if fn is not quest_keys.next_key:
-                return True, frozenset(self.one_way)
+                return True, frozenset(self.graph.nodes) - self.one_way
             self.asked.append(args)
             return self.answer
 
@@ -330,8 +330,9 @@ class WayHomeTests(unittest.TestCase):
 
     def test_a_drop_with_no_way_out(self):
         home = ("/home", (1, 0))
-        self.assertEqual(agenda.one_way_maps(self.graph(True), home, frozenset()), set())
-        self.assertEqual(agenda.one_way_maps(self.graph(False), home, frozenset()), {"/pit"})
+        self.assertEqual(agenda.round_trip_maps(self.graph(True), home, frozenset()),
+                         {"/home", "/pit"})
+        self.assertEqual(agenda.round_trip_maps(self.graph(False), home, frozenset()), {"/home"})
 
     def test_answers_are_kept_and_a_failed_one_is_asked_again(self):
         jobs = []
@@ -350,7 +351,31 @@ class WayHomeTests(unittest.TestCase):
             jobs[1].set_result(7)
             self.assertEqual(answers.ask(max, 1), (True, 7))
             self.assertEqual(answers.ask(max, 1), (True, 7))
-        self.assertEqual(len(jobs), 2)
+            self.assertEqual(len(jobs), 2)
+            # One that never answers is given up, and asked again.
+            self.assertEqual(answers.ask(max, 2), (False, None))
+            answers.MAX_PENDING_SECONDS = -1.0
+            with mock.patch.object(planner, "unstick", return_value="") as unstick:
+                self.assertEqual(answers.ask(max, 2), (True, None))
+            unstick.assert_called_once()
+            answers.MAX_PENDING_SECONDS = 300.0
+            self.assertEqual(answers.ask(max, 2), (False, None))
+        self.assertEqual(len(jobs), 4)
+
+    def test_the_search_is_the_same_wherever_she_stands_in_a_room(self):
+        asked = []
+        chooser = agenda.Agenda(self.graph(True))
+        chooser.answers.ask = lambda fn, *args: asked.append(args) or (False, None)
+        client = SimpleNamespace(state=SimpleNamespace(quests_loaded=True))
+        for square in ((1, 0), (2, 0)):
+            with mock.patch.object(navigation, "route_death_origin",
+                                   lambda *args: ("/home", square, (0, 0), False)), \
+                    mock.patch.object(navigation, "_reachable_from",
+                                      lambda *args: frozenset({"/home"})), \
+                    mock.patch.object(agenda.unlocks, "unlock_state",
+                                      lambda *args: SimpleNamespace(access=frozenset())):
+                self.assertIsNone(chooser.choose(client))
+        self.assertEqual(len(set(asked)), 1)
 
 
 class TriesTests(AgendaFixture):
