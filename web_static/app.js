@@ -2158,6 +2158,11 @@ function arrangeGraph(tree, kept, aspect = 1.6) {
   if (!left.length) return at;
   let rects = areaRects(tree, at);
   const middle = r => ({ x: (r.x1 + r.x2) / 2, y: (r.y1 + r.y2) / 2 });
+  // The dots by grid cell: a spot is tried against those near it only.
+  const cells = new Map(), cell = v => Math.floor(v / SLOT), dot = SLOT - 12, resume = new Map();
+  const put = (id, p) => { const key = `${cell(p.x)},${cell(p.y)}`; if (!cells.has(key)) cells.set(key, []); cells.get(key).push({ id, r: around(p.x, p.y, dot, dot) }); };
+  for (const [id, p] of at) put(id, p);
+  const taken = r => { for (let x = cell(r.x1) - 1; x <= cell(r.x2) + 1; x++) for (let y = cell(r.y1) - 1; y <= cell(r.y2) + 1; y++) if ((cells.get(`${x},${y}`) || []).some(o => overlaps(o.r, r))) return true; return false; };
   for (const id of left) {
     const boxes = tree.above(id).filter(up => tree.areas.has(up)), mine = new Set(boxes);
     const linked = [...tree.near.get(id)].map(x => at.get(x)).filter(Boolean);
@@ -2166,24 +2171,31 @@ function arrangeGraph(tree, kept, aspect = 1.6) {
     // Its own area, when new, starts where that was a dot before.
     const from = at.get(tree.anchor(id)) || (home && home === boxes[0] ? middle(rects.get(home)) : boxes.length && kept.get(boxes[0]) || (home ? middle(rects.get(home)) : mean)) || { x: 0, y: 0 };
     const inside = up => x => x === up || tree.above(x).includes(up);
-    const others = [...at].map(([x, p]) => ({ id: x, r: around(p.x, p.y, SLOT - 12, SLOT - 12) }));
     const foreign = [...rects].filter(([x]) => !mine.has(x));
     // An area that grows to hold it covers nothing that is not in it.
-    const grown = boxes.map((up, i) => ({ up, i, own: inside(up) })).map(b => ({ ...b, dots: others.filter(o => !b.own(o.id)), areas: foreign.filter(([x]) => !b.own(x)) }));
+    const grown = boxes.map((up, i) => ({ up, i, own: inside(up) })).map(b => ({ ...b, dots: boxes.length ? [...cells.values()].flat().filter(o => !b.own(o.id)) : [], areas: foreign.filter(([x]) => !b.own(x)) }));
     const free = (x, y, strict) => {
-      const r = around(x, y, SLOT - 12, SLOT - 12);
-      if (others.some(o => overlaps(o.r, r)) || foreign.some(([, f]) => overlaps(f, r))) return false;
+      const r = around(x, y, dot, dot);
+      if (taken(r) || foreign.some(([, f]) => overlaps(f, r))) return false;
       if (!strict) return true;
       let grow = around(x, y, SLOT, SLOT);
       return grown.every(b => { grow = padded(grow, PAD); if (rects.has(b.up)) grow = joined(rects.get(b.up), grow); return !b.dots.some(o => overlaps(o.r, grow)) && !b.areas.some(([, f]) => overlaps(f, grow)); });
     };
+    // An area already over something else cannot grow clear of it.
+    const clear = grown.every(b => { const r = rects.get(b.up); return !r || (!b.dots.some(o => overlaps(o.r, r)) && !b.areas.some(([, f]) => overlaps(f, r))); });
     let spot = null;
-    for (const strict of [true, false]) {
+    for (const strict of clear ? [true, false] : [false]) {
+      // Spots are only ever taken, so a search from the same point goes on
+      // where the last one ended.
+      const key = `${from.x},${from.y},${boxes[0] || ""},${strict}`;
       const points = lattice(1.4, 4000), most = strict ? 2500 : Infinity;
-      for (let i = 0; !spot && i < most; i++) { const o = i < points.length ? points[i] : lattice(1.4, i + 1)[i]; if (free(from.x + o[0], from.y + o[1], strict)) spot = { x: Math.round(from.x + o[0]), y: Math.round(from.y + o[1]) }; }
+      let i = resume.get(key) || 0;
+      for (; !spot && i < most; i++) { const o = i < points.length ? points[i] : lattice(1.4, i + 1)[i]; if (free(from.x + o[0], from.y + o[1], strict)) spot = { x: Math.round(from.x + o[0]), y: Math.round(from.y + o[1]) }; }
+      resume.set(key, i);
       if (spot) break;
     }
     at.set(id, spot);
+    put(id, spot);
     if (boxes.length) rects = areaRects(tree, at);
   }
   return at;
@@ -2608,7 +2620,7 @@ function linkChips(label, ids, model) {
 const GRAPH_HINT = "Tap a dot, a link or an area to see what she knows about it. Drag to move, pinch or scroll to zoom; names appear as you come closer. Double-tap a place or area to fold it.";
 function renderGraphDetail() {
   const box = $("#m-graph-detail"), model = mind.model, tree = mind.tree;
-  const show = (parts, sig) => { 
+  const show = (parts, sig) => {
     if (box.dataset.sig === sig) return;
     // The keyboard stays in the panel, on Fold where that was pressed.
     const at = document.activeElement, inside = at !== box && box.contains(at), fold = inside && at.dataset.fold;
