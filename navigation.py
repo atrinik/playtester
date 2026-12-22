@@ -4018,6 +4018,17 @@ class NavigateTask(BotTask):
             return inputs.access
         return unlocks.unlock_state(client, self.graph).access
 
+    def _in_room(self, client: AtrinikClient) -> bool:
+        """Whether she stands, on the destination map, in the room the trip
+        must end in. A route emptied on the way (a pack avoided, a wait for
+        a held exit) is no arrival: outside the room she plans again."""
+        if self.destination_xy is not None or not self.room:
+            return True
+        here = client.state.map
+        return not self.graph._component(
+            here.path, (here.world_x, here.world_y),
+            allow_locked=self._allow_locked(client)).isdisjoint(self.room)
+
     def _goal_points(self) -> list[tuple[int, int]]:
         if self.destination_xy is None:
             return list(self.room)
@@ -6479,7 +6490,8 @@ class NavigateTask(BotTask):
             self.care_holds_fire(client.state.map.path)
             if await self._care_hold(client):
                 return
-        if client.state.map.path == self.destination and not self.route:
+        if (client.state.map.path == self.destination and not self.route and
+                self._in_room(client)):
             if self.destination_xy is None:
                 # The final S_MOVE_PATH may contain compressed steps beyond a
                 # tiled-map boundary. Stop it before handing control to a farm

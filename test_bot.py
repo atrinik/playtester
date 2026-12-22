@@ -7691,6 +7691,13 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(len(stalls), 1)
         self.assertTrue(stalls[0].startswith("decision=move-on held="))
         self.assertTrue(stalls[0].endswith("reason=no-route"))
+        # A step that lands after all: the patrol goes on.
+        here = client.state.map
+        task._patrol_step_attempt = (here.path, here.world_x - 1, here.world_y,
+                                     here.world_x, here.world_y, time.monotonic())
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertFalse(task.patrol_stalled)
         # A fight restarts the stall clock: one is progress.
         task._patrol_stall_since = time.monotonic()
         client.state.map.tile(9, 8).objects[3] = MapObject(

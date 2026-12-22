@@ -13657,6 +13657,7 @@ class FarmTask(BotTask):
                     # A step that landed is progress; one only sent is not
                     # (a wall learned square by square stays one stall).
                     self._patrol_stall_since = None
+                    self.patrol_stalled = False
                     self._patrol_step_attempt = None
                 elif (self._patrol_step_through and
                       position == (path, from_x, from_y) and

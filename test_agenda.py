@@ -20,10 +20,10 @@ from . import (agenda, ailments, autoplay as autoplay_module, constants as c, lo
                navigation, planner, quest_keys, reading, requirements)
 from .autoplay import AutoplayTask
 from .catalog_quest_tasks import (NPC, POLICIES, RECOMMENDED_QUEST_ORDER,
-                                   SUGGESTED_LEVELS, Action, CatalogQuestTask,
-                                   PartPolicy, Place, QuestPolicy, QuestStepTask,
-                                   active_part, defended_walk, quest_level,
-                                   trip_failure)
+                                  SUGGESTED_LEVELS, Action, CatalogQuestTask,
+                                  PartPolicy, Place, QuestPolicy, QuestStepTask,
+                                  active_part, defended_walk, quest_level,
+                                  trip_failure)
 from .client import AtrinikClient, ClientConfig
 from .quests import QuestObjective
 from .model import Item, QuestPartProgress, QuestProgress
@@ -1121,14 +1121,43 @@ class QuestStepTests(AgendaFixture):
             CrossingLoopTests.planned(navigation)
             asyncio.run(navigation.tick(self.client))
 
+    def tick_walk(self, navigation):
+        """One tick, and those that only wait for the planner."""
+        from .test_crossings import CrossingLoopTests
+
+        asyncio.run(navigation.tick(self.client))
+        while navigation._planning:
+            CrossingLoopTests.planned(navigation)
+            asyncio.run(navigation.tick(self.client))
+
+    def test_a_held_ladder_is_waited_for_not_taken_for_arrival(self):
+        navigation_task = self.two_rooms((7, 2)).child.navigation
+        self.walk(navigation_task)
+        navigation_task._exclude_edge(navigation_task.route[0])
+        navigation_task.route = []
+        for _ in range(3):
+            self.tick_walk(navigation_task)
+        self.assertGreater(navigation_task._exclusion_wait_until, time.monotonic())
+        self.assertEqual(navigation_task.status, TaskStatus.RUNNING)
+
     def test_the_walk_to_a_kill_goes_round_to_the_room_it_is_in(self):
         navigation_task = self.two_rooms((7, 2)).child.navigation
         self.walk(navigation_task)
         self.assertEqual([edge.destination for edge in navigation_task.route],
                          ["/tunnel", "/mine"])
         self.assertEqual(navigation_task.status, TaskStatus.RUNNING)
-        # In the right room she has arrived, wherever she stands in it.
-        self.client.state.map.world_x = 6
+        # A route emptied on the way (a pack avoided) is no arrival.
+        navigation_task.route = []
+        self.tick_walk(navigation_task)
+        self.assertEqual(len(navigation_task.route), 2)
+        # Through the tunnel she comes out in the right room: arrived.
+        here = self.client.state.map
+        navigation_task.route = navigation_task.route[1:]
+        here.world_x, here.world_y = 8, 4
+        self.tick_walk(navigation_task)
+        self.tick_walk(navigation_task)
+        self.assertEqual(navigation_task.status, TaskStatus.COMPLETE)
+        # In the right room from the start, wherever she stands in it.
         navigation_task = self.two_rooms((7, 2)).child.navigation
         self.client.state.map.world_x = 6
         self.walk(navigation_task)
@@ -1140,10 +1169,10 @@ class QuestStepTests(AgendaFixture):
         try:
             self.walk(navigation_task)
         except ValueError as exc:
-            self.assertIn("no ", str(exc))
+            self.assertIn("no component route", str(exc))
         else:
             self.assertEqual(navigation_task.status, TaskStatus.FAILED)
-            self.assertIn("no ", navigation_task.error)
+            self.assertIn("no component route", navigation_task.error)
 
     def test_she_patrols_the_room_with_most_of_the_squares(self):
         child = self.two_rooms((2, 1), (6, 1), (4, 2), (7, 3)).child
@@ -1177,6 +1206,12 @@ class QuestStepTests(AgendaFixture):
                                return_value=True):
             asyncio.run(task.tick(self.client))
         self.assertEqual(task.status, TaskStatus.RUNNING)
+        # Nor once she stands on her patrol square after all.
+        here = self.client.state.map
+        here.world_x, here.world_y = 7, 2
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        here.world_x = 6
         asyncio.run(task.tick(self.client))
         self.assertEqual(task.status, TaskStatus.FAILED)
         self.assertIn("patrol stalled on /mine", task.error)
