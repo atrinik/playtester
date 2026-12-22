@@ -2017,9 +2017,9 @@ the thing stands there. `knowledge.placed` decides it:
 | Source | Belongs to |
 | --- | --- |
 | NPCs, signs, magic mouths, doors, gates, levers, server lines about a map | The map she met them on |
-| A key or special drop | The one map the content places it on under a name of its own (on the ground, in a container or on a creature), wherever she examined it (`AuthoredContent.item_home`) |
+| A key or special drop | The one map the content places it on (on the ground, in a container or on a creature), wherever she examined it (`AuthoredContent.item_home`): a key, a quest's item, or an item under a name of the map's own |
 | Books, scrolls, paintings | Nothing |
-| Any other item: looted, bought, carried; a name an archetype has too, or one several maps place | Nothing (when unsure, no tie) |
+| Any other item: looted, bought, carried; under an archetype's name, on several maps, in a treasure list or in a shop's stock | Nothing (when unsure, no tie) |
 | A lead or a fact | Where the text or reading it came from belongs; nothing once that is no longer kept |
 
 The rule runs when rows are read, never when they are written, so it also

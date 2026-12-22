@@ -789,7 +789,8 @@ TOOLS: tuple[Tool, ...] = (
     _read("search_knowledge", "Search her knowledge",
           "Search, by meaning, the lore books, scrolls, quest texts and NPC dialogue "
           "she has read, for text related to a question. Each hit has its source, "
-          "name, map and similarity (0 to 1). Off (enabled false, no hits) unless "
+          "name, similarity (0 to 1) and the 'map' it belongs to, if any; "
+          "'read_on' is only where she read it, not what it is about. Off (enabled false, no hits) unless "
           "the owner set an embedding endpoint.", search_knowledge, {
               "query": _string("What to look for, in plain words.", minLength=1,
                                maxLength=500, pattern=NON_BLANK),

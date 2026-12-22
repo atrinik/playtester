@@ -1929,7 +1929,7 @@ function knowledgeModel() {
   for (const w of k.world || []) {
     const kind = w.kind === "digest" ? "journal" : KNOW_KINDS[w.kind] ? w.kind : "reading";
     const id = kind === "journal" ? `journal:${w.id}` : `${kind}:${w.source_key || w.id}`;
-    const n = add(id, kind, kind === "journal" ? `Journal, ${when(w.first_at)}` : (w.name || placeName(w.map)));
+    const n = add(id, kind, kind === "journal" ? `Journal, ${when(w.first_at)}` : (w.name || (w.map ? placeName(w.map) : KNOW_KINDS[kind][0].replace(/s$/, ""))));
     n.texts.push({ text: w.summary || w.text, full: w.text, at: w.last_at, by: w.read_by });
     n.at = Math.max(n.at || 0, w.last_at || 0);
     if (w.map) n.map = w.map;

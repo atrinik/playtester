@@ -41300,6 +41300,10 @@ class FactTests(unittest.TestCase):
         self.say(client, "You need a special key to open this door.", color="00ffff")
         fact, = self.facts(client)
         self.assertEqual(fact["observation_id"], door["id"])
+        # With its source's kind, so it belongs where the door stands.
+        from . import knowledge
+        self.assertEqual((fact["source_kind"], fact["map"]), ("door", "/test/room"))
+        self.assertEqual(knowledge.placed([fact], None), [fact])
 
     def test_an_f1_database_gains_the_new_columns(self):
         from .memory import BotMemory, _add_column

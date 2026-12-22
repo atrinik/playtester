@@ -33,6 +33,7 @@ import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -59,9 +60,13 @@ PLAYER_NAME_COLORS = frozenset({WHITE, "00ff00", "ff3030"})
 
 # Authored object types whose message she can receive.
 TYPE_DOOR, TYPE_HANDLE, TYPE_SIGN = 20, 93, 98
+# A script's object on a map; what it holds is the script's (a shop's stock).
+TYPE_EVENT_OBJECT = 118
 # The treasure list a library bookcase is filled from (arch/treasures.trs:
 # random books; readable.c writes their text).
 RANDOM_BOOKS = "random_read"
+# An archetype a treasure list drops (arch/**/*.trs).
+TREASURE_ARCH = re.compile(r"^\s*arch (\S+)", re.M)
 
 # Fixed server phrasings that confirm the kind of source (door.c,
 # handle.c, sign.c). A door's own refusal text is its authored ``msg``.
@@ -153,6 +158,12 @@ def text_hash(text: str) -> str:
     return hashlib.sha256(normalize(text).encode("utf-8")).hexdigest()
 
 
+@lru_cache(maxsize=4096)
+def _item_key(name: str) -> str:
+    """An item's name as ``AuthoredContent.item_home`` compares it."""
+    return normalize(name).casefold()
+
+
 def plain(text: str) -> str:
     """Markup removed and case folded, for name matching."""
     return normalize(MARKUP.sub("", str(text))).casefold()
@@ -235,9 +246,11 @@ class AuthoredContent:
     archetype name, case folded, so a creature in view is told from a
     player and an examined item is known to be authored; ``book_titles``
     the authored names of the books carrying each message; ``materials``
-    the material names the server prefixes to item names; ``stock`` the
-    names among them any archetype has, and ``item_maps`` the maps that
-    place an object under a name of the map's own (``item_home``).
+    the material names the server prefixes to item names; and, for
+    ``item_home``, ``stock`` the names among them any archetype has,
+    ``item_maps`` the maps that place an object of each name (at most two:
+    more say no more), ``special`` the names of placed keys and quest
+    items, and ``loose`` those a treasure list drops or a script holds.
     """
     texts: set[str] = field(default_factory=set)
     sources: dict[tuple[str, int, int], list[AuthoredSource]] = field(default_factory=dict)
@@ -250,6 +263,8 @@ class AuthoredContent:
     materials: set[str] = field(default_factory=set)
     stock: set[str] = field(default_factory=set)
     item_maps: dict[str, set[str]] = field(default_factory=dict)
+    special: set[str] = field(default_factory=set)
+    loose: set[str] = field(default_factory=set)
 
     def at(self, map_path: str, x: int, y: int) -> list[AuthoredSource]:
         return self.sources.get((map_path, x, y), [])
@@ -260,6 +275,10 @@ class AuthoredContent:
         content = cls()
         defaults = content._scan_arch(root / "arch")
         content.stock = set(content.names)
+        for path in (root / "arch").rglob("*.trs"):
+            for arch in TREASURE_ARCH.findall(path.read_text(errors="replace")):
+                content.loose.add(_item_key(defaults.get(arch, {}).get("name") or
+                                            arch.replace("_", " ")))
         map_root = root / "maps"
         for path in (sorted(map_root.rglob("*")) if maps is None else maps):
             try:
@@ -280,14 +299,38 @@ class AuthoredContent:
         return min(titles) if titles else ""
 
     def item_home(self, name: str) -> str:
-        """The one map an item of this name comes from, or "": a key or a
-        special drop (lying there, in a container, or carried by a
-        creature) the map itself names. A name an archetype has too can be
-        found anywhere, and one that several maps place belongs to none of
-        them."""
-        name = normalize(name).casefold()
+        """The one map an item of this name comes from, or "": a key, a
+        quest's item, or a special drop the map itself names (lying there,
+        in a container, or carried by a creature). Any other item under an
+        archetype's name can be found anywhere, as can what a treasure list
+        drops or a script holds (a shop's stock), and a name several maps
+        place belongs to none of them."""
+        name = _item_key(name)
         maps = self.item_maps.get(name, ())
-        return next(iter(maps)) if len(maps) == 1 and name not in self.stock else ""
+        if len(maps) != 1 or name in self.loose or (
+                name in self.stock and name not in self.special):
+            return ""
+        return next(iter(maps))
+
+    def _place_item(self, key: str, name: str, obj_type: int,
+                    parents: list[dict[str, Any]],
+                    defaults: dict[str, dict[str, str]]) -> None:
+        """Count one placed object for ``item_home``."""
+        name = _item_key(name)
+        maps = self.item_maps.setdefault(name, set())
+        if len(maps) < 2:
+            maps.add(key)
+        if obj_type == c.TYPE_KEY:
+            self.special.add(name)
+        if not parents:
+            return
+        held_by = {str(parent.get("type") or
+                       defaults.get(parent.get("arch", ""), {}).get("type") or "")
+                   for parent in parents}
+        if str(TYPE_EVENT_OBJECT) in held_by:
+            self.loose.add(name)
+        if str(c.TYPE_QUEST_CONTAINER) in held_by:
+            self.special.add(name)
 
     def _add_book(self, digest: str, name: str, title: str) -> None:
         if digest and name:
@@ -425,8 +468,8 @@ class AuthoredContent:
             obj_type = int(obj.get("type") or base.get("type") or 0)
         except ValueError:
             return
-        if obj.get("name") and obj_type != c.TYPE_BOOK:
-            self.item_maps.setdefault(normalize(obj["name"]).casefold(), set()).add(key)
+        if obj_type != c.TYPE_BOOK:
+            self._place_item(key, str(name), obj_type, parents, defaults)
         if obj_type == c.TYPE_CONTAINER and not parents and obj.get("random_books"):
             try:
                 square = (int(obj.get("x") or 0), int(obj.get("y") or 0))

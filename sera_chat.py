@@ -799,7 +799,8 @@ MENU_DESCRIPTIONS = {
                  "never guess her state.",
     "get_knowledge": "What she has learned: observations, facts, and apart under "
                      "'hypotheses' the interpreter's unconfirmed guesses. Never present "
-                     "a hypothesis as true.",
+                     "a hypothesis as true. 'map' is where a thing belongs; 'read_on' "
+                     "is only where she read it.",
     "find_similar_situations": "Her past fights, deaths and route failures most like "
                                "her situation now (or query's), by meaning. For "
                                "information only: it never decides a fight.",
