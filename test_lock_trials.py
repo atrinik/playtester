@@ -18,6 +18,7 @@ from . import lock_clarity
 from . import lock_trials as lt
 from .client import AtrinikClient, ClientConfig
 from .model import Item, MapObject, Tile
+from .navigation import NavigateTask, WorldGraph
 
 MAP = "/test/vault"
 LOKI = "/shattered_islands/berri_lur/temple_loki/tol_0101"
@@ -240,14 +241,14 @@ class LockTrialPreconditionTests(unittest.TestCase):
         self.assertEqual(lt.load_budget(memory, "Sera", now + 86400).refusal("lock:/a:3,3"), "")
 
 
-class LockTrialClientTests(unittest.TestCase):
-    """The trial itself, on a real client with a stub world graph."""
+class LockTrialCase(unittest.TestCase):
+    """A real client with a stub world graph, for the trial tests."""
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
 
-    def client(self, sites, *, try_locks=True, at=(5, 5), skill=False):
+    def client(self, sites, *, try_locks=True, at=(5, 5), skill=False, walls=()):
         client = AtrinikClient(ClientConfig(
             account="seraacct", password="pw", character="Sera", try_locks=try_locks,
             runtime_state_path=str(Path(self.directory.name) / "memory.sqlite3")))
@@ -255,10 +256,16 @@ class LockTrialClientTests(unittest.TestCase):
         for name in ("apply", "move", "command", "move_to_view", "clear_actions", "fire",
                      "examine", "set_combat"):
             setattr(client, name, AsyncMock())
-        node = types.SimpleNamespace(walkable=lambda x, y: True, region="", shop=False,
-                                     peaceful_identities=set(), difficulty=1)
+        walls = set(walls)
+        node = types.SimpleNamespace(
+            walkable=lambda x, y, allow_locked=False: (x, y) not in walls, region="",
+            shop=False, peaceful_identities=set(), difficulty=1, width=24, height=24,
+            automatic_exits=set(), terrain={}, blocked=walls, occupied=set(),
+            lock_allowed=lambda point, allow_locked: True)
         client.world_graph = types.SimpleNamespace(trial_sites={MAP: list(sites)},
                                                    nodes={MAP: node})
+        client.world_graph.local_path = types.MethodType(
+            WorldGraph.local_path, client.world_graph)
         client.state.player_name = "Sera"
         client.state.player_tag = 1
         client.state.stats.update({"level": 10, "hp": 50, "maxhp": 50, "sp": 20, "maxsp": 20,
@@ -325,10 +332,26 @@ class LockTrialClientTests(unittest.TestCase):
         client.apply.assert_awaited_with(lever_tag)
         self.assertEqual(task.phase, "watch")
 
+    def reoffer(self, client):
+        client._lock_trial_offers.square = None
+        client._lock_trial_offers.cache = None
+        lt.offer(client, "navigation")
+        return lt.pending(client)
+
+
+class LockTrialClientTests(LockTrialCase):
+    """The trial itself, with her standing still already."""
+
+    def setUp(self):
+        super().setUp()
+        still = patch.object(lt, "SETTLE_SECONDS", 0.0)
+        still.start()
+        self.addCleanup(still.stop)
+
     def test_with_the_flag_off_she_only_logs_shadow_decisions(self):
         found = site()
         client = self.client([found, site("lever", x=6, y=6, exp=-1)], try_locks=False)
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         lt.offer(client, "navigation")
         self.assertIsNone(lt.pending(client))
         shadows = self.actions(client, "lock-trial-shadow")
@@ -353,7 +376,7 @@ class LockTrialClientTests(unittest.TestCase):
         client.world_graph = graph
         client.state.map.path = LOKI
         client.state.stats["level"] = 200
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="Altar of Loki"))
+        self.ground(client, Item(20, 0, name="Altar of Loki"))
         lt.offer(client, "navigation")
         task = lt.pending(client)
         self.assertTrue(task is None or task.site != altar)
@@ -362,7 +385,7 @@ class LockTrialClientTests(unittest.TestCase):
 
     def test_who_with_two_players_blocks_a_lever(self):
         client = self.client([site()])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, site())
         self.run_ticks(client, task, 2)
         self.say(client, "There are 2 players online.")
@@ -408,7 +431,7 @@ class LockTrialClientTests(unittest.TestCase):
     def test_a_spawned_monster_ends_the_trial_with_a_retreat_and_forbids_the_lever(self):
         lever = site(exp=0)
         client = self.client([lever])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.pull_to_watch(client, task)
         self.say(client, "You appear to have company...")
@@ -431,7 +454,7 @@ class LockTrialClientTests(unittest.TestCase):
     def test_damage_during_the_watch_ends_it_too(self):
         lever = site(exp=0)
         client = self.client([lever])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.pull_to_watch(client, task)
         client.state.stats["hp"] = 40
@@ -442,7 +465,7 @@ class LockTrialClientTests(unittest.TestCase):
     def test_a_non_resetting_lever_is_restored(self):
         lever = site(exp=0)
         client = self.client([lever])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.pull_to_watch(client, task)
         self.say(client, "You turn the big lever.")
@@ -469,7 +492,7 @@ class LockTrialClientTests(unittest.TestCase):
     def test_a_self_resetting_lever_is_pulled_once(self):
         lever = site(exp=30)
         client = self.client([lever])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.pull_to_watch(client, task)
         self.later(task, lt.WATCH_SECONDS + 1)
@@ -479,7 +502,7 @@ class LockTrialClientTests(unittest.TestCase):
     def test_find_traps_first_and_a_found_trap_leaves_it_alone(self):
         lever = site(exp=0)
         client = self.client([lever], skill=True)
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.run_ticks(client, task, 2)
         self.say(client, "There is 1 player online.")
@@ -493,7 +516,7 @@ class LockTrialClientTests(unittest.TestCase):
     def test_each_precondition_is_checked_again_before_the_pull(self):
         lever = site()
         client = self.client([lever])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.run_ticks(client, task, 2)
         self.say(client, "There is 1 player online.")
@@ -546,17 +569,11 @@ class LockTrialClientTests(unittest.TestCase):
         self.assertFalse(self.memory(client).route_requirements("Sera"))
         self.assertEqual(self.memory(client).feedback_items("Sera"), [])
 
-    def reoffer(self, client):
-        client._lock_trial_offers.square = None
-        client._lock_trial_offers.cache = None
-        lt.offer(client, "navigation")
-        return lt.pending(client)
-
     def test_a_trial_ended_today_is_not_offered_again(self):
         # Refused within the trial (/who) or found trapped: she touched
         # nothing, and still the object waits for another day.
         client = self.client([site()])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, site())
         self.run_ticks(client, task, 2)
         self.say(client, "There are 2 players online.")
@@ -568,7 +585,7 @@ class LockTrialClientTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         lever = site(exp=0)
         client = self.client([lever], skill=True)
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.run_ticks(client, task, 2)
         self.say(client, "There is 1 player online.")
@@ -584,7 +601,7 @@ class LockTrialClientTests(unittest.TestCase):
     def test_find_traps_without_an_answer_tries_nothing_and_marks_nothing(self):
         lever = site(exp=0)
         client = self.client([lever], skill=True)
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.run_ticks(client, task, 2)
         self.say(client, "There is 1 player online.")
@@ -616,7 +633,7 @@ class LockTrialClientTests(unittest.TestCase):
     def test_a_spawn_or_damage_retreats_with_combat_off_and_recall(self):
         lever = site(exp=30)
         client = self.client([lever])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.pull_to_watch(client, task)
         self.hostile(client, 3, 0)
@@ -631,7 +648,7 @@ class LockTrialClientTests(unittest.TestCase):
         lever = site(exp=30)
         client = self.client([lever])
         client.world_graph.nodes[MAP].walkable = lambda x, y: (x, y) != (4, 5)
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.pull_to_watch(client, task)
         self.hostile(client, 3, 0)
@@ -655,7 +672,7 @@ class LockTrialClientTests(unittest.TestCase):
     def test_a_monster_crossing_a_target_square_is_not_a_toggle(self):
         lever = site(exp=30)
         client = self.client([lever])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.pull_to_watch(client, task)
         m = client.state.map
@@ -671,7 +688,7 @@ class LockTrialClientTests(unittest.TestCase):
         from .tasks import BotTask, TaskEngine
         lever = site(exp=0)
         client = self.client([lever])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.pull_to_watch(client, task)
         engine = TaskEngine(client)
@@ -688,7 +705,7 @@ class LockTrialClientTests(unittest.TestCase):
     def test_a_stop_before_an_offered_trial_starts_leaves_it_for_later(self):
         from .tasks import BotTask, TaskEngine
         client = self.client([site()])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         self.start(client, site())
         engine = TaskEngine(client)
         engine.task = BotTask("host")
@@ -700,7 +717,7 @@ class LockTrialClientTests(unittest.TestCase):
         lever = site(exp=30)
         client = self.client([lever])
         client.world_graph.nodes[MAP].peaceful_identities = {"guard"}
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.pull_to_watch(client, task)
         m = client.state.map
@@ -716,7 +733,7 @@ class LockTrialClientTests(unittest.TestCase):
     def test_a_lever_that_resets_within_the_watch_still_counts_as_toggled(self):
         lever = site(exp=4)
         client = self.client([lever])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.pull_to_watch(client, task)
         m = client.state.map
@@ -732,7 +749,7 @@ class LockTrialClientTests(unittest.TestCase):
     def test_a_threat_before_the_pull_ends_the_trial(self):
         lever = site()
         client = self.client([lever])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.run_ticks(client, task, 2)
         self.hostile(client, 1, 0)
@@ -768,7 +785,7 @@ class LockTrialClientTests(unittest.TestCase):
         from .tasks import BotTask, TaskEngine
         lever = site(exp=0)
         client = self.client([lever])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         task = self.start(client, lever)
         self.pull_to_watch(client, task)
         engine = TaskEngine(client)
@@ -795,7 +812,7 @@ class LockTrialClientTests(unittest.TestCase):
         from .tasks import BotTask, TaskEngine
         lever = site()
         client = self.client([lever])
-        self.ground(client, Item(20, 0, item_type=lt.HANDLE, name="big lever"))
+        self.ground(client, Item(20, 0, name="big lever"))
         engine = TaskEngine(client)
         host = BotTask("host")
         host.tick = AsyncMock()
@@ -809,6 +826,302 @@ class LockTrialClientTests(unittest.TestCase):
         asyncio.run(engine._step())
         other.tick.assert_awaited()
         self.assertIsNone(lt.pending(client))
+
+
+class LockTrialWalkTests(LockTrialCase):
+    """Her walk to the object, its square's ground list, what a trial may
+    cost a trip, and what follows a trial that was cut short. She walks as
+    on the server: steps under way when the trial starts still land, and a
+    click is taken from the square she is on when it arrives."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = 1000.0
+        clock = patch.object(lt.time, "monotonic", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def walking(self, client, *under_way, refuses=0):
+        """The steps of the trip's walk still under way, and a server that
+        walks her a square a tick to a clicked goal."""
+        m = client.state.map
+        self.steps, self.clicks = list(under_way), []
+
+        async def click(x, y):
+            goal = (m.world_x + x - m.width // 2, m.world_y + y - m.height // 2)
+            self.clicks.append(goal)
+            if len(self.clicks) > refuses:
+                # Taken a moment later, from where she is by then.
+                shift = self.steps[0] if self.steps else (0, 0)
+                goal = (goal[0] + shift[0], goal[1] + shift[1])
+                self.steps += [goal]
+
+        client.move_to_view = AsyncMock(side_effect=click)
+
+    def go(self, client, task, seconds, tick=0.25):
+        """Tick the trial for up to ``seconds``; how long it took."""
+        m = client.state.map
+        started = self.now
+        while self.now - started < seconds and str(task.status.value) in ("ready", "running"):
+            asyncio.run(task.tick(client))
+            self.now += tick
+            if self.steps:
+                step = self.steps[0]
+                if max(map(abs, step)) <= 1:  # a step under way: a direction
+                    self.steps.pop(0)
+                    m.world_x, m.world_y = m.world_x + step[0], m.world_y + step[1]
+                else:                          # a clicked square
+                    dx, dy = step[0] - m.world_x, step[1] - m.world_y
+                    m.world_x += (dx > 0) - (dx < 0)
+                    m.world_y += (dy > 0) - (dy < 0)
+                    if (m.world_x, m.world_y) == step:
+                        self.steps.pop(0)
+        return self.now - started
+
+    def test_a_click_waits_for_the_steps_under_way(self):
+        # Live, 2026-12-22: every click went a square too far, on in the
+        # direction she was walking, and she stood beside the sign for 15 s.
+        sign = site("sign", x=10, y=9)
+        client = self.client([sign], at=(12, 10))
+        self.ground(client, Item(20, 0, name="sign"))
+        task = self.start(client, sign)
+        self.walking(client, (-1, 0), (-1, 0))
+        self.go(client, task, 3)
+        m = client.state.map
+        self.assertEqual(((m.world_x, m.world_y), self.clicks), ((10, 9), [(10, 9)]))
+        client.apply.assert_awaited_once_with(20)
+
+    def test_a_lost_click_is_sent_again_and_then_given_up(self):
+        sign = site("sign", x=8, y=5)
+        client = self.client([sign])
+        self.ground(client, Item(20, 0, name="sign"))
+        task = self.start(client, sign)
+        self.walking(client, refuses=1)
+        self.go(client, task, 5)
+        client.apply.assert_awaited_once_with(20)
+        # Nothing moves her at all: a few seconds, not 15.
+        client = self.client([site("sign", x=8, y=6)])
+        task = self.start(client, site("sign", x=8, y=6))
+        self.walking(client, refuses=9)
+        self.assertLessEqual(self.go(client, task, 30), 2.75)
+        self.assertEqual((task.error, len(self.clicks)), ("could not reach it", 2))
+
+    def test_an_object_behind_a_wall_is_not_offered(self):
+        # Three squares off, in a closed room.
+        lever = site(x=8, y=5)
+        client = self.client([lever], walls=[(7, y) for y in range(24)])
+        lt.offer(client, "navigation")
+        self.assertIsNone(lt.pending(client))
+        decision, = client._lock_trial_offers.decisions
+        self.assertIn("no way to it within 5 steps", decision.failed)
+        # She may still pass it on its own side later that day.
+        client.state.map.world_x = 9
+        self.assertEqual(self.start(client, lever).site, lever)
+
+    def test_she_stands_on_the_side_of_a_door_that_she_can_reach(self):
+        door = site("door", x=7, y=5)
+        client = self.client([door], walls=[(6, 5), *((7, y) for y in range(24))],
+                             at=(6, 3))
+        # Its near side is blocked, and its far side is behind the wall.
+        lt.offer(client, "navigation")
+        self.assertIsNone(lt.pending(client))
+        client.world_graph.nodes[MAP].blocked.discard((6, 5))
+        client.state.map.world_y = 4
+        self.assertEqual(lt.stand_path(client, door)[-1], (6, 5))
+
+    def test_the_ground_list_may_come_a_moment_after_her(self):
+        sign = site("sign", x=5, y=5)
+        client = self.client([sign])
+        task = self.start(client, sign)
+        self.walking(client)
+        self.go(client, task, 1.5)
+        self.assertEqual(str(task.status.value), "running")
+        self.ground(client, Item(20, 0, name="sign"))
+        self.go(client, task, 0.5)
+        client.apply.assert_awaited_once_with(20)
+
+    def test_an_absent_or_doubled_object_is_given_up_quickly(self):
+        for names in ((), ("a small sign",), ("sign", "sign")):
+            sign = site("sign", x=5, y=5)
+            client = self.client([sign])
+            self.ground(client, *(Item(20 + index, 0, name=name)
+                                  for index, name in enumerate(names)))
+            task = self.start(client, sign)
+            self.walking(client)
+            self.assertLessEqual(self.go(client, task, 30), 2.5, names)
+            self.assertEqual(task.error, "not underfoot")
+            client.apply.assert_not_awaited()
+            # Not again today.
+            self.assertIsNone(self.reoffer(client))
+
+    def test_a_signs_text_settles_it_and_it_waits_seven_days(self):
+        sign = site("sign", x=5, y=5)
+        client = self.client([sign])
+        self.ground(client, Item(20, 0, name="sign"))
+        task = self.start(client, sign)
+        self.walking(client)
+        self.go(client, task, 1.0)
+        client.apply.assert_awaited_once_with(20)
+        self.say(client, "Mind the step.")
+        self.assertLessEqual(self.go(client, task, 30), lt.TEXT_SECONDS + 0.5)
+        self.assertEqual(str(task.status.value), "complete")
+        offers = client._lock_trial_offers
+        offers.ended.clear()  # as on another day
+        self.memory(client).save("Sera", lt.BUDGET_KIND, {})
+        self.assertIsNone(self.reoffer(client))
+        self.assertIn("read within 7 days", offers.decisions[0].failed)
+
+    def test_trials_that_try_nothing_cost_a_day_a_few_seconds_in_all(self):
+        signs = [site("sign", x=x, y=5) for x in range(1, 23)]
+        client = self.client(signs, at=(0, 5))
+        spent, tried = 0.0, 0
+        for x in range(23):
+            client.state.map.world_x = x
+            lt.offer(client, "navigation")
+            task = lt.pending(client)
+            if task is None:
+                continue
+            tried += 1
+            self.walking(client, refuses=9)
+            spent += self.go(client, task, 30)
+        self.assertGreater(tried, 2)
+        self.assertLess(spent, 14)
+
+    def test_a_quest_trip_leaves_levers_for_later(self):
+        lever, sign = site(), site("sign", x=6, y=5)
+        client = self.client([lever, sign])
+        lt.quest_trip(client)
+        self.assertEqual(self.start(client, sign).site, sign)
+        lt.abandon(client, "test")
+        self.now += lt.QUEST_TRIP_SECONDS + 1
+        self.assertIn(self.reoffer(client).site, (lever, sign))
+        client = self.client([lever])
+        lt.quest_trip(client)
+        lt.offer(client, "navigation")
+        self.assertIsNone(lt.pending(client))
+        self.now += lt.QUEST_TRIP_SECONDS + 1
+        self.assertEqual(self.reoffer(client).site, lever)
+
+    # A lever left pulled.
+
+    def shows(self, client, face, at=(5, 5)):
+        """The face the lever's square shows."""
+        m = client.state.map
+        m.tiles.setdefault((m.width // 2 + at[0] - m.world_x,
+                            m.height // 2 + at[1] - m.world_y),
+                           Tile()).objects[4] = MapObject(4, face, 0, 0)
+
+    def pulled(self, client, lever):
+        """Pull ``lever`` (it shows 31, then 32) and watch a moment."""
+        self.shows(client, 31)
+        self.ground(client, Item(20, 0, name="big lever"))
+        task = self.start(client, lever)
+        self.walking(client)
+        self.go(client, task, 1.0)
+        client.command.assert_awaited_with("/who")
+        self.say(client, "There is 1 player online.")
+        self.go(client, task, 0.5)
+        client.apply.assert_awaited_once_with(20)
+        self.shows(client, 32)
+        self.go(client, task, 0.5)
+        self.assertEqual(task.phase, "watch")
+        return task
+
+    def put_back(self, client):
+        """The restore offered now, run to its end with her alone."""
+        self.now += 1.5
+        lt.offer(client, "navigation")
+        task = lt.pending(client)
+        self.assertIsNotNone(task)
+        self.walking(client)
+        self.go(client, task, 1.0)
+        self.say(client, "There is 1 player online.")
+        self.go(client, task, 30)
+        return task
+
+    def test_a_lever_left_for_a_threat_is_put_back_once_it_is_safe(self):
+        client = self.client([site(exp=0)])
+        task = self.pulled(client, site(exp=0))
+        # One of the room's own monsters, seen before the pull, walks up.
+        self.hostile(client, 3, 0)
+        task.before["hostiles"].add(77)
+        self.go(client, task, 30)
+        self.assertEqual(client.apply.await_count, 1)
+        self.assertFalse(self.actions(client, "lock-trial-unrestored"))
+        self.now += 1.5
+        lt.offer(client, "navigation")
+        self.assertIsNone(lt.pending(client))  # still there
+        m = client.state.map
+        m.tiles.pop((m.width // 2 + 3, m.height // 2))
+        self.put_back(client)
+        self.assertEqual(client.apply.await_count, 2)
+        self.assertTrue(self.actions(client, "lock-trial-restored"))
+        self.assertIsNone(client._lock_trial_offers.restore)
+        self.assertFalse(self.actions(client, "lock-trial-unrestored"))
+
+    def test_a_lever_she_cannot_put_back_is_recorded_once(self):
+        client = self.client([site(exp=0)])
+        self.pulled(client, site(exp=0))
+        lt.disconnected(client)
+        self.assertFalse(self.actions(client, "lock-trial-unrestored"))
+        client.state.map.path = "/elsewhere"
+        for _ in range(3):
+            self.now += lt.RESTORE_SECONDS
+            lt.offer(client, "navigation")
+        self.assertIsNone(lt.pending(client))
+        self.assertEqual(len(self.actions(client, "lock-trial-unrestored")), 1)
+
+    def test_a_stop_ends_a_restore_still_to_come(self):
+        from .tasks import BotTask, TaskEngine
+        client = self.client([site(exp=0)])
+        self.pulled(client, site(exp=0))
+        lt.disconnected(client)
+        engine = TaskEngine(client)
+        engine.task = BotTask("host")
+        engine.set_task(None)
+        self.assertIsNone(client._lock_trial_offers.restore)
+        self.assertEqual(len(self.actions(client, "lock-trial-unrestored")), 1)
+
+    def test_a_disconnect_ends_the_trial_and_a_reset_lever_is_left_alone(self):
+        from .tasks import BotTask, TaskEngine
+        for face, pulls in ((32, 2), (31, 1), (77, 1)):
+            client = self.client([site(exp=0)])
+            task = self.pulled(client, site(exp=0))
+            engine = TaskEngine(client)
+            engine.task = task.engine_task = host = BotTask("host")
+            host.tick = AsyncMock()
+            client.state.phase = "connecting"
+            asyncio.run(engine._step())
+            self.assertIsNone(client._lock_trial_offers.task)
+            client.state.phase = "playing"
+            # After the login: still pulled, reset by a restart, or neither.
+            self.shows(client, face)
+            self.hostile(client, 9, 0, target_id=501)  # renumbered, far off
+            self.put_back(client)
+            self.assertEqual(client.apply.await_count, pulls, face)
+            self.assertNotEqual((self.lock(client, site(exp=0)) or {}).get("state"),
+                                "forbidden")
+            self.assertEqual(len(self.actions(client, "lock-trial-unrestored")),
+                             int(face == 77))
+            self.directory = tempfile.TemporaryDirectory()
+            self.addCleanup(self.directory.cleanup)
+
+    def test_a_trial_is_no_stall_of_the_walk_it_interrupted(self):
+        client = self.client([site()])
+        walk = NavigateTask(client.world_graph, MAP, (9, 9))
+        walk._resume_after_trial(client)
+        walk._last_progress = walk._last_action = self.now
+        walk._departure_attempt = ((MAP, (0, 5), (0, 5)), self.now, self.now, self.now)
+        walk._issued_click = (MAP, 0, 5)
+        self.now += 20
+        walk._resume_after_trial(client)
+        self.assertEqual(walk._last_progress, self.now - 20)  # a stall of its own
+        task = self.start(client, site())
+        task.status = lt.TaskStatus.RUNNING
+        lt.abandon(client, "test")
+        walk._resume_after_trial(client)
+        self.assertEqual((walk._last_progress, walk._departure_attempt, walk._issued_click),
+                         (self.now, None, None))
 
 
 class LockTrialRankingTests(unittest.TestCase):

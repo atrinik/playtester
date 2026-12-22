@@ -16475,7 +16475,8 @@ class TaskEngine:
             # A lock trial belongs to the task that offered it: a Stop or a
             # new task drops it (and records a lever left pulled).
             from . import lock_trials
-            if lock_trials.pending(self.client) is not None:
+            if (lock_trials.pending(self.client) is not None or
+                    lock_trials.offers(self.client).restore is not None):
                 lock_trials.abandon(self.client, "task stopped")
         self.task = task
         if task is not None:
@@ -16766,7 +16767,10 @@ class TaskEngine:
             # Hold the task through a whole reconnect: while disconnected
             # or connecting there is no writer to send on, and "playing"
             # arrives before the first MAP2, so do not plan against the
-            # empty map that login just reset either.
+            # empty map that login just reset either. A lock trial is
+            # dropped, never held: what it watched is gone.
+            from . import lock_trials
+            lock_trials.disconnected(self.client)
             return
         if await self._tick_lock_trial(task):
             return
@@ -16794,7 +16798,7 @@ class TaskEngine:
         except ConnectionError as exc:
             # The server went away: the trial is dropped, never resumed.
             log.warning("lock trial %s dropped: connection lost (%s)", trial.name, exc)
-            lock_trials.abandon(self.client, "connection lost")
+            lock_trials.abandon(self.client, lock_trials.CONNECTION_LOST)
             trial.fail(str(exc))
         except Exception as exc:
             log.exception("lock trial %s failed", trial.name)

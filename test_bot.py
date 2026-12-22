@@ -64694,7 +64694,7 @@ from .test_upkeep import (BookLockTests, ProvisionJunkTests,  # noqa: E402,F401
 # Lock, lever and sign trials (lock_trials.py) live in their own module.
 from .test_lock_trials import (LockMemoryTests, LockTrialClientTests,  # noqa: E402,F401
                                LockTrialPreconditionTests, LockTrialRankingTests,
-                               LockTrialResolutionTests)
+                               LockTrialResolutionTests, LockTrialWalkTests)
 # The controls registry and the MCP server (controls.py, mcp_server.py).
 from .test_controls import (ControlsDashboardTests, ControlsRegistryTests,  # noqa: E402,F401
                             McpServerTests, ScreenTests)

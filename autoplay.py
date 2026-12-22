@@ -9,8 +9,8 @@ import re
 import sqlite3
 import time
 
-from . import (agenda, curiosity, guidance, reading, route_events, self_improvement,
-               unlocks)
+from . import (agenda, curiosity, guidance, lock_trials, reading, route_events,
+               self_improvement, unlocks)
 from .client import AtrinikClient
 from .catalog_quest_tasks import (POLICIES, QuestStepTask, allow_quest_transit,
                                   trip_failure)
@@ -818,6 +818,8 @@ class AutoplayTask(BotTask):
         if self.status != TaskStatus.RUNNING or client.state.phase != "playing":
             return
 
+        if self._outing is not None and self._outing.kind in (agenda.QUEST, agenda.KEY):
+            lock_trials.quest_trip(client)
         self._forget_stale_recall_note(client)
         settle_cure_funding_farm(client)
         # First: what ended her trip is kept whatever comes next.

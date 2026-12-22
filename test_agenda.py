@@ -16,8 +16,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from . import (agenda, autoplay as autoplay_module, constants as c, navigation, planner,
-               quest_keys, reading, requirements)
+from . import (agenda, autoplay as autoplay_module, constants as c, lock_trials,
+               navigation, planner, quest_keys, reading, requirements)
 from .autoplay import AutoplayTask
 from .catalog_quest_tasks import (NPC, POLICIES, RECOMMENDED_QUEST_ORDER,
                                   SUGGESTED_LEVELS, CatalogQuestTask, QuestStepTask,
@@ -788,6 +788,16 @@ class OutingTests(AgendaFixture):
         self.task.agenda.choose = lambda client, farming: asked.append(farming)
         self.assertFalse(self.start())
         self.assertEqual(asked, [False])
+
+    def test_a_quest_trip_says_so_to_the_lock_trials(self):
+        offers = lock_trials.offers(self.client)
+        for kind, says in ((agenda.EXPLORE, False), (agenda.QUEST, True), (agenda.KEY, True)):
+            offers.quest_trip_at = float("-inf")
+            self.task._outing = agenda.Choice(kind, "key", "label", "why")
+            self.task._outing_since = time.monotonic()
+            self.task._outing_epoch = time.time()
+            self.tick()
+            self.assertEqual(offers.quest_trip_at > 0, says, kind)
 
     def test_exploring_visits_maps_with_nothing_to_read(self):
         self.graph.nodes["/valley/mill"] = node("/valley/mill", "/valley/barn")

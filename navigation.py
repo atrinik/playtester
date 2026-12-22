@@ -3438,6 +3438,8 @@ class NavigateTask(BotTask):
         # The step onto a seam departure being timed: ((map, start,
         # departure), first seen, the send then seen, when the timer
         # started or None); see _retry_stalled_tile_crossing.
+        # Lock trials the engine had run at this walk's last tick.
+        self._trial_runs: int | None = None
         self._departure_attempt: tuple[
             tuple, float, float, float | None] | None = None
         # The kind of essential trip this is (ESSENTIAL_TRIPS), or "".
@@ -5064,6 +5066,17 @@ class NavigateTask(BotTask):
             self._last_position = position
             self._last_progress = now
 
+    def _resume_after_trial(self, client: AtrinikClient) -> None:
+        """After a lock trial the engine ran in between (lock_trials.py): the
+        time it took is no stall, and no step or crossing of this walk is
+        under way."""
+        runs = lock_trials.offers(client).runs
+        if self._trial_runs not in (None, runs):
+            self._last_progress = self._last_action = time.monotonic()
+            self._departure_attempt = None
+            self._issued_goal = self._issued_click = None
+        self._trial_runs = runs
+
     def _stall_seconds(self, client: AtrinikClient | None = None) -> float:
         """How long without a step counts as a stall, at her own pace.
 
@@ -6147,6 +6160,7 @@ class NavigateTask(BotTask):
         if self.status != TaskStatus.RUNNING or client.state.phase != "playing":
             return
         self._record_progress(client)
+        self._resume_after_trial(client)
         if not self._urgent() and not self._planning:
             # The objects she passes (lock_trials.py): a shadow decision, or
             # with try_locks a trial the engine runs before her next step.
