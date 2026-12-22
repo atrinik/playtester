@@ -284,5 +284,355 @@ class AilmentCureTests(unittest.TestCase):
             self.circuit._needs_disease_cure_purchase(self.client))
 
 
+class CapabilitySourceTests(unittest.TestCase):
+    """A source without effect gives way to the next one
+    (InventoryCapabilityTask; owner report, 2026-12-22: an empty wand of
+    identify fired again and again, "The wand says poof.")."""
+
+    def setUp(self):
+        self.now = [100.0]
+        self.fired = []
+        self.applied = []
+        # What the server answers a FIRE of the readied item or an apply of
+        # a consumable with, by tag: a list of messages, or a callable.
+        self.answers = {}
+        state = self.state = GameState(phase="playing", player_tag=7)
+        state.stats.update(hp=500, maxhp=500, sp=0, maxsp=0)
+
+        async def nothing(*args, **kwargs):
+            pass
+
+        def answer(tag):
+            reply = self.answers.get(tag, ())
+            for text in (reply() if callable(reply) else reply):
+                state.add_message(2, "ffffff", text)
+
+        async def fire(direction, tag=0):
+            tag = tag or state.equipment.get(c.EQUIP_WEAPON_RANGED, 0)
+            self.fired.append(tag)
+            answer(tag)
+
+        async def apply(tag):
+            self.applied.append(tag)
+            item = state.items[tag]
+            if item.item_type not in (c.TYPE_BOW, c.TYPE_ROD, c.TYPE_WAND):
+                answer(tag)
+                # Used up, like the last of a stack.
+                state.remove_item(tag)
+                return
+            worn = state.equipment.pop(c.EQUIP_WEAPON_RANGED, 0)
+            if worn:
+                state.items[worn].flags &= ~c.ITEM_APPLIED
+            if worn != tag:
+                item.flags |= c.ITEM_APPLIED
+                state.equipment[c.EQUIP_WEAPON_RANGED] = tag
+
+        self.client = SimpleNamespace(
+            state=state, clear_actions=nothing, set_combat=nothing,
+            fire=fire, apply=apply)
+        self.circuit = FarmCircuitTask(
+            WorldGraph(), [("/farm", "rat")], clock=lambda: self.now[0])
+        self.clock = patch("time.monotonic", lambda: self.now[0])
+        self.clock.start()
+        self.addCleanup(self.clock.stop)
+        self.carry(21, "oak bow", c.TYPE_BOW)
+        state.items[21].flags |= c.ITEM_APPLIED
+        state.equipment[c.EQUIP_WEAPON_RANGED] = 21
+
+    def carry(self, tag, name, item_type, quality=80):
+        self.state.place_item(Item(
+            tag, item_type=item_type, quality=quality, name=name,
+            quantity=1), 7)
+
+    def unknown(self, tag=20):
+        self.carry(tag, "sword", c.TYPE_WEAPON, quality=255)
+
+    def identified(self, tag=20):
+        def reply():
+            self.state.items[tag].quality = 80
+            return ["You have sword."]
+        return reply
+
+    def attempt(self, purpose="identify"):
+        """One attempt of the circuit's, its status and its seconds."""
+        self.assertTrue(
+            self.circuit._queue_inventory_capability(self.client, purpose))
+        task, started = self.circuit._capability, self.now[0]
+        for _ in range(100):
+            asyncio.run(self.circuit._tick_running_service_now(
+                self.client))
+            if self.circuit._capability is None:
+                break
+            self.now[0] += 0.25
+        self.assertIsNone(self.circuit._capability)
+        # Her own ranged item is back.
+        self.assertEqual(self.state.equipment[c.EQUIP_WEAPON_RANGED], 21)
+        seconds = self.now[0] - started
+        return task.status.name, seconds
+
+    def reconnect(self):
+        """Every item gets a new tag, as after a progress checkpoint."""
+        self.offset = getattr(self, "offset", 0) + 1000
+        for tag, item in list(self.state.items.items()):
+            if item.item_type in (c.TYPE_BOW, c.TYPE_PLAYER):
+                continue
+            self.state.remove_item(tag)
+            item.tag = self.offset + tag % 1000
+            self.state.place_item(item, 7)
+
+    def ready(self, purpose="identify"):
+        return self.circuit._needs_inventory_capability(self.client, purpose)
+
+    def test_an_empty_wand_gives_way_at_once_to_the_next_source(self):
+        self.unknown()
+        self.carry(30, "pine wand of identify (lvl 25)", c.TYPE_WAND)
+        self.carry(31, "pine wand of identify (lvl 14)", c.TYPE_WAND)
+        self.carry(32, "paper scroll of identify (lvl 36)", c.TYPE_SCROLL)
+        self.answers = {30: ["The wand says poof."],
+                        31: ["The wand says poof."],
+                        32: self.identified()}
+        for _ in range(2):
+            status, seconds = self.attempt()
+            self.assertEqual(status, "FAILED")
+            self.assertLess(seconds, 2.0)
+        self.assertEqual(self.fired, [30, 31])
+        self.assertEqual(self.attempt()[0], "COMPLETE")
+        self.assertEqual(self.applied[-1], 32)
+        # Neither wand is tried again for the next unknown item.
+        self.now[0] += 1.0
+        self.unknown(33)
+        self.carry(32, "paper scroll of identify (lvl 36)", c.TYPE_SCROLL)
+        self.answers[32] = self.identified(33)
+        self.assertEqual(self.attempt()[0], "COMPLETE")
+        self.assertEqual(self.fired, [30, 31])
+
+    def test_an_empty_cure_wand_does_not_block_the_potion(self):
+        for purpose, name in (("disease", "cure disease"),
+                              ("poison", "cure poison"),
+                              ("confusion", "cure confusion"),
+                              ("depletion", "remove depletion")):
+            with self.subTest(purpose=purpose):
+                self.carry(30, f"wand of {name} (lvl 15)", c.TYPE_WAND)
+                self.carry(31, f"potion of {name} (lvl 15)", c.TYPE_POTION)
+                self.client.wand_charges = {}
+                self.client.empty_wand_names = {}
+                self.assertEqual(self.sources(purpose), [30, 31])
+                self.client.wand_charges = {30: 0}
+                self.assertEqual(self.sources(purpose), [31])
+
+    def sources(self, purpose="identify"):
+        return [item.tag for item in
+                InventoryCapabilityTask.candidates(self.client, purpose)]
+
+    def test_a_recharged_wand_is_used_again(self):
+        self.unknown()
+        self.carry(30, "wand of identify (lvl 25)", c.TYPE_WAND)
+        self.answers[30] = ["The wand says poof."]
+        self.assertEqual(self.attempt()[0], "FAILED")
+        self.now[0] += 3600
+        self.assertFalse(self.ready())
+        # What a recharge does (FarmTask.recharge_recall_wand), and a restart.
+        self.client.wand_charges.pop(30)
+        self.client.empty_wand_names.clear()
+        self.answers[30] = self.identified()
+        self.assertEqual(self.attempt()[0], "COMPLETE")
+
+    def test_a_silent_source_does_not_block_the_others(self):
+        self.unknown()
+        self.carry(30, "wand of identify (lvl 25)", c.TYPE_WAND)
+        self.carry(31, "scroll of identify (lvl 15)", c.TYPE_SCROLL)
+        self.carry(32, "scroll of identify (lvl 14)", c.TYPE_SCROLL)
+        status, seconds = self.attempt()
+        self.assertEqual(status, "FAILED")
+        self.assertGreater(seconds, 8.0)
+        self.assertEqual(self.attempt()[0], "FAILED")
+        self.assertEqual(self.applied[-1], 31)
+        # A consumable was spent: the rest wait out the back-off.
+        self.assertFalse(self.ready())
+        self.now[0] += 1800
+        self.answers[32] = self.identified()
+        self.assertEqual(self.attempt()[0], "COMPLETE")
+        self.assertEqual(self.fired, [30])
+        # Its miss fades: the wand comes first again.
+        self.carry(33, "scroll of identify (lvl 14)", c.TYPE_SCROLL)
+        self.assertEqual(self.sources(), [33, 30])
+        self.now[0] += InventoryCapabilityTask.MISS_SECONDS
+        self.assertEqual(self.sources(), [30, 33])
+
+    def test_sources_too_weak_for_her_items_are_not_spent_on_them(self):
+        self.unknown()
+        self.carry(30, "wand of identify (lvl 25)", c.TYPE_WAND)
+        self.carry(31, "scroll of identify (lvl 15)", c.TYPE_SCROLL)
+        self.carry(32, "scroll of identify (lvl 36)", c.TYPE_SCROLL)
+        nothing = ["The sword is too powerful for this identify!",
+                   "You can't reach anything unidentified in your inventory."]
+        self.answers = {30: nothing, 32: nothing}
+        status, seconds = self.attempt()
+        self.assertEqual(status, "FAILED")
+        self.assertLess(seconds, 2.0)
+        self.assertEqual(self.sources(), [32])
+        self.assertEqual(self.attempt()[0], "FAILED")
+        self.now[0] += 3 * 3600
+        self.assertFalse(self.ready())
+        self.assertEqual(self.sources(), [])
+        # Another unknown item may be within their reach.
+        self.unknown(33)
+        self.assertEqual(self.sources(), [30, 31])
+
+    def test_a_reconnect_keeps_what_she_learned(self):
+        nothing = ["The sword is too powerful for this identify!",
+                   "You can't reach anything unidentified in your inventory."]
+        self.unknown()
+        self.carry(30, "wand of identify (lvl 40)", c.TYPE_WAND)
+        self.carry(31, "wand of identify (lvl 25)", c.TYPE_WAND)
+        self.carry(32, "scroll of identify (lvl 15)", c.TYPE_SCROLL)
+        self.answers = {30: ["The wand says poof."], 31: nothing}
+        self.assertEqual(self.sources(), [30, 31, 32])
+        self.attempt()
+        self.reconnect()
+        self.assertEqual(self.sources(), [1031, 1032])
+        self.answers[1031] = nothing
+        self.attempt()
+        self.reconnect()
+        self.assertEqual(self.sources(), [])
+        # A second item that looks the same was not tried yet.
+        self.unknown(50)
+        self.assertEqual(self.sources(), [2031, 2032])
+        # A second wand of the empty one's name may be full.
+        self.carry(51, "wand of identify (lvl 40)", c.TYPE_WAND)
+        self.assertEqual(set(self.sources()), {2030, 2031, 2032, 51})
+        # None of it lasts for good.
+        self.state.remove_item(50)
+        self.state.remove_item(51)
+        self.assertEqual(self.sources(), [])
+        self.now[0] += InventoryCapabilityTask.RECHECK_SECONDS
+        self.assertEqual(self.sources(), [2030, 2031, 2032])
+
+    def test_a_rod_her_items_beat_keeps_its_place(self):
+        self.unknown()
+        self.carry(30, "rod of identify (lvl 25)", c.TYPE_ROD)
+        self.carry(31, "scroll of identify (lvl 30)", c.TYPE_SCROLL)
+        self.answers[30] = [
+            "The sword is too powerful for this identify!",
+            "You can't reach anything unidentified in your inventory."]
+        self.attempt()
+        self.assertEqual(self.sources(), [31])
+        # An easier item: the rod, not the scroll.
+        self.carry(33, "ring", c.TYPE_RING, quality=255)
+        self.assertEqual(self.sources(), [30, 31])
+
+    def test_an_uncharged_rod_gives_way_for_seconds_only(self):
+        self.unknown()
+        self.carry(30, "rod of identify (lvl 25)", c.TYPE_ROD)
+        self.carry(31, "scroll of identify (lvl 30)", c.TYPE_SCROLL)
+        self.answers[30] = [
+            "The rod of identify whines for a while, but nothing happens."]
+        self.attempt()
+        self.assertEqual(self.sources(), [31, 30])
+        self.now[0] += 20
+        self.assertEqual(self.sources(), [30, 31])
+
+    def test_no_fire_while_her_action_timer_runs(self):
+        self.unknown()
+        self.carry(30, "wand of identify (lvl 25)", c.TYPE_WAND)
+        self.answers[30] = self.identified()
+        self.state.stats["action_time"] = 4.0
+        self.state.stat_observed_at["action_time"] = self.now[0]
+        fired_at = []
+        fire = self.client.fire
+
+        async def timed(direction, tag=0):
+            fired_at.append(self.now[0])
+            await fire(direction, tag)
+        self.client.fire = timed
+        self.assertEqual(self.attempt()[0], "COMPLETE")
+        self.assertEqual(len(fired_at), 1)
+        self.assertGreaterEqual(fired_at[0], 104.0)
+
+    def test_the_next_source_is_due_before_any_paid_trip(self):
+        self.carry(20, "depletion", c.TYPE_FORCE)
+        self.carry(30, "wand of remove depletion (lvl 25)", c.TYPE_WAND)
+        self.carry(31, "wand of remove depletion (lvl 14)", c.TYPE_WAND)
+        self.answers[30] = ["The wand says poof."]
+        self.attempt("depletion")
+        # On the very next tick, without a gap for another service.
+        self.assertTrue(self.ready("depletion"))
+
+    def test_an_identify_with_nothing_of_hers_to_try_is_no_loop(self):
+        # Needed for the cursed item alone, which no limit is kept for.
+        self.unknown()
+        self.state.items[20].flags |= c.ITEM_CURSED
+        self.carry(30, "wand of identify (lvl 25)", c.TYPE_WAND)
+        self.answers[30] = [
+            "The sword is too powerful for this identify!",
+            "You can't reach anything unidentified in your inventory."]
+        self.assertEqual(self.attempt()[0], "FAILED")
+        self.assertFalse(self.ready())
+        self.assertEqual(self.fired, [30])
+
+    def test_a_timer_that_never_ends_is_not_waited_for_forever(self):
+        self.unknown()
+        self.carry(30, "wand of identify (lvl 25)", c.TYPE_WAND)
+        self.state.stats["action_time"] = 500.0
+        self.answers[30] = self.identified()
+        status, seconds = self.attempt()
+        self.assertEqual(status, "COMPLETE")
+        self.assertLess(seconds, 12.0)
+
+    def test_a_poof_after_another_device_was_readied_is_not_the_wands(self):
+        self.carry(20, "depletion", c.TYPE_FORCE)
+        self.carry(30, "wand of remove depletion (lvl 25)", c.TYPE_WAND)
+
+        def swapped():
+            self.state.items[30].flags &= ~c.ITEM_APPLIED
+            self.state.items[21].flags |= c.ITEM_APPLIED
+            self.state.equipment[c.EQUIP_WEAPON_RANGED] = 21
+            return ["The wand says poof."]
+        self.answers[30] = swapped
+        self.assertEqual(self.attempt("depletion")[0], "FAILED")
+        self.assertEqual(self.sources("depletion"), [30])
+
+    def test_a_blocked_square_blames_no_source(self):
+        for text in ("Something blocks the magic of your wand.",
+                     "Powerful countermagic cancels all spellcasting here!"):
+            with self.subTest(text=text):
+                self.setUp()
+                self.unknown()
+                self.carry(30, "wand of identify (lvl 25)", c.TYPE_WAND)
+                self.carry(31, "scroll of identify (lvl 15)", c.TYPE_SCROLL)
+                self.answers[30] = [text]
+                self.assertEqual(self.attempt()[0], "FAILED")
+                self.assertFalse(self.ready())
+                self.now[0] += 1800
+                self.assertEqual(self.sources(), [30, 31])
+
+    def test_a_device_she_cannot_ready_gives_way(self):
+        self.unknown()
+        self.carry(30, "wand of identify (lvl 25)", c.TYPE_WAND)
+        self.carry(31, "scroll of identify (lvl 15)", c.TYPE_SCROLL)
+        ready = self.client.apply
+
+        async def refuse(tag):
+            if tag != 30:
+                await ready(tag)
+        self.client.apply = refuse
+        self.answers[31] = self.identified()
+        self.assertEqual(self.attempt()[0], "FAILED")
+        self.assertEqual(self.attempt()[0], "COMPLETE")
+        self.assertEqual(self.applied, [31])
+
+    def test_another_players_words_empty_no_wand(self):
+        self.unknown()
+        self.carry(30, "wand of identify (lvl 25)", c.TYPE_WAND)
+
+        def chat():
+            self.state.add_message(
+                next(iter(c.PLAYER_CHAT_TYPES)), "ffffff", "The wand says poof.")
+            return self.identified()()
+        self.answers[30] = chat
+        self.assertEqual(self.attempt()[0], "COMPLETE")
+        self.assertEqual(self.sources(), [30])
+
+
 if __name__ == "__main__":
     unittest.main()
