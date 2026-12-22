@@ -4504,6 +4504,19 @@ class InventoryCapabilityTask(BotTask):
                 "inventory-capability",
                 f"{self.purpose} via {source.name} type={source.item_type}")
 
+    async def abandon(self, client: AtrinikClient) -> None:
+        """Stop here, with her own ranged item back in hand if this swapped
+        it for a device: also when the server has yet to answer the swap, as
+        it takes them in order. A restore already sent is not sent again:
+        applying an item twice puts it away."""
+        if not self._device_apply_at or self._result is not None:
+            return
+        source = client.state.items.get(self._source_tag)
+        if client.state.items.get(self._previous_ranged_tag) is not None:
+            await client.apply(self._previous_ranged_tag)
+        elif source is not None and source.flags & c.ITEM_APPLIED:
+            await client.apply(source.tag)
+
     async def start_device_if_ready(self, client: AtrinikClient) -> bool:
         """Fire a device after its applied-state update (testable helper)."""
         if not self._device_apply_at or self._sent_at:

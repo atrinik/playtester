@@ -83,14 +83,17 @@ class TripCures:
                     for item in client.state.ground))
 
     async def interrupted(self, client: AtrinikClient, safety: SafetyPolicy) -> None:
-        """Break a running cure off for a fight or for her health: the trip's
-        own task fights, flees and recalls, and it does not run meanwhile."""
-        if self.task is not None and (
-                recent_hostile_contact(client) or not await safety.enforce(client)):
-            self._retry_at[self.task.purpose] = time.monotonic() + self.FIGHT_RETRY_SECONDS
-            # Her weapon back in hand, if the cure swapped it for a device.
-            await self.task._finish_after_device_restore(client, False, "a fight")
-            self.task = None
+        """Break a running cure off for a fight: the trip's own task fights,
+        flees and recalls, and it does not run meanwhile. Low health alone is
+        no reason: she heals, and a cure of what drains her goes on."""
+        if self.task is None:
+            return
+        if not recent_hostile_contact(client):
+            await safety.enforce(client)
+            return
+        task, self.task = self.task, None
+        self._retry_at[task.purpose] = time.monotonic() + self.FIGHT_RETRY_SECONDS
+        await task.abandon(client)
 
     async def tick(self, client: AtrinikClient) -> bool:
         """One step of a cure; True while it, not the trip, has the tick."""

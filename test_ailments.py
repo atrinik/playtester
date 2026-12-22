@@ -7,7 +7,7 @@ import asyncio
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from . import ailments
 from . import constants as c
@@ -500,6 +500,54 @@ class CapabilitySourceTests(unittest.TestCase):
         # Another unknown item may be within their reach.
         self.unknown(33)
         self.assertEqual(self.sources(), [30, 31])
+
+    def trip_cure(self, *, hit_after=None, late=False):
+        """Her cure by wand on a trip at half health, up to 5 s; an enemy
+        hits her once ``hit_after`` commands went out. ``late``: the server
+        answers an apply only at the end."""
+        from .autoplay import TripCures
+        self.carry(30, "wand of cure poison (lvl 20)", c.TYPE_WAND)
+        self.state.statuses_known = True
+        self.state.statuses = {"poison:1": ailments.Status(
+            "poison:1", "poison", 90, time.time())}
+        self.client.record_action = lambda *args, **kwargs: None
+        self.answers[30] = lambda: self.state.statuses.clear() or []
+        apply, waiting, sent = self.client.apply, [], []
+
+        async def send(tag):
+            sent.append(tag)
+            waiting.append(tag) if late else await apply(tag)
+
+        self.client.apply = send
+        # Too weak to be safe, and no heal.
+        cures, safety = TripCures(), SimpleNamespace(enforce=AsyncMock(return_value=False))
+        for _ in range(20):
+            if len(sent) == hit_after:
+                self.state.add_message(2, "ffffff", "rat hit you for 5 (-1) impact damage.")
+                hit_after = None
+            asyncio.run(cures.interrupted(self.client, safety))
+            asyncio.run(cures.tick(self.client))
+            self.now[0] += 0.25
+        for tag in waiting:
+            asyncio.run(apply(tag))
+        self.assertIsNone(cures.task)
+        # Her own ranged item is back.
+        self.assertEqual(self.state.equipment.get(c.EQUIP_WEAPON_RANGED), 21)
+        return sent
+
+    def test_low_health_does_not_stop_a_trips_cure(self):
+        self.assertEqual(self.trip_cure(), [30, 21])
+        self.assertEqual(self.fired, [30])
+
+    def test_a_fight_puts_her_weapon_back_in_hand(self):
+        self.assertEqual(self.trip_cure(hit_after=1), [30, 21])
+        self.assertEqual(self.fired, [])
+
+    def test_a_fight_before_the_server_answers_the_swap(self):
+        self.assertEqual(self.trip_cure(hit_after=1, late=True), [30, 21])
+
+    def test_a_fight_after_the_cure_does_not_put_her_weapon_away(self):
+        self.assertEqual(self.trip_cure(hit_after=2), [30, 21])
 
     def test_a_reconnect_keeps_what_she_learned(self):
         nothing = ["The sword is too powerful for this identify!",

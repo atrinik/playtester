@@ -4174,7 +4174,7 @@ On a trip of her own (a quest step, a key, exploring) the farm circuit does
 not run, so autoplay uses the cures she carries itself (`TripCures`,
 `trip-cure`): a disease, poison or confusion, by the server's list only, once
 no enemy hit her for 5 s, none is within 8 squares and no corpse lies open.
-The trip then goes on, and at once when an enemy hits her or she needs a heal.
+The trip then goes on, and at once when an enemy hits her.
 A cure that needs a priest or a shop waits until she farms again.
 
 Accepted limit: she drinks none mid-fight.
