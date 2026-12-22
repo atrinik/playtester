@@ -96,7 +96,8 @@ def plan(test_ids: list[str], weights: dict[str, float], shard: int, shards: int
 
 
 class TimedResult(unittest.TextTestResult):
-    durations: list[tuple[str, float]] = []
+    # Not "durations": Python 3.12 has TextTestRunner set that name itself.
+    timings: list[tuple[str, float]] = []
 
     def startTest(self, test):
         self._started = time.monotonic()
@@ -104,18 +105,18 @@ class TimedResult(unittest.TextTestResult):
 
     def stopTest(self, test):
         super().stopTest(test)
-        self.durations.append((test.id(), time.monotonic() - self._started))
+        self.timings.append((test.id(), time.monotonic() - self._started))
 
 
 def run_worker(tests, write_fd: int, index: int) -> None:
     stream = io.StringIO()
-    TimedResult.durations = []
+    TimedResult.timings = []
     started = time.monotonic()
     result = unittest.TextTestRunner(stream=stream, verbosity=1,
                                      resultclass=TimedResult).run(unittest.TestSuite(tests))
     report = {"index": index, "ran": result.testsRun, "output": stream.getvalue(),
               "ok": result.wasSuccessful(), "elapsed": time.monotonic() - started,
-              "durations": TimedResult.durations}
+              "durations": TimedResult.timings}
     with os.fdopen(write_fd, "w") as pipe:
         json.dump(report, pipe)
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import unittest
 from pathlib import Path
 
@@ -72,6 +73,21 @@ class ShardArgumentTests(unittest.TestCase):
         for text in ("4/4", "-1/4", "0/0", "1", "a/b", ""):
             with self.subTest(text=text), self.assertRaises(argparse.ArgumentTypeError):
                 runner.parse_shard(text)
+
+
+class WorkerTests(unittest.TestCase):
+    def test_a_worker_runs_and_times_its_tests(self):
+        """Python 3.12's own ``durations`` once left every worker with none."""
+        class Case(unittest.TestCase):
+            def test_one(self):
+                pass
+
+        read_fd, write_fd = os.pipe()
+        runner.run_worker([Case("test_one")], write_fd, 0)
+        with os.fdopen(read_fd) as pipe:
+            report = json.load(pipe)
+        self.assertEqual((report["ran"], report["ok"]), (1, True))
+        self.assertEqual(len(report["durations"]), 1)
 
 
 class DurationsFileTests(unittest.TestCase):

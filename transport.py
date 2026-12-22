@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import ssl
 from dataclasses import dataclass
@@ -45,21 +44,18 @@ async def _handshake(protocol: Any, timeout: float) -> None:
     QUIC handshake (``wait_connected=False`` sends nothing by itself).
 
     aioquic waits on a shielded waiter future that a closing connection
-    later fails with ConnectionError. On a timeout that waiter outlives
-    the wait: a done-callback retrieves its outcome, and the caller's
-    context exit closes the connection."""
+    later fails with ConnectionError. On a timeout the wait goes on until
+    the caller's context exit closes the connection, and a done-callback
+    retrieves its outcome: cancelled earlier, Python 3.14 reports the
+    waiter's error itself. A close that never completes ends it late."""
     protocol.transmit()
     wait = asyncio.ensure_future(protocol.wait_connected())
     done, _ = await asyncio.wait({wait}, timeout=timeout)
     if wait in done:
         wait.result()
         return
-    waiter = getattr(protocol, "_connected_waiter", None)
-    if waiter is not None:
-        waiter.add_done_callback(_retrieve)
-    wait.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await wait
+    wait.add_done_callback(_retrieve)
+    asyncio.get_running_loop().call_later(CLOSE_TIMEOUT + 1.0, wait.cancel)
     raise TimeoutError(f"QUIC handshake gave no answer in {timeout:g} s")
 
 

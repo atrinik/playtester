@@ -652,7 +652,7 @@ class LivePulseTests(unittest.IsolatedAsyncioTestCase):
         dashboard = self.server.dashboard
         # Time moves only when the test says (a slow first build on a busy
         # runner would otherwise use up the window).
-        now = [100.0]
+        now = [0.0]
         dashboard.clock = lambda: now[0]
         built = []
         original = dashboard.map
@@ -679,7 +679,7 @@ class LivePulseTests(unittest.IsolatedAsyncioTestCase):
         dashboard = self.server.dashboard
         # Time stands still: the pulse's cached map stays fresh however long
         # the request below takes (on a slow runner it outlasted the cache).
-        now = [100.0]
+        now = [0.0]
         dashboard.clock = lambda: now[0]
         dashboard.pulse(None)
         cached = dashboard._pulse_map[0]
