@@ -72,7 +72,7 @@ recorded once (`quest-postponed`) and shown with the quest on the dashboard.
 | Her combat level is more than `NEAR_LEVELS` (5) below the step's level | "wants about level N; she fights at M" |
 | It waits after a failure or a death | "tries again after TIME: REASON" |
 | The step needs another quest's item | "needs QUEST first" |
-| The step's place is out of reach with her keys | "no way to MAP with the keys she has" |
+| The step's place, or the room it is in on a map she can reach, is out of reach with her keys | "no way to MAP with the keys she has" |
 | The owner blocked its map, or its residents are out of her league | says so |
 
 A quest's level is the first number of `SUGGESTED_LEVELS`; a harder step has

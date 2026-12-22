@@ -238,8 +238,8 @@ class QuestKeyTests(AgendaFixture):
 
     def next(self, access=(), level=50):
         graph = lanes()
-        return quest_keys.next_key(graph, self.START, frozenset(access), ("/vault",),
-                                   level)
+        return quest_keys.next_key(graph, self.START, frozenset(access),
+                                   (("/vault", 2, 0),), level)
 
     def test_keys_behind_each_other_are_fetched_in_order(self):
         carrier, lock = self.next()
@@ -255,7 +255,39 @@ class QuestKeyTests(AgendaFixture):
         graph.nodes["/den"].locks[(1, 0)] = requirements.requires(
             requirements.Item("never"))
         self.assertIsNone(quest_keys.next_key(
-            graph, self.START, frozenset(), ("/vault",), 50))
+            graph, self.START, frozenset(), (("/vault", 2, 0),), 50))
+
+    def test_a_room_shut_off_on_a_reachable_map_is_no_way_there(self):
+        """Live, she chose a quest whose prisoner sat behind a locked door on
+        a map she could reach."""
+        graph, never = lanes(), requirements.requires(requirements.Item("outer"))
+        graph.nodes["/den"] = navigation.MapNode("/den", width=9, height=1)
+        graph.nodes["/den"].terrain = {(x, 0): 1 for x in range(9)}
+        graph.nodes["/den"].locks[(4, 0)] = never
+        near, far = ("/den", 1, 0), ("/den", 8, 0)
+        self.assertEqual(quest_keys.shut_places(
+            graph, self.START, frozenset(), (near, far, ("/vault", 2, 0))), {far})
+        # With its key it is open, so that is the key to fetch.
+        self.assertEqual(quest_keys.shut_places(
+            graph, self.START, frozenset({"outer"}), (near, far)), frozenset())
+        self.assertEqual(quest_keys.next_key(
+            graph, self.START, frozenset(), (far,), 50)[1], "outer")
+
+    def test_a_quest_in_a_shut_off_room_waits(self):
+        self.open(MUSHROOM)
+        place = agenda.quest_places(self.client, MUSHROOM)[0]
+
+        def ask(fn, *args):
+            if fn is quest_keys.shut_places:
+                self.assertIn(place, args[-1])
+                return True, frozenset({place})
+            return True, (None if fn is quest_keys.next_key else
+                          frozenset(self.graph.nodes))
+
+        self.agenda.answers.ask = ask
+        choice = self.agenda.choose(self.client)
+        self.assertNotEqual(getattr(choice, "quest", ""), MUSHROOM)
+        self.assertTrue(self.agenda.postponed[MUSHROOM].startswith(agenda.NO_WAY))
 
     def test_a_door_that_asks_for_a_name_knows_its_carrier(self):
         """The world graph lists a carrier under its key's name too, and
@@ -293,8 +325,8 @@ class QuestKeyTests(AgendaFixture):
                          (agenda.KEY, carrier, "outer"))
         self.assertIn(MUSHROOM, choice.why)
         self.assertEqual(self.asked[-1][2:], (
-            tuple(path for path in agenda.quest_maps(self.client, MUSHROOM)
-                  if path in self.closed), 50))
+            tuple(place for place in agenda.quest_places(self.client, MUSHROOM)
+                  if place[0] in self.closed), 50))
         # A failed hunt waits as any trip does, and holds up nothing else.
         self.agenda.finish(self.client, choice, agenda.FAILED, "no key after 30 minutes")
         self.assertIsNone(self.agenda.choose(self.client))
