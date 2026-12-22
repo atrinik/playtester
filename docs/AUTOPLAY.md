@@ -20,10 +20,11 @@ choice carries its reason:
 1. **An owner hint** (`guidance.py`).
 2. **A quest step** (`QuestStepTask`): a quest she has started first, then
    `RECOMMENDED_QUEST_ORDER`.
-3. **Exploring** (`reading.ExploreTask`), once she has farmed for
+3. **A key** for a quest behind a locked door (`quest_keys.py`).
+4. **Exploring** (`reading.ExploreTask`), once she has farmed for
    `FARM_STRETCH_SECONDS` (45 minutes) since the last trip.
-4. **A lead or a short curious outing** (`curiosity.py`).
-5. **Farming**, whenever none of these is due.
+5. **A lead or a short curious outing** (`curiosity.py`).
+6. **Farming**, whenever none of these is due.
 
 Food, the recovery phase and the walk home for errands come before all of
 them, as before.
@@ -61,6 +62,25 @@ with the merchant's refusal as its reason.
 A trip ends when the quest journal changes, so the survival checks, the shops
 and the chooser get their turn between steps. The journal is the only progress
 kept, so a restart resumes where she was.
+
+## Keys for locked quest doors
+
+When a quest's place is out of reach, `quest_keys.next_key` looks for keys that
+open a way. It considers every named monster that hands its key to whoever
+kills it (`WorldGraph.key_carriers`) and is no stronger than her combat level.
+From these it keeps the fewest keys that together open the way, leaving out the
+strongest carrier first, and picks one whose carrier she can walk up to now. A
+key behind another key's door is therefore fetched second. Doors that ask for a
+key by its name count too.
+
+The search takes several whole-world passes, so it runs on the planner worker,
+once per set of keys she holds. The trip itself is the farm's key hunt
+(`navigation.KeyHuntTask`), fought with her farming build. A failed hunt waits
+like any other trip.
+
+Not covered yet: levers, buttons and doors opened by what a sign says. She
+records what she would try at each one, and tries them only with the owner's
+`try_locks` flag (LEARNING_AND_FEEDBACK.md 4.4).
 
 ## Exploring
 

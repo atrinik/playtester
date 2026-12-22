@@ -898,7 +898,9 @@ class WorldGraph:
                 self.trial_sites[source] = sites
             for lock_id, carrier in _monster_key_carriers(
                     source, parsed["objects"], archetypes):
-                self.key_carriers.setdefault(lock_id, []).append(carrier)
+                # Some doors ask for the key by its name instead.
+                for opened in (lock_id, name_lock_id(carrier.key_name)):
+                    self.key_carriers.setdefault(opened, []).append(carrier)
             conditional_access: dict[tuple[int, int], str] = {}
             for hint, hint_parent in objects:
                 hint_attrs = hint["attrs"]
@@ -1413,7 +1415,8 @@ class WorldGraph:
             lock_id: kept for lock_id, carriers in self.key_carriers.items()
             if lock_id in gated and (kept := [
                 carrier for carrier in carriers
-                if carrier.key_name.casefold() in
+                if lock_id == name_lock_id(carrier.key_name) or
+                carrier.key_name.casefold() in
                 self.access_item_names.get(lock_id, ())])}
         self.dialogue_npcs = list(dict.fromkeys(npc_interfaces))
         dialogue_edges.compile_graph(
@@ -12189,7 +12192,7 @@ def key_hunt_retry_at(client: AtrinikClient, lock_id: str) -> float:
             continue
         wait = _KEY_HUNT_BACKOFFS.get(record.get("action"))
         if (wait is not None and
-                str(record.get("detail", "")).split(" ", 1)[0] == lock_id):
+                f"{record.get('detail', '')} ".startswith(f"{lock_id} ")):
             retry_at = max(retry_at, float(record.get("time", 0.0) or 0.0) + wait)
     return retry_at
 
@@ -16360,12 +16363,14 @@ class FarmCircuitTask(BotTask):
         self._key_hunt_check_at = now + self.KEY_HUNT_CHECK_SECONDS
         if verdict is None:
             return None
-        carrier, lock_id, _ = verdict
+        return self.key_trip(*verdict[:2])
+
+    def key_trip(self, carrier: KeyCarrier, lock_id: str) -> "KeyHuntTask":
+        """The hunt of ``carrier`` for its key, fought as this circuit fights."""
         # As analyzer_spot_legs writes a leg's target: a search, so a live
         # name with more to it still matches.
         target = re.escape(carrier.monster_name).replace("\\ ", " ")
-        trip = self._farm_trip(carrier.map_path, target, hunt=(carrier, lock_id))
-        return trip if isinstance(trip, KeyHuntTask) else None
+        return self._farm_trip(carrier.map_path, target, hunt=(carrier, lock_id))
 
     def _settle_key_hunt(self, client: AtrinikClient, hunt: "KeyHuntTask") -> None:
         """Record a finished key hunt; a failed one is not hunted again for

@@ -10,12 +10,14 @@ import asyncio
 import tempfile
 import time
 import unittest
+from concurrent.futures import Future
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from . import agenda, autoplay as autoplay_module, constants as c, navigation, reading
+from . import (agenda, autoplay as autoplay_module, constants as c, navigation, quest_keys,
+               reading, requirements)
 from .autoplay import AutoplayTask
 from .catalog_quest_tasks import (NPC, POLICIES, RECOMMENDED_QUEST_ORDER,
                                   SUGGESTED_LEVELS, CatalogQuestTask, QuestStepTask,
@@ -171,6 +173,124 @@ class QuestChoiceTests(AgendaFixture):
         self.done(self.client, other)
         self.agenda.choose(self.client)
         self.assertIn("not in her bags", self.agenda.postponed[name])
+
+
+def lanes():
+    """/home leads west to /den and east, past two doors in a row, to
+    /vault. The west door's key is on /den, the inner one's in /cell, past
+    the west door. A back way needs one key a stronger monster holds."""
+    graph = WorldGraph()
+
+    def lane(path, width, *edges, **locks):
+        item = navigation.MapNode(path, width=width, height=1)
+        item.terrain = {(x, 0): 1 for x in range(width)}
+        for x, destination in edges:
+            item.edges.append(navigation.MapEdge(path, destination, x, 0, 0, 0))
+        for lock, x in locks.items():
+            item.locks[(x, 0)] = requirements.requires(requirements.Item(lock))
+        graph.nodes[path] = item
+
+    lane("/home", 9, (0, "/den"), (6, "/cell"), (8, "/vault"), outer=5, inner=7)
+    lane("/den", 4)
+    lane("/cell", 4)
+    lane("/vault", 4)
+    graph.key_carriers = {
+        "outer": [navigation.KeyCarrier("/den", 2, 0, "Den Mother", 20, "outer key")],
+        "inner": [navigation.KeyCarrier("/cell", 2, 0, "Jailer", 25, "inner key")],
+        "spare": [navigation.KeyCarrier("/den", 3, 0, "Den Rat", 5, "spare key")]}
+    return graph
+
+
+class QuestKeyTests(AgendaFixture):
+    START = ("/home", (2, 0))
+
+    def next(self, access=(), level=50):
+        graph = lanes()
+        return quest_keys.next_key(graph, self.START, frozenset(access), ("/vault",),
+                                   quest_keys.fetchable(graph, access, level))
+
+    def test_keys_behind_each_other_are_fetched_in_order(self):
+        carrier, lock = self.next()
+        self.assertEqual((carrier.monster_name, lock), ("Den Mother", "outer"))
+        carrier, lock = self.next({"outer"})
+        self.assertEqual((carrier.monster_name, lock), ("Jailer", "inner"))
+
+    def test_no_key_is_fetched_when_one_of_them_is_too_strong(self):
+        self.assertIsNone(self.next(level=24))
+
+    def test_a_carrier_shut_in_a_room_of_a_reachable_map_waits(self):
+        graph = lanes()
+        graph.nodes["/den"].locks[(1, 0)] = requirements.requires(
+            requirements.Item("never"))
+        self.assertIsNone(quest_keys.next_key(
+            graph, self.START, frozenset(), ("/vault",),
+            quest_keys.fetchable(graph, (), 50)))
+
+    def test_a_door_that_asks_for_a_name_knows_its_carrier(self):
+        """The world graph lists a carrier under its key's name too, and
+        only for doors that exist."""
+        from .test_bot import built_graph
+        carriers = built_graph().key_carriers
+        named = [lock for lock in carriers if lock.startswith("name:")]
+        self.assertTrue(named)
+        for lock in named:
+            self.assertTrue(all(lock == f"name:{carrier.key_name}"
+                                for carrier in carriers[lock]))
+
+    def shut(self):
+        self.open(MUSHROOM)
+        self.closed.add(agenda.quest_maps(self.client, MUSHROOM)[0])
+        self.graph.nodes["/den"] = node("/den")
+        self.client.state.route_map_visits["/den"] = (1.0, time.time())
+        carrier = navigation.KeyCarrier("/den", 2, 0, "Den Mother", 20, "outer key")
+        self.agenda.keys.next = mock.Mock(return_value=(carrier, "outer"))
+        return carrier
+
+    def test_she_fetches_the_key_a_quest_needs_and_says_so(self):
+        carrier = self.shut()
+        choice = self.agenda.choose(self.client)
+        self.assertEqual((choice.kind, choice.carrier, choice.lock_id),
+                         (agenda.KEY, carrier, "outer"))
+        self.assertIn(MUSHROOM, choice.why)
+        self.assertEqual(self.agenda.keys.next.call_args.args[2],
+                         [path for path in agenda.quest_maps(self.client, MUSHROOM)
+                          if path in self.closed])
+        # A failed hunt waits as any trip does, and holds up nothing else.
+        self.agenda.finish(self.client, choice, agenda.FAILED, "no key after 30 minutes")
+        self.assertIsNone(self.agenda.choose(self.client))
+        self.assertIn("no key after 30 minutes", self.agenda.why)
+        # Fetched: the map she fetched it on is not a place she explored.
+        self.agenda.finish(self.client, choice, agenda.DONE)
+        self.assertEqual(self.client.state.outing_tries, {})
+
+    def test_an_undecided_plan_starts_nothing_else(self):
+        self.shut()
+        self.agenda.keys.next = mock.Mock(return_value=False)
+        self.assertIsNone(self.agenda.choose(self.client))
+        self.assertIn("working out which keys", self.agenda.why)
+
+    def test_plans_are_kept_until_her_keys_change(self):
+        jobs = []
+
+        def submit(fn, *args, **kwargs):
+            jobs.append(Future())
+            return jobs[-1]
+
+        plans = quest_keys.PlannedKeys(lanes())
+        with mock.patch.object(quest_keys.planner, "submit", submit):
+            ask = lambda access=(): plans.next(  # noqa: E731
+                self.START, frozenset(access), ["/vault"], 50)
+            self.assertIs(ask(), False)
+            self.assertIs(ask(), False)
+            jobs[0].set_result(("carrier", "outer"))
+            self.assertEqual(ask(), ("carrier", "outer"))
+            self.assertEqual(len(jobs), 1)
+            self.assertIs(ask({"outer"}), False)
+            # A failed plan is asked again later.
+            jobs[1].set_exception(RuntimeError("worker died"))
+            self.assertIsNone(ask({"outer"}))
+            self.assertIs(ask({"outer"}), False)
+        self.assertEqual(len(jobs), 3)
 
 
 class TriesTests(AgendaFixture):
@@ -412,6 +532,19 @@ class OutingTests(AgendaFixture):
                 mock.patch.object(QuestStepTask, "start", mock.AsyncMock()):
             self.tick()
         self.assertEqual(self.task.phase, agenda.QUEST)
+
+    def test_a_key_trip_fights_as_the_circuit_does(self):
+        carrier = navigation.KeyCarrier("/den", 2, 0, "Den Mother", 20, "outer key")
+        choice = agenda.Choice(agenda.KEY, "key:outer", "Fetching outer key", "why",
+                               maps=("/den",), carrier=carrier, lock_id="outer")
+        circuit = FarmCircuitTask(lanes(), [("/valley/farm", "rat")])
+        self.task.phase, self.task.child = "adaptive-farming", circuit
+        self.task._circuit, self.task._circuit_since = circuit, -1e9
+        self.task.agenda.choose = lambda client: choice
+        with mock.patch.object(navigation.KeyHuntTask, "start", mock.AsyncMock()):
+            self.assertTrue(asyncio.run(self.task._start_outing(self.client)))
+        self.assertEqual(self.task.phase, agenda.KEY)
+        self.assertEqual((self.task.child.carrier, self.task.child.lock_id), (carrier, "outer"))
 
     def test_exploring_visits_maps_with_nothing_to_read(self):
         self.graph.nodes["/valley/mill"] = node("/valley/mill", "/valley/barn")

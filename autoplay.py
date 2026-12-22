@@ -54,7 +54,7 @@ class AutoplayTask(BotTask):
     survives_disconnect = True
 
     # Her own trips (agenda.py), as phases.
-    OUTINGS = (agenda.QUEST, agenda.EXPLORE)
+    OUTINGS = (agenda.QUEST, agenda.KEY, agenda.EXPLORE)
     # One of them ends after this long.
     TRIP_SECONDS = 90 * 60.0
     # The farm circuit runs at least this long between them, so she sells,
@@ -301,6 +301,11 @@ class AutoplayTask(BotTask):
             task = QuestStepTask(
                 self.graph, POLICIES[choice.quest],
                 combat_build=str(getattr(client, "active_build", "") or ""))
+        elif choice.kind == agenda.KEY:
+            # Fought as the farm circuit fights, with its build and margins.
+            circuit = (self.child if isinstance(self.child, FarmCircuitTask) else
+                       FarmCircuitTask(self.graph, [(choice.carrier.map_path, "")]))
+            task = circuit.key_trip(choice.carrier, choice.lock_id)
         else:
             task = reading.ExploreTask(self.graph, choice.maps, label=choice.label,
                                        safety=self.safety)

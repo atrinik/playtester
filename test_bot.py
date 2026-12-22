@@ -64061,7 +64061,8 @@ from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
 
 # Autoplay's chooser and its trips (test_agenda.py).
 from .test_agenda import (ExploreChoiceTests, OutingTests,  # noqa: E402,F401
-                          QuestChoiceTests, QuestStepTests, TriesTests)
+                          QuestChoiceTests, QuestKeyTests, QuestStepTests,
+                          TriesTests)
 
 
 if __name__ == "__main__":

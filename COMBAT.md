@@ -299,8 +299,8 @@ it. What is particular to it:
   pool: it might be the finished one.
 - **A lost crystal needs no search.** The pool's script creates the enhanced
   crystal whether or not she carries the old one.
-- **The second pool** is in a vault behind a locked door. The chooser says so
-  ("no way to MAP with the keys she has") until she can get in.
+- **The second pool** is in a vault behind a locked door. She fetches the key
+  that opens a way in first (docs/AUTOPLAY.md, "Keys for locked quest doors").
 
 ### Quest kills
 

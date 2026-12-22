@@ -19,12 +19,13 @@ import time
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from . import navigation, route_events, unlocks
+from . import navigation, quest_keys, route_events, unlocks
 from .catalog_quest_tasks import (POLICIES, RECOMMENDED_QUEST_ORDER, active_part,
                                   quest_level, quest_transit_level)
 from .route_blocks import active_subjects, map_subject
 
 QUEST = "quest"
+KEY = "key"
 EXPLORE = "explore"
 
 # How far above her combat level a quest step or an unseen map may be.
@@ -46,6 +47,9 @@ RESTED_SHARE = 0.95
 SEEN_SECONDS = 30 * 24 * 3600.0
 EXPLORE_MAPS = 3
 
+# How a postponement by a locked door starts (Agenda._key).
+NO_WAY = "no way to"
+
 # How a trip ended (Agenda.finish).
 DONE, FAILED, DANGER = "done", "failed", "danger"
 
@@ -60,6 +64,9 @@ class Choice:
     why: str
     quest: str = ""
     maps: tuple[str, ...] = ()
+    # For a key: the monster that carries it, and the lock it opens.
+    carrier: Any = None
+    lock_id: str = ""
 
 
 def clock_text(at: float) -> str:
@@ -86,6 +93,7 @@ class Agenda:
         self.graph = graph
         self.why = ""
         self.postponed: dict[str, str] = {}
+        self.keys = quest_keys.PlannedKeys(graph)
         self._readable: frozenset[str] | None = None
         self._content: Any = None
 
@@ -131,7 +139,7 @@ class Agenda:
                 "why": "she farms for a while between trips"}, now)
         if ended == DONE:
             self._keep(client, choice.key, None, now)
-            for path in choice.maps:
+            for path in choice.maps if choice.kind == EXPLORE else ():
                 self._keep(client, f"map:{path}", {
                     "until": now + SEEN_SECONDS, "level": None, "why": "seen"}, now)
             return ""
@@ -173,7 +181,9 @@ class Agenda:
         if reach is None:
             self.why = "working out where she can go"
             return None
-        return self._quest(client, reach, now) or self._explore(client, reach, now)
+        return (self._quest(client, reach, now) or
+                self._key(client, reach, origin, access, now) or
+                self._explore(client, reach, now))
 
     def _quest(self, client: Any, reach: Iterable[str], now: float) -> Choice | None:
         """The first open quest nothing postpones; started ones first."""
@@ -215,11 +225,39 @@ class Agenda:
                         f"needs {other} first")
         for path in quest_maps(client, name):
             if path not in reach:
-                return f"no way to {path} with the keys she has"
+                return f"{NO_WAY} {path} with the keys she has"
             refused = self._map_refusal(client, path)
             if refused:
                 return refused
         return ""
+
+    def _key(self, client: Any, reach: Iterable[str], origin: tuple, access: Any,
+             now: float) -> Choice | None:
+        """The key to fetch for the first quest a locked door holds up."""
+        if access is True:
+            return None
+        level = quest_transit_level(client)
+        for name, why in list(self.postponed.items()):
+            if not why.startswith(NO_WAY):
+                continue
+            goals = [path for path in quest_maps(client, name) if path not in reach]
+            found = self.keys.next(origin[:2], frozenset(access), goals, level)
+            if found is False:
+                self.why = f"working out which keys {name} needs"
+                return None
+            if found is None:
+                continue
+            carrier, lock_id = found
+            key = f"key:{lock_id}"
+            waits = (self.waits(client, key, now) or
+                     self._map_refusal(client, carrier.map_path))
+            if waits:
+                self.why = f"{carrier.key_name}: {waits}"
+                continue
+            return Choice(KEY, key, f"Fetching {carrier.key_name}",
+                          f"{carrier.monster_name} carries it, and {name} needs it",
+                          maps=(carrier.map_path,), carrier=carrier, lock_id=lock_id)
+        return None
 
     def _map_refusal(self, client: Any, path: str) -> str:
         if map_subject(path) in active_subjects(client):
