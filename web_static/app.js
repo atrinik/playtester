@@ -1567,11 +1567,11 @@ $("#feedback-repo").onchange = pollFeedback;
 // markup: every text here comes from her memory or the server. Nothing
 // here posts anything.
 const VIEW_KEY = "observer.view";
-const mind = { knowledge: null, feedback: null, sera: null, busy: false, at: 0, graph: null, selected: "", hidden: new Set(["fact", "reading"]), positions: new Map(), graphSig: "", loreSig: "", slowSig: "", open: new Set(), openedAt: "", group: "place" };
+const mind = { knowledge: null, feedback: null, sera: null, busy: false, at: 0, graph: null, selected: "", kept: {}, since: 0, loreSig: "", slowSig: "", group: "place" };
 try { if (localStorage.getItem("observer.graph-group") === "topic") mind.group = "topic"; } catch { /* private mode */ }
-// The most leads /api/knowledge sends (web_server.WORLD_LIMIT): pollMind
-// asks for that many texts and leads.
-const LEAD_LIMIT = 500;
+// The most rows of each list /api/knowledge sends (web_server.WORLD_LIMIT):
+// pollMind asks for that many, which is all she has.
+const ROW_LIMIT = 10000;
 function mindShown() { return document.body.classList.contains("view-mind"); }
 function setView(view, save = true, init = false) {
   const showMind = view !== "live";
@@ -1861,7 +1861,7 @@ const TOPICS = { people: "People", places: "Places", items: "Items", creatures: 
 function topicOf(v) {
   if (v.kind === "npc" || (v.kind === "lead" && /^npc/.test(v.leadKind))) return "people";
   if (v.kind === "place" || v.kind === "region" || (v.kind === "lead" && v.leadKind === "place")) return "places";
-  if (v.kind === "item" || (v.kind === "lead" && v.leadKind === "item")) return "items";
+  if (v.kind === "item" || v.examined || (v.kind === "lead" && v.leadKind === "item")) return "items";
   if (v.kind === "lesson") return "creatures";
   if (v.kind === "quest" || (v.kind === "lead" && v.leadKind === "quest")) return "quests";
   return "texts";
@@ -1871,39 +1871,49 @@ function placeLabel(path) {
   const k = mind.knowledge || {}, p = (k.places || {})[path], r = p && (k.regions || {})[p.region];
   return p ? (r ? `${r.name} · ${p.name}` : p.name) : placeName(path);
 }
-// Nodes keyed by id: {id, kind, label, texts, meta, links:Set, parent}.
-// Regions hold places (every map of one name in one region: a library's
-// floors are one place), places hold what she learned there. Edges are
-// "here" (it belongs there, or one inside the other) or "about" (a text
-// names it). A book, a painting or an item belongs to no place (the server
-// blanks its map, unless the content places that item): it sits in a group
-// of its kind, and where she read it is only a line of its details.
+// Nodes keyed by id: {id, kind, label, texts, meta, parent, from}.
+// ``parent`` is the group it belongs to: regions hold regions (an island its
+// towns) and places (every map of one name in one region: a library's floors
+// are one place), places hold what belongs there. A book, a painting or an
+// item belongs to no place (the server blanks its map, unless the content
+// places that item): it sits in a group of its kind, and where she read it is
+// only a line of its details. ``from`` is the node a lead or fact came from.
+// Edges are {id, from, to, type, term}: RELATIONS says what each type means.
+const RELATIONS = {
+  // type: [on the link, and in the details from its start, from its end]
+  here: ["found here", "Found at", "Here"], lies: ["lies in", "Lies in", "Holds"],
+  told: ["told by", "Told by", "Told her about"], wants: ["wanted by", "Wanted by", "Wants"],
+  read: ["read in", "Read in", "Told her about"], learned: ["learned from", "Learned from", "Showed her"],
+  mentions: ["mentions", "Mentions", "Mentioned by"], about: ["is about", "Is about", "Leads about it"],
+  involves: ["involves", "Involves", "Part of"],
+};
 function knowledgeModel() {
   const k = mind.knowledge || {}, nodes = new Map(), edges = new Map();
-  const add = (id, kind, label, extra = {}) => { let n = nodes.get(id); if (!n) { n = { id, kind, label, texts: [], meta: [], links: new Set(), parent: "", ...extra }; nodes.set(id, n); } return n; };
-  const link = (a, b, type = "here") => {
-    if (!a || !b || a === b || !nodes.has(a) || !nodes.has(b)) return;
-    nodes.get(a).links.add(b); nodes.get(b).links.add(a);
-    const key = a < b ? `${a}\n${b}` : `${b}\n${a}`;
-    if (edges.get(key) !== "here") edges.set(key, type);
+  const add = (id, kind, label, extra = {}) => { let n = nodes.get(id); if (!n) { n = { id, kind, label, texts: [], meta: [], parent: "", from: "", ...extra }; nodes.set(id, n); } return n; };
+  // Two nodes may have several links, one for each thing they mean.
+  const link = (from, to, type, term = "") => {
+    if (!from || !to || from === to || !nodes.has(from) || !nodes.has(to)) return;
+    const id = `${from}\n${to}\n${type}`;
+    if (!edges.has(id)) edges.set(id, { id, from, to, type, term });
   };
   const regions = k.regions || {}, places = k.places || {};
   const pathOf = new Map(Object.entries(places).map(([path, p]) => [p.key, path]));
-  // A region, linked to the region it lies in; "Elsewhere" for none.
+  // Regions that lie in each other (a mistake in the content) lie in none.
+  const loops = key => { const seen = new Set(); for (let up = (regions[key] || {}).parent; up && !seen.has(up); up = (regions[up] || {}).parent) { if (up === key) return true; seen.add(up); } return false; };
+  // A region, inside the region it lies in; "Elsewhere" for none.
   const region = (key, depth = 0) => {
     const id = `region:${key || ""}`;
     if (nodes.has(id)) return id;
     const r = regions[key];
     const n = add(id, "region", key ? (r && r.name) || key : "Elsewhere", { meta: key ? [] : ["Places in no region of their own"] });
-    // The region it lies in: drawn beside it, so a town hangs off its island.
-    if (r && r.parent && depth < 12) { n.up = region(r.parent, depth + 1); link(id, n.up); }
+    if (r && r.parent && depth < 12 && !loops(key)) { n.parent = region(r.parent, depth + 1); link(id, n.parent, "lies"); }
     return id;
   };
   const place = path => {
     if (!path) return "";
     const p = places[path] || { key: path, name: placeName(path), region: "" };
     const id = `place:${p.key}`;
-    if (!nodes.has(id)) { const r = region(p.region); add(id, "place", p.name, { parent: r }); link(id, r); }
+    if (!nodes.has(id)) { const r = region(p.region); add(id, "place", p.name, { parent: r }); link(id, r, "lies"); }
     const n = nodes.get(id);
     if (!n.meta.includes(path)) n.meta.push(path);
     return id;
@@ -1912,6 +1922,7 @@ function knowledgeModel() {
   const LOOSE = { book: ["book", "Books"], scroll: ["book", "Books"], painting: ["painting", "Paintings"], item: ["item", "Items"], examine: ["item", "Items"], digest: ["journal", "Journal"] };
   // Where a text sits: its place, or the group of what it is.
   const seat = (map, kind) => map ? place(map) : LOOSE[kind] ? hub(...LOOSE[kind]) : "";
+  const settle = (n, parent) => { n.parent = parent; if (parent.startsWith("place:")) link(n.id, parent, "here"); };
   // Once a node, the newest (rows come newest first).
   const readOn = (n, row) => {
     if (!row.read_on || n.readOn) return;
@@ -1919,49 +1930,55 @@ function knowledgeModel() {
     n.meta.push(`Read at ${placeLabel(n.readOn)}`);
   };
   for (const key of Object.keys(TOPICS)) add(`topic:${key}`, "topic", TOPICS[key], { topic: true });
-  // Where she is, once the server has placed her map (it does on its next
-  // answer); until then where she was, so no stand-in place comes and goes.
-  const now = (live.map || {}).path;
-  if (!now) mind.herePath = ""; else if (places[now]) mind.herePath = now;
-  const here = mind.herePath && places[mind.herePath] ? mind.herePath : "";
-  const hereId = here ? place(here) : "";
-  const byWorld = new Map();
+  const byWorld = new Map(), bySource = new Map();
   for (const w of k.world || []) {
     const kind = w.kind === "digest" ? "journal" : KNOW_KINDS[w.kind] ? w.kind : "reading";
     const id = kind === "journal" ? `journal:${w.id}` : `${kind}:${w.source_key || w.id}`;
     const n = add(id, kind, kind === "journal" ? `Journal, ${when(w.first_at)}` : (w.name || (w.map ? placeName(w.map) : KNOW_KINDS[kind][0].replace(/s$/, ""))));
-    n.texts.push({ text: w.summary || w.text, full: w.text, at: w.last_at, by: w.read_by });
+    n.texts.push({ text: w.summary || w.text, full: w.text, cut: w.summary ? 0 : w.cut || 0, at: w.last_at, by: w.read_by });
     n.at = Math.max(n.at || 0, w.last_at || 0);
     if (w.map) n.map = w.map;
     readOn(n, w);
-    n.parent = seat(w.map, w.kind) || region("");
-    link(id, n.parent);
+    settle(n, seat(w.map, w.kind) || region(""));
     byWorld.set(w.id, id);
+    if (w.source_key && kind !== "journal") bySource.set(w.source_key, id);
   }
+  // How many of a source's texts did not come with the answer.
+  const counted = (n, o) => { n.more = Math.max(0, (o.texts || 0) - n.texts.length); };
+  for (const o of k.observations || []) {
+    // A text kept as world knowledge too is one node, not two.
+    const twin = bySource.get(o.source_key);
+    if (twin && !twin.startsWith("reading:")) {
+      const n = nodes.get(twin), same = n.texts.find(t => (t.full || "").slice(0, 60) === (o.text || "").slice(0, 60));
+      if (!same) n.texts.push({ text: o.text, full: o.text, at: o.last_at });
+      // The whole text, where the other row had only its start.
+      else if (same.cut) Object.assign(same, { text: o.text, full: o.text, cut: 0 });
+      counted(n, o);
+      continue;
+    }
+    const id = `reading:${o.source_key}`;
+    const n = add(id, "reading", o.source_name || KIND_LABELS[o.source_kind] || o.source_kind);
+    n.texts.push({ text: o.text, at: o.last_at, by: KIND_LABELS[o.source_kind] || o.source_kind });
+    n.examined = o.source_kind === "examine";
+    counted(n, o);
+    n.at = Math.max(n.at || 0, o.last_at || 0);
+    if (o.map) n.map = o.map;
+    readOn(n, o);
+    if (!n.parent) settle(n, seat(o.map, o.source_kind) || hub("reading", "Readings"));
+    bySource.set(o.source_key, id);
+  }
+  // Where a lead or a fact came from, and how she got it from there.
+  const came = (n, from, type) => { if (from) { n.from = from; link(n.id, from, type); } };
   for (const l of k.leads || []) {
     const id = `lead:${l.id}`;
     const n = add(id, "lead", l.subject, { status: l.status, leadKind: l.kind });
     n.texts.push({ text: l.detail !== l.subject ? l.detail : "", at: l.updated_at, by: l.model });
     n.meta.push(`${LEAD_KINDS[l.kind] || l.kind} · ${l.status}${l.note ? ` · ${l.note}` : ""}`);
     n.at = l.updated_at; n.map = l.map;
-    const from = byWorld.get(l.knowledge_id);
+    const from = byWorld.get(l.knowledge_id), teller = from && nodes.get(from).kind === "npc";
     readOn(n, l);
     n.parent = l.map ? place(l.map) : from ? nodes.get(from).parent : hub("lead", "Leads");
-    link(id, from || n.parent);
-  }
-  for (const q of slow.quest_journal || []) {
-    const id = `quest:${q.name}`;
-    const n = add(id, "quest", q.name, { status: q.status, parent: hub("quest", "Quests") });
-    for (const p of q.parts || []) n.texts.push({ text: `${p.name} (${p.status})${p.description ? `: ${p.description}` : ""}` });
-    link(id, n.parent);
-  }
-  const lessons = (((slow.internals || {}).combat || {}).lessons || {}).tactics || [];
-  for (const t of lessons) {
-    const id = `lesson:${t.kind}`;
-    const n = add(id, "lesson", t.kind, { parent: hub("lesson", "Combat") });
-    n.texts.push({ text: `${TACTIC_WORDS[t.tactic] || t.tactic}${t.reason && t.reason !== t.tactic ? `: ${t.reason}` : ""}`, at: t.at });
-    n.at = t.at;
-    link(id, n.parent);
+    if (from) came(n, from, teller ? (l.kind === "npc_need" ? "wants" : "told") : "read"); else settle(n, n.parent);
   }
   for (const f of k.facts || []) {
     const id = `fact:${f.id}`;
@@ -1971,334 +1988,711 @@ function knowledgeModel() {
     n.at = f.updated_at;
     if (f.map) n.map = f.map;
     readOn(n, f);
-    n.parent = seat(f.map, "") || hub("fact", "Facts");
-    link(id, n.parent);
+    settle(n, seat(f.map, "") || hub("fact", "Facts"));
+    came(n, bySource.get(f.source_key), "learned");
   }
-  for (const o of k.observations || []) {
-    const id = `reading:${o.source_key}`;
-    const n = add(id, "reading", o.source_name || KIND_LABELS[o.source_kind] || o.source_kind);
-    if (n.texts.length < 5) n.texts.push({ text: o.text, at: o.last_at, by: KIND_LABELS[o.source_kind] || o.source_kind });
-    n.at = Math.max(n.at || 0, o.last_at || 0);
-    if (o.map) n.map = o.map;
-    readOn(n, o);
-    n.parent = seat(o.map, o.source_kind) || hub("reading", "Readings");
-    link(id, n.parent);
+  for (const q of slow.quest_journal || []) {
+    const n = add(`quest:${q.name}`, "quest", q.name, { status: q.status, parent: hub("quest", "Quests") });
+    for (const p of q.parts || []) n.texts.push({ text: `${p.name} (${p.status})${p.description ? `: ${p.description}` : ""}` });
+  }
+  const lessons = (((slow.internals || {}).combat || {}).lessons || {}).tactics || [];
+  for (const t of lessons) {
+    const n = add(`lesson:${t.kind}`, "lesson", t.kind, { parent: hub("lesson", "Combat") });
+    n.texts.push({ text: `${TACTIC_WORDS[t.tactic] || t.tactic}${t.reason && t.reason !== t.tactic ? `: ${t.reason}` : ""}`, at: t.at });
+    n.at = t.at;
   }
   // What each text names (the server matched her own names and the
   // authored place names on the full texts).
   const ref = r => {
     const at = String(r).indexOf(":"), kind = String(r).slice(0, at), key = String(r).slice(at + 1);
     if (kind === "world") return byWorld.get(Number(key)) || "";
+    if (kind === "reading") return bySource.get(key) || "";
     if (kind === "place") return pathOf.has(key) ? place(pathOf.get(key)) : "";
     if (kind === "region") return key && regions[key] ? region(key) : "";
     return ["lead", "quest", "lesson"].includes(kind) ? `${kind}:${key}` : "";
   };
-  for (const a of k.about || []) link(ref(a.from), ref(a.to), "about");
-  return { nodes, edges, here: hereId };
+  for (const a of k.about || []) {
+    const from = ref(a.from), kind = from && nodes.has(from) ? nodes.get(from).kind : "";
+    link(from, ref(a.to), kind === "lead" ? "about" : kind === "quest" ? "involves" : "mentions", a.term || "");
+  }
+  // Where she is: her place, or the region around it while she knows
+  // nothing there. Only a mark, so walking adds, moves and opens nothing. A
+  // map the server has not placed yet leaves it where it was.
+  const now = (live.map || {}).path;
+  if (!now) mind.herePath = ""; else if (places[now]) mind.herePath = now;
+  const at = mind.herePath && places[mind.herePath];
+  let here = at ? `place:${at.key}` : "";
+  for (let r = at ? at.region : "", depth = 0; here && !nodes.has(here) && depth < 16; depth++) { here = r ? `region:${r}` : ""; r = (regions[r] || {}).parent; }
+  return { nodes, edges, here };
 }
 
-// ----- the graph: SVG drawn with createElementNS, laid out by a small force simulation -----
-const SVG = "http://www.w3.org/2000/svg";
-const svgNode = (tag, attrs) => { const e = document.createElementNS(SVG, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
-// A fixed number from a string: the same node starts in the same place.
-function hash(text) { let h = 2166136261; for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0) / 4294967296; }
-function layoutGraph(list, edges, width, height) {
-  const n = list.length, area = width * height, k = Math.sqrt(area / Math.max(1, n)) * 0.5;
-  const index = new Map(list.map((v, i) => [v.id, i]));
-  const next = new Map(list.map(v => [v.id, []]));
-  for (const [a, b] of edges) { next.get(a).push(b); next.get(b).push(a); }
-  const pos = list.map(v => {
-    const kept = mind.positions.get(v.id);
-    if (kept) return { x: kept.x * width, y: kept.y * height };
-    // New: near a neighbour (or the group it came out of) already placed, else anywhere.
-    const near = [...next.get(v.id), mind.parentOf(v.id)].map(id => mind.positions.get(id)).find(Boolean);
-    const jx = hash(v.id) - 0.5, jy = hash(`${v.id}y`) - 0.5;
-    return near ? { x: near.x * width + jx * k, y: near.y * height + jy * k } : { x: (0.5 + jx * 0.9) * width, y: (0.5 + jy * 0.9) * height };
-  });
-  // Most nodes placed already: a short run in which the kept nodes barely
-  // move and the new ones (started beside a neighbour) settle in.
-  const kept = list.map(v => mind.positions.has(v.id));
-  const warm = kept.filter(Boolean).length >= n * 0.6;
-  const steps = warm ? 60 : 260;
-  let temperature = warm ? k : Math.min(width, height) / 6;
-  const pairs = edges.map(([a, b]) => [index.get(a), index.get(b)]);
-  for (let step = 0; step < steps; step++) {
-    const dx = new Float64Array(n), dy = new Float64Array(n);
-    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
-      let x = pos[i].x - pos[j].x, y = pos[i].y - pos[j].y, d2 = x * x + y * y;
-      if (d2 < 0.01) { x = hash(`${i}:${j}`) - 0.5; y = 0.5 - hash(`${j}:${i}`); d2 = x * x + y * y; }
-      const f = (k * k) / d2;
-      dx[i] += x * f; dy[i] += y * f; dx[j] -= x * f; dy[j] -= y * f;
-    }
-    for (const [a, b] of pairs) {
-      const x = pos[a].x - pos[b].x, y = pos[a].y - pos[b].y, d = Math.sqrt(x * x + y * y) || 0.01, f = d / k;
-      dx[a] -= x * f; dy[a] -= y * f; dx[b] += x * f; dy[b] += y * f;
-    }
-    for (let i = 0; i < n; i++) {
-      // Gravity keeps the unlinked islands off the edges, weaker across a
-      // wide graph so the islands spread to its width.
-      dx[i] += (width / 2 - pos[i].x) * 1.5 * Math.min(1, height / width); dy[i] += (height / 2 - pos[i].y) * 1.5 * Math.min(1, width / height);
-      const d = Math.sqrt(dx[i] * dx[i] + dy[i] * dy[i]) || 1, move = Math.min(d, temperature) * (warm && kept[i] ? 0.15 : 1);
-      pos[i].x = Math.min(width - 14, Math.max(14, pos[i].x + (dx[i] / d) * move));
-      pos[i].y = Math.min(height - 14, Math.max(14, pos[i].y + (dy[i] / d) * move));
-    }
-    temperature *= warm ? 0.95 : 0.975;
+// ----- the graph's groups, places on the canvas and what is drawn -----
+// Pure functions of the model (test_mind_graph.py runs them in node).
+// By place, regions and the groups without one are areas with a titled
+// background, and places are dots with what belongs there around them. By
+// topic, the topics are the areas and places are things like any other.
+function graphTree(model, mode) {
+  const topic = mode === "topic", nodes = new Map(), kids = new Map(), box = new Map();
+  for (const v of model.nodes.values()) if (topic ? !v.hub : v.kind !== "topic") nodes.set(v.id, v);
+  const parentOf = id => { const v = nodes.get(id); return !v || v.kind === "topic" ? "" : topic ? `topic:${topicOf(v)}` : nodes.has(v.parent) ? v.parent : ""; };
+  const isArea = id => { const v = nodes.get(id); return !!v && (topic ? v.kind === "topic" : v.kind === "region" || !!v.hub); };
+  const isGroup = id => isArea(id) || (!topic && nodes.has(id) && nodes.get(id).kind === "place");
+  const above = id => { const out = []; for (let up = parentOf(id); up && !out.includes(up) && up !== id; up = parentOf(up)) out.push(up); return out; };
+  for (const id of nodes.keys()) box.set(id, above(id).find(isArea) || "");
+  // Drawn next to: what it came from when that is in the same group, else
+  // its place, else anywhere in its area.
+  const anchor = id => {
+    const v = nodes.get(id), up = parentOf(id);
+    if (v.from && nodes.has(v.from) && box.get(v.from) === box.get(id)) return v.from;
+    return isArea(up) ? "" : up;
+  };
+  for (const id of nodes.keys()) {
+    const holder = anchor(id) || box.get(id);
+    if (!kids.has(holder)) kids.set(holder, []);
+    kids.get(holder).push(id);
   }
-  list.forEach((v, i) => mind.positions.set(v.id, { x: pos[i].x / width, y: pos[i].y / height }));
-  return pos;
+  const near = new Map([...nodes.keys()].map(id => [id, new Set()]));
+  for (const e of model.edges.values()) if (nodes.has(e.from) && nodes.has(e.to)) { near.get(e.from).add(e.to); near.get(e.to).add(e.from); }
+  // A topic with nothing in it is not drawn.
+  for (const [id, v] of nodes) if (v.kind === "topic" && !kids.has(id)) nodes.delete(id);
+  if (kids.has("")) kids.set("", kids.get("").filter(id => nodes.has(id)));
+  // An area is one only once it holds something; until then it is a dot.
+  const areas = new Set([...nodes.keys()].filter(id => isArea(id) && kids.has(id)));
+  return { nodes, kids, box, areas, near, parentOf, isArea, isGroup, above, anchor };
 }
-function graphSize() {
-  const wrap = $("#m-graph-wrap");
-  return [Math.max(280, wrap.clientWidth || 600), Math.max(260, wrap.clientHeight || 380)];
+const SLOT = 44, PITCH = 22, PAD = 16, GAP = 22;
+// A fixed number from a string: the same node gets the same small offset.
+function hash(text) { let h = 2166136261; for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0) / 4294967296; }
+// Points around a centre, the nearest first, wider than high by ``aspect``.
+const lattices = new Map();
+function lattice(aspect, wanted) {
+  const key = aspect.toFixed(1);
+  let had = lattices.get(key);
+  if (!had || had.length < wanted) {
+    const a = +key, r = Math.ceil(Math.sqrt(Math.max(wanted, 4000) * 2 / Math.PI / a)), out = [];
+    for (let y = -r; y <= r; y++) for (let x = Math.ceil(-r * a); x <= r * a; x++) {
+      const d = (x / a) ** 2 + y ** 2;
+      if (d <= r * r) out.push([x * PITCH, y * PITCH, d]);
+    }
+    out.sort((p, q) => p[2] - q[2] || p[1] - q[1] || p[0] - q[0]);
+    lattices.set(key, had = out);
+  }
+  return had;
 }
-// The grouping: by place (regions hold places, places what she learned
-// there, and books, paintings, items, the journal, quests and lessons their
-// own groups) or by topic.
-const GROUP_KEY = "observer.graph-group";
-const byTopic = () => mind.group === "topic";
-function inMode(v) { return byTopic() ? !v.hub : v.kind !== "topic"; }
-function isGroup(v) { return byTopic() ? v.kind === "topic" : v.kind === "region" || v.kind === "place" || !!v.hub; }
-mind.parentOf = id => {
-  const v = mind.model && mind.model.nodes.get(id);
-  if (!v) return "";
-  return byTopic() ? (v.kind === "topic" ? "" : `topic:${topicOf(v)}`) : v.parent || "";
-};
-// A node is drawn when every group above it is open; else its highest
-// closed group stands for it.
-function standIn(id) {
-  let at = id;
-  for (let up = mind.parentOf(id), depth = 0; up && depth < 16; up = mind.parentOf(up), depth++) if (!mind.open.has(up)) at = up;
+const overlaps = (a, b) => a.x1 < b.x2 && b.x1 < a.x2 && a.y1 < b.y2 && b.y1 < a.y2;
+const around = (x, y, w, h) => ({ x1: x - w / 2, y1: y - h / 2, x2: x + w / 2, y2: y + h / 2 });
+const joined = (a, b) => a ? { x1: Math.min(a.x1, b.x1), y1: Math.min(a.y1, b.y1), x2: Math.max(a.x2, b.x2), y2: Math.max(a.y2, b.y2) } : { ...b };
+const padded = (r, by) => ({ x1: r.x1 - by, y1: r.y1 - by, x2: r.x2 + by, y2: r.y2 + by });
+// The first layout (and Tidy up): each group packed around its own centre,
+// the largest first and beside what it links to, then the groups the same
+// way. No simulation, so the same knowledge always gives the same picture.
+function packGraph(tree, aspect) {
+  const block = (id, seen) => {
+    const own = tree.areas.has(id) ? "" : id, kids = seen.has(id) ? [] : tree.kids.get(id) || [];
+    if (!kids.length) return { w: SLOT, h: SLOT, at: [[id, 0, 0]] };
+    const inside = pack(kids.map(kid => block(kid, new Set(seen).add(id))), own, 1.4);
+    if (!own) { inside.w += 2 * PAD + GAP; inside.h += 2 * PAD + GAP; }
+    return inside;
+  };
+  const pack = (blocks, centre, wide) => {
+    const rects = [], at = new Map(), resume = new Map();
+    if (centre) { rects.push(around(0, 0, SLOT, SLOT)); at.set(centre, [0, 0]); }
+    blocks.sort((a, b) => b.w * b.h - a.w * a.h || (a.at[0][0] < b.at[0][0] ? -1 : 1));
+    for (const b of blocks) {
+      // Beside what it links to among those placed; else at the centre.
+      let cx = 0, cy = 0, n = 0;
+      for (const [id] of b.at) for (const other of tree.near.get(id)) if (other !== centre && at.has(other)) { const p = at.get(other); cx += p[0]; cy += p[1]; n++; }
+      if (n) { cx = Math.round(cx / n / PITCH) * PITCH; cy = Math.round(cy / n / PITCH) * PITCH; }
+      // Bigger steps for a big group, or the search takes too long.
+      const size = `${b.w}x${b.h}@${cx},${cy}`, step = Math.max(1, Math.floor(Math.min(b.w, b.h) / PITCH / 8));
+      for (let i = resume.get(size) || 0; ; i++) {
+        const p = lattice(wide, i + 1)[i], o = [p[0] * step, p[1] * step], r = around(cx + o[0], cy + o[1], b.w, b.h);
+        if (rects.some(x => overlaps(x, r))) continue;
+        rects.push(r);
+        resume.set(size, i + 1);
+        for (const [id, x, y] of b.at) at.set(id, [x + cx + o[0], y + cy + o[1]]);
+        break;
+      }
+    }
+    let all = null;
+    for (const r of rects) all = joined(all, r);
+    const mx = (all.x1 + all.x2) / 2, my = (all.y1 + all.y2) / 2;
+    const up = v => Math.ceil(v / PITCH) * PITCH;
+    return { w: up(all.x2 - all.x1), h: up(all.y2 - all.y1), at: [...at].map(([id, p]) => [id, p[0] - mx, p[1] - my]) };
+  };
+  const tops = (tree.kids.get("") || []).map(id => block(id, new Set()));
+  if (!tops.length) return new Map();
+  // The shape that fills a box of this aspect best.
+  const size = p => Math.max(p.w / aspect, p.h);
+  const best = [0.5, 0.7, 1, 1.4, 2, 2.8].map(wide => pack(tops, "", wide)).reduce((a, b) => size(b) < size(a) ? b : a);
+  const out = new Map();
+  // A little off the grid, so links do not run along rows of dots.
+  for (const [id, x, y] of best.at) out.set(id, { x: Math.round(x + (hash(id) - 0.5) * 12), y: Math.round(y + (hash(`${id}y`) - 0.5) * 12) });
+  return out;
+}
+// Each area's rectangle, from where what it holds is.
+function areaRects(tree, at) {
+  const out = new Map();
+  const measure = (id, seen) => {
+    let all = null;
+    for (const kid of tree.members.get(id) || []) {
+      if (seen.has(kid)) continue;
+      const r = tree.areas.has(kid) ? measure(kid, new Set(seen).add(kid)) : at.has(kid) ? around(at.get(kid).x, at.get(kid).y, SLOT, SLOT) : null;
+      if (r) all = joined(all, r);
+    }
+    if (all) { all = padded(all, PAD); out.set(id, all); }
+    return all;
+  };
+  if (!tree.members) { tree.members = new Map(); for (const [id, box] of tree.box) { if (!tree.members.has(box)) tree.members.set(box, []); tree.members.get(box).push(id); } }
+  for (const id of tree.areas) if (!tree.box.get(id)) measure(id, new Set([id]));
+  return out;
+}
+// Where every node goes. One that has a position keeps it, always; a new
+// one takes the nearest free spot beside what it hangs off or links to.
+function arrangeGraph(tree, kept, aspect = 1.6) {
+  const at = new Map();
+  for (const id of tree.nodes.keys()) if (!tree.areas.has(id) && kept.has(id)) at.set(id, kept.get(id));
+  if (!at.size) return packGraph(tree, aspect);
+  const left = [], walk = (id, seen) => { for (const kid of tree.kids.get(id) || []) if (!seen.has(kid)) { seen.add(kid); if (!tree.areas.has(kid) && !at.has(kid)) left.push(kid); walk(kid, seen); } };
+  walk("", new Set());
+  if (!left.length) return at;
+  let rects = areaRects(tree, at);
+  const middle = r => ({ x: (r.x1 + r.x2) / 2, y: (r.y1 + r.y2) / 2 });
+  // The dots by grid cell: a spot is tried against those near it only.
+  const cells = new Map(), cell = v => Math.floor(v / SLOT), dot = SLOT - 12, resume = new Map();
+  const put = (id, p) => { const key = `${cell(p.x)},${cell(p.y)}`; if (!cells.has(key)) cells.set(key, []); cells.get(key).push({ id, r: around(p.x, p.y, dot, dot) }); };
+  for (const [id, p] of at) put(id, p);
+  const taken = r => { for (let x = cell(r.x1) - 1; x <= cell(r.x2) + 1; x++) for (let y = cell(r.y1) - 1; y <= cell(r.y2) + 1; y++) if ((cells.get(`${x},${y}`) || []).some(o => overlaps(o.r, r))) return true; return false; };
+  for (const id of left) {
+    const boxes = tree.above(id).filter(up => tree.areas.has(up)), mine = new Set(boxes);
+    const linked = [...tree.near.get(id)].map(x => at.get(x)).filter(Boolean);
+    const mean = linked.length ? { x: linked.reduce((s, p) => s + p.x, 0) / linked.length, y: linked.reduce((s, p) => s + p.y, 0) / linked.length } : null;
+    const home = boxes.find(up => rects.has(up));
+    // Its own area, when new, starts where that was a dot before.
+    const from = at.get(tree.anchor(id)) || (home && home === boxes[0] ? middle(rects.get(home)) : boxes.length && kept.get(boxes[0]) || (home ? middle(rects.get(home)) : mean)) || { x: 0, y: 0 };
+    const inside = up => x => x === up || tree.above(x).includes(up);
+    const foreign = [...rects].filter(([x]) => !mine.has(x));
+    // An area that grows to hold it covers nothing that is not in it.
+    const grown = boxes.map((up, i) => ({ up, i, own: inside(up) })).map(b => ({ ...b, dots: boxes.length ? [...cells.values()].flat().filter(o => !b.own(o.id)) : [], areas: foreign.filter(([x]) => !b.own(x)) }));
+    const free = (x, y, strict) => {
+      const r = around(x, y, dot, dot);
+      if (taken(r) || foreign.some(([, f]) => overlaps(f, r))) return false;
+      if (!strict) return true;
+      let grow = around(x, y, SLOT, SLOT);
+      return grown.every(b => { grow = padded(grow, PAD); if (rects.has(b.up)) grow = joined(rects.get(b.up), grow); return !b.dots.some(o => overlaps(o.r, grow)) && !b.areas.some(([, f]) => overlaps(f, grow)); });
+    };
+    // An area already over something else cannot grow clear of it.
+    const clear = grown.every(b => { const r = rects.get(b.up); return !r || (!b.dots.some(o => overlaps(o.r, r)) && !b.areas.some(([, f]) => overlaps(f, r))); });
+    let spot = null;
+    for (const strict of clear ? [true, false] : [false]) {
+      // Spots are only ever taken, so a search from the same point goes on
+      // where the last one ended.
+      const key = `${from.x},${from.y},${boxes[0] || ""},${strict}`;
+      const points = lattice(1.4, 4000), most = strict ? 2500 : Infinity;
+      let i = resume.get(key) || 0;
+      for (; !spot && i < most; i++) { const o = i < points.length ? points[i] : lattice(1.4, i + 1)[i]; if (free(from.x + o[0], from.y + o[1], strict)) spot = { x: Math.round(from.x + o[0]), y: Math.round(from.y + o[1]) }; }
+      resume.set(key, i);
+      if (spot) break;
+    }
+    at.set(id, spot);
+    put(id, spot);
+    if (boxes.length) rects = areaRects(tree, at);
+  }
   return at;
 }
-function ancestors(id) { const out = []; for (let up = mind.parentOf(id), depth = 0; up && depth < 16; up = mind.parentOf(up), depth++) out.push(up); return out; }
-// Where she is opens at first (by place): her place and the groups above
-// it. By topic starts closed (her place would open every place).
-function openWhereSheIs(model) {
-  if (byTopic() || mind.openedAt === model.here || !model.here) return;
-  mind.openedAt = model.here;
-  for (const id of [model.here, ...ancestors(model.here)]) mind.open.add(id);
-}
-// What the graph can show now: the things (kinds switched on) and the
-// groups holding any of them, or named by one, or where she is.
-function graphShown(model) {
-  const all = [...model.nodes.values()].filter(inMode);
-  const things = all.filter(v => !isGroup(v) && !mind.hidden.has(v.kind));
-  const ids = new Set(things.map(v => v.id)), inside = new Map();
-  for (const v of things) for (const up of ancestors(v.id)) inside.set(up, (inside.get(up) || 0) + 1);
-  const hereUp = new Set(model.here ? [model.here, ...ancestors(model.here)] : []);
-  const groups = all.filter(v => isGroup(v) && (inside.has(v.id) || hereUp.has(v.id) || [...v.links].some(id => ids.has(id))));
-  // By place, the regions above a region shown (an island above its town).
-  if (!byTopic()) {
-    const kept = new Set(groups.map(v => v.id));
-    for (const v of [...groups]) for (let up = v.up, depth = 0; up && !kept.has(up) && depth < 12; up = (model.nodes.get(up) || {}).up, depth++) { kept.add(up); groups.push(model.nodes.get(up)); }
+// What is drawn now: every node whose kind is on and whose groups are all
+// open, a folded group for what it holds, and every link between them.
+function graphPlan(model, tree, folded, hidden) {
+  const things = [...tree.nodes.keys()].filter(id => !tree.isGroup(id) && !hidden.has(tree.nodes.get(id).kind));
+  const inside = new Map(), shown = new Set(things);
+  for (const id of things) for (const up of tree.above(id)) { inside.set(up, (inside.get(up) || 0) + 1); shown.add(up); }
+  // A group with nothing in it shows when something names it.
+  for (const e of model.edges.values()) for (const [a, b] of [[e.from, e.to], [e.to, e.from]]) if (tree.isGroup(a) && e.type !== "lies" && shown.has(b) && !tree.isGroup(b)) { shown.add(a); for (const up of tree.above(a)) shown.add(up); }
+  const standIn = id => { let top = id; for (const up of tree.above(id)) if (folded.has(up)) top = up; return top; };
+  const drawn = new Set([...shown].map(standIn)), nodes = [], edges = new Map();
+  const open = new Set([...drawn].flatMap(id => tree.above(id)));
+  for (const id of drawn) {
+    const v = tree.nodes.get(id), area = tree.areas.has(id) && open.has(id);
+    nodes.push({ id, kind: v.kind, label: v.label, box: tree.box.get(id), area, group: tree.isGroup(id), folded: folded.has(id) && inside.has(id), count: inside.get(id) || 0 });
   }
-  return { things, groups, inside };
+  for (const e of model.edges.values()) {
+    if (!shown.has(e.from) || !shown.has(e.to)) continue;
+    const from = standIn(e.from), to = standIn(e.to);
+    // Inside an area needs no line to it.
+    if (from === to || tree.above(from).some(up => up === to && tree.isArea(up)) || tree.above(to).some(up => up === from && tree.isArea(up))) continue;
+    const id = `${from}\n${to}\n${e.type}`, had = edges.get(id);
+    if (had) had.n++; else edges.set(id, { id, from, to, type: e.type, term: e.term, n: 1 });
+  }
+  return { nodes, edges: [...edges.values()], things: things.length, standIn };
 }
-function renderGraphChips(model) {
-  const counts = {};
-  for (const v of model.nodes.values()) if (inMode(v) && !isGroup(v)) counts[v.kind] = (counts[v.kind] || 0) + 1;
+
+// An answer can lack her knowledge: her memory was locked (busy), or she is
+// not in the game yet (no rows). One whose maps have no places lacks those.
+const answerRows = k => [...(k.world || []), ...(k.leads || []), ...(k.facts || []), ...(k.observations || [])];
+function wholeAnswer(k) {
+  const rows = answerRows(k);
+  return !k.busy && rows.length > 0 && (Object.keys(k.places || {}).length > 0 || !rows.some(r => r.map));
+}
+// The knowledge to show after an answer. What was there stays while her
+// memory is locked, and for a minute when the answer lacks something for
+// another reason; after that it is taken as it is (she may have forgotten
+// all, or be someone else).
+const PATIENCE = 60000;
+function keepAnswer(had, k, now) {
+  if (!had || wholeAnswer(k) || !answerRows(had).length) return k;
+  if (k.busy) return { ...had, late: true, lacking: 0 };
+  // It lacks places, but so does what is shown.
+  if (answerRows(k).length && !wholeAnswer(had)) return k;
+  const lacking = had.lacking || now;
+  return now - lacking < PATIENCE ? { ...had, late: true, lacking } : k;
+}
+// Whether the first picture can be drawn: new positions are kept and the view
+// is fitted to it, so it waits for all of her knowledge, and a little for her
+// quests and lessons (another poll). An answer that still lacks something
+// after a minute is drawn as it is.
+function readyToDraw(k, slowHere, waited) {
+  return wholeAnswer(k) ? slowHere || waited > 12000 : !k.busy && waited > PATIENCE;
+}
+
+// ----- the graph on the page: drawn by Cytoscape.js -----
+const GROUP_KEY = "observer.graph-group", GRAPH_KEY = "observer.graph.";
+const byTopic = () => mind.group === "topic";
+// What a grouping keeps on this device: each node's position, what is
+// folded, the kinds switched off and, once she (the owner) has moved it,
+// the view.
+function graphMemory(mode) {
+  if (mind.kept[mode]) return mind.kept[mode];
+  let had = null;
+  try { had = JSON.parse(localStorage.getItem(GRAPH_KEY + mode)); } catch { /* private mode, or not ours */ }
+  const ok = had && typeof had === "object" ? had : {}, list = x => Array.isArray(x) ? x : [];
+  const at = new Map(Object.entries(ok.at || {}).filter(([, p]) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)).map(([id, p]) => [id, { x: p[0], y: p[1] }]));
+  const view = ok.view && [ok.view.zoom, ok.view.x, ok.view.y].every(Number.isFinite) && ok.view.zoom > 0 ? ok.view : null;
+  return mind.kept[mode] = { at, folded: new Set(list(ok.folded)), hidden: new Set(list(ok.hidden)), view };
+}
+let graphSaving = 0;
+function saveGraph() {
+  clearTimeout(graphSaving);
+  graphSaving = setTimeout(() => {
+    for (const [mode, m] of Object.entries(mind.kept)) {
+      try { localStorage.setItem(GRAPH_KEY + mode, JSON.stringify({ at: Object.fromEntries([...m.at].map(([id, p]) => [id, [p.x, p.y]])), folded: [...m.folded], hidden: [...m.hidden], view: m.view })); } catch { /* private mode or full: not kept */ }
+    }
+  }, 400);
+}
+const kept = () => graphMemory(mind.group);
+const cssColor = (name, fallback) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
+const middleOf = r => ({ x: (r.x1 + r.x2) / 2, y: (r.y1 + r.y2) / 2 });
+const shorten = (text, most) => text.length > most ? `${text.slice(0, most - 1)}…` : text;
+function graphStyle() {
+  const text = cssColor("--text", "#e8e4d6"), back = "#0b0e10", gold = cssColor("--gold", "#d9ad5b");
+  const label = { "font-family": "Inter, ui-sans-serif, system-ui, sans-serif", color: text, "text-background-color": back, "text-background-opacity": 0.75, "text-background-padding": 2, "text-background-shape": "roundrectangle" };
+  return [
+    { selector: "node", style: { ...label, width: 11, height: 11, "background-color": "#6d7774", "border-width": 1, "border-color": back, label: "data(short)", "font-size": 6, "min-zoomed-font-size": 8, "text-wrap": "wrap", "text-max-width": SLOT + 4, "text-valign": "bottom", "text-margin-y": 2, "overlay-opacity": 0 } },
+    ...Object.keys(KNOW_KINDS).map(kind => ({ selector: `node[kind = "${kind}"]`, style: { "background-color": cssColor(`--k-${kind}`, "#8f9996") } })),
+    { selector: "node[group = 1]", style: { width: "data(size)", height: "data(size)", "border-color": text, "border-width": 1.5, "text-wrap": "none", "min-zoomed-font-size": 0, "text-valign": "top", "text-margin-y": -2 } },
+    { selector: "node[folded = 1]", style: { "border-width": 3, "border-style": "double" } },
+    // A comment-like area behind a region or group, its title above it.
+    { selector: "node[area = 1]", style: { shape: "round-rectangle", "corner-radius": 12, padding: PAD - 6, "background-opacity": 0.1, "border-width": 1, "border-opacity": 0.45, "compound-sizing-wrt-labels": "exclude", "font-weight": 600, "text-margin-y": -3, "text-background-opacity": 0.9, "z-compound-depth": "auto" } },
+    ...Object.keys(KNOW_KINDS).map(kind => ({ selector: `node[area = 1][kind = "${kind}"]`, style: { "border-color": cssColor(`--k-${kind}`, "#8f9996") } })),
+    { selector: "edge", style: { ...label, width: 1, "line-color": "#56656c", "curve-style": "bezier", "control-point-step-size": 14, label: "data(label)", "font-size": 4.5, "min-zoomed-font-size": 8, "text-rotation": "autorotate", "target-arrow-color": "#6a93aa", "arrow-scale": 0.6, "overlay-opacity": 0 } },
+    { selector: 'edge[type = "mentions"], edge[type = "about"], edge[type = "involves"]', style: { "line-color": "#6a93aa", "target-arrow-shape": "triangle" } },
+    { selector: 'edge[type = "told"], edge[type = "wants"], edge[type = "read"], edge[type = "learned"]', style: { "line-color": "#a08c4e" } },
+    { selector: ".quiet", style: { "text-opacity": 0, "text-background-opacity": 0 } },
+    { selector: ".dim", style: { opacity: 0.25 } },
+    { selector: "node[area = 1].dim", style: { opacity: 0.55 } },
+    { selector: ".near", style: { "min-zoomed-font-size": 0, "z-index": 5 } },
+    { selector: "edge.near", style: { "line-color": gold, "target-arrow-color": gold, width: 2 } },
+    { selector: "node.here", style: { "underlay-color": gold, "underlay-opacity": 0.45, "underlay-padding": 9, "underlay-shape": "ellipse", "border-color": gold, "border-width": 3, "border-opacity": 1, "font-weight": 700 } },
+    { selector: "node[area = 1].here", style: { "underlay-opacity": 0 } },
+    { selector: ".chosen", style: { "border-color": text, "border-width": 3, "border-opacity": 1, "z-index": 6 } },
+  ];
+}
+const stillMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+// The graph, once its box is on the page and has a size.
+function openGraph() {
+  const box = $("#m-graph");
+  if (mind.cy || !box.clientWidth || !box.clientHeight || typeof cytoscape !== "function") return mind.cy;
+  const cy = mind.cy = cytoscape({ container: box, style: graphStyle(), layout: { name: "preset" }, minZoom: 0.02, maxZoom: 6, autoungrabify: true, boxSelectionEnabled: false, selectionType: "single" });
+  mind.room = [box.clientWidth, box.clientHeight];
+  cy.on("tap", e => {
+    if (e.target === cy) { if (mind.selected) chooseInGraph(""); } else chooseInGraph(e.target.id() === mind.selected ? "" : e.target.id());
+  });
+  cy.on("dbltap", "node[group = 1]", e => foldGroup(e.target.id()));
+  cy.on("mouseover", "node, edge", e => showTip(e.target, e.renderedPosition));
+  cy.on("mouseout", "node, edge", hideTip);
+  cy.on("viewport", () => { hideTip(); if (mind.level !== cy.zoom()) { mind.level = cy.zoom(); clearTimeout(mind.settling); mind.settling = setTimeout(graphLabels, 90); } });
+  cy.on("scrollzoom pinchzoom dragpan", viewMoved);
+  return cy;
+}
+// The view is the owner's from their first move on, and kept.
+function viewMoved() {
+  const cy = mind.cy, e = cy.extent();
+  kept().view = { zoom: cy.zoom(), x: (e.x1 + e.x2) / 2, y: (e.y1 + e.y2) / 2 };
+  saveGraph();
+}
+function centreView(view) {
+  const cy = mind.cy;
+  cy.viewport({ zoom: view.zoom, pan: { x: cy.width() / 2 - view.x * view.zoom, y: cy.height() / 2 - view.y * view.zoom } });
+}
+function fitGraph() { if (!mind.cy) return; kept().view = null; mind.cy.fit(undefined, 22); saveGraph(); }
+function zoomGraph(by) {
+  const cy = mind.cy;
+  if (!cy) return;
+  cy.zoom({ level: cy.zoom() * by, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } });
+  viewMoved();
+}
+// Bring a node into the middle, near enough to read.
+function goToNode(id) {
+  const cy = mind.cy, ele = cy && cy.getElementById(id);
+  if (!ele || !ele.length) return;
+  const p = ele.isEdge() ? ele.midpoint() : ele.position(), view = { zoom: Math.max(cy.zoom(), ele.data("area") ? 0.8 : 1.6), x: p.x, y: p.y };
+  if (ele.data("area")) { const b = ele.boundingBox({ includeLabels: false }); view.zoom = Math.min(view.zoom, cy.width() / (b.w + 60), cy.height() / (b.h + 60)); }
+  kept().view = view;
+  saveGraph();
+  cy.stop();
+  if (stillMotion()) centreView(view);
+  else cy.animate({ zoom: view.zoom, pan: { x: cy.width() / 2 - p.x * view.zoom, y: cy.height() / 2 - p.y * view.zoom } }, { duration: 250 });
+}
+// Names of areas, places, what is chosen and what it links to keep one size
+// on the screen; where two would cover each other the smaller group's waits
+// for a closer look. Every other name shows once zoomed in. Measured once
+// a zoom rests, not on its every frame.
+let labelFrame = 0;
+const measure = document.createElement("canvas").getContext("2d");
+function graphLabels() {
+  if (labelFrame) return;
+  labelFrame = requestAnimationFrame(() => {
+    labelFrame = 0;
+    const cy = mind.cy;
+    if (!cy) return;
+    const zoom = cy.zoom(), taken = [];
+    const rank = n => (n.hasClass("chosen") ? 4e6 : n.hasClass("here") ? 3e6 : n.hasClass("near") ? 2e6 : n.data("area") ? 1e6 : 0) + (n.data("count") || 0);
+    const names = cy.nodes("[group = 1], .near, .chosen, .here").toArray().sort((a, b) => rank(b) - rank(a));
+    cy.batch(() => {
+      for (const n of names) {
+        const px = n.data("area") ? 12 : 11, area = n.data("area"), b = area ? n.boundingBox({ includeLabels: false }) : null, p = n.position();
+        measure.font = `${area ? 600 : 400} ${px}px Inter, system-ui, sans-serif`;
+        const w = measure.measureText(n.data("short")).width + 6, h = px + 5, x = (area ? (b.x1 + b.x2) / 2 : p.x) * zoom, above = n.data("group");
+        const y = (area ? b.y1 : p.y + (above ? -1 : 1) * n.height() / 2) * zoom + (above ? -h / 2 - 3 : h / 2 + 3);
+        const r = around(x, y, w, h), covered = taken.some(t => overlaps(t, r));
+        if (!covered) taken.push(r);
+        n.toggleClass("quiet", covered);
+        n.style({ "font-size": px / zoom, "text-max-width": 400 / zoom, "text-margin-y": (above ? -3 : 3) / zoom, "text-background-padding": 2 / zoom });
+      }
+      cy.edges(".near").style({ "font-size": 10 / zoom, "text-background-padding": 2 / zoom });
+    });
+  });
+}
+const OWN_SIZE = "font-size text-max-width text-margin-y text-background-padding";
+const edgeWords = e => { const word = e.type === "here" ? { npc: "met here", sign: "stands here", fact: "true here" }[(mind.model.nodes.get(e.from) || {}).kind] || RELATIONS.here[0] : RELATIONS[e.type][0]; return e.n > 1 ? `${word} ×${e.n}` : word; };
+const GRAPH_FAILED = "The graph could not be drawn. Knowledge and lore, below, has all of it as text.";
+function graphNote(text) { const note = $("#m-graph-note"); note.textContent = text; note.hidden = !text; }
+// Bring the drawing up to date: only what is new, gone or changed is
+// touched, and what is already drawn is never moved.
+function renderGraph() {
+  const model = mind.model;
+  if (!model) return;
+  renderGraphBound();
+  const memory = kept(), wrap = $("#m-graph-wrap");
+  const tree = mind.tree = graphTree(model, mind.group);
+  renderGraphChips(tree);
+  const cy = openGraph();
+  if (!cy) { if (typeof cytoscape !== "function") graphNote(GRAPH_FAILED); return; }
+  mind.waiting = !cy.nodes().length && !readyToDraw(mind.knowledge, memory.at.size > 0 || Object.keys(slow).length > 0, Date.now() - mind.since);
+  graphNote(mind.waiting ? "Waiting for her knowledge…" : "");
+  if (mind.waiting) return;
+  const at = arrangeGraph(tree, memory.at, Math.min(2.4, Math.max(0.7, wrap.clientWidth / wrap.clientHeight)));
+  let placed = false;
+  for (const [id, p] of at) if (!memory.at.has(id)) { memory.at.set(id, p); placed = true; }
+  if (placed) saveGraph();
+  const rects = areaRects(tree, at), plan = mind.plan = graphPlan(model, tree, memory.folded, memory.hidden);
+  const here = model.here && tree.nodes.has(model.here) ? plan.standIn(model.here) : "";
+  const wantNodes = new Map(plan.nodes.map(n => [n.id, n])), wantEdges = new Map(plan.edges.map(e => [e.id, e]));
+  const first = !cy.nodes().length;
+  cy.batch(() => {
+    const set = (ele, data) => { for (const k in data) if (ele.data(k) !== data[k]) ele.data(k, data[k]); };
+    const nodeData = n => ({ kind: n.kind, label: n.label, short: shorten(n.folded ? `${n.label} (${n.count})` : n.label, n.group ? 40 : 34), group: n.group ? 1 : 0, area: n.area ? 1 : 0, folded: n.folded ? 1 : 0, count: n.count, size: n.folded ? 16 + Math.min(26, Math.sqrt(n.count) * 3) : 15 });
+    const edgeData = e => ({ type: e.type, label: edgeWords(e), n: e.n });
+    const spot = n => at.get(n.id) || (rects.has(n.id) ? middleOf(rects.get(n.id)) : { x: 0, y: 0 });
+    cy.edges().filter(e => !wantEdges.has(e.id())).remove();
+    const depth = n => tree.above(n.id).length, fresh = plan.nodes.filter(n => !cy.getElementById(n.id).length).sort((a, b) => depth(a) - depth(b));
+    cy.add(fresh.map(n => ({ group: "nodes", data: { id: n.id, parent: n.box || undefined, ...nodeData(n) }, position: { ...spot(n) }, pannable: true })));
+    for (const n of plan.nodes) {
+      const ele = cy.getElementById(n.id), box = n.box || null;
+      if ((ele.data("parent") || null) !== box) ele.move({ parent: box });
+    }
+    cy.nodes().filter(n => !wantNodes.has(n.id())).remove();
+    for (const n of plan.nodes) {
+      const ele = cy.getElementById(n.id), was = ele.data("area");
+      set(ele, nodeData(n));
+      // An area has no position of its own; folded to a dot it gets one.
+      if (was && !n.area) ele.position({ ...spot(n) });
+    }
+    cy.add(plan.edges.filter(e => !cy.getElementById(e.id).length).map(e => ({ group: "edges", data: { id: e.id, source: e.from, target: e.to, ...edgeData(e) }, pannable: true })));
+    for (const e of plan.edges) set(cy.getElementById(e.id), edgeData(e));
+    cy.nodes(".here").filter(n => n.id() !== here).removeClass("here");
+    if (here) cy.getElementById(here).addClass("here");
+  });
+  if (first || mind.refit) { mind.refit = false; if (memory.view) centreView(memory.view); else cy.fit(undefined, 22); }
+  $("#m-graph-count").textContent = `${plan.things} things · ${plan.edges.length} links${hereWords(model)}`;
+  markChoice();
+  renderGraphDetail();
+}
+function hereWords(model) {
+  if (!mind.herePath) return "";
+  const at = placeLabel(mind.herePath);
+  return model.here.startsWith("place:") ? ` · she is at ${at}` : ` · she is at ${at}, where she knows nothing yet`;
+}
+// The chosen node or link, and what it touches, stand out.
+function markChoice() {
+  const cy = mind.cy;
+  if (!cy) return;
+  const chosen = mind.selected ? cy.getElementById(mind.selected) : cy.collection();
+  cy.batch(() => {
+    cy.elements(".near, .chosen, .here, .dim").removeStyle(OWN_SIZE).removeClass("near chosen dim quiet");
+    if (!chosen.length) return;
+    const near = chosen.isEdge() ? chosen.union(chosen.connectedNodes()) : chosen.closedNeighborhood();
+    const inside = chosen.isNode() ? chosen.descendants() : cy.collection();
+    cy.elements().not(near).not(inside).not(near.ancestors()).addClass("dim");
+    near.not(chosen).addClass("near");
+    chosen.addClass(chosen.isEdge() ? "near" : "chosen");
+  });
+  graphLabels();
+}
+function chooseInGraph(id) { hideTip(); mind.selected = id; markChoice(); renderGraphDetail(); }
+function foldGroup(id, fold) {
+  const memory = kept();
+  if (!mind.tree || !mind.tree.isGroup(id)) return;
+  if (fold === undefined ? memory.folded.has(id) : !fold) memory.folded.delete(id); else memory.folded.add(id);
+  mind.selected = id;
+  saveGraph(); renderGraph();
+}
+// Show one node: its kind on, its groups open, chosen and in the middle.
+function revealNode(id, scroll) {
+  const v = mind.model && mind.model.nodes.get(id);
+  if (!v) return;
+  if (byTopic() && v.hub || !byTopic() && v.kind === "topic") return;
+  const memory = kept();
+  memory.hidden.delete(v.kind);
+  const tree = mind.tree;
+  if (tree) for (const up of tree.above(id)) memory.folded.delete(up);
+  mind.selected = id;
+  // A group shows for what it holds or what names it: those kinds on too.
+  if (tree && tree.isGroup(id) && !(mind.plan && mind.plan.nodes.some(n => n.id === id))) {
+    const within = x => x === id || tree.above(x).includes(id);
+    for (const x of tree.nodes.values()) if (within(x.id) || [...tree.near.get(x.id)].some(within)) memory.hidden.delete(x.kind);
+  }
+  saveGraph(); renderGraph(); goToNode(id);
+  if (scroll) $("#m-graph-wrap").scrollIntoView({ block: "nearest", behavior: stillMotion() ? "auto" : "smooth" });
+}
+// A small bubble at the pointer: a node's name and first words, or a link
+// as a sentence.
+function showTip(ele, p) {
+  const tip = $("#m-graph-tip"), wrap = $("#m-graph-wrap"), model = mind.model;
+  if (!model || !p || ele.data("area")) return;
+  if (ele.isEdge()) tip.replaceChildren(node("span", "", linkSentence(ele.id())));
+  else {
+    const v = model.nodes.get(ele.id());
+    if (!v) return;
+    const words = (v.texts.find(t => t.text) || {}).text || v.meta[0] || "";
+    tip.replaceChildren(node("b", "", v.label), node("small", "muted", `${KNOW_KINDS[v.kind][0].replace(/s$/, "")}${ele.data("count") ? ` · ${ele.data("count")} inside` : ""}`), ...(words ? [node("span", "", shorten(clean(words), 160))] : []));
+  }
+  tip.hidden = false;
+  tip.style.left = `${Math.max(4, Math.min(p.x + 12, wrap.clientWidth - tip.offsetWidth - 4))}px`;
+  tip.style.top = `${p.y + 14 + tip.offsetHeight > wrap.clientHeight ? Math.max(4, p.y - tip.offsetHeight - 10) : p.y + 14}px`;
+}
+function hideTip() { $("#m-graph-tip").hidden = true; }
+function linkSentence(id) {
+  const e = mind.plan && mind.plan.edges.find(x => x.id === id), name = x => (mind.model.nodes.get(x) || {}).label || x;
+  return e ? `${name(e.from)} — ${edgeWords(e)}${e.term && e.n === 1 ? ` (“${e.term}”)` : ""} — ${name(e.to)}` : "";
+}
+// The keyboard: the arrows step to the nearest node that way, Page Up and
+// Page Down out to its group and back in, Enter folds or opens a group, + and - zoom, 0 shows everything, Escape lets go.
+function stepGraph(dx, dy) {
+  const cy = mind.cy, dots = cy.nodes("[area = 0]"), from = cy.getElementById(mind.selected);
+  if (!dots.length) return;
+  if (!from.length || from.isEdge()) { const start = cy.nodes(".here"); return revealNode((start.length ? start[0] : dots[0]).id()); }
+  const p = from.position();
+  let best = null, least = Infinity;
+  dots.forEach(n => {
+    if (n.id() === from.id()) return;
+    const q = n.position(), along = (q.x - p.x) * dx + (q.y - p.y) * dy, off = Math.abs((q.x - p.x) * dy) + Math.abs((q.y - p.y) * dx);
+    if (along > 1 && along + 2 * off < least) { least = along + 2 * off; best = n; }
+  });
+  if (best) { chooseInGraph(best.id()); goToNode(best.id()); }
+}
+// Out to the group around the chosen node, or in to the first thing it holds.
+function stepLevel(out) {
+  const plan = mind.plan, tree = mind.tree;
+  if (!plan || !tree) return;
+  const to = out ? tree.parentOf(mind.selected) : (plan.nodes.find(n => tree.parentOf(n.id) === mind.selected) || {}).id;
+  if (to) { chooseInGraph(to); goToNode(to); }
+}
+$("#m-graph-wrap").addEventListener("keydown", e => {
+  if (!mind.cy || e.ctrlKey || e.metaKey || e.altKey || e.target !== e.currentTarget) return;
+  const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (step) stepGraph(...step);
+  else if (e.key === "PageUp" || e.key === "PageDown") stepLevel(e.key === "PageUp");
+  else if (e.key === "Enter" || e.key === " ") foldGroup(mind.selected);
+  else if (e.key === "+" || e.key === "=") zoomGraph(1.3);
+  else if (e.key === "-") zoomGraph(1 / 1.3);
+  else if (e.key === "0") fitGraph();
+  else if (e.key === "Escape" && mind.selected) chooseInGraph("");
+  else return;
+  e.preventDefault();
+});
+$("#m-graph-in").onclick = () => zoomGraph(1.4);
+$("#m-graph-out").onclick = () => zoomGraph(1 / 1.4);
+$("#m-graph-fit").onclick = fitGraph;
+// The only thing that moves nodes: a new layout, asked for.
+$("#m-graph-tidy").onclick = () => {
+  if (!mind.cy || !mind.model) return;
+  const memory = kept();
+  memory.at.clear(); memory.view = null;
+  mind.cy.elements().remove();
+  mind.refit = true;
+  renderGraph(); saveGraph();
+};
+$("#m-graph-collapse").onclick = () => { if (!mind.tree) return; const m = kept(); for (const id of mind.tree.nodes.keys()) if (mind.tree.isGroup(id)) m.folded.add(id); mind.selected = ""; saveGraph(); renderGraph(); };
+$("#m-graph-expand").onclick = () => { kept().folded.clear(); saveGraph(); renderGraph(); };
+$$("[data-group]").forEach(b => { b.onclick = () => {
+  const mode = b.dataset.group === "topic" ? "topic" : "place";
+  if (mode === mind.group) return;
+  mind.group = mode;
+  try { localStorage.setItem(GROUP_KEY, mode); } catch { /* private mode */ }
+  mind.selected = "";
+  if (mind.cy) mind.cy.elements().remove();
+  mind.refit = true;
+  renderGraph();
+}; });
+// Find: every match in turn, each brought into the middle.
+function findInGraph(turn) {
+  const q = $("#m-graph-find").value.trim().toLowerCase(), note = $("#m-graph-found");
+  if (!q || !mind.tree) { note.textContent = ""; mind.found = null; return; }
+  // A name that is just that first (a group before a thing), then names
+  // holding it, then texts.
+  const fits = v => { const name = v.label.toLowerCase(); return (name === q ? 4 : name.includes(q) ? 2 : 0) + (mind.tree.isGroup(v.id) ? 1 : 0); };
+  const hits = [...mind.tree.nodes.values()].filter(v => [v.label, ...v.meta, ...v.texts.map(t => t.text)].join(" ").toLowerCase().includes(q))
+    .sort((a, b) => fits(b) - fits(a) || (a.id < b.id ? -1 : 1)).map(v => v.id);
+  const last = mind.found && mind.found.q === q ? hits.indexOf(mind.found.id) : -1;
+  if (!hits.length) { note.textContent = "Nothing matches"; mind.found = null; return; }
+  const next = (last + turn + hits.length) % hits.length;
+  mind.found = { q, id: hits[last < 0 ? 0 : next] };
+  note.textContent = `${hits.indexOf(mind.found.id) + 1} of ${hits.length}`;
+  revealNode(mind.found.id);
+}
+$("#m-graph-find").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); findInGraph(e.shiftKey ? -1 : 1); } });
+$("#m-graph-find").oninput = () => { mind.found = null; $("#m-graph-found").textContent = $("#m-graph-find").value.trim() ? "Enter to find" : ""; };
+// The box changed size: the same spot stays in the middle, nothing moves.
+new ResizeObserver(() => {
+  const box = $("#m-graph");
+  if (!box.clientWidth || !box.clientHeight) return;
+  if (!mind.cy) { if (mindShown()) renderGraph(); return; }
+  if (mind.room && mind.room[0] === box.clientWidth && mind.room[1] === box.clientHeight) return;
+  mind.room = [box.clientWidth, box.clientHeight];
+  mind.cy.resize();
+  if (kept().view) centreView(kept().view); else mind.cy.fit(undefined, 22);
+}).observe($("#m-graph-wrap"));
+function renderGraphChips(tree) {
+  const counts = {}, hidden = kept().hidden;
+  for (const v of tree.nodes.values()) if (!tree.isGroup(v.id)) counts[v.kind] = (counts[v.kind] || 0) + 1;
+  const sig = JSON.stringify([counts, [...hidden], mind.group]);
+  if (sig === mind.chipSig) return;
+  mind.chipSig = sig;
   const chips = Object.keys(KNOW_KINDS).filter(kind => counts[kind]).map(kind => {
     const b = node("button", `chip kind-${kind}`, `${KNOW_KINDS[kind][0]} ${counts[kind]}`);
     b.type = "button";
-    b.setAttribute("aria-pressed", String(!mind.hidden.has(kind)));
-    b.onclick = () => { if (mind.hidden.has(kind)) mind.hidden.delete(kind); else mind.hidden.add(kind); mind.graphSig = ""; renderGraph(); renderLore(); };
+    b.dataset.kind = kind;
+    b.setAttribute("aria-pressed", String(!hidden.has(kind)));
+    b.onclick = () => { if (hidden.has(kind)) hidden.delete(kind); else hidden.add(kind); saveGraph(); renderGraph(); const again = $(`#m-graph-kinds [data-kind="${kind}"]`); if (again) again.focus(); };
     return b;
   });
   $("#m-graph-kinds").replaceChildren(...chips);
-  $$("[data-group]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.group === (byTopic() ? "topic" : "place"))));
+  $$("[data-group]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.group === mind.group)));
 }
 // What the page left out: it asks for every row up to the server's bound.
 function renderGraphBound() {
   const k = mind.knowledge || {}, sum = o => Object.values(o || {}).reduce((a, b) => a + b, 0), out = [];
   // The facts list holds the interpreter's hypotheses too.
-  const texts = sum(k.world_counts), facts = sum(k.fact_counts) + sum(k.hypothesis_counts), readings = sum(k.counts);
-  if ((k.world || []).length < texts) out.push(`the newest ${(k.world || []).length} of ${texts.toLocaleString()} texts`);
-  if ((k.leads || []).length >= LEAD_LIMIT) out.push(`the newest ${LEAD_LIMIT} leads`);
-  if ((k.facts || []).length < facts) out.push(`the newest ${(k.facts || []).length} of ${facts.toLocaleString()} facts`);
-  if ((k.observations || []).length < readings) out.push(`the newest ${(k.observations || []).length} of ${readings.toLocaleString()} readings`);
+  const texts = sum(k.world_counts), facts = sum(k.fact_counts) + sum(k.hypothesis_counts);
+  if ((k.world || []).length < texts) out.push(`the newest ${(k.world || []).length.toLocaleString()} of ${texts.toLocaleString()} texts`);
+  if ((k.leads || []).length >= ROW_LIMIT) out.push(`the newest ${ROW_LIMIT.toLocaleString()} leads`);
+  if ((k.facts || []).length < facts) out.push(`the newest ${(k.facts || []).length.toLocaleString()} of ${facts.toLocaleString()} facts`);
+  if ((k.observations || []).length >= ROW_LIMIT) out.push(`the newest ${ROW_LIMIT.toLocaleString()} readings`);
   const note = $("#m-graph-bound");
-  note.textContent = out.length ? `Showing ${out.join(", ")}; the rest is in her memory, not on this page.` : "";
+  note.textContent = out.length ? `Not everything is drawn, only ${out.join(", ")}; the rest is in her memory.` : "";
   note.hidden = !out.length;
 }
-const GRAPH_CAP = 180;
-function renderGraph() {
-  const model = mind.model;
-  if (!model) return;
-  openWhereSheIs(model);
-  renderGraphChips(model);
-  renderGraphBound();
-  const { things, groups, inside } = graphShown(model);
-  const shownIds = new Set([...things, ...groups].map(v => v.id));
-  let list = [...new Set([...shownIds].map(standIn))].map(id => model.nodes.get(id));
-  // The newest first when there are too many for a readable graph; what
-  // she is at and the choice always.
-  const keep = new Set([model.here, mind.selected].filter(id => id && shownIds.has(id)).map(standIn));
-  list.sort((a, b) => keep.has(b.id) - keep.has(a.id) || isGroup(b) - isGroup(a) || (b.at || 0) - (a.at || 0));
-  const capped = list.length > GRAPH_CAP;
-  list = list.slice(0, GRAPH_CAP);
-  const drawn = new Set(list.map(v => v.id));
-  // Each edge between what stands in for its two ends; "here" wins.
-  const joined = new Map();
-  const join = (a, b, type) => {
-    if (!a || !b || a === b || !drawn.has(a) || !drawn.has(b)) return;
-    const key = a < b ? `${a}\n${b}` : `${b}\n${a}`;
-    if (joined.get(key) !== "here") joined.set(key, type);
-  };
-  for (const [key, type] of model.edges) {
-    const [a, b] = key.split("\n");
-    if (shownIds.has(a) && shownIds.has(b)) join(standIn(a), standIn(b), type);
-  }
-  // By topic, each thing hangs off its open topic.
-  if (byTopic()) for (const id of drawn) join(id, mind.parentOf(id), "here");
-  const edges = [...joined].map(([key, type]) => [...key.split("\n"), type]);
-  const [width, height] = graphSize();
-  const sig = JSON.stringify([[...drawn].sort(), edges, width, height]);
-  $("#m-graph-count").textContent = `${list.length} drawn${capped ? ` (at most ${GRAPH_CAP})` : ""} of ${things.length + groups.length} · ${edges.length} links`;
-  // A new layout only when what is shown or the room changes; a choice
-  // only redraws.
-  if (sig !== mind.graphSig || !mind.layout) {
-    mind.graphSig = sig;
-    const pos = layoutGraph(list, edges, width, height);
-    mind.layout = { list, edges, width, height, at: new Map(list.map((v, i) => [v.id, pos[i]])) };
-  }
-  mind.layout.inside = inside;
-  drawGraph(model);
-}
-function drawGraph(model) {
-  const { list, edges, width, height, at, inside } = mind.layout;
-  const svg = $("#m-graph");
-  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-  const selected = mind.selected && at.has(mind.selected) ? model.nodes.get(mind.selected) : null;
-  const near = selected ? new Set([selected.id]) : null;
-  if (near) for (const [a, b] of edges) { if (a === selected.id) near.add(b); if (b === selected.id) near.add(a); }
-  // The one tab stop: the chosen node if drawn, else where she is, else the first.
-  const stop = selected ? selected.id : model.here && at.has(standIn(model.here)) ? standIn(model.here) : (list[0] || {}).id;
-  const lines = svgNode("g", { class: "edges" }), dots = svgNode("g", { class: "nodes" });
-  for (const [a, b, type] of edges) {
-    const p = at.get(a), q = at.get(b);
-    const lit = near && near.has(a) && near.has(b) && (a === selected.id || b === selected.id);
-    lines.append(svgNode("line", { x1: p.x.toFixed(1), y1: p.y.toFixed(1), x2: q.x.toFixed(1), y2: q.y.toFixed(1), class: `${type}${lit ? " on" : near ? " dim" : ""}` }));
-  }
-  const few = list.length <= 40;
-  // Where she is: her place, or the closed group that stands for it.
-  const hereAt = model.here && at.has(standIn(model.here)) ? standIn(model.here) : "";
-  for (const v of list) {
-    const p = at.get(v.id), group = isGroup(v), open = group && mind.open.has(v.id), count = inside.get(v.id) || 0;
-    const g = svgNode("g", { class: `gnode kind-${v.kind}${group ? " group" : ""}${open ? " open" : ""}${v.id === hereAt ? " here" : ""}${near ? (near.has(v.id) ? (v.id === mind.selected ? " selected" : " near") : " dim") : ""}`, transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`, tabindex: v.id === stop ? "0" : "-1", role: "button" });
-    g.dataset.id = v.id;
-    g.setAttribute("aria-label", group ? `${KNOW_KINDS[v.kind][0].replace(/s$/, "")}: ${v.label}, ${count} inside, ${open ? "open" : "closed"}` : `${KNOW_KINDS[v.kind][0]}: ${v.label}`);
-    if (group) g.setAttribute("aria-expanded", String(open));
-    const title = svgNode("title", {});
-    title.textContent = group ? `${v.label} (${count})` : v.label;
-    // A closed group grows with what it holds; an open one is a small ring.
-    const r = group ? (open ? 6 : 7 + Math.min(10, Math.sqrt(count) * 1.8)) : 4.5;
-    g.append(title, svgNode("circle", { r: (v.id === hereAt ? r + 2 : r).toFixed(1) }));
-    if (group && !open && count) {
-      const n = svgNode("text", { class: "count", y: "3.5", "text-anchor": "middle" });
-      n.textContent = String(count);
-      g.append(n);
-    }
-    // Labels: groups where there is room, where she is, and the choice and
-    // what is beside it.
-    if ((group && (few || width >= 560 || !open)) || v.id === hereAt || v.id === mind.selected || (near && near.size <= 15 && near.has(v.id))) {
-      // Anchored inward near the sides, so no label runs off the graph.
-      const anchor = p.x < 90 ? "start" : p.x > width - 90 ? "end" : "middle";
-      const label = svgNode("text", { x: anchor === "start" ? -6 : anchor === "end" ? 6 : 0, y: -r - 4, "text-anchor": anchor });
-      // Shorter on a phone, where the bubbles sit closer.
-      const room = width >= 560 ? 28 : 18;
-      label.textContent = v.label.length > room ? `${v.label.slice(0, room - 1)}…` : v.label;
-      g.append(label);
-    }
-    dots.append(g);
-  }
-  svg.replaceChildren(lines, dots);
-  renderGraphDetail();
-}
-// A tap: a group opens or closes and is chosen; anything else is chosen
-// (or let go).
-function tapNode(id) {
-  const v = mind.model && mind.model.nodes.get(id);
-  if (v && isGroup(v)) {
-    if (mind.open.has(id)) mind.open.delete(id); else mind.open.add(id);
-    mind.selected = id;
-  } else mind.selected = mind.selected === id ? "" : id;
-  renderGraph();
-}
-// Show one node: its kind on, its groups open, and chosen.
-function revealNode(id, scroll) {
-  const v = mind.model && mind.model.nodes.get(id);
-  if (!v) return;
-  mind.hidden.delete(v.kind);
-  for (const up of ancestors(id)) mind.open.add(up);
-  mind.selected = id;
-  mind.graphSig = "";
-  renderGraph();
-  if (scroll) $("#m-graph-wrap").scrollIntoView({ block: "nearest", behavior: "smooth" });
-}
-$("#m-graph").addEventListener("click", e => {
-  const g = e.target.closest(".gnode");
-  if (g) tapNode(g.dataset.id); else if (mind.selected) { mind.selected = ""; renderGraph(); }
-});
-$("#m-graph").addEventListener("keydown", e => {
-  const g = e.target.closest(".gnode");
-  // Arrow keys move along the nodes (one tab stop for the whole graph).
-  if (g && /^Arrow/.test(e.key)) {
-    e.preventDefault();
-    const all = $$("#m-graph .gnode"), i = all.indexOf(g), next = all[(i + (e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : all.length - 1)) % all.length];
-    g.setAttribute("tabindex", "-1"); next.setAttribute("tabindex", "0"); next.focus();
-    return;
-  }
-  if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); tapNode(g.dataset.id); requestAnimationFrame(() => { const again = [...$$("#m-graph .gnode")].find(x => x.dataset.id === g.dataset.id); if (again) again.focus(); }); }
-});
-$$("[data-group]").forEach(b => { b.onclick = () => { mind.group = b.dataset.group === "topic" ? "topic" : "place"; try { localStorage.setItem(GROUP_KEY, mind.group); } catch { /* private mode */ } mind.selected = ""; mind.graphSig = ""; renderGraph(); }; });
-$("#m-graph-collapse").onclick = () => { mind.open.clear(); mind.selected = ""; mind.graphSig = ""; renderGraph(); };
-$("#m-graph-expand").onclick = () => {
-  if (!mind.model) return;
-  for (const v of mind.model.nodes.values()) if (inMode(v) && isGroup(v)) mind.open.add(v.id);
-  mind.graphSig = ""; renderGraph();
-};
+const wholeText = t => `${clean(t.text)}${t.cut ? `… (${t.cut.toLocaleString()} more characters in her memory)` : ""}`;
 function linkChips(label, ids, model) {
-  const row = node("div", "m-links");
+  const row = node("div", "m-links"), most = 24;
   row.append(node("small", "muted", label));
-  for (const other of ids.slice(0, 24).map(id => model.nodes.get(id))) {
-    const b = node("button", `chip kind-${other.kind}`, other.label.length > 32 ? `${other.label.slice(0, 31)}…` : other.label);
-    b.type = "button";
-    b.onclick = () => revealNode(other.id);
-    row.append(b);
+  const chip = id => {
+    const other = model.nodes.get(id), b = node("button", `chip kind-${other.kind}`, shorten(other.label, 32));
+    b.type = "button"; b.title = other.label;
+    b.onclick = () => revealNode(id);
+    return b;
+  };
+  row.append(...ids.slice(0, most).map(chip));
+  if (ids.length > most) {
+    const all = node("button", "secondary small", `Show ${ids.length - most} more`);
+    all.type = "button";
+    all.onclick = () => all.replaceWith(...ids.slice(most).map(chip));
+    row.append(all);
   }
-  if (ids.length > 24) row.append(node("small", "muted", `and ${ids.length - 24} more`));
   return row;
 }
+const GRAPH_HINT = "Tap a dot, a link or an area to see what she knows about it. Drag to move, pinch or scroll to zoom; names appear as you come closer. Double-tap a place or area to fold it.";
 function renderGraphDetail() {
-  const box = $("#m-graph-detail"), model = mind.model, v = model && mind.selected ? model.nodes.get(mind.selected) : null;
-  if (!v) { box.replaceChildren(node("span", "muted small", "Tap a bubble to open it, and a node to see what she knows about it and what it links to. Solid lines: belongs there; dashed: about.")); return; }
-  const group = isGroup(v);
+  const box = $("#m-graph-detail"), model = mind.model, tree = mind.tree;
+  const show = (parts, sig) => {
+    if (box.dataset.sig === sig) return;
+    // The keyboard stays in the panel, on Fold where that was pressed.
+    const at = document.activeElement, inside = at !== box && box.contains(at), fold = inside && at.dataset.fold;
+    box.dataset.sig = sig;
+    box.replaceChildren(...parts);
+    if (inside) ((fold && $("#m-graph-detail [data-fold]")) || box).focus({ preventScroll: true });
+  };
+  const v = model && tree && tree.nodes.get(mind.selected);
+  if (!v) {
+    const e = mind.plan && mind.plan.edges.find(x => x.id === mind.selected);
+    if (!e) { show([node("span", "muted small", GRAPH_HINT)], "hint"); return; }
+    const said = linkSentence(e.id);
+    show([node("strong", "", said), linkChips("Between: ", [e.from, e.to], model)], said);
+    return;
+  }
+  const group = tree.isGroup(v.id), folded = kept().folded.has(v.id), count = (mind.plan.nodes.find(n => n.id === v.id) || {}).count || 0;
   const head = node("div", "reading-head");
   head.append(node("b", "", KNOW_KINDS[v.kind][0].replace(/s$/, "")), node("strong", "", v.label));
   if (v.id === model.here) head.append(node("span", "flag good", "she is here"));
-  if (group) head.append(node("span", "flag", `${(mind.layout.inside || new Map()).get(v.id) || 0} inside`));
+  if (group) head.append(node("span", "flag", `${count} inside`));
   if (v.at) head.append(node("time", "", when(v.at)));
-  const parts = [head];
-  const up = ancestors(v.id).map(id => model.nodes.get(id)).filter(Boolean).reverse();
-  if (up.length) parts.push(node("small", "muted", up.map(x => x.label).join(" · ")));
-  for (const m of v.meta.slice(0, 6)) parts.push(node("small", "", m));
-  for (const t of v.texts.slice(0, 6)) if (t.text) parts.push(node("p", "", clean(t.text)));
-  if (group) {
-    const held = [...model.nodes.values()].filter(x => inMode(x) && mind.parentOf(x.id) === v.id && (isGroup(x) || !mind.hidden.has(x.kind))).map(x => x.id);
-    if (held.length) parts.push(linkChips("Inside: ", held, model));
+  const parts = [head], sig = [v.id, v.label, v.at, v.texts, v.meta, count, folded, v.id === model.here];
+  if (group && (count || folded)) {
+    const fold = node("button", "secondary small", folded ? "Open" : "Fold");
+    fold.type = "button"; fold.dataset.fold = "1"; fold.onclick = () => foldGroup(v.id);
+    head.append(fold);
   }
-  const pair = id => model.edges.get(v.id < id ? `${v.id}\n${id}` : `${id}\n${v.id}`);
-  const linked = [...v.links].filter(id => model.nodes.has(id) && inMode(model.nodes.get(id)) && mind.parentOf(id) !== v.id && mind.parentOf(v.id) !== id);
-  const about = linked.filter(id => pair(id) === "about"), read = linked.filter(id => pair(id) !== "about");
-  if (read.length) parts.push(linkChips("Linked: ", read, model));
-  if (about.length) parts.push(linkChips("About: ", about, model));
-  box.replaceChildren(...parts);
+  const up = tree.above(v.id).map(id => tree.nodes.get(id).label).reverse();
+  if (up.length) parts.push(node("small", "muted", up.join(" · ")));
+  for (const m of v.meta.slice(0, 6)) parts.push(node("small", "", m));
+  for (const t of v.texts.slice(0, 6)) if (t.text) parts.push(node("p", "", wholeText(t)));
+  const more = Math.max(0, v.texts.length - 6) + (v.more || 0);
+  if (more) parts.push(node("small", "muted", `and ${more} earlier text${more === 1 ? "" : "s"} in her memory`));
+  // What it holds, then its links by what they mean.
+  const rows = new Map(), note = (label, id) => { if (!rows.has(label)) rows.set(label, new Set()); rows.get(label).add(id); };
+  if (group) for (const x of tree.nodes.keys()) if (tree.parentOf(x) === v.id) note("Inside", x);
+  for (const e of model.edges.values()) {
+    const other = e.from === v.id ? e.to : e.to === v.id ? e.from : "";
+    if (!other || !tree.nodes.has(other) || (group && tree.parentOf(other) === v.id)) continue;
+    note(RELATIONS[e.type][e.from === v.id ? 1 : 2], other);
+  }
+  for (const [label, ids] of rows) { parts.push(linkChips(`${label}: `, [...ids], model)); sig.push(label, [...ids]); }
+  show(parts, JSON.stringify(sig));
 }
-new ResizeObserver(() => { if (mindShown() && mind.model) { mind.graphSig = ""; renderGraph(); } }).observe($("#m-graph-wrap"));
 
 // ----- Knowledge and lore: the same nodes as grouped cards -----
 const LORE_ORDER = ["lead", "journal", "quest", "npc", "book", "painting", "sign", "item", "lesson", "fact", "reading"];
-const loreOpen = new Set(["lead", "journal"]);
+const loreOpen = new Set(["lead", "journal"]), loreAll = new Set();
 function renderLore() {
   const model = mind.model;
   if (!model) return;
@@ -2307,14 +2701,15 @@ function renderLore() {
   const groups = LORE_ORDER.map(kind => [kind, [...model.nodes.values()].filter(v => v.kind === kind && !v.hub && matches(v)).sort((a, b) => (b.at || 0) - (a.at || 0))]).filter(([, list]) => list.length);
   const k = mind.knowledge || {};
   const wc = k.world_counts || {}, total = Object.values(wc).reduce((a, b) => a + b, 0);
-  $("#m-lore-summary").textContent = `${total.toLocaleString()} texts read (${Object.entries(wc).map(([x, n]) => `${n} ${x === "digest" ? "journal" : x}`).join(", ") || "none yet"}) · ${(k.leads || []).length} leads · ${Object.values(k.fact_counts || {}).reduce((a, b) => a + b, 0)} facts${k.busy ? " · her memory is busy; trying again shortly" : ""}`;
+  $("#m-lore-summary").textContent = `${total.toLocaleString()} texts read (${Object.entries(wc).map(([x, n]) => `${n} ${x === "digest" ? "journal" : x}`).join(", ") || "none yet"}) · ${(k.leads || []).length} leads · ${Object.values(k.fact_counts || {}).reduce((a, b) => a + b, 0)} facts${k.busy || k.late ? " · her memory is busy; trying again shortly" : ""}`;
   const sections = groups.map(([kind, list]) => {
     const box = node("details", `m-group kind-${kind}`);
     box.open = !!q || loreOpen.has(kind);
     box.ontoggle = () => { if (q) return; if (box.open) loreOpen.add(kind); else loreOpen.delete(kind); };
     box.append(node("summary", "", `${KNOW_KINDS[kind][0]} (${list.length})`));
     const inner = node("div", "list");
-    for (const v of list.slice(0, 40)) {
+    const most = loreAll.has(kind) ? list.length : 40;
+    for (const v of list.slice(0, most)) {
       const row = node("div", `reading${v.status === "open" || v.status === "active" ? " open" : ""}`);
       const head = node("div", "reading-head");
       head.append(node("b", "", v.label));
@@ -2329,10 +2724,17 @@ function renderLore() {
       }
       row.append(head);
       for (const m of v.meta) row.append(node("small", "", m));
-      for (const t of v.texts.slice(0, 3)) if (t.text) row.append(node("p", "", clean(t.text)));
+      for (const t of v.texts.slice(0, 3)) if (t.text) row.append(node("p", "", wholeText(t)));
+      const more = Math.max(0, v.texts.length - 3) + (v.more || 0);
+      if (more) row.append(node("small", "muted", `and ${more} more text${more === 1 ? "" : "s"}`));
       inner.append(row);
     }
-    if (list.length > 40) inner.append(node("small", "muted", `Showing the newest 40 of ${list.length}.`));
+    if (list.length > most) {
+      const all = node("button", "secondary small", `Show all ${list.length}`);
+      all.type = "button";
+      all.onclick = () => { loreAll.add(kind); renderLore(); };
+      inner.append(all);
+    }
     box.append(inner);
     return box;
   });
@@ -2340,7 +2742,7 @@ function renderLore() {
 }
 // Any node the graph has: the Graph button opens its groups and switches
 // its kind on.
-mind.graphable = v => !!mind.layout && !!mind.model && mind.model.nodes.has(v.id);
+mind.graphable = v => !!mind.cy && !!mind.model && mind.model.nodes.has(v.id);
 $("#m-lore-search").oninput = renderLore;
 
 // ----- polling and redraws -----
@@ -2349,12 +2751,13 @@ async function pollMind(now = false) {
   if (!now && Date.now() - mind.at < 15000) return;
   mind.busy = true;
   mind.at = Date.now();
+  mind.since = mind.since || mind.at;
   try {
     const [k, f] = await Promise.all([
-      fetch("/api/knowledge?limit=100&fact_limit=200&world_limit=500&lead_limit=500&links=1", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
+      fetch("/api/knowledge?per_source=3&fact_limit=10000&world_limit=10000&lead_limit=10000&links=1", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
       fetch("/api/feedback?limit=30", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
     ]);
-    if (k) mind.knowledge = k;
+    if (k) mind.knowledge = keepAnswer(mind.knowledge, k, Date.now());
     if (f) mind.feedback = f;
     // Never answered yet: say so rather than leave "Loading…".
     if (!mind.knowledge) fill($("#m-lore"), [], "Her knowledge is unavailable; trying again shortly.");
@@ -2368,11 +2771,11 @@ function renderMindKnowledge() {
   // Never loaded: the "unavailable" note stays until an answer comes.
   if (!mind.knowledge) return;
   mind.model = knowledgeModel();
-  const sig = JSON.stringify([mind.model.here, [...mind.model.nodes.values()].map(v => [v.id, v.label, v.texts.length, v.at, v.status, v.links.size]), [...mind.model.edges]]);
-  if (sig === mind.loreSig) return;
+  const sig = JSON.stringify([mind.model.here, mind.herePath, [...mind.model.nodes.values()].map(v => [v.id, v.label, v.texts.length, v.at, v.status, v.parent]), [...mind.model.edges.keys()], !!(mind.cy && mind.cy.nodes().length), !!(mind.knowledge.busy || mind.knowledge.late)]);
+  if (sig === mind.loreSig && !mind.waiting) return;
   mind.loreSig = sig;
-  mind.graphSig = "";
-  renderGraph();
+  // The text list never depends on the drawing.
+  try { renderGraph(); } catch (error) { console.error(error); graphNote(GRAPH_FAILED); }
   renderLore();
 }
 function renderMindSlow() {

@@ -2,6 +2,9 @@
   --bg: #0e1113; --panel: #171c1f; --panel2: #1f2629; --line: #2d3639;
   --text: #e8e4d6; --muted: #8f9996; --gold: #d9ad5b; --green: #63c08a;
   --red: #e0675b; --blue: #6ba9c7; --violet: #b58be0;
+  /* The knowledge kinds: the chips and the graph (app.js reads these). */
+  --k-region: #8a7a4a; --k-place: #d9ad5b; --k-npc: #63c08a; --k-book: #6ba9c7; --k-sign: #6ba9c7; --k-painting: #b58be0; --k-journal: #d8d0b8;
+  --k-lead: #e3c55b; --k-quest: #5bc8b8; --k-item: #c9a27a; --k-lesson: #e0675b; --k-fact: #8f9996; --k-reading: #8f9996; --k-topic: #4f6a70;
   font: 13px/1.4 Inter, ui-sans-serif, system-ui, sans-serif; color: var(--text);
 }
 * { box-sizing: border-box; }
@@ -423,34 +426,34 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .chips .chip, .m-links .chip { cursor: pointer; font-size: 11px; padding: .1rem .5rem; color: var(--muted); }
 .chips .chip[aria-pressed="true"] { color: var(--text); border-color: currentColor; }
-.chip.kind-place { --k: var(--gold); } .chip.kind-npc { --k: var(--green); } .chip.kind-book, .chip.kind-sign { --k: var(--blue); }
-.chip.kind-painting { --k: var(--violet); } .chip.kind-journal { --k: #d8d0b8; } .chip.kind-lead { --k: #e3c55b; }
-.chip.kind-quest { --k: #5bc8b8; } .chip.kind-item { --k: #c9a27a; } .chip.kind-lesson { --k: var(--red); } .chip.kind-fact, .chip.kind-reading { --k: var(--muted); }
+.chip.kind-region { --k: var(--k-region); }
+.chip.kind-place { --k: var(--k-place); }
+.chip.kind-npc { --k: var(--k-npc); }
+.chip.kind-book { --k: var(--k-book); }
+.chip.kind-sign { --k: var(--k-sign); }
+.chip.kind-painting { --k: var(--k-painting); }
+.chip.kind-journal { --k: var(--k-journal); }
+.chip.kind-lead { --k: var(--k-lead); }
+.chip.kind-quest { --k: var(--k-quest); }
+.chip.kind-item { --k: var(--k-item); }
+.chip.kind-lesson { --k: var(--k-lesson); }
+.chip.kind-fact { --k: var(--k-fact); }
+.chip.kind-reading { --k: var(--k-reading); }
+.chip.kind-topic { --k: var(--k-topic); }
 .chips .chip[aria-pressed="true"], .m-links .chip { box-shadow: inset 3px 0 var(--k, var(--muted)); }
-.m-graph-wrap { position: relative; height: 400px; background: #0b0e10; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-#m-graph { display: block; width: 100%; height: 100%; touch-action: manipulation; }
-#m-graph .edges line { stroke: #3a4549; stroke-width: 1; }
-#m-graph .edges line.about { stroke: #5d6f75; stroke-dasharray: 4 3; }
-#m-graph .edges line.on { stroke: var(--gold); stroke-width: 1.6; }
-#m-graph .edges line.dim { opacity: .25; }
-.gnode { cursor: pointer; outline: none; }
-.gnode circle { fill: var(--muted); stroke: #0b0e10; stroke-width: 1.5; }
-.gnode text { fill: var(--text); font-size: 10.5px; paint-order: stroke; stroke: #0b0e10; stroke-width: 3px; pointer-events: none; }
-.gnode.kind-place circle { fill: var(--gold); } .gnode.kind-npc circle { fill: var(--green); }
-.gnode.kind-book circle, .gnode.kind-sign circle { fill: var(--blue); } .gnode.kind-painting circle { fill: var(--violet); }
-.gnode.kind-journal circle { fill: #d8d0b8; } .gnode.kind-lead circle { fill: #e3c55b; } .gnode.kind-quest circle { fill: #5bc8b8; }
-.gnode.kind-lesson circle { fill: var(--red); } .gnode.kind-item circle { fill: #c9a27a; } .gnode.kind-fact circle, .gnode.kind-reading circle { fill: #6d7774; }
-.gnode.hub circle { stroke: var(--text); stroke-width: 1.5; }
-.gnode.kind-region circle { fill: #8a7a4a; } .gnode.kind-topic circle { fill: #4f6a70; }
-.gnode.group circle { stroke: var(--text); stroke-width: 1.5; fill-opacity: .85; }
-.gnode.group.open circle { fill-opacity: .2; stroke-dasharray: 3 2; }
-.gnode text.count { fill: #0b0e10; stroke: none; font-size: 9.5px; font-weight: 700; }
+.m-graph-box { position: relative; }
+.m-graph-wrap { position: relative; height: clamp(420px, 62vh, 720px); background: #0b0e10; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.m-graph-wrap:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }
+#m-graph { width: 100%; height: 100%; }
+/* The graph library's own rule (index.html says why it is here). */
+.__________cytoscape_container { position: relative; }
+.m-graph-zoom { position: absolute; right: 8px; bottom: 8px; display: grid; gap: 4px; }
+.m-graph-zoom button { width: 34px; height: 34px; padding: 0; font-size: 18px; line-height: 1; background: rgba(23,28,31,.92); }
+.m-graph-tip { position: absolute; z-index: 2; pointer-events: none; display: grid; gap: .1rem; max-width: 260px; background: rgba(10,12,13,.94); border: 1px solid var(--line); border-radius: 8px; padding: .3rem .5rem; font-size: 12px; overflow-wrap: anywhere; }
+.m-graph-tip[hidden] { display: none; }
+.m-graph-note { position: absolute; inset: 45% 1rem auto; margin: 0; text-align: center; pointer-events: none; }
+.m-graph-search { display: flex; align-items: center; gap: .4rem; } .m-graph-search input { width: 11rem; }
 .m-graph-tools { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px; margin-bottom: 4px; }
-.chip.kind-region { --k: #8a7a4a; } .chip.kind-topic { --k: #4f6a70; }
-.gnode.here circle { stroke: var(--gold); stroke-width: 3; }
-.gnode.selected circle { stroke: var(--text); stroke-width: 3; }
-.gnode:focus-visible circle { stroke: var(--gold); stroke-width: 3; }
-.gnode.dim { opacity: .3; }
 .m-detail { background: #121719; border-radius: 6px; padding: .45rem .55rem; display: grid; gap: .25rem; font-size: 12px; max-height: 18rem; overflow: auto; }
 .m-detail p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .m-detail small { color: var(--muted); }
@@ -484,7 +487,9 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
   .mind-cols > .card { margin-bottom: 8px; }
   .wide-only { display: none; }
   .view-switch button { padding: .2rem .6rem; }
-  .m-graph-wrap { height: 420px; }
+  /* Shorter than the screen, so the page can still be scrolled beside it. */
+  .m-graph-wrap { height: min(68vh, 520px); }
+  .m-graph-zoom button { width: 42px; height: 42px; }
   /* The Now card shows her level's progress; the bar would crowd the top. */
   body.view-mind .xp { display: none; }
   #m-lore-search { max-width: 9rem; }
