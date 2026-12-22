@@ -38163,8 +38163,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=61", page)
-        self.assertIn(b"/style.css?v=28", page)
+        self.assertIn(b"/app.js?v=62", page)
+        self.assertIn(b"/style.css?v=29", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -41496,7 +41496,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # the graph's own chips, grouping and expand and collapse.
         self.assertNotRegex(mind, r"<form|<select|<textarea")
         self.assertEqual(re.findall(r'<button[^>]*\sid="([^"]+)"', mind),
-                         ["m-map-open", "m-graph-expand", "m-graph-collapse"])
+                         ["m-map-open", "m-graph-expand", "m-graph-collapse", "m-graph-tidy",
+                          "m-graph-in", "m-graph-out", "m-graph-fit"])
         # One view at a time; the choice is kept per device, Mind by default.
         self.assertIn("body.view-mind .layout, body:not(.view-mind) .mind { display: none; }", css)
         section = self.mind_section(script)
@@ -41506,53 +41507,46 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=61", html)
-        self.assertIn("/style.css?v=28", html)
+        self.assertIn("/app.js?v=62", html)
+        self.assertIn("/style.css?v=29", html)
 
-    def test_the_graph_groups_by_region_and_place_and_dashes_about_links(self):
+    def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
         html, script, css = self.static()
         section = self.mind_section(script)
-        # Regions hold places (keyed by name in a region, so a place's
-        # floors are one), places what she read there; "Elsewhere" for none.
-        self.assertIn('const id = `place:${p.key}`;', section)
-        self.assertIn('if (!nodes.has(id)) { const r = region(p.region); add(id, "place", p.name, { parent: r }); link(id, r); }', section)
-        self.assertIn('if (r && r.parent && depth < 12) { n.up = region(r.parent, depth + 1); link(id, n.up); }', section)
-        # The regions above a region shown are drawn too (a town's island).
-        self.assertIn("for (let up = v.up, depth = 0; up && !kept.has(up) && depth < 12;", section)
-        # Her place and the choice survive the cap; her mark follows her
-        # place into the bubble that stands for it.
-        self.assertIn("const keep = new Set([model.here, mind.selected].filter(id => id && shownIds.has(id)).map(standIn));", section)
-        self.assertIn("const hereAt = model.here && at.has(standIn(model.here)) ? standIn(model.here) : \"\";", section)
         # What belongs to no place sits in a group of its kind; where she
         # read it is a line of its details, never a link.
         self.assertIn('const seat = (map, kind) => map ? place(map) : LOOSE[kind] ? hub(...LOOSE[kind]) : "";', section)
-        self.assertIn('n.parent = seat(w.map, w.kind) || region("");', section)
-        self.assertIn('n.parent = seat(o.map, o.source_kind) || hub("reading", "Readings");', section)
         self.assertIn("n.meta.push(`Read at ${placeLabel(n.readOn)}`);", section)
         self.assertNotIn("place(n.readOn)", section)
-        # What a text names, from the server, drawn dashed.
-        self.assertIn('for (const a of k.about || []) link(ref(a.from), ref(a.to), "about");', section)
-        self.assertIn("#m-graph .edges line.about { stroke: #5d6f75; stroke-dasharray: 4 3; }", css)
-        # Closed groups stand in for what they hold; a tap opens one in
-        # place; where she is starts open; Collapse all resets.
-        self.assertIn("for (let up = mind.parentOf(id), depth = 0; up && depth < 16; up = mind.parentOf(up), depth++) if (!mind.open.has(up)) at = up;", section)
-        self.assertIn("if (mind.open.has(id)) mind.open.delete(id); else mind.open.add(id);", section)
-        self.assertIn("for (const id of [model.here, ...ancestors(model.here)]) mind.open.add(id);", section)
-        # Only a map the server placed is where she is (no stand-in place
-        # for a map it has not answered for yet, which would reopen groups).
+        # Only a map the server placed is where she is.
         self.assertIn('if (!now) mind.herePath = ""; else if (places[now]) mind.herePath = now;', section)
-        self.assertIn('const here = mind.herePath && places[mind.herePath] ? mind.herePath : "";', section)
-        self.assertIn('$("#m-graph-collapse").onclick = () => { mind.open.clear();', section)
-        self.assertIn('g.setAttribute("aria-expanded", String(open));', section)
-        # By topic regroups the same nodes; the choice is kept per device.
+        # The old drawing, its layout and its cap are gone.
+        for gone in ("GRAPH_CAP", "createElementNS", "layoutGraph", "svgNode"):
+            self.assertNotIn(gone, script)
+        self.assertNotIn("gnode", css)
+        # A refresh adds and removes only the difference, and only a new
+        # node, or an area folded to a dot, is given a position.
+        self.assertIn("plan.nodes.filter(n => !cy.getElementById(n.id).length)", section)
+        self.assertEqual(section.count(".position({"), 1)
+        self.assertIn("if (was && !n.area) ele.position({ ...spot(n) });", section)
+        self.assertNotIn(".layout(", section)
+        self.assertIn("autoungrabify: true", section)
+        # Which answers are shown, and when the first picture is drawn
+        # (test_mind_graph.py runs both rules).
+        self.assertIn("mind.knowledge = keepAnswer(mind.knowledge, k, Date.now());", section)
+        self.assertIn("mind.waiting = !cy.nodes().length && !readyToDraw(", section)
+        self.assertIn("if (mind.waiting) return;", section)
+        # The text list is drawn whatever happens to the graph.
+        self.assertIn("try { renderGraph(); } catch (error) { console.error(error); graphNote(GRAPH_FAILED); }\n  renderLore();", section)
+        # Nothing is folded or filtered until the owner does.
+        self.assertIn("folded: new Set(list(ok.folded)), hidden: new Set(list(ok.hidden))", section)
         self.assertIn('data-group="topic"', html)
-        self.assertIn("localStorage.setItem(GROUP_KEY, mind.group)", section)
-        self.assertIn('return byTopic() ? (v.kind === "topic" ? "" : `topic:${topicOf(v)}`) : v.parent || "";', section)
-        # At most 180 drawn, and the page says what it left out.
-        self.assertIn("const GRAPH_CAP = 180;", section)
+        self.assertIn("localStorage.setItem(GROUP_KEY, mode)", section)
+        # If anything is left out, the page says so.
         self.assertIn('id="m-graph-bound"', html)
-        self.assertIn("the rest is in her memory, not on this page.", section)
-        # Cards say where as "Region · Place".
+        self.assertIn("the rest is in her memory.", section)
+        # The text list has everything too.
+        self.assertIn("all.onclick = () => { loreAll.add(kind); renderLore(); };", section)
         self.assertIn('head.append(node("span", "muted", placeLabel(v.map)));', section)
 
     async def test_the_knowledge_route_places_her_texts_and_links_what_they_name(self):
@@ -41580,6 +41574,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, 200)
             row = body["world"][0]
             self.assertEqual(len(row["text"]), web_server.WORLD_EXCERPT)
+            self.assertEqual(row["cut"], len(text) - web_server.WORLD_EXCERPT)
             self.assertEqual(body["about"], [{"from": f"world:{row['id']}",
                                               "to": "place:isle_of_vell|Gloomhollow",
                                               "kind": "place", "term": "Gloomhollow"}])
@@ -41593,14 +41588,26 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((row["map"], row["read_on"]["map"]), ("", "/vell/archive_2"))
             # The page asks for all of it, up to the bound it says it shows.
             _, script, _ = self.static()
-            self.assertIn(f"const LEAD_LIMIT = {web_server.WORLD_LIMIT};", script)
-            self.assertIn(f"world_limit={web_server.WORLD_LIMIT}&lead_limit={web_server.WORLD_LIMIT}&links=1",
-                          script)
+            self.assertIn(f"const ROW_LIMIT = {web_server.WORLD_LIMIT};", script)
+            self.assertIn(f"per_source=3&fact_limit={web_server.WORLD_LIMIT}&world_limit={web_server.WORLD_LIMIT}"
+                          f"&lead_limit={web_server.WORLD_LIMIT}&links=1", script)
+            # Which is all her world knowledge and leads can ever be.
+            from . import knowledge, leads
+            self.assertGreaterEqual(web_server.WORLD_LIMIT, sum(knowledge.CAPS.values()) + leads.DIGEST_CAP)
+            self.assertGreaterEqual(web_server.WORLD_LIMIT, leads.LEAD_CAP)
             # The same rows again: the kept answer, not a new scan.
             with patch.object(web_server.knowledge_links, "mind_links",
                               side_effect=AssertionError("scanned again")):
                 status, payload = await self.request(
                     "GET", "/api/knowledge?world_limit=500&lead_limit=500&links=1")
+            self.assertEqual(len(json.loads(payload)["about"]), 1)
+            # She walked: placed again, but no text is scanned again.
+            self.client.state.map.path = "/vell/tower"
+            with patch.object(web_server.knowledge_links, "about_links",
+                              side_effect=AssertionError("scanned again")):
+                status, payload = await self.request(
+                    "GET", "/api/knowledge?world_limit=500&lead_limit=500&links=1")
+            self.assertEqual(json.loads(payload)["places"]["/vell/tower"]["key"], "fenmoor|Tower")
             self.assertEqual(len(json.loads(payload)["about"]), 1)
             # Without a graph, or when the links fail, the rows still come.
             with patch.object(web_server.knowledge_links, "mind_links", side_effect=ValueError("x")), \
@@ -41678,9 +41685,10 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("insertAdjacentHTML", section)
         self.assertNotIn("outerHTML", section)
         self.assertIn("node(", section)
-        # The graph is SVG built element by element; its labels are text.
-        self.assertIn("document.createElementNS(SVG, tag)", section)
-        self.assertIn("label.textContent =", section)
+        # The graph's names are data the library draws on a canvas, and the
+        # bubble at the pointer is made of text nodes.
+        self.assertIn('label: "data(short)"', section)
+        self.assertIn('tip.replaceChildren(node("span", "", linkSentence(ele.id())));', section)
         # It only reads: no POST, no task or action, no Sera write.
         self.assertNotRegex(section, r"\bpost\(|\b(task|action|act|seraPost)\(|method:")
         self.assertEqual(sorted(set(re.findall(r'fetch\("(/api/[a-z-]+)', section))),
@@ -41908,13 +41916,22 @@ class MindLinksTests(unittest.TestCase):
         self.assertIn({"from": "world:1", "to": "lesson:marsh wight", "kind": "creature",
                        "term": "Marsh wight"}, links)
 
-    def test_a_text_naming_many_things_keeps_only_the_first_few(self):
+    def test_a_text_naming_many_things_links_to_them_all(self):
         world = [{"id": n, "kind": "npc", "name": f"Lord Nam{chr(97 + n)}x", "map": "/vell/hollow",
                   "text": "hello"} for n in range(12)]
         world.append({"id": 99, "kind": "book", "name": "roll", "map": "/vell/fen_1",
                       "text": " ".join(row["name"] for row in world)})
         links = self.kl.about_links(self.kl.atlas(self.graph), world, [], [], [])
-        self.assertEqual(len([x for x in links if x["from"] == "world:99"]), self.kl.MAX_ABOUT)
+        self.assertEqual(len([x for x in links if x["from"] == "world:99"]), 12)
+
+    def test_a_text_links_to_an_item_she_examined_by_its_full_name(self):
+        world = [{"id": 1, "kind": "book", "name": "notes", "map": "",
+                  "text": "A Moss Lantern and a torch lit the Archive; no lanterns, no gold coins."}]
+        links = self.kl.about_links(self.kl.atlas(self.graph), world, [], [], [], [
+            ("examine:moss lantern", "a moss lantern"), ("examine:torch", "torch"),
+            ("examine:lanterns", "lanterns"), ("examine:gold", "gold coins")])
+        self.assertEqual([(x["to"], x["kind"]) for x in links],
+                         [("reading:examine:moss lantern", "item")])
 
 
 class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
@@ -41927,11 +41944,15 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(CONTENT_SECURITY_POLICY,
                          "default-src 'self'; script-src 'self'; object-src 'none'; "
                          "frame-ancestors 'none'; base-uri 'none'")
-        for path in ("/", "/app.js", "/style.css", "/api/state?include=phase",
+        for path in ("/", "/app.js", "/style.css", "/cytoscape-3.35.1.min.js",
+                     "/api/state?include=phase",
                      "/api/knowledge", "/api/terrain", "/api/feedback", "/metrics",
                      "/missing"):
             head, _ = await self.raw_get(path)
             self.assertIn(f"Content-Security-Policy: {CONTENT_SECURITY_POLICY}\r\n", head, path)
+            # Only the library, whose name has its version, may be kept.
+            self.assertIn("Cache-Control: public, max-age=31536000, immutable\r\n"
+                          if "cytoscape" in path else "Cache-Control: no-store\r\n", head, path)
 
     def test_the_page_has_nothing_the_policy_would_refuse(self):
         import re
@@ -65455,6 +65476,9 @@ from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
                           RepulseTests)
 
 
+# The Mind page's knowledge graph (test_mind_graph.py).
+from .test_mind_graph import (MindGraphTests, MindLibraryTests,  # noqa: E402,F401
+                              ReadingsTests)
 # Her knowledge of the world and the slow gear examine (test_knowledge.py).
 from .test_knowledge import (CuriosityTests, KnowledgeCaptureTests,  # noqa: E402,F401
                              LeadReaderTests,

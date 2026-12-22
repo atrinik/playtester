@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import parse_qs, urlsplit
 
 from . import ailments
@@ -48,6 +48,7 @@ from . import terrain
 from . import embeddings, internals, knowledge, knowledge_links, route_events, route_shadow, sera_chat, storage
 from .choices import ChoiceBroker
 from .interpreter import NullInterpreter
+from .memory import KNOWLEDGE_READ_LIMIT, BotMemory
 from .navigation_spots import navigation_spot_catalog
 from . import reading
 from .observations import is_player, plain
@@ -77,6 +78,8 @@ _RESUMING: contextvars.ContextVar[bool] = contextvars.ContextVar(
 # never repeated unasked: they act on whatever she carries by then.
 RESUMABLE_TASKS = frozenset({"autoplay", "quest", "navigate", "farm", "farm_circuit"})
 STATIC = Path(__file__).with_name("web_static")
+# The Mind graph's library, vendored (THIRD_PARTY_NOTICES.md).
+GRAPH_LIBRARY = "/cytoscape-3.35.1.min.js"
 # Every response's Content-Security-Policy (docs/LEARNING_AND_FEEDBACK.md
 # 4.10.5): scripts, styles, images and requests only from the dashboard
 # itself; no inline script or style (the page sets styles through CSSOM),
@@ -84,10 +87,11 @@ STATIC = Path(__file__).with_name("web_static")
 # The longest the Knowledge tab waits for a locked database (seconds).
 KNOWLEDGE_READ_TIMEOUT = 0.25
 # Characters of each world knowledge row /api/knowledge sends, and the
-# most rows of world knowledge or leads it sends (the Mind page asks for
-# all of them up to this, and says when there are more).
+# most rows of each list it sends. The Mind page asks for this many of
+# each, more than her world knowledge and leads can hold (knowledge.CAPS),
+# and says so if her facts or readings ever pass it.
 WORLD_EXCERPT = 400
-WORLD_LIMIT = 500
+WORLD_LIMIT = KNOWLEDGE_READ_LIMIT
 # /api/search (embeddings.py): its scopes and the longest query.
 SEARCH_SCOPES = {"knowledge": embeddings.KNOWLEDGE_KINDS,
                  "situations": embeddings.SITUATION_KINDS}
@@ -120,6 +124,44 @@ def _limit(params: dict[str, list[str]], key: str, default: int) -> int:
     except ValueError:
         value = default
     return max(1, min(value, WORLD_LIMIT))
+
+
+def _excerpt(row: dict[str, Any]) -> dict[str, Any]:
+    """The row with at most WORLD_EXCERPT characters of its text, and how
+    many were left out (``cut``) if any were."""
+    text = str(row.get("text") or "")
+    left = len(text) - WORLD_EXCERPT
+    return {**row, "text": text[:WORLD_EXCERPT], **({"cut": left} if left > 0 else {})}
+
+
+def _knowledge_rows(memory: BotMemory, character: str,
+                    params: dict[str, list[str]]) -> tuple[Any, ...]:
+    """/api/knowledge's rows and counts. A locked database raises at once
+    (KNOWLEDGE_READ_TIMEOUT)."""
+    wait = {"timeout": KNOWLEDGE_READ_TIMEOUT}
+    kind = (params.get("world_kind") or [""])[0]
+    if "per_source" in params:
+        observations = memory.readings(
+            character, per_source=_limit(params, "per_source", 3), limit=WORLD_LIMIT, **wait)
+    else:
+        observations = memory.observations(
+            character, limit=int((params.get("limit") or ["100"])[0]),
+            source_kind=(params.get("kind") or [""])[0], **wait)
+    return (
+        observations,
+        memory.observation_counts(character, **wait),
+        # Facts too (facts.py): ?fact_kind=KIND&fact_limit=N.
+        memory.facts(character, limit=int((params.get("fact_limit") or ["100"])[0]),
+                     kind=(params.get("fact_kind") or [""])[0],
+                     include_hypotheses=True, **wait),
+        memory.fact_counts(character, **wait),
+        memory.fact_counts(character, hypotheses=True, **wait),
+        # Her world knowledge (knowledge.py): ?world_kind=KIND&world_limit=N,
+        # and her leads. Screened with her private terms when kept.
+        memory.knowledge(character, kinds=(kind,) if kind else (),
+                         limit=_limit(params, "world_limit", 20), **wait),
+        memory.knowledge_counts(character, **wait),
+        memory.leads(character, limit=_limit(params, "lead_limit", 30), **wait))
 
 
 # Levels 0-30 of the classic server's new_levels table. Only used when the
@@ -666,7 +708,8 @@ class DashboardState:
         return alerts
 
     async def mind_links(self, world: list[dict[str, Any]], leads: list[dict[str, Any]],
-                         paths: list[Any]) -> dict[str, Any]:
+                         paths: list[Any],
+                         items: Iterable[tuple[str, str]] = ()) -> dict[str, Any]:
         """/api/knowledge's ``places``, ``regions`` and ``about``
         (knowledge_links.py): empty, never an error, when they cannot be
         worked out (no graph yet). The matching scans every text, so the
@@ -682,16 +725,21 @@ class DashboardState:
             quests = self.quest_journal()
             here = str(getattr(game_map, "path", "") or "")
             paths = sorted({str(p) for p in paths if p})
-            key = json.dumps([id(graph), len(getattr(graph, "nodes", ()) or ()), here, paths,
+            items = sorted(set(items))
+            # What the texts name: scanned again only when a text or a name
+            # changed, not when she walked.
+            texts = json.dumps([id(graph), len(getattr(graph, "nodes", ()) or ()),
                               [(r.get("id"), r.get("last_at"), r.get("map"), r.get("name")) for r in world],
                               [(r.get("id"), r.get("updated_at"), r.get("map"), r.get("subject")) for r in leads],
-                              quests, [t.get("kind") for t in lessons]], default=str)
+                              quests, [t.get("kind") for t in lessons], items], default=str)
+            key = (texts, here, tuple(paths))
             cached = getattr(self, "_mind_links_cache", None)
             if cached is not None and cached[0] == key:
                 return cached[1]
+            about = cached[1]["about"] if cached is not None and cached[0][0] == texts else None
             found = await asyncio.to_thread(
                 knowledge_links.mind_links, graph, world, leads, quests, lessons,
-                here=here, paths=paths)
+                here=here, paths=paths, items=items, about=about)
             self._mind_links_cache = (key, found)
             return found
         except Exception:
@@ -1793,48 +1841,23 @@ class WebControlServer:
             return
         if method == "GET" and path == "/api/knowledge":
             # Her observation ledger, read-only: ?kind=SOURCE_KIND&limit=N
-            # (newest N, up to 1000). Rows passed the ingestion filter, so
-            # they hold no chat and no other player's name.
+            # (newest N, up to 1000), or ?per_source=N: the newest N texts
+            # of every source. Rows passed the ingestion filter, so they
+            # hold no chat and no other player's name.
             params = parse_qs(query)
             character = getattr(self.client, "_memory_character", "")
-            # Facts too (facts.py): ?fact_kind=KIND&fact_limit=N.
             observations, counts, busy = [], {}, False
             facts, fact_counts, hypothesis_counts = [], {}, {}
-            # Her world knowledge (knowledge.py): ?world_kind=KIND&world_limit=N,
-            # and her leads. Screened with her private terms when kept.
             world, world_counts, leads = [], {}, []
             if character:
-                memory = self.client._memory_store()
                 try:
-                    # A locked database must not hold up the event loop.
-                    observations = memory.observations(
-                        character, limit=int((params.get("limit") or ["100"])[0]),
-                        source_kind=(params.get("kind") or [""])[0],
-                        timeout=KNOWLEDGE_READ_TIMEOUT)
-                    counts = memory.observation_counts(
-                        character, timeout=KNOWLEDGE_READ_TIMEOUT)
-                    facts = memory.facts(
-                        character, limit=int((params.get("fact_limit") or ["100"])[0]),
-                        kind=(params.get("fact_kind") or [""])[0],
-                        include_hypotheses=True, timeout=KNOWLEDGE_READ_TIMEOUT)
-                    fact_counts = memory.fact_counts(
-                        character, timeout=KNOWLEDGE_READ_TIMEOUT)
-                    hypothesis_counts = memory.fact_counts(
-                        character, hypotheses=True, timeout=KNOWLEDGE_READ_TIMEOUT)
-                    world_kind = (params.get("world_kind") or [""])[0]
-                    world = memory.knowledge(
-                        character, kinds=(world_kind,) if world_kind else (),
-                        limit=_limit(params, "world_limit", 20),
-                        timeout=KNOWLEDGE_READ_TIMEOUT)
-                    world_counts = memory.knowledge_counts(
-                        character, timeout=KNOWLEDGE_READ_TIMEOUT)
-                    leads = memory.leads(
-                        character, limit=_limit(params, "lead_limit", 30),
-                        timeout=KNOWLEDGE_READ_TIMEOUT)
+                    # Off the event loop (each read opens its own
+                    # connection): the Mind page asks for all of it.
+                    (observations, counts, facts, fact_counts, hypothesis_counts, world,
+                     world_counts, leads) = await asyncio.to_thread(
+                        _knowledge_rows, self.client._memory_store(), character, params)
                 except sqlite3.OperationalError:
-                    observations, counts, busy = [], {}, True
-                    facts, fact_counts, hypothesis_counts = [], {}, {}
-                    world, world_counts, leads = [], {}, []
+                    busy = True
             # Where each row belongs, which is not always where she read it.
             content = getattr(self.client, "authored_content", None)
             world, leads, facts, observations = (
@@ -1848,11 +1871,12 @@ class WebControlServer:
                 places = await self.dashboard.mind_links(world, leads, [
                     *(row.get("map") for row in (*facts, *observations)),
                     *(row["read_on"]["map"] for row in (*world, *leads, *facts, *observations)
-                      if "read_on" in row)])
+                      if "read_on" in row)],
+                    [(str(row["source_key"]), str(row.get("source_name") or ""))
+                     for row in observations if row.get("source_kind") in knowledge.EXAMINED])
             # A short excerpt each: the chat's context is small, and
             # search_knowledge finds the full text by meaning.
-            world = [{**row, "text": str(row.get("text") or "")[:WORLD_EXCERPT]}
-                     for row in world]
+            world = [_excerpt(row) for row in world]
             await self._reply(writer, 200, _json_bytes({
                 "observations": observations, "counts": counts, "busy": busy,
                 "facts": facts, "fact_counts": fact_counts,
@@ -2036,6 +2060,12 @@ class WebControlServer:
             result = (await self._set_task(data) if path == "/api/task"
                       else await self._action(data))
             await self._reply(writer, 200, _json_bytes(result))
+            return
+        if method == "GET" and path == GRAPH_LIBRARY:
+            # Its name has its version, so a browser may keep it.
+            await self._reply(writer, 200, (STATIC / path[1:]).read_bytes(),
+                              "text/javascript; charset=utf-8",
+                              cache="public, max-age=31536000, immutable")
             return
         static = {"/": ("index.html", "text/html; charset=utf-8"),
                   "/app.js": ("app.js", "text/javascript; charset=utf-8"),
