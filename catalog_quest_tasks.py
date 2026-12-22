@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 import weakref
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from . import builds
@@ -920,6 +921,19 @@ QUEST_KILL_IDLE_SECONDS = 10 * 60
 QUEST_KILL_IDLE_GAP_SECONDS = 30.0
 
 
+def patrol_room(graph: WorldGraph, path: str,
+                patrol: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The patrol squares in the one room of the map that holds the most of
+    them (the first such room). Empty when none can be stood on."""
+    node = graph.nodes.get(path)
+    rooms: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for x, y in patrol:
+        if node is not None and node.walkable(x, y):
+            room = min(graph._component(path, (x, y)), default=(x, y))
+            rooms.setdefault(room, []).append((x, y))
+    return max(rooms.values(), key=len, default=[])
+
+
 class QuestKillTask(FarmTask):
     """A quest part's kill, fought as a farm until the quest counts it.
 
@@ -1235,6 +1249,21 @@ class CatalogQuestTask(BotTask):
             task.fielded_caster = True
             task.gear_style_override = builds.BUILDS[self.combat_build].gear_style
 
+    def _farm_walk(self, action: Action, task: FarmTask) -> NavigateThenTask:
+        """The walk to a farm or kill step's map, ending in the room its
+        patrol is in, and the patrol kept to that room.
+
+        Live on 2026-12-22 a walk ended at the first room of the map she
+        came into; the boss's corridor is not joined to it inside the map,
+        and she held there with no way to her patrol square."""
+        assert action.place is not None
+        path = action.place.map_path
+        walk = NavigateThenTask(self.graph, path, task, combat_approach=True)
+        room = patrol_room(self.graph, path, task.patrol)
+        if room:
+            walk.navigation.room, task.patrol = tuple(room), room
+        return walk
+
     def _new_action_task(self, action: Action, part_name: str, *,
                          client: AtrinikClient | None = None) -> BotTask:
         if action.kind == "dialog":
@@ -1283,9 +1312,7 @@ class CatalogQuestTask(BotTask):
             )
             if not action.item:
                 self._field_quest_build(task)
-            return NavigateThenTask(
-                self.graph, action.place.map_path, task,
-                combat_approach=True)
+            return self._farm_walk(action, task)
         if action.kind == "kill":
             task = QuestKillTask(
                 self.policy.name, part_name, zone=action.place.map_path,
@@ -1296,9 +1323,7 @@ class CatalogQuestTask(BotTask):
                 **self._quest_kill_fighting(action, client),
             )
             self._field_quest_build(task)
-            return NavigateThenTask(
-                self.graph, action.place.map_path, task,
-                combat_approach=True)
+            return self._farm_walk(action, task)
         raise ValueError(f"unknown quest action kind {action.kind}")
 
     async def tick(self, client: AtrinikClient) -> None:
@@ -1321,6 +1346,18 @@ class CatalogQuestTask(BotTask):
                 self.fail(f"{self.child.name}: {self.child.error}")
                 return
             if self.child.status != TaskStatus.COMPLETE:
+                farm = getattr(self.child, "task", None)
+                if (isinstance(farm, FarmTask) and farm.patrol_stalled and
+                        (client.state.map.world_x, client.state.map.world_y)
+                        not in farm.patrol and
+                        not FarmCircuitTask._busy_finishing_fight_or_loot(
+                            client, farm) and
+                        not FarmCircuitTask._farm_resting(client, farm)):
+                    # As the farm circuit leaves such a farm, never mid-fight.
+                    await client.clear_actions()
+                    await client.set_combat(False)
+                    self.fail(f"patrol stalled on {farm.zone}: no way to any "
+                              "patrol square")
                 return
             await client.clear_actions()
             await client.set_combat(False)

@@ -25,7 +25,7 @@ from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          recall_alerts, spell_goal_alerts,
                          settle_cure_funding_farm,
                          WorldGraph, analyzer_farm_selection,
-                         farm_home_first, farm_home_walk,
+                         farm_home_first, farm_home_walk, map_hops,
                          farming_unsafe_reason, food_reserve, hungry, note_key_hunt,
                          PLANNING, TempleFoodPlanner)
 from .alerts import HUNGRY_FOOD
@@ -153,6 +153,11 @@ class AutoplayTask(BotTask):
     # The farm circuit runs at least this long between them, so she sells,
     # banks and restocks; the agenda is asked at most this often.
     CIRCUIT_FIRST_SECONDS = 20.0
+    # After a trip that ended far from home she takes the next open quest from
+    # there (_next_from_here), while her last town errands are this fresh, and
+    # waits this long for the choice.
+    ERRANDS_FRESH_SECONDS = 45 * 60.0
+    NEXT_CHOICE_SECONDS = 30.0
     AGENDA_SECONDS = 10.0
     # An owner hint or a lead waits while a map on its way saw a death, or a
     # pack or out-damaged failure, this recently: as long as route events
@@ -199,7 +204,9 @@ class AutoplayTask(BotTask):
         self._trip_cures = TripCures()
         # The farm circuit since the last trip, and since when.
         self._circuit: BotTask | None = None
-        self._circuit_since = 0.0
+        self._circuit_since = float("-inf")
+        # Until when she may choose her next trip where the last one ended.
+        self._next_choice_until = 0.0
         # Whether an unreadable route-event database is already logged.
         self._route_events_warned = False
         self._retry_at = 0.0
@@ -347,14 +354,16 @@ class AutoplayTask(BotTask):
         choosing = "Choosing what to do next"
         return choosing if self.child is None else self.PHASE_WORDS.get(self.phase, choosing)
 
-    async def _start_next(self, client: AtrinikClient) -> bool:
+    async def _start_next(self, client: AtrinikClient, *,
+                          quests_only: bool = False) -> bool:
         """Start her next trip, if one is due, in this order: an owner hint,
         an open quest or exploring (agenda.py), a lead or a curious outing.
-        Without one she farms. The one place that chooses; every caller has
+        Without one she farms; with ``quests_only`` (_next_from_here) only a
+        hint or a quest starts. The one place that chooses; every caller has
         made sure nothing under way is cut short."""
         return (await self._start_owner_hint(client) or
-                await self._start_outing(client) or
-                await self._start_curious(client))
+                await self._start_outing(client, quests_only=quests_only) or
+                (not quests_only and await self._start_curious(client)))
 
     def _trip_hold(self, client: AtrinikClient) -> str:
         """Why no trip of her own may start now, or ""."""
@@ -372,7 +381,40 @@ class AutoplayTask(BotTask):
             return "she waits for a ready recall"
         return ""
 
-    async def _start_outing(self, client: AtrinikClient) -> bool:
+    async def _next_from_here(self, client: AtrinikClient) -> bool:
+        """Before the recall home to farm: whether an owner hint or her next
+        open quest has the tick. Live, she recalled home after a quest step deep in a
+        dungeon and left on the next one 20 seconds later. A quest nearer
+        to her savebed waits for the recall (_nearer_than_home)."""
+        now = time.monotonic()
+        if (now >= self._next_choice_until or
+                now - self._circuit_since > self.ERRANDS_FRESH_SECONDS):
+            return False
+        # After the reconnect that ends a quest step her bags come last.
+        if getattr(client.state, "inventory_replay_complete", True):
+            if await self._start_next(client, quests_only=True):
+                return True
+            # The walk home defends itself, and the search for where she can
+            # go waits for a fight to end.
+            if (self._trips_held or not self.agenda.undecided or
+                    recent_hostile_contact(client)):
+                self._next_choice_until = 0.0
+                return False
+            self._agenda_at = min(self._agenda_at, now + 1.0)
+        await self.safety.enforce(client)
+        return True
+
+    def _nearer_than_home(self, client: AtrinikClient, quest: str) -> bool:
+        """Whether the quest's next place is no farther from here than from
+        her savebed: a quest's walk never recalls first. By map changes
+        alone: the agenda judged the way from her savebed."""
+        goal = agenda.next_map(client, quest)
+        here = map_hops(self.graph, client.state.map.path).get(goal)
+        home = map_hops(self.graph, client.state.savebed_map).get(goal)
+        return here is not None and (home is None or here <= home)
+
+    async def _start_outing(self, client: AtrinikClient, *,
+                            quests_only: bool = False) -> bool:
         """Start the quest step or exploring trip the agenda chooses."""
         now = time.monotonic()
         if now < self._agenda_at:
@@ -395,8 +437,10 @@ class AutoplayTask(BotTask):
             return False
         self._trips_held = ""
         choice = self.agenda.choose(
-            client, farming=isinstance(self.child, FarmCircuitTask))
-        if choice is None:
+            client, farming=isinstance(self.child, FarmCircuitTask),
+            quests_only=quests_only)
+        if choice is None or (quests_only and
+                              not self._nearer_than_home(client, choice.quest)):
             return False
         if choice.kind == agenda.QUEST:
             # Its kills fight with the build she fields, which the circuit
@@ -446,6 +490,11 @@ class AutoplayTask(BotTask):
             f"autoplay-trip-{ended}",
             "; ".join(text for text in (choice.label, why, waits) if text))
         self._circuit = None
+        if ended == agenda.DONE:
+            self._agenda_at = 0.0
+            self._next_choice_until = time.monotonic() + self.NEXT_CHOICE_SECONDS
+        else:
+            self._next_choice_until = 0.0
         await client.clear_actions()
         await client.set_combat(False)
         await client.clear_target()
@@ -1156,6 +1205,8 @@ class AutoplayTask(BotTask):
         home = (farm_home_first(client, self.graph, legs)
                 if time.monotonic() >= self._farm_home_first_retry_at else None)
         if home is not None:
+            if await self._next_from_here(client):
+                return
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
                 recorder("farm-home-first",

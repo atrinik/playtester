@@ -57,6 +57,15 @@ and while no town trip is running; until then she says that her errands come
 first. If no farm spot is usable, it starts
 directly.
 
+After a trip that ended well deep in a dungeon, far from her savebed and from
+the farm spot, she looks for her next open quest before she recalls home to
+farm (owner decision, 2026-12-22); an owner hint still comes first. She takes
+the quest from there when its next place is no farther by map changes than
+from her savebed and she last started farming, with its town errands, within
+`ERRANDS_FRESH_SECONDS` (45 minutes). She waits at most `NEXT_CHOICE_SECONDS`
+(30 s) for the choice, and not in a fight. Otherwise she recalls home as
+before. The rules below hold there too.
+
 No trip starts while she
 
 - is unprepared (`unprepared_for_trips`),
@@ -84,6 +93,13 @@ mat. When she cannot pay, it waits with the price as its reason.
 A trip ends when the quest journal changes, so the survival checks, the shops
 and the chooser get their turn between steps. The journal is the only progress
 kept, so a restart resumes where she was.
+
+A map can hold rooms that are not joined inside it. The walk to a quest's farm
+or kill step therefore ends in the room with most of the step's patrol
+squares, going round through other maps if it must, and she patrols that room
+only. With no way into it the step fails with that reason. So does a step
+whose patrol finds no way to any of its squares for `PATROL_STALL_SECONDS`
+(3 minutes), once no fight, loot or rest is under way.
 
 ## Keys for locked quest doors
 

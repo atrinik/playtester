@@ -207,6 +207,7 @@ class GoHereTests(ThreeControlsFixture):
         """Live, 2026-12-22: sent to a smith's square, she stopped two short
         of him and never arrived."""
         from .model import MapObject
+        from .test_crossings import CrossingLoopTests
 
         ring = [(x, y) for x in range(8, 11) for y in range(5, 8)]
         # The last: others leave one square next to him free, behind them.
@@ -245,6 +246,7 @@ class GoHereTests(ThreeControlsFixture):
                     for _ in range(60):
                         clock[0] += 0.5
                         asyncio.run(walk.tick(client))
+                        CrossingLoopTests.planned(walk.navigation)
                         if walk.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
                             break
                 if len(people) > 20:

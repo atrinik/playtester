@@ -3621,6 +3621,10 @@ class NavigateTask(BotTask):
         self.graph = graph
         self.destination = destination
         self.destination_xy = destination_xy
+        # Without destination_xy: squares of the destination map in the one
+        # room the trip must end in (a map can hold rooms not joined inside
+        # it); it ends as she enters that room. Empty: any room.
+        self.room: tuple[tuple[int, int], ...] = ()
         self.tolerance = tolerance
         self._allow_locked_override = allow_locked
         self.route: list[MapEdge] = []
@@ -4014,9 +4018,20 @@ class NavigateTask(BotTask):
             return inputs.access
         return unlocks.unlock_state(client, self.graph).access
 
+    def _in_room(self, client: AtrinikClient) -> bool:
+        """Whether she stands, on the destination map, in the room the trip
+        must end in. A route emptied on the way (a pack avoided, a wait for
+        a held exit) is no arrival: outside the room she plans again."""
+        if self.destination_xy is not None or not self.room:
+            return True
+        here = client.state.map
+        return not self.graph._component(
+            here.path, (here.world_x, here.world_y),
+            allow_locked=self._allow_locked(client)).isdisjoint(self.room)
+
     def _goal_points(self) -> list[tuple[int, int]]:
         if self.destination_xy is None:
-            return []
+            return list(self.room)
         if self.tolerance and self._approach:
             return self._approach
         return [self.destination_xy]
@@ -6475,7 +6490,8 @@ class NavigateTask(BotTask):
             self.care_holds_fire(client.state.map.path)
             if await self._care_hold(client):
                 return
-        if client.state.map.path == self.destination and not self.route:
+        if (client.state.map.path == self.destination and not self.route and
+                self._in_room(client)):
             if self.destination_xy is None:
                 # The final S_MOVE_PATH may contain compressed steps beyond a
                 # tiled-map boundary. Stop it before handing control to a farm
@@ -15796,8 +15812,9 @@ class FarmCircuitTask(BotTask):
         even through the pull plan's kept-out squares (FarmTask.patrol_stall):
         to the next ready leg on another map; on an analyzer spot with none, to another
         spot (the map quarantined, as for a farm with no XP); otherwise the
-        circuit ends, saying why, rather than hold there for good. A farm
-        task outside a circuit only records the stall and holds."""
+        circuit ends, saying why, rather than hold there for good. A
+        quest's step fails too (CatalogQuestTask.tick); any other farm task
+        outside a circuit only records the stall and holds."""
         path = self.child.navigation.destination
         # The next ready leg on another map: one on this same map would
         # only stall again.

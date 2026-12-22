@@ -123,6 +123,7 @@ class Agenda:
         self.graph = graph
         self.answers = planner.Answers(graph)
         self.why = ""
+        self.undecided = False
         self.postponed: dict[str, str] = {}
         # Quest places in a part of their map she cannot get to.
         self.shut: frozenset[tuple] = frozenset()
@@ -207,12 +208,13 @@ class Agenda:
 
     # Choosing.
 
-    def choose(self, client: Any, *, farming: bool = True,
+    def choose(self, client: Any, *, farming: bool = True, quests_only: bool = False,
                now: float | None = None) -> Choice | None:
         """Her next trip, or None. A key is fetched only while ``farming``:
-        its fight uses the farm circuit's build and margins."""
+        its fight uses the farm circuit's build and margins. ``undecided``
+        says that None only means not yet."""
         now = time.time() if now is None else now
-        self.why = ""
+        self.why, self.undecided = "", True
         if not getattr(client.state, "quests_loaded", False):
             self.why = "waiting for her quest list"
             return None
@@ -238,8 +240,9 @@ class Agenda:
             return None
         self.shut = shut or frozenset()
         one_way = frozenset(reach) - round_trip
+        self.undecided = False
         quest = self._quest(client, reach, one_way, now)
-        if quest is not None:
+        if quest is not None or quests_only:
             return quest
         if farming:
             decided, key = self._key(client, reach, one_way, home, access, now)
@@ -437,6 +440,17 @@ def quest_places(client: Any, name: str) -> list[tuple[str, int, int]]:
 def quest_maps(client: Any, name: str) -> list[str]:
     """The maps the quest's next step goes to."""
     return list(dict.fromkeys(path for path, _, _ in quest_places(client, name)))
+
+
+def next_map(client: Any, name: str) -> str:
+    """The map the quest's next step goes to first: once her part's counter
+    is full, where she hands it in."""
+    part = active_part(client, POLICIES[name])
+    live = next((row for row in getattr(client.state.quests.get(name), "parts", ())
+                 if row.name == part), None)
+    full = (live is not None and live.current is not None and
+            live.required is not None and live.current >= live.required)
+    return quest_maps(client, name)[-1 if full else 0]
 
 
 # Every quest's places, asked about at once (Agenda.choose).
