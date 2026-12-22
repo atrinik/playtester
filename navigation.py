@@ -2809,6 +2809,26 @@ class WorldGraph:
             raise ValueError(f"no route from {source} to {destination}")
         return best
 
+    def nearest_map(self, source: str, destinations: Iterable[str]) -> str | None:
+        """The one of ``destinations`` the fewest map transitions from
+        ``source``, gates ignored and never through an apartment (as
+        ``route`` without ``access``); None when no way leads to any."""
+        paths, state_ids, offsets, targets, route_edges = self._route_base()
+        goals = {state_ids[path] for path in destinations if path in state_ids}
+        start = state_ids.get(source)
+        if start is None or not goals:
+            return None
+        if start in goals:
+            return source
+        result = graph_search(
+            offsets, targets, start, goals, metadata=range(len(route_edges)),
+            excluded_edges=(index for index, target in enumerate(targets)
+                            if target not in goals and
+                            "/apartments/apartment_" in paths[target]))
+        if result.status != "found":
+            return None
+        return route_edges[result.transitions[-1]].destination
+
 
 # Essential trips (ROUTING 4.5): never declined into stranding. Food counts
 # only while she is hungry or starving (NavigateTask.is_essential); a

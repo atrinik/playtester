@@ -34,14 +34,17 @@ knowledge status) says how often she looked, found nothing new near, went
 and finished.
 
 **Errands** (``lead_errand``). A lead (leads.py) of kind place, quest or
-NPC need whose subject names a map of her world graph, or an NPC with an
-interface, may become one walk there, at most one every
+NPC need whose subject names a map of her world graph, a place (``Places``:
+a town is many maps with one name) or an NPC with an interface, may become
+one walk there, at most one every
 ``ERRAND_SECONDS``, under the owner hints' rules (autoplay: prepared for
 trips, not funding a cure, a ready recall, the map not owner-blocked, its
 residents not out of her league, no recent death or pack failure on the
-way) and only to a map whose difficulty is at most her level. A lead is
+way) and only to a map whose difficulty is at most her level: of a place,
+the nearest such map; being anywhere in it is a visit. A lead is
 tried once (its status: errand, then visited or failed; unresolved when it
-names nothing she can walk to). Her curiosity looks around when she
+names nothing she can walk to, looked at once more each time the bot
+starts). Her curiosity looks around when she
 arrives. Her rules overrule both: any unsafe state ends the walk as it
 ends any other.
 """
@@ -84,6 +87,11 @@ ERRAND_RECHECK_SECONDS = 6 * 3600.0
 # retried, the last is not).
 ATTACKS_PER_TARGET = 2
 ERRAND_LOOK_ROUTES = 5
+# Unresolved leads the first look of a process reads again: a newer version
+# or content may know the place.
+ERRAND_REVIEW_LEADS = 500
+# What map names put before a place's own name ("The City of Greyton").
+_PLACE_PREFIX = re.compile(r"^(?:the )?(?:(?:city|town|village) of )?")
 _PLAIN_TAGS = frozenset({"message", "response"})
 
 
@@ -153,6 +161,10 @@ class Curiosity:
         self.last_errand = float("-inf")
         self.next_errand_look = float("-inf")
         self.errand_lead: int | None = None
+        # The map names of the graph last looked at, and whether this
+        # process has read the unresolved leads again.
+        self.places: Places | None = None
+        self.reviewed = False
         # Leads whose way a look checked, and when: skipped for
         # ERRAND_RECHECK_SECONDS so later leads get their turn.
         self.checked: dict[int, float] = {}
@@ -576,24 +588,78 @@ async def outing(client: Any, graph: Any, safety: Any = None) -> CuriosityTask |
 
 # Errands from leads.
 
-def resolve_lead(graph: Any, lead: dict[str, Any]) -> tuple[str, tuple[int, int] | None] | None:
+class Places:
+    """The maps of each place by name, indexed once a graph."""
+
+    def __init__(self, graph: Any):
+        self.graph, self.size = graph, len(graph.nodes)
+        self.named: dict[str, list[str]] = {}
+        # Names without their prefix, to the full names that have it.
+        self.short: dict[str, set[str]] = {}
+        for path, node in graph.nodes.items():
+            name = " ".join(str(node.name or "").split()).casefold()
+            if name:
+                self.named.setdefault(name, []).append(path)
+                self.short.setdefault(_PLACE_PREFIX.sub("", name), set()).add(name)
+        self._one: dict[str, bool] = {}
+
+    def maps(self, subject: str) -> tuple[str, ...]:
+        """The maps of the place ``subject`` names, or (): one map of that
+        name, or for a proper name (written with a capital: "Brynknot", not
+        "sewers") also several that hang together, and a name that differs
+        only in its prefix. Maps apart are different places with one name."""
+        name = " ".join(subject.split())
+        folded = name.casefold()
+        maps = self.named.get(folded)
+        if maps is not None and len(maps) == 1:
+            return tuple(maps)
+        if name == folded:
+            return ()
+        if maps is None:
+            full = self.short.get(_PLACE_PREFIX.sub("", folded), set())
+            if len(full) != 1:
+                return ()
+            folded = next(iter(full))
+            maps = self.named[folded]
+        if folded not in self._one:
+            self._one[folded] = self._connected(maps)
+        return tuple(sorted(maps)) if self._one[folded] else ()
+
+    def _connected(self, maps: list[str]) -> bool:
+        """Whether the ways between these maps alone join them all, taken in
+        either direction."""
+        beside: dict[str, set[str]] = {path: set() for path in maps}
+        for path in maps:
+            for edge in self.graph.nodes[path].edges:
+                if edge.destination in beside:
+                    beside[path].add(edge.destination)
+                    beside[edge.destination].add(path)
+        seen, todo = {maps[0]}, [maps[0]]
+        while todo:
+            fresh = beside[todo.pop()] - seen
+            seen |= fresh
+            todo.extend(fresh)
+        return len(seen) == len(beside)
+
+
+def resolve_lead(graph: Any, lead: dict[str, Any], places: Places | None = None
+                 ) -> tuple[tuple[str, ...], tuple[int, int] | None] | None:
     """Where a lead's subject is: an NPC with an interface (its map and
-    square), else a map whose name it is; None when ambiguous or unknown."""
-    subject = " ".join(str(lead.get("subject") or "").split()).casefold()
+    square), else the maps of the place it names; None when ambiguous or
+    unknown."""
+    written = str(lead.get("subject") or "")
+    subject = " ".join(written.split()).casefold()
     if not subject:
         return None
     npcs = {(source, x, y) for source, x, y, name, _ in getattr(graph, "dialogue_npcs", ())
             if name.casefold() == subject}
     if len(npcs) == 1:
         source, x, y = next(iter(npcs))
-        return source, (x, y)
+        return (source,), (x, y)
     if npcs:
         return None
-    maps = sorted(path for path, node in graph.nodes.items()
-                  if node.name and node.name.casefold() == subject)
-    if len(maps) == 1:
-        return maps[0], None
-    return None
+    maps = (places or Places(graph)).maps(written)
+    return (maps, None) if maps else None
 
 
 def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | None] | None:
@@ -616,32 +682,46 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
     try:
         leads = memory.leads(character, status="open", limit=ERRAND_LOOK_LEADS,
                              timeout=0.25)
+        again = [] if cur.reviewed else memory.leads(
+            character, status="unresolved", limit=ERRAND_REVIEW_LEADS, timeout=0.25)
     except Exception:
         return None
+    if cur.places is None or cur.places.graph is not graph or \
+            cur.places.size != len(graph.nodes):
+        cur.places = Places(graph)
     level = int(client.state.stats.get("level", 0) or 0)
     updates: list[tuple[int, str, str]] = []
+    for lead in again:
+        if lead.get("kind") in ERRAND_KINDS and \
+                resolve_lead(graph, lead, cur.places) is not None:
+            updates.append((lead["id"], "open", ""))
+            leads.append(lead)
+    cur.reviewed = True
+    here = client.state.map.path
     chosen = None
     routes = 0
     for lead in leads:
         if lead.get("kind") not in ERRAND_KINDS:
             continue
-        found = resolve_lead(graph, lead)
+        found = resolve_lead(graph, lead, cur.places)
         if found is None:
             updates.append((lead["id"], "unresolved", "names no map or NPC she knows"))
             continue
-        path, xy = found
-        node = graph.nodes.get(path)
-        if node is None or (node.difficulty and node.difficulty > level):
+        maps, xy = found
+        if here in maps:
+            updates.append((lead["id"], "visited", f"already on {here}"))
             continue
-        if path == client.state.map.path:
-            updates.append((lead["id"], "visited", f"already on {path}"))
+        maps = [path for path in maps if (node := graph.nodes.get(path)) is not None
+                and not (node.difficulty and node.difficulty > level)]
+        if not maps:
             continue
         if routes >= ERRAND_LOOK_ROUTES or \
                 now - cur.checked.get(int(lead["id"]), float("-inf")) < ERRAND_RECHECK_SECONDS:
             continue
         routes += 1
         cur.checked[int(lead["id"])] = now
-        if usable(path):
+        path = maps[0] if len(maps) == 1 else graph.nearest_map(here, maps)
+        if path is not None and usable(path):
             chosen = (lead, path, xy)
             break
     if updates:

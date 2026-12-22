@@ -12,7 +12,11 @@ the owner configures (``POST {base}/v1/chat/completions``):
   the current deterministic parser set (``facts.VERSION``) with no
   deterministic fact citing them. Each is answered at most once per model
   and prompt version (``observations.interpreted_by``). The text is cut to
-  ``INPUT_CHARACTERS``.
+  ``INPUT_CHARACTERS``. NPC talk is no observation (observations.py), so it
+  comes from her world knowledge (knowledge.py: the dialog pages the server
+  sent her, screened with her private terms), marked in
+  ``knowledge.interpreted_by``. It is only ever backlog: read after the
+  readings and at the backlog's pace.
 - **Off the event loop.** One daemon thread sends one request at a time
   (``REQUEST_TIMEOUT`` each) from a bounded queue of reading ids
   (``QUEUE_LIMIT``, the oldest dropped). ``offer`` is the only call the
@@ -437,17 +441,19 @@ class LocalInterpreter:
         self.backlog_pace = backlog_pace
         # Queued entries that came from _fill, and when the next of them
         # may go (BACKLOG_PACE_SECONDS).
-        self._backlog: set[tuple[str, int]] = set()
+        # An entry is (character, row id, talk): an observation's id, or with
+        # ``talk`` a knowledge row's.
+        self._backlog: set[tuple[str, int, bool]] = set()
         self.paced_until: float | None = None
         self.queue_limit = max(1, int(queue_limit))
-        self._queue: collections.deque[tuple[str, int]] = collections.deque()
+        self._queue: collections.deque[tuple[str, int, bool]] = collections.deque()
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        # Refusals (HTTP 4xx) by (character, reading), and whether any
+        # Refusals (HTTP 4xx) by queue entry, and whether any
         # reading has been answered through this endpoint since start.
-        self._refusals: dict[tuple[str, int], int] = {}
+        self._refusals: dict[tuple[str, int, bool], int] = {}
         self._endpoint_ok = False
         self._failures = 0
         self._backlog_at = 0.0
@@ -481,8 +487,9 @@ class LocalInterpreter:
         full. It goes before any backlog reading, unpaced."""
         self._offer(character, observation_id, backlog=False)
 
-    def _offer(self, character: str, observation_id: int, *, backlog: bool) -> None:
-        entry = (str(character), int(observation_id))
+    def _offer(self, character: str, row_id: int, *, backlog: bool,
+               talk: bool = False) -> None:
+        entry = (str(character), int(row_id), talk)
         with self._lock:
             if entry in self._queue:
                 if not backlog:
@@ -548,7 +555,7 @@ class LocalInterpreter:
                 self._wake.wait(waited)
                 self._wake.clear()
 
-    def _pop(self, now: float) -> tuple[tuple[str, int] | None, bool]:
+    def _pop(self, now: float) -> tuple[tuple[str, int, bool] | None, bool]:
         """The next reading and whether it is a backlog one: live readings
         first; a backlog one only once its pace allows (else ``(None,
         True)``)."""
@@ -583,20 +590,21 @@ class LocalInterpreter:
                 return self.paced_until - now
             if entry is None:
                 return self.backlog_seconds
-        character, observation_id = entry
-        observation = self.store().interpretation_input(
-            character, observation_id, self.tag, SOURCES)
+        character, row_id, talk = entry
+        store = self.store()
+        observation = (store.talk_input(character, row_id, self.tag) if talk else
+                       store.interpretation_input(character, row_id, self.tag, SOURCES))
         if observation is None:
             return 0.0
         try:
-            found, discarded, parsed, reasons = self._interpret(character, observation)
+            found, discarded, parsed, reasons = self._interpret(entry, observation)
         except RetryableError as error:
             self._error(str(error))
             return 0.0
         stored = self.store().record_interpretation(
-            character, observation_id, self.tag,
-            [fact.row(at=self.clock()) for fact in found])
-        self._refusals.pop((character, observation_id), None)
+            character, row_id, self.tag,
+            [fact.row(at=self.clock()) for fact in found], talk=talk)
+        self._refusals.pop(entry, None)
         if parsed:
             # Only a real answer shows the endpoint works.
             self._endpoint_ok = True
@@ -653,23 +661,29 @@ class LocalInterpreter:
         character = self.character()
         if not character:
             return
-        for observation_id in reversed(self.store().interpretation_candidates(
-                character, self.tag, SOURCES, limit=self.queue_limit)):
-            self._offer(character, observation_id, backlog=True)
+        store = self.store()
+        readings = store.interpretation_candidates(
+            character, self.tag, SOURCES, limit=self.queue_limit)
+        for row_id in reversed(readings):
+            self._offer(character, row_id, backlog=True)
+        # NPC talk takes the room the readings leave.
+        for row_id in store.talk_candidates(
+                character, self.tag, limit=self.queue_limit - len(readings)):
+            self._offer(character, row_id, backlog=True, talk=True)
 
-    def _interpret(self, character: str, observation: dict[str, Any]
+    def _interpret(self, entry: tuple[str, int, bool], observation: dict[str, Any]
                    ) -> tuple[list[fact_parsers.Fact], int, bool, "collections.Counter[str]"]:
         """The facts of one answer, how many were discarded, and whether the
         endpoint gave a real chat completion. RetryableError for anything
         that says more about the endpoint than about this reading."""
-        related = self._related(observation)
+        related = self._related(observation, talk=entry[2])
         self.sent += 1
         try:
             answer = local_model.send(self.transport, self.url, self.__key,
                                       build_request(self.model, observation, related),
                                       self.timeout, label="interpreter")
         except Refused as refusal:
-            return self._refused(character, observation, str(refusal))
+            return self._refused(entry, str(refusal))
         except local_model.NoAnswer:
             # The endpoint answered, with reasoning only: the reading is
             # answered with nothing, no back-off and no error.
@@ -679,28 +693,34 @@ class LocalInterpreter:
         found, discarded = validate(answer, observation, self.names(), self.tag, reasons)
         return found, discarded, True, reasons
 
-    def _related(self, observation: dict[str, Any]) -> list[dict[str, Any]]:
+    def _related(self, observation: dict[str, Any], *, talk: bool = False
+                 ) -> list[dict[str, Any]]:
         """Other texts she read that relate to this one (embeddings on), or
-        []; never this reading's own pieces."""
+        []; never this reading's own pieces, nor for NPC talk that NPC's
+        (indexed by another id, so told by the name)."""
         if self.related is None:
             return []
         own = int(observation.get("id") or 0)
         try:
             found = self.related(str(observation.get("text") or "")[:RELATED_QUERY_CHARS],
                                  limit=RELATED_TEXTS + 2,
-                                 exclude={("lore", f"{own}:{index}") for index in range(8)})
+                                 exclude=() if talk else
+                                 {("lore", f"{own}:{index}") for index in range(8)})
         except Exception:   # context only: never fails a reading
             return []
+        if talk:
+            name = _folded(str(observation.get("source_name") or ""))
+            found = [item for item in found or [] if item.get("source") != "npc" or
+                     _folded(str(item.get("name") or "")) != name]
         return list(found or [])[:RELATED_TEXTS]
 
-    def _refused(self, character: str, observation: dict[str, Any], reason: str
+    def _refused(self, key: tuple[str, int, bool], reason: str
                  ) -> tuple[list[fact_parsers.Fact], int, bool, "collections.Counter[str]"]:
         """One refusal of this reading (another 4xx, or an answer cut at the
         token limit): a back-off, or after REFUSALS_PER_READING of them, once
         the endpoint is known good, the reading skipped as answered. Before
         any answer, a refusal likely means the endpoint refuses a request
         field (think, response_format): never a reason to skip readings."""
-        key = (character, int(observation["id"]))
         refusals = self._refusals.get(key, 0) + 1
         if not self._endpoint_ok or refusals < REFUSALS_PER_READING:
             # Bounded: at most a few queues' worth.

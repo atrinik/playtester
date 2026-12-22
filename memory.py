@@ -302,6 +302,9 @@ class BotMemory:
             # version>", interpreter.py) that last answered for a reading:
             # each is sent at most once per model and prompt version.
             _add_column(db, "observations", "interpreted_by TEXT")
+            # A hypothesis read from NPC talk cites the knowledge row it came
+            # from (observations hold no dialogue).
+            _add_column(db, "facts", "knowledge_id INTEGER")
             # One row a fight (terrain.py): where she stood, how many hit
             # her at once and how it ended. Counts only: no attacker's or
             # other player's name.
@@ -728,6 +731,9 @@ class BotMemory:
             db.execute(
                 """CREATE INDEX IF NOT EXISTS knowledge_by_kind
                    ON knowledge (server, account, character, kind, last_at)""")
+            # As observations.interpreted_by, for NPC talk (interpreter.py);
+            # read_by is the lead reader's.
+            _add_column(db, "knowledge", "interpreted_by TEXT")
             # Leads a model drew from that knowledge (knowledge.py): a place,
             # a quest, an item hint or an NPC's need, with the row it came
             # from. Suggestions only until an errand takes one up.
@@ -1304,8 +1310,8 @@ class BotMemory:
             """INSERT INTO facts
                    (server, account, character, kind, subject, value, confidence,
                     status, observation_id, parser, detail, inputs, created_at,
-                    updated_at, expires_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    updated_at, expires_at, knowledge_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(server, account, character, kind, subject, value)
                DO UPDATE SET
                    -- Hypotheses (parser llm/...): a deterministic fact keeps
@@ -1325,7 +1331,15 @@ class BotMemory:
                        WHEN substr(parser, 1, 4) = 'llm/'
                             AND substr(excluded.parser, 1, 4) != 'llm/'
                             THEN coalesce(excluded.observation_id, observation_id)
+                       WHEN knowledge_id IS NOT NULL THEN observation_id
                        ELSE coalesce(observation_id, excluded.observation_id) END,
+                   -- One source a fact: a reading, or an NPC's talk.
+                   knowledge_id = CASE
+                       WHEN substr(parser, 1, 4) = 'llm/'
+                            AND substr(excluded.parser, 1, 4) != 'llm/'
+                            AND excluded.observation_id IS NOT NULL THEN NULL
+                       WHEN observation_id IS NOT NULL THEN knowledge_id
+                       ELSE coalesce(knowledge_id, excluded.knowledge_id) END,
                    parser = CASE
                        WHEN substr(parser, 1, 4) != 'llm/'
                             AND substr(excluded.parser, 1, 4) = 'llm/' THEN parser
@@ -1348,7 +1362,7 @@ class BotMemory:
             (*key, confidence, status,
              row.get("observation_id"), str(row["parser"]),
              str(row.get("detail") or ""), str(row.get("inputs") or ""), at, at,
-             row.get("expires_at")))
+             row.get("expires_at"), row.get("knowledge_id")))
         (row_id,) = db.execute(
             """SELECT id FROM facts WHERE server = ? AND account = ? AND character = ?
                  AND kind = ? AND subject = ? AND value = ?""", key).fetchone()
@@ -1382,12 +1396,16 @@ class BotMemory:
               status: str = "", include_hypotheses: bool = False,
               timeout: float = 10.0) -> list[dict[str, Any]]:
         """Her most recently updated facts, newest first, each with the map,
-        source name, kind and key of the observation it came from. The interpreter's
+        source name, kind and key of the observation (or, for a hypothesis,
+        the NPC talk) it came from. The interpreter's
         hypotheses (facts.HYPOTHESIS_PREFIX) are left out unless
         ``include_hypotheses``: only the dashboard asks for them."""
         query = f"""SELECT {", ".join("f." + column for column in FACT_COLUMNS)},
-                           o.map, o.source_name, o.source_kind, o.source_key
+                           coalesce(o.map, k.map), coalesce(o.source_name, k.name),
+                           coalesce(o.source_kind, k.kind),
+                           coalesce(o.source_key, k.source_key)
                     FROM facts f LEFT JOIN observations o ON o.id = f.observation_id
+                                 LEFT JOIN knowledge k ON k.id = f.knowledge_id
                     WHERE f.server = ? AND f.account = ? AND f.character = ?"""
         params: list[Any] = [self.server, self.account, character.casefold()]
         if not include_hypotheses:
@@ -1416,8 +1434,9 @@ class BotMemory:
         a route, files feedback, fights or judges a hint's clarity reads
         them."""
         query = f"""SELECT {", ".join("f." + column for column in FACT_COLUMNS)},
-                           o.map, o.source_name
+                           coalesce(o.map, k.map), coalesce(o.source_name, k.name)
                     FROM facts f LEFT JOIN observations o ON o.id = f.observation_id
+                                 LEFT JOIN knowledge k ON k.id = f.knowledge_id
                     WHERE f.server = ? AND f.account = ? AND f.character = ?
                       AND substr(f.parser, 1, 4) = 'llm/'"""
         params: list[Any] = [self.server, self.account, character.casefold()]
@@ -1484,24 +1503,57 @@ class BotMemory:
                                    WHERE f.observation_id = {alias}.id
                                      AND substr(f.parser, 1, 4) != 'llm/')"""
 
+    def talk_candidates(self, character: str, tag: str, *, limit: int = 50,
+                        timeout: float = 10.0) -> list[int]:
+        """Ids of the NPC talk she keeps as knowledge (knowledge.py) that the
+        interpreter ``tag`` has not answered, newest first."""
+        if limit < 1:
+            return []
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                """SELECT id FROM knowledge
+                   WHERE server = ? AND account = ? AND character = ? AND kind = 'npc'
+                     AND coalesce(interpreted_by, '') != ?
+                   ORDER BY last_at DESC, id DESC LIMIT ?""",
+                (self.server, self.account, character.casefold(), tag,
+                 min(int(limit), 1000))).fetchall()
+        return [int(row[0]) for row in rows]
+
+    def talk_input(self, character: str, knowledge_id: int, tag: str, *,
+                   timeout: float = 10.0) -> dict[str, Any] | None:
+        """That talk as ``interpretation_input`` gives a reading, if the
+        interpreter ``tag`` may read it now, else None."""
+        with self._connect(timeout) as db:
+            row = db.execute(
+                """SELECT id, kind, source_key, name, text FROM knowledge
+                   WHERE server = ? AND account = ? AND character = ? AND id = ?
+                     AND kind = 'npc' AND coalesce(interpreted_by, '') != ?""",
+                (self.server, self.account, character.casefold(), int(knowledge_id),
+                 tag)).fetchone()
+        return None if row is None else dict(zip(
+            ("id", "source_kind", "source_key", "source_name", "text"), row))
+
     def record_interpretation(self, character: str, observation_id: int, tag: str,
-                              facts: list[dict[str, Any]] = (), *,
+                              facts: list[dict[str, Any]] = (), *, talk: bool = False,
                               timeout: float = 10.0) -> list[tuple[int, bool]]:
         """Mark a reading answered by the interpreter ``tag`` and store the
         hypotheses (``Fact.row()``, parser ``tag``) it gave, citing it, in
-        one transaction. Rows whose parser is not ``tag`` are refused."""
+        one transaction. With ``talk`` the id is a knowledge row's
+        (``talk_candidates``). Rows whose parser is not ``tag`` are refused."""
+        table, source = (("knowledge", "knowledge_id") if talk
+                         else ("observations", "observation_id"))
         folded = character.casefold()
         if any(str(fact.get("parser")) != tag for fact in facts) or \
                 not tag.startswith(HYPOTHESIS_PREFIX):
             raise ValueError("interpretations store only their own hypotheses")
         with self._connect(timeout) as db:
             updated = db.execute(
-                """UPDATE observations SET interpreted_by = ?
+                f"""UPDATE {table} SET interpreted_by = ?
                    WHERE server = ? AND account = ? AND character = ? AND id = ?""",
                 (tag, self.server, self.account, folded, int(observation_id))).rowcount
             if not updated:
                 return []
-            return [self._upsert_fact(db, folded, {**fact, "observation_id": int(observation_id)})
+            return [self._upsert_fact(db, folded, {**fact, source: int(observation_id)})
                     for fact in facts]
 
     def fact_counts(self, character: str, *, hypotheses: bool = False,

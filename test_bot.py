@@ -23728,6 +23728,29 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(summary["locks_known"], 2)
         self.assertFalse(summary["override"])
 
+    def test_the_nearest_map_of_a_town_is_where_a_walk_there_enters_it(self):
+        from .curiosity import Places
+        graph = built_graph()
+        towns = Places(graph)
+        for town in ("Brynknot", "Asteria", "Incuna"):
+            self.assertGreater(len(towns.maps(town)), 10, town)
+        self.assertEqual(towns.maps("Greyton"), towns.maps("The City of Greyton"))
+        self.assertGreater(len(towns.maps("Greyton")), 10)
+        # Thousands of maps, not all joined: no one place.
+        self.assertEqual(towns.maps("World"), ())
+        maps = towns.maps("Brynknot")
+        source = towns.maps("Asteria")[0]
+        found = graph.nearest_map(source, maps)
+        self.assertIn(found, maps)
+        way = graph.route(source, found)
+        # It enters the town at that map, and no other is nearer.
+        self.assertFalse({edge.source for edge in way} & set(maps))
+        for other in maps[:5]:
+            self.assertLessEqual(len(way), len(graph.route(source, other)))
+        self.assertEqual(graph.nearest_map(found, maps), found)
+        self.assertIsNone(graph.nearest_map(source, ("/nowhere",)))
+        self.assertIsNone(graph.nearest_map("/nowhere", maps))
+
     def test_route_keeps_closed_gates_shut_under_an_access_set(self):
         graph = WorldGraph()
         for path, width in (("/start", 2), ("/yard", 5), ("/ship", 2),
@@ -63789,6 +63812,89 @@ class InterpreterTests(unittest.TestCase):
             "Sera", interpreter.tag, ("book",)), [])
         self.assertTrue(reading)
 
+    def talk(self, text, name="Old Tom", at=None):
+        """Store one NPC dialog page as knowledge.capture_dialogue does."""
+        from .knowledge import CAPS, Entry
+        return self.store.record_knowledge("Sera", Entry(
+            "npc", f"npc:/town:{name.casefold()}", name, "live", text, "/town", 3, 4,
+            self.now if at is None else at).row(), caps=CAPS)[0]
+
+    def test_npc_talk_is_read_after_the_readings_and_once(self):
+        old = self.talk("Argoth guards the brass key, they say.", at=10.0)
+        new = self.talk("Mind the kobold in the cellar.", at=20.0)
+        self.store.record_knowledge("Sera", {
+            "kind": "sign", "source_key": "sign:1", "text_hash": "s", "at": 30.0,
+            "text": "A sign about the brass key."}, caps={})
+        reading = self.reading()
+        interpreter = self.interpreter(backlog_pace=0.0)
+        interpreter.related = lambda text, **kwargs: [
+            {"source": "npc", "name": "Old Tom", "text": "his own page"},
+            {"source": "npc", "name": "Someone Else", "text": "a page of another"}]
+        self.replies += [
+            (200, interpreter_answer([])), (200, interpreter_answer([])),
+            (200, interpreter_answer([{"kind": "key-name", "name": "brass key",
+                                       "attack": "", "quote": "", "confidence": 0.4}]))]
+        for _ in range(4):
+            interpreter.step()
+        prompts = [body["messages"][1]["content"] for _, _, body, _ in self.calls]
+        self.assertEqual([prompt.split("\n")[0] for prompt in prompts],
+                         ["Source: book (old tale)", "Source: npc (Old Tom)",
+                          "Source: npc (Old Tom)"])
+        self.assertIn("cellar", prompts[1])
+        self.assertIn("a page of another", prompts[1])
+        self.assertNotIn("his own page", prompts[1])
+        # The hypothesis names its NPC, on the dashboard's list too.
+        fact, = self.store.hypotheses("Sera")
+        self.assertEqual((fact["subject"], fact["value"], fact["map"], fact["source_name"],
+                          fact["observation_id"]),
+                         ("npc:/town:old tom", "brass key", "/town", "Old Tom", None))
+        fact, = self.store.facts("Sera", include_hypotheses=True)
+        self.assertEqual((fact["source_kind"], fact["source_key"]),
+                         ("npc", "npc:/town:old tom"))
+        self.assertEqual(self.store.facts("Sera"), [])
+        # Answered: never sent again by this model and prompt version.
+        self.assertEqual(self.store.talk_candidates("Sera", interpreter.tag), [])
+        self.assertIsNone(self.store.talk_input("Sera", old, interpreter.tag))
+        self.assertEqual(self.store.talk_candidates("Sera", "llm/other/p2"), [new, old])
+        # The lead reader's own mark is untouched.
+        self.assertEqual({row["read_by"] for row in self.store.knowledge("Sera")}, {""})
+        self.assertTrue(reading)
+
+    def test_talk_takes_only_the_room_the_readings_leave(self):
+        for index in range(3):
+            self.reading(f"Tale {index} of the brass key and the kobold king.")
+            self.talk(f"Page {index} about the weather today.", at=float(index))
+        interpreter = self.interpreter(queue_limit=4)
+        interpreter._fill()
+        self.assertEqual([talk for _, _, talk in interpreter._queue],
+                         [False, False, False, True])
+        self.assertEqual(interpreter.dropped, 0)
+
+    def test_a_reading_and_a_talk_with_one_id_stay_apart(self):
+        reading, page = self.reading(), self.talk("The troll sleeps by day.")
+        self.assertEqual(reading, page)
+        tag = self.interpreter().tag
+        self.store.record_interpretation("Sera", page, tag, talk=True)
+        self.assertEqual(self.store.talk_candidates("Sera", tag), [])
+        self.assertEqual(self.store.interpretation_candidates("Sera", tag, ("book",)),
+                         [reading])
+
+    def test_a_fact_keeps_one_source(self):
+        from .facts import Fact
+        tag = "llm/medium/p2"
+        reading, page = self.reading(), self.talk("The brass key, the brass key!")
+        guess = Fact("key-name", "s", "brass key", 0.4, tag).row(at=self.now)
+        self.store.record_interpretation("Sera", page, tag, [guess], talk=True)
+        # Another text that says the same: the first source stays.
+        self.store.record_interpretation("Sera", reading, tag, [guess])
+        fact, = self.store.hypotheses("Sera")
+        self.assertEqual((fact["observation_id"], fact["source_name"]), (None, "Old Tom"))
+        # A parser that states it brings its own source.
+        stated = Fact("key-name", "s", "brass key", 0.8, "key-name/1").row(at=self.now)
+        self.store.record_fact("Sera", {**stated, "observation_id": reading})
+        fact, = self.store.facts("Sera")
+        self.assertEqual((fact["observation_id"], fact["source_name"]), (reading, "old tale"))
+
     def test_the_key_never_reaches_logs_the_snapshot_or_errors(self):
         from . import interpreter as interp
         path = Path(self.directory.name) / "key"
@@ -64092,13 +64198,13 @@ class InterpreterTests(unittest.TestCase):
         self.assertFalse(interpreter._endpoint_ok)
         # Refusals count per character and reading.
         self.assertEqual(interpreter._refusals, {})
-        interpreter._refusals[("Mallory", other)] = 2
+        interpreter._refusals[("Mallory", other, False)] = 2
         self.replies.append((400, b""))
         third = self.reading("The kobold sleeps below the lake.")
         self.now = interpreter.backoff_until or self.now
         interpreter.offer("Sera", third)
         interpreter.step()
-        self.assertEqual(interpreter._refusals[("Sera", third)], 1)
+        self.assertEqual(interpreter._refusals[("Sera", third, False)], 1)
         # Not known good again yet: an answer always cut only backs off.
         cut = self.reading("The troll sleeps below the lake.")
         self.now = interpreter.backoff_until or self.now

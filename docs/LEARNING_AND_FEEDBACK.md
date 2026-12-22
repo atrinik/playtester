@@ -692,13 +692,22 @@ monologues, quest descriptions. It is **optional and off by default**:
   so the key never reaches another host. A bad URL or key file leaves the interpreter off
   with one error line, and play goes on.
 - **Input.** Her stored readings that are `authored = 1`, of the reading
-  kinds (`book`, `scroll`, `npc`, `journal`: books, NPC talk and quest
-  descriptions; today only books and scrolls are stored, since dialogue
-  and journal readings wait for F13), read by the current parser set
+  kinds (`book`, `scroll`, `npc`, `journal`; today only books and scrolls
+  are stored as observations, since dialogue and journal readings wait for
+  F13), read by the current parser set
   (`facts.VERSION`) and cited by no deterministic fact. Each is answered at
   most once per model and prompt version (`observations.interpreted_by`
   holds the tag). The text is cut to 12,000 characters for the 16k-token
   model; stored readings are at most 4,000 anyway.
+- **NPC talk** (owner request, 2026-12-22) comes from her world knowledge
+  (4.17: the dialog pages the server sent, screened with her private
+  terms; the lead reader sends the same rows to the same endpoint), not
+  from observations, so no deterministic parser, hint verdict or feedback
+  producer sees it. Each row is answered at most once per model and prompt
+  version (`knowledge.interpreted_by`). It is backlog only: the thread
+  queues it from her memory in the room the readings leave, at the
+  backlog's pace, never from the game. Its hypotheses cite the row
+  (`facts.knowledge_id`).
 - **Off the event loop.** `_observe` only offers the stored row's id: a
   lock and a deque append. One daemon thread (`sera-interpreter`) re-checks
   the row in her memory, sends one request at a time (120 s timeout) and
@@ -2087,11 +2096,18 @@ same process. `/api/knowledge` `curiosity` counts how often she looked,
 found nothing new near, went, finished and failed (with the reasons).
 
 **Errands.** A lead of kind place or quest (or an older NPC need) whose subject names
-exactly one map of her world graph, or one NPC with an interface, may
+one map of her world graph, one place or one NPC with an interface, may
 become one walk there, at most one an hour, under the owner hints' trip
-rules and only to a map whose difficulty is at most her level. Each lead
+rules and only to a map whose difficulty is at most her level. A town or a
+region is many maps with one name: a proper name (written with a capital)
+names them together when the ways between them join them all, and she walks
+to the nearest (`WorldGraph.nearest_map`); maps apart that share a name
+("Caverns") are different places, so the lead stays unresolved. "Greyton"
+also finds "The City of Greyton" (a leading "The", "City of", "Town of" or
+"Village of" may differ). A lead for a place she stands in is visited. Each lead
 is tried once (status `errand`, then `visited` or `failed`; `unresolved`
-when it names nothing she can walk to). Any of her safety rules ends the
+when it names nothing she can walk to; the first look after a start reads
+those again, since a newer version or content may know the place). Any of her safety rules ends the
 walk as it ends any other.
 
 **Exploring on her own (`reading.ExploreTask`; owner decision,
