@@ -355,13 +355,15 @@ function renderCombatBuild() {
   if (sig === lastBuildSig) return;
   lastBuildSig = sig;
   const st = b.status;
-  if (!st) { $("#build-status").innerHTML = '<span class="muted small">Not farming an analyzer spot.</span>'; return; }
   const label = k => (b.labels || {})[k] || k;
+  const pinned = [["this spot", b.spot_choice], ["every spot", b.every_spot]].filter(([, k]) => k && k !== "auto").map(([where, k]) => `<small class="warn-text">Set for ${where}: ${esc(label(k))} (until the next Start)</small>`).join("");
+  if (!st) { $("#build-status").innerHTML = `<span class="muted small">Not farming an analyzer spot.</span>${pinned}`; return; }
   const gaps = Object.entries(st.gaps || {}).map(([k, v]) => `<small class="muted">${esc(label(k))}: ${esc((v || []).join("; "))}</small>`).join("");
   const sug = b.suggestion || {};
   const slots = Object.entries(sug.slots || {}).map(([slot, items]) => `<small>${esc(slot)}: ${(items || []).map(i => `${esc(i.name)} <span class="muted">(${esc(i.where)})</span>`).join(", ")}</small>`).join("");
   $("#build-status").innerHTML = `<div class="spot">
     <div class="spot-head"><b>${esc(label(st.build) || "none")}</b>${st.active && st.active !== st.build ? `<span class="flag">fielding ${esc(label(st.active))}</span>` : ""}</div>
+    ${pinned}
     <small class="${st.fallback ? "warn-text" : "muted"}">${esc(st.reason || "")}</small>
     ${st.shortfall ? `<small class="warn-text">Get this build: ${esc(st.shortfall)}</small>` : ""}
     ${st.errand_failed ? `<small class="warn-text">Learn errand failed: ${esc(st.errand_failed)} (Start tries it again)</small>` : ""}
@@ -416,9 +418,9 @@ function renderDoing() {
   const d = doingNow(live.task, live.last_task, Date.now() / 1000), sig = JSON.stringify(d);
   if (sig === lastDoingSig) return;
   lastDoingSig = sig;
-  const what = document.createElement("b"), parts = [what];
+  const line = document.createElement("span"), what = document.createElement("b"), parts = [line];
   what.textContent = d.what;
-  if (d.why) parts.push(`: ${d.why}`);
+  line.append(what, d.why ? `: ${d.why}` : "");
   if (d.note) { const note = document.createElement("small"); note.className = "warn-text"; note.textContent = d.note; parts.push(note); }
   $("#doing").replaceChildren(...parts);
 }
@@ -1165,7 +1167,7 @@ function internalsPlan(p) {
   rows.push(node("h3", "", "Why: route and farm reasons"), ...decisionRows(p.reasons, "No route or farm reasons in the ledger yet."));
   rows.push(node("h3", "", "Blocked, forbidden and refused"));
   for (const b of p.blocked) rows.push(internalsRow(b.subject, b.kind, "warn", `${blockSpan(b.remaining_seconds)} left${b.note ? ` · ${b.note}` : ""}`));
-  if (!p.blocked.length) rows.push(node("span", "muted", "No quarantine or out-of-league mark (owner blocks: Tasks tab)."));
+  if (!p.blocked.length) rows.push(node("span", "muted", "No quarantine or out-of-league mark (owner blocks: Routes tab)."));
   rows.push(...decisionRows(p.refusals, "No refusal in the ledger."));
   return rows;
 }
@@ -1206,7 +1208,7 @@ function internalsLearning(l, i, r) {
   if (l.error) rows.push(node("span", "muted", l.error));
   if (r && r.character_loaded) {
     const top = (r.subjects || []).slice(0, 5);
-    rows.push(internalsRow("Learned route costs", `${r.learned || 0} subjects`, "", top.length ? top.map(s => `${s.subject} ${learnedCost(s.cost_seconds)}`).join(", ") : "nothing learned yet (all of them: Tasks tab)"));
+    rows.push(internalsRow("Learned route costs", `${r.learned || 0} subjects`, "", top.length ? top.map(s => `${s.subject} ${learnedCost(s.cost_seconds)}`).join(", ") : "nothing learned yet (all of them: Routes tab)"));
   }
   for (const v of l.voyage_refusals || []) rows.push(internalsRow(v.subject, "voyage refused", "warn", `${blockSpan(v.remaining_seconds)} left, unless her unlocks changed · ${v.reason}`));
   for (const s of l.xp_strikes || []) rows.push(internalsRow(s.spot, `${s.strikes} XP strike${s.strikes === 1 ? "" : "s"}`, "warn", s.ratio != null ? `last ${ratioPct(s.ratio)} of the predicted XP` : ""));

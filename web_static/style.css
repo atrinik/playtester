@@ -491,8 +491,9 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
    views: one line on wide screens, the sentence above the controls on
    narrower ones. */
 .command { display: flex; align-items: center; gap: .5rem 1rem; padding: .45rem 1rem; border-bottom: 1px solid var(--line); background: #14191b; min-width: 0; }
-.doing { flex: 1 1 0; min-width: 0; margin: 0; font-size: 14px; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
-.doing small { display: block; }
+.doing { flex: 1 1 0; min-width: 0; margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.doing span, .doing small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.doing small { -webkit-line-clamp: 2; }
 .command-row { display: flex; gap: .4rem; flex: 0 1 34rem; min-width: 0; }
 .command-row button { white-space: nowrap; font-weight: 600; padding: .4rem .9rem; }
 .go-form { display: flex; gap: .4rem; flex: 1 1 0; min-width: 0; }

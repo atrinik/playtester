@@ -111,6 +111,8 @@ class GoHereTask(NavigateThenTask):
     survives_disconnect = True
     # As long as one of autoplay's own trips.
     TRIP_SECONDS = AutoplayTask.TRIP_SECONDS
+    # Beside the square this long, someone stands on it: near enough.
+    BESIDE_SECONDS = 10.0
 
     def __init__(self, graph: WorldGraph, destination: str,
                  xy: tuple[int, int] | None = None, *, label: str = "",
@@ -122,6 +124,7 @@ class GoHereTask(NavigateThenTask):
         self.resume = resume
         self.follow_up = follow_up
         self._since = (0.0, 0.0)
+        self._beside: tuple[tuple[int, int], float] | None = None
 
     async def start(self, client: AtrinikClient) -> None:
         self._since = (time.monotonic(), time.time())
@@ -137,7 +140,20 @@ class GoHereTask(NavigateThenTask):
                 await client.clear_actions()
                 self.fail(why)
                 return
+            self._settle_beside(client)
         await super().tick(client)
+
+    def _settle_beside(self, client: AtrinikClient) -> None:
+        """Take the square next to an occupied one as arrived."""
+        here, goal = client.state.map, self.navigation.destination_xy
+        at = (here.world_x, here.world_y)
+        if (goal is None or here.path != self.navigation.destination or
+                max(abs(at[0] - goal[0]), abs(at[1] - goal[1])) != 1):
+            self._beside = None
+        elif self._beside is None or self._beside[0] != at:
+            self._beside = (at, time.monotonic())
+        elif time.monotonic() - self._beside[1] >= self.BESIDE_SECONDS:
+            self.navigation.tolerance = 1
 
     def detail(self) -> str:
         """What she is doing and why, for the dashboard."""
@@ -1536,7 +1552,7 @@ class DashboardState:
         else:
             snapshot = dict(analyzer.snapshot(
                 objective, seam_ranking(self.client, self.graph, objective)))
-        # The ranking follows what she farms now; the toggle shows the choice.
+        # The ranking follows what she farms now; this is the choice.
         snapshot["selected_objective"] = chosen
         # The spot she farms, with its rank in that objective's ranking.
         snapshot["farmed_spot"] = None
@@ -2291,9 +2307,9 @@ class WebControlServer:
         if previous is not None:
             previous.fail("replaced by operator")
         if self.client.state.phase == "playing":
-            # A connection lost just now must not lose a trip's return.
-            with (contextlib.suppress(ConnectionError) if resuming
-                  else contextlib.nullcontext()):
+            # A connection lost just now must not lose the new task: the
+            # one before it has already ended.
+            with contextlib.suppress(ConnectionError):
                 await self.client.clear_actions()
                 await self.client.set_combat(False)
                 await self.client.clear_target()
@@ -2364,6 +2380,13 @@ class WebControlServer:
             raise ValueError("that square is off the map")
         if xy is not None and node.terrain and not node.walkable(*xy):
             raise ValueError("she cannot stand on that square")
+        if xy is not None and xy in node.automatic_exits:
+            # Stepping there takes her through it: the place is beyond.
+            way = next((edge for edge in node.edges if edge.automatic and
+                        (edge.x, edge.y) == xy and edge.destination in self.graph.nodes), None)
+            if way is None or way.destination == destination:
+                raise ValueError("that square moves her elsewhere: choose one beside it")
+            destination, xy, node = way.destination, None, self.graph.nodes[way.destination]
         label = next((spot["name"] for spot in navigation_spot_catalog(self.graph)
                       if (spot["destination"], spot["x"], spot["y"]) ==
                       (destination, *(xy or (None, None)))), "")
@@ -2430,7 +2453,7 @@ class WebControlServer:
             # running idle food trip and holds the next one off a while.
             self._hold_idle_survival("stopped by operator")
             # And it outlives a crash or restart: the ``autoplay`` command
-            # stays idle until Start autoplay (systemd restarted a crashed
+            # stays idle until Start (systemd restarted a crashed
             # bot straight back into autoplay).
             unkept = self._persist_operator_stop(True)
             self.engine.owner_stop_hold = True
@@ -2672,7 +2695,7 @@ class WebControlServer:
         return item
 
     def _persist_operator_stop(self, stopped: bool) -> str:
-        """Persist Stop (True) or Start autoplay; "" or why it is not kept."""
+        """Persist Stop (True) or Start; "" or why it is not kept."""
         setter = getattr(self.client, "set_operator_stopped", None)
         if setter is None or setter(stopped):
             return ""

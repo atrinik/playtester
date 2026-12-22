@@ -17,11 +17,14 @@ to do all the quests available to her".
 
 - **Start** starts autoplay with built-in values. It also puts back on auto
   what an earlier choice pinned (the farming objective, combat builds) and
-  makes a learn errand that gave up due again.
+  makes a learn errand that gave up due again. So does every other posted
+  `autoplay` task (chat, MCP, a deploy), but not the return after a trip.
 - **Stop** ends everything but keeping her alive, across restarts too.
 - **Go here** is one defended walk (`web_server.GoHereTask`), then autoplay.
   Autoplay also takes over when the walk fails, after a death or an emergency
   recall on the way, or after 90 minutes. Only a Stop or another task ends that.
+  A square with a walk-on exit means the map beyond it; next to an occupied
+  square is near enough.
 - A restart never brings a task back: she starts on autoplay, or stays idle
   after a Stop. A farm someone asked for ends with the process.
 - `AutoplayTask.detail()` is the sentence the dashboard shows: what she does and

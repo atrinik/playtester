@@ -121,7 +121,7 @@ its `_meta` (`atrinik/risk`) and in its MCP annotations:
 | --- | --- | --- |
 | `read` | reads her state, changes nothing | `readOnlyHint`, `idempotentHint` |
 | `task` | replaces her current task or changes a farming setting | `destructiveHint`, `openWorldHint` |
-| `raw` | one raw game action, as the dashboard's manual controls send | `destructiveHint`, `openWorldHint` |
+| `raw` | one raw game action | `destructiveHint`, `openWorldHint` |
 | `raw-flagged` | other players may see it (chat, a typed command) or an item can be lost (drop, selling) | `destructiveHint`, `openWorldHint` |
 
 The MCP client's own permission prompt is the confirm step for every

@@ -2974,8 +2974,8 @@ counted toward the spot's kit hazard. Three changes:
   every melee spawn that near too would put the open Burnt Forest at a
   pack of three to eight and leave almost no overworld spot under the cap
   below. Every ranked spot (each objective, the cure-funding farm's
-  safety view, the farm-score shadow and the dashboard's Farming tab,
-  farm picker and manual farm task alike) keeps the analyzer's order and
+  safety view, the farm-score shadow and the dashboard's Farming tab
+  and a farm task from chat or MCP alike) keeps the analyzer's order and
   gets: `max_aggro_pack` the larger of the two packs; seam casters in
   `danger_flags` (`seam caster×N`), with `seam_casters`,
   `seam_aggressive_spawns` (neighbour spawns within 10 tiles) and

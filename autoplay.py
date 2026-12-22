@@ -56,6 +56,7 @@ class AutoplayTask(BotTask):
 
     # What she does and why in the other phases, for detail().
     PHASE_WORDS = {
+        "intro-quest": "Checking her first quest: it comes before everything else",
         "temple-food": "Fetching food: she is hungry",
         "owner-hint": "Going to a place you pointed out",
         "lead-errand": "Following up something she read",

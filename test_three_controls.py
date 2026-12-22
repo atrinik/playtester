@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -22,6 +23,7 @@ from . import builds
 from .autoplay import AutoplayTask
 from .client import AtrinikClient, ClientConfig
 from .navigation import MapEdge, MapNode, WorldGraph
+from .protocol import Cursor, Packet
 from .tasks import BotTask, TaskEngine, TaskStatus
 
 STATIC = Path(__file__).with_name("web_static")
@@ -166,6 +168,34 @@ class GoHereTests(ThreeControlsFixture):
         self.end(complete=())
         self.assertIsInstance(self.engine.task, AutoplayTask)
 
+    def test_a_connection_lost_as_she_is_sent_keeps_the_new_task(self):
+        self.client.state.phase = "playing"
+        self.client.clear_actions = mock.AsyncMock(side_effect=ConnectionError("closed"))
+        self.engine.set_task(AutoplayTask(self.graph, target_level=80))
+        self.assertEqual(self.go().name, "go-here:/east")
+        self.post(type="autoplay")
+        self.assertIsInstance(self.engine.task, AutoplayTask)
+
+    def test_a_way_out_leads_to_the_map_beyond_it(self):
+        west = self.graph.nodes["/west"]
+        west.edges += [MapEdge("/west", "/east", 9, 9, 1, 1, automatic=True),
+                       MapEdge("/west", "/unknown", 8, 8, 1, 1, automatic=True)]
+        west.automatic_exits = {(9, 9), (8, 8)}
+        self.assertEqual(self.server._place("/west", (9, 9)), ("/east", None, "East Field"))
+        with self.assertRaisesRegex(ValueError, "moves her elsewhere"):
+            self.server._place("/west", (8, 8))
+
+    def test_beside_an_occupied_square_is_near_enough(self):
+        walk = self.go(x=5, y=6)
+        here = self.client.state.map
+        here.path, here.world_x, here.world_y = "/east", 5, 8
+        with mock.patch("atrinik_bot.web_server.time.monotonic") as clock:
+            for at, y, tolerance in ((100, 8, 0), (120, 8, 0), (121, 7, 0), (130, 7, 0),
+                                     (131, 7, 1)):
+                clock.return_value, here.world_y = at, y
+                walk._settle_beside(self.client)
+                self.assertEqual(walk.navigation.tolerance, tolerance, at)
+
     def test_where_it_leads(self):
         place = self.server._place
         self.assertEqual(place("/east", None), ("/east", None, "East Field"))
@@ -222,11 +252,11 @@ class StartTests(ThreeControlsFixture):
     def test_start_before_her_login_counts_once_she_is_in(self):
         self.pin(self.client)
         client = self.new_client()
+        client.request_quests = client.request_server_release = mock.AsyncMock()
         client.play_on_auto()
         self.assertTrue(client._auto_on_load)
-        client.load_character_memory("Mossy")
-        self.assertEqual(client.state.farm_objective, "money")
-        client.play_on_auto()
+        player = bytes(Packet(0).u32(7).u32(0).u32(0).string("Mossy").data)
+        asyncio.run(client._handle_player(Cursor(player), player))
         self.assertEqual(client.state.farm_objective, "xp")
         self.assertFalse(client._auto_on_load)
 
@@ -255,6 +285,11 @@ class AutoplayDetailTests(unittest.TestCase):
         task = AutoplayTask(WorldGraph(), target_level=115)
         self.assertEqual(task.detail(), "Choosing what to do next")
         task.child = BotTask("child")
+        # Every phase autoplay.py starts a child with, but for her own trips.
+        source = Path(__file__).with_name("autoplay.py").read_text()
+        phases = set(re.findall(r'_set_child\(\s*client, "([a-z-]+)"', source))
+        self.assertIn("intro-quest", phases)
+        self.assertLessEqual(phases - {"adaptive-farming"}, set(task.PHASE_WORDS))
         for phase, words in task.PHASE_WORDS.items():
             task.phase = phase
             self.assertEqual(task.detail(), words)

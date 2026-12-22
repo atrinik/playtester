@@ -817,7 +817,8 @@ TOOLS: tuple[Tool, ...] = (
             "new task starts; the stop survives a restart."),
     _action("task", "autoplay", "task_autoplay", "Start autoplay", TASK,
             "Start autoplay: she plays on her own, questing and farming, until the "
-            "level given.", {
+            "level given. Everything is on auto again: a farming objective or build "
+            "set before is cleared, so set one after this, not before.", {
                 "until_level": _integer("Stop at this level (default 115).",
                                         minimum=1, maximum=115)}),
     _action("task", "quest", "task_quest", "Run a quest", TASK,
@@ -910,14 +911,16 @@ TOOLS: tuple[Tool, ...] = (
 
     # Settings (/api/action): they change what autoplay chooses.
     _action("action", "farm_objective", "set_farm_objective", "Farming objective", TASK,
-            "Choose what farming optimises for; autoplay ranks spots by it.", {
+            "Choose what farming optimises for; autoplay ranks spots by it, until "
+            "autoplay is started again (task_autoplay or the dashboard's Start).", {
                 "objective": {"type": "string", "enum": list(OBJECTIVES),
                               "description": "; ".join(f"{key}: {label}"
                                                        for key, label in OBJECTIVES.items())}},
             ["objective"]),
     _action("action", "build_choice", "set_build_choice", "Build choice", TASK,
             "Choose her build (gear and spells) for one farm spot or for every spot; "
-            "'auto' lets her choose.", {
+            "'auto' lets her choose. Starting autoplay again (task_autoplay or the "
+            "dashboard's Start) clears it.", {
                 "build": {"type": "string", "enum": list(builds.CHOICES),
                           "description": "; ".join(
                               [f"{builds.AUTO}: she chooses"] +
