@@ -45,7 +45,7 @@ from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_far
                          ShopUpgradeSweepTask, WorldGraph, key_hunt_retry_at)
 from . import route_blocks
 from . import terrain
-from . import embeddings, internals, route_events, route_shadow, sera_chat, storage
+from . import embeddings, internals, knowledge_links, route_events, route_shadow, sera_chat, storage
 from .choices import ChoiceBroker
 from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
@@ -84,9 +84,10 @@ STATIC = Path(__file__).with_name("web_static")
 # The longest the Knowledge tab waits for a locked database (seconds).
 KNOWLEDGE_READ_TIMEOUT = 0.25
 # Characters of each world knowledge row /api/knowledge sends, and the
-# most rows of world knowledge or leads it sends.
+# most rows of world knowledge or leads it sends (the Mind page asks for
+# all of them up to this, and says when there are more).
 WORLD_EXCERPT = 400
-WORLD_LIMIT = 100
+WORLD_LIMIT = 500
 # /api/search (embeddings.py): its scopes and the longest query.
 SEARCH_SCOPES = {"knowledge": embeddings.KNOWLEDGE_KINDS,
                  "situations": embeddings.SITUATION_KINDS}
@@ -272,6 +273,8 @@ class DashboardState:
         self.started_at = time.time()
         # The pulse's last map: (map revision, when built, tiles).
         self._pulse_map: tuple[int, float, dict[str, Any]] | None = None
+        # The pulse map cache's clock (tests hold it still).
+        self.clock = time.monotonic
         # The owner's operator assist, when the dashboard server runs one.
         self.operator_assist: OperatorAssist | None = None
 
@@ -662,6 +665,39 @@ class DashboardState:
                              f"{latest.get('detail', '')}")})
         return alerts
 
+    async def mind_links(self, world: list[dict[str, Any]], leads: list[dict[str, Any]],
+                         paths: list[Any]) -> dict[str, Any]:
+        """/api/knowledge's ``places``, ``regions`` and ``about``
+        (knowledge_links.py): empty, never an error, when they cannot be
+        worked out (no graph yet). The matching scans every text, so the
+        last answer is kept for the same rows, and a new one is worked out
+        off the event loop."""
+        empty = {"places": {}, "regions": {}, "about": []}
+        graph = getattr(self, "graph", None)
+        if graph is None:
+            return empty
+        try:
+            game_map = getattr(getattr(self.client, "state", None), "map", None)
+            lessons = internals._lessons(self.client).get("tactics") or []
+            quests = self.quest_journal()
+            here = str(getattr(game_map, "path", "") or "")
+            paths = sorted({str(p) for p in paths if p})
+            key = json.dumps([id(graph), len(getattr(graph, "nodes", ()) or ()), here, paths,
+                              [(r.get("id"), r.get("last_at"), r.get("map"), r.get("name")) for r in world],
+                              [(r.get("id"), r.get("updated_at"), r.get("subject")) for r in leads],
+                              quests, [t.get("kind") for t in lessons]], default=str)
+            cached = getattr(self, "_mind_links_cache", None)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            found = await asyncio.to_thread(
+                knowledge_links.mind_links, graph, world, leads, quests, lessons,
+                here=here, paths=paths)
+            self._mind_links_cache = (key, found)
+            return found
+        except Exception:
+            log.exception("knowledge links failed")
+            return empty
+
     def quest_journal(self) -> list[dict[str, Any]]:
         """Return only the live entries supplied by the server's Q journal."""
         return [{
@@ -735,7 +771,7 @@ class DashboardState:
     def _pulse_tiles(self, revision: int) -> tuple[int, dict[str, Any]]:
         """The map for the pulse and the revision it shows: the last one
         built while it is fresh, else a new one."""
-        now = time.monotonic()
+        now = self.clock()
         cached = self._pulse_map
         if cached is not None and (cached[0] == revision or
                                    now - cached[1] < self.PULSE_MAP_SECONDS):
@@ -1764,10 +1800,6 @@ class WebControlServer:
                         character, kinds=(world_kind,) if world_kind else (),
                         limit=_limit(params, "world_limit", 20),
                         timeout=KNOWLEDGE_READ_TIMEOUT)
-                    # A short excerpt each: the chat's context is small, and
-                    # search_knowledge finds the full text by meaning.
-                    world = [{**row, "text": str(row.get("text") or "")[:WORLD_EXCERPT]}
-                             for row in world]
                     world_counts = memory.knowledge_counts(
                         character, timeout=KNOWLEDGE_READ_TIMEOUT)
                     leads = memory.leads(
@@ -1777,11 +1809,24 @@ class WebControlServer:
                     observations, counts, busy = [], {}, True
                     facts, fact_counts, hypothesis_counts = [], {}, {}
                     world, world_counts, leads = [], {}, []
+            # Where each row sits and what each text is about, from the
+            # full texts (knowledge_links.py), for the Mind graph: only on
+            # ?links=1 (Sera's chat tool reads this route too, and its
+            # context is small).
+            places = {}
+            if (params.get("links") or [""])[0] == "1":
+                places = await self.dashboard.mind_links(world, leads, [
+                    *(row.get("map") for row in facts), *(row.get("map") for row in observations)])
+            # A short excerpt each: the chat's context is small, and
+            # search_knowledge finds the full text by meaning.
+            world = [{**row, "text": str(row.get("text") or "")[:WORLD_EXCERPT]}
+                     for row in world]
             await self._reply(writer, 200, _json_bytes({
                 "observations": observations, "counts": counts, "busy": busy,
                 "facts": facts, "fact_counts": fact_counts,
                 "hypothesis_counts": hypothesis_counts,
                 "world": world, "world_counts": world_counts, "leads": leads,
+                **places,
                 "lead_reader": _lead_status(self.client),
                 "curiosity": _curiosity_status(self.client),
                 "persist_tile_facts": bool(getattr(

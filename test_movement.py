@@ -650,6 +650,10 @@ class LivePulseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_pulse_builds_the_map_at_most_every_few_tenths(self):
         dashboard = self.server.dashboard
+        # Time moves only when the test says (a slow first build on a busy
+        # runner would otherwise use up the window).
+        now = [100.0]
+        dashboard.clock = lambda: now[0]
         built = []
         original = dashboard.map
 
@@ -665,8 +669,7 @@ class LivePulseTests(unittest.IsolatedAsyncioTestCase):
             # The page already has that map: nothing to send yet.
             self.assertNotIn("map", later)
         self.assertEqual(len(built), 1)
-        dashboard._pulse_map = (dashboard._pulse_map[0], 0.0,
-                                dashboard._pulse_map[2])
+        now[0] += dashboard.PULSE_MAP_SECONDS
         fresh = dashboard.pulse(first["map_revision"])
         self.assertEqual(fresh["map_revision"], self.client.map_revision)
         self.assertIn("map", fresh)
@@ -674,6 +677,10 @@ class LivePulseTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_pulse_never_sends_an_older_map_than_the_page_has(self):
         dashboard = self.server.dashboard
+        # Time stands still: the pulse's cached map stays fresh however long
+        # the request below takes (on a slow runner it outlasted the cache).
+        now = [100.0]
+        dashboard.clock = lambda: now[0]
         dashboard.pulse(None)
         cached = dashboard._pulse_map[0]
         # The 1 s poll brought a newer map; the pulse's cached one is
@@ -686,6 +693,12 @@ class LivePulseTests(unittest.IsolatedAsyncioTestCase):
         self.client.map_revision += 1
         later = dashboard.pulse(state["map_revision"])
         self.assertNotIn("map", later)
+        # Once the cache is stale the pulse builds the current map, newer
+        # than the page's, and sends it.
+        now[0] += dashboard.PULSE_MAP_SECONDS
+        fresh = dashboard.pulse(state["map_revision"])
+        self.assertEqual(fresh["map_revision"], cached + 3)
+        self.assertIn("map", fresh)
 
     async def test_the_pulse_is_no_controls_route(self):
         from . import controls
