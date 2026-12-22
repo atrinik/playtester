@@ -3999,7 +3999,7 @@ What she does now:
   not, unless its kind has out-healed her. What she does not fight (a friendly
   or peaceful creature) stops her step: after `SPAWN_WALL_BUMPS` (2) failed
   steps the square is a wall until she gains experience, so the stall below
-  still ends the patrol. A spawn square within reach of a creature that
+  still ends the patrol. A step that lands on it clears its count. A spawn square within reach of a creature that
   out-healed her is such a wall at once, also after that creature leaves. Live
   on 2026-12-22 a guard's spawn square in a corridor one square wide cut her
   off from a quest's boss until the step failed. Of the authored maps with a
