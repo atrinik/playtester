@@ -166,8 +166,9 @@ nothing from elsewhere, runs no inline script, and sets element styles
 through CSSOM rather than inline `style` attributes, which the policy refuses.
 The page opens on **Mind**, a read-only overview of her status, decisions,
 knowledge graph, lore, combat lessons, model calls, feedback and guidance;
-**Live & controls** holds the map and every panel and control
-([docs/DASHBOARD.md](docs/DASHBOARD.md)).
+**Live** holds the map and every panel. Above both, one line says what she
+does and why, beside her only three controls: **Start** (autoplay), **Stop**
+and **Go here** ([docs/DASHBOARD.md](docs/DASHBOARD.md)).
 The page reads her position, vitals, action and task four times a second
 from `GET /api/live`. That light pulse reads only her state's attributes, and
 it sends the map's tiles only when a map update came since the page's
@@ -176,10 +177,12 @@ live view) and once every five seconds (the rest).
 
 The dashboard's Stop outlives a restart. It is stored in the runtime state
 database for the configured `--character`, and the `autoplay` command then
-starts idle (survival only) until Start autoplay clears it, so a service
-manager that restarts the bot does not undo the owner's Stop. Other
-dashboard tasks (quests, navigation, farming and so on) do not clear it, so
-after one of them a restart still starts idle. Without `--character`
+starts idle (survival only) until Start clears it, so a service
+manager that restarts the bot does not undo the owner's Stop. Go here clears
+it too, since autoplay follows. Other tasks (the chat's or an MCP client's
+quests, farming and so on) do not, so after one of them a restart still
+starts idle. No task itself outlives a restart: she starts on autoplay, or
+idle after a Stop. Without `--character`
 nothing is stored: the bot logs a warning once, and the dashboard's last
 task says the Stop is not kept across a restart.
 
@@ -525,7 +528,7 @@ shows an error without breaking `/api/state`.
   (`farm-pack-cast`, `navigation-pack-split`, `navigation-cornered-cast`,
   `emergency-recall` and others).
 - **Memory and learning.** Her five costliest learned route subjects
-  (all of them: Tasks tab), voyage refusals, farm XP strikes, and the
+  (all of them: Routes tab), voyage refusals, farm XP strikes, and the
   interpreter's queue, counters and last 20 answered readings: what each
   kept (kind and name), how many facts were new and how many were
   discarded, never the text.
@@ -542,8 +545,9 @@ shows an error without breaking `/api/state`.
 She fields one of four builds on her farm spot (`builds.py`; COMBAT.md,
 "Combat builds per spot"): melee, AoE caster, single-target caster or bow,
 each with its requirements, a FarmTask routine, a gear style and its own
-encounter profile. The operator picks one for the farmed spot or for every
-spot on the Farming tab (kept in her character memory); on auto she fields
+encounter profile. The owner may pin one for a spot or for every spot in
+the Sera chat or over MCP (`set_build_choice`, kept in her character memory
+until the next Start); on auto she fields
 the safest build she can by the analyzer's encounter rating of each
 build's own profile, ranked by XP, and keeps hers against a near tie (20%
 more XP, an hour's hold; a safer build wins at once). A caster's spell
@@ -556,7 +560,7 @@ learns the spell it needs from a spell seller (first Firestorm from
 Dunowen) once she can pay it from true surplus (after identifying what
 waits: the owner's spending order is identify first); until then the dashboard
 shows what she needs, and after three failed trips it gives up until the
-operator retries. Once she knows an area spell, the same errand also
+next Start. Once she knows an area spell, the same errand also
 works towards her spell goal (`builds.SPELL_GOALS`, the owner's goal of
 2026-12-06: firebolt, 6g 50s from Galion in the Wizards' Tower, Wizardry
 20): she saves for it (its price is part of the cash buffer her
@@ -1386,8 +1390,8 @@ within their detection radius, and its casters within 10 tiles, of where
 she pulls raise the spot's pack, as do the circuit's own maps' spawns
 across their shared seams; it flags `seam caster×N` and lowers the spot's
 own safety, and a spot whose pack then exceeds the cap is left out. The
-Farming tab, the farm picker and manual farm tasks use that same ranking:
-a spot seam exposure leaves out is not offered in the picker (an explicit
+Farming tab and manual farm tasks use that same ranking:
+a spot seam exposure leaves out is not offered (an explicit
 `farm_circuit` task with its own legs still works), and the Farming tab
 marks a risky spot and its seam exposure under its approach.
 
@@ -1421,8 +1425,9 @@ tab shows each spot's approach: its safety, worst map and danger, or that it
 is unknown, and marks the spot autoplay farms with its rank.
 
 The dashboard's **Farming** tab shows the run status, the simulated profile and
-the top spots for the preferred objective: XP, money or loot per hour,
-balanced, or safety. The choice is saved per character and needs no new run,
+the top spots for the objective: XP (the default), money or loot per hour,
+balanced, or safety. Only the Sera chat or MCP (`set_farm_objective`) sets
+another; it is saved per character until the next Start and needs no new run,
 because one run ranks every objective. The rates are model estimates for
 comparing spots, not live measurements.
 
@@ -1433,7 +1438,7 @@ instead, until the depletion is removed. If no safety spot is usable, it keeps
 the preferred objective's spot, because the circuit removes depletion before
 any farming whenever an item or the temple fee allows, and farming is what pays
 that fee. The Farming tab then shows the ranking she actually farms, and notes
-the depletion override; the objective toggle keeps showing your choice.
+the depletion override and the objective she returns to.
 
 There are no level bands or curated spots: the analyzer result's map paths become the
 circuit's legs (a multi-map circuit rotates through every map), and its listed
@@ -1441,7 +1446,7 @@ monsters become the targets. Spots whose residents include aggressive spawns
 get cautious recovery margins (flee at 80% HP, heal at 86%) and isolated pulls
 from squares outside other residents' detection radii; other spots use 75%
 and 84%. Until the first ranking exists, autoplay holds position safely.
-The Tasks tab's **Farm** picker lists the same ranked spots.
+MCP's `get_farming` lists the same ranked spots.
 
 A death or emergency recall at the spot does not make autoplay give it up.
 Instead it reviews the last minute of combat messages and decisions to find
@@ -1573,15 +1578,17 @@ map places, such as quest rewards and NPC gifts, are recognised from their
 key archetypes and artifacts. A generic key name shared by several locks,
 such as "strange key", opens none of them in planning. Every plan, savebed choice and map-level route uses
 this one unlock state, so a keyed shortcut such as Morg'eean's ship counts
-only while she carries its key. The Tasks tab's **Unlocks** section shows the
+only while she carries its key. The Routes tab's **Unlocks** section shows the
 keys she carries, where, how many gated tiles each opens, and any ambiguous
 key names. A map where
 she recently died on the way somewhere is avoided for a while when another
 route exists.
 
-The owner can block a map, an exit or a tile seam from the Tasks tab's
-**Owner blocks** section, for 1 hour to 7 days; the list shows each block's
-expiry and removes it early. A block is a wall for transit on every trip; a
+The owner can block a map, an exit or a tile seam for 1 hour to 7 days
+through `POST /api/route-blocks` (`action` `add` with `subject`, `seconds`
+and an optional `note`, or `remove` with `subject`). The Routes tab's
+**Owner blocks** section shows each block and its expiry, read-only. A block
+is a wall for transit on every trip; a
 blocked map stays usable as a destination. Blocks are stored per character
 in the runtime state database (`route_blocks`) and are written only through
 `POST /api/route-blocks`: loopback only, a loopback `Host`, no foreign
@@ -1623,7 +1630,7 @@ never hold up play. Each signal keeps its own cap (deaths 1,000, damage
 5,000), so a flood of one never evicts another, and rows older than 7 days
 are deleted. Her route deaths and learned hazards from before this were
 migrated once, and her decision ledger's map visits seed the crossing
-counts. The Tasks tab's **Learned routes** section lists the 25 subjects
+counts. The Routes tab's **Learned routes** section lists the 25 subjects
 with the highest provisional cost (one death costs 30 minutes of travel,
 halving every 6 hours), their signals, the last event and when the cost
 falls below half. It is read-only.
@@ -1648,7 +1655,7 @@ exactly as before, and the learned plans run in the shadow: at most
 20 ms a task-engine step, at most one trip every 15 seconds and the farm score
 every 5 minutes. Where they differ she records `route-shadow-diverge` or
 `route-shadow-decline`, keeps every comparison for 7 days in the runtime
-state database (`route_shadow`), and the Tasks tab's **Shadow routes**
+state database (`route_shadow`), and the Routes tab's **Shadow routes**
 section lists the counts per trip kind and the last 20 differences. The
 `route-shadow` command (`--hours`, `--json`) prints the same report from
 her memory database, read-only, for the owner's divergence report before
@@ -1687,7 +1694,7 @@ that differs, a voyage that does not leave or lands elsewhere is refused
 for a day or until her keys or journal change, and is never clicked
 through. An owner block can name a voyage as
 `talk:SOURCE:NPC>DESTINATION`, and her route events record each voyage
-she takes, or fails to start, under that name. The Tasks tab's **Voyages** section shows
+she takes, or fails to start, under that name. The Routes tab's **Voyages** section shows
 the flag, each voyage and why it is or is not offered, and the quest-gated
 exits. The design for alternative routes, unlocks such as keys, quests and
 NPC voyages, and costs learned from her own experience is in

@@ -2974,8 +2974,8 @@ counted toward the spot's kit hazard. Three changes:
   every melee spawn that near too would put the open Burnt Forest at a
   pack of three to eight and leave almost no overworld spot under the cap
   below. Every ranked spot (each objective, the cure-funding farm's
-  safety view, the farm-score shadow and the dashboard's Farming tab,
-  farm picker and manual farm task alike) keeps the analyzer's order and
+  safety view, the farm-score shadow and the dashboard's Farming tab
+  and a farm task from chat or MCP alike) keeps the analyzer's order and
   gets: `max_aggro_pack` the larger of the two packs; seam casters in
   `danger_flags` (`seam caster×N`), with `seam_casters`,
   `seam_aggressive_spawns` (neighbour spawns within 10 tiles) and
@@ -3245,9 +3245,9 @@ gap says so.
   are gated: melee never is, even with her Wizardry training's spell
   model. The analyzer reports the
   average monster's kill, not the toughest's.
-- **Choosing.** The operator picks a build for the farmed spot (or a ranked
-  one) or for every spot on the Farming tab ("Combat build"), kept in her
-  character memory (`GameState.build_choices`, at most 200 spots; "auto"
+- **Choosing.** She plays on auto. The owner may pin a build for a spot she
+  knows or for every spot in the Sera chat or over MCP (`set_build_choice`),
+  kept in her character memory until the next Start (`GameState.build_choices`, at most 200 spots; "auto"
   for a spot clears its own choice); it applies at once. On auto, the
   analyzer rates her spot for every build she can field with that build's
   own profile (`farm_analyzer.build_profile`, `FarmAnalyzer.style_ratings`
@@ -3298,8 +3298,8 @@ gap says so.
   route);
   after three failed trips for one spell the errand gives that spell up
   (another that fields the build may still be learnt), with a "Learn
-  errand failed" alert until the operator retries it (the Farming tab's
-  Retry, refused when nothing gave up; it ends the retried spells' route
+  errand failed" alert until the next Start or MCP's
+  `retry_learn` (refused when nothing gave up; it ends the retried spells' route
   or dialogue backoff only, never a seller's money refusal) or the process restarts.
 - **Swapping sets.** A build change that changes the gear style makes one
   apartment trip (`SwapSetTask`) when her chest holds, as her index knows
@@ -4025,8 +4025,7 @@ What she does now:
   `legs` list that differs from them used to be dropped without a word.
   Now the answer carries `legs_ignored: true` and a note, and her decisions
   record `farm-circuit-legs-ignored`. To farm other targets, post `legs`
-  without `analyzer_spot`. The MCP tool already refuses both together. The
-  dashboard posts the spot's own legs, so its answer is unchanged.
+  without `analyzer_spot`. The MCP tool already refuses both together.
 
 Since then she no longer waits those three minutes where it is safe to walk
 on ("Patrols in her way", below).

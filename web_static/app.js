@@ -17,7 +17,7 @@ function applyStyles(root) {
 }
 
 const LIVE_KEYS = "phase,connected,character,stats,level_progress,target,current_action,task,last_task,map,inventory,inventory_ready,ground,messages,interface,economy,conditions,protections,skills,party,alerts,engine_error";
-const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,farm_spots,navigation_spots,reading_spots,unlocks,key_hunts,equipment,route_blocks,route_learned,dialogue_edges,route_shadow,interpreter,choices,embeddings,internals";
+const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,navigation_spots,unlocks,key_hunts,equipment,route_blocks,route_learned,dialogue_edges,route_shadow,interpreter,choices,embeddings,internals";
 // Server inventory also carries objects the real client keeps out of the bag.
 const HIDDEN_TYPES = new Set([29, 43, 105, 114]); // spell, skill, poisoning, force
 const CATEGORIES = [
@@ -65,7 +65,6 @@ async function act(button, label, path, data) {
   }
 }
 const task = (button, label, data) => act(button, label, "/api/task", data);
-const action = (button, label, data) => act(button, label, "/api/action", data);
 
 // ---------- face images ----------
 const faces = new Map();
@@ -140,7 +139,7 @@ function renderBuild() {
   if (b.dirty) parts.push('<span class="warn-text" title="Built from a checkout with local changes">modified</span>');
   $("#build").innerHTML = parts.join(" · ");
 }
-// Farming analyzer: status, the objective toggle and that objective's ranking.
+// Farming analyzer: status, the objective she farms for and its ranking.
 const rate = v => { v = +v || 0; return v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${Math.round(v / 1e3)}k` : `${Math.round(v)}`; };
 // Money is held in copper and shown in the game's coins, largest first:
 // coins(768192) is "76g 81s 92c"; coins(v, 2) keeps the two largest coins.
@@ -201,12 +200,10 @@ function renderFarming() {
   if (sig === lastFarmingSig) return;
   lastFarmingSig = sig;
   const chosen = fa.selected_objective || fa.objective;
-  $("#fa-objectives").innerHTML = Object.entries(fa.objectives || {}).map(([key, label]) =>
-    `<button role="radio" aria-checked="${key === chosen}" class="${key === chosen ? "active" : ""}" data-objective="${esc(key)}">${esc(label)}</button>`).join("");
   const p = fa.profile;
   const override = fa.objective_override
     ? `Farming for ${(fa.objectives || {})[fa.objective] || fa.objective} while depleted (${fa.objective_override.points} points); back to ${(fa.objectives || {})[chosen] || chosen} once cured. `
-    : "";
+    : `Farming for ${(fa.objectives || {})[chosen] || chosen}. `;
   $("#fa-profile").textContent = override + (p
     ? `Simulating ${p.skill} ${p.skill_level}${p.max_aggro_pack ? ` (≤${p.max_aggro_pack} aggro)` : ''} · ${p.spell_damage > 0 ? `spells only${p.spell ? ` (${p.spell})` : ''}: ${p.spell_damage} ${p.spell_attack}/hit · ${p.cast_delay}s/cast · ${p.mana_cost} of ${p.max_mana} SP${p.mana_reserve ? ` (${p.mana_reserve} kept for heals)` : ''}${p.mana_crystal ? ` + crystal ${p.crystal_charge}/${p.mana_crystal}` : ''} · ${p.mana_regen} SP/s${p.health_regen ? ` · ${p.health_regen} HP/s` : ''}${p.heal_amount ? ` · heal ${p.heal_amount} HP for ${p.heal_cost} SP` : ''}` : `DAM ${p.damage} · WC ${p.weapon_class} · ${p.weapon_speed}s/swing`} · HP ${p.max_health} · AC ${p.armour_class}${p.combat_style ? ` · ${p.combat_style}, heals ${p.healing_per_second} HP/s, speed ${p.speed}` : ""}`
     : "") + (fa.approach_origin ? ` · approach from ${String(fa.approach_origin).replace(/^.*\//, "")}` : "")
@@ -347,15 +344,9 @@ function renderTrends() {
     return `<div class="trend"><div class="spot-head"><small>${label}</small><b>${value === null || value === undefined ? "–" : esc(fmt(value))}</b></div>${trendLine(points, key)}</div>`;
   }).join("");
 }
-// Combat build per spot (builds.py): the operator's choice, the build she
-// fields and why, its gaps, and the best owned set for it.
+// Combat build per spot (builds.py): the build she fields and why, its
+// gaps, and the best owned set for it.
 let lastBuildSig = "";
-function buildButtons(b, chosen, scope) {
-  return (b.choices || []).map(key => {
-    const label = key === "auto" ? "Auto" : (b.labels || {})[key] || key;
-    return `<button role="radio" aria-checked="${key === chosen}" class="${key === chosen ? "active" : ""}" data-build="${esc(key)}" data-scope="${esc(scope)}">${esc(label)}</button>`;
-  }).join("");
-}
 function renderCombatBuild() {
   const fa = slow.farming_analysis;
   const b = fa && fa.build;
@@ -364,41 +355,23 @@ function renderCombatBuild() {
   if (sig === lastBuildSig) return;
   lastBuildSig = sig;
   const st = b.status;
-  $("#build-spot").innerHTML = st && st.spot ? buildButtons(b, b.spot_choice || "auto", st.spot) : '<span class="muted small">Not farming an analyzer spot.</span>';
-  $("#build-every").innerHTML = buildButtons(b, b.every_spot || "auto", "*");
-  if (!st) { $("#build-status").innerHTML = ""; return; }
   const label = k => (b.labels || {})[k] || k;
+  const pinned = [["this spot", b.spot_choice], ["every spot", b.every_spot]].filter(([, k]) => k && k !== "auto").map(([where, k]) => `<small class="warn-text">Set for ${where}: ${esc(label(k))} (until the next Start)</small>`).join("");
+  if (!st) { $("#build-status").innerHTML = `<span class="muted small">Not farming an analyzer spot.</span>${pinned}`; return; }
   const gaps = Object.entries(st.gaps || {}).map(([k, v]) => `<small class="muted">${esc(label(k))}: ${esc((v || []).join("; "))}</small>`).join("");
   const sug = b.suggestion || {};
   const slots = Object.entries(sug.slots || {}).map(([slot, items]) => `<small>${esc(slot)}: ${(items || []).map(i => `${esc(i.name)} <span class="muted">(${esc(i.where)})</span>`).join(", ")}</small>`).join("");
   $("#build-status").innerHTML = `<div class="spot">
     <div class="spot-head"><b>${esc(label(st.build) || "none")}</b>${st.active && st.active !== st.build ? `<span class="flag">fielding ${esc(label(st.active))}</span>` : ""}</div>
+    ${pinned}
     <small class="${st.fallback ? "warn-text" : "muted"}">${esc(st.reason || "")}</small>
     ${st.shortfall ? `<small class="warn-text">Get this build: ${esc(st.shortfall)}</small>` : ""}
-    ${st.errand_failed ? `<small class="warn-text">Learn errand failed: ${esc(st.errand_failed)} <button class="secondary small" data-retry-learn="1">Retry</button></small>` : ""}
+    ${st.errand_failed ? `<small class="warn-text">Learn errand failed: ${esc(st.errand_failed)} (Start tries it again)</small>` : ""}
     ${gaps}
     ${slots ? `<small class="muted">Suggested ${esc(sug.label || "")} set (owned):</small>${slots}` : ""}
     ${(sug.consumables || []).length ? `<small class="muted">Stored consumables: ${esc(sug.consumables.join(", "))}</small>` : ""}
   </div>`;
 }
-document.addEventListener("click", e => {
-  const retry = e.target.closest("button[data-retry-learn]");
-  if (retry) {
-    action(retry, "Retry the learn errand", { type: "retry_learn" })
-      .then(ok => { if (ok) { lastBuildSig = ""; pollSlow(); } });
-    return;
-  }
-  const btn = e.target.closest("button[data-build]");
-  if (!btn || btn.classList.contains("active")) return;
-  action(btn, `Combat build: ${btn.textContent}`, { type: "build_choice", spot: btn.dataset.scope, build: btn.dataset.build })
-    .then(ok => { if (ok) { lastBuildSig = ""; pollSlow(); } });
-});
-$("#fa-objectives").addEventListener("click", e => {
-  const b = e.target.closest("button[data-objective]");
-  if (!b || b.classList.contains("active")) return;
-  action(b, `Farming objective: ${b.textContent}`, { type: "farm_objective", objective: b.dataset.objective })
-    .then(ok => { if (ok) { lastFarmingSig = ""; pollSlow(); } });
-});
 function renderVitals() {
   const s = live.stats || {};
   $("#vitals").innerHTML = bar("HP", s.hp, s.maxhp, "hp") + bar("SP", s.sp, s.maxsp, "sp") + bar("Food", s.food, 999, "food");
@@ -421,8 +394,62 @@ function renderTask() {
   }
   const a = live.current_action;
   $("#action-now").textContent = a ? `Now: ${a.action} ${a.detail || ""}` : "";
-  $("#resume").textContent = t && t.name.startsWith("autoplay") ? "Restart autoplay" : "Start autoplay";
+  renderDoing();
 }
+// ---------- what she does and why, Start, Stop and Go here ----------
+// Her task as {what, why, note}: autoplay and Go here say both themselves
+// ("what: why", their trace's detail).
+function doingNow(t, last, now) {
+  const failed = last && String(last.name || "").startsWith("go-here:") && last.status === "failed" && now - (last.ended_at || 0) < 600;
+  if (!t) {
+    if (last && String(last.error || "").startsWith("stopped by operator")) return { what: "Stopped", why: "she only keeps herself alive until you press Start", note: last.error === "stopped by operator" ? "" : last.error };
+    return { what: "Idle", why: `press Start and she plays by herself`, note: last ? `${last.name} ${last.status}${last.error ? `: ${last.error}` : ""}` : "" };
+  }
+  const detail = String(((t.trace || [])[0] || {}).detail || ""), note = failed ? `Go here ended early: ${last.error}` : "";
+  if (/^(autoplay|go-here:)/.test(t.name)) {
+    const cut = detail.indexOf(": ");
+    return { what: cut < 0 ? detail || "Starting" : detail.slice(0, cut), why: cut < 0 ? "" : detail.slice(cut + 2), note };
+  }
+  if (t.name.startsWith("reading-trip:")) return { what: `Reading trip to ${t.name.slice(13)}`, why: detail, note };
+  return { what: `Not on autoplay: ${t.name}`, why: "press Start and she plays by herself", note };
+}
+let lastDoingSig = "";
+function renderDoing() {
+  const d = doingNow(live.task, live.last_task, Date.now() / 1000), sig = JSON.stringify(d);
+  if (sig === lastDoingSig) return;
+  lastDoingSig = sig;
+  const line = document.createElement("span"), what = document.createElement("b"), parts = [line];
+  what.textContent = d.what;
+  line.append(what, d.why ? `: ${d.why}` : "");
+  if (d.note) { const note = document.createElement("small"); note.className = "warn-text"; note.textContent = d.note; parts.push(note); }
+  $("#doing").replaceChildren(...parts);
+}
+// The place typed: a listed one by its name, or the only one (or the only
+// town) whose name holds the words; else a map path as it is.
+function findPlace(text, spots) {
+  const words = text.trim().toLowerCase();
+  if (!words) return { error: "Name a place, or tap a square on the live map" };
+  if (words.startsWith("/")) return { place: { destination: text.trim() } };
+  const exact = spots.find(s => s.name.toLowerCase() === words);
+  if (exact) return { place: exact };
+  const some = spots.filter(s => s.name.toLowerCase().includes(words)), towns = some.filter(s => s.category === "town");
+  if (some.length === 1) return { place: some[0] };
+  if (towns.length === 1) return { place: towns[0] };
+  return { error: some.length ? `Which one: ${some.slice(0, 5).map(s => s.name).join(", ")}?` : `No place called “${text.trim()}”: choose one from the list, or tap the live map` };
+}
+let goSquare = null; // The square tapped on the live map: {map, x, y, text}.
+$("#start").onclick = e => task(e.target, "Started: she plays by herself", { type: "autoplay", until_level: 115 });
+$("#stop").onclick = e => task(e.target, "Stopped: she only keeps herself alive", { type: "stop" });
+$("#go-place").oninput = () => { goSquare = null; queueRedraw(); };
+$("#go-form").onsubmit = e => {
+  e.preventDefault();
+  const text = $("#go-place").value;
+  const found = goSquare ? { place: { name: goSquare.text, destination: goSquare.map, x: goSquare.x, y: goSquare.y } } : findPlace(text, slow.navigation_spots || []);
+  if (found.error) return toast(found.error, true, 6000);
+  const p = found.place;
+  task($("#go-form button"), `Going to ${p.name || p.destination}, then back to autoplay`, { type: "navigate", destination: p.destination, x: p.x ?? "", y: p.y ?? "" })
+    .then(ok => { if (ok) { $("#go-place").value = ""; goSquare = null; queueRedraw(); } });
+};
 function renderCharacter() {
   const s = live.stats || {};
   const stat = (k, label) => `<div class="stat"><b>${s[k] ?? "—"}</b><span>${label}</span></div>`;
@@ -475,6 +502,7 @@ function drawMap() {
     const isTarget = targetId && t.objects.some(o => o.target_id === targetId);
     if (t.player) outline(sx, sy, "#d9ad5b", 2);
     else if (isTarget) outline(sx, sy, "#ff4b3e", 2);
+    if (goSquare && goSquare.map === m.path && goSquare.x === t.world_x && goSquare.y === t.world_y) outline(sx, sy, "#6ba9c7", 3);
     if (creature && !t.player) {
       const hostile = t.objects.some(o => o.target && !o.friendly);
       const friendly = t.objects.some(o => o.friendly);
@@ -525,7 +553,7 @@ canvas.addEventListener("mousemove", e => {
   const t = tileAt(e), tip = $("#map-tip");
   if (!t) { tip.style.display = "none"; return; }
   const names = t.objects.filter(o => o.name).map(o => `${esc(o.name)}${o.hp ? ` (${o.hp}%)` : ""}`);
-  tip.innerHTML = `<b>${t.world_x}, ${t.world_y}</b>${t.player ? " · Sera" : ""}${names.length ? `<br>${names.join("<br>")}` : ""}<br><span class="muted">Click to walk here</span>`;
+  tip.innerHTML = `<b>${t.world_x}, ${t.world_y}</b>${t.player ? " · Sera" : ""}${names.length ? `<br>${names.join("<br>")}` : ""}<br><span class="muted">Click to choose it for Go here</span>`;
   const wr = $("#map-wrap").getBoundingClientRect();
   tip.style.left = `${e.clientX - wr.left + 14}px`;
   tip.style.top = `${e.clientY - wr.top + 14}px`;
@@ -534,7 +562,11 @@ canvas.addEventListener("mousemove", e => {
 canvas.addEventListener("mouseleave", () => ($("#map-tip").style.display = "none"));
 canvas.addEventListener("click", e => {
   const t = tileAt(e);
-  if (t) action(null, `Walking to ${t.world_x}, ${t.world_y}${live.task ? " (autoplay may take over again)" : ""}`, { type: "move", x: t.x, y: t.y });
+  if (!t || !live.map.path) return;
+  // Only chosen: she goes once Go here is pressed.
+  goSquare = { map: live.map.path, x: t.world_x, y: t.world_y, text: `Square ${t.world_x}, ${t.world_y} · ${clean(live.map.name) || live.map.path}` };
+  $("#go-place").value = goSquare.text;
+  queueRedraw();
 });
 $$("[data-zoom]").forEach(b => (b.onclick = () => { const d = +b.dataset.zoom; zoom = d === 0 ? 0 : zoom + d; applyZoom(); }));
 $("#show-names").onchange = queueRedraw;
@@ -544,8 +576,7 @@ new ResizeObserver(() => applyZoom()).observe($("#map-wrap"));
 // ---------- underfoot ----------
 function renderGround() {
   const items = live.ground || [];
-  $("#ground").innerHTML = items.length ? items.map(i => `<button class="slot" data-ground="${i.tag}" title="${esc(i.name)} — click to pick up">${i.face ? `<img src="${faceUrl(i.face)}" alt="">` : `<span class="fallback">${esc(i.name)}</span>`}${i.quantity > 1 ? `<span class="qty">${i.quantity}</span>` : ""}</button>`).join("") : '<span class="muted">Nothing</span>';
-  $$("[data-ground]").forEach(b => (b.onclick = () => action(b, `Picked up ${b.title.split(" — ")[0]}`, { type: "pickup", tag: +b.dataset.ground })));
+  $("#ground").innerHTML = items.length ? items.map(i => `<span class="slot" title="${esc(i.name)}">${i.face ? `<img src="${faceUrl(i.face)}" alt="">` : `<span class="fallback">${esc(i.name)}</span>`}${i.quantity > 1 ? `<span class="qty">${i.quantity}</span>` : ""}</span>`).join("") : '<span class="muted">Nothing</span>';
 }
 
 // ---------- inventory ----------
@@ -587,23 +618,11 @@ function renderInventory() {
 function renderItemDetail() {
   const i = (live.inventory || []).find(x => x.tag === selectedTag);
   const box = $("#item-detail");
-  if (!i) { box.className = "item-detail muted"; box.textContent = "Select an item to see details and actions."; return; }
+  if (!i) { box.className = "item-detail muted"; box.textContent = "Select an item to see its details."; return; }
   box.className = "item-detail";
   const flags = [i.equipped && '<span class="flag good">equipped</span>', !i.equipped && i.applied && '<span class="flag good">applied</span>', i.locked && '<span class="flag warn">locked</span>', i.magical && '<span class="flag magic">magical</span>', i.cursed && `<span class="flag bad">${i.damned ? "damned" : "cursed"}</span>`, i.trapped && '<span class="flag bad">trapped</span>', i.unpaid && '<span class="flag warn">unpaid</span>', !i.identified && '<span class="flag">unidentified</span>'].filter(Boolean).join("");
   const meta = [i.quantity > 1 && `×${i.quantity}`, i.weight != null && `${(+i.weight * Math.max(1, i.quantity)).toFixed(1)} kg`, i.condition != null && i.condition !== 255 && `condition ${i.condition}%`, i.required_level && `needs level ${i.required_level}`].filter(Boolean).join(" · ");
-  box.innerHTML = `<div class="item-head">${i.face ? `<img src="${faceUrl(i.face)}" alt="">` : "<span></span>"}<div><strong>${esc(i.name)}</strong><div class="item-meta">${meta}</div><div>${flags}</div></div></div>
-    <div class="item-actions">
-      <button data-do="apply">${i.equipped || i.applied ? "Unequip / unapply" : "Use / equip"}</button>
-      <button data-do="examine">Examine</button>
-      <button data-do="lock">${i.locked ? "Unlock" : "Lock"}</button>
-      <button data-do="drop" class="danger" ${i.locked ? "disabled title='Unlock first'" : ""}>Drop</button>
-    </div><p class="muted small">Examine results appear in the Chat tab.</p>`;
-  $$("[data-do]").forEach(b => (b.onclick = () => {
-    const kind = b.dataset.do;
-    if (kind === "drop" && !confirm(`Drop ${i.name}?`)) return;
-    const verbs = { apply: i.equipped || i.applied ? "Unequipped" : "Used", examine: "Examined", lock: i.locked ? "Unlocked" : "Locked", drop: "Dropped" };
-    action(b, `${verbs[kind]} ${i.name}`, { type: kind, tag: i.tag });
-  }));
+  box.innerHTML = `<div class="item-head">${i.face ? `<img src="${faceUrl(i.face)}" alt="">` : "<span></span>"}<div><strong>${esc(i.name)}</strong><div class="item-meta">${meta}</div><div>${flags}</div></div></div>`;
 }
 $("#inv-search").oninput = () => { lastInvSig = ""; renderInventory(); };
 $("#inv-category").onchange = () => { lastInvSig = ""; renderInventory(); };
@@ -637,52 +656,19 @@ function renderChat() {
   }
   $("#chat-badge").textContent = unreadChat ? Math.min(unreadChat, 99) : "";
   const d = live.interface;
-  $("#dialogue").innerHTML = d ? `<b>${esc(d.title)}</b><p>${esc(d.text)}</p>${d.links.map((l, i) => `<button data-link="${i}">${esc(l)}</button>`).join("")}` : "";
-  $$("[data-link]").forEach(b => (b.onclick = () => action(b, `Chose “${b.textContent}”`, { type: "dialog", index: +b.dataset.link })));
+  $("#dialogue").innerHTML = d ? `<b>${esc(d.title)}</b><p>${esc(d.text)}</p>${d.links.map(l => `<span class="flag">${esc(l)}</span>`).join("")}` : "";
 }
-$("#chat-form").onsubmit = e => { e.preventDefault(); const v = $("#chat-input").value.trim(); if (v) action(e.submitter, `Said: ${v}`, { type: "chat", text: v }).then(ok => { if (ok) $("#chat-input").value = ""; }); };
-$("#command-form").onsubmit = e => { e.preventDefault(); const v = $("#command-input").value.trim(); if (v) action(e.submitter, `Ran ${v}`, { type: "command", command: v }).then(ok => { if (ok) $("#command-input").value = ""; }); };
 
-// ---------- quests, places, tasks ----------
+// ---------- quests and places ----------
 let lastSlowSig = "";
 function renderSlowLists() {
-  const sig = JSON.stringify([slow.quests, slow.quest_journal, (slow.farm_spots || []).map(s => s.id), (slow.navigation_spots || []).length, (slow.reading_spots || []).length]);
+  const sig = JSON.stringify([slow.quests, slow.quest_journal, (slow.navigation_spots || []).length]);
   if (sig === lastSlowSig) return;
   lastSlowSig = sig;
-  $("#quest-journal").innerHTML = (slow.quest_journal || []).map(q => `<div class="quest ${esc(q.status)}"><strong>${esc(q.name)}</strong><span class="flag">${esc(q.status)}</span></div>`).join("") || '<span class="muted">Journal not loaded — press Refresh.</span>';
-  $("#quests").innerHTML = (slow.quests || []).map(q => `<div class="quest"><strong>${esc(q.name)}</strong><button class="small" data-quest="${esc(q.name)}">Run</button><small>Level ${esc(q.suggested_level)} · ${esc(q.availability)}</small>${(q.requirements || []).map(r => `<small>${esc(r)}</small>`).join("")}</div>`).join("");
-  $$("[data-quest]").forEach(b => (b.onclick = () => task(b, `Started quest ${b.dataset.quest}`, { type: "quest", name: b.dataset.quest })));
-  // Spots come from the farming analyzer's ranking for the preferred objective.
-  $("#farm-spot").innerHTML = (slow.farm_spots || []).map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("") || '<option value="">Waiting for the farming analyzer…</option>';
-  const chosen = $("#farm-spot").dataset.chosen;
-  if (chosen && (slow.farm_spots || []).some(s => s.id === chosen)) $("#farm-spot").value = chosen;
-  $("#nav-spot").innerHTML = '<option value="">Known destinations…</option>' + (slow.navigation_spots || []).map(s => `<option value="${esc(s.id)}">${esc(s.name)} · ${esc(s.category)}</option>`).join("");
-  const reading = $("#reading-spot").value;
-  $("#reading-spot").innerHTML = '<option value="">Towns and libraries…</option>' + (slow.reading_spots || []).map(s => `<option value="${esc(s.id)}">${esc(s.name)} · ${esc(s.category)}${s.difficulty ? ` · level ${esc(s.difficulty)}` : ""}</option>`).join("");
-  $("#reading-spot").value = reading;
+  $("#quest-journal").innerHTML = (slow.quest_journal || []).map(q => `<div class="quest ${esc(q.status)}"><strong>${esc(q.name)}</strong><span class="flag">${esc(q.status)}</span></div>`).join("") || '<span class="muted">Her quest list has not arrived yet.</span>';
+  $("#quests").innerHTML = (slow.quests || []).map(q => `<div class="quest"><strong>${esc(q.name)}</strong><small>Level ${esc(q.suggested_level)} · ${esc(q.availability)}</small>${(q.requirements || []).map(r => `<small>${esc(r)}</small>`).join("")}</div>`).join("");
+  $("#go-places").innerHTML = (slow.navigation_spots || []).map(s => `<option value="${esc(s.name)}">${esc(s.category)}</option>`).join("");
 }
-$("#farm-spot").onchange = () => ($("#farm-spot").dataset.chosen = $("#farm-spot").value);
-$("#nav-spot").onchange = () => { const s = (slow.navigation_spots || []).find(x => x.id === $("#nav-spot").value); if (s) { $("#nav-map").value = s.destination; $("#nav-x").value = s.x ?? ""; $("#nav-y").value = s.y ?? ""; } };
-$("#resume").onclick = e => task(e.target, "Autoplay started", { type: "autoplay", until_level: 115 });
-$("#stop").onclick = e => task(e.target, "Stopped — Sera is idle", { type: "stop" });
-// The same Stop above the map, one tap away while the drawer is closed.
-$("#stop-quick").onclick = e => task(e.target, "Stopped — Sera is idle", { type: "stop" });
-$("#run-auto").onclick = e => task(e.target, `Autoplay started (until level ${$("#auto-level").value})`, { type: "autoplay", until_level: +$("#auto-level").value });
-$("#run-all").onclick = e => task(e.target, "Started all formal quests", { type: "quest", name: "all" });
-$("#refresh-quests").onclick = e => action(e.target, "Requested quest journal", { type: "refresh_quests" });
-$("#run-farm").onclick = e => {
-  const s = (slow.farm_spots || []).find(x => x.id === $("#farm-spot").value);
-  if (!s) return toast("Choose a farm spot first", true);
-  const common = { until_level: +$("#farm-level").value };
-  task(e.target, `Farming ${s.name}`, { type: "farm_circuit", analyzer_spot: s.id, legs: s.circuit, ...common });
-};
-$("#run-nav").onclick = e => { const dest = $("#nav-map").value.trim(); if (!dest) return toast("Enter a map path or choose a destination", true); task(e.target, `Travelling to ${dest}`, { type: "navigate", destination: dest, x: $("#nav-x").value, y: $("#nav-y").value }); };
-$("#run-reading").onclick = e => {
-  const dest = $("#reading-map").value.trim() || $("#reading-spot").value;
-  if (!dest) return toast("Choose a town or library, or enter a map path", true);
-  const s = (slow.reading_spots || []).find(x => x.id === dest);
-  task(e.target, `Reading trip to ${s ? s.name : dest}`, { type: "reading_trip", destination: dest, return_after: $("#reading-return").checked });
-};
 // The last reading trip's summary (the engine's last task), as text.
 let lastReadingSig = "";
 function renderReadingLast() {
@@ -701,8 +687,6 @@ function renderReadingLast() {
   if (last.error) { const why = document.createElement("small"); why.textContent = last.error; row.append(why); }
   $("#reading-last").replaceChildren(row);
 }
-$("#bank").onclick = e => task(e.target, "Depositing money", { type: "bank", banker: $("#banker").value, amount: $("#bank-amount").value });
-$("#sell-junk").onclick = e => task(e.target, "Selling junk", { type: "sell_junk", merchant: "shop-floor", patterns: $("#junk-patterns").value.split("\n").map(x => x.trim()).filter(Boolean) });
 
 // ---------- unlocks (read-only; docs/ROUTING.md 4.3) ----------
 // Built with DOM nodes and classes only: no markup strings, no inline styles.
@@ -767,20 +751,6 @@ function blockSpan(seconds) {
   return `${Math.floor(s / 60)} min`;
 }
 const blockWhen = t => new Date(t * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-async function blockPost(button, label, data) {
-  const original = button.textContent;
-  button.disabled = true; button.textContent = "…";
-  try {
-    await post("/api/route-blocks", data);
-    toast(label);
-    lastBlockSig = "";
-    setTimeout(pollSlow, 250);
-    return true;
-  } catch (e) {
-    toast(`${label} failed: ${e.message}`, true);
-    return false;
-  } finally { button.disabled = false; button.textContent = original; }
-}
 let lastBlockSig = "";
 function renderBlocks() {
   const b = slow.route_blocks;
@@ -796,9 +766,6 @@ function renderBlocks() {
       const row = document.createElement("div");
       row.className = "quest";
       row.append(blockText("strong", block.subject));
-      const remove = blockText("button", "Remove", "small danger");
-      remove.onclick = () => blockPost(remove, `Removed the block on ${block.subject}`, { action: "remove", subject: block.subject });
-      row.append(remove);
       row.append(blockText("small", `until ${blockWhen(block.until)} (${blockSpan(block.remaining_seconds)} left)${block.note ? ` · ${block.note}` : ""}`));
       rows.push(row);
     }
@@ -826,14 +793,6 @@ function renderBlocks() {
   if (!care.length) care.push(blockText("span", "No care crossings recorded.", "muted"));
   $("#route-care").replaceChildren(...care);
 }
-$("#block-here").onclick = () => { const path = (live.map || {}).path; if (!path) return toast("Her map is not known yet", true); $("#block-subject").value = path; };
-$("#block-add").onclick = e => {
-  const subject = $("#block-subject").value.trim();
-  if (!subject) return toast("Enter a map path, an exit or a seam", true);
-  const seconds = Number($("#block-duration").value);
-  blockPost(e.target, `Blocked ${subject} for ${blockSpan(seconds)}`, { action: "add", subject, seconds, note: $("#block-note").value.trim() })
-    .then(ok => { if (ok) { $("#block-subject").value = ""; $("#block-note").value = ""; } });
-};
 
 // ---------- tabs ----------
 // One panel of the right drawer shows at a time. Showing one refreshes it
@@ -1208,7 +1167,7 @@ function internalsPlan(p) {
   rows.push(node("h3", "", "Why: route and farm reasons"), ...decisionRows(p.reasons, "No route or farm reasons in the ledger yet."));
   rows.push(node("h3", "", "Blocked, forbidden and refused"));
   for (const b of p.blocked) rows.push(internalsRow(b.subject, b.kind, "warn", `${blockSpan(b.remaining_seconds)} left${b.note ? ` · ${b.note}` : ""}`));
-  if (!p.blocked.length) rows.push(node("span", "muted", "No quarantine or out-of-league mark (owner blocks: Tasks tab)."));
+  if (!p.blocked.length) rows.push(node("span", "muted", "No quarantine or out-of-league mark (owner blocks: Routes tab)."));
   rows.push(...decisionRows(p.refusals, "No refusal in the ledger."));
   return rows;
 }
@@ -1249,7 +1208,7 @@ function internalsLearning(l, i, r) {
   if (l.error) rows.push(node("span", "muted", l.error));
   if (r && r.character_loaded) {
     const top = (r.subjects || []).slice(0, 5);
-    rows.push(internalsRow("Learned route costs", `${r.learned || 0} subjects`, "", top.length ? top.map(s => `${s.subject} ${learnedCost(s.cost_seconds)}`).join(", ") : "nothing learned yet (all of them: Tasks tab)"));
+    rows.push(internalsRow("Learned route costs", `${r.learned || 0} subjects`, "", top.length ? top.map(s => `${s.subject} ${learnedCost(s.cost_seconds)}`).join(", ") : "nothing learned yet (all of them: Routes tab)"));
   }
   for (const v of l.voyage_refusals || []) rows.push(internalsRow(v.subject, "voyage refused", "warn", `${blockSpan(v.remaining_seconds)} left, unless her unlocks changed · ${v.reason}`));
   for (const s of l.xp_strikes || []) rows.push(internalsRow(s.spot, `${s.strikes} XP strike${s.strikes === 1 ? "" : "s"}`, "warn", s.ratio != null ? `last ${ratioPct(s.ratio)} of the predicted XP` : ""));

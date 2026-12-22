@@ -20,7 +20,7 @@ earlier. A failed plan on either side is always compared.
 Each comparison, agreements included, is also a row in her memory's
 ``route_shadow`` table (7 days, capped), which the ``route-shadow`` command
 summarises per trip kind for the owner's divergence report (the P7 and P8
-gates), and the dashboard's Tasks tab lists the last 20 differences.
+gates), and the dashboard's Routes tab lists the last 20 differences.
 
 Shadow work never slows navigation or raises into a tick:
 

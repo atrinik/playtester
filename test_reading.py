@@ -534,7 +534,8 @@ class TripReturnTests(unittest.TestCase):
         engine = self.engine()
         graph = WorldGraph()
         for path in (*reading.spot("library_incuna").maps, "/farm"):
-            graph.nodes[path] = SimpleNamespace(difficulty=1, width=10, height=10)
+            graph.nodes[path] = SimpleNamespace(difficulty=1, width=10, height=10,
+                                                name="", terrain=())
         engine.client.state.stats["level"] = 64
         actions = []
         engine.client.record_action = lambda action, detail="": actions.append(
@@ -542,10 +543,9 @@ class TripReturnTests(unittest.TestCase):
         return engine, WebControlServer(engine.client, engine, graph), actions
 
     def test_the_return_reposts_the_request_and_falls_back_to_legs(self):
-        from .navigation import NavigateTask
         engine, server, actions = self.server()
         asyncio.run(server._resume_after_trip({"type": "navigate", "destination": "/farm"}))
-        self.assertIsInstance(engine.task, NavigateTask)
+        self.assertEqual(engine.task.name, "go-here:/farm")
         self.assertEqual(actions[-1][0], "reading-trip-return")
         # A spot gone from the ranking: its legs instead; both bad: logged.
         engine.set_task(None)
