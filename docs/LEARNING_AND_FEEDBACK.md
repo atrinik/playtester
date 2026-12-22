@@ -2046,9 +2046,9 @@ most one short outing every ten minutes (`--no-curiosity`,
   and apply it where it lies: an ordinary sign is read only when applied
   (types/sign.c; stepping on reads only a walk-on one, a magic mouth).
   Until 2026-12-22 she bumped signs and counted them read, and no sign
-  she bumped reached her knowledge (magic mouths, read on walking on,
-  did); a sign whose authored text does not come within 2 s is now a
-  failed outing, not a read.
+  she bumped reached her knowledge (her sign rows were magic mouths she
+  walked over, which speak on their own); a sign whose authored text
+  does not come within 2 s is now a failed outing, not a read.
 
 An outing gives up after 90 seconds and never retries a target in the
 same process. `/api/knowledge` `curiosity` counts how often she looked,
