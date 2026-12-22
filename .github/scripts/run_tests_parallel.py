@@ -28,7 +28,6 @@ tests than it was given.
 from __future__ import annotations
 
 import argparse
-import gc
 import heapq
 import io
 import json
@@ -147,11 +146,6 @@ def main() -> int:
     started = time.monotonic()
     test_bot.built_graph()
     print(f"world graph built once in {time.monotonic() - started:.1f}s", flush=True)
-    # Keep the graph out of the workers' garbage collector: a full pass over
-    # it takes over a second on a CI runner, long enough to outlast a timer
-    # of the test it lands in, and copies its pages.
-    gc.collect()
-    gc.freeze()
 
     tests = list(flatten(unittest.defaultTestLoader.loadTestsFromName("atrinik_bot.test_bot")))
     ids = [test.id() for test in tests]
