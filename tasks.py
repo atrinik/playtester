@@ -4757,6 +4757,10 @@ class FarmTask(BotTask):
         # Patrol squares she stood on (or held beside) since something was
         # last up: with all of them, the map is swept (patrol_swept).
         self.patrol_seen: set[tuple[int, int]] = set()
+        # The patrol index then (restart_sweep), and the in-turn square whose
+        # turn she found it to be (turn_patrol_skip).
+        self._sweep_from = 0
+        self._turn_open: tuple[int, int] | None = None
         # Every aggressive resident's spawn (x, y, the radius it acquires her
         # within) on the farm map: the retreat keeps out of unengaged ones
         # (retreat_hazards).
@@ -8104,9 +8108,18 @@ class FarmTask(BotTask):
 
     def patrol_swept(self) -> bool:
         """Whether she stood on every patrol square since something she
-        farms was last in view (patrol_seen, which the circuit clears)."""
-        return bool(self.patrol) and all(
-            (int(x), int(y)) in self.patrol_seen for x, y in self.patrol)
+        farms was last in view (restart_sweep), or went round them all twice
+        and could not: a square with no way to it, or never her turn, holds
+        up no sweep. Twice, since the first round passes over the ones she
+        walks to through kept-out squares (press_on)."""
+        return bool(self.patrol) and (
+            self._patrol_index - self._sweep_from >= 2 * len(self.patrol) or
+            all((int(x), int(y)) in self.patrol_seen for x, y in self.patrol))
+
+    def restart_sweep(self) -> None:
+        """Something she farms is in view, or she comes to the map anew."""
+        self.patrol_seen.clear()
+        self._sweep_from = self._patrol_index
 
     def turn_patrol_skip(self, client: AtrinikClient,
                          goal: tuple[int, int]) -> bool:
@@ -8114,23 +8127,27 @@ class FarmTask(BotTask):
         in-turn square (turn_squares) that is not her turn yet.
 
         It lies inside one neighbour's reach, so she goes there only with
-        that neighbour's spawn square in view (nothing shows her whether it
-        is down otherwise) and no two creatures in view reaching the square:
-        one alone is the pull itself, or the neighbour back up.
+        that neighbour's spawn square in view when she sets out (nothing
+        shows her whether it is down otherwise; the plan puts the
+        neighbour's own pull square before this one) and no two creatures in
+        view reaching the square: one alone is the pull itself, or the
+        neighbour back up.
         """
         goal = (int(goal[0]), int(goal[1]))
         if goal not in self.turn_squares:
             return False
         m = client.state.map
         near = self.turn_squares[goal]
-        if near is not None and (abs(near[0] - m.world_x) > m.width // 2 or
-                                 abs(near[1] - m.world_y) > m.height // 2):
+        if near is not None and self._turn_open != goal and (
+                abs(near[0] - m.world_x) > m.width // 2 or
+                abs(near[1] - m.world_y) > m.height // 2):
             return True
         reaching = {
             obj.target_id for x, y, obj in m.targets(friendly=False)
             if max(abs(m.world_x + x - m.width // 2 - goal[0]),
                    abs(m.world_y + y - m.height // 2 - goal[1])) <=
             self.detection_radius(client, obj)}
+        self._turn_open = None if len(reaching) > 1 else goal
         return len(reaching) > 1
 
     def storm_patrol_skip(self, client: AtrinikClient,

@@ -94,6 +94,9 @@ class Client:
     def record_action(self, action, detail=""):
         self.recorded.append((action, detail))
 
+    def set_farm_adaptation(self, key, record):
+        self.state.farm_adaptations[key] = record
+
     def details(self, action):
         return [detail for name, detail in self.recorded if name == action]
 
@@ -149,6 +152,39 @@ class RowInTurnTests(unittest.TestCase):
                              resident(HOME, 12), resident(HOME, 8)])
         for goal, near in plan.turn_squares.items():
             self.assertNotEqual(near, (17, 1), goal)
+
+    def test_where_the_row_branches_every_square_gets_its_turn(self):
+        """A square is taken from its neighbour's own, wherever the plan
+        found it: in discovery order some were out of view on every lap."""
+        graph = WorldGraph()
+        node = MapNode(HOME, width=24, height=24)
+        # A cross of corridors three wide; the arms' ends are out of view of
+        # one another.
+        node.terrain = {(x, y): 1 for x in range(24) for y in range(24)
+                        if 10 <= x <= 12 or 10 <= y <= 12}
+        graph.nodes[HOME] = node
+        graph.named_spawns[HOME] = [
+            resident(HOME, x, y) for x, y in (
+                (11, 3), (11, 7), (11, 11), (7, 11), (3, 11), (15, 11),
+                (19, 11), (11, 15), (11, 19))]
+        plan = farm_spawn_plan(graph, HOME, KIND, radius_pulls=True,
+                               spot_aggressive=True, in_turn=True)
+        self.assertTrue(plan.turn_squares)
+        for goal, near in plan.turn_squares.items():
+            if near is not None:
+                self.assertEqual(plan.patrol[plan.patrol.index(goal) - 1],
+                                 plan.pull_squares[near])
+
+    def test_a_square_with_no_way_holds_up_no_sweep(self):
+        farm = FarmTask(zone=HOME, target=KIND, patrol=[(20, 1), (3, 1)],
+                        turn_squares={(3, 1): (4, 1)})
+        farm.patrol_seen.add((20, 1))
+        farm._patrol_index = 3
+        self.assertFalse(farm.patrol_swept())
+        farm._patrol_index = 4
+        self.assertTrue(farm.patrol_swept())
+        farm.restart_sweep()
+        self.assertFalse(farm.patrol_swept())
 
     def test_only_the_melee_build_pulls_a_row_in_turn(self):
         _, plan = self.plan(build_spell="firestorm")
@@ -208,7 +244,7 @@ class RowInTurnTests(unittest.TestCase):
                     # It comes to her, and dies.
                     up.remove(near[0])
                     order.append(near[0][0])
-                    farm.patrol_seen.clear()
+                    farm.restart_sweep()
                     continue
                 client.show(*up)
                 farm._last_action = 0
@@ -362,6 +398,10 @@ class FarmVisitTests(VisitCase):
         client.state.route_hazards = {EAST: time.time() + 60}
         self.assertEqual(refusal(client), "east=route-hazard")
         client = Client(rated())
+        client.state.farm_xp_yield = {"spot": {
+            "maps": [EAST], "until": time.time() + 60}}
+        self.assertEqual(refusal(client), "east=low-xp")
+        client = Client(rated())
         client.out_of_league_kinds = {KIND: time.monotonic() + 60}
         self.assertEqual(refusal(client), "east=out-of-league")
         # Three at once across a seam: more than she takes (max_aggro_pack).
@@ -428,6 +468,119 @@ class FarmVisitTests(VisitCase):
         self.assertIsNone(circuit._visit)
         self.assertGreater(client.state.farm_zone_quarantine[EAST], time.time())
         self.assertNotIn(HOME, client.state.farm_zone_quarantine)
+
+    def die(self, client, circuit, where, action="death"):
+        client.decision_history.append({
+            "time": time.time(), "action": action, "detail": "",
+            "task": "", "map": where})
+        circuit._observe_farm_death(client)
+
+    def test_a_recall_on_a_visit_stays_in_flight(self):
+        for detail in ("", "trigger=margin"):
+            client = Client(rated())
+            circuit = self.circuit(client)
+            self.assertTrue(circuit._start_visit(client))
+            away = circuit.child.task
+            away._emergency_recall_cast_at = time.monotonic()
+            self.assertTrue(away._recall_under_way())
+            client.decision_history.append({
+                "time": time.time(), "action": "emergency-recall",
+                "detail": detail, "task": "", "map": EAST})
+            circuit._observe_farm_death(client)
+            self.assertIsNone(circuit._visit)
+            self.assertIsNot(circuit.child.task, away)
+            self.assertTrue(circuit.child.task._recall_under_way(), detail)
+
+    def with_far(self):
+        graph = two_maps()
+        corridor(graph, "/test/far", 12, [])
+        graph.nodes[EAST].edges.append(
+            MapEdge(EAST, "/test/far", 12, 1, 0, 1, kind="tile"))
+        return graph
+
+    def test_a_fight_over_the_neighbours_other_seam_is_finished(self):
+        client = Client(rated())
+        circuit = self.circuit(client, self.with_far())
+        self.assertTrue(circuit._start_visit(client))
+        client.state.map.path = EAST
+        circuit._watch_visit(client)
+        client.state.map.path = "/test/far"
+        circuit.child.task._engaged_target = (
+            100, "/test/far", 1, 1, time.monotonic())
+        circuit._watch_visit(client)
+        self.assertIsNotNone(circuit._visit)
+        circuit.child.task._engaged_target = None
+        circuit._watch_visit(client)
+        self.assertIsNone(circuit._visit)
+        # A death there just after is still the visit's.
+        self.die(client, circuit, "/test/far")
+        self.assertIn(EAST, client.state.farm_zone_quarantine)
+        self.assertEqual(list(client.state.farm_adaptations),
+                         [circuit._spot_key()])
+
+    def test_a_death_on_a_trip_is_not_the_visits(self):
+        client = Client(rated())
+        circuit = self.circuit(client)
+        self.assertTrue(circuit._start_visit(client))
+        circuit._banking = object()
+        self.die(client, circuit, EAST)
+        self.assertNotIn(EAST, client.state.farm_zone_quarantine)
+        self.assertEqual(client.state.farm_adaptations, {})
+
+    def test_a_walk_that_left_the_two_maps_is_not_repeated(self):
+        client = Client(rated())
+        circuit = self.circuit(client)
+        self.assertTrue(circuit._start_visit(client))
+        client.state.map.path = "/test/far"
+        circuit._watch_visit(client)
+        client.state.map.path = HOME
+        self.now += 60.0
+        self.assertFalse(circuit._start_visit(client))
+
+    def test_a_hold_on_new_pulls_goes_with_her(self):
+        client = Client(rated())
+        circuit = self.circuit(client)
+        self.assertTrue(circuit._start_visit(client))
+        away = circuit.child
+        circuit.hold_new_pulls(True)
+        circuit._end_visit(client, "time")
+        self.assertTrue(circuit.child.task.hold_new_pulls)
+        circuit.hold_new_pulls(False)
+        self.now += 2000.0
+        self.assertTrue(circuit._start_visit(client))
+        self.assertIs(circuit.child, away)
+        self.assertFalse(away.task.hold_new_pulls)
+
+    def test_a_whole_visit_through_the_circuits_tick(self):
+        client = Client(rated())
+        circuit = self.circuit(client)
+        home = circuit.child
+        self.wait_out(client, circuit)
+        away = circuit.child
+        client.state.map.path, client.state.map.world_x = EAST, 3
+        away.navigation.complete()
+        away.status = TaskStatus.RUNNING
+
+        async def ticks(count):
+            for _ in range(count):
+                self.now += 1.0
+                await circuit.tick(client)
+
+        async def patrol(_client):
+            away.task.patrol_seen.update(away.task.patrol)
+
+        away.tick = patrol
+        quiet = {name: (lambda *_, **__: False)
+                 for name in vars(FarmCircuitTask)
+                 if name.startswith("_needs_")}
+        with patch.multiple(FarmCircuitTask, **quiet):
+            client.show((6, 1))
+            asyncio.run(ticks(20))
+            self.assertIs(circuit.child, away)
+            client.show()
+            asyncio.run(ticks(6))
+        self.assertIsNone(circuit._visit)
+        self.assertIs(circuit.child, home)
 
     def test_a_neighbour_she_cannot_reach_is_left_alone_for_a_while(self):
         client = Client(rated())

@@ -4050,15 +4050,17 @@ pulls in turn, whose spots allow a pack of two; key hunts, quests, storm
 pulls, the bow and skill training plan as before.
 
 The plan only knows spawns, so `FarmTask.turn_patrol_skip` checks what is up.
-The patrol passes an in-turn square
+The patrol takes each in-turn square from its neighbour's own pull square,
+coming back to that before each branch of the row, and passes one
 
-- while the neighbour's spawn square is out of her view, and
+- while the neighbour's spawn square is out of her view as she sets out, and
 - while two or more creatures in view would sense her on it.
 
 So at most two come at once: the one she pulls, and a neighbour that comes
 back during the fight. Danger rules, rests and margins are unchanged. A map
 with in-turn squares counts as swept once she has stood on every patrol
-square since she last saw something to fight (`FarmTask.patrol_swept`).
+square since she last saw something to fight, or gone round them all twice:
+a square she cannot get to holds up no sweep (`FarmTask.patrol_swept`).
 
 ## Visits while a farm map respawns (owner decision, 2026-12-22)
 
@@ -4071,7 +4073,8 @@ short visit next door (`FarmCircuitTask._start_visit`, `farm_visits.py`).
 
 **Which map.** One tiled to her farm map and outside her circuit, which
 passes every rule of the spot choice with no fallback (`_visit_rating`): not
-quarantined, a route hazard or behind a route death; no resident out of her
+quarantined, held for low measured XP, a route hazard or behind a route
+death; no resident out of her
 league; rated by the encounter model for the build she fields, without a
 warning; within her pack size with the seams counted, no caster across a
 seam, not hazardous for her kit, and worth XP. The analyzer rates only maps
@@ -4091,10 +4094,12 @@ corpses and blocked tiles. The leg, the spot and its measured yield do not
 change, and time next door does not count for them. She goes back once the
 neighbour is swept, quiet for 45 s, after 240 s there or 600 s in all, or
 when anything takes her off the two maps (`farm-visit-end reason=...`),
-never mid-fight, mid-loot or mid-rest. A neighbour she cannot reach or patrol
-is left alone for 30 minutes. A death or emergency recall there ends the
-visit, quarantines the neighbour and teaches her farm, as one across a seam
-does.
+never mid-fight, mid-loot or mid-rest: a fight she takes over the
+neighbour's other seam is finished first. A neighbour she cannot reach or
+patrol is left alone for 30 minutes. A death or emergency recall there, or
+over that seam up to 30 s after the visit, ends it, quarantines the neighbour
+and teaches her farm, as one across a seam does; a recall in flight goes on.
+On a maintenance trip neither is the visit's.
 
 **What shows.** While nothing is up the dashboard's circuit reads `waiting
 for respawns`, and `state_seconds_total` counts `waiting`. The analyzer's

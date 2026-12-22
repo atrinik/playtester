@@ -14084,6 +14084,26 @@ def farm_spawn_plan(graph: "WorldGraph", zone: str, target: str, *,
             pull_squares[own] = goal
             pull_avoidance[goal] = avoidance(goal, earlier)
             added = True
+    if turn_squares:
+        # Each in-turn square right after its neighbour's own pull square,
+        # from which she sees whether that neighbour is down; where the row
+        # branches, she comes back to that square before the next branch.
+        after: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        for goal, neighbour in turn_squares.items():
+            if neighbour is not None:
+                after.setdefault(pull_squares[neighbour], []).append(goal)
+        followed = {goal for goals in after.values() for goal in goals}
+        ordered: list[tuple[int, int]] = []
+        pending = [(goal, None) for goal in reversed(patrol)
+                   if goal not in followed]
+        while pending:
+            goal, source = pending.pop()
+            if source is not None and ordered[-1] != source:
+                ordered.append(source)
+            ordered.append(goal)
+            pending.extend((branch, goal)
+                           for branch in reversed(after.get(goal, ())))
+        patrol[:] = ordered
     # Every resident kind's maximum health (the storm pull budget) and
     # slowest arch speed (how long its chase lasts).
     resident_hp: dict[str, int] = {}
@@ -14423,6 +14443,9 @@ class FarmCircuitTask(BotTask):
         self._visit_children: dict[str, tuple[tuple, NavigateThenTask]] = {}
         self._visit_cleared: dict[str, float] = {}
         self._visit_retry: dict[str, float] = {}
+        # The last visit and when it ended (time.time(), as deaths are
+        # stamped): a death just after it is still its (_failed_visit).
+        self._last_visit: tuple[farm_visits.FarmVisit, float] | None = None
         self._visit_check_at = 0.0
         self._visit_refusals = ""
         self._current_map_path = ""
@@ -14738,14 +14761,14 @@ class FarmCircuitTask(BotTask):
             return False
         failure_map = str(failure.get("map", ""))
         path = failure_map if failure_map in active_paths else ""
-        visit = self._visit
-        if visit is not None:
-            # A visit ends with it, and a neighbour it happened on is left
-            # alone, as a failed farm map is.
+        visit = self._failed_visit(failure)
+        if self._visit is not None:
             self._end_visit(client, str(failure.get("action")))
-            if failure_map == visit.path:
-                self._quarantine_farm_path(
-                    client, visit.path, f"{failure.get('action')} on a visit")
+        if visit is not None:
+            # The neighbour is left alone, as a failed farm map is.
+            self._last_visit = None
+            self._quarantine_farm_path(
+                client, visit.path, f"{failure.get('action')} on a visit")
         # The destination can be suitable while its only approach is not (the
         # live Old Outpost trial proved exactly this). During the ordinary farm
         # NavigateThen child, attribute a transit failure to the requested
@@ -14757,7 +14780,7 @@ class FarmCircuitTask(BotTask):
         # reads RUNNING again (NavigateThenTask's zone containment), so the
         # rule above would take it as one on the way.
         seam = False
-        if not path and visit is not None and failure_map == visit.path:
+        if not path and visit is not None:
             # She went there for this farm: its lesson, as across a seam.
             path, seam = visit.home_map, True
         if not path:
@@ -16365,6 +16388,41 @@ class FarmCircuitTask(BotTask):
         if note is not None:
             note(waiting)
 
+    def _failed_visit(self, failure: dict) -> "farm_visits.FarmVisit | None":
+        """The visit a death or emergency recall belongs to: the one under
+        way, or one that ended within FARM_SEAM_FAILURE_SECONDS before it,
+        when it happened on the neighbour or on a map tiled to that (a
+        retreat over its other seam), not on her own farm's maps and not on
+        a maintenance trip, whose failures are no farm's."""
+        visit = self._visit
+        if visit is None and self._last_visit is not None:
+            last, ended = self._last_visit
+            when = float(failure.get("time", 0.0) or 0.0)
+            if when - ended <= self.FARM_SEAM_FAILURE_SECONDS:
+                visit = last
+        where = str(failure.get("map", ""))
+        legs = {path for path, _ in self.legs}
+        if (visit is None or visit.home_map not in legs or where in legs or
+                any(getattr(self, name, None) is not None
+                    for name in self.SERVICE_ATTRIBUTES)):
+            return None
+        return visit if where == visit.path or any(
+            where == path for path, _, _ in
+            self.graph._seam_neighbours(visit.path)) else None
+
+    def _swap_farm(self, child: NavigateThenTask) -> None:
+        """Put ``child`` in place of her farm child, for a visit or back
+        from one: a recall in flight and a hold on new pulls go with her."""
+        before, self.child = self.child, child
+        if (before is not None and isinstance(before.task, FarmTask) and
+                isinstance(child.task, FarmTask)):
+            for name in (*self.RECALL_STATE, "hold_new_pulls"):
+                if hasattr(before.task, name):
+                    setattr(child.task, name, getattr(before.task, name))
+            child.task.restart_sweep()
+        self._farm_started_at = 0.0
+        self._empty_spawn_since = 0.0
+
     def _visit_rating(self, client: AtrinikClient, path: str,
                       blocked) -> tuple[dict | None, str]:
         """The rating of the neighbouring map ``path`` for a visit, or None
@@ -16378,6 +16436,10 @@ class FarmCircuitTask(BotTask):
                 return None, "quarantined" if name[0] == "f" else "route-hazard"
         if path in blocked:
             return None, "route-death"
+        if any(isinstance(entry, dict) and path in entry.get("maps", ()) and
+               float(entry.get("until", 0.0) or 0.0) > now
+               for entry in (getattr(state, "farm_xp_yield", None) or {}).values()):
+            return None, "low-xp"
         residents = [spawn for spawn in self.graph.named_spawns.get(path, ())
                      if not spawn.peaceful]
         marked = out_of_league_marks(client)
@@ -16495,11 +16557,8 @@ class FarmCircuitTask(BotTask):
         self._visit = farm_visits.FarmVisit(
             path=path, home=self.child, home_map=home, started_at=now)
         self._visit_cleared[home] = now
-        self.child = child
-        child.task.patrol_seen.clear()
+        self._swap_farm(child)
         child.task.patrol_stalled = False
-        self._farm_started_at = 0.0
-        self._empty_spawn_since = 0.0
         self._visit_refusals = ""
         if recorder is not None:
             recorder("farm-visit-start",
@@ -16514,17 +16573,14 @@ class FarmCircuitTask(BotTask):
         if visit is None:
             return
         now = self.clock()
-        self.child = visit.home
-        if isinstance(visit.home.task, FarmTask):
-            visit.home.task.patrol_seen.clear()
+        self._swap_farm(visit.home)
+        self._last_visit = visit, time.time()
         if visit.arrived_at:
             self._visit_cleared[visit.path] = now
         if back_off:
             self._visit_retry[visit.path] = now + farm_visits.BACKOFF_SECONDS
             self._visit_children.pop(visit.path, None)
         self._visit_check_at = now + farm_visits.CHECK_SECONDS
-        self._farm_started_at = 0.0
-        self._empty_spawn_since = 0.0
         # Time and experience off her farm are not the spot's.
         self._tier_progress_at = None
         self._yield_at = None
@@ -16541,18 +16597,23 @@ class FarmCircuitTask(BotTask):
         if visit is None or self.child is None:
             return
         farm, now, where = self.child.task, self.clock(), client.state.map.path
+        busy = (self._busy_finishing_fight_or_loot(client, farm) or
+                self._farm_resting(client, farm))
         if where not in (visit.path, visit.home_map):
-            # A trip, a recall or a retreat took her elsewhere.
-            self._end_visit(client, "left")
+            # A recall or a retreat took her elsewhere, or the walk's route
+            # did: that neighbour is not tried again soon. A fight she took
+            # over one of the neighbour's seams is finished first.
+            if not busy or not any(
+                    where == path for path, _, _ in
+                    self.graph._seam_neighbours(visit.path)):
+                self._end_visit(client, "left", back_off=not visit.arrived_at)
             return
         if where == visit.path and not visit.arrived_at:
             visit.arrived_at = visit.active_at = now
             visit.exp = self._current_exp
         live = self._live_matching_targets(client, farm)
         if live:
-            farm.patrol_seen.clear()
-        busy = (self._busy_finishing_fight_or_loot(client, farm) or
-                self._farm_resting(client, farm))
+            farm.restart_sweep()
         if live or busy or self._current_exp > visit.exp:
             visit.active_at, visit.exp = now, self._current_exp
         if busy:
@@ -21223,6 +21284,11 @@ class FarmCircuitTask(BotTask):
                 any(getattr(self, name) is not None
                     for name in self.SERVICE_ATTRIBUTES)):
             self._note_waiting(client, False)
+        if self._visit is not None and any(
+                getattr(self, name) is not None
+                for name in self.SERVICE_ATTRIBUTES):
+            # A trip begins only between fights: the visit is over.
+            self._end_visit(client, "service")
         if await self._tick_running_service(client):
             return
         if await self._tick_town_curiosity(client):
@@ -21698,7 +21764,7 @@ class FarmCircuitTask(BotTask):
         if live_targets:
             self._empty_spawn_since = 0.0
             if isinstance(farm, FarmTask):
-                farm.patrol_seen.clear()
+                farm.restart_sweep()
         named_spawn_empty = bool(
             isinstance(farm, FarmTask) and farm.priority_spawns and
             self._has_proper_named_priority(farm))
