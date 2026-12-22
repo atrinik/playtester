@@ -97,7 +97,8 @@ RANGED_JOIN_RADIUS = 6
 # PR #97's hunger warning (alerts.HUNGRY_FOOD).
 HUNGRY_FOOD = 180
 # How long she waits for the server's answer to a bump, an apply, /who
-# or Find Traps. Never cut short by a text: damage may still follow it.
+# or Find Traps. Only a door that opened settles sooner:
+# damage may still follow any other text.
 ANSWER_SECONDS = 3.0
 # Her walk to the object: she stands still this long first (steps of the
 # trip's walk may still be under way), takes at most REACH_STEPS steps by her
@@ -120,6 +121,7 @@ QUEST_TRIP_SECONDS = 5.0
 # most this many steps away, with one try in this many seconds.
 RESTORE_SECONDS = 5 * 60.0
 RESTORE_STEPS = 12
+RESTORE_STEP_SECONDS = 1.5
 RESTORE_RETRY_SECONDS = 60.0
 # An offer lapses unless the trip or farm repeats it this often.
 OFFER_SECONDS = 2.0
@@ -1096,7 +1098,8 @@ def abandon(client: Any, reason: str) -> None:
             _unrestored(client, task.site, reason)
         task.fail(reason)
     elif task is not None and task.restoring is not None and (
-            reason != CONNECTION_LOST or state.restore is None):
+            reason != CONNECTION_LOST or state.restore is None) and \
+            not task.unrestored_logged:
         # Dropped for good, or in the middle of the pull back.
         _unrestored(client, task.site, reason)
     elif task is None and state.restore is not None and reason != CONNECTION_LOST:
@@ -1399,7 +1402,7 @@ class LockTrialTask(BotTask):
                 return
             self.stand = way[-1]
             self.before["walk_seconds"] = STUCK_SECONDS * WALK_CLICKS + \
-                STEP_SECONDS * len(way)
+                (RESTORE_STEP_SECONDS if self.restoring else STEP_SECONDS) * len(way)
         stood = self._stood_for(client)
         m = client.state.map
         if (m.world_x, m.world_y) == self.stand:
@@ -1658,15 +1661,18 @@ class LockTrialTask(BotTask):
                 # retreat fails (the connection lost, her death).
                 await self._retreat(client, new)
         finally:
-            self._write(client, "apply" if self.site.kind != "door" else "bump", outcome,
-                        state="forbidden")
+            back = self.phase == "restore"  # the pull that puts a lever back
+            self._write(client, "restore" if back else
+                        "apply" if self.site.kind != "door" else "bump", outcome,
+                        state="forbidden", attempt=not back)
             self._stop_day(client, f"{outcome} at {self.site.subject}")
             self._record(client, "lock-trial-retreat" if self.retreat else "lock-trial-failed",
                          f"{self.site.subject}: {outcome}")
             if self.site.changes_world and self.site.exp == 0:
                 self.unrestored_logged = True
                 self._record(client, "lock-trial-unrestored",
-                             f"{self.site.subject}: not restored ({outcome})")
+                             f"{self.site.subject}: "
+                             f"{'pulled back, then' if back else 'not restored'} ({outcome})")
         self._end(client, f"{outcome}: retreat" if self.retreat else outcome, failed=True)
         return True
 

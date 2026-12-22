@@ -1120,8 +1120,66 @@ class LockTrialWalkTests(LockTrialCase):
             self.assertEqual(self.lock(client, site(exp=0))["state"], "forbidden")
             self.assertTrue(lt.load_budget(self.memory(client), "Sera", time.time()).stopped)
             self.assertIsNone(client._lock_trial_offers.restore)
+            steps = [(step["action"], step["outcome"])
+                     for step in self.memory(client).interactions("Sera")]
+            self.assertEqual(steps[0], ("restore", "damaged"))
+            self.assertEqual(self.lock(client, site(exp=0))["attempts"], 0 if late else 1)
             self.directory = tempfile.TemporaryDirectory()
             self.addCleanup(self.directory.cleanup)
+
+    def test_healing_in_the_watch_does_not_hide_damage_by_the_pull_back(self):
+        client = self.client([site(exp=0)])
+        client.state.stats["hp"] = 40
+        with patch.object(lt, "preconditions", lambda *_: []):
+            task = self.pulled(client, site(exp=0))
+        client.state.stats["hp"] = 50
+        self.go(client, task, lt.WATCH_SECONDS)
+        self.assertEqual(task.phase, "restore")
+        client.state.stats["hp"] = 45
+        self.go(client, task, 30)
+        self.assertIn("damaged", task.error)
+
+    def test_a_connection_lost_in_the_pull_back_leaves_its_look_known(self):
+        # Pulled back already, or not: the look before the first pull tells.
+        for face, pulls in ((31, 2), (32, 3)):
+            client = self.client([site(exp=0)])
+            task = self.pulled(client, site(exp=0))
+            self.go(client, task, lt.WATCH_SECONDS)
+            self.assertEqual((task.phase, client.apply.await_count), ("restore", 2))
+            lt.disconnected(client)
+            self.shows(client, face)
+            self.put_back(client)
+            self.assertEqual(client.apply.await_count, pulls)
+            self.assertFalse(self.actions(client, "lock-trial-unrestored"))
+            self.directory = tempfile.TemporaryDirectory()
+            self.addCleanup(self.directory.cleanup)
+
+    def test_a_retreat_that_fails_records_the_lever_once(self):
+        client = self.client([site(exp=0)])
+        self.pulled(client, site(exp=0))
+        lt.disconnected(client)
+        self.now += 1.5
+        lt.offer(client, "navigation")
+        task = lt.pending(client)
+        self.walking(client)
+        self.go(client, task, 1.0)
+        self.say(client, "There is 1 player online.")
+        self.go(client, task, 0.5)
+        self.assertEqual(task.phase, "restore")
+        client.state.stats["hp"] = 20
+        client.clear_actions = AsyncMock(side_effect=ConnectionError("gone"))
+        with self.assertRaises(ConnectionError):
+            self.go(client, task, 1.0)
+        lt.abandon(client, lt.CONNECTION_LOST)
+        self.assertEqual(len(self.actions(client, "lock-trial-unrestored")), 1)
+
+    def test_another_object_keeps_its_look_for_a_restore(self):
+        statue = site("other", exp=0)
+        client = self.client([statue])
+        self.shows(client, 31)
+        task = lt.LockTrialTask(statue, lt.Resolution("apply"))
+        task._snapshot(client)
+        self.assertEqual(task.before["lever"], {4: (31, 0, 0)})
 
     def test_somebody_online_only_delays_a_restore(self):
         client = self.client([site(exp=0)])
