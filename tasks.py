@@ -11762,7 +11762,9 @@ class FarmTask(BotTask):
         """Whether what hits her does so from afar and in view: she is at or
         above her heal line, heals are not losing, every recent attacker is
         in view and nothing is within RETREAT_HOLD_DISTANCE."""
-        if self._outpaced_until > time.monotonic():
+        attackers = recent_hostile_attackers(client)
+        # A block or dodge alone does not name its attacker.
+        if not attackers or self._outpaced_until > time.monotonic():
             return False
         m = client.state.map
         cx, cy = m.width // 2, m.height // 2
@@ -11775,7 +11777,7 @@ class FarmTask(BotTask):
         return (ratio >= self.safety.heal_below and bool(seen) and
                 min(seen)[0] > self.RETREAT_HOLD_DISTANCE and
                 all(any(name in kind for _, kind in seen)
-                    for name in recent_hostile_attackers(client)))
+                    for name in attackers))
 
     async def invisible_contact_retreat(self, client: AtrinikClient) -> bool:
         """Backtrack toward recent safe ground when an attacker is off-screen."""

@@ -4105,7 +4105,7 @@ She waited for things to leave. Where she is in no other danger she now acts.
 Accepted limits: on the farm she does not run past a kind that out-healed
 her, as she would stay on its map with it behind her. While a far attacker's
 reach covers every other patrol square and she stands on one, she holds
-there; the no-XP check ends that farm.
+there; on a spot the analyzer chose, the no-XP check ends that farm.
 
 ## Safe squares and approach discipline (2026-11-26)
 

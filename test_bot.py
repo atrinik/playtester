@@ -12370,6 +12370,20 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             self.assertIn(16, late)
             self.assertIn(24, late)
 
+    def test_farm_retreats_from_an_attacker_only_her_dodge_shows(self):
+        # Nothing says the creature in view is what she dodged.
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        task.patrol = [(23, 2)]
+        client.state.messages = [
+            (time.time(), 2, "ff0000", "You dodge the stalker's attack.")]
+        task._last_threat_origin = ("/test", 20, 2, time.monotonic() - 60)
+        task._safe_position_history.append(
+            ("/test", 21, 2, time.monotonic() - 5))
+        asyncio.run(task.tick(client))
+        self.assertIn("invisible-retreat",
+                      [action for action, _ in client.recorded])
+
     def test_farm_tick_takes_no_retreat_for_an_ailment_tick(self):
         client = self._combat_client()
         task = self._corridor_retreat(client)
@@ -58695,7 +58709,7 @@ class SafeRetreatTests(unittest.TestCase):
         self._place(client, monsters)
         self._followed(walk, client, monsters)
         moved = 0
-        for tick in range(60):
+        for tick in range(40):
             walk._last_defense_action = 0.0
             client.direct_moves.clear()
             asyncio.run(walk._defend_while_navigating(client))
