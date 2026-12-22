@@ -1239,10 +1239,10 @@ class WorldGraph:
                                          child_base.get("slaying")) or ""
                             apartment_returns[region].append(
                                 (source, x, y, name or obj["arch"], automatic))
+                hidden = obj_type == "66" and any(
+                    str(one(attrs, flag, base.get(flag)) or "0") == "1"
+                    for flag in ("sys_object", "invisible"))
                 if obj_type == "66" and destination:
-                    hidden = any(
-                        str(one(attrs, flag, base.get(flag)) or "0") == "1"
-                        for flag in ("sys_object", "invisible"))
                     node.edges.append(MapEdge(
                         source, _resolve(source, destination), x, y,
                         int(one(attrs, "hp", base.get("hp")) or 0),
@@ -1308,7 +1308,7 @@ class WorldGraph:
                         node.edges.append(MapEdge(
                             source, source, x, y, int(one(attrs, "hp") or 0),
                             int(one(attrs, "sp") or 0), "exit",
-                            name or obj["arch"], automatic,
+                            name or obj["arch"], automatic, hidden,
                         ))
                     elif tiled not in (9, 10):
                         # exit_find() pairs destination-less exits of the same

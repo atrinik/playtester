@@ -154,7 +154,7 @@ Edge sources:
   such ladders were out of her reach).
 - **Auto-connected exits.** Other destination-less exits are paired within
   five tiles by type and subtype, as `exit_find()` does
-  (`navigation.py:875-883`, `896-907`; 470 such edges). Shop mats crossing a
+  (`navigation.py:875-883`, `896-907`; 172 such edges). Shop mats crossing a
   counter use this. Paying for unpaid stock walks across one
   (`ShopUpgradeSweepTask._checkout_goals`): on her own map, or on a tiled
   neighbour where the shop floor continues across the seam (Greyton's
