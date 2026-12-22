@@ -284,6 +284,84 @@ class KnowledgeCaptureTests(unittest.TestCase):
                          {"sign": "Beware: the bridge east is out.",
                           "item": "Forged for the first king of the valley."})
 
+    def test_only_what_stands_there_belongs_to_the_map_she_met_it_on(self):
+        from . import knowledge
+        content = self.client.authored_content
+        content.item_maps = {"moss gate key": {"/moss/vault"}, "tin key": {"/moss/a", "/moss/b"},
+                             "ring": {"/moss/vault"}}
+        content.stock = {"ring"}
+        for kind in ("npc", "sign", "magic_mouth", "door", "gate", "lever", "system"):
+            self.assertEqual(knowledge.home(kind, "x", "/town/square", content), "/town/square", kind)
+        for kind in ("book", "scroll", "painting", "item", "examine", "quest", "", "place"):
+            self.assertEqual(knowledge.home(kind, "x", "/town/square", content), "", kind)
+        # Only a key or special drop the content puts on one map has a home,
+        # wherever she examined it; a stock name or two maps give none.
+        for kind in ("item", "examine"):
+            self.assertEqual(knowledge.home(kind, "Moss Gate Key", "/town/square", content),
+                             "/moss/vault")
+            self.assertEqual(knowledge.home(kind, "tin key", "/town/square", content), "")
+            self.assertEqual(knowledge.home(kind, "ring", "/town/square", content), "")
+            self.assertEqual(knowledge.home(kind, "moss gate key", "/town/square", None), "")
+        read = {"kind": "book", "name": "Moss Lore", "map": "/town/square", "x": 4, "y": 5}
+        self.assertEqual(knowledge.placed([read], content),
+                         [{**read, "map": "", "x": None, "y": None,
+                           "read_on": {"map": "/town/square", "x": 4, "y": 5}}])
+        # Examined where it comes from, or never on a map: as it is.
+        for row in ({**read, "kind": "item", "name": "moss gate key", "map": "/moss/vault"},
+                    {"kind": "digest", "name": "Journal", "map": ""}):
+            self.assertEqual(knowledge.placed([row], content), [row])
+
+    def test_a_lead_and_a_fact_belong_where_their_source_does(self):
+        from . import knowledge
+        memory, content = self.client.memory, self.client.authored_content
+        for kind, name, text in (("npc", "Miller Tom", "Seek the old mill by the river."),
+                                 ("book", "Moss Lore", "Seek the moss vault under the hill.")):
+            row_id = knowledge.store(self.client, knowledge.Entry(
+                kind, f"{kind}:1", name, "live", text, map="/town/square", x=4, y=5, at=1.0))
+            memory.record_lead("Sera", {"kind": "place", "subject": name, "map": "/town/square",
+                                        "knowledge_id": row_id, "at": 1.0}, cap=10)
+        # A lead whose text is no longer kept: nothing says where it belongs.
+        memory.record_lead("Sera", {"kind": "item", "subject": "orphan", "map": "/town/square",
+                                    "knowledge_id": 999, "at": 1.0}, cap=10)
+        raw = memory.leads("Sera")
+        # What is stored stays: a row kept before this rule follows it too.
+        self.assertEqual({lead["map"] for lead in raw}, {"/town/square"})
+        leads = {lead["subject"]: lead for lead in knowledge.placed(raw, content)}
+        self.assertEqual({name: (lead["map"], (lead.get("read_on") or {}).get("map"))
+                          for name, lead in leads.items()},
+                         {"Miller Tom": ("/town/square", None), "Moss Lore": ("", "/town/square"),
+                          "orphan": ("", "/town/square")})
+        self.assertEqual([lead["subject"] for lead in memory.leads("Sera", status="open", limit=1)],
+                         [raw[0]["subject"]])
+        self.assertEqual(memory.leads("Sera", status="visited"), [])
+        facts = [{"kind": "tile-property", "map": "/town/square", "source_kind": kind,
+                  "source_name": ""} for kind in ("system", "book", None)]
+        self.assertEqual([fact["map"] for fact in knowledge.placed(facts, content)],
+                         ["/town/square", "", ""])
+
+    def test_the_content_says_which_keys_and_special_drops_have_a_home(self):
+        from .observations import AuthoredContent
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "arch").mkdir()
+            (root / "maps" / "moss").mkdir(parents=True)
+            (root / "arch" / "all.arc").write_text(
+                "Object key\ntype 21\nname key\nend\nObject ring\ntype 70\nname ring\nend\n"
+                "Object ogre\ntype 80\nname ogre\nend\nObject book\ntype 8\nname book\nend\n")
+            head = "arch map\nname Moss\nend\n"
+            (root / "maps" / "moss" / "vault").write_text(
+                head + "arch ogre\nx 1\ny 1\narch ring\nname ring of Moss\nend\nend\n"
+                "arch key\nname Moss Gate Key\nx 2\ny 2\nend\narch key\nx 3\ny 3\nend\n"
+                "arch ring\nname ogre\nx 3\ny 3\nend\n"
+                "arch key\nname tin key\nx 4\ny 4\nend\narch book\nname Moss Lore\nx 5\ny 5\nend\n")
+            (root / "maps" / "moss" / "hut").write_text(
+                head + "arch key\nname tin key\nx 1\ny 1\nend\n")
+            content = AuthoredContent.scan(root)
+        for name in ("moss gate key", "ring of moss"):
+            self.assertEqual(content.item_home(name), "/moss/vault", name)
+        for name in ("key", "ring", "ogre", "tin key", "moss lore", "unheard of", ""):
+            self.assertEqual(content.item_home(name), "", name)
+
     def test_each_kind_is_kept_to_its_cap(self):
         from . import knowledge
         from unittest.mock import patch

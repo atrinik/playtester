@@ -235,7 +235,9 @@ class AuthoredContent:
     archetype name, case folded, so a creature in view is told from a
     player and an examined item is known to be authored; ``book_titles``
     the authored names of the books carrying each message; ``materials``
-    the material names the server prefixes to item names.
+    the material names the server prefixes to item names; ``stock`` the
+    names among them any archetype has, and ``item_maps`` the maps that
+    place an object under a name of the map's own (``item_home``).
     """
     texts: set[str] = field(default_factory=set)
     sources: dict[tuple[str, int, int], list[AuthoredSource]] = field(default_factory=dict)
@@ -246,6 +248,8 @@ class AuthoredContent:
     names: set[str] = field(default_factory=set)
     book_titles: dict[str, set[str]] = field(default_factory=dict)
     materials: set[str] = field(default_factory=set)
+    stock: set[str] = field(default_factory=set)
+    item_maps: dict[str, set[str]] = field(default_factory=dict)
 
     def at(self, map_path: str, x: int, y: int) -> list[AuthoredSource]:
         return self.sources.get((map_path, x, y), [])
@@ -255,6 +259,7 @@ class AuthoredContent:
         """Scan ``root``'s ``arch`` and ``maps`` (or only ``maps``)."""
         content = cls()
         defaults = content._scan_arch(root / "arch")
+        content.stock = set(content.names)
         map_root = root / "maps"
         for path in (sorted(map_root.rglob("*")) if maps is None else maps):
             try:
@@ -273,6 +278,16 @@ class AuthoredContent:
         """The authored name of a book with this message, or ""."""
         titles = self.book_titles.get(digest)
         return min(titles) if titles else ""
+
+    def item_home(self, name: str) -> str:
+        """The one map an item of this name comes from, or "": a key or a
+        special drop (lying there, in a container, or carried by a
+        creature) the map itself names. A name an archetype has too can be
+        found anywhere, and one that several maps place belongs to none of
+        them."""
+        name = normalize(name).casefold()
+        maps = self.item_maps.get(name, ())
+        return next(iter(maps)) if len(maps) == 1 and name not in self.stock else ""
 
     def _add_book(self, digest: str, name: str, title: str) -> None:
         if digest and name:
@@ -410,6 +425,8 @@ class AuthoredContent:
             obj_type = int(obj.get("type") or base.get("type") or 0)
         except ValueError:
             return
+        if obj.get("name") and obj_type != c.TYPE_BOOK:
+            self.item_maps.setdefault(normalize(obj["name"]).casefold(), set()).add(key)
         if obj_type == c.TYPE_CONTAINER and not parents and obj.get("random_books"):
             try:
                 square = (int(obj.get("x") or 0), int(obj.get("y") or 0))

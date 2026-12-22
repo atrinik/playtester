@@ -755,7 +755,9 @@ TOOLS: tuple[Tool, ...] = (
           "her world knowledge under 'world' (NPC dialogue, books, signs, "
           "paintings and item stories she met, newest first, with 'world_counts' "
           "by kind) and her 'leads' (places, quests and item hints a local "
-          "model drew from it, label 'lead'). Never present a hypothesis "
+          "model drew from it, label 'lead'). A row's 'map' is the place it "
+          "belongs to; 'read_on' is only where she happened to read or examine "
+          "it, never what it is about. Never present a hypothesis "
           "or a lead as true.", get_knowledge, {
               "kind": _string("Only observations of this source kind (see 'counts')."),
               "limit": _integer("Newest observations to return.", minimum=1, maximum=200),
