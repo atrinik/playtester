@@ -16471,7 +16471,7 @@ class TaskEngine:
         return f"{text} ({context})" if context else text
 
     def set_task(self, task: BotTask | None) -> None:
-        if task is not self.task:
+        if task is None or task is not self.task:
             # A lock trial belongs to the task that offered it: a Stop or a
             # new task drops it. A lever left pulled is recorded on a Stop,
             # and still put back when another task goes on.

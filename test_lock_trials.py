@@ -1220,6 +1220,56 @@ class LockTrialWalkTests(LockTrialCase):
             self.directory = tempfile.TemporaryDirectory()
             self.addCleanup(self.directory.cleanup)
 
+    def test_harm_seen_only_by_the_switch_is_never_pulled_again(self):
+        from .tasks import BotTask, TaskEngine
+        for harm in ("damage", "spawn", "retreating"):
+            client = self.client([site(exp=0)])
+            task = self.pulled(client, site(exp=0))
+            engine = TaskEngine(client)
+            engine.task = task.engine_task = BotTask("autoplay")
+            if harm == "spawn":
+                self.hostile(client, 3, 0)
+            else:
+                client.state.stats["hp"] = 30
+            if harm == "retreating":
+                # Go here is pressed while she sends her retreat.
+                client.clear_actions = AsyncMock(
+                    side_effect=lambda: engine.set_task(BotTask("go-here")))
+                asyncio.run(task.tick(client))
+            else:
+                engine.set_task(BotTask("go-here"))
+            self.assertIsNone(client._lock_trial_offers.restore, harm)
+            self.assertEqual(self.lock(client, site(exp=0))["state"], "forbidden", harm)
+            self.assertTrue(lt.load_budget(self.memory(client), "Sera", time.time()).stopped)
+            self.assertEqual(len(self.actions(client, "lock-trial-unrestored")), 1, harm)
+            self.directory = tempfile.TemporaryDirectory()
+            self.addCleanup(self.directory.cleanup)
+
+    def test_a_login_that_emptied_her_state_is_no_harm(self):
+        client = self.client([site(exp=0)])
+        self.pulled(client, site(exp=0))
+        client.state.map.path = ""
+        client.state.stats.clear()
+        lt.disconnected(client)
+        self.assertIsNotNone(client._lock_trial_offers.restore)
+
+    def test_a_stop_while_idle_ends_a_restore_too(self):
+        from .tasks import TaskEngine
+        client = self.client([site(exp=0)])
+        self.pulled(client, site(exp=0))
+        lt.disconnected(client)
+        TaskEngine(client).set_task(None)
+        self.assertIsNone(client._lock_trial_offers.restore)
+        self.assertEqual(len(self.actions(client, "lock-trial-unrestored")), 1)
+
+    def test_a_trial_of_a_task_that_is_gone_keeps_its_lever(self):
+        from .tasks import BotTask, TaskEngine
+        client = self.client([site(exp=0)])
+        task = self.pulled(client, site(exp=0))
+        task.engine_task = BotTask("gone")
+        self.assertFalse(asyncio.run(TaskEngine(client)._tick_lock_trial(BotTask("now"))))
+        self.assertIsNotNone(client._lock_trial_offers.restore)
+
     def test_somebody_online_only_delays_a_restore(self):
         client = self.client([site(exp=0)])
         self.pulled(client, site(exp=0))

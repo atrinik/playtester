@@ -1095,7 +1095,12 @@ def abandon(client: Any, reason: str) -> None:
         if state.restore is not None and not plays_on:
             _unrestored(client, state.restore.site, reason)
         return
-    if task is not None and task.status == TaskStatus.RUNNING and task.left_pulled:
+    harm = task.unseen_harm(client, reason) if task is not None and plays_on else ""
+    if harm:
+        # It came since her last look: never pulled again, not even back.
+        task.forbid(client, harm)
+        task.fail(harm)
+    elif task is not None and task.status == TaskStatus.RUNNING and task.left_pulled:
         if plays_on:
             task.leave_pulled(client, reason)
         else:
@@ -1639,10 +1644,9 @@ class LockTrialTask(BotTask):
                 max(abs(x - cx), abs(y - cy)) <= SPAWN_RADIUS and
                 not is_player(obj, own, content) and not _peaceful(client, obj, node)]
 
-    async def _surprise(self, client: Any) -> bool:
-        """A spawn, damage or map change since the act: the trial ends at
-        once, the object is forbidden and the day's trials stop; on a spawn
-        or damage she retreats (``_retreat``)."""
+    def _harm(self, client: Any) -> tuple[str, list[tuple[int, int]]]:
+        """A spawn, damage or map change since the act, or "", and what
+        came."""
         m = client.state.map
         outcome = ""
         new: list[tuple[int, int]] = []
@@ -1657,8 +1661,45 @@ class LockTrialTask(BotTask):
             if new:
                 outcome = "spawned"
                 self.effects["spawned"] = len(new)
+        return outcome, new
+
+    def unseen_harm(self, client: Any, reason: str) -> str:
+        """What a pull did that its next tick would have seen, as the trial
+        is dropped for ``reason``. A lost connection's empty map and stats
+        say nothing."""
+        if self.status != TaskStatus.RUNNING or self.phase not in ("watch", "restore") or \
+                self.unrestored_logged:
+            return ""
+        if reason == CONNECTION_LOST and (client.state.map.path != self.before.get("map") or
+                                          "hp" not in client.state.stats):
+            return ""
+        return self._harm(client)[0]
+
+    def forbid(self, client: Any, outcome: str) -> None:
+        """Record a harmful act: the object forbidden, the day's trials
+        stopped, and a lever she leaves for good."""
+        back = self.phase == "restore"  # the pull that puts a lever back
+        self._write(client, "restore" if back else
+                    "apply" if self.site.kind != "door" else "bump", outcome,
+                    state="forbidden", attempt=not back)
+        self._stop_day(client, f"{outcome} at {self.site.subject}")
+        self._record(client, "lock-trial-retreat" if self.retreat else "lock-trial-failed",
+                     f"{self.site.subject}: {outcome}")
+        if self.site.changes_world and self.site.exp == 0:
+            self._record(client, "lock-trial-unrestored",
+                         f"{self.site.subject}: "
+                         f"{'pulled back, then' if back else 'not restored'} ({outcome})")
+        self.unrestored_logged = True
+
+    async def _surprise(self, client: Any) -> bool:
+        """Harm since the act: the trial ends at once, the object is
+        forbidden and the day's trials stop; on a spawn or damage she
+        retreats (``_retreat``)."""
+        outcome, new = self._harm(client)
         if not outcome:
             return False
+        # Said below, whatever drops the trial while she retreats.
+        self.unrestored_logged = True
         self.retreat = outcome in ("spawned", "damaged")
         try:
             if self.retreat:
@@ -1666,18 +1707,7 @@ class LockTrialTask(BotTask):
                 # retreat fails (the connection lost, her death).
                 await self._retreat(client, new)
         finally:
-            back = self.phase == "restore"  # the pull that puts a lever back
-            self._write(client, "restore" if back else
-                        "apply" if self.site.kind != "door" else "bump", outcome,
-                        state="forbidden", attempt=not back)
-            self._stop_day(client, f"{outcome} at {self.site.subject}")
-            self._record(client, "lock-trial-retreat" if self.retreat else "lock-trial-failed",
-                         f"{self.site.subject}: {outcome}")
-            if self.site.changes_world and self.site.exp == 0:
-                self.unrestored_logged = True
-                self._record(client, "lock-trial-unrestored",
-                             f"{self.site.subject}: "
-                             f"{'pulled back, then' if back else 'not restored'} ({outcome})")
+            self.forbid(client, outcome)
         self._end(client, f"{outcome}: retreat" if self.retreat else outcome, failed=True)
         return True
 
