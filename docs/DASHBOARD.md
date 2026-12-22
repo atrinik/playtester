@@ -138,9 +138,11 @@ free spot beside what it came from, its place or its group, if it can
 without its area growing over another. Positions, folded groups, the kinds
 switched off and the view are kept in the browser (`localStorage`), one set
 for each grouping, so they survive a reload. A changed window size keeps the
-same spot in the middle. When her memory is locked, or the bot is still
-starting, the answer is incomplete and the graph stays as it was; the first
-layout, which is kept, waits for a complete one.
+same spot in the middle. While her memory is locked the graph stays as
+it was. It also does for a minute when an answer has no knowledge, as before
+she is in the game, or no places; after that the answer is taken as it is.
+The first drawing after a load waits for a complete answer by the same rules
+(`keepAnswer` and `readyToDraw`).
 
 **Moving around.** Drag, wheel or pinch, the buttons, or the keyboard:
 arrows step to the nearest node, Page Up and Page Down go out to its group

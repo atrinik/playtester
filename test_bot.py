@@ -41520,10 +41520,10 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("if (was && !n.area) ele.position({ ...spot(n) });", section)
         self.assertNotIn(".layout(", section)
         self.assertIn("autoungrabify: true", section)
-        # A locked database answers with nothing: her knowledge stays drawn.
-        self.assertIn("!wholeAnswer(k) && mind.knowledge && wholeAnswer(mind.knowledge) ? { ...mind.knowledge, late: true } : k", section)
-        # So is one from a bot still starting; the first layout waits too.
-        self.assertIn("return !k.busy && rows.length > 0 && (Object.keys(k.places || {}).length > 0 || !rows.some(r => r.map));", section)
+        # Which answers are shown, and when the first picture is drawn
+        # (test_mind_graph.py runs both rules).
+        self.assertIn("mind.knowledge = keepAnswer(mind.knowledge, k, Date.now());", section)
+        self.assertIn("mind.waiting = !cy.nodes().length && !readyToDraw(", section)
         self.assertIn("if (mind.waiting) return;", section)
         # The text list is drawn whatever happens to the graph.
         self.assertIn("try { renderGraph(); } catch (error) { console.error(error); graphNote(GRAPH_FAILED); }\n  renderLore();", section)

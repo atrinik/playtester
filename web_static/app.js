@@ -1567,7 +1567,7 @@ $("#feedback-repo").onchange = pollFeedback;
 // markup: every text here comes from her memory or the server. Nothing
 // here posts anything.
 const VIEW_KEY = "observer.view";
-const mind = { knowledge: null, feedback: null, sera: null, busy: false, at: 0, graph: null, selected: "", kept: {}, since: Date.now(), loreSig: "", slowSig: "", group: "place" };
+const mind = { knowledge: null, feedback: null, sera: null, busy: false, at: 0, graph: null, selected: "", kept: {}, since: 0, loreSig: "", slowSig: "", group: "place" };
 try { if (localStorage.getItem("observer.graph-group") === "topic") mind.group = "topic"; } catch { /* private mode */ }
 // The most rows of each list /api/knowledge sends (web_server.WORLD_LIMIT):
 // pollMind asks for that many, which is all she has.
@@ -1944,7 +1944,7 @@ function knowledgeModel() {
     if (w.source_key && kind !== "journal") bySource.set(w.source_key, id);
   }
   // How many of a source's texts did not come with the answer.
-  const counted = (n, o) => { n.got = (n.got || 0) + 1; n.more = Math.max(0, (o.texts || 0) - n.got); };
+  const counted = (n, o) => { n.more = Math.max(0, (o.texts || 0) - n.texts.length); };
   for (const o of k.observations || []) {
     // A text kept as world knowledge too is one node, not two.
     const twin = bySource.get(o.source_key);
@@ -2226,6 +2226,31 @@ function graphPlan(model, tree, folded, hidden) {
   return { nodes, edges: [...edges.values()], things: things.length, standIn };
 }
 
+// An answer can lack her knowledge: her memory was locked (busy), or she is
+// not in the game yet (no rows). One whose maps have no places lacks those.
+const answerRows = k => [...(k.world || []), ...(k.leads || []), ...(k.facts || []), ...(k.observations || [])];
+function wholeAnswer(k) {
+  const rows = answerRows(k);
+  return !k.busy && rows.length > 0 && (Object.keys(k.places || {}).length > 0 || !rows.some(r => r.map));
+}
+// The knowledge to show after an answer. What was there stays while her
+// memory is locked, and for a minute when the answer lacks something for
+// another reason; after that it is taken as it is (she may have forgotten
+// all, or be someone else).
+const PATIENCE = 60000;
+function keepAnswer(had, k, now) {
+  if (!had || wholeAnswer(k) || !answerRows(had).length) return k;
+  const late = had.late || now;
+  return k.busy || now - late < PATIENCE ? { ...had, late } : k;
+}
+// Whether the first picture can be drawn: new positions are kept and the view
+// is fitted to it, so it waits for all of her knowledge, and a little for her
+// quests and lessons (another poll). An answer that still lacks something
+// after a minute is drawn as it is.
+function readyToDraw(k, slowHere, waited) {
+  return wholeAnswer(k) ? slowHere || waited > 12000 : !k.busy && waited > PATIENCE;
+}
+
 // ----- the graph on the page: drawn by Cytoscape.js -----
 const GROUP_KEY = "observer.graph-group", GRAPH_KEY = "observer.graph.";
 const byTopic = () => mind.group === "topic";
@@ -2369,12 +2394,7 @@ function renderGraph() {
   renderGraphChips(tree);
   const cy = openGraph();
   if (!cy) { if (typeof cytoscape !== "function") graphNote(GRAPH_FAILED); return; }
-  // The first picture is kept, so it waits for all of her knowledge, and for
-  // her quests and lessons (another poll); a bot without a map graph gets
-  // one after a minute.
-  const waited = Date.now() - mind.since, k = mind.knowledge;
-  const ready = wholeAnswer(k) || (!k.busy && waited > 60000 && (k.world || []).length > 0);
-  mind.waiting = !memory.at.size && (!ready || (!Object.keys(slow).length && waited < 12000));
+  mind.waiting = !cy.nodes().length && !readyToDraw(mind.knowledge, memory.at.size > 0 || Object.keys(slow).length > 0, Date.now() - mind.since);
   graphNote(mind.waiting ? "Waiting for her knowledge…" : "");
   if (mind.waiting) return;
   const at = arrangeGraph(tree, memory.at, Math.min(2.4, Math.max(0.7, wrap.clientWidth / wrap.clientHeight)));
@@ -2455,7 +2475,8 @@ function revealNode(id, scroll) {
   mind.selected = id;
   // A group shows for what it holds or what names it: those kinds on too.
   if (tree && tree.isGroup(id) && !(mind.plan && mind.plan.nodes.some(n => n.id === id))) {
-    for (const x of tree.nodes.values()) if (tree.near.get(id).has(x.id) || tree.above(x.id).includes(id)) memory.hidden.delete(x.kind);
+    const within = x => x === id || tree.above(x).includes(id);
+    for (const x of tree.nodes.values()) if (within(x.id) || [...tree.near.get(x.id)].some(within)) memory.hidden.delete(x.kind);
   }
   saveGraph(); renderGraph(); goToNode(id);
   if (scroll) $("#m-graph-wrap").scrollIntoView({ block: "nearest", behavior: stillMotion() ? "auto" : "smooth" });
@@ -2722,25 +2743,18 @@ mind.graphable = v => !!mind.cy && !!mind.model && mind.model.nodes.has(v.id);
 $("#m-lore-search").oninput = renderLore;
 
 // ----- polling and redraws -----
-// Whether an answer has her knowledge, and places for its maps (none until
-// the bot has read its map graph).
-function wholeAnswer(k) {
-  const rows = [...(k.world || []), ...(k.leads || []), ...(k.facts || []), ...(k.observations || [])];
-  return !k.busy && rows.length > 0 && (Object.keys(k.places || {}).length > 0 || !rows.some(r => r.map));
-}
 async function pollMind(now = false) {
   if (!mindShown() || mind.busy) return;
   if (!now && Date.now() - mind.at < 15000) return;
   mind.busy = true;
   mind.at = Date.now();
+  mind.since = mind.since || mind.at;
   try {
     const [k, f] = await Promise.all([
       fetch("/api/knowledge?per_source=3&fact_limit=10000&world_limit=10000&lead_limit=10000&links=1", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
       fetch("/api/feedback?limit=30", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
     ]);
-    // Her memory was locked, or the bot is still starting: the answer is
-    // incomplete, not her knowledge gone.
-    if (k) mind.knowledge = !wholeAnswer(k) && mind.knowledge && wholeAnswer(mind.knowledge) ? { ...mind.knowledge, late: true } : k;
+    if (k) mind.knowledge = keepAnswer(mind.knowledge, k, Date.now());
     if (f) mind.feedback = f;
     // Never answered yet: say so rather than leave "Loading…".
     if (!mind.knowledge) fill($("#m-lore"), [], "Her knowledge is unavailable; trying again shortly.");

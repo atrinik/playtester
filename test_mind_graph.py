@@ -114,7 +114,7 @@ class MindGraphTests(unittest.TestCase):
     def test_a_text_kept_twice_is_one_node(self):
         nodes = self.run_page("""
             return [...knowledgeModel().nodes.values()].map(n => [n.id, n.texts.length, n.more || 0]);""")
-        self.assertIn(["sign:sign:inn sign", 2, 3], nodes)
+        self.assertIn(["sign:sign:inn sign", 2, 2], nodes)
         self.assertNotIn("reading:sign:inn sign", [node[0] for node in nodes])
         # Texts that stay in her memory are counted.
         self.assertIn(["reading:examine:reed hat", 1, 6], nodes)
@@ -189,6 +189,38 @@ class MindGraphTests(unittest.TestCase):
             const n = knowledgeModel().nodes;
             return ["sign:sign:long sign", "book:book:long book"].map(id => n.get(id).texts.map(t => [t.text.length, t.cut]));""", data)
         self.assertEqual(out, [[[len(long), 0]], [[400, len(long) - 400]]])
+
+    def test_an_incomplete_answer_never_replaces_what_she_knows(self):
+        out = self.run_page("""
+            const whole = mind.knowledge, empty = { world: [], leads: [], facts: [], observations: [] };
+            const busy = { ...empty, busy: true }, bare = { ...whole, places: {}, regions: {} }, next = { ...whole, facts: [] };
+            const rows = k => [answerRows(k).length, !!k.late];
+            const turns = (had, ...answers) => answers.map(([k, at]) => rows(had = keepAnswer(had, k, at)));
+            return { all: rows(whole)[0], next: rows(next)[0],
+              first: turns(null, [busy, 1], [whole, 2]),
+              locked: turns(whole, [busy, 1000], [busy, 900000], [next, 900001]),
+              gone: turns(whole, [empty, 1000], [empty, 50000], [empty, 61001], [busy, 61002], [next, 61003]),
+              bare: turns(bare, [busy, 1000], [whole, 2000]),
+              noPlaces: turns(whole, [bare, 1000], [bare, 61001]) };""")
+        every, fewer = out["all"], out["next"]
+        self.assertGreater(every, fewer)
+        self.assertEqual(out["first"], [[0, False], [every, False]])
+        # Locked for however long; the next whole answer is taken.
+        self.assertEqual(out["locked"], [[every, True], [every, True], [fewer, False]])
+        # Really nothing, or someone else: believed after a minute.
+        self.assertEqual(out["gone"], [[every, True], [every, True], [0, False], [0, False], [fewer, False]])
+        # Rows without places are still what she knows.
+        self.assertEqual(out["bare"], [[every, True], [every, False]])
+        self.assertEqual(out["noPlaces"], [[every, True], [every, False]])
+
+    def test_the_first_picture_waits_for_all_of_it_but_not_for_ever(self):
+        out = self.run_page("""
+            const whole = mind.knowledge, empty = { world: [], leads: [], facts: [], observations: [] };
+            const kinds = { whole, empty, busy: { ...empty, busy: true }, bare: { ...whole, places: {} }, mapless: { ...empty, facts: [{ id: 1, map: "" }] } };
+            return Object.fromEntries(Object.entries(kinds).map(([name, k]) => [name, [readyToDraw(k, true, 0), readyToDraw(k, false, 5000), readyToDraw(k, false, 13000), readyToDraw(k, true, 61000)]]));""")
+        self.assertEqual(out, {"whole": [True, False, True, True], "mapless": [True, False, True, True],
+                               "empty": [False, False, False, True], "bare": [False, False, False, True],
+                               "busy": [False] * 4})
 
     def test_thousands_of_nodes_are_laid_out_and_all_drawn(self):
         data = knowledge()
