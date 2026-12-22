@@ -7892,10 +7892,14 @@ class FarmTask(BotTask):
             return ("cone", spell, shot) if shot is not None else ("melee", None, None)
         if not self.graded_build(client):
             spell = self.cone_caster_spell(client)
-            self._pack_split_reason = (
-                "cannot-cast" if spell is None else
-                self.cone_pack_hopeless(client, fighters, spell))
-            return ("" if self._pack_split_reason else "cone"), spell, None
+            reason = ("cannot-cast" if spell is None else
+                      self.cone_pack_hopeless(client, fighters, spell))
+            shot = (self.best_cone_shot(
+                client, [entry for entry in fighters
+                         if entry[0] <= self.CONE_MAX_RANGE],
+                fight_ids, min_covered=2) if not reason else None)
+            self._pack_split_reason = reason or ("" if shot else "no-shot")
+            return ("cone" if shot else ""), spell, shot
         if "split" in self.pack_tactics(client, fighters):
             self._pack_split_reason = "lesson-split"
             return "", None, None

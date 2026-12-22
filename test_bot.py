@@ -15255,8 +15255,19 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
     def test_three_outclassed_within_four_tiles_are_a_pack_again(self):
         """Four level 16 golems within 4 tiles are a pack for her at level
-        37 (OUTCLASSED_PACK): she splits them, combat off."""
+        37 (OUTCLASSED_PACK). She wins it with her weapon, as on her farm
+        (FarmTask.attack_now); five are too many, and she splits them,
+        combat off."""
         client, task = self._exit_room(golem_level=16)
+        self._hit(client, "lava golem")
+        self._corner(task, client)
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.combat, [True])
+        self.assertEqual(len(client.targets), 1)
+        self.assertEqual(client.direct_moves, [])
+        client, task = self._exit_room(golem_level=16)
+        client.state.map.tile(10, 6).objects[3] = MapObject(
+            3, 1, 0, 0, name="lava golem", target_id=950, target_hp=100)
         self._hit(client, "lava golem")
         self._corner(task, client)
         self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
@@ -62294,7 +62305,7 @@ class AttackOnTheWayTests(unittest.TestCase):
             with self.subTest(name):
                 client, walk = self.walk((9, 8), (10, 8), **options)
                 if name == "dangerous":
-                    client.state.map.tile(5, 8).objects[3] = MapObject(
+                    client.state.map.tile(3, 8).objects[3] = MapObject(
                         3, 1, 0, 0, name="troll", target_id=300, target_hp=100)
                 self.pressed(client, walk)
                 self.assertEqual(self.base.casts(client), [])
@@ -62362,6 +62373,149 @@ class AttackOnTheWayTests(unittest.TestCase):
                             self.assertEqual(shot.dangerous, 0)
                     if not corner:
                         self.assertEqual(client.fired, [])
+
+    def march(self, client, walk, ticks=30, *, hp=None, damage=5, who="kobold"):
+        """``ticks`` half seconds under its hits, walking on whenever the
+        defence lets her: whether it stopped her, tick by tick."""
+        offset = time.time() - self.now
+        stopped = []
+        with patch("time.time", lambda: self.now + offset):
+            for _ in range(ticks):
+                self.now += 0.5
+                walk.navigation._last_progress = self.now
+                self.hits(client, who, damage)
+                if hp is not None:
+                    client.state.stats["hp"] = hp
+                stopped.append(self.base.defend(client, walk))
+                if not stopped[-1]:
+                    walk._last_moved_at = self.now
+        return stopped
+
+    def test_one_she_cannot_get_at_stops_no_walk(self):
+        """Three squares off, with no mana for the cone: she walks on, on
+        either walk, rather than stand under its hits."""
+        for farm in (False, True):
+            with self.subTest(farm=farm):
+                client, walk = self.walk((11, 8), farm=farm, sp=20)
+                self.assertNotIn(True, self.march(client, walk))
+                self.assertNotIn(True, client.combat)
+
+    def test_a_fight_that_goes_nowhere_ends(self):
+        client, walk = self.walk((9, 8), sp=20)
+        stopped = self.march(client, walk, 60)
+        self.assertTrue(stopped[6])
+        # Her swings took nothing off it for 10 s: she walks on, and does
+        # not turn back to it at once.
+        self.assertNotIn(True, stopped[30:])
+        # Hurting it, she stays at it.
+        client, walk = self.walk((9, 8), sp=20)
+        kobold = client.state.map.tile(9, 8).objects[3]
+        self.march(client, walk, 6)
+        for health in (80, 60, 40):
+            client.state.map.tile(9, 8).objects[3] = dataclasses.replace(
+                kobold, target_hp=health)
+            self.assertNotIn(False, self.march(client, walk, 14))
+
+    def test_she_walks_on_when_the_fight_is_no_longer_worth_it(self):
+        def futile(client, walk):
+            walk._attack_helper._cone_futile_ids.update(
+                {tag: self.now + 600 for tag in (100, 101)})
+
+        def hurt(client, walk):
+            client.state.stats["hp"] = 150
+
+        def drained(client, walk):
+            client.state.stats["sp"] = 5
+        for name, change in (("futile", futile), ("hurt", hurt), ("drained", drained)):
+            with self.subTest(name):
+                client, walk = self.walk((9, 8), (10, 8), heal=False)
+                client.state.stats.update(sp=400, maxsp=400)
+                # Longer than TRANSIT_CORNERED_SECONDS, her cones landing.
+                with patch.object(FarmTask, "_settle_cone_effect"):
+                    self.assertTrue(self.march(client, walk, 14)[-1])
+                casts = self.casts(client)
+                self.assertTrue(casts)
+                change(client, walk)
+                stopped = self.march(
+                    client, walk, 30, hp=client.state.stats["hp"])
+                self.assertEqual(self.casts(client), casts)
+                if name == "hurt":
+                    # With no heal, the critical escape runs, as before.
+                    self.assertIn("navigation-critical-escape",
+                                  self.base.actions(client))
+                    continue
+                self.assertNotIn(True, stopped[2:])
+                self.assertEqual(client.direct_moves, [])
+
+    def test_a_neutral_farms_walk_fights_or_walks_on(self):
+        client, walk = self.walk((9, 8), (10, 8), farm=True)
+        walk.task.neutral_targets = True
+        stopped = self.march(client, walk, 10)
+        self.assertTrue(stopped[-1])
+        self.assertTrue(self.casts(client))
+        self.assertEqual(client.direct_moves, [])
+
+    def test_a_caster_without_a_shot_at_two_walks_on(self):
+        # One on either side: no cone covers both.
+        client, _, walk = self.base.walk((6, 8), (10, 8), transit=True, errand="aoe")
+        client.state.stats.update(dam=65, weapon_speed=2.25, level=64)
+        walk.navigation.graph.monster_level = lambda *_, **__: 60
+        self.assertNotIn(True, self.march(client, walk))
+        self.assertEqual((client.fired, client.direct_moves), ([], []))
+
+    def test_a_careful_walk_keeps_its_early_lines(self):
+        from .navigation import RecoveryTask
+        for careful in (False, True):
+            with self.subTest(careful=careful):
+                client, walk = self.walk((9, 8))
+                if careful:
+                    RecoveryTask._careful(
+                        RecoveryTask, walk)
+                    self.assertTrue(walk.careful)
+                maxhp = client.state.stats["maxhp"]
+                self.march(client, walk, 12, hp=int(maxhp * 0.62))
+                self.assertEqual(bool(self.base.casts(client)), not careful)
+
+    def test_losing_heals_end_the_fight(self):
+        client, walk = self.walk((9, 8), (10, 8))
+        with patch("atrinik_bot.navigation.healing_outpaced", lambda *_: True):
+            self.pressed(client, walk)
+        self.assertNotIn("navigation-pressed", self.base.actions(client))
+        self.assertEqual(self.base.casts(client), [])
+
+    def test_a_peaceful_creature_set_aside_is_not_burnt(self):
+        client, walk = self.walk(*self.base.CORNER, walls=self.base.CORNER_WALLS)
+        walk.navigation.graph.nodes["/road"].peaceful_identities.add("cow")
+        client.state.map.tile(6, 10).objects[3] = MapObject(
+            3, 1, 0, 0, name="cow", target_id=300, target_hp=100)
+        shots = []
+        send = FarmTask.send_cone_cast
+
+        async def spy(task, client, spell, shot):
+            shots.append(shot)
+            return await send(task, client, spell, shot)
+        self.hits(client)
+        QuestTests._corner(walk, client)
+        with patch.object(FarmTask, "send_cone_cast", spy), \
+                patch("atrinik_bot.navigation.target_set_aside",
+                      lambda state, target_id: target_id == 300):
+            self.base.defend(client, walk)
+        for shot in shots:
+            self.assertNotIn(300, shot.covered)
+            self.assertEqual(shot.dangerous, 0)
+
+    def test_a_player_hitting_her_is_run_from_not_fought(self):
+        client, walk = self.walk(hp=60, heal=False)
+        client.state.map.tile(9, 8).objects[3] = MapObject(
+            3, 1, 0, 0, name="Somebody", target_id=300, name_color="ffffff",
+            target_hp=100)
+        self.hits(client, "Somebody")
+        with patch("atrinik_bot.navigation.out_of_heals_and_recall",
+                   lambda *_: True):
+            self.assertTrue(self.base.defend(client, walk))
+        self.assertIn("navigation-critical-escape", self.base.actions(client))
+        self.assertEqual(client.aimed, [])
+        self.assertNotIn(True, client.combat)
 
     def test_she_walks_on_with_half_her_mana(self):
         client, walk = self.walk(sp=50)

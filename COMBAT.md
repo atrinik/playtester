@@ -3766,19 +3766,28 @@ even at one enemy.
   (`PRESSED_SECONDS`) while she lost 2% of her health in 5 s
   (`PRESSED_DAMAGE`), when the decision above has an attack for them and
   her health is above that fight's flee line. Whoever stands within those 4
-  tiles is then in the fight. Never with a dangerous or out-of-league
-  creature that near, on a care crossing, in a critical escape or starving.
+  tiles is then in the fight. With her weapon she stops only for one beside
+  her: a shooter she cannot get at stops no walk. Never with an
+  out-of-league creature that near or a dangerous one within 5 tiles, on a
+  care crossing, in a critical escape or starving, while her heals lose
+  (`healing_outpaced`), or on a neutral farm's own map. A fight that takes
+  no health off any of them for 10 s ends (`PRESSED_STALL_SECONDS`), and she
+  stops for none for 30 s after it. When a fight ends so, or is no longer
+  one she takes, she walks on, without resting under their hits.
   A creature far below her is fought only with the cone, or to finish one
   she has begun; otherwise it stays a passer-by (below).
 - **Mana.** Every cast leaves the healing reserve. After a fight she walks
   on with half her SP (`RESUME_SP_SHARE`; a caster build waits for 80%).
 - **Lines.** In a walk's fight whose outlook holds, a build that is not a
-  caster's heals and flees by the graded line, as on the farm. Retreats,
-  the critical escape, recalls and heals still come first.
+  caster's heals and flees by the graded line, topping up before the next
+  burst (`heal_first`), as on the farm; not while her heals lose, nor on a
+  careful walk home (`RecoveryTask._careful`), which keeps its early lines.
+  Retreats, the critical escape, recalls and heals still come first.
 - **Never burnt** (`FarmTask.spared`). Another player (a party member
   included) is never a target of the farm or a walk (`other_player`: by
   her authored names, or a white name without them), and no cone is aimed
-  at or covers one, nor a peaceful creature she is not here for.
+  at or covers one, nor a peaceful creature she is not here for. A player who hits her still
+  counts for the critical escape.
 - **Where magic is refused** (`harmful_magic_refused`) no cone is cast: a
   map authored `no_magic` or `no_harm` (towns), or a square or map whose
   refusal the server has sent her within the hour.

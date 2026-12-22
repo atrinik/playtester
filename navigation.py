@@ -6274,6 +6274,10 @@ class NavigateThenTask(BotTask):
     PRESSED_REACH = 4
     PRESSED_SECONDS = 2.0
     PRESSED_DAMAGE = 0.02
+    # Such a fight that takes no health off any of them for this long is
+    # over, and they press her again only after the pause.
+    PRESSED_STALL_SECONDS = 10.0
+    PRESSED_PAUSE_SECONDS = 30.0
     RESUME_SP_SHARE = 0.5
     # A held-fire halo that alone leaves no route yields after this long.
     HALO_YIELD_SECONDS = 5.0
@@ -6467,9 +6471,17 @@ class NavigateThenTask(BotTask):
         self._attack_helper_for = ""
         self._attack_helper: FarmTask | None = None
         # The attackers pressing her on her way (_pressing): since when
-        # each kept hitting her, and those she stopped to fight.
+        # each kept hitting her, those she stopped to fight, the lowest
+        # health seen of each, when that last fell, and until when she
+        # stops for none (PRESSED_PAUSE_SECONDS).
         self._pressed_since: dict[int, float] = {}
         self._pressing_ids: set[int] = set()
+        self._pressed_health: dict[int, int] = {}
+        self._pressed_progress = 0.0
+        self._pressed_pause_until = 0.0
+        # A walk home over known hazards (RecoveryTask._careful): it heals
+        # and flees by its own early lines, never the graded one.
+        self.careful = False
         self._terrain_cache: tuple[Any, dict, frozenset] | None = None
         # The pack-avoidance replan's last tick: the map, every halo square
         # a replan has been made around since it began, and when. A halo
@@ -7171,14 +7183,22 @@ class NavigateThenTask(BotTask):
             map_path=client.state.map.path) >= int(
                 client.state.stats.get("level", 0) or 0) + self.DANGEROUS_LEVEL_GAP
 
+    def _graded_line(self, client: AtrinikClient, attack: FarmTask,
+                     fighters: list) -> float | None:
+        """The graded flee line of a walk's fight (graded_fight_line), or
+        None where the fixed lines decide: a caster build, a careful walk,
+        heals that lose (healing_outpaced), a failing outlook."""
+        if (self.careful or not attack.graded_build(client) or
+                healing_outpaced(client)):
+            return None
+        return attack.graded_fight_line(client, fighters)
+
     def _fight_line(self, client: AtrinikClient, attack: FarmTask,
                     fighters: list) -> float:
-        """Her flee line in a walk's fight, the farm tick's: the pack's
-        (pack_flee_line), or lower on the graded line of a fight her
-        outlook holds (graded_fight_line)."""
+        """Her flee line in a walk's fight, as on the farm: the pack's
+        (pack_flee_line), or the graded one when lower."""
         line = attack.pack_flee_line(client, fighters)
-        graded = (attack.graded_fight_line(client, fighters)
-                  if attack.graded_build(client) else None)
+        graded = self._graded_line(client, attack, fighters)
         return line if graded is None else min(line, graded)
 
     def _pressing(self, client: AtrinikClient, threats,
@@ -7190,18 +7210,22 @@ class NavigateThenTask(BotTask):
         PRESSED_REACH, for PRESSED_SECONDS, and she has lost
         PRESSED_DAMAGE of her health in the last 5 s: one she leaves
         behind, or one that does her no harm, stops no walk. Its fight
-        goes on while it is in reach and the contact lasts. She stops only
-        for a fight she takes (attack_plan) above its flee line, with
-        nothing dangerous or out of her league near; an outclassed one only
-        while her cone goes at it, or to finish it. Never on a care
-        crossing, in a critical escape or starving."""
+        goes on while it is in reach, the contact lasts and it gets
+        somewhere (PRESSED_STALL_SECONDS). She stops only for a fight she
+        takes (attack_plan) above its flee line, with nothing dangerous or
+        out of her league near and her heals keeping up: with her cone, or
+        with her weapon at one beside her; an outclassed one only with her
+        cone, or to finish it. Never on a care crossing, in a critical
+        escape or starving, nor on a neutral farm's own map."""
         m = client.state.map
         now = time.monotonic()
+        started, self._pressing_ids = self._pressing_ids, set()
         if (not recent_hostile_contact(client, 3.0) or self._escaping or
                 self.navigation.care_holds_fire(m.path) or
-                starving_without_food(client)):
+                starving_without_food(client) or
+                (attack.neutral_targets and
+                 m.path == self.navigation.destination)):
             self._pressed_since.clear()
-            self._pressing_ids = set()
             return []
         near = [entry for entry in threats if entry[0] <= self.PRESSED_REACH]
         hitting = {entry[3].target_id for entry in near
@@ -7213,12 +7237,16 @@ class NavigateThenTask(BotTask):
         harmed = (recent_damage_taken(client, 5.0) >=
                   self.PRESSED_DAMAGE * maxhp)
         ids = {target_id for target_id, since in self._pressed_since.items()
-               if target_id in self._pressing_ids or
+               if target_id in started or
                (harmed and now - since >= self.PRESSED_SECONDS)}
-        started, self._pressing_ids = self._pressing_ids, set()
-        if not ids or any(self._dangerous(client, entry[3]) or
-                          attack.out_of_league(client, entry[3])
-                          for entry in near):
+        if (not ids or now < self._pressed_pause_until or
+                healing_outpaced(client) or
+                any(attack.out_of_league(client, entry[3]) for entry in near) or
+                any(self._dangerous(client, entry[3]) for entry in threats
+                    if entry[0] <= self.PRESSED_REACH + 1)):
+            return []
+        if self._press_stalled(near, bool(started), now):
+            self._pressed_pause_until = now + self.PRESSED_PAUSE_SECONDS
             return []
         # Once she stops, whoever would join in is in the fight; passers-by
         # only when they hit her and her cone goes at them.
@@ -7230,7 +7258,10 @@ class NavigateThenTask(BotTask):
                 continue
             fight_ids = {entry[3].target_id for entry in fighters}
             mode = attack.attack_plan(client, fighters, fight_ids)[0]
-            if mode == "melee" and (fight_ids & outclassed) - started:
+            if mode == "melee" and (
+                    (fight_ids & outclassed) - started or
+                    not any(entry[0] <= 1 and entry[3].target_id in ids
+                            for entry in fighters)):
                 continue
             if mode and (int(client.state.stats.get("hp", 0) or 0) / maxhp >
                          self._fight_line(client, attack, fighters)):
@@ -7243,6 +7274,20 @@ class NavigateThenTask(BotTask):
                                  f"attack={mode}")
                 return fighters
         return []
+
+    def _press_stalled(self, near: list, fighting: bool, now: float) -> bool:
+        """Whether the fight she stopped for has taken no health off any of
+        ``near`` for PRESSED_STALL_SECONDS."""
+        if not fighting:
+            self._pressed_health = {}
+            self._pressed_progress = now
+        for entry in near:
+            health = int(getattr(entry[3], "target_hp", 0) or 100)
+            lowest = self._pressed_health.setdefault(entry[3].target_id, health)
+            if health < lowest:
+                self._pressed_health[entry[3].target_id] = health
+                self._pressed_progress = now
+        return now - self._pressed_progress >= self.PRESSED_STALL_SECONDS
 
     @staticmethod
     def _note_walk_melee(client: AtrinikClient, attack: FarmTask) -> None:
@@ -8188,7 +8233,10 @@ class NavigateThenTask(BotTask):
                 self._last_moved_at = time.monotonic()
         cx, cy = m.width // 2, m.height // 2
         threats = []
+        # Creatures no cone may burn (FarmTask.spared), and the players
+        # hitting her: never fought, but run from.
         spared = set()
+        players = []
         node = getattr(self.navigation.graph, "nodes", {}).get(m.path)
         destination_node = getattr(
             self.navigation.graph, "nodes", {}).get(
@@ -8196,11 +8244,33 @@ class NavigateThenTask(BotTask):
         global_peaceful = getattr(
             self.navigation.graph, "peaceful_monster_identities", set())
         for x, y, obj in m.targets(friendly=False):
-            if target_set_aside(client.state, obj.target_id):
-                continue  # cannot be selected; still counted as a threat elsewhere
+            distance = max(abs(x - cx), abs(y - cy))
             if other_player(client, obj):
                 spared.add(obj.target_id)
+                if self._hit_by(client, obj):
+                    players.append((distance, x, y, obj))
                 continue
+            identities = (
+                WorldGraph._semantic_name(obj.name),
+                WorldGraph._semantic_name(
+                    map_object_visual_name(client, obj)),
+            )
+            peaceful = (node is not None and
+                        any(identity in node.peaceful_identities
+                            for identity in identities if identity)) or any(
+                                identity in global_peaceful
+                                for identity in identities if identity)
+            # A matching species is requested only after reaching the
+            # authored farm. Treating passive trees/animals on a transit
+            # map as targets creates pack-avoid walls and route loops.
+            if peaceful and (
+                    not isinstance(self.task, FarmTask) or
+                    m.path != self.navigation.destination or
+                    self.task.ignore_unrequested_peaceful(client, obj, node)):
+                spared.add(obj.target_id)
+                continue
+            if target_set_aside(client.state, obj.target_id):
+                continue  # cannot be selected; still counted as a threat elsewhere
             if (isinstance(self.task, FarmTask) and
                     self.task.target_temporarily_unreachable(
                         obj.target_id) and
@@ -8210,11 +8280,6 @@ class NavigateThenTask(BotTask):
                     m.path == self.navigation.destination and
                     not self.task.within_farm_map(client, x, y)):
                 continue
-            identities = (
-                WorldGraph._semantic_name(obj.name),
-                WorldGraph._semantic_name(
-                    map_object_visual_name(client, obj)),
-            )
             world_x = m.world_x + x - cx
             world_y = m.world_y + y - cy
             if (node is not None and
@@ -8228,24 +8293,10 @@ class NavigateThenTask(BotTask):
                 # adjacent map will classify and handle it after the seam is
                 # crossed. Actual hit text still overrides this filter.
                 continue
-            peaceful = (node is not None and
-                        any(identity in node.peaceful_identities
-                            for identity in identities if identity)) or any(
-                                identity in global_peaceful
-                                for identity in identities if identity)
             destination_peaceful = (
                 destination_node is not None and
                 any(identity in destination_node.peaceful_identities
                     for identity in identities if identity))
-            if peaceful and isinstance(self.task, FarmTask):
-                # A matching species is requested only after reaching the
-                # authored farm. Treating passive trees/animals on a transit
-                # map as targets creates pack-avoid walls and route loops.
-                if (m.path != self.navigation.destination or
-                        self.task.ignore_unrequested_peaceful(
-                            client, obj, node)):
-                    spared.add(obj.target_id)
-                    continue
             if (destination_peaceful and isinstance(self.task, FarmTask) and
                     m.path != self.navigation.destination and
                     not recent_hostile_contact(client)):
@@ -8255,11 +8306,9 @@ class NavigateThenTask(BotTask):
                 # to path to its foreign coordinate deadlocks the last route
                 # edge. Treat the destination's authored passive identity as
                 # authoritative until combat text proves it attacked.
-                continue
-            if peaceful and not isinstance(self.task, FarmTask):
                 spared.add(obj.target_id)
                 continue
-            threats.append((max(abs(x - cx), abs(y - cy)), x, y, obj))
+            threats.append((distance, x, y, obj))
         if isinstance(self.task, FarmTask):
             self.task.observe_engaged_target(client, threats)
             if await self.task.restore_normal_weapon(
@@ -8274,7 +8323,12 @@ class NavigateThenTask(BotTask):
         # Pack counts leave out creatures far below her (_outclassed_ids),
         # but those that press her are fought (_pressing).
         outclassed = self._outclassed_ids(client, threats)
+        was_pressed = bool(self._pressing_ids)
         pressing = self._pressing(client, threats, outclassed, attack)
+        if was_pressed and not pressing:
+            # She walks on: standing to fight was no cornered walk
+            # (TRANSIT_CORNERED_SECONDS).
+            self._last_moved_at = time.monotonic()
         if pressing:
             pressing_ids = {threat[3].target_id for threat in pressing}
             outclassed -= pressing_ids
@@ -8434,22 +8488,24 @@ class NavigateThenTask(BotTask):
         last_food = self.safety._last_food
         # In a fight her outlook holds she heals and flees by the graded
         # line, as on the farm (graded_fight_line).
-        graded = (attack.graded_fight_line(client, fight_nearby)
-                  if fight_nearby and not hold_fire and contact and
-                  attack.graded_build(client) else None)
+        graded = (self._graded_line(client, attack, fight_nearby)
+                  if fight_nearby and not hold_fire and contact else None)
         safe = await (self.safety.enforce(client) if graded is None else
                       self.safety.enforce(
                           client, line=graded,
-                          heal_line=graded + attack.GRADED_HEAL_BAND))
+                          heal_line=graded + attack.GRADED_HEAL_BAND,
+                          heal_to=attack.heal_first(
+                              client, fight_nearby, lesson=False)))
         safety_action_issued = (
             self.safety._heal_action != heal_action or
             self.safety._last_food != last_food)
         escape_due = (own_walk and not isinstance(self.task, FarmTask) and
                       not safety_action_issued and
-                      self._critical_escape_due(client, ratio, nearby))
+                      self._critical_escape_due(client, ratio,
+                                                nearby + players))
         if (escape_due and
                 await self._retreat_step(
-                    client, nearby, avoid_backtrack=True, gain_only=True)):
+                    client, nearby + players, avoid_backtrack=True, gain_only=True)):
             # Critical with no heal and no recall, and attacked: run, combat
             # off, starving or not (only resting is futile then). With no
             # step that gains distance the defence below stands.
@@ -8608,7 +8664,8 @@ class NavigateThenTask(BotTask):
                         client, threat, threats, attackers)]
         pack_case = bool(
             fights and overwhelmed and len(pack) >= 2 and
-            not attack.neutral_targets and not hold_fire and
+            not (attack.neutral_targets and
+                 m.path == self.navigation.destination) and not hold_fire and
             not safety_hold and not escape_due and
             not safety_action_issued and
             ratio > self._fight_line(client, attack, pack))
@@ -9024,7 +9081,9 @@ class NavigateThenTask(BotTask):
             # food above all. Live: Sera held four squares from Saruthar with
             # food 0 until starvation killed her. With food on her, safety
             # eats it and the hold stands.
+            # Nor does she rest under attack where she would walk on.
             recovered = starving_without_food(client) or (
+                hold_fire and contact) or (
                 ratio > self.safety.heal_below and
                 (maxsp <= 0 or sp / maxsp >= (
                     self.RESUME_SP_SHARE if attack.graded_build(client)
@@ -21863,6 +21922,7 @@ class RecoveryTask(BotTask):
         if walk.safety.heal_below < self.HAZARD_HEAL_BELOW:
             walk.safety = SafetyPolicy(heal_below=self.HAZARD_HEAL_BELOW,
                                        flee_below=self.HAZARD_FLEE_BELOW)
+        walk.careful = True
 
     def _start_ordinary_home_walk(self, client: AtrinikClient,
                                   home: tuple[str, tuple[int, int]]
