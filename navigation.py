@@ -90,6 +90,7 @@ from .tasks import (ApartmentUpgradeTask, BankBalanceTask, BankTask, BindSavebed
                     combat_allowed, heal_waiting, out_of_heals_and_recall,
                     UnpreparedHold, empty_recall_wand,
                     usable_recharge_scroll, wand_charges, wand_known_empty, recall_wands,
+                    empty_wands,
                     area_caster_identities, tiled_neighbours,
                     MAX_AGGRO_RANGE, safe_square_route,
                     CONE_SPELL, authored_cone_immunities, cone_element,
@@ -18402,7 +18403,8 @@ class FarmCircuitTask(BotTask):
     def _sell_tags(self, client: AtrinikClient) -> set[int]:
         """Sold although otherwise preserved: cursed or damned potions,
         spare recall wands known empty (one recall wand is kept, and
-        recharged: recharge_recall_wand), duplicate plain containers
+        recharged: recharge_recall_wand), every other empty wand
+        (tasks.empty_wands), duplicate plain containers
         (one of each name is kept; only an empty-weight duplicate goes),
         consumables she never uses (tasks.dead_weight_consumables), spare
         empty key rings (storage.spare_key_rings), and,
@@ -18415,6 +18417,14 @@ class FarmCircuitTask(BotTask):
         tags.update(item.tag for item in dead_weight_consumables(client))
         tags.update(item.tag for item in self._recall_wands(client)[1:]
                     if wand_known_empty(client, item))
+        # Only a recall wand is ever recharged, so any other empty one is
+        # dead weight that costs an identify or a cure one failed try a day.
+        empty = empty_wands(client)
+        tags.update(item.tag for item in client.state.inventory
+                    if item.tag in empty and policy.identified(item) and
+                    not re.search(r"\bword of recall\b", item.name, re.I) and
+                    not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID | c.ITEM_LOCKED |
+                                      c.ITEM_CURSED | c.ITEM_DAMNED))
         groups: dict[str, list[Item]] = {}
         # Sacks she carries to place (_sack_due) are not sold as duplicates.
         sacks = {item.tag for item in storage.sack_stock(client.state.inventory)}

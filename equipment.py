@@ -951,16 +951,24 @@ class GearScorer:
             self._values[item.tag] = self._value(item)
         return self._values[item.tag]
 
+    def known_value(self, item: Item) -> int | None:
+        """The item's worth from the stats known for it, its archetype's
+        when it has no examine data; None when neither is known. An
+        artifact's own bonuses are missing from it, so it only ever
+        understates such an item."""
+        return self._value(item, archetype=True)
+
     def _value(self, item: Item, *, speed: bool = True,
-               shield_rule: bool = True) -> int | None:
+               shield_rule: bool = True, archetype: bool = False) -> int | None:
         """``speed``: count the speed and weight terms. ``shield_rule``:
         a shield gives nothing under a two-handed weapon or launcher, and a
-        two-handed one is charged the worn shield it switches off."""
+        two-handed one is charged the worn shield it switches off.
+        ``archetype``: without examine data, take its archetype's stats."""
         # A light is chosen for its light, which no stat shows.
         if (item.item_type not in getattr(self.policy, "equipment_types", GEAR_LABELS) or
                 item.item_type == c.TYPE_LIGHT_APPLY):
             return None
-        stats = self.effective(item)
+        stats = self.context_stats(item) if archetype else self.effective(item)
         if stats is None:
             return None
         rest = self._rest(item)

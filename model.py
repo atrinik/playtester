@@ -429,6 +429,9 @@ class GameState:
     # upgrade_purchases: one she no longer owns is never bought again
     # (atrinik/playtester issue 235).
     upgrade_purchases: dict[str, float] = field(default_factory=dict)
+    # Her empty wands (tasks.note_empty_wands): casefolded name -> how many
+    # were empty and when (wall clock), kept in her memory.
+    empty_wands: dict[str, tuple[int, float]] = field(default_factory=dict)
     # Unpaid shop stock in her pack (tag -> its purchase identity and how
     # many paid copies she carried when it was seen), until paid or gone
     # (BuyShopUpgradeTask.note_paid). Not kept across restarts: the next

@@ -16,7 +16,7 @@ from .client import AtrinikClient, ClientConfig
 from .model import GameState, Item
 from .navigation import PLANNING, FarmCircuitTask, WorldGraph
 from .protocol import Cursor, Packet, ProtocolError
-from .tasks import InventoryCapabilityTask, TaskStatus
+from .tasks import EMPTY_WAND_RECHECK_SECONDS, InventoryCapabilityTask, TaskStatus
 
 HUNGER = ("You feel more hungry than usual.  You also feel an urge\n"
           "to refer to yourself in plural.")
@@ -415,7 +415,7 @@ class CapabilitySourceTests(unittest.TestCase):
                 self.carry(30, f"wand of {name} (lvl 15)", c.TYPE_WAND)
                 self.carry(31, f"potion of {name} (lvl 15)", c.TYPE_POTION)
                 self.client.wand_charges = {}
-                self.client.empty_wand_names = {}
+                self.client.state.empty_wands = {}
                 self.assertEqual(self.sources(purpose), [30, 31])
                 self.client.wand_charges = {30: 0}
                 self.assertEqual(self.sources(purpose), [31])
@@ -433,7 +433,7 @@ class CapabilitySourceTests(unittest.TestCase):
         self.assertFalse(self.ready())
         # What a recharge does (FarmTask.recharge_recall_wand), and a restart.
         self.client.wand_charges.pop(30)
-        self.client.empty_wand_names.clear()
+        self.client.state.empty_wands.clear()
         self.answers[30] = self.identified()
         self.assertEqual(self.attempt()[0], "COMPLETE")
 
@@ -506,6 +506,8 @@ class CapabilitySourceTests(unittest.TestCase):
         self.state.remove_item(51)
         self.assertEqual(self.sources(), [])
         self.now[0] += InventoryCapabilityTask.RECHECK_SECONDS
+        name, (count, at) = next(iter(self.state.empty_wands.items()))
+        self.state.empty_wands[name] = count, at - EMPTY_WAND_RECHECK_SECONDS
         self.assertEqual(self.sources(), [2030, 2031, 2032])
 
     def test_a_rod_her_items_beat_keeps_its_place(self):

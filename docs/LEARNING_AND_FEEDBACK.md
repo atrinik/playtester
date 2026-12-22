@@ -2639,6 +2639,9 @@ surplus sale (`_surplus_equipment`). Differences from the F4 text:
   are context only. When either side of a comparison lacks it, both fall
   back to the name score, with the caster displacement margin; on the
   effective scale that margin is the item's condition-scaled protections.
+  The shop asks for more on the fallback: its stock was just examined and
+  what she wears often was not, so the stock must also win on the stats
+  known for both, an archetype's included (`GearScorer.known_value`).
 - **Signed values and free slots.** A value may be negative (a low speed
   cap can cost more than the armour gives), so two capped armours still
   rank. A free slot (an empty one, or the second ring slot) takes any item

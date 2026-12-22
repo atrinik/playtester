@@ -1,4 +1,5 @@
-"""What she buys and sells on an errand: a quest's shop stock.
+"""What she buys and sells on an errand: a quest's shop stock, armour no
+better than her own, and wands that are empty for good.
 
 test_bot imports these cases, so the parallel runner (which loads only
 test_bot) runs them too.
@@ -7,16 +8,19 @@ test_bot) runs them too.
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from . import catalog_quest_tasks as quests, constants as c
+from . import catalog_quest_tasks as quests, constants as c, equipment
 from .catalog_quest_tasks import BuyItemTask, CatalogQuestTask, Place
+from .client import AtrinikClient, ClientConfig
 from .model import GameState, Item
-from .navigation import WorldGraph
+from .navigation import FarmCircuitTask, WorldGraph
 from .quests import QuestObjective
-from .tasks import TaskStatus
+from .tasks import BuyShopUpgradeTask, TaskStatus, empty_wands, note_empty_wands
 
 
 class QuestPurchaseTests(unittest.TestCase):
@@ -102,6 +106,105 @@ class QuestPurchaseTests(unittest.TestCase):
                 inside = SimpleNamespace(state=SimpleNamespace(map=SimpleNamespace(
                     path=place.map_path, world_x=place.x, world_y=place.y)))
                 self.assertTrue(ShopUpgradeSweepTask(graph, ())._checkout_goals(inside))
+
+
+class StarterArmourTests(unittest.TestCase):
+    """Live, 2026-12-22: in +3 mail nobody had examined yet, she bought a
+    plain leather armour because its examine had just been read."""
+
+    # face -> what the archetype gives.
+    BASES = {"mail.101": equipment.BaseStats(ac=7, protections=(("slash", 30.0),)),
+             "hide.101": equipment.BaseStats(ac=3, protections=(("slash", 15.0),))}
+
+    def client(self, name="reed mail +3"):
+        state = GameState(phase="playing", player_tag=7)
+        state.stats.update(level=60, str=13, dex=13, con=13, weight_limit=200)
+        state.place_item(Item(1, flags=c.ITEM_APPLIED, face=1, item_type=c.TYPE_ARMOUR,
+                              quality=90, condition=90, name=name), 7)
+        state.equipment[c.EQUIP_ARMOUR] = 1
+        state.place_item(Item(2, flags=c.ITEM_UNPAID, face=2, item_type=c.TYPE_ARMOUR,
+                              name="reed hide"), 0)
+        return SimpleNamespace(state=state, faces={1: "mail.101", 2: "hide.101"})
+
+    def score(self, client, answer, bases=None):
+        bases = self.BASES if bases is None else bases
+
+        def base(client, item):
+            examined = item.extra.get("gear_examine")
+            if examined:
+                return "examine", equipment.base_from_json(examined["base"])
+            known = bases.get(client.faces.get(item.face))
+            return ("archetype", known) if known is not None else None
+
+        task = BuyShopUpgradeTask()
+        with mock.patch.object(equipment, "item_base", base):
+            self.assertTrue(task._apply_examine_metadata(client, client.state.items[2], answer))
+            return task._upgrade_score(client, client.state.items[2])
+
+    LEATHER = ("That is reed hide (ac+3) (Protections: impact +10%, slash +15%, "
+               "cleave +15%, pierce +10%). Qua: 80 Con: 80.")
+
+    def test_plain_armour_never_beats_better_known_mail(self):
+        self.assertLess(self.score(self.client(), self.LEATHER), 0)
+
+    def test_better_armour_is_still_bought(self):
+        better = self.LEATHER.replace("ac+3", "ac+14").replace("+15%", "+40%")
+        self.assertGreater(self.score(self.client(), better), 0)
+
+    def test_unknown_gear_still_goes_by_its_name(self):
+        self.assertGreater(self.score(self.client(), self.LEATHER, bases={}), 0)
+
+
+class EmptyWandTests(unittest.TestCase):
+    """Live, 2026-12-22: after each restart she fired the same two empty
+    wands of identify again, and carried them for good."""
+
+    WAND = "reed wand of identify (lvl 14)"
+
+    def client(self, folder):
+        client = AtrinikClient(ClientConfig(
+            character="Sera", runtime_state_path=str(Path(folder) / "state.json")))
+        client.state.player_name, client.state.player_tag = "Sera", 7
+        client.load_character_memory("Sera")
+        return client
+
+    def carry(self, client, tag, name=WAND, flags=0):
+        client.state.place_item(Item(tag, name=name, item_type=c.TYPE_WAND, quality=80,
+                                     flags=flags), 7)
+
+    def test_a_restart_remembers_them(self):
+        with tempfile.TemporaryDirectory() as folder:
+            client = self.client(folder)
+            self.carry(client, 1)
+            note_empty_wands(client, self.WAND, 1)
+            again = self.client(folder)
+            # Her items come after the login: nothing is forgotten before.
+            self.assertEqual(empty_wands(again), set())
+            self.carry(again, 5)
+            self.assertEqual(empty_wands(again), {5})
+            # A second one of the name may be full.
+            self.carry(again, 6)
+            self.assertEqual(empty_wands(again), set())
+
+    def test_one_she_no_longer_has_is_forgotten(self):
+        with tempfile.TemporaryDirectory() as folder:
+            client = self.client(folder)
+            self.carry(client, 1, "reed wand of frost (lvl 3)")
+            note_empty_wands(client, self.WAND, 1)
+            empty_wands(client)
+            self.carry(client, 2)
+            self.assertEqual(empty_wands(client), set())
+            self.assertEqual(self.client(folder).state.empty_wands, {})
+
+    def test_an_empty_wand_is_sold_but_not_a_kept_one(self):
+        client = SimpleNamespace(state=GameState(phase="playing", player_tag=7), faces={})
+        self.carry(client, 1)
+        self.carry(client, 2, "reed wand of frost (lvl 3)")
+        self.carry(client, 3, "reed wand of word of recall (lvl 9)")
+        self.carry(client, 4, "reed wand of light (lvl 2)", c.ITEM_LOCKED)
+        client.wand_charges = {1: 0, 3: 0, 4: 0}
+        circuit = FarmCircuitTask(WorldGraph(), [("/farm", "rat")])
+        self.assertEqual(circuit._sell_tags(client), {1})
 
 
 if __name__ == "__main__":

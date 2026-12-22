@@ -64778,7 +64778,8 @@ from .test_farm_visits import (FarmedSpotTests, FarmVisitTests,  # noqa: E402,F4
                                WaitingStateTests)
 
 # Quest purchases, needless armour and empty wands (test_shop_errands.py).
-from .test_shop_errands import QuestPurchaseTests  # noqa: E402,F401
+from .test_shop_errands import (EmptyWandTests, QuestPurchaseTests,  # noqa: E402,F401
+                                StarterArmourTests)
 
 
 if __name__ == "__main__":
