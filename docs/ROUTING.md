@@ -291,7 +291,8 @@ G9.
 - **Seam squares that lead on (2026-12-22).** A crossing whose arrival square
   holds a walk-on exit is not used: stepping onto it takes her on at once, so
   she never stands on the map across the seam. The seam is crossed on another
-  square, or not at all when it has none. The authored maps have 14 such
+  square, or not at all when it has none; `_step_to_open_boundary`, which
+  crosses beside an occupied square, keeps to the same rule. The authored maps have 14 such
   crossing squares, on 12 seams. Unnoticed, one made her step across, be
   lifted to the surface, take the stairs back down beside the seam and step
   across again, a lap every three seconds.
@@ -479,7 +480,9 @@ Dungeon maps are never pack hazards, however dense: Underground City
   other way fails at once and its owner's usual wait follows. A map change
   that was not the walk's own next crossing (a retreat, a lead-away, a
   recall, a death) starts the count afresh, and so does another goal; a trip
-  that starts again opens them all.
+  that starts again opens them all. Something the graph does not know can
+  also carry her back each time, so 8 of the same crossing within 2 minutes
+  (`LOOP_DRIVEN_CROSSINGS`) close it whatever took her back.
 - `_failed_tile_crossings` (`navigation.py:1673`, filled at `2519`) holds
   seam crossings that stalled, so `_retry_stalled_tile_crossing`
   (`navigation.py:2450-2595`) tries another row or column.

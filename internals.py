@@ -218,6 +218,10 @@ def _navigation(task: NavigateTask, client: Any, now: float) -> dict[str, Any]:
                  "remaining_seconds": _remaining(until, monotonic)}
                 for key, until in list(exclusions.items())
                 if float(until) > monotonic][:10]
+    excluded += [{"edge": " > ".join(str(part) for part in key[:2]) +
+                  (f" at {key[2]},{key[3]}" if len(key) >= 4 else ""),
+                  "remaining_seconds": None}
+                 for key in sorted(getattr(task, "_looped_edges", None) or ())][:10]
     plans = getattr(getattr(task, "_route_plans", None), "_plans", None) or {}
     return {
         "destination": str(getattr(task, "destination", "") or ""),

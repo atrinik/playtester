@@ -3228,10 +3228,14 @@ class NavigateTask(BotTask):
     # one another (server request.c get_playername_color, map.c blocked()).
     PVP_PLAYER_COLOR = "ff3030"
 
-    # The walk's own crossing taken this often within this long, each time
-    # back where it was taken before, is a loop (_note_crossing).
+    # The walk's own crossing taken this often within this long, nothing
+    # else having moved her between maps meanwhile, is a loop; so is one
+    # taken LOOP_DRIVEN_CROSSINGS times in the short window, whatever took
+    # her back (_note_crossing).
     LOOP_CROSSINGS = 3
     LOOP_WINDOW_SECONDS = 600.0
+    LOOP_DRIVEN_CROSSINGS = 8
+    LOOP_DRIVEN_SECONDS = 120.0
     # She was last seen this close to a crossing the walk itself took.
     LOOP_CROSSING_REACH = 2
 
@@ -3250,38 +3254,68 @@ class NavigateTask(BotTask):
             item for item in self._crossings
             if item[0] == goal and now - item[2] <= self.LOOP_WINDOW_SECONDS
         ] + [(goal, key, now)]
-        if (sum(item[1] == key for item in self._crossings) <
-                self.LOOP_CROSSINGS):
+        taken = [when for _, other, when in self._crossings if other == key]
+        own = sum(when > self._driven_at for when in taken)
+        quick = sum(now - when <= self.LOOP_DRIVEN_SECONDS for when in taken)
+        if own < self.LOOP_CROSSINGS and quick < self.LOOP_DRIVEN_CROSSINGS:
             return
         self._crossings = []
-        if edge.kind == "tile":
-            self._failed_tile_crossings.add(key)
-            if any(len(other) == 4 and other[:2] == key[:2]
-                   for other in self._looped_edges):
-                key = key[:2]
+        if edge.kind == "tile" and any(
+                other[:2] == key[:2] and self._off_map(other[0], *other[2:4])
+                for other in self._looped_edges if len(other) == 4):
+            key = key[:2]
         self._looped_edges.add(key)
         self._loop_replan = True
         if self._route_plans is not None:
             self._route_plans.forget("route")
         self._record(client, "navigation-loop",
                      f"{edge.source} -> {edge.destination} at={edge.x},{edge.y}: "
-                     f"taken {self.LOOP_CROSSINGS} times without getting closer; "
+                     f"taken {len(taken)} times without getting closer; "
                      "closed for this trip")
+
+    def _off_map(self, path: str, x: int, y: int) -> bool:
+        node = self.graph.nodes[path]
+        return not (0 <= x < node.width and 0 <= y < node.height)
+
+    def _took_crossing(self, edge: MapEdge, left: tuple[str, int, int],
+                       landed: str) -> bool:
+        """Whether she went from ``left`` to ``landed`` by ``edge``, as far
+        as can be told where the graph may be wrong about it: she was beside
+        it (anywhere along a seam's border: _step_to_open_boundary crosses on
+        another square), and ``landed`` is its destination or a map next to
+        either end. A recall or a death lands her elsewhere."""
+        if edge.source != left[0]:
+            return False
+        source = self.graph.nodes.get(edge.source)
+        destination = self.graph.nodes.get(edge.destination)
+        if source is None or destination is None:
+            return False
+        dx, dy = abs(left[1] - edge.x), abs(left[2] - edge.y)
+        if edge.kind == "tile":
+            dx = 0 if 0 <= edge.x < source.width else dx
+            dy = 0 if 0 <= edge.y < source.height else dy
+        if max(dx, dy) > self.LOOP_CROSSING_REACH:
+            return False
+        ends = {edge.source, edge.destination}
+        there = self.graph.nodes.get(landed)
+        return landed in ends or any(
+            other.destination == landed
+            for node in (source, destination) for other in node.edges) or any(
+            other.destination in ends
+            for other in (there.edges if there is not None else ()))
 
     def _note_map_change(self, client: AtrinikClient,
                          left: tuple[str, int, int]) -> None:
         """She is on another map than ``left``, where she was last seen: by
         the walk's own next crossing (_note_crossing), or by something else
         (a retreat, a lead-away, a death, a recall), after which taking the
-        same crossing again is no loop."""
+        same crossing again is no loop unless it goes on and on."""
         edge = self.route[0] if self.route else None
-        if (edge is not None and edge.kind != dialogue_edges.DIALOGUE and
-                edge.source == left[0] and
-                max(abs(left[1] - edge.x), abs(left[2] - edge.y)) <=
-                self.LOOP_CROSSING_REACH):
+        if edge is not None and self._took_crossing(
+                edge, left, client.state.map.path):
             self._note_crossing(client, edge)
         else:
-            self._crossings = []
+            self._driven_at = time.monotonic()
 
     @property
     def _excluded_edges(self) -> set[tuple]:
@@ -3542,6 +3576,8 @@ class NavigateTask(BotTask):
         # closed for the trip because they looped, and whether the route
         # must be planned again for one (_note_crossing).
         self._crossings: list[tuple[tuple, tuple, float]] = []
+        # When something other than the walk last took her to another map.
+        self._driven_at = 0.0
         self._looped_edges: set[tuple] = set()
         self._loop_replan = False
         # (map, x, y) seam departures that rejected the step onto them and
@@ -5824,7 +5860,9 @@ class NavigateTask(BotTask):
         paths = [
             path for point in candidates
             if point not in blocked and node.walkable(
-                *point, allow_locked=access)
+                *point, allow_locked=access) and
+            (point == start or point not in node.automatic_exits) and
+            self._seam_step(m.path, point, outward, access) is not None
             if (path := self.graph.local_path(
                 m.path, start, point,
                 allow_locked=access, excluded=blocked))
@@ -5857,11 +5895,13 @@ class NavigateTask(BotTask):
         return True
 
     def _seam_step(self, map_path: str, start: tuple[int, int],
-                   outward: tuple[int, int], access) -> tuple[int, int]:
+                   outward: tuple[int, int], access
+                   ) -> tuple[int, int] | None:
         """The step from border square ``start`` across the seam that
         ``outward`` points through: straight, or diagonal (as
         _tile_transitions crosses) when the straight arrival on the tiled
-        neighbour is a wall and a diagonal one is not."""
+        neighbour is a wall and a diagonal one is not. Never onto a walk-on
+        exit or a looped crossing: None when nothing else is left."""
         node = self.graph.nodes.get(map_path)
         if node is None:
             return outward
@@ -5877,6 +5917,7 @@ class NavigateTask(BotTask):
         if destination is None:
             return outward
         steps = [outward]
+        refused = set()
         if outward[0]:
             steps += [(outward[0], -1), (outward[0], 1)]
         else:
@@ -5888,10 +5929,14 @@ class NavigateTask(BotTask):
             arrival = (
                 destination.width - 1 if x < 0 else 0 if x >= node.width else x,
                 destination.height - 1 if y < 0 else 0 if y >= node.height else y)
+            if (arrival in destination.automatic_exits or
+                    (map_path, edge.destination, x, y) in self._looped_edges):
+                refused.add(delta)
+                continue
             if (destination.walkable(*arrival, allow_locked=access) and
                     arrival not in destination.occupied):
                 return delta
-        return outward
+        return None if outward in refused else outward
 
     async def _escape_closed_door(self, client: AtrinikClient, world_x: int,
                                   world_y: int, now: float) -> bool:
@@ -6098,6 +6143,7 @@ class NavigateTask(BotTask):
         for crossing, departure, arrival, orthogonal in crossings:
             key = (edge.source, edge.destination, *crossing)
             if (key in self._failed_tile_crossings or
+                    key in self._looped_edges or
                     not self.graph.crossing_departures(
                         edge.source, crossing, allow_locked=access) or
                     not destination.walkable(*arrival, allow_locked=access) or
@@ -6299,6 +6345,7 @@ class NavigateTask(BotTask):
         route_events.note_tick(client, self)
         if self._loop_replan:
             self._loop_replan = False
+            self._voyage = None
             await _walker_clear(client)
             self._issued_goal = self._issued_click = None
             self._replan(client)
@@ -6964,8 +7011,9 @@ class NavigateThenTask(BotTask):
         cached = self._way_out_goal
         if cached is None or cached[0] != m.path:
             return None
-        if cached[3] is not None and cached[3] in set(
-                getattr(navigation, "_excluded_edges", ()) or ()):
+        if cached[3] is not None and {
+                cached[3], (*cached[3][:2], cached[1], cached[2])} & set(
+                    getattr(navigation, "_excluded_edges", ()) or ()):
             # Bypassed (a pack held its approach) or failed: forgotten.
             self._way_out_goal = None
             return None

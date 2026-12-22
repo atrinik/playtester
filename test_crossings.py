@@ -212,6 +212,66 @@ class CrossingLoopTests(unittest.TestCase):
             task._record_progress(client)
         self.assertEqual(task._looped_edges, set())
 
+    def test_a_recall_beside_a_crossing_is_no_loop(self):
+        client, task = self.world()
+        nodes = task.graph.nodes
+        for path in ("/town", "/lane"):
+            nodes[path] = MapNode(path, width=3, height=3)
+        road = MapEdge("/town", "/lane", 3, 1, kind="tile")
+        gate = MapEdge("/lane", "/yard", 1, 1, 2, 2, "exit", "gate")
+        nodes["/town"].edges, nodes["/lane"].edges = [road], [gate]
+        seam = MapEdge("/yard", "/barn", 3, 2, kind="tile")
+        for _ in range(6):
+            # Recalled beside the border, she walks back by her own route.
+            self.crossed(task, client, seam, "/town", 1, 1)
+            self.crossed(task, client, road, "/lane", 0, 1)
+            self.crossed(task, client, gate, "/yard", 2, 2)
+        self.assertEqual(task._looped_edges, set())
+
+    def test_an_unknown_way_back_every_time_is_a_loop_in_the_end(self):
+        client, task = self.world()
+        seam = MapEdge("/yard", "/barn", 3, 2, kind="tile")
+        for lap in range(NavigateTask.LOOP_DRIVEN_CROSSINGS):
+            self.assertEqual(task._looped_edges, set(), lap)
+            self.crossed(task, client, seam, "/barn", 0, 0)
+            # Thrown back by something the graph does not know.
+            task.route = [MapEdge("/barn", "/loft", 2, 4, 0, 0)]
+            self.place(client, "/yard", 2, 2)
+            task._record_progress(client)
+        self.assertEqual(task._looped_edges, {("/yard", "/barn", 3, 2)})
+
+    def test_a_voyage_in_the_lap_does_not_hide_the_loop(self):
+        client, task = self.world()
+        seam = MapEdge("/yard", "/barn", 3, 2, kind="tile")
+        boat = MapEdge("/attic", "/yard", 1, 0, 2, 2, "dialogue", "boat")
+        for _ in range(NavigateTask.LOOP_CROSSINGS):
+            self.crossed(task, client, seam, "/attic", 0, 0)
+            self.crossed(task, client, boat, "/yard", 2, 2)
+        self.assertIn(("/yard", "/barn", 3, 2), task._looped_edges)
+
+    def test_a_step_beside_an_occupied_square_avoids_walk_on_exits(self):
+        # The planned square (2,1) is held; beside it the border leads onto
+        # a walk-on exit, or over a crossing that looped.
+        def alternate(client, task):
+            moves = []
+
+            async def move(direction, *args, **kwargs):
+                moves.append(direction)
+
+            client.move = move
+            asyncio.run(task._step_to_open_boundary(client, 3, 1, 0.0, {(2, 1)}))
+            return moves
+
+        client, task = self.world(odd_rows=(2, 1, 0, 3, 4))
+        self.assertEqual(alternate(client, task), [3])
+        task.graph.nodes["/barn"].automatic_exits = {(0, 2)}
+        self.assertNotIn(alternate(client, task), ([], [3]))
+        task.graph.nodes["/barn"].automatic_exits = set()
+        task._looped_edges = {("/yard", "/barn", 3, 2)}
+        self.assertNotIn(alternate(client, task), ([], [3]))
+        task.graph.nodes["/barn"].automatic_exits = {(0, y) for y in range(5)}
+        self.assertEqual(alternate(client, task), [])
+
     def test_a_new_trip_or_another_goal_counts_anew(self):
         client, task = self.world()
         seam = MapEdge("/yard", "/barn", 3, 2, kind="tile")
