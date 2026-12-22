@@ -22,6 +22,8 @@ from .test_knowledge import INTERFACE_XML, _Graph, _KnowledgeClient
 BESTIARY = (b"[book]paper tome[/book][title]Bestiary[/title]\nHerein are detailed creatures "
             b"found in the world around.\n\n[title]ogre[/title]\nA big brute that hits hard.")
 
+SIGN_TEXT = "Mind the mill race after dark."
+
 SHELF_ARC = """Object shelf3.111
 name bookcase
 type 122
@@ -273,6 +275,26 @@ class BookcaseTests(_ReadingBase):
         self.tick(task, 2)
         self.assertEqual(self.client.calls, [("apply", 905)])
 
+    def test_a_walk_to_a_case_may_cross_the_next_map_and_back(self):
+        from . import curiosity, reading
+
+        class Walking(BotTask):
+            async def tick(self, client):
+                pass
+
+        target = curiosity.Target("bookcase", "bookcase:/town/square:9,9", "bookcase",
+                                  "/town/square", 9, 9)
+        task = reading.BookcaseTask(self.graph, target, clock=lambda: self.now[0])
+        task.child = Walking("walk")
+        for leave in range(1, reading.MAP_LEAVES + 2):
+            self.client.state.map.path = "/town/beyond"
+            self.tick(task)
+            self.client.state.map.path = "/town/square"
+            self.tick(task)
+            if leave <= reading.MAP_LEAVES:
+                self.assertEqual(task.status, TaskStatus.RUNNING)
+        self.assertEqual(task.error, f"she left the map {reading.MAP_LEAVES + 1} times")
+
     def test_an_attack_while_reading_closes_the_case(self):
         from . import curiosity, reading
         case = self.case_underfoot()
@@ -289,8 +311,9 @@ class BookcaseTests(_ReadingBase):
 class ReadingTripTests(_ReadingBase):
     def setUp(self):
         super().setUp()
-        from .observations import AuthoredSource
-        self.sign = AuthoredSource("sign", "sign", "/town/square", 5, 6, "abc")
+        from .observations import AuthoredSource, text_hash
+        self.sign = AuthoredSource("sign", "sign", "/town/square", 5, 6,
+                                   text_hash(SIGN_TEXT))
         self.client.authored_content.sources[("/town/square", 5, 6)] = [self.sign]
         self.client.authored_content.libraries["/town/square"] = [(5, 5)]
 
@@ -326,18 +349,25 @@ class ReadingTripTests(_ReadingBase):
         self.client.state.interface = page
         knowledge.capture_dialogue(self.client, page.title, page.text)
         self.tick_until(task, lambda: calls[-1] == ("close",))
-        # Then the sign: a bump south.
-        self.tick_until(task, lambda: ("move", 5) in calls)
-        self.now[0] += 3
+        # Then the sign: she stands on it and applies it (an ordinary sign
+        # is read only so; the walk there is the navigation's).
+        self.client.state.map.world_y = 6
+        self.client.state.place_item(Item(950, name="sign"), 0)
+        self.tick_until(task, lambda: calls[-1] == ("apply", 950))
+        self.client.state.add_message(0, "000080", SIGN_TEXT)
+        knowledge.capture_observation(self.client, {
+            "source_kind": "sign", "source_key": self.sign.key, "source_name": "sign",
+            "text": SIGN_TEXT, "map": "/town/square", "x": 5, "y": 6})
         self.tick_until(task, lambda: task.status != TaskStatus.RUNNING)
         self.assertEqual(task.status, TaskStatus.COMPLETE)
         summary = task.end_summary()
         self.assertEqual((summary["npcs"], summary["pages"], summary["signs"],
                           summary["bookcases"], summary["books"]["read"]), (1, 1, 1, 1, 1))
-        self.assertEqual(summary["new_knowledge"], {"book": 1, "npc": 1})
+        self.assertEqual(summary["new_knowledge"], {"book": 1, "npc": 1, "sign": 1})
         self.assertIn("talked to 1 NPCs", summary["text"])
         # New text reaches the readers (the lead reader's wake).
-        self.assertEqual(sorted(kind for kind, _ in self.client.learned), ["book", "npc"])
+        self.assertEqual(sorted(kind for kind, _ in self.client.learned),
+                         ["book", "npc", "sign"])
         self.assertEqual(self.client.actions[-1][0], "reading-trip-done")
         # Her own outings were neither spaced nor counted by the trip.
         self.assertEqual(self.client.curiosity.counts["started"], 0)
@@ -655,6 +685,91 @@ class ReadingTripRecallTests(unittest.TestCase):
             asyncio.run(task.tick(client))
         self.assertEqual(task.status, TaskStatus.COMPLETE)
         self.assertEqual(task.summary()["unreached"], [other])
+
+
+
+class ReadingStopEdgeTests(unittest.TestCase):
+    """A stop whose way runs through the next map (live, v1.199.0,
+    2026-12-22: she reached Brynknot's south map on its top row, in a pocket
+    walled off from the rest of it; each stop's first step went north onto
+    the map above, and the stop failed "she left the map")."""
+
+    SOUTH = "/shattered_islands/world_0_70"
+    NORTH = "/shattered_islands/world_0_69"
+
+    def setUp(self):
+        from .test_bot import RouteDeathReachIsolation, UnsafeFarmingTests
+
+        self.farm = UnsafeFarmingTests()
+        RouteDeathReachIsolation.setUp(self.farm)
+        self.addCleanup(self.farm.doCleanups)
+        self.client, _ = self.farm.client()
+        self.client.record_action = lambda action, detail="", **kwargs: None
+        self.place(self.SOUTH, 12, 0)
+
+    def place(self, path, x, y):
+        self.client.state.map.path = path
+        self.client.state.map.world_x, self.client.state.map.world_y = x, y
+
+    def stop(self):
+        from . import curiosity, reading
+        from .test_bot import built_graph
+
+        target = curiosity.Target("sign", f"sign:{self.SOUTH}:16,9", "To Eld Woods Island",
+                                  self.SOUTH, 16, 9)
+        return curiosity.CuriosityTask(built_graph(), target, safety=SafetyPolicy(),
+                                       outing=False, map_leaves=reading.MAP_LEAVES)
+
+    def tick(self, task, until, seconds=30):
+        import time
+        deadline = time.monotonic() + seconds
+        while not until() and time.monotonic() < deadline:
+            asyncio.run(task.tick(self.client))
+            time.sleep(0.05)
+        self.assertTrue(until(), "the stop never got there")
+
+    def test_a_stop_from_the_top_row_walks_round_through_the_map_above(self):
+        task = self.stop()
+        # Planned on the real world graph: from her pocket the sign is
+        # reached only through the map above, so her first step is north.
+        self.tick(task, lambda: self.farm.moves)
+        self.assertEqual(self.farm.moves[0], 1)
+        # Over the edge, then back down the road: the same stop walks on.
+        self.place(self.NORTH, 12, 23)
+        for _ in range(2):
+            asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        self.place(self.SOUTH, 9, 0)
+        asyncio.run(task.tick(self.client))
+        self.assertEqual((task.status, task.leaves), (TaskStatus.RUNNING, 1))
+
+    def test_a_stop_that_keeps_leaving_its_map_ends(self):
+        from . import reading
+        task = self.stop()
+        self.tick(task, lambda: self.farm.moves)
+        for _ in range(reading.MAP_LEAVES):
+            self.place(self.NORTH, 12, 23)
+            asyncio.run(task.tick(self.client))
+            self.place(self.SOUTH, 12, 0)
+            asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        self.place(self.NORTH, 12, 23)
+        asyncio.run(task.tick(self.client))
+        self.assertEqual((task.status, task.error),
+                         (TaskStatus.FAILED,
+                          f"she left the map {reading.MAP_LEAVES + 1} times"))
+
+    def test_an_outing_still_stays_on_her_map(self):
+        from . import curiosity
+        from .test_bot import built_graph
+
+        target = curiosity.Target("sign", f"sign:{self.SOUTH}:16,9", "To Eld Woods Island",
+                                  self.SOUTH, 16, 9)
+        task = curiosity.CuriosityTask(built_graph(), target, safety=SafetyPolicy())
+        self.tick(task, lambda: self.farm.moves)
+        self.place(self.NORTH, 12, 23)
+        asyncio.run(task.tick(self.client))
+        self.assertEqual((task.status, task.error), (TaskStatus.FAILED, "she left the map"))
 
 
 if __name__ == "__main__":
