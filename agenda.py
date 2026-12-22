@@ -442,6 +442,17 @@ def quest_maps(client: Any, name: str) -> list[str]:
     return list(dict.fromkeys(path for path, _, _ in quest_places(client, name)))
 
 
+def next_map(client: Any, name: str) -> str:
+    """The map the quest's next step goes to first: once her part's counter
+    is full, where she hands it in."""
+    part = active_part(client, POLICIES[name])
+    live = next((row for row in getattr(client.state.quests.get(name), "parts", ())
+                 if row.name == part), None)
+    full = (live is not None and live.current is not None and
+            live.required is not None and live.current >= live.required)
+    return quest_maps(client, name)[-1 if full else 0]
+
+
 # Every quest's places, asked about at once (Agenda.choose).
 ALL_PLACES = tuple(sorted({
     (place.map_path, place.x, place.y)

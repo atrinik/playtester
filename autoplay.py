@@ -354,14 +354,16 @@ class AutoplayTask(BotTask):
         choosing = "Choosing what to do next"
         return choosing if self.child is None else self.PHASE_WORDS.get(self.phase, choosing)
 
-    async def _start_next(self, client: AtrinikClient) -> bool:
+    async def _start_next(self, client: AtrinikClient, *,
+                          quests_only: bool = False) -> bool:
         """Start her next trip, if one is due, in this order: an owner hint,
         an open quest or exploring (agenda.py), a lead or a curious outing.
-        Without one she farms. The one place that chooses; every caller has
+        Without one she farms; with ``quests_only`` (_next_from_here) only a
+        hint or a quest starts. The one place that chooses; every caller has
         made sure nothing under way is cut short."""
         return (await self._start_owner_hint(client) or
-                await self._start_outing(client) or
-                await self._start_curious(client))
+                await self._start_outing(client, quests_only=quests_only) or
+                (not quests_only and await self._start_curious(client)))
 
     def _trip_hold(self, client: AtrinikClient) -> str:
         """Why no trip of her own may start now, or ""."""
@@ -380,27 +382,33 @@ class AutoplayTask(BotTask):
         return ""
 
     async def _next_from_here(self, client: AtrinikClient) -> bool:
-        """Before the recall home to farm: whether her next open quest has
-        the tick. Live, she recalled home after a quest step deep in a
+        """Before the recall home to farm: whether an owner hint or her next
+        open quest has the tick. Live, she recalled home after a quest step deep in a
         dungeon and left on the next one 20 seconds later. A quest nearer
         to her savebed waits for the recall (_nearer_than_home)."""
         now = time.monotonic()
         if (now >= self._next_choice_until or
                 now - self._circuit_since > self.ERRANDS_FRESH_SECONDS):
             return False
-        if await self._start_outing(client, quests_only=True):
-            return True
-        if self._trips_held or not self.agenda.undecided:
-            self._next_choice_until = 0.0
-            return False
-        self._agenda_at = min(self._agenda_at, now + 1.0)
+        # After the reconnect that ends a quest step her bags come last.
+        if getattr(client.state, "inventory_replay_complete", True):
+            if await self._start_next(client, quests_only=True):
+                return True
+            # The walk home defends itself, and the search for where she can
+            # go waits for a fight to end.
+            if (self._trips_held or not self.agenda.undecided or
+                    recent_hostile_contact(client)):
+                self._next_choice_until = 0.0
+                return False
+            self._agenda_at = min(self._agenda_at, now + 1.0)
         await self.safety.enforce(client)
         return True
 
     def _nearer_than_home(self, client: AtrinikClient, quest: str) -> bool:
         """Whether the quest's next place is no farther from here than from
-        her savebed: a quest's walk never recalls first."""
-        goal = agenda.quest_maps(client, quest)[0]
+        her savebed: a quest's walk never recalls first. By map changes
+        alone: the agenda judged the way from her savebed."""
+        goal = agenda.next_map(client, quest)
         here = map_hops(self.graph, client.state.map.path).get(goal)
         home = map_hops(self.graph, client.state.savebed_map).get(goal)
         return here is not None and (home is None or here <= home)

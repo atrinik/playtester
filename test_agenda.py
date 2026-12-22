@@ -902,6 +902,8 @@ class OutingTests(AgendaFixture):
         self.client.state.quests_loaded = False
         self.assertEqual(self.go_on(), "")
         self.client.state.quests_loaded = True
+        # It is asked again within a second.
+        self.assertLess(self.task._agenda_at - time.monotonic(), 1.1)
         self.task._agenda_at = 0.0
         self.assertEqual(self.go_on(), agenda.QUEST)
         self.setUp()
@@ -910,6 +912,45 @@ class OutingTests(AgendaFixture):
         self.assertEqual(self.go_on(), "")
         self.task._next_choice_until = time.monotonic()
         self.assertEqual(self.go_on(), "farm-home-first")
+
+    def test_she_never_waits_for_the_choice_in_a_fight(self):
+        self.after_a_trip()
+        self.client.state.quests_loaded = False
+        self.client.state.add_message(c.CHAT_TYPE_GAME, "ffffff",
+                                      "giant rat hit you for 5 (-1) impact damage.")
+        self.assertEqual(self.go_on(), "farm-home-first")
+
+    def test_without_a_ready_recall_she_goes_home_once_her_bags_are_known(self):
+        self.after_a_trip()
+        self.client.state.inventory_replay_complete = False
+        with mock.patch.object(autoplay_module.FarmTask, "emergency_recall_candidates",
+                               return_value=[]):
+            self.assertEqual(self.go_on(), "")
+            self.assertEqual(self.actions("autoplay-trips-wait"), [])
+            self.client.state.inventory_replay_complete = True
+            self.assertEqual(self.go_on(), "farm-home-first")
+
+    def test_an_owner_hint_comes_before_her_next_quest(self):
+        self.after_a_trip()
+
+        async def hint(client):
+            self.task.phase, self.task.child = "owner-hint", Walk("hint")
+            return True
+
+        self.task._start_owner_hint = hint
+        self.assertEqual(self.go_on(), "owner-hint")
+
+    def test_a_full_counter_makes_the_turn_in_her_next_map(self):
+        name, part = next(
+            (name, part) for name, policy in POLICIES.items() for part, row in policy.parts.items()
+            if row.action.place and row.turnin_place and
+            row.action.place.map_path != row.turnin_place.map_path)
+        self.begin(name, part)
+        maps = agenda.quest_maps(self.client, name)
+        self.assertEqual(agenda.next_map(self.client, name), maps[0])
+        live = self.client.state.quests[name].parts[0]
+        live.current, live.required = 1, 1
+        self.assertEqual(agenda.next_map(self.client, name), maps[-1])
 
     def test_with_nowhere_to_farm_she_still_goes(self):
         self.open(MUSHROOM)
