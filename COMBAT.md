@@ -3996,10 +3996,11 @@ What she does now:
   round the squares creatures spawn on where a way goes round them, else
   over them; kept-out squares and walk-on exits still close her way. A hostile
   creature standing on such a square she fights by the usual rules, hunted or
-  not. What she does not fight (a friendly or peaceful creature) stops her
-  step: after `SPAWN_WALL_BUMPS` (2) failed steps the square is a wall until
-  she gains experience, so the stall below still ends the patrol. So is, at
-  once, a spawn square within reach of a creature that out-healed her. Live
+  not, unless its kind has out-healed her. What she does not fight (a friendly
+  or peaceful creature) stops her step: after `SPAWN_WALL_BUMPS` (2) failed
+  steps the square is a wall until she gains experience, so the stall below
+  still ends the patrol. A spawn square within reach of a creature that
+  out-healed her is such a wall at once, also after that creature leaves. Live
   on 2026-12-22 a guard's spawn square in a corridor one square wide cut her
   off from a quest's boss until the step failed. Of the authored maps with a
   farm patrol, 16 of 314 had a square cut off this way.

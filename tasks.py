@@ -4560,7 +4560,7 @@ class FarmTask(BotTask):
     # at most this often (patrol-blocks-reset).
     PATROL_BLOCK_RESET_SECONDS = 60.0
     # A spawn square that stopped her patrol step this often is a wall until
-    # she gains experience (patrol_step_direction, patrol_stall).
+    # she gains experience (patrol_step_direction).
     SPAWN_WALL_BUMPS = 2
     # A patrol with no step to any square for this long (patrol_stall)
     # routes through the squares the pull plan keeps out of, and once no
@@ -5123,7 +5123,9 @@ class FarmTask(BotTask):
         self._patrol_stall_exp = 0
         # (map, x, y) of a spawn square -> her patrol steps onto it that
         # failed; at SPAWN_WALL_BUMPS it is a wall (patrol_step_direction).
+        # And her experience at the last of them.
         self._spawn_bumps: dict[tuple[str, int, int], int] = {}
+        self._spawn_bump_exp = 0
         self._patrol_relaxed: set[tuple[int, int]] = set()
         self.patrol_stalled = False
         # When a retreat last noted holding her square (retreat-hold).
@@ -12492,11 +12494,7 @@ class FarmTask(BotTask):
         names its square)."""
         exp = int(client.state.stats.get("exp", 0) or 0)
         on_patrol = any(tuple(point) == here for point in self.patrol)
-        before, self._patrol_stall_exp = self._patrol_stall_exp, exp
-        gained = exp > before
-        if gained and before:
-            # What stood in her way may be what she killed.
-            self._spawn_bumps.clear()
+        gained, self._patrol_stall_exp = exp > self._patrol_stall_exp, exp
         if self._patrol_stall_since is None or on_patrol or gained:
             # Standing on a patrol square she farms from it (the others
             # may wait); a kill's experience is no stall either.
@@ -13678,6 +13676,10 @@ class FarmTask(BotTask):
             if now - self._patrol_ticked_at > self.PATROL_STALL_GAP_SECONDS:
                 self._patrol_stall_since = None
             self._patrol_ticked_at = now
+            exp = int(client.state.stats.get("exp", 0) or 0)
+            if self._spawn_bumps and exp > self._spawn_bump_exp:
+                # What stood in her way may be what she killed.
+                self._spawn_bumps.clear()
             if self._patrol_step_attempt is not None:
                 path, from_x, from_y, to_x, to_y, sent_at = (
                     self._patrol_step_attempt)
@@ -13710,8 +13712,12 @@ class FarmTask(BotTask):
                       now - sent_at >= movement_ack_timeout(client)):
                     self._patrol_blocked.add((path, to_x, to_y))
                     self._patrol_step_attempt = None
-                    if (self.map_node is not None and
+                    # Only where she still stands: a step that landed before
+                    # a fight moved her on is no failed one.
+                    if (position == (path, from_x, from_y) and
+                            self.map_node is not None and
                             (to_x, to_y) in self.map_node.occupied):
+                        self._spawn_bump_exp = exp
                         self._spawn_bumps[(path, to_x, to_y)] = (
                             self._spawn_bumps.get((path, to_x, to_y), 0) + 1)
                 else:
@@ -13770,6 +13776,7 @@ class FarmTask(BotTask):
                                     m.world_y + y - cy + reach + 1)}
                 # Never over a spawn square in its reach.
                 for px, py in wary & self.map_node.occupied:
+                    self._spawn_bump_exp = exp
                     self._spawn_bumps[(client.state.map.path, px, py)] = (
                         self.SPAWN_WALL_BUMPS)
                 direction = 0

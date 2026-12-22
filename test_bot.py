@@ -7600,10 +7600,24 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                     bumps, len(taken) * task.SPAWN_WALL_BUMPS)
                 self.assertFalse(task._patrol_relaxed)
                 # A kill may have opened the way: she tries again.
-                client.state.stats["exp"] = 600
-                task.patrol_stall(client, (m.world_x, m.world_y),
-                                  clock.return_value, {})
+                client.state.stats["exp"] = 501
+                sent = len(client.direct_moves)
+                asyncio.run(task.tick(client))
                 self.assertFalse(task._spawn_bumps)
+                self.assertEqual(len(client.direct_moves), sent + 1)
+
+    def test_farm_patrol_counts_no_step_a_fight_moved_her_on_from(self):
+        # Her step onto the spawn square landed; a fight then took her
+        # elsewhere before the patrol looked again.
+        client = self._combat_client()
+        task = self._patrol_farm(client, at=(1, 5), goal=(9, 5))
+        task.map_node.terrain = {(x, 5): 1 for x in range(12)}
+        task.map_node.occupied = {(5, 5)}
+        for _ in range(task.SPAWN_WALL_BUMPS + 1):
+            task._patrol_step_attempt = ("/test", 4, 5, 5, 5, time.monotonic())
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+        self.assertFalse(task._spawn_bumps)
 
     def test_farm_patrol_keeps_off_the_spawn_square_of_one_not_fought(self):
         client = self._combat_client()
