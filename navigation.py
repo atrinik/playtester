@@ -3435,11 +3435,11 @@ class NavigateTask(BotTask):
         self._rejected_departures: dict[tuple[str, int, int], float] = {}
         self._departure_rejection_strikes: dict[
             tuple[str, int, int], int] = {}
+        # Lock trials the engine had run at this walk's last tick.
+        self._trial_runs: int | None = None
         # The step onto a seam departure being timed: ((map, start,
         # departure), first seen, the send then seen, when the timer
         # started or None); see _retry_stalled_tile_crossing.
-        # Lock trials the engine had run at this walk's last tick.
-        self._trial_runs: int | None = None
         self._departure_attempt: tuple[
             tuple, float, float, float | None] | None = None
         # The kind of essential trip this is (ESSENTIAL_TRIPS), or "".

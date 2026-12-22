@@ -97,31 +97,30 @@ RANGED_JOIN_RADIUS = 6
 # PR #97's hunger warning (alerts.HUNGRY_FOOD).
 HUNGRY_FOOD = 180
 # How long she waits for the server's answer to a bump, an apply, /who
-# or Find Traps. A door's or sign's own text settles it sooner, once this
-# much has passed for damage to show.
+# or Find Traps. Never cut short by a text: damage may still follow it.
 ANSWER_SECONDS = 3.0
-TEXT_SECONDS = 1.0
 # Her walk to the object: she stands still this long first (steps of the
 # trip's walk may still be under way), takes at most REACH_STEPS steps by her
 # map, and is clicked on again after STUCK_SECONDS without a step, WALK_CLICKS
-# clicks in all.
+# clicks from one square.
 SETTLE_SECONDS = 0.5
+SETTLE_LIMIT = 3.0
 REACH_STEPS = 5
-STUCK_SECONDS = 0.75
+STUCK_SECONDS = 1.0
 WALK_CLICKS = 2
 STEP_SECONDS = 0.8
 # The ground list of a new square may come a moment after she stands on it.
 GROUND_SECONDS = 1.0
 # Once trials that tried nothing have cost her this much in a UTC day, no more
 # are offered that day.
-FRUITLESS_SECONDS = 10.0
+FRUITLESS_SECONDS = 6.0
 # A quest trip's mark (quest_trip) holds this long.
 QUEST_TRIP_SECONDS = 5.0
 # A lever left pulled (PendingRestore) is put back within this time, from at
-# most this many steps away, in at most this many tries.
+# most this many steps away, with one try in this many seconds.
 RESTORE_SECONDS = 5 * 60.0
 RESTORE_STEPS = 12
-RESTORE_TRIES = 3
+RESTORE_RETRY_SECONDS = 60.0
 # An offer lapses unless the trip or farm repeats it this often.
 OFFER_SECONDS = 2.0
 # Shadow decisions: one a subject and reason set a UTC day.
@@ -753,15 +752,14 @@ class PendingRestore:
     before: dict[int, tuple]
     after: dict[int, tuple]
     since: float = field(default_factory=lambda: time.monotonic())
-    tries: int = 0
-    looked_at: float = float("-inf")
+    next_at: float = float("-inf")
 
     def pulled(self, now: Mapping[int, tuple]) -> bool | None:
         """Whether the lever still shows as pulled; None when she cannot
         tell."""
         changed = [layer for layer in {*self.before, *self.after}
                    if self.before.get(layer) != self.after.get(layer)]
-        if not changed or not now:
+        if not self.before or not self.after or not changed or not now:
             return None
         if all(now.get(layer) == self.after.get(layer) for layer in changed):
             return True
@@ -963,6 +961,8 @@ def _restore_reasons(client: Any, site: TrialSite) -> list[str]:
         reasons.append("another player in view")
     if ctx.owner_blocked:
         reasons.append("owner block")
+    if ctx.hp * 2 < ctx.maxhp:
+        reasons.append("hurt")
     return reasons
 
 
@@ -970,17 +970,16 @@ def _offer_restore(client: Any, state: LockTrialOffers) -> None:
     """Put the lever she left pulled back once it is safe and near, or
     record that she could not."""
     left = state.restore
-    if time.monotonic() - left.looked_at < 1.0:
-        return
-    left.looked_at = time.monotonic()
-    if time.monotonic() - left.since > RESTORE_SECONDS or left.tries >= RESTORE_TRIES or \
-            not enabled(client):
+    now = time.monotonic()
+    if now - left.since > RESTORE_SECONDS or not enabled(client):
         _unrestored(client, left.site, left.reason)
         return
+    if now < left.next_at:
+        return
+    left.next_at = now + 1.0  # the next look; a try that starts sets its own
     if _restore_reasons(client, left.site) or \
             stand_path(client, left.site, RESTORE_STEPS) is None:
         return
-    left.tries += 1
     state.task = LockTrialTask(left.site, Resolution("apply"), restoring=left)
 
 
@@ -1343,6 +1342,8 @@ class LockTrialTask(BotTask):
     async def tick(self, client: Any) -> None:
         if self.status == TaskStatus.READY:
             await self.start(client)
+            if self.restoring is not None:
+                self.restoring.next_at = self._now() + RESTORE_RETRY_SECONDS
             self._enter("settle", client)
         if self.status != TaskStatus.RUNNING:
             return
@@ -1382,6 +1383,8 @@ class LockTrialTask(BotTask):
         if self._stood_for(client) >= SETTLE_SECONDS:
             self._enter("approach", client)
             await self._tick_approach(client)
+        elif self._elapsed() >= SETTLE_LIMIT:
+            await self._refuse_now(client, ["kept moving"])
 
     async def _tick_approach(self, client: Any) -> None:
         reasons = self._still_allowed(client)
@@ -1403,6 +1406,11 @@ class LockTrialTask(BotTask):
             await client.clear_actions()
             self._enter("who" if self.site.changes_world else "traps", client)
             return
+        if self.before.get("walk_at") != (m.world_x, m.world_y):
+            # On her way, however slowly: only clicks that move her nowhere
+            # count.
+            self.before["walk_at"] = (m.world_x, m.world_y)
+            self.before["clicks"] = min(self.before.get("clicks", 0), 1)
         clicks = self.before.get("clicks", 0)
         waited = min(stood, self._now() - self.before.get("clicked_at", float("-inf")))
         if clicks and waited < STUCK_SECONDS and \
@@ -1456,6 +1464,7 @@ class LockTrialTask(BotTask):
             self._record(client, "lock-trial-restored", f"{self.site.subject}: already back")
             self._end(client)
             return
+        self._snapshot(client)
         self._enter("restore", client)
         await client.apply(target.tag)
 
@@ -1496,6 +1505,8 @@ class LockTrialTask(BotTask):
             await self._refuse_now(client, ["Find Traps did not answer"])
 
     def _snapshot(self, client: Any) -> None:
+        """What ``_surprise`` compares with, before each act; the object's
+        own look is the one before the first pull (PendingRestore)."""
         m = client.state.map
         cx, cy = m.width // 2, m.height // 2
         self.before.update({
@@ -1504,8 +1515,8 @@ class LockTrialTask(BotTask):
             "tiles": {(t.x, t.y): _tile_signature(client, t.x, t.y)
                       for t in self.site.targets if (t.x, t.y) != (m.world_x, m.world_y)},
             "center": (cx, cy)})
-        if self.site.kind == "lever":
-            self.before["lever"] = _layers(client, self.site.x, self.site.y)
+        if self.site.changes_world:
+            self.before.setdefault("lever", _layers(client, self.site.x, self.site.y))
         self.before["changed"] = set()
 
     async def _tick_act(self, client: Any) -> None:
@@ -1596,7 +1607,7 @@ class LockTrialTask(BotTask):
                     m.path == self.before.get("map"):
                 self._settle(client, "bump", "opened", "opened", opened_with="none")
                 return
-        if self._elapsed() < (TEXT_SECONDS if texts else ANSWER_SECONDS):
+        if self._elapsed() < ANSWER_SECONDS:
             return
         if self.site.kind == "door":
             # Refused (its text is the hint) or no answer: not a failure.
@@ -1734,6 +1745,7 @@ class LockTrialTask(BotTask):
                 self.leave_pulled(client, "; ".join(reasons) or "not underfoot")
                 self._end(client, "not restored yet", failed=True)
                 return
+            self._snapshot(client)
             await client.apply(ground.tag)
             return
         self._end(client)
@@ -1744,6 +1756,9 @@ class LockTrialTask(BotTask):
             self._record(client, "lock-trial-unrestored", f"{self.site.subject}: refused")
             self._write(client, "restore", "refused", attempt=False)
             self._end(client, "not restored", failed=True)
+            return
+        # Pulling it back is a pull too.
+        if await self._surprise(client):
             return
         if self._elapsed() < ANSWER_SECONDS:
             return

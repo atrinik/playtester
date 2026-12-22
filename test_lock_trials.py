@@ -954,7 +954,7 @@ class LockTrialWalkTests(LockTrialCase):
             # Not again today.
             self.assertIsNone(self.reoffer(client))
 
-    def test_a_signs_text_settles_it_and_it_waits_seven_days(self):
+    def test_a_sign_she_has_read_waits_seven_days(self):
         sign = site("sign", x=5, y=5)
         client = self.client([sign])
         self.ground(client, Item(20, 0, name="sign"))
@@ -963,13 +963,53 @@ class LockTrialWalkTests(LockTrialCase):
         self.go(client, task, 1.0)
         client.apply.assert_awaited_once_with(20)
         self.say(client, "Mind the step.")
-        self.assertLessEqual(self.go(client, task, 30), lt.TEXT_SECONDS + 0.5)
+        self.go(client, task, 30)
         self.assertEqual(str(task.status.value), "complete")
         offers = client._lock_trial_offers
         offers.ended.clear()  # as on another day
         self.memory(client).save("Sera", lt.BUDGET_KIND, {})
         self.assertIsNone(self.reoffer(client))
         self.assertIn("read within 7 days", offers.decisions[0].failed)
+
+    def test_an_unrelated_line_does_not_cut_the_wait_for_damage_short(self):
+        sign = site("sign", x=5, y=5)
+        client = self.client([sign])
+        self.ground(client, Item(20, 0, name="sign"))
+        task = self.start(client, sign)
+        self.walking(client)
+        self.go(client, task, 1.0)
+        client.apply.assert_awaited_once_with(20)
+        self.say(client, "Rowan shouts: hello")
+        self.go(client, task, 1.5)
+        client.state.stats["hp"] = 20
+        self.go(client, task, 30)
+        self.assertIn("damaged", task.error)
+        self.assertTrue(lt.load_budget(self.memory(client), "Sera", time.time()).stopped)
+
+    def test_a_slow_walk_is_no_lost_click(self):
+        sign = site("sign", x=8, y=5)
+        client = self.client([sign])
+        self.ground(client, Item(20, 0, name="sign"))
+        task = self.start(client, sign)
+        m, goal = client.state.map, []
+        client.move_to_view = AsyncMock(
+            side_effect=lambda x, y: goal.append(m.world_x + x - m.width // 2))
+        for tick in range(40):
+            asyncio.run(task.tick(client))
+            self.now += 0.25
+            if goal and tick % 5 == 4 and m.world_x < goal[-1]:  # 1.25 s a step
+                m.world_x += 1
+        client.apply.assert_awaited_once_with(20)
+
+    def test_she_does_not_wait_for_ever_to_stand_still(self):
+        client = self.client([site("sign", x=5, y=5)])
+        task = self.start(client, site("sign", x=5, y=5))
+        m = client.state.map
+        for tick in range(40):
+            asyncio.run(task.tick(client))
+            self.now += 0.25
+            m.world_x = 5 + tick % 2
+        self.assertEqual(task.error, "kept moving")
 
     def test_trials_that_try_nothing_cost_a_day_a_few_seconds_in_all(self):
         signs = [site("sign", x=x, y=5) for x in range(1, 23)]
@@ -985,7 +1025,7 @@ class LockTrialWalkTests(LockTrialCase):
             self.walking(client, refuses=9)
             spent += self.go(client, task, 30)
         self.assertGreater(tried, 2)
-        self.assertLess(spent, 14)
+        self.assertLess(spent, 10)
 
     def test_a_quest_trip_leaves_levers_for_later(self):
         lever, sign = site(), site("sign", x=6, y=5)
@@ -994,7 +1034,6 @@ class LockTrialWalkTests(LockTrialCase):
         self.assertEqual(self.start(client, sign).site, sign)
         lt.abandon(client, "test")
         self.now += lt.QUEST_TRIP_SECONDS + 1
-        self.assertIn(self.reoffer(client).site, (lever, sign))
         client = self.client([lever])
         lt.quest_trip(client)
         lt.offer(client, "navigation")
@@ -1058,6 +1097,59 @@ class LockTrialWalkTests(LockTrialCase):
         self.assertTrue(self.actions(client, "lock-trial-restored"))
         self.assertIsNone(client._lock_trial_offers.restore)
         self.assertFalse(self.actions(client, "lock-trial-unrestored"))
+
+    def test_pulling_it_back_is_watched_like_the_first_pull(self):
+        for late in (False, True):
+            client = self.client([site(exp=0)])
+            task = self.pulled(client, site(exp=0))
+            if late:
+                lt.disconnected(client)
+                self.now += 1.5
+                lt.offer(client, "navigation")
+                task = lt.pending(client)
+                self.walking(client)
+                self.go(client, task, 1.0)
+                self.say(client, "There is 1 player online.")
+                self.go(client, task, 0.5)
+            else:
+                self.go(client, task, lt.WATCH_SECONDS)
+            self.assertEqual((task.phase, client.apply.await_count), ("restore", 2))
+            client.state.stats["hp"] = 20
+            self.go(client, task, 30)
+            self.assertTrue(self.actions(client, "lock-trial-retreat"))
+            self.assertEqual(self.lock(client, site(exp=0))["state"], "forbidden")
+            self.assertTrue(lt.load_budget(self.memory(client), "Sera", time.time()).stopped)
+            self.assertIsNone(client._lock_trial_offers.restore)
+            self.directory = tempfile.TemporaryDirectory()
+            self.addCleanup(self.directory.cleanup)
+
+    def test_somebody_online_only_delays_a_restore(self):
+        client = self.client([site(exp=0)])
+        self.pulled(client, site(exp=0))
+        lt.disconnected(client)
+        for _ in range(3):
+            self.now += 1.5
+            lt.offer(client, "navigation")
+            task = lt.pending(client)
+            self.walking(client)
+            self.go(client, task, 1.0)
+            self.say(client, "There are 2 players online.")
+            self.go(client, task, 30)
+            self.now += 1.5
+            lt.offer(client, "navigation")
+            self.assertIsNone(lt.pending(client))  # not again at once
+            self.now += lt.RESTORE_RETRY_SECONDS
+        self.assertFalse(self.actions(client, "lock-trial-unrestored"))
+        client.state.stats["hp"] = 10
+        lt.offer(client, "navigation")
+        self.assertIsNone(lt.pending(client))  # hurt: she sees to that first
+        client.state.stats["hp"] = client.state.stats["maxhp"]
+        self.put_back(client)
+        self.assertEqual(client.apply.await_count, 2)
+
+    def test_an_unseen_lever_face_tells_her_nothing(self):
+        left = lt.PendingRestore(site(exp=0), "", {}, {4: (32, 0, 0)})
+        self.assertIsNone(left.pulled({4: (32, 0, 0)}))
 
     def test_a_lever_she_cannot_put_back_is_recorded_once(self):
         client = self.client([site(exp=0)])

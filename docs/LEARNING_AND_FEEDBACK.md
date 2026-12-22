@@ -3185,11 +3185,12 @@ default). Where the code differs from 4.4:
   so the object is known by its whole name; two things of that name refuse.
   Until 2026-12-22 the trial asked for the type, so no lever or sign could
   pass. The list gets a second to arrive.
-- **What it costs a trip.** Trials that tried nothing may take about 10 s a
+- **What it costs a trip.** Trials that tried nothing may take about 6 s a
   UTC day in all (`FRUITLESS_SECONDS`); after that none is offered that day.
-  A door or sign is settled a second after its text. On a quest or key trip
-  no lever or other object that changes the world is offered, since its
-  watch takes 10 s: she tries it when she farms or explores there.
+  On a quest or key trip of autoplay's no lever or other object that changes
+  the world is offered, since its watch takes 10 s: she tries it when she
+  farms or explores there. (A quest task started by itself, without
+  autoplay, does not say so and still offers them.)
 - **Candidates.** Doors with a lock id (`slaying`), handles, signs that
   are not magic mouths, and other root objects with a connection or an
   event script, of a type that is not a receiver or a walk-on or drop
@@ -3256,11 +3257,12 @@ default). Where the code differs from 4.4:
   square does not. A changed tile
   makes the lever `toggled` and a candidate `lever-opens` fact. A lever
   with `exp 0` is pulled again (`restore`).
-- **A lever left pulled.** When a threat comes near during the watch, or the
+- **A lever left pulled.** When a threat is near at the end of the watch, or the
   connection is lost, she leaves the lever (`lock-trial-restore-later`) and
   puts it back once it is safe (`PendingRestore`): within 5 minutes, from at
-  most 12 steps away, in at most 3 tries, alone by `/who`, and only while its
-  face still shows the pull. A face as before the pull means it is back
+  most 12 steps away, one try a minute, at half her health or more, alone by
+  `/who`, and only while its face still shows the pull. Pulling it back is
+  watched for a spawn, damage or a map change like the first pull. A face as before the pull means it is back
   already (a restarted server resets it). No other trial is offered
   meanwhile. A Stop, a new task, the time running out or a face she cannot
   read ends it as `lock-trial-unrestored`. So does a spawn or damage at
