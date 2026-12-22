@@ -1,0 +1,507 @@
+"""Autoplay's chooser (agenda.py) and the trips it starts.
+
+test_bot imports these cases, so the parallel runner (which loads only
+test_bot) runs them too.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import time
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from . import agenda, autoplay as autoplay_module, constants as c, navigation, reading
+from .autoplay import AutoplayTask
+from .catalog_quest_tasks import (NPC, POLICIES, RECOMMENDED_QUEST_ORDER,
+                                  SUGGESTED_LEVELS, CatalogQuestTask, QuestStepTask,
+                                  active_part, defended_walk, quest_level)
+from .client import AtrinikClient, ClientConfig
+from .model import Item, QuestPartProgress, QuestProgress
+from .navigation import FarmCircuitTask, WorldGraph
+from .tasks import BotTask, ManaCrystal, TaskStatus
+
+HOME = "/town/square"
+CRYSTAL = "Gandyld's Mana Crystal"
+GALANN = "Galann's Revenge"
+MUSHROOM = "The Mushroom Demon"
+
+
+def node(path, *to, region="valley", difficulty=1, pvp=False, name=""):
+    return SimpleNamespace(path=path, name=name or path.rsplit("/", 1)[-1], region=region,
+                           difficulty=difficulty, pvp=pvp,
+                           edges=[SimpleNamespace(source=path, destination=other)
+                                  for other in to])
+
+
+class FakeGraph:
+    """Invented maps; every quest's own maps are reachable."""
+
+    def __init__(self, *nodes):
+        self.nodes = {item.path: item for item in nodes}
+        for policy in POLICIES.values():
+            places = [policy.start.place] + [
+                place for part in policy.parts.values()
+                for place in (part.action.place, part.turnin_place)]
+            for place in places:
+                if place is not None:
+                    self.nodes.setdefault(place.map_path, node(place.map_path, difficulty=300))
+        self.named_spawns = {}
+        self.dialogue_npcs = []
+
+
+class AgendaFixture(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.graph = FakeGraph(node(HOME, "/valley/farm", "/valley/mill"),
+                               node("/valley/farm", HOME))
+        self.closed: set[str] = set()
+        patches = ExitStack()
+        patches.enter_context(mock.patch.object(
+            navigation, "route_death_origin", lambda client, graph: (HOME, None, 0, None)))
+        patches.enter_context(mock.patch.object(
+            navigation, "_reachable_from",
+            lambda *args: frozenset(self.graph.nodes) - self.closed))
+        patches.enter_context(mock.patch.object(
+            agenda.unlocks, "unlock_state",
+            lambda client, graph: SimpleNamespace(access=frozenset())))
+        self.addCleanup(patches.close)
+        self.client = self.new_client()
+        self.agenda = agenda.Agenda(self.graph)
+
+    def new_client(self):
+        client = AtrinikClient(ClientConfig(
+            character="Sera", runtime_state_path=str(Path(self.folder.name) / "state.json")))
+        client.state.player_name = "Sera"
+        client.load_character_memory("Sera")
+        client.state.phase = "playing"
+        client.state.stats.update(level=64, hp=100, maxhp=100, sp=50, maxsp=50, food=900)
+        client.state.map.path = HOME
+        client.state.route_map_visits["/valley/farm"] = (1.0, time.time())
+        client.state.quests_loaded = True
+        self.done(client, *RECOMMENDED_QUEST_ORDER)
+        patcher = mock.patch.object(agenda, "quest_transit_level",
+                                    lambda client: client.state.stats["combat"])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        client.state.stats["combat"] = 50
+        for name in ("clear_actions", "set_combat", "clear_target", "request_quests"):
+            setattr(client, name, mock.AsyncMock())
+        return client
+
+    @staticmethod
+    def done(client, *names):
+        for name in names:
+            client.state.quests[name] = QuestProgress(name, status="completed")
+
+    def open(self, *names):
+        for name in names:
+            self.client.state.quests.pop(name, None)
+
+    def begin(self, name, part):
+        self.client.state.quests[name] = QuestProgress(
+            name, status="incomplete", parts=[QuestPartProgress(part, status="active")])
+
+    def actions(self, name):
+        return [row["detail"] for row in self.client.decision_history if row["action"] == name]
+
+
+class QuestChoiceTests(AgendaFixture):
+    def test_started_quests_come_first_then_the_recommended_order(self):
+        first, second = RECOMMENDED_QUEST_ORDER[2:4]
+        self.open(first, second)
+        self.assertEqual(self.agenda.choose(self.client).quest, first)
+        part = next(iter(POLICIES[second].parts))
+        self.begin(second, part)
+        choice = self.agenda.choose(self.client)
+        self.assertEqual((choice.kind, choice.quest), (agenda.QUEST, second))
+        self.assertIn("started", choice.why)
+        self.assertIn(part, choice.label)
+
+    def test_a_quest_above_her_waits_until_she_is_near(self):
+        wanted = quest_level(MUSHROOM)
+        self.open(MUSHROOM)
+        self.client.state.stats["combat"] = wanted - agenda.NEAR_LEVELS - 1
+        self.assertNotEqual(getattr(self.agenda.choose(self.client), "quest", ""), MUSHROOM)
+        self.assertIn(f"wants about level {wanted}", self.agenda.postponed[MUSHROOM])
+        # Said once, not on every look.
+        self.agenda.choose(self.client)
+        self.assertEqual(len(self.actions("quest-postponed")), 1)
+        self.client.state.stats["combat"] += 1
+        self.assertEqual(self.agenda.choose(self.client).quest, MUSHROOM)
+        self.assertEqual(self.agenda.postponed, {})
+
+    def test_a_harder_step_has_its_own_level(self):
+        policy = POLICIES["Portal of Llwyfen"]
+        levels = {name: quest_level(policy.name, part) for name, part in policy.parts.items()}
+        self.assertGreater(max(levels.values()), quest_level(policy.name))
+        self.assertEqual(set(SUGGESTED_LEVELS), set(RECOMMENDED_QUEST_ORDER))
+
+    def test_one_failure_never_holds_up_another_quest(self):
+        first, second = RECOMMENDED_QUEST_ORDER[2:4]
+        self.open(first, second)
+        self.agenda.finish(self.client, self.agenda.choose(self.client), agenda.FAILED, "shop shut")
+        self.assertEqual(self.agenda.choose(self.client).quest, second)
+        self.assertIn("shop shut", self.agenda.postponed[first])
+
+    def test_an_unreachable_step_says_where_there_is_no_way(self):
+        self.open(MUSHROOM)
+        path = agenda.quest_maps(self.client, MUSHROOM)[0]
+        self.closed.add(path)
+        self.assertNotEqual(getattr(self.agenda.choose(self.client), "quest", ""), MUSHROOM)
+        self.assertEqual(self.agenda.postponed[MUSHROOM],
+                         f"no way to {path} with the keys she has")
+
+    def test_a_step_that_needs_another_quest_waits_for_it(self):
+        name, part_name, part = next(
+            (policy.name, key, part) for policy in POLICIES.values()
+            for key, part in policy.parts.items() if part.action.kind == "dependency")
+        other = part.action.item
+        self.begin(name, part_name)
+        self.open(other)
+        self.closed.update(agenda.quest_maps(self.client, other))
+        self.agenda.choose(self.client)
+        self.assertEqual(self.agenda.postponed[name], f"needs {other} first")
+        # The other quest is done and its item gone: said, not tried forever.
+        self.done(self.client, other)
+        self.agenda.choose(self.client)
+        self.assertIn("not in her bags", self.agenda.postponed[name])
+
+
+class TriesTests(AgendaFixture):
+    def choice(self, name=MUSHROOM):
+        self.open(name)
+        return agenda.Choice(agenda.QUEST, f"quest:{name}", name, "", quest=name)
+
+    def wait(self, key):
+        return self.client.state.outing_tries[key]["until"] - time.time()
+
+    def test_waits_double_to_a_cap(self):
+        for ended, (first, most) in ((agenda.DANGER, agenda.DANGER_WAIT_SECONDS),
+                                     (agenda.FAILED, agenda.FAILURE_WAIT_SECONDS)):
+            choice = self.choice()
+            self.client.set_outing_tries({})
+            waits = []
+            for _ in range(9):
+                self.agenda.finish(self.client, choice, ended, "why")
+                waits.append(self.wait(choice.key))
+            self.assertAlmostEqual(waits[0], first, delta=5)
+            self.assertAlmostEqual(waits[1], 2 * first, delta=5)
+            self.assertAlmostEqual(waits[-1], most, delta=5)
+
+    def test_a_wait_outlasts_a_restart_and_a_success_clears_it(self):
+        choice = self.choice()
+        self.agenda.finish(self.client, choice, agenda.DANGER, "death during the trip")
+        again = self.new_client()
+        self.assertEqual(again.state.outing_tries, self.client.state.outing_tries)
+        self.assertIn("death during the trip",
+                      agenda.Agenda(self.graph).waits(again, choice.key, time.time()))
+        self.agenda.finish(again, choice, agenda.DONE)
+        self.assertNotIn(choice.key, again.state.outing_tries)
+
+    def test_growing_stronger_ends_a_wait_early(self):
+        choice = self.choice()
+        self.agenda.finish(self.client, choice, agenda.FAILED, "too strong")
+        self.client.state.stats["combat"] += agenda.STRONGER_LEVELS - 1
+        self.assertTrue(self.agenda.waits(self.client, choice.key, time.time()))
+        self.client.state.stats["combat"] += 1
+        self.assertEqual(self.agenda.waits(self.client, choice.key, time.time()), "")
+
+    def test_after_a_death_she_starts_rested(self):
+        choice = self.choice()
+        self.agenda.finish(self.client, choice, agenda.DANGER, "death")
+        later = time.time() + agenda.DANGER_WAIT_SECONDS[0] + 1
+        self.client.state.stats["hp"] = 60
+        self.assertIn("rests", self.agenda.waits(self.client, choice.key, later))
+        self.client.state.stats["hp"] = 100
+        self.assertEqual(self.agenda.waits(self.client, choice.key, later), "")
+
+    def test_the_next_try_goes_round_the_map_she_died_on(self):
+        choice = self.choice()
+        goal = agenda.quest_maps(self.client, MUSHROOM)[0]
+        for path, hazard in (("/valley/pass", True), (goal, False)):
+            self.client.state.map.path = path
+            self.client.record_action("death", "")
+            self.agenda.finish(self.client, choice, agenda.DANGER, "death")
+            self.assertEqual(path in self.client.state.route_hazards, hazard)
+
+
+class ExploreChoiceTests(AgendaFixture):
+    def add(self, *nodes):
+        for item in nodes:
+            self.graph.nodes[item.path] = item
+
+    def test_a_new_region_then_something_to_read_then_the_nearest(self):
+        self.add(node("/valley/mill", "/valley/barn"), node("/valley/barn", "/coast/pier"),
+                 node("/coast/pier", region="coast"))
+        self.assertEqual(self.agenda.choose(self.client).maps[0], "/coast/pier")
+        self.client.state.route_map_visits["/coast/pier"] = (1.0, time.time())
+        self.graph.dialogue_npcs = [("/valley/barn", 1, 1, "Hob", "/hob.xml")]
+        fresh = agenda.Agenda(self.graph)
+        choice = fresh.choose(self.client)
+        self.assertEqual((choice.maps[0], choice.why),
+                         ("/valley/barn", "someone to talk to or something to read there"))
+        self.graph.dialogue_npcs = []
+        choice = agenda.Agenda(self.graph).choose(self.client)
+        # With its unseen neighbour in the same trip.
+        self.assertEqual(choice.maps, ("/valley/mill", "/valley/barn"))
+        self.assertEqual(choice.kind, agenda.EXPLORE)
+
+    def test_she_never_explores_what_is_too_strong_or_barred(self):
+        strong = 50 + agenda.NEAR_LEVELS + 1
+        self.add(node("/valley/peak", difficulty=strong), node("/valley/arena", pvp=True),
+                 node("/valley/apartments/nook"), node("/valley/lair"), node("/valley/shut"))
+        self.graph.named_spawns["/valley/lair"] = [SimpleNamespace(level=strong, peaceful=False)]
+        self.closed.add("/valley/shut")
+        self.assertIsNone(self.agenda.choose(self.client))
+        self.assertIn("no unseen map", self.agenda.why)
+        # Peaceful residents, however strong, keep nobody out.
+        self.graph.named_spawns["/valley/lair"][0].peaceful = True
+        self.assertEqual(self.agenda.choose(self.client).maps, ("/valley/lair",))
+
+    def test_she_farms_a_stretch_between_trips_and_remembers_what_she_saw(self):
+        self.add(node("/valley/mill"))
+        now = time.time()
+        choice = self.agenda.choose(self.client, now=now)
+        self.agenda.finish(self.client, choice, agenda.DONE, now=now)
+        self.assertIsNone(self.agenda.choose(self.client, now=now + 60))
+        self.assertIn("explores after", self.agenda.why)
+        later = now + agenda.FARM_STRETCH_SECONDS + 1
+        following = self.agenda.choose(self.client, now=later)
+        self.assertTrue(following is None or not set(following.maps) & set(choice.maps))
+
+    def test_an_open_quest_goes_before_exploring(self):
+        self.add(node("/valley/mill"))
+        self.open(MUSHROOM)
+        self.assertEqual(self.agenda.choose(self.client).kind, agenda.QUEST)
+
+
+class Walk(BotTask):
+    """A child whose end the test sets."""
+
+    async def tick(self, client):
+        pass
+
+
+class OutingTests(AgendaFixture):
+    def setUp(self):
+        super().setUp()
+        self.recall = mock.patch.object(
+            autoplay_module.FarmTask, "emergency_recall_candidates", return_value=["rod"])
+        self.recall.start()
+        self.addCleanup(self.recall.stop)
+        self.task = AutoplayTask(self.graph, target_level=115)
+        self.task.status = TaskStatus.RUNNING
+        self.task._intro_complete = True
+        self.client.checkpoint_reconnect = mock.AsyncMock(return_value=True)
+        self.client.state.stats["exp"] = 1
+
+    def start(self):
+        self.task._agenda_at = 0.0
+        with mock.patch.object(QuestStepTask, "start", mock.AsyncMock()), \
+                mock.patch.object(reading.ExploreTask, "start", mock.AsyncMock()):
+            return asyncio.run(self.task._start_outing(self.client))
+
+    def tick(self):
+        with mock.patch.object(autoplay_module, "farming_unsafe_reason", return_value=""):
+            asyncio.run(self.task.tick(self.client))
+
+    def test_the_dashboard_says_what_and_why(self):
+        self.open(MUSHROOM)
+        self.assertTrue(self.start())
+        self.assertEqual(self.task.phase, agenda.QUEST)
+        self.assertIsInstance(self.task.child, QuestStepTask)
+        self.assertIn(MUSHROOM, self.task.detail())
+        self.assertIn("within her strength", self.task.detail())
+        self.assertEqual(self.actions("autoplay-choice"), [self.task.detail()])
+
+    def test_a_death_ends_the_trip_and_the_quest_waits(self):
+        self.open(MUSHROOM)
+        self.start()
+        self.client.record_action("death", "")
+        self.tick()
+        self.assertIsNone(self.task.child)
+        self.assertIsNone(self.task._outing)
+        self.assertEqual(self.client.state.outing_tries[f"quest:{MUSHROOM}"]["deaths"], 1)
+        self.assertFalse(self.start())
+        self.assertEqual(len(self.actions("autoplay-trip-danger")), 1)
+
+    def test_a_trip_that_runs_too_long_fails(self):
+        self.open(MUSHROOM)
+        self.start()
+        self.task._outing_since -= self.task.TRIP_SECONDS + 1
+        self.tick()
+        self.assertEqual(self.client.state.outing_tries[f"quest:{MUSHROOM}"]["fails"], 1)
+
+    def test_a_finished_step_reconnects_for_its_reward(self):
+        self.open(MUSHROOM)
+        self.start()
+        self.task.child.complete()
+        self.tick()
+        self.client.checkpoint_reconnect.assert_awaited_once()
+        self.assertEqual(self.client.state.outing_tries, {})
+        self.assertIsNone(self.task.child)
+
+    def test_a_route_error_ends_the_trip_not_autoplay(self):
+        self.open(MUSHROOM)
+        self.start()
+        with mock.patch.object(QuestStepTask, "tick",
+                               mock.AsyncMock(side_effect=ValueError("no route"))):
+            self.tick()
+        self.assertEqual(self.task.status, TaskStatus.RUNNING)
+        self.assertIn("no route", self.client.state.outing_tries[f"quest:{MUSHROOM}"]["why"])
+
+    def test_an_interruption_costs_no_wait(self):
+        self.open(MUSHROOM)
+        self.start()
+        asyncio.run(self.task._set_child(self.client, "temple-food", Walk("food")))
+        self.assertIsNone(self.task._outing)
+        self.assertEqual(self.client.state.outing_tries, {})
+        self.assertTrue(self.start())
+        with mock.patch.object(QuestStepTask, "tick",
+                               mock.AsyncMock(side_effect=ConnectionError)):
+            with self.assertRaises(ConnectionError):
+                self.tick()
+        self.assertEqual((self.task.child, self.task._outing), (None, None))
+        self.assertEqual(self.client.state.outing_tries, {})
+
+    def test_unsafe_farming_ends_a_trip_for_recovery(self):
+        self.open(MUSHROOM)
+        self.start()
+        self.task._start_recovery = mock.AsyncMock()
+        with mock.patch.object(autoplay_module, "farming_unsafe_reason",
+                               return_value="depleted"):
+            asyncio.run(self.task.tick(self.client))
+        self.task._start_recovery.assert_awaited_once()
+
+    def test_no_trip_without_a_ready_recall_or_while_unprepared(self):
+        self.open(MUSHROOM)
+        with mock.patch.object(autoplay_module.FarmTask, "emergency_recall_candidates",
+                               return_value=[]):
+            with mock.patch.object(autoplay_module, "unprepared_for_trips", return_value=False):
+                self.assertFalse(self.start())
+                self.assertFalse(self.start())
+                self.assertEqual(self.actions("autoplay-trips-wait"),
+                                 ["she waits for a ready recall"])
+                # Below the level the game sells her one, a heal is enough.
+                self.client.state.stats["level"] = 17
+                self.assertTrue(self.start())
+        self.task.child = self.task._outing = None
+        with mock.patch.object(autoplay_module, "unprepared_for_trips", return_value=True):
+            self.assertFalse(self.start())
+
+    def test_the_circuit_runs_its_town_trips_first(self):
+        self.open(MUSHROOM)
+        circuit = FarmCircuitTask(WorldGraph(), [("/valley/farm", "rat")])
+        self.task.phase, self.task.child = "adaptive-farming", circuit
+        self.assertFalse(self.start())
+        self.task._circuit_since -= self.task.CIRCUIT_FIRST_SECONDS + 1
+        circuit._selling = Walk("sell")
+        self.assertFalse(self.start())
+        circuit._selling = None
+        self.assertTrue(self.start())
+
+    def test_with_nowhere_to_farm_she_still_goes(self):
+        self.open(MUSHROOM)
+        with mock.patch.object(autoplay_module, "analyzer_farm_selection", return_value=None), \
+                mock.patch.object(QuestStepTask, "start", mock.AsyncMock()):
+            self.tick()
+        self.assertEqual(self.task.phase, agenda.QUEST)
+
+    def test_exploring_visits_maps_with_nothing_to_read(self):
+        self.graph.nodes["/valley/mill"] = node("/valley/mill", "/valley/barn")
+        self.graph.nodes["/valley/barn"] = node("/valley/barn")
+        self.assertTrue(self.start())
+        trip = self.task.child
+        self.assertIsInstance(trip, reading.ExploreTask)
+        first, second = trip.maps
+        self.assertEqual(trip._next_map(HOME), first)
+        self.assertEqual(trip._next_map(first), second)
+        self.assertIsNone(trip._next_map(second))
+        # An owner's trip still goes only where something is to be read.
+        self.assertIsNone(reading.ReadingTripTask._next_map(trip, HOME))
+
+
+class QuestStepTests(AgendaFixture):
+    def step(self, name=GALANN):
+        return QuestStepTask(self.graph, POLICIES[name])
+
+    def test_a_step_ends_when_the_journal_changes(self):
+        self.open(GALANN)
+        task = self.step()
+
+        async def noop(task, client):
+            task.child = task.child or Walk("talk")
+
+        with mock.patch.object(CatalogQuestTask, "tick", noop):
+            asyncio.run(task.tick(self.client))
+            self.assertEqual(task.status, TaskStatus.READY)
+            task.child = None
+            self.begin(GALANN, next(iter(POLICIES[GALANN].parts)))
+            asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.COMPLETE)
+
+    def test_a_step_that_changes_nothing_fails(self):
+        self.open(GALANN)
+        task = self.step()
+
+        async def talk(task, client):
+            task.child = None if task.child is not None else Walk("talk")
+
+        with mock.patch.object(CatalogQuestTask, "tick", talk), \
+                mock.patch.object(QuestStepTask, "JOURNAL_WAIT_SECONDS", 0.0):
+            for _ in range(2 * task.MAX_CHILDREN + 1):
+                asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertIn("changed nothing", task.error)
+
+    def crystal(self, capacity=None, name=CRYSTAL):
+        extra = {} if capacity is None else {"crystal_capacity": capacity, "crystal_stored": 0}
+        return Item(70, item_type=c.TYPE_POWER_CRYSTAL, name=name, extra=extra)
+
+    def carry(self, *items):
+        for item in list(self.client.state.inventory):
+            self.client.state.remove_item(item.tag)
+        for item in items:
+            self.client.state.place_item(item, self.client.state.player_tag)
+
+    def test_the_pool_step_goes_by_the_crystals_capacity(self):
+        task = self.step(CRYSTAL)
+        for item, ready in ((None, False), (self.crystal(50), False), (self.crystal(100), True),
+                            (self.crystal(200, name="power crystal"), False)):
+            self.carry(*([item] if item else []))
+            self.assertEqual(asyncio.run(task._crystal_ready(self.client, 100)), ready)
+
+    def test_a_crystal_she_cannot_read_never_goes_in_the_pool(self):
+        task = self.step(CRYSTAL)
+        crystal = self.crystal()
+        crystal.extra["crystal_examine_retry_at"] = 1e12
+        self.carry(crystal)
+        with mock.patch.object(ManaCrystal, "learn", mock.AsyncMock(return_value=False)):
+            self.assertIsNone(asyncio.run(task._crystal_ready(self.client, 100)))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        # A cached failed look is not her last word: she looks once more.
+        self.assertNotIn("crystal_examine_retry_at", crystal.extra)
+
+    def test_every_crystal_step_names_its_capacity(self):
+        parts = POLICIES[CRYSTAL].parts.values()
+        self.assertEqual(sorted(part.capacity for part in parts), [100, 200])
+
+    def test_the_active_part_follows_the_policy(self):
+        self.assertEqual(active_part(self.client, POLICIES[GALANN]), "")
+        name = next(iter(POLICIES[GALANN].parts))
+        self.begin(GALANN, name)
+        self.assertEqual(active_part(self.client, POLICIES[GALANN]), name)
+
+    def test_quest_walks_fight_back(self):
+        walk = defended_walk(WorldGraph(), NPC["Gandyld"], self.client)
+        self.assertTrue(walk.navigation.allow_ranged_hazard_fallback)
+        self.assertGreater(walk.safety.heal_below, 0.5)
+
+
+del AgendaFixture

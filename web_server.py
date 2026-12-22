@@ -24,7 +24,8 @@ from . import ailments
 from . import builds
 from . import constants as c
 from .catalog_quest_tasks import (AllFormalQuestsTask, CatalogQuestTask,
-                                  POLICIES, RECOMMENDED_QUEST_ORDER)
+                                  POLICIES, RECOMMENDED_QUEST_ORDER,
+                                  SUGGESTED_LEVELS)
 from .autoplay import AutoplayTask
 from .build_info import build_info
 from .farm_analyzer import (DEFAULT_OBJECTIVE, OBJECTIVES, SUMMARY_FIELDS,
@@ -220,26 +221,6 @@ def experience_progress(level: int, experience: int) -> dict[str, Any]:
     }
 
 
-SUGGESTED_LEVELS = {
-    "Escaping the Deserted Island": "1–4",
-    "Lost Memories": "1–4",
-    "Clearhaven Mine": "10–17",
-    "Lairwenn's Notes": "5–9",
-    "Melanye's Lost Walking Stick": "5–9",
-    "Shipment of Charob Beer": "5–9",
-    "Frevia's Tomboyish Fairy": "5–17",
-    "Crazymix's Alchemical Reagents": "5–17",
-    "Fort Sether Illness": "10–17",
-    "Galann's Revenge": "18–29",
-    "Gandyld's Mana Crystal": "18–39",
-    "Construction of Telescope": "18–29",
-    "The Mushroom Demon": "30–39",
-    "Two Lovers Doomed": "35–54",
-    "Rescuing Lynren": "about 50",
-    "Portal of Llwyfen": "55–84 (final boss: 70+)",
-}
-
-
 def _json_bytes(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
 
@@ -302,6 +283,8 @@ class DashboardState:
     def quests(self) -> list[dict[str, Any]]:
         state = self.client.state
         result: list[dict[str, Any]] = []
+        task = getattr(getattr(self, "engine", None), "task", None)
+        postponed = task.agenda.postponed if isinstance(task, AutoplayTask) else {}
         for order, name in enumerate(RECOMMENDED_QUEST_ORDER):
             definition = self.catalog[name]
             live = state.quests.get(name)
@@ -348,6 +331,8 @@ class DashboardState:
                 requirements.append("Recover one bomb from each of ten storage chests")
             if name == "Portal of Llwyfen":
                 requirements.append("Final encounter is the level-72 Nyhelobo")
+            if name in postponed:
+                requirements.append(f"Not now: {postponed[name]}")
             result.append({
                 "name": name,
                 "order": order + 1,
@@ -801,7 +786,7 @@ class DashboardState:
             if destination_xy is not None:
                 entry["coordinates"] = list(destination_xy)
             now = time.monotonic()
-            if isinstance(current, reading.ReadingTripTask):
+            if isinstance(current, (AutoplayTask, reading.ReadingTripTask)):
                 entry["detail"] = current.detail()
             if isinstance(current, FarmCircuitTask):
                 minute = current.server_clock.game_minute()

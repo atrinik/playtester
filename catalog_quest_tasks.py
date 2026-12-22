@@ -53,6 +53,11 @@ class PartPolicy:
     turnin_uid: str = ""
     turnin_choices: tuple[str, ...] = ()
     objective_pattern: str = ""
+    # The level the step wants when it is harder than its quest.
+    level: int = 0
+    # The step is done once her quest crystal holds this much: the crystals
+    # before and after it share one name.
+    capacity: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,9 +120,10 @@ def _dialog(npc: str, *, place: Place | None = None,
 
 def _part(action: Action, npc: str = "", uid: str = "", *,
           turnin_choices: tuple[str, ...] = (),
-          objective_pattern: str = "") -> PartPolicy:
+          objective_pattern: str = "", level: int = 0,
+          capacity: int = 0) -> PartPolicy:
     return PartPolicy(action, npc, NPC.get(npc), uid, turnin_choices,
-                      objective_pattern)
+                      objective_pattern, level, capacity)
 
 
 POLICIES: dict[str, QuestPolicy] = {
@@ -138,7 +144,7 @@ POLICIES: dict[str, QuestPolicy] = {
             "The Shard": _part(_dialog("Jonaslen", object_arch="blue_crystal_fragment"), "Albar", "get_shard"),
             "Information Gathering": _part(_dialog("Jonaslen"), "Jonaslen", "ask_flash"),
             "The Flash": _part(_dialog("Albar"), "Albar", "report_flash"),
-            "A Clear Crystal": _part(Action("buy", NPC["Albar"], "Morg'eean", "clear crystal"), "Albar", "get_clear_crystal"),
+            "A Clear Crystal": _part(Action("buy", _p("/shattered_islands/world_6_51", 15, 16), "Morg'eean", "clear crystal"), "Albar", "get_clear_crystal"),
             "Ancient Wood": _part(_dialog("Silmedsen", object_arch="silmedsen_potion_bottle"), "Albar", "get_wood"),
             "The Thirsty Tree": _part(Action("apply", _p("/shattered_islands/world_13_5", 7, 10), item="potion bottle"), "Silmedsen", "get_morliana_water"),
         }),
@@ -185,12 +191,12 @@ POLICIES: dict[str, QuestPolicy] = {
                 "apply_ground", _p("/shattered_islands/strakewood_island/old_outpost/old_outpost_a_0201", 7, 8),
                 item="strange concoction",
                 target="You dip the mana crystal into the pool"),
-                "Gandyld", "enhance_crystal_alchemists"),
+                "Gandyld", "enhance_crystal_alchemists", level=30, capacity=100),
             "A Stronger Crystal": _part(Action(
                 "apply_ground", _p("/shattered_islands/strakewood_island/old_outpost/old_outpost_a_0204", 7, 17),
                 item="strange concoction",
                 target="You dip the mana crystal into the pool"),
-                "Gandyld", "enhance_crystal_rhun"),
+                "Gandyld", "enhance_crystal_rhun", level=35, capacity=200),
         }),
     "Lairwenn's Notes": QuestPolicy(
         "Lairwenn's Notes", _dialog("Lairwenn"), {
@@ -223,7 +229,8 @@ POLICIES: dict[str, QuestPolicy] = {
             "Talthor Redeye": _part(_dialog("Talthor Redeye"), "Talthor Redeye", "speak_captain"),
             "The Attack": _part(Action(
                 "kill", _p("/shattered_islands/strakewood_island/brynknot/sewers/lab_nyhelobo", 10, 4),
-                target="Nyhelobo", patrol=((10, 4),)), "Talthor Redeye", "kill_boss"),
+                target="Nyhelobo", patrol=((10, 4),)), "Talthor Redeye", "kill_boss",
+                level=72),
         }),
     "Rescuing Lynren": QuestPolicy(
         "Rescuing Lynren", _dialog("Lynren"), {
@@ -323,6 +330,44 @@ POLICIES["Lost Memories"] = QuestPolicy(
         "Back To You, Sam", "The Solution?", "The Kobolds",
         "The Presence", "The Journey",
     ))
+
+
+SUGGESTED_LEVELS = {
+    "Escaping the Deserted Island": "1–4",
+    "Lost Memories": "1–4",
+    "Clearhaven Mine": "10–17",
+    "Lairwenn's Notes": "5–9",
+    "Melanye's Lost Walking Stick": "5–9",
+    "Shipment of Charob Beer": "5–9",
+    "Frevia's Tomboyish Fairy": "5–17",
+    "Crazymix's Alchemical Reagents": "5–17",
+    "Fort Sether Illness": "10–17",
+    "Galann's Revenge": "18–29",
+    "Gandyld's Mana Crystal": "18–39",
+    "Construction of Telescope": "18–29",
+    "The Mushroom Demon": "30–39",
+    "Two Lovers Doomed": "35–54",
+    "Rescuing Lynren": "about 50",
+    "Portal of Llwyfen": "55–84 (final boss: 70+)",
+}
+
+
+def quest_level(name: str, part: PartPolicy | None = None) -> int:
+    """The level the quest, or its step ``part``, wants."""
+    if part is not None and part.level:
+        return part.level
+    return int(re.search(r"\d+", SUGGESTED_LEVELS[name]).group())
+
+
+def active_part(client: AtrinikClient, policy: QuestPolicy) -> str:
+    """The part she works on next, "" for a quest she has not started."""
+    quest = client.state.quests.get(policy.name)
+    active = [part.name for part in (quest.parts if quest else [])
+              if part.status not in ("done", "completed", "failed")]
+    for name in policy.priority:
+        if name in active:
+            return name
+    return active[-1] if active else ""
 
 
 def quest_transit_level(client: AtrinikClient) -> int:
@@ -606,6 +651,19 @@ class ArrivedTask(BotTask):
         self.complete()
 
 
+def defended_walk(graph: WorldGraph, place: Place,
+                  client: AtrinikClient | None = None) -> NavigateThenTask:
+    """Walk to a quest place, fighting back and healing early on the way;
+    with ``client``, across hazard maps from her level (allow_quest_transit)."""
+    heal, flee = DialogAtTask.HAZARD_SAFETY
+    walk = NavigateThenTask(
+        graph, place.map_path, ArrivedTask(), destination_xy=(place.x, place.y),
+        combat_approach=True, safety=SafetyPolicy(heal_below=heal, flee_below=flee))
+    if client is not None:
+        allow_quest_transit(walk.navigation, client)
+    return walk
+
+
 def trip_failure(client: AtrinikClient, since: float) -> str:
     """A death or emergency recall recorded since ``since`` (wall clock),
     as the failure of an errand that left the farm circuit, whose death
@@ -618,212 +676,6 @@ def trip_failure(client: AtrinikClient, since: float) -> str:
         if record.get("action") in ("death", "emergency-recall"):
             return f"{record['action']} during the trip"
     return ""
-
-
-class ManaCrystalUpgradeTask(BotTask):
-    """Enhance Gandyld's mana crystal in the alchemists' pool, then report.
-
-    Only the first upgrade (50 to 100 SP, "A Better Crystal"): the second
-    pool is in King Rhun's vault, behind a door whose key King Rhun (level
-    30, among his level 25-30 guards) carries, so this stops once Gandyld
-    accepts the first. The pool makes the enhanced crystal whether or not
-    she carries the old one (pool_concoction.py), so it also replaces a
-    lost crystal; Gandyld's dialogue offers no other replacement.
-
-    The trip leaves the farm circuit, whose death and recall handling never
-    sees it, so it fails itself on a death or emergency recall and after
-    MAX_SECONDS; autoplay then waits a day before trying again.
-
-    A dip leg that fails, or an overrun, while she stands on a map with
-    hostile spawns first walks her out with the return leg (_walk_out,
-    at most WALK_OUT_SECONDS; a death or recall still ends it at once),
-    then fails: live, a failed dip left her deep in the Old Outpost and
-    autoplay built a farm circuit from there.
-    """
-
-    QUEST = "Gandyld's Mana Crystal"
-    PART = "A Better Crystal"
-    UPGRADED_CAPACITY = 100
-    REPORT_WAIT_SECONDS = 6.0
-    MAX_SECONDS = 30 * 60
-    WALK_OUT_SECONDS = 10 * 60
-    EXAMINE_ATTEMPTS = 3
-    GANDYLD_MAP = "/shattered_islands/world_6_58"
-
-    def __init__(self, graph: WorldGraph,
-                 catalog: dict[str, QuestDefinition] | None = None):
-        super().__init__("mana-crystal-upgrade")
-        self.graph = graph
-        self.catalog = catalog or load_catalog()
-        self.child: BotTask | None = None
-        self.dipped = False
-        self.returned = False
-        self._reported_at = 0.0
-        self._last_request = 0.0
-        self._started_at = 0.0
-        self._started_epoch = 0.0
-        self._examine_attempts = 0
-        # The failure a walk out of a hostile map (_walk_out) ends with, and
-        # when that walk started.
-        self._walk_out_error = ""
-        self._walk_out_started = 0.0
-
-    def _part_active(self, client: AtrinikClient) -> bool:
-        quest = client.state.quests.get(self.QUEST)
-        if quest is None or quest.status == "completed":
-            return False
-        return any(part.name == self.PART and
-                   part.status not in ("done", "completed", "failed")
-                   for part in quest.parts)
-
-    def _trip_failure(self, client: AtrinikClient) -> str:
-        return trip_failure(client, self._started_epoch)
-
-    def _hostile_here(self, client: AtrinikClient) -> bool:
-        path = client.state.map.path
-        return any(not spawn.peaceful
-                   for spawn in self.graph.named_spawns.get(path, ()))
-
-    def _fail_or_walk_out(self, client: AtrinikClient, error: str) -> None:
-        """Fail with ``error``, or first walk out with the return leg when
-        she stands on a map with hostile spawns."""
-        if self._walk_out_error or not self._hostile_here(client):
-            self.fail(error)
-            return
-        self._walk_out_error = error
-        self._walk_out_started = time.monotonic()
-        self.child = self._return_leg()
-        recorder = getattr(client, "record_action", None)
-        if recorder is not None:
-            recorder("mana-crystal-walk-out",
-                     f"{error}; walking out from {client.state.map.path}")
-
-    async def _walk_out(self, client: AtrinikClient, now: float) -> None:
-        """Run the walk out, then fail with the error that started it."""
-        error = self._walk_out_error
-        if now - self._walk_out_started > self.WALK_OUT_SECONDS:
-            self.fail(f"{error}; the walk out took over "
-                      f"{self.WALK_OUT_SECONDS // 60} minutes")
-            return
-        child = self.child
-        await child.tick(client)
-        if child.status == TaskStatus.FAILED:
-            self.fail(f"{error}; the walk out failed: {child.error}")
-        elif child.status == TaskStatus.COMPLETE:
-            await client.clear_actions()
-            await client.set_combat(False)
-            self.fail(f"{error}; walked out to {client.state.map.path}")
-
-    def _return_leg(self) -> NavigateThenTask:
-        """Back to Gandyld's map, fighting out of the Old Outpost."""
-        place = NPC["Gandyld"]
-        task = NavigateThenTask(
-            self.graph, place.map_path, ArrivedTask(),
-            destination_xy=(place.x, place.y), combat_approach=True,
-            safety=SafetyPolicy(heal_below=0.85, flee_below=0.70))
-        task.navigation.tolerance = 2
-        task.navigation.allow_ranged_hazard_fallback = True
-        return task
-
-    async def tick(self, client: AtrinikClient) -> None:
-        if self.status == TaskStatus.READY:
-            await self.start(client)
-        now = time.monotonic()
-        if not self._started_at:
-            self._started_at = now
-            self._started_epoch = time.time()
-        failure = self._trip_failure(client)
-        if failure:
-            self.fail(failure)
-            return
-        if client.state.phase != "playing":
-            return
-        if self._walk_out_error:
-            await self._walk_out(client, now)
-            return
-        if now - self._started_at > self.MAX_SECONDS:
-            self._fail_or_walk_out(
-                client, f"trip took over {self.MAX_SECONDS // 60} minutes")
-            return
-        if not client.state.quests_loaded:
-            if now - self._last_request > 1.0:
-                await client.request_quests()
-                self._last_request = now
-            return
-        if not self._part_active(client):
-            self.complete()
-            return
-        if self.child is not None:
-            await self.child.tick(client)
-            if self.child.status == TaskStatus.FAILED:
-                error = f"{self.child.name}: {self.child.error}"
-                if (isinstance(self.child, NavigateThenTask) and
-                        isinstance(self.child.task, ApplyGroundTask)):
-                    self._fail_or_walk_out(client, error)
-                else:
-                    self.fail(error)
-                return
-            if self.child.status != TaskStatus.COMPLETE:
-                return
-            if isinstance(self.child, DialogAtTask):
-                self._reported_at = now
-            elif isinstance(getattr(self.child, "task", None), ArrivedTask):
-                self.returned = True
-            else:
-                self.dipped = True
-            self.child = None
-            await client.clear_actions()
-            await client.set_combat(False)
-            await client.request_quests()
-            self._last_request = now
-            return
-        if self._reported_at:
-            # The quest journal follows the dialogue; it still shows the
-            # part active only if Gandyld did not take the crystal.
-            if now - self._reported_at > self.REPORT_WAIT_SECONDS:
-                self.fail("Gandyld did not accept the enhanced crystal")
-            elif now - self._last_request > 2.0:
-                await client.request_quests()
-                self._last_request = now
-            return
-        if not self.dipped:
-            # Only Gandyld's named quest crystal can satisfy his turn-in.
-            # A larger ordinary power crystal remains useful for banking,
-            # but its capacity cannot prove that this quest is ready to report.
-            crystal = max((
-                item for item in client.state.inventory
-                if item.item_type == c.TYPE_POWER_CRYSTAL and
-                not item.flags & c.ITEM_UNPAID and
-                "gandyld's mana crystal" in item.name.casefold()
-            ), key=lambda item: int(item.extra.get("crystal_capacity", 0) or 0),
-                default=None)
-            if crystal is not None and ManaCrystal.known(crystal) is None:
-                # Never send a crystal of unknown capacity to the pool: an
-                # enhanced one would only waste the trip. Examine again.
-                if await ManaCrystal.learn(client, crystal):
-                    return
-                if ManaCrystal.known(crystal) is None:
-                    self._examine_attempts += 1
-                    if self._examine_attempts >= self.EXAMINE_ATTEMPTS:
-                        self.fail("could not read the crystal's capacity")
-                        return
-                    crystal.extra.pop("crystal_examine_retry_at", None)
-                    return
-            known = ManaCrystal.known(crystal) if crystal is not None else None
-            if known is None or known[0] < self.UPGRADED_CAPACITY:
-                policy = POLICIES[self.QUEST].parts[self.PART]
-                self.child = apply_ground_trip(self.graph, policy.action)
-                return
-        if not self.returned and client.state.map.path != self.GANDYLD_MAP:
-            self.child = self._return_leg()
-            return
-        definition = self.catalog[self.QUEST]
-        uid = next(part.uid for part in flatten_parts(definition.parts)
-                   if part.name == self.PART)
-        self.child = DialogAtTask(
-            self.graph, NPC["Gandyld"], "Gandyld",
-            dialogue_choices(definition, "Gandyld", action="complete",
-                             uid=uid))
 
 
 class IncunaApartmentTutorialTask(BotTask):
@@ -1228,8 +1080,6 @@ class CatalogQuestTask(BotTask):
 
     def __init__(self, graph: WorldGraph, policy: QuestPolicy,
                  catalog: dict[str, QuestDefinition] | None = None, *,
-                 stop_after_start: bool = False,
-                 start_reward_pattern: str = "",
                  combat_build: str = ""):
         super().__init__(f"quest:{policy.name}")
         self.graph, self.policy = graph, policy
@@ -1240,20 +1090,9 @@ class CatalogQuestTask(BotTask):
         self.catalog = catalog or load_catalog()
         self.definition = self.catalog[policy.name]
         self.parts = {part.name: part for part in flatten_parts(self.definition.parts)}
-        self.stop_after_start = bool(stop_after_start)
-        self.start_reward_pattern = re.compile(
-            start_reward_pattern, re.I) if start_reward_pattern else None
         self.child: BotTask | None = None
         self.last_request = 0.0
-
-    def _active_part(self, client: AtrinikClient) -> str:
-        quest = client.state.quests.get(self.policy.name)
-        active = [part.name for part in (quest.parts if quest else [])
-                  if part.status not in ("done", "completed", "failed")]
-        for name in self.policy.priority:
-            if name in active:
-                return name
-        return active[-1] if active else ""
+        self._examined = False
 
     @staticmethod
     def _has_objective(client: AtrinikClient, objective: QuestObjective,
@@ -1264,6 +1103,26 @@ class CatalogQuestTask(BotTask):
                              objective.archetype.replace("_", " "), re.I)
         return sum(i.quantity for i in client.state.inventory
                    if pattern.search(i.name)) >= objective.quantity
+
+    async def _crystal_ready(self, client: AtrinikClient, capacity: int) -> bool | None:
+        """Whether her quest crystal holds ``capacity``; None while she
+        examines it. Without a crystal the pool makes a new one. One she
+        cannot read fails the step: it might be the finished one."""
+        crystals = [item for item in client.state.inventory
+                    if item.item_type == c.TYPE_POWER_CRYSTAL and
+                    not item.flags & c.ITEM_UNPAID and
+                    "gandyld's mana crystal" in item.name.casefold()]
+        for crystal in crystals:
+            if ManaCrystal.known(crystal) is not None:
+                continue
+            if not self._examined:
+                self._examined = True
+                crystal.extra.pop("crystal_examine_retry_at", None)
+            if not await ManaCrystal.learn(client, crystal) and \
+                    ManaCrystal.known(crystal) is None:
+                self.fail("could not read the crystal's capacity")
+            return None
+        return any(ManaCrystal.known(crystal)[0] >= capacity for crystal in crystals)
 
     def _choices(self, npc: str, *, action: str = "", uid: str = "",
                  spec: Action | None = None) -> tuple[str, ...]:
@@ -1353,8 +1212,7 @@ class CatalogQuestTask(BotTask):
                 action, action=goal, uid=action.goal_uid or uid)
         assert action.place is not None
         if action.kind == "visit":
-            return NavigateTask(self.graph, action.place.map_path,
-                                (action.place.x, action.place.y))
+            return defended_walk(self.graph, action.place, client)
         if action.kind == "apply":
             return ApplyAtTask(self.graph, action.place, action.item)
         if action.kind == "apply_ground":
@@ -1368,9 +1226,7 @@ class CatalogQuestTask(BotTask):
         if action.kind == "container_sweep":
             return AcquireContainerItemsTask(self.graph, action)
         if action.kind == "buy":
-            # The clear-crystal trader has a separate authored landmark.
-            trader = NPC.get(action.npc, _p("/shattered_islands/world_6_51", 15, 16))
-            return BuyItemTask(self.graph, trader, action.npc, action.item)
+            return BuyItemTask(self.graph, action.place, action.npc, action.item)
         if action.kind == "dependency":
             return DependencyQuestTask(
                 self.graph, action.item, action.target, self.catalog)
@@ -1425,21 +1281,6 @@ class CatalogQuestTask(BotTask):
         if quest and quest.status == "completed":
             self.complete()
             return
-        # Some opening conversations grant a valuable reward while the
-        # remaining objective deliberately points into a much harder area.
-        # Autoplay can collect that safe reward without allowing this generic
-        # executor to continue into the newly started quest part.
-        if quest is not None and self.stop_after_start:
-            if self.start_reward_pattern is not None:
-                interface = getattr(client.state, "interface", None)
-                offered = (
-                    interface.objects if interface is not None else [])
-                if not any(
-                        self.start_reward_pattern.search(item.name)
-                        for item in (*client.state.inventory, *offered)):
-                    return
-            self.complete()
-            return
         if self.child is not None:
             await self.child.tick(client)
             if self.child.status == TaskStatus.FAILED:
@@ -1472,7 +1313,7 @@ class CatalogQuestTask(BotTask):
             else:
                 self.child = self._action_task(self.policy.start, first.name, client=client)
             return
-        part_name = self._active_part(client)
+        part_name = active_part(client, self.policy)
         if not part_name:
             return
         policy = self.policy.parts.get(part_name)
@@ -1489,6 +1330,11 @@ class CatalogQuestTask(BotTask):
                       and live.current >= live.required)
             for objective in objectives
         )
+        if policy.capacity:
+            ready = await self._crystal_ready(client, policy.capacity)
+            if ready is None:
+                return
+            satisfied = ready
         if objectives and not satisfied:
             self.child = self._action_task(policy.action, part_name, client=client)
             return
@@ -1511,46 +1357,62 @@ class CatalogQuestTask(BotTask):
         )
 
 
-class QuestErrandTask(CatalogQuestTask):
-    """One optional formal quest run as an autoplay detour (Galann's
-    Revenge: AutoplayTask._needs_galann), from its live quest state.
+class QuestStepTask(CatalogQuestTask):
+    """One step of a quest, for autoplay's chooser (agenda.py).
 
-    The trip leaves the farm circuit, whose death and recall handling
-    never sees it, so like ManaCrystalUpgradeTask it fails itself on a
-    death or emergency recall during the trip (trip_failure) and after
-    ``max_seconds`` (MAX_SECONDS unless autoplay sizes it to the route:
-    AutoplayTask._errand_seconds); autoplay then backs off for a day.
-    Unlike the crystal trip it has no walk-out: autoplay's walk home
-    before farming (farm_home_first) takes her out of a dungeon.
+    It ends when the quest journal changes (the quest started, a part begun
+    or finished), so her survival checks, her shops and the chooser get
+    their turn before the next step, which resumes from the journal. It
+    fails after MAX_CHILDREN trips and talks that changed nothing. Autoplay
+    ends it on a death, an emergency recall and its time limit.
     """
 
-    MAX_SECONDS = 30 * 60
+    MAX_CHILDREN = 6
+    # The journal follows the dialogue that changed it.
+    JOURNAL_WAIT_SECONDS = 2.0
+    # Steps whose own task walks undefended: a defended walk goes first.
+    BARE_WALKS = frozenset({"apply", "buy", "container", "container_sweep"})
 
-    def __init__(self, graph: WorldGraph, policy: QuestPolicy,
-                 catalog: dict[str, QuestDefinition] | None = None, *,
-                 max_seconds: float | None = None, combat_build: str = ""):
-        super().__init__(graph, policy, catalog, combat_build=combat_build)
-        self.max_seconds = float(max_seconds or self.MAX_SECONDS)
-        self._started_at = 0.0
-        self._started_epoch = 0.0
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._journal: tuple | None = None
+        self._children = 0
+        self._last_child: BotTask | None = None
+        self._ended_at = 0.0
+
+    def _journal_now(self, client: AtrinikClient) -> tuple:
+        quest = client.state.quests.get(self.policy.name)
+        if quest is None:
+            return ()
+        return (quest.status, *sorted((part.name, part.status) for part in quest.parts))
+
+    def _new_action_task(self, action: Action, part_name: str, *,
+                         client: AtrinikClient | None = None) -> BotTask:
+        if (client is not None and action.kind in self.BARE_WALKS and
+                action.place is not None and
+                client.state.map.path != action.place.map_path):
+            return defended_walk(self.graph, action.place, client)
+        return super()._new_action_task(action, part_name, client=client)
 
     async def tick(self, client: AtrinikClient) -> None:
-        if self.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
-            return
-        if self.status == TaskStatus.READY:
-            await self.start(client)
-        now = time.monotonic()
-        if not self._started_at:
-            self._started_at = now
-            self._started_epoch = time.time()
-        failure = trip_failure(client, self._started_epoch)
-        if failure:
-            self.fail(failure)
-            return
-        if now - self._started_at > self.max_seconds:
-            self.fail(f"trip took over {self.max_seconds // 60:.0f} minutes")
-            return
+        if self.child is None and client.state.quests_loaded:
+            now = self._journal_now(client)
+            if self._journal is None:
+                self._journal = now
+            elif now != self._journal:
+                self.complete()
+                return
+            elif time.monotonic() - self._ended_at < self.JOURNAL_WAIT_SECONDS:
+                return
+            elif self._children >= self.MAX_CHILDREN:
+                self.fail(f"{self._children} tries changed nothing in the quest")
+                return
         await super().tick(client)
+        if self.child is not None and self.child is not self._last_child:
+            self._children += 1
+        elif self.child is None and self._last_child is not None:
+            self._ended_at = time.monotonic()
+        self._last_child = self.child
 
 
 RECOMMENDED_QUEST_ORDER = (

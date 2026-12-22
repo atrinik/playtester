@@ -409,11 +409,10 @@ class GameState:
     errand_home_at: float = 0.0
     errand_home_fruitless: int = 0
     errand_home_given_up_until: float = 0.0
-    # Gandyld's mana-crystal errands ("start", "recovery", "upgrade"), each
-    # with the wall-clock time before which autoplay does not start it again
-    # (after a failure, or a recent death on its route), kept across
-    # restarts (AutoplayTask._mana_crystal_backed_off).
-    mana_crystal_retry_until: dict[str, float] = field(default_factory=dict)
+    # How her quest steps and exploring trips ended (agenda.py), by quest or
+    # map: the wall-clock time until which it waits, why, how many deaths and
+    # failures, and her combat level then. Kept across restarts.
+    outing_tries: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Maps where a route death took combat damage, by wall-clock time until
     # which navigation avoids them.
     route_hazards: dict[str, float] = field(default_factory=dict)

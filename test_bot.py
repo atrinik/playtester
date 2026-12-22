@@ -40,8 +40,7 @@ from . import danger
 from .catalog_quest_tasks import (ApplyAtTask, ApplyGroundTask, ArrivedTask,
                                   CatalogQuestTask, DialogAtTask,
                                   AcquireContainerItemTask,
-                                  ManaCrystalUpgradeTask,
-                                  apply_ground_trip,
+                                  apply_ground_trip, defended_walk,
                                   AcquireContainerItemsTask,
                                   IncunaApartmentTutorialTask,
                                   KeyThenContainerTask, LostMemoriesArrivalTask,
@@ -1602,20 +1601,6 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(autoplay.status, TaskStatus.RUNNING)
         self.assertIn("autoplay-disconnect",
                       [entry["action"] for entry in client.decision_history])
-        # An interrupted mana-crystal recovery may be tried again.
-        autoplay._retry_at = 0.0
-        autoplay.phase = "mana-crystal-recovery"
-        autoplay._mana_recovery_attempted = True
-        autoplay.child = Child("mana-crystal recovery")
-        with self.assertRaises(ConnectionError):
-            asyncio.run(autoplay.tick(client))
-        self.assertFalse(autoplay._mana_recovery_attempted)
-        # ... and so may one whose setup lost the connection.
-        autoplay.phase = "adaptive-farming"
-        autoplay.child = None
-        with self.assertRaises(ConnectionError):
-            asyncio.run(autoplay._start_mana_crystal_recovery(client))
-        self.assertFalse(autoplay._mana_recovery_attempted)
 
     def test_transport_os_errors_are_reported_as_lost_connections(self):
         async def scenario():
@@ -17254,8 +17239,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.quests = {
             EscapingDesertedIslandTask.QUEST: QuestProgress(
                 EscapingDesertedIslandTask.QUEST, status="completed"),
-            AutoplayTask.MANA_CRYSTAL_QUEST: QuestProgress(
-                AutoplayTask.MANA_CRYSTAL_QUEST, status="incomplete")}
+            "Gandyld's Mana Crystal": QuestProgress(
+                "Gandyld's Mana Crystal", status="incomplete")}
         crystal = Item(
             99, item_type=c.TYPE_POWER_CRYSTAL,
             name="Gandyld's Mana Crystal")
@@ -17293,8 +17278,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 return True
 
         autoplay.safety = Hold()
-        with patch.object(autoplay, "_needs_mana_crystal_start", return_value=False), \
-                patch.object(autoplay, "_needs_mana_crystal_recovery", return_value=False):
+        with patch.object(autoplay, "_start_next", return_value=False):
             for _ in range(3):
                 asyncio.run(autoplay.tick(client))
             self.assertIsNone(autoplay.child)
@@ -17340,8 +17324,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
         walk = Walk("navigate-then:retrieve:chest")
         walk.status = TaskStatus.RUNNING
-        autoplay.phase, autoplay.child = "mana-crystal-recovery", walk
-        autoplay._mana_recovery_attempted = True
+        autoplay.phase, autoplay.child = "quest", walk
         trips = []
 
         def trip(graph, client, exclude=()):
@@ -17359,11 +17342,9 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             self.assertEqual((Walk.ticks, trips), (1, [100]))
             self.assertEqual(autoplay.phase, "temple-food")
             self.assertIsInstance(autoplay.child.task, TempleFoodTask)
-            # The interrupted recovery runs again once she has eaten.
-            self.assertFalse(autoplay._mana_recovery_attempted)
             hunger = [record["detail"] for record in client.decision_history
                       if record["action"] == "autoplay-hunger"]
-            self.assertEqual(hunger, ["food 100; paused mana-crystal-recovery: "
+            self.assertEqual(hunger, ["food 100; paused quest: "
                                       "navigate-then:retrieve:chest"])
             # A failed trip passes that priest over; with no other one it
             # waits before the next, then tries again even with nothing
@@ -17388,19 +17369,14 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             circuit._expedition_return = Walk("navigate:origin")
             self.assertFalse(autoplay._needs_temple_food(client))
             circuit._expedition_return = None
-            # A starter handing over Gandyld's crystal is left to finish.
-            autoplay.phase, autoplay.child = "mana-crystal-starter", walk
+            autoplay.phase, autoplay.child = "quest", walk
             self.assertTrue(autoplay._needs_temple_food(client))
-            client.state.quests = {AutoplayTask.MANA_CRYSTAL_QUEST: QuestProgress(
-                AutoplayTask.MANA_CRYSTAL_QUEST, status="incomplete")}
-            self.assertFalse(autoplay._needs_temple_food(client))
-            client.state.quests = {}
             # Until the inventory replay lands, her food is unknown.
             client.state.inventory_replay_complete = False
             self.assertFalse(autoplay._needs_temple_food(client))
             client.state.inventory_replay_complete = True
         # No reachable priest: keep going, and look again later.
-        autoplay.phase, autoplay.child = "mana-crystal-recovery", walk
+        autoplay.phase, autoplay.child = "quest", walk
         with fake_temple_trips(lambda graph, client, **_: None):
             self.assertTrue(autoplay._needs_temple_food(client))
             self.assertFalse(asyncio.run(autoplay._start_temple_food(client)))
@@ -17524,10 +17500,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # A temple trip (or a failure) replaces the circuit; the rebuilt one
         # has fresh service tasks but does not go straight back to storage.
         autoplay.child = None
-        with patch.object(autoplay, "_needs_mana_crystal_start", return_value=False), \
-                patch.object(autoplay, "_needs_mana_crystal_recovery", return_value=False), \
-                patch.object(autoplay, "_needs_mana_crystal_upgrade", return_value=False), \
-                patch.object(autoplay_module.FarmCircuitTask, "start", hold):
+        with patch.object(autoplay_module.FarmCircuitTask, "start", hold):
             asyncio.run(autoplay.tick(client))
         rebuilt = autoplay.child
         self.assertIsInstance(rebuilt, FarmCircuitTask)
@@ -17557,47 +17530,6 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             96, item_type=c.TYPE_ROD, quality=80, condition=80,
             name="rod of word of recall"))
 
-    def test_autoplay_recovers_started_mana_crystal_from_apartment(self):
-        client = self._combat_client()
-        self._give_recall_rod(client)
-        client.state.stats.update({"level": 18, "exp": 6_000_000})
-        client.state.quests_loaded = True
-        client.state.quests = {
-            EscapingDesertedIslandTask.QUEST: QuestProgress(
-                EscapingDesertedIslandTask.QUEST, status="completed"),
-            AutoplayTask.MANA_CRYSTAL_QUEST: QuestProgress(
-                AutoplayTask.MANA_CRYSTAL_QUEST, status="incomplete")}
-        autoplay = AutoplayTask(built_graph(), target_level=115)
-
-        asyncio.run(autoplay.tick(client))
-        asyncio.run(autoplay.tick(client))
-
-        self.assertEqual(autoplay.phase, "mana-crystal-recovery")
-        self.assertIsInstance(autoplay.child, NavigateThenTask)
-        self.assertIsInstance(autoplay.child.task, RetrieveItemsTask)
-        self.assertTrue(autoplay.child.task.require_match)
-        # The chest visit keeps her apartment index current.
-        self.assertIsNotNone(autoplay.child.task.indexer)
-        self.assertTrue(autoplay._mana_recovery_attempted)
-
-    def test_autoplay_backs_off_persisted_mana_recovery_failure(self):
-        client = type("Client", (), {})()
-        client.state = GameState(phase="playing", player_tag=7)
-        client.state.stats["level"] = 18
-        client.state.quests_loaded = True
-        client.state.quests["Gandyld's Mana Crystal"] = QuestProgress(
-            "Gandyld's Mana Crystal", "active")
-        autoplay = AutoplayTask(WorldGraph())
-        self.assertTrue(autoplay._needs_mana_crystal_recovery(client))
-        # The deadline lives in her character memory, not the bounded
-        # decision history (a loop's records can scroll it out).
-        client.state.mana_crystal_retry_until = {
-            "recovery": time.time() + 3600}
-        client.decision_history = []
-        self.assertFalse(autoplay._needs_mana_crystal_recovery(client))
-        client.state.mana_crystal_retry_until = {"recovery": time.time() - 1}
-        self.assertTrue(autoplay._needs_mana_crystal_recovery(client))
-
     def test_power_crystal_is_never_apartment_trophy(self):
         crystal = Item(
             99, flags=c.ITEM_MAGICAL, item_type=c.TYPE_POWER_CRYSTAL,
@@ -17614,217 +17546,18 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.quests = {
             EscapingDesertedIslandTask.QUEST: QuestProgress(
                 EscapingDesertedIslandTask.QUEST, status="completed"),
-            AutoplayTask.MANA_CRYSTAL_QUEST: QuestProgress(
-                AutoplayTask.MANA_CRYSTAL_QUEST, status="incomplete",
+            "Gandyld's Mana Crystal": QuestProgress(
+                "Gandyld's Mana Crystal", status="incomplete",
                 parts=[QuestPartProgress("A Better Crystal",
                                          status=part_status)])}
         return client
-
-    def test_autoplay_takes_crystal_to_the_alchemists_pool_at_level_30(self):
-        client = self._gandyld_client(level=29)
-        autoplay = AutoplayTask(built_graph(), target_level=115)
-        # Recovery from the apartment chest comes first and has failed.
-        autoplay._mana_recovery_attempted = True
-        self.assertFalse(autoplay._needs_mana_crystal_upgrade(client))
-        client.state.stats["level"] = 30
-        self.assertTrue(autoplay._needs_mana_crystal_upgrade(client))
-        asyncio.run(autoplay.tick(client))
-        asyncio.run(autoplay.tick(client))
-        self.assertEqual(autoplay.phase, "mana-crystal-upgrade")
-        self.assertIsInstance(autoplay.child, ManaCrystalUpgradeTask)
-        # A failed trip is not repeated for a day.
-        autoplay.child.fail("route blocked")
-        asyncio.run(autoplay.tick(client))
-        self.assertFalse(autoplay._needs_mana_crystal_upgrade(client))
-        until = client.state.mana_crystal_retry_until["upgrade"]
-        self.assertAlmostEqual(
-            until, time.time() + AutoplayTask.MANA_CRYSTAL_UPGRADE_RETRY,
-            delta=60)
-        # Neither after a restart, from the persisted wall-clock deadline,
-        # with no decision history at all.
-        restarted = AutoplayTask(WorldGraph())
-        client.decision_history = []
-        self.assertFalse(restarted._needs_mana_crystal_upgrade(client))
-        # Once the first part is done, the vault part is left alone.
-        client = self._gandyld_client(part_status="completed")
-        self.assertFalse(restarted._needs_mana_crystal_upgrade(client))
-
-    def test_mana_crystal_upgrade_dips_a_weak_or_missing_crystal(self):
-        graph = built_graph()
-        client = self._gandyld_client()
-        task = ManaCrystalUpgradeTask(graph)
-        # No crystal at all: the pool makes a new one.
-        asyncio.run(task.tick(client))
-        self.assertIsInstance(task.child, NavigateThenTask)
-        self.assertIsInstance(task.child.task, ApplyGroundTask)
-        self.assertTrue(task.child.navigation.allow_ranged_hazard_fallback)
-        self.assertEqual(
-            (task.child.navigation.destination,
-             task.child.navigation.destination_xy),
-            ("/shattered_islands/strakewood_island/old_outpost/"
-             "old_outpost_a_0201", (7, 8)))
-        # The 50 SP crystal goes in the pool too.
-        task = ManaCrystalUpgradeTask(graph)
-        client.state.inventory.append(Item(
-            70, item_type=c.TYPE_POWER_CRYSTAL, name="Gandyld's Mana Crystal",
-            extra={"crystal_capacity": 50, "crystal_stored": 0}))
-        asyncio.run(task.tick(client))
-        self.assertIsInstance(task.child.task, ApplyGroundTask)
-        # Once dipped, report to Gandyld with the turn-in choice.
-        class Dipped:
-            name = "pool"
-            status = TaskStatus.COMPLETE
-
-            async def tick(self, client):
-                pass
-
-        async def noop(*args, **kwargs):
-            return None
-
-        task.child = Dipped()
-        client.request_quests = noop
-        asyncio.run(task.tick(client))
-        self.assertTrue(task.dipped)
-        # Back to Gandyld's map first, fighting out of the Old Outpost.
-        asyncio.run(task.tick(client))
-        self.assertIsInstance(task.child, NavigateThenTask)
-        self.assertIsInstance(task.child.task, ArrivedTask)
-        self.assertTrue(task.child.navigation.allow_ranged_hazard_fallback)
-        self.assertEqual(task.child.navigation.destination,
-                         "/shattered_islands/world_6_58")
-        task.child.task.status = TaskStatus.COMPLETE
-        task.child.status = TaskStatus.COMPLETE
-        task.child.tick = noop
-        asyncio.run(task.tick(client))
-        self.assertTrue(task.returned)
-        asyncio.run(task.tick(client))
-        self.assertIsInstance(task.child, DialogAtTask)
-        self.assertEqual([choice.pattern for choice in task.child.dialog.choices],
-                         [r"=:worked\]"])
-        # Gandyld accepted: the part is done and the task ends there.
-        client.state.quests[AutoplayTask.MANA_CRYSTAL_QUEST].parts[0].status = (
-            "completed")
-        asyncio.run(task.tick(client))
-        self.assertEqual(task.status, TaskStatus.COMPLETE)
-
-    def test_mana_crystal_upgrade_ignores_larger_ordinary_crystals(self):
-        graph = built_graph()
-        for quest_capacity in (None, 50, 100):
-            with self.subTest(quest_capacity=quest_capacity):
-                client = self._gandyld_client()
-                client.state.map.path = ManaCrystalUpgradeTask.GANDYLD_MAP
-                ordinary = Item(
-                    71, item_type=c.TYPE_POWER_CRYSTAL, name="power crystal",
-                    extra={"crystal_capacity": 200, "crystal_stored": 100})
-                client.state.inventory.append(ordinary)
-                if quest_capacity is not None:
-                    client.state.inventory.append(Item(
-                        70, item_type=c.TYPE_POWER_CRYSTAL,
-                        name="Gandyld's Mana Crystal",
-                        extra={"crystal_capacity": quest_capacity,
-                               "crystal_stored": 0}))
-                # Banking still uses the larger ordinary crystal.
-                self.assertIs(ManaCrystal.carried(client), ordinary)
-                task = ManaCrystalUpgradeTask(graph)
-                asyncio.run(task.tick(client))
-                if quest_capacity == 100:
-                    self.assertIsInstance(task.child, DialogAtTask)
-                else:
-                    self.assertIsInstance(task.child, NavigateThenTask)
-                    self.assertIsInstance(task.child.task, ApplyGroundTask)
-
-    def test_mana_crystal_upgrade_reports_an_already_enhanced_crystal(self):
-        client = self._gandyld_client()
-        client.state.map.path = "/shattered_islands/world_6_58"
-        client.state.inventory.append(Item(
-            70, item_type=c.TYPE_POWER_CRYSTAL, name="Gandyld's Mana Crystal",
-            extra={"crystal_capacity": 100, "crystal_stored": 40}))
-        task = ManaCrystalUpgradeTask(built_graph())
-        asyncio.run(task.tick(client))
-        self.assertIsInstance(task.child, DialogAtTask)
-
-    def test_mana_crystal_upgrade_never_pools_an_unknown_crystal(self):
-        client = self._gandyld_client()
-        crystal = Item(70, item_type=c.TYPE_POWER_CRYSTAL,
-                       name="Gandyld's Mana Crystal",
-                       extra={"crystal_examine_retry_at": 1e12})
-        client.state.inventory.append(crystal)
-        task = ManaCrystalUpgradeTask(built_graph())
-        examined = []
-
-        async def unanswered(client, item):
-            examined.append(item.extra.pop("crystal_examine_retry_at", None))
-            item.extra["crystal_examine_retry_at"] = 1e12
-            return False
-
-        with patch.object(ManaCrystal, "learn", unanswered):
-            for _ in range(3):
-                asyncio.run(task.tick(client))
-                self.assertIsNone(task.child)
-        # Each failed examine is retried at once, then the trip gives up.
-        self.assertEqual(len(examined), 3)
-        self.assertEqual(task.status, TaskStatus.FAILED)
-        self.assertIn("capacity", task.error)
-
-    def test_mana_crystal_upgrade_aborts_on_death_recall_or_overrun(self):
-        for action in ("death", "emergency-recall"):
-            client = self._gandyld_client()
-            client.decision_history = [
-                {"time": time.time() - 60, "action": "death"}]
-            task = ManaCrystalUpgradeTask(built_graph())
-            asyncio.run(task.tick(client))
-            # An older death does not count.
-            self.assertEqual(task.status, TaskStatus.RUNNING)
-            client.decision_history.append(
-                {"time": time.time() + 1, "action": action})
-            asyncio.run(task.tick(client))
-            self.assertEqual(task.status, TaskStatus.FAILED)
-            self.assertIn(action, task.error)
-        client = self._gandyld_client()
-        task = ManaCrystalUpgradeTask(built_graph())
-        asyncio.run(task.tick(client))
-        task._started_at -= task.MAX_SECONDS + 1
-        asyncio.run(task.tick(client))
-        self.assertEqual(task.status, TaskStatus.FAILED)
-        self.assertIn("30 minutes", task.error)
-
-    def test_a_quest_errand_aborts_on_death_recall_or_overrun(self):
-        from .catalog_quest_tasks import QuestErrandTask
-
-        async def noop(*args, **kwargs):
-            return None
-
-        policy = POLICIES[AutoplayTask.GALANN_QUEST]
-        for action in ("death", "emergency-recall"):
-            client = self._gandyld_client(level=42)
-            client.request_quests = noop
-            client.decision_history = [
-                {"time": time.time() - 60, "action": "death"}]
-            task = QuestErrandTask(built_graph(), policy)
-            asyncio.run(task.tick(client))
-            # An older death does not count; the start dialogue is next.
-            self.assertEqual(task.status, TaskStatus.RUNNING)
-            self.assertIsInstance(task.child, DialogAtTask)
-            client.decision_history.append(
-                {"time": time.time() + 1, "action": action})
-            asyncio.run(task.tick(client))
-            self.assertEqual(task.status, TaskStatus.FAILED)
-            self.assertIn(action, task.error)
-        client = self._gandyld_client(level=42)
-        client.request_quests = noop
-        task = QuestErrandTask(built_graph(), policy)
-        asyncio.run(task.tick(client))
-        task._started_at -= task.MAX_SECONDS + 1
-        asyncio.run(task.tick(client))
-        self.assertEqual(task.status, TaskStatus.FAILED)
-        self.assertIn("30 minutes", task.error)
 
     def test_galann_revenge_dialogue_starts_and_reports_the_kill(self):
         # Galann's need_start pages (content galann_revenge/quest.xml):
         # tellmore, tellgiant, then lookfor, which starts the kill; the
         # need_complete page's takencare completes it with the ring.
-        definition = load_catalog()[AutoplayTask.GALANN_QUEST]
-        policy = POLICIES[AutoplayTask.GALANN_QUEST]
+        definition = load_catalog()["Galann's Revenge"]
+        policy = POLICIES["Galann's Revenge"]
         start = dialogue_choices(definition, policy.start.npc, action="start",
                                  uid="kill_torathog")
         self.assertTrue(start)
@@ -17839,9 +17572,9 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # Live, on 2026-12-07: Sera, level 43 and fielding Firestorm, met
         # Torathog's stone giants with her sword at full mana. The kill step
         # was built bare, without her build or the map's resident data.
-        from .catalog_quest_tasks import QuestErrandTask, QuestKillTask
+        from .catalog_quest_tasks import QuestStepTask, QuestKillTask
         graph = built_graph()
-        policy = POLICIES[AutoplayTask.GALANN_QUEST]
+        policy = POLICIES["Galann's Revenge"]
         part = "Enemy of the Past"
         kill = policy.parts[part].action
         outpost = kill.place.map_path
@@ -17852,7 +17585,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             Item(902, item_type=c.TYPE_SPELL, name="firestorm")))
 
         def quest_kill(build, *, with_client=True):
-            task = QuestErrandTask(graph, policy, combat_build=build)
+            task = QuestStepTask(graph, policy, combat_build=build)
             trip = task._action_task(
                 kill, part, client=client if with_client else None)
             self.assertIsInstance(trip.task, QuestKillTask)
@@ -17914,16 +17647,16 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             farm = quest_kill("aoe")
             self.assertEqual({key: getattr(farm, key) for key in bare}, bare)
 
-    def test_an_idle_galann_kill_step_fails_its_errand_within_minutes(self):
+    def test_an_idle_quest_kill_fails_its_step_within_minutes(self):
         # Live on 2026-12-18 (v1.165.0) the kill step stood silent at
         # (18, 17) in Torathog's outpost from 01:13:54 until the errand's
         # ~70-minute cap failed it at 02:00:13.
         import sys
         from types import SimpleNamespace
         from .catalog_quest_tasks import (QUEST_KILL_IDLE_SECONDS,
-                                          QuestErrandTask, QuestKillTask)
+                                          QuestStepTask, QuestKillTask)
         module = sys.modules[QuestKillTask.__module__]
-        policy = POLICIES[AutoplayTask.GALANN_QUEST]
+        policy = POLICIES["Galann's Revenge"]
         part = "Enemy of the Past"
         kill = policy.parts[part].action
 
@@ -17933,14 +17666,13 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         def errand(clock):
             client = self._gandyld_client(level=43)
             client.request_quests = noop
-            client.state.quests[AutoplayTask.GALANN_QUEST] = QuestProgress(
-                AutoplayTask.GALANN_QUEST, status="incomplete",
+            client.state.quests["Galann's Revenge"] = QuestProgress(
+                "Galann's Revenge", status="incomplete",
                 parts=[QuestPartProgress(part, current=0, required=1)])
             client.state.map.tiles.clear()
             client.state.map.path = kill.place.map_path
             client.state.map.world_x, client.state.map.world_y = 18, 17
-            task = QuestErrandTask(built_graph(), policy,
-                                   max_seconds=70 * 60)
+            task = QuestStepTask(built_graph(), policy)
             task.child = task._action_task(kill, part, client=client)
             task.child.navigation.status = TaskStatus.COMPLETE
             self.assertIsInstance(task.child.task, QuestKillTask)
@@ -17969,7 +17701,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             self.assertIn(
                 "kill step idle 10 min: no progress toward Torathog",
                 task.error)
-            self.assertLess(QUEST_KILL_IDLE_SECONDS, task.max_seconds / 2)
+            self.assertLess(QUEST_KILL_IDLE_SECONDS, AutoplayTask.TRIP_SECONDS / 2)
             # Torathog in view, or a move of hers, is progress.
             client, task = errand(clock)
             run(client, task, clock, 1000.0)
@@ -18006,7 +17738,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.map = MapState(
             path="/shattered_islands/strakewood_island/old_outpost/"
                  "old_outpost_a_0201", world_x=7, world_y=8)
-        leg = ManaCrystalUpgradeTask(graph)._return_leg()
+        leg = defended_walk(graph, NPC["Gandyld"], client)
         route = leg.navigation._plan(client)
         self.assertEqual(route[-1].destination,
                          "/shattered_islands/world_6_58")
@@ -18037,7 +17769,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         graph = built_graph()
         outpost = "/shattered_islands/strakewood_island/old_outpost/"
         client = self._outpost_client(outpost + "old_outpost_0202", (10, 15))
-        policy = POLICIES[AutoplayTask.MANA_CRYSTAL_QUEST]
+        policy = POLICIES["Gandyld's Mana Crystal"]
         trip = apply_ground_trip(graph, policy.parts["A Better Crystal"].action)
         navigation = trip.navigation
         navigation.status = TaskStatus.RUNNING
@@ -18190,67 +17922,6 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             _, _, state = nav._plan_on_copy(task._planning_copy(), client)
         self.assertIsNone(state["_exclusion_verdict"])
 
-    def test_a_failed_dip_walks_out_of_the_outpost_before_failing(self):
-        graph = built_graph()
-        outpost = "/shattered_islands/strakewood_island/old_outpost/"
-        client = self._outpost_client(outpost + "old_outpost_a_0202", (5, 20))
-        client.state.quests_loaded = True
-        client.state.quests = self._gandyld_client().state.quests
-        task = ManaCrystalUpgradeTask(graph)
-        asyncio.run(task.tick(client))
-        dip = task.child
-        self.assertIsInstance(dip.task, ApplyGroundTask)
-
-        async def failed(_client):
-            dip.status, dip.error = TaskStatus.FAILED, "no component route"
-
-        dip.tick = failed
-        asyncio.run(task.tick(client))
-        # Not failed yet: the return leg walks her out first, and says so.
-        self.assertEqual(task.status, TaskStatus.RUNNING)
-        self.assertIsInstance(task.child.task, ArrivedTask)
-        self.assertEqual(task.child.navigation.destination, task.GANDYLD_MAP)
-        self.assertEqual(client.decision_history[-1]["action"],
-                         "mana-crystal-walk-out")
-        leg = task.child
-
-        async def arrived(_client):
-            leg.status = TaskStatus.COMPLETE
-
-        leg.tick = arrived
-        asyncio.run(task.tick(client))
-        self.assertEqual(task.status, TaskStatus.FAILED)
-        self.assertIn("no component route", task.error)
-        self.assertIn("walked out", task.error)
-        # The walk out is bounded.
-        task = ManaCrystalUpgradeTask(graph)
-        asyncio.run(task.tick(client))
-
-        async def running(_client):
-            return None
-
-        task.child.tick = running
-        task._started_at -= task.MAX_SECONDS + 1
-        asyncio.run(task.tick(client))
-        self.assertEqual(task.status, TaskStatus.RUNNING)
-        self.assertIsInstance(task.child.task, ArrivedTask)
-        task.child.tick = running
-        task._walk_out_started -= task.WALK_OUT_SECONDS + 1
-        asyncio.run(task.tick(client))
-        self.assertEqual(task.status, TaskStatus.FAILED)
-        self.assertIn("30 minutes", task.error)
-        self.assertIn("walk out took over 10 minutes", task.error)
-        # Outside a hostile map the failed dip fails at once.
-        client = self._outpost_client(task.GANDYLD_MAP, (10, 10))
-        client.state.quests_loaded = True
-        client.state.quests = self._gandyld_client().state.quests
-        task = ManaCrystalUpgradeTask(graph)
-        asyncio.run(task.tick(client))
-        dip = task.child
-        dip.tick = failed
-        asyncio.run(task.tick(client))
-        self.assertEqual(task.status, TaskStatus.FAILED)
-
     def test_alchemists_pool_is_reachable_through_the_old_outpost(self):
         graph = built_graph()
         client = type("Client", (), {})()
@@ -18258,7 +17929,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.stats["level"] = 31
         client.state.map = MapState(
             path="/shattered_islands/world_5_58", world_x=10, world_y=10)
-        policy = POLICIES[AutoplayTask.MANA_CRYSTAL_QUEST]
+        policy = POLICIES["Gandyld's Mana Crystal"]
         trip = apply_ground_trip(graph, policy.parts["A Better Crystal"].action)
         route = trip.navigation._plan(client)
         self.assertEqual(
@@ -18294,60 +17965,6 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task._sent_at -= 10
         asyncio.run(task.tick(client))
         self.assertEqual(task.status, TaskStatus.FAILED)
-
-    def test_autoplay_collects_gandyld_opening_reward_at_level_18(self):
-        client = self._combat_client()
-        self._give_recall_rod(client)
-        client.state.stats.update({"level": 18, "exp": 6_000_000})
-        client.state.quests_loaded = True
-        client.state.quests = {
-            EscapingDesertedIslandTask.QUEST: QuestProgress(
-                EscapingDesertedIslandTask.QUEST, status="completed")}
-        autoplay = AutoplayTask(built_graph(), target_level=115)
-
-        asyncio.run(autoplay.tick(client))
-        asyncio.run(autoplay.tick(client))
-
-        self.assertEqual(autoplay.phase, "mana-crystal-starter")
-        self.assertIsInstance(autoplay.child, CatalogQuestTask)
-        self.assertTrue(autoplay.child.stop_after_start)
-        self.assertIsNotNone(autoplay.child.start_reward_pattern)
-
-    def test_start_only_catalog_quest_stops_before_dangerous_part(self):
-        client = self._combat_client()
-        client.state.quests_loaded = True
-        client.state.quests = {
-            AutoplayTask.MANA_CRYSTAL_QUEST: QuestProgress(
-                AutoplayTask.MANA_CRYSTAL_QUEST, status="incomplete")}
-        task = CatalogQuestTask(
-            built_graph(), POLICIES[AutoplayTask.MANA_CRYSTAL_QUEST],
-            stop_after_start=True)
-
-        asyncio.run(task.tick(client))
-
-        self.assertEqual(task.status, TaskStatus.COMPLETE)
-        self.assertIsNone(task.child)
-
-    def test_start_only_quest_waits_for_required_interface_reward(self):
-        client = self._combat_client()
-        client.state.quests_loaded = True
-        client.state.quests = {
-            AutoplayTask.MANA_CRYSTAL_QUEST: QuestProgress(
-                AutoplayTask.MANA_CRYSTAL_QUEST, status="incomplete")}
-        task = CatalogQuestTask(
-            built_graph(), POLICIES[AutoplayTask.MANA_CRYSTAL_QUEST],
-            stop_after_start=True,
-            start_reward_pattern=r"Gandyld's Mana Crystal")
-
-        asyncio.run(task.tick(client))
-        self.assertEqual(task.status, TaskStatus.RUNNING)
-        client.state.interface = InterfaceState(
-            title="Gandyld", objects=[Item(
-                99, item_type=c.TYPE_POWER_CRYSTAL,
-                name="Gandyld's Mana Crystal")])
-        asyncio.run(task.tick(client))
-
-        self.assertEqual(task.status, TaskStatus.COMPLETE)
 
     def test_autoplay_fresh_character_begins_resumable_intro(self):
         client = self._combat_client()
@@ -27102,8 +26719,7 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         autoplay = AutoplayTask(graph, target_level=115)
         autoplay.status = TaskStatus.RUNNING
         autoplay._intro_complete = True
-        with patch.object(autoplay, "_start_mana_crystal_detours",
-                          return_value=False), \
+        with patch.object(autoplay, "_start_next", return_value=False), \
                 patch("atrinik_bot.autoplay.farming_unsafe_reason",
                       return_value=""):
             asyncio.run(autoplay.tick(client))
@@ -31059,10 +30675,8 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.quests = {
             EscapingDesertedIslandTask.QUEST: QuestProgress(
                 EscapingDesertedIslandTask.QUEST, status="completed"),
-            AutoplayTask.MANA_CRYSTAL_QUEST: QuestProgress(
-                AutoplayTask.MANA_CRYSTAL_QUEST, status="completed"),
-            AutoplayTask.GALANN_QUEST: QuestProgress(
-                AutoplayTask.GALANN_QUEST, status="completed")}
+            **{name: QuestProgress(name, status="completed")
+               for name in RECOMMENDED_QUEST_ORDER}}
         self.moves = []
 
         async def send(packet):
@@ -32310,8 +31924,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             client.state.add_message(0, "ffffff", self.BUILDING)
             asyncio.run(autoplay.tick(client))
             self.place(client, self.HOME)
-            with patch.object(autoplay, "_start_mana_crystal_detours",
-                              return_value=True):
+            with patch.object(autoplay, "_start_next", return_value=True):
                 asyncio.run(autoplay.tick(client))
         self.assertEqual(self.actions(client).count(RECALL_HOME), 1)
         self.assertEqual(self.actions(client).count(ERRAND_HOME_ARRIVED), 1)
@@ -32801,434 +32414,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             client.state.player_tag)
         self.assertEqual(recall_alerts(client), [])
 
-    def test_no_mana_crystal_detour_starts_without_heals_or_recall_below_90_percent(self):
-        # Live, 2026-11-22: with no heals and no recall she took the
-        # mana-crystal-upgrade errand into the Old Outpost and died there.
-        def autoplay_for(client):
-            autoplay = AutoplayTask(built_graph(), target_level=115)
-            started = []
-
-            async def start_upgrade(client):
-                started.append("mana-crystal-upgrade")
-
-            autoplay._needs_mana_crystal_upgrade = lambda client: True
-            autoplay._start_mana_crystal_upgrade = start_upgrade
-            return autoplay, started
-
-        # With no child: postponed, and the farm circuit starts as before.
-        client, _ = self.client(recall=False)
-        client.state.stats.update(hp=67, maxhp=134, sp=0)
-        autoplay, started = autoplay_for(client)
-        for _ in range(2):
-            asyncio.run(autoplay.tick(client))
-        self.assertEqual(started, [])
-        self.assertEqual(autoplay.phase, "adaptive-farming")
-        self.assertIsInstance(autoplay.child, FarmCircuitTask)
-        # Mid-circuit, where a detour may start: still postponed.
-        autoplay.child.safe_for_progression_detour = lambda client: True
-        asyncio.run(autoplay.tick(client))
-        self.assertEqual(started, [])
-        # Back to 90 %: still no detour without a ready recall (the
-        # errand's own gate), which is recorded once...
-        client.state.stats["hp"] = 121
-        asyncio.run(autoplay.tick(client))
-        asyncio.run(autoplay.tick(client))
-        self.assertEqual(started, [])
-        self.assertEqual(
-            [entry["detail"] for entry in client.decision_history
-             if entry.get("action") == "mana-crystal-wait"],
-            ["upgrade: no ready recall source"])
-        # ...and with one the mid-circuit detour starts.
-        client.state.place_item(Item(
-            96, item_type=c.TYPE_ROD, quality=80, condition=80,
-            name="rod of word of recall"), client.state.player_tag)
-        asyncio.run(autoplay.tick(client))
-        self.assertEqual(started, ["mana-crystal-upgrade"])
-        # A ready recall: no wait at 50 %. A healing potion alone, or
-        # level 17, no longer starts the errand: it needs the recall.
-        for setup, expected in (
-                (lambda client: client.state.place_item(Item(
-                    95, item_type=c.TYPE_POTION, quality=80, name="potion of healing"),
-                    client.state.player_tag), []),
-                (lambda client: client.state.place_item(Item(
-                    96, item_type=c.TYPE_ROD, quality=80, condition=80,
-                    name="rod of word of recall"), client.state.player_tag),
-                 ["mana-crystal-upgrade"]),
-                (lambda client: client.state.stats.update(level=17), [])):
-            client, _ = self.client(recall=False)
-            client.state.stats.update(hp=67, maxhp=134, sp=0)
-            setup(client)
-            autoplay, started = autoplay_for(client)
-            asyncio.run(autoplay.tick(client))
-            asyncio.run(autoplay.tick(client))
-            self.assertEqual(started, expected)
-        # Essential trips start first, unprepared or not: hungry, the temple
-        # food trip goes...
-        client, _ = self.client(recall=False)
-        client.state.stats.update(hp=67, maxhp=134, sp=0)
-        autoplay, started = autoplay_for(client)
-        food = []
-
-        async def temple_food(client):
-            food.append(1)
-            return True
-
-        autoplay._needs_temple_food = lambda client: True
-        autoplay._start_temple_food = temple_food
-        asyncio.run(autoplay.tick(client))
-        self.assertEqual((food, started), ([1], []))
-        # ...and depleted, the recovery phase (the cure) starts.
-        client, _ = self.client(recall=False, depletion=92)
-        client.state.stats.update(hp=67, maxhp=134, sp=0)
-        autoplay, started = autoplay_for(client)
-        asyncio.run(autoplay.tick(client))
-        asyncio.run(autoplay.tick(client))
-        self.assertEqual(autoplay.phase, "recovery")
-        self.assertEqual(started, [])
-
     OUTPOST = "/shattered_islands/strakewood_island/old_outpost/old_outpost_0202"
-
-    def upgrade_autoplay(self, client):
-        """Autoplay with only the mana-crystal upgrade due, its start
-        recorded instead of run."""
-        autoplay = AutoplayTask(built_graph(), target_level=115)
-        started = []
-
-        async def start_upgrade(client):
-            started.append("mana-crystal-upgrade")
-
-        client.state.quests[AutoplayTask.MANA_CRYSTAL_QUEST] = QuestProgress(
-            AutoplayTask.MANA_CRYSTAL_QUEST, status="incomplete",
-            parts=[QuestPartProgress("A Better Crystal", status="active")])
-        # Galann's Revenge (the next Old Outpost errand) is done.
-        client.state.quests[AutoplayTask.GALANN_QUEST] = QuestProgress(
-            AutoplayTask.GALANN_QUEST, status="completed", parts=[])
-        client.state.place_item(Item(
-            90, item_type=c.TYPE_POWER_CRYSTAL, quality=100,
-            name="Gandyld's Mana Crystal"), client.state.player_tag)
-        autoplay._start_mana_crystal_upgrade = start_upgrade
-        return autoplay, started
-
-    def test_no_mana_crystal_errand_with_empty_wands_and_a_healing_spell(self):
-        # Live, 2026-11-24: a healing spell satisfied the unprepared gate,
-        # and she took the upgrade errand into the Old Outpost with three
-        # empty recall wands.
-        client, _ = self.client(recall=False)
-        self.empty_wands(client, 77, 78, 79)
-        heal = Item(24, item_type=c.TYPE_SPELL, name="minor healing")
-        heal.extra["cost"] = 3
-        client.state.place_item(heal, client.state.player_tag)
-        autoplay, started = self.upgrade_autoplay(client)
-        self.assertTrue(autoplay._needs_mana_crystal_upgrade(client))
-        self.assertIsNotNone(autoplay.safety._usable_heal(client))
-        for _ in range(3):
-            self.assertFalse(asyncio.run(
-                autoplay._start_mana_crystal_detours(client)))
-        self.assertEqual(started, [])
-        self.assertEqual(self.actions(client).count("mana-crystal-wait"), 1)
-        # A working recall rod: the errand goes.
-        client.state.place_item(Item(
-            76, item_type=c.TYPE_ROD, quality=80, condition=80,
-            name="rod of word of recall"), client.state.player_tag)
-        self.assertTrue(asyncio.run(
-            autoplay._start_mana_crystal_detours(client)))
-        self.assertEqual(started, ["mana-crystal-upgrade"])
-
-    def test_no_mana_crystal_errand_through_a_recent_outpost_death(self):
-        client, _ = self.client()
-        autoplay, started = self.upgrade_autoplay(client)
-        self.assertIn(self.OUTPOST,
-                      autoplay._mana_crystal_errand_maps(client, "upgrade"))
-        died = time.time() - 2 * 86400
-        client.post_mortems = [
-            {"time": time.time() - 8 * 86400, "map": self.OUTPOST,
-             "cause": "out-damaged", "attackers": {"lava golem": 3}},
-            {"time": died, "map": self.OUTPOST, "cause": "out-damaged",
-             "attackers": {"stone giant captain": 4}}]
-        self.assertFalse(asyncio.run(
-            autoplay._start_mana_crystal_detours(client)))
-        self.assertEqual(started, [])
-        # Skipped until a week after the newest death, recorded once and
-        # persisted, so the next ticks neither go nor record again.
-        self.assertAlmostEqual(
-            client.state.mana_crystal_retry_until["upgrade"],
-            died + AutoplayTask.MANA_CRYSTAL_DANGER_SECONDS, places=3)
-        self.assertFalse(autoplay._needs_mana_crystal_upgrade(client))
-        for _ in range(3):
-            self.assertFalse(asyncio.run(
-                autoplay._start_mana_crystal_detours(client)))
-        skipped = [entry["detail"] for entry in client.decision_history
-                   if entry["action"] == "mana-crystal-skipped"]
-        self.assertEqual(len(skipped), 1)
-        self.assertIn(f"newest death on {self.OUTPOST}", skipped[0])
-        # A pack failure on the route counts too; a death older than the
-        # window does not.
-        client.state.mana_crystal_retry_until = {}
-        client.post_mortems = client.post_mortems[:1]
-        client.state.farm_adaptations = {"outpost": {"reviews": [
-            {"time": time.time() - 3600, "kind": "emergency-recall",
-             "map": self.OUTPOST, "cause": "pack"}]}}
-        self.assertFalse(asyncio.run(
-            autoplay._start_mana_crystal_detours(client)))
-        client.state.mana_crystal_retry_until = {}
-        client.state.farm_adaptations = {}
-        self.assertTrue(asyncio.run(
-            autoplay._start_mana_crystal_detours(client)))
-        self.assertEqual(started, ["mana-crystal-upgrade"])
-
-    def test_galann_revenge_is_an_outpost_errand_under_the_same_gates(self):
-        # Owner request, 2026-12-06: the ring of the prayers (mana
-        # regeneration +1, poison +8%) from Galann's Revenge, whose
-        # Torathog waits in the same Old Outpost as the crystal's pool.
-        from .catalog_quest_tasks import QuestErrandTask
-        client, _ = self.client(level=29)
-        del client.state.quests[AutoplayTask.GALANN_QUEST]
-        autoplay = AutoplayTask(built_graph(), target_level=115)
-        self.assertFalse(autoplay._needs_galann(client))
-        client.state.stats["level"] = 42
-        self.assertTrue(autoplay._needs_galann(client))
-        # Its legs: from Galann in Brynknot to Torathog and back.
-        brynknot = "/shattered_islands/world_1_67"
-        self.assertEqual(autoplay._mana_crystal_legs(client, "galann"),
-                         ([brynknot, self.OUTPOST, brynknot], None, True))
-        self.assertIn(self.OUTPOST, autoplay._mana_crystal_errand_maps(client, "galann"))
-        # A recent death in the Old Outpost skips it for a week, persisted.
-        died = time.time() - 86400
-        client.post_mortems = [{"time": died, "map": self.OUTPOST, "cause": "out-damaged",
-                                "attackers": {"lava golem": 2}}]
-        self.assertFalse(asyncio.run(autoplay._start_mana_crystal_detours(client)))
-        self.assertAlmostEqual(client.state.mana_crystal_retry_until["galann"],
-                               died + AutoplayTask.MANA_CRYSTAL_DANGER_SECONDS, places=3)
-        self.assertFalse(autoplay._needs_galann(client))
-        client.state.mana_crystal_retry_until = {}
-        client.post_mortems = []
-        # Without a ready recall it waits.
-        rod = client.state.items[76]
-        client.state.remove_item(76)
-        self.assertFalse(asyncio.run(autoplay._start_mana_crystal_detours(client)))
-        self.assertIn("mana-crystal-wait", self.actions(client))
-        client.state.place_item(rod, client.state.player_tag)
-        # Then the quest runs as its own phase.
-        self.assertTrue(asyncio.run(autoplay._start_mana_crystal_detours(client)))
-        self.assertEqual(autoplay.phase, "galann-revenge")
-        self.assertIsInstance(autoplay.child, QuestErrandTask)
-        self.assertEqual(autoplay.child.policy.name, AutoplayTask.GALANN_QUEST)
-        # Its kill fights with the build she fields (none here).
-        self.assertEqual(autoplay.child.combat_build, "")
-        # Its time cap follows its route: the legs' transitions (counted by
-        # the route check) and the way from her farm, at the crystal
-        # trip's pace.
-        legs = autoplay._errand_transitions["galann"]
-        self.assertGreaterEqual(legs, 20)
-        self.assertEqual(autoplay.child.max_seconds,
-                         (legs + AutoplayTask.ERRAND_APPROACH_TRANSITIONS) *
-                         AutoplayTask.ERRAND_SECONDS_PER_TRANSITION)
-        self.assertGreater(autoplay.child.max_seconds, 60 * 60)
-        # A failed trip waits a day, persisted.
-        autoplay.child.fail("death during the trip")
-        asyncio.run(autoplay.tick(client))
-        self.assertIsNone(autoplay.child)
-        self.assertGreater(client.state.mana_crystal_retry_until["galann"],
-                           time.time() + AutoplayTask.GALANN_RETRY - 60)
-        self.assertFalse(autoplay._needs_galann(client))
-        # Completed, the ring (an interface reward) is picked up by a
-        # reconnect, and the errand never runs again.
-        client.state.mana_crystal_retry_until = {}
-        # The circuit left the build she fields on the client.
-        client.active_build = "aoe"
-        self.assertTrue(asyncio.run(autoplay._start_mana_crystal_detours(client)))
-        self.assertEqual(autoplay.child.combat_build, "aoe")
-        client.state.quests[AutoplayTask.GALANN_QUEST] = QuestProgress(
-            AutoplayTask.GALANN_QUEST, status="completed")
-        reconnects = []
-
-        async def checkpoint():
-            reconnects.append(autoplay.phase)
-            return True
-
-        client.checkpoint_reconnect = checkpoint
-        autoplay._retry_at = 0.0
-        asyncio.run(autoplay.tick(client))
-        self.assertEqual(reconnects, ["galann-revenge"])
-        self.assertIsNone(autoplay.child)
-        self.assertFalse(autoplay._needs_galann(client))
-
-    def test_mana_crystal_errand_ignores_farm_fights_on_its_overworld_road(self):
-        # Review: from her farm, the road to Gandyld crosses farm maps whose
-        # pack failures would have skipped the errand week after week.
-        client, _ = self.client()
-        self.place(client, ("/shattered_islands/world_16_74", (10, 10)))
-        autoplay, started = self.upgrade_autoplay(client)
-        maps = autoplay._mana_crystal_errand_maps(client, "upgrade")
-        # Her own position is no origin of the errand.
-        self.assertNotIn("/shattered_islands/world_16_74", maps)
-        self.assertIn(ManaCrystalUpgradeTask.GANDYLD_MAP, maps)
-        road = sorted(path for path in maps if AutoplayTask._overworld(path))
-        self.assertTrue(road)
-        client.state.farm_adaptations = {"farm": {"reviews": [
-            {"time": time.time() - 3600, "kind": "emergency-recall",
-             "map": path, "cause": "pack"} for path in road + [
-                 "/shattered_islands/world_15_73"]]}}
-        self.assertTrue(asyncio.run(
-            autoplay._start_mana_crystal_detours(client)))
-        self.assertEqual(started, ["mana-crystal-upgrade"])
-        # A pack failure against another player is not the dungeon's.
-        client.state.farm_adaptations = {"outpost": {"reviews": [
-            {"time": time.time() - 3600, "kind": "emergency-recall",
-             "map": self.OUTPOST, "cause": "pack",
-             "attackers": {"Somebody": 3}}]}}
-        with patch("atrinik_bot.route_events.player_attacker",
-                   lambda client, who: who == "Somebody"):
-            self.assertEqual(autoplay._mana_crystal_dangers(client, maps), [])
-        # An Outpost death does skip it.
-        client.state.farm_adaptations = {}
-        client.post_mortems = [{"time": time.time() - 3600,
-                                "map": self.OUTPOST, "cause": "out-damaged"}]
-        self.assertTrue(autoplay._mana_crystal_route_danger(client, "upgrade"))
-
-    def test_mana_crystal_start_and_recovery_legs_run_from_her_savebed(self):
-        # Standing on a farm far from her savebed: the opening errand's leg
-        # runs from the savebed (world_0_67) to Gandyld, not from the farm.
-        client, _ = self.client()
-        farm = "/shattered_islands/world_17_75"
-        self.place(client, (farm, (10, 10)))
-        autoplay = AutoplayTask(built_graph(), target_level=115)
-        stops, xy, fixed = autoplay._mana_crystal_legs(client, "start")
-        self.assertEqual((stops[0], xy, fixed), (self.HOME[0], self.HOME[1], True))
-        for detour in ("start", "recovery"):
-            maps = autoplay._mana_crystal_errand_maps(client, detour)
-            self.assertIn(self.HOME[0], maps)
-            self.assertNotIn(farm, maps)
-        leg = "/shattered_islands/world_4_60"
-        maps = autoplay._mana_crystal_errand_maps(client, "start")
-        self.assertIn(leg, maps)
-        recent = time.time() - 3600
-        client.post_mortems = [{"time": recent, "map": farm,
-                                "cause": "out-damaged"}]
-        self.assertFalse(autoplay._mana_crystal_route_danger(client, "start"))
-        client.post_mortems.append({"time": recent, "map": leg,
-                                    "cause": "out-damaged"})
-        self.assertTrue(autoplay._mana_crystal_route_danger(client, "start"))
-
-    def test_mana_crystal_legs_without_a_savebed_leave_her_map_out(self):
-        client, _ = self.client()
-        client.state.savebed_map, client.state.savebed_xy = "", None
-        farm = "/shattered_islands/world_17_75"
-        self.place(client, (farm, (10, 10)))
-        autoplay = AutoplayTask(built_graph(), target_level=115)
-        stops, _, fixed = autoplay._mana_crystal_legs(client, "recovery")
-        self.assertEqual((stops[0], fixed), (farm, False))
-        maps = autoplay._mana_crystal_errand_maps(client, "recovery")
-        self.assertIn(AutoplayTask.MANA_CRYSTAL_APARTMENT, maps)
-        self.assertNotIn(farm, maps)
-        client.post_mortems = [{"time": time.time() - 3600, "map": farm,
-                                "cause": "out-damaged"}]
-        self.assertFalse(
-            autoplay._mana_crystal_route_danger(client, "recovery"))
-
-    def test_mana_crystal_route_check_reads_transit_deaths(self):
-        from .route_blocks import map_subject
-
-        client, _ = self.client()
-        client.state.player_name = "Sera"
-        autoplay, _ = self.upgrade_autoplay(client)
-        maps = autoplay._mana_crystal_errand_maps(client, "upgrade")
-        died = time.time() - 3 * 86400
-
-        class Store:
-            fail = False
-
-            def route_events(self, character, *, since, timeout):
-                if self.fail:
-                    raise sqlite3.OperationalError("database is locked")
-                return [(died, map_subject(self_outpost), "death", 1.0),
-                        (died + 60, map_subject(self_outpost), "recall", 1.0)]
-
-        self_outpost = self.OUTPOST
-        store = Store()
-        client._memory_store = lambda: store
-        self.assertEqual(
-            autoplay._mana_crystal_dangers(client, maps),
-            [(died, f"death in transit on {self.OUTPOST}")])
-        # Unreadable: fails open on the other sources, logged once.
-        store.fail = True
-        with self.assertLogs("atrinik_bot.autoplay", "WARNING") as logs:
-            for _ in range(3):
-                self.assertEqual(autoplay._mana_crystal_dangers(client, maps), [])
-        self.assertEqual(len(logs.records), 1)
-
-    def test_the_opening_mana_crystal_errand_waits_for_a_recall(self):
-        client, _ = self.client(recall=False, level=18)
-        client.state.quests.pop(AutoplayTask.MANA_CRYSTAL_QUEST)
-        autoplay = AutoplayTask(built_graph(), target_level=115)
-        started = []
-
-        async def detour(client):
-            started.append("mana-crystal-starter")
-
-        autoplay._start_mana_crystal_detour = detour
-        self.assertTrue(autoplay._needs_mana_crystal_start(client))
-        self.assertFalse(asyncio.run(
-            autoplay._start_mana_crystal_detours(client)))
-        self.assertEqual(started, [])
-        client.state.place_item(Item(
-            76, item_type=c.TYPE_ROD, quality=80, condition=80,
-            name="rod of word of recall"), client.state.player_tag)
-        self.assertTrue(asyncio.run(
-            autoplay._start_mana_crystal_detours(client)))
-        self.assertEqual(started, ["mana-crystal-starter"])
-
-    def test_mana_crystal_backoff_survives_a_restart(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = str(Path(directory) / "state.json")
-
-            def started_client():
-                client = AtrinikClient(ClientConfig(
-                    character="Sera", runtime_state_path=path))
-                client.state.player_name = "Sera"
-                client.load_character_memory("Sera")
-
-                async def send(packet):
-                    pass
-
-                client.send = send
-                return client
-
-            client = started_client()
-            client.state.phase = "playing"
-            client.state.stats.update(level=36, hp=134, maxhp=134, food=900)
-            client.state.quests_loaded = True
-            client.state.quests = {
-                AutoplayTask.MANA_CRYSTAL_QUEST: QuestProgress(
-                    AutoplayTask.MANA_CRYSTAL_QUEST, status="incomplete",
-                    parts=[QuestPartProgress("A Better Crystal",
-                                             status="active")])}
-            autoplay = AutoplayTask(WorldGraph())
-            autoplay.phase = "mana-crystal-upgrade"
-            autoplay.child = ManaCrystalUpgradeTask(WorldGraph())
-            autoplay.child.fail("death during the trip")
-            asyncio.run(autoplay.tick(client))
-            self.assertIsNone(autoplay.child)
-            self.assertFalse(autoplay._needs_mana_crystal_upgrade(client))
-
-            restarted = started_client()
-            # The failure's records are gone (a loop filled the history).
-            restarted.decision_history = []
-            restarted.state.phase = "playing"
-            restarted.state.stats.update(level=36, hp=134, maxhp=134)
-            restarted.state.quests_loaded = True
-            restarted.state.quests = client.state.quests
-            self.assertAlmostEqual(
-                restarted.state.mana_crystal_retry_until["upgrade"],
-                time.time() + AutoplayTask.MANA_CRYSTAL_UPGRADE_RETRY,
-                delta=60)
-            self.assertFalse(
-                AutoplayTask(WorldGraph())._needs_mana_crystal_upgrade(restarted))
-            # Once the deadline passes, it is due again.
-            restarted.state.mana_crystal_retry_until = {
-                "upgrade": time.time() - 1}
-            self.assertTrue(
-                AutoplayTask(WorldGraph())._needs_mana_crystal_upgrade(restarted))
 
     def unprepared_circuit(self, client, needs, *, legs=None, clock=None):
         """A circuit at the point where it starts optional trips, with
@@ -34826,8 +34012,8 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
     def test_a_lost_errand_home_request_costs_no_trip(self):
         # A request the circuit's replacement never acted on (a temple food
         # trip took over first) counts neither for the spacing nor as a
-        # fruitless trip; the next circuit may ask again. No mana-crystal
-        # detour takes the circuit while a walk home waits.
+        # fruitless trip; the next circuit may ask again. No trip of
+        # hers takes the circuit while a walk home waits.
         from .navigation import ERRAND_HOME
 
         client, _ = self.client(level=54)
@@ -34845,7 +34031,7 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
             detours.append(client)
             return True
 
-        autoplay._start_mana_crystal_detours = detour
+        autoplay._start_next = detour
         circuit.safe_for_progression_detour = lambda client: True
         asyncio.run(autoplay.tick(client))
         self.assertEqual(detours, [])
@@ -35447,21 +34633,11 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
                                status=TaskStatus.RUNNING)):
                     asyncio.run(circuit.tick(client))
                 self.assertIsNotNone(getattr(circuit, slot))
-        # No mana-crystal detour while funding either; without it, one goes.
+        # No trip of her own while funding either.
         autoplay = AutoplayTask(built_graph(), target_level=115)
-        started = []
-
-        async def detour(client):
-            started.append(True)
-
-        autoplay._needs_mana_crystal_start = lambda client: True
-        autoplay._start_mana_crystal_detour = detour
-        self.assertTrue(asyncio.run(
-            autoplay._start_mana_crystal_detours(client)))
+        self.assertEqual(autoplay._trip_hold(client), "")
         start_cure_funding_farm(client, "short")
-        self.assertFalse(asyncio.run(
-            autoplay._start_mana_crystal_detours(client)))
-        self.assertEqual(started, [True])
+        self.assertIn("cure", autoplay._trip_hold(client))
 
     def test_the_funding_farm_may_restock_heals_sparingly(self):
         from .navigation import start_cure_funding_farm
@@ -64882,6 +64058,10 @@ from .test_ailments import (AilmentCureTests, CapabilitySourceTests,  # noqa: E4
 from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
                            ReadingStopEdgeTests, ReadingTripRecallTests, ReadingTripTests,
                            TripReturnTests)
+
+# Autoplay's chooser and its trips (test_agenda.py).
+from .test_agenda import (ExploreChoiceTests, OutingTests,  # noqa: E402,F401
+                          QuestChoiceTests, QuestStepTests, TriesTests)
 
 
 if __name__ == "__main__":
