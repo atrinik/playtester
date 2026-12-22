@@ -121,8 +121,9 @@ each with only what its step needs:
   (`propose_action`'s enum lists them). A few tools keep a short
   hand-written description so a rule survives the cut
   (`MENU_DESCRIPTIONS`): `get_state` "Call this first", `get_knowledge`
-  "Never present a hypothesis as true", `find_similar_situations` "it
-  never decides a fight", `propose_action` "args must match
+  "Never present a hypothesis as true", that and `search_knowledge` what
+  `map` and `read_on` mean, `find_similar_situations` "it never decides a
+  fight", `propose_action` "args must match
   describe_action's schema" and that act_chat and act_command take only
   the owner's own words, `set_goal` when it needs a Confirm, and
   `propose_override`'s threshold, minutes and once. About 2,560 tokens

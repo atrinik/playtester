@@ -38163,7 +38163,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=60", page)
+        self.assertIn(b"/app.js?v=61", page)
         self.assertIn(b"/style.css?v=28", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
@@ -41311,6 +41311,10 @@ class FactTests(unittest.TestCase):
         self.say(client, "You need a special key to open this door.", color="00ffff")
         fact, = self.facts(client)
         self.assertEqual(fact["observation_id"], door["id"])
+        # With its source's kind, so it belongs where the door stands.
+        from . import knowledge
+        self.assertEqual((fact["source_kind"], fact["map"]), ("door", "/test/room"))
+        self.assertEqual(knowledge.placed([fact], None), [fact])
 
     def test_an_f1_database_gains_the_new_columns(self):
         from .memory import BotMemory, _add_column
@@ -41502,7 +41506,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=60", html)
+        self.assertIn("/app.js?v=61", html)
         self.assertIn("/style.css?v=28", html)
 
     def test_the_graph_groups_by_region_and_place_and_dashes_about_links(self):
@@ -41519,6 +41523,13 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # place into the bubble that stands for it.
         self.assertIn("const keep = new Set([model.here, mind.selected].filter(id => id && shownIds.has(id)).map(standIn));", section)
         self.assertIn("const hereAt = model.here && at.has(standIn(model.here)) ? standIn(model.here) : \"\";", section)
+        # What belongs to no place sits in a group of its kind; where she
+        # read it is a line of its details, never a link.
+        self.assertIn('const seat = (map, kind) => map ? place(map) : LOOSE[kind] ? hub(...LOOSE[kind]) : "";', section)
+        self.assertIn('n.parent = seat(w.map, w.kind) || region("");', section)
+        self.assertIn('n.parent = seat(o.map, o.source_kind) || hub("reading", "Readings");', section)
+        self.assertIn("n.meta.push(`Read at ${placeLabel(n.readOn)}`);", section)
+        self.assertNotIn("place(n.readOn)", section)
         # What a text names, from the server, drawn dashed.
         self.assertIn('for (const a of k.about || []) link(ref(a.from), ref(a.to), "about");', section)
         self.assertIn("#m-graph .edges line.about { stroke: #5d6f75; stroke-dasharray: 4 3; }", css)
@@ -41578,6 +41589,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(body["regions"]), {"fenmoor", "isle_of_vell"})
             # The place the text names, by one of its maps, for its region.
             self.assertEqual(body["places"]["/vell/hollow"]["key"], "isle_of_vell|Gloomhollow")
+            # A book belongs to no place: where she read it is only told.
+            self.assertEqual((row["map"], row["read_on"]["map"]), ("", "/vell/archive_2"))
             # The page asks for all of it, up to the bound it says it shows.
             _, script, _ = self.static()
             self.assertIn(f"const LEAD_LIMIT = {web_server.WORLD_LIMIT};", script)
@@ -41597,6 +41610,53 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             body = json.loads(payload)
             self.assertEqual((status, len(body["world"]), body["about"], body["places"]),
                              (200, 1, [], {}))
+
+    async def test_a_book_may_be_about_the_place_she_read_it_in(self):
+        from . import embeddings, web_server
+        with tempfile.TemporaryDirectory() as directory:
+            self.server.dashboard.graph = mind_graph(Path(directory))
+            self.client.config.character = "Sera"
+            self.client._memory_path = Path(directory) / "memory.sqlite3"
+            self.client.state.player_name = "Sera"
+            self.client.load_character_memory("Sera")
+            memory = self.client._memory_store()
+            for kind in ("book", "sign"):
+                row_id, _ = memory.record_knowledge("Sera", {
+                    "kind": kind, "source_key": f"{kind}:1", "name": "old map",
+                    "origin": "authored", "map": "/vell/fen_1", "x": 1, "y": 2, "at": 1.0,
+                    "text_hash": "h1", "text": "All roads end in Fenmoor."}, caps={kind: 10})
+                memory.record_lead("Sera", {"kind": "place", "subject": f"{kind} road",
+                                            "map": "/vell/fen_1", "knowledge_id": row_id}, cap=10)
+            memory.record_observation("Sera", {
+                "at": 1.0, "map": "/vell/hollow", "x": 1, "y": 2, "source_kind": "examine",
+                "source_key": "examine:ring", "source_name": "ring", "attribution": "exact",
+                "authored": 0, "text_hash": "h", "text": "That is ring", "color": "",
+                "msg_type": 2})
+            status, payload = await self.request("GET", "/api/knowledge?links=1")
+            body = json.loads(payload)
+            world = {row["kind"]: row for row in body["world"]}
+            # The sign stands there; the book is about it, as its text says.
+            self.assertEqual({kind: row["map"] for kind, row in world.items()},
+                             {"book": "", "sign": "/vell/fen_1"})
+            self.assertEqual([(link["from"], link["to"]) for link in body["about"]],
+                             [(f"world:{world['book']['id']}", "region:fenmoor")])
+            self.assertEqual({lead["subject"]: lead["map"] for lead in body["leads"]},
+                             {"book road": "", "sign road": "/vell/fen_1"})
+            (ring,) = body["observations"]
+            self.assertEqual((ring["map"], ring["read_on"]["map"]), ("", "/vell/hollow"))
+            # The page can still name where she examined it.
+            self.assertEqual(body["places"]["/vell/hollow"]["name"], "Gloomhollow")
+
+            # Recall says the same, for vectors stored before as well.
+            async def search(*_args, **_kwargs):
+                return [{"kind": "lore", "ref": kind, "similarity": 0.9, "text": "t", "at": 1.0,
+                         "meta": {"source": kind, "name": "old map", "map": "/vell/fen_1"}}
+                        for kind in ("book", "sign")]
+            service = types.SimpleNamespace(active=True, model="m", last_error="", search_async=search)
+            with patch.object(embeddings, "service", return_value=service):
+                status, found = await web_server.WebControlServer._search(
+                    self.server, {"query": ["roads"]})
+            self.assertEqual([hit["meta"]["map"] for hit in found["hits"]], ["", "/vell/fen_1"])
 
     def test_every_control_keeps_its_element_and_handler(self):
         html, script, _ = self.static()
