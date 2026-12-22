@@ -38,6 +38,9 @@ OBSERVATION_REFERENCES = (("facts", "observation_id"),
 # Facts (4.2, phase F2): at most this many a character, the least recently
 # updated candidates evicted first, then confirmed ones.
 FACT_ROW_LIMIT = 20_000
+# The most rows one read for the dashboard's Mind graph gives: more than
+# her world knowledge (knowledge.CAPS) and leads can hold.
+KNOWLEDGE_READ_LIMIT = 10_000
 # Locks and trials (lock_trials.py, 4.2): one lock row an object met, the
 # least recently seen dropped over the cap; trial steps, oldest dropped.
 LOCK_ROW_LIMIT = 20_000
@@ -998,6 +1001,26 @@ class BotMemory:
             rows = db.execute(query, params).fetchall()
         return [dict(zip(columns, row)) for row in rows]
 
+    def readings(self, character: str, *, per_source: int = 3, limit: int = 1000,
+                 timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Everything she has read or examined, for the Mind graph: the
+        newest ``per_source`` texts of each source, newest first, each with
+        how many texts that source has (``texts``)."""
+        columns = ("id", "first_at", "last_at", "seen", "map", "x", "y", "source_kind",
+                   "source_key", "source_name", "attribution", "authored", "text")
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                f"""SELECT {", ".join(columns)}, texts FROM (
+                        SELECT *, COUNT(*) OVER (PARTITION BY source_key) AS texts,
+                               ROW_NUMBER() OVER (PARTITION BY source_key
+                                                  ORDER BY last_at DESC, id DESC) AS nth
+                        FROM observations
+                        WHERE server = ? AND account = ? AND character = ?)
+                    WHERE nth <= ? ORDER BY last_at DESC, id DESC LIMIT ?""",
+                (self.server, self.account, character.casefold(), max(1, int(per_source)),
+                 max(1, min(int(limit), KNOWLEDGE_READ_LIMIT)))).fetchall()
+        return [dict(zip((*columns, "texts"), row)) for row in rows]
+
     def observations_from(self, character: str, source_keys: Iterable[str], *,
                           timeout: float = 10.0) -> list[dict[str, Any]]:
         """Her stored observations of these sources (every text each sent),
@@ -1084,7 +1107,7 @@ class BotMemory:
             params.append(unread_by)
         query += (" ORDER BY last_at DESC, id DESC" if newest_first
                   else " ORDER BY first_at, id") + " LIMIT ?"
-        params.append(max(1, min(int(limit), 5000)))
+        params.append(max(1, min(int(limit), KNOWLEDGE_READ_LIMIT)))
         with self._connect(timeout) as db:
             rows = db.execute(query, params).fetchall()
         return [dict(zip(self.KNOWLEDGE_COLUMNS, row)) for row in rows]
@@ -1359,11 +1382,11 @@ class BotMemory:
               status: str = "", include_hypotheses: bool = False,
               timeout: float = 10.0) -> list[dict[str, Any]]:
         """Her most recently updated facts, newest first, each with the map,
-        source name and source kind of the observation it came from. The interpreter's
+        source name, kind and key of the observation it came from. The interpreter's
         hypotheses (facts.HYPOTHESIS_PREFIX) are left out unless
         ``include_hypotheses``: only the dashboard asks for them."""
         query = f"""SELECT {", ".join("f." + column for column in FACT_COLUMNS)},
-                           o.map, o.source_name, o.source_kind
+                           o.map, o.source_name, o.source_kind, o.source_key
                     FROM facts f LEFT JOIN observations o ON o.id = f.observation_id
                     WHERE f.server = ? AND f.account = ? AND f.character = ?"""
         params: list[Any] = [self.server, self.account, character.casefold()]
@@ -1376,8 +1399,8 @@ class BotMemory:
             query += " AND f.status = ?"
             params.append(status)
         query += " ORDER BY f.updated_at DESC, f.id DESC LIMIT ?"
-        params.append(max(1, min(int(limit), 1000)))
-        columns = (*FACT_COLUMNS, "map", "source_name", "source_kind")
+        params.append(max(1, min(int(limit), KNOWLEDGE_READ_LIMIT)))
+        columns = (*FACT_COLUMNS, "map", "source_name", "source_kind", "source_key")
         with self._connect(timeout) as db:
             rows = db.execute(query, params).fetchall()
         return [dict(zip(columns, row)) for row in rows]

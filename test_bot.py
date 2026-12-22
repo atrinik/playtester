@@ -15240,8 +15240,19 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
     def test_three_outclassed_within_four_tiles_are_a_pack_again(self):
         """Four level 16 golems within 4 tiles are a pack for her at level
-        37 (OUTCLASSED_PACK): she splits them, combat off."""
+        37 (OUTCLASSED_PACK). She wins it with her weapon, as on her farm
+        (FarmTask.attack_now); five are too many, and she splits them,
+        combat off."""
         client, task = self._exit_room(golem_level=16)
+        self._hit(client, "lava golem")
+        self._corner(task, client)
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.combat, [True])
+        self.assertEqual(len(client.targets), 1)
+        self.assertEqual(client.direct_moves, [])
+        client, task = self._exit_room(golem_level=16)
+        client.state.map.tile(10, 6).objects[3] = MapObject(
+            3, 1, 0, 0, name="lava golem", target_id=950, target_hp=100)
         self._hit(client, "lava golem")
         self._corner(task, client)
         self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
@@ -37401,8 +37412,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=62", page)
-        self.assertIn(b"/style.css?v=28", page)
+        self.assertIn(b"/app.js?v=63", page)
+        self.assertIn(b"/style.css?v=29", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -40734,7 +40745,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # the graph's own chips, grouping and expand and collapse.
         self.assertNotRegex(mind, r"<form|<select|<textarea")
         self.assertEqual(re.findall(r'<button[^>]*\sid="([^"]+)"', mind),
-                         ["m-map-open", "m-graph-expand", "m-graph-collapse"])
+                         ["m-map-open", "m-graph-expand", "m-graph-collapse", "m-graph-tidy",
+                          "m-graph-in", "m-graph-out", "m-graph-fit"])
         # One view at a time; the choice is kept per device, Mind by default.
         self.assertIn("body.view-mind .layout, body:not(.view-mind) .mind { display: none; }", css)
         section = self.mind_section(script)
@@ -40744,53 +40756,46 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=62", html)
-        self.assertIn("/style.css?v=28", html)
+        self.assertIn("/app.js?v=63", html)
+        self.assertIn("/style.css?v=29", html)
 
-    def test_the_graph_groups_by_region_and_place_and_dashes_about_links(self):
+    def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
         html, script, css = self.static()
         section = self.mind_section(script)
-        # Regions hold places (keyed by name in a region, so a place's
-        # floors are one), places what she read there; "Elsewhere" for none.
-        self.assertIn('const id = `place:${p.key}`;', section)
-        self.assertIn('if (!nodes.has(id)) { const r = region(p.region); add(id, "place", p.name, { parent: r }); link(id, r); }', section)
-        self.assertIn('if (r && r.parent && depth < 12) { n.up = region(r.parent, depth + 1); link(id, n.up); }', section)
-        # The regions above a region shown are drawn too (a town's island).
-        self.assertIn("for (let up = v.up, depth = 0; up && !kept.has(up) && depth < 12;", section)
-        # Her place and the choice survive the cap; her mark follows her
-        # place into the bubble that stands for it.
-        self.assertIn("const keep = new Set([model.here, mind.selected].filter(id => id && shownIds.has(id)).map(standIn));", section)
-        self.assertIn("const hereAt = model.here && at.has(standIn(model.here)) ? standIn(model.here) : \"\";", section)
         # What belongs to no place sits in a group of its kind; where she
         # read it is a line of its details, never a link.
         self.assertIn('const seat = (map, kind) => map ? place(map) : LOOSE[kind] ? hub(...LOOSE[kind]) : "";', section)
-        self.assertIn('n.parent = seat(w.map, w.kind) || region("");', section)
-        self.assertIn('n.parent = seat(o.map, o.source_kind) || hub("reading", "Readings");', section)
         self.assertIn("n.meta.push(`Read at ${placeLabel(n.readOn)}`);", section)
         self.assertNotIn("place(n.readOn)", section)
-        # What a text names, from the server, drawn dashed.
-        self.assertIn('for (const a of k.about || []) link(ref(a.from), ref(a.to), "about");', section)
-        self.assertIn("#m-graph .edges line.about { stroke: #5d6f75; stroke-dasharray: 4 3; }", css)
-        # Closed groups stand in for what they hold; a tap opens one in
-        # place; where she is starts open; Collapse all resets.
-        self.assertIn("for (let up = mind.parentOf(id), depth = 0; up && depth < 16; up = mind.parentOf(up), depth++) if (!mind.open.has(up)) at = up;", section)
-        self.assertIn("if (mind.open.has(id)) mind.open.delete(id); else mind.open.add(id);", section)
-        self.assertIn("for (const id of [model.here, ...ancestors(model.here)]) mind.open.add(id);", section)
-        # Only a map the server placed is where she is (no stand-in place
-        # for a map it has not answered for yet, which would reopen groups).
+        # Only a map the server placed is where she is.
         self.assertIn('if (!now) mind.herePath = ""; else if (places[now]) mind.herePath = now;', section)
-        self.assertIn('const here = mind.herePath && places[mind.herePath] ? mind.herePath : "";', section)
-        self.assertIn('$("#m-graph-collapse").onclick = () => { mind.open.clear();', section)
-        self.assertIn('g.setAttribute("aria-expanded", String(open));', section)
-        # By topic regroups the same nodes; the choice is kept per device.
+        # The old drawing, its layout and its cap are gone.
+        for gone in ("GRAPH_CAP", "createElementNS", "layoutGraph", "svgNode"):
+            self.assertNotIn(gone, script)
+        self.assertNotIn("gnode", css)
+        # A refresh adds and removes only the difference, and only a new
+        # node, or an area folded to a dot, is given a position.
+        self.assertIn("plan.nodes.filter(n => !cy.getElementById(n.id).length)", section)
+        self.assertEqual(section.count(".position({"), 1)
+        self.assertIn("if (was && !n.area) ele.position({ ...spot(n) });", section)
+        self.assertNotIn(".layout(", section)
+        self.assertIn("autoungrabify: true", section)
+        # Which answers are shown, and when the first picture is drawn
+        # (test_mind_graph.py runs both rules).
+        self.assertIn("mind.knowledge = keepAnswer(mind.knowledge, k, Date.now());", section)
+        self.assertIn("mind.waiting = !cy.nodes().length && !readyToDraw(", section)
+        self.assertIn("if (mind.waiting) return;", section)
+        # The text list is drawn whatever happens to the graph.
+        self.assertIn("try { renderGraph(); } catch (error) { console.error(error); graphNote(GRAPH_FAILED); }\n  renderLore();", section)
+        # Nothing is folded or filtered until the owner does.
+        self.assertIn("folded: new Set(list(ok.folded)), hidden: new Set(list(ok.hidden))", section)
         self.assertIn('data-group="topic"', html)
-        self.assertIn("localStorage.setItem(GROUP_KEY, mind.group)", section)
-        self.assertIn('return byTopic() ? (v.kind === "topic" ? "" : `topic:${topicOf(v)}`) : v.parent || "";', section)
-        # At most 180 drawn, and the page says what it left out.
-        self.assertIn("const GRAPH_CAP = 180;", section)
+        self.assertIn("localStorage.setItem(GROUP_KEY, mode)", section)
+        # If anything is left out, the page says so.
         self.assertIn('id="m-graph-bound"', html)
-        self.assertIn("the rest is in her memory, not on this page.", section)
-        # Cards say where as "Region · Place".
+        self.assertIn("the rest is in her memory.", section)
+        # The text list has everything too.
+        self.assertIn("all.onclick = () => { loreAll.add(kind); renderLore(); };", section)
         self.assertIn('head.append(node("span", "muted", placeLabel(v.map)));', section)
 
     async def test_the_knowledge_route_places_her_texts_and_links_what_they_name(self):
@@ -40818,6 +40823,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, 200)
             row = body["world"][0]
             self.assertEqual(len(row["text"]), web_server.WORLD_EXCERPT)
+            self.assertEqual(row["cut"], len(text) - web_server.WORLD_EXCERPT)
             self.assertEqual(body["about"], [{"from": f"world:{row['id']}",
                                               "to": "place:isle_of_vell|Gloomhollow",
                                               "kind": "place", "term": "Gloomhollow"}])
@@ -40831,14 +40837,26 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((row["map"], row["read_on"]["map"]), ("", "/vell/archive_2"))
             # The page asks for all of it, up to the bound it says it shows.
             _, script, _ = self.static()
-            self.assertIn(f"const LEAD_LIMIT = {web_server.WORLD_LIMIT};", script)
-            self.assertIn(f"world_limit={web_server.WORLD_LIMIT}&lead_limit={web_server.WORLD_LIMIT}&links=1",
-                          script)
+            self.assertIn(f"const ROW_LIMIT = {web_server.WORLD_LIMIT};", script)
+            self.assertIn(f"per_source=3&fact_limit={web_server.WORLD_LIMIT}&world_limit={web_server.WORLD_LIMIT}"
+                          f"&lead_limit={web_server.WORLD_LIMIT}&links=1", script)
+            # Which is all her world knowledge and leads can ever be.
+            from . import knowledge, leads
+            self.assertGreaterEqual(web_server.WORLD_LIMIT, sum(knowledge.CAPS.values()) + leads.DIGEST_CAP)
+            self.assertGreaterEqual(web_server.WORLD_LIMIT, leads.LEAD_CAP)
             # The same rows again: the kept answer, not a new scan.
             with patch.object(web_server.knowledge_links, "mind_links",
                               side_effect=AssertionError("scanned again")):
                 status, payload = await self.request(
                     "GET", "/api/knowledge?world_limit=500&lead_limit=500&links=1")
+            self.assertEqual(len(json.loads(payload)["about"]), 1)
+            # She walked: placed again, but no text is scanned again.
+            self.client.state.map.path = "/vell/tower"
+            with patch.object(web_server.knowledge_links, "about_links",
+                              side_effect=AssertionError("scanned again")):
+                status, payload = await self.request(
+                    "GET", "/api/knowledge?world_limit=500&lead_limit=500&links=1")
+            self.assertEqual(json.loads(payload)["places"]["/vell/tower"]["key"], "fenmoor|Tower")
             self.assertEqual(len(json.loads(payload)["about"]), 1)
             # Without a graph, or when the links fail, the rows still come.
             with patch.object(web_server.knowledge_links, "mind_links", side_effect=ValueError("x")), \
@@ -40916,9 +40934,10 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("insertAdjacentHTML", section)
         self.assertNotIn("outerHTML", section)
         self.assertIn("node(", section)
-        # The graph is SVG built element by element; its labels are text.
-        self.assertIn("document.createElementNS(SVG, tag)", section)
-        self.assertIn("label.textContent =", section)
+        # The graph's names are data the library draws on a canvas, and the
+        # bubble at the pointer is made of text nodes.
+        self.assertIn('label: "data(short)"', section)
+        self.assertIn('tip.replaceChildren(node("span", "", linkSentence(ele.id())));', section)
         # It only reads: no POST, no task or action, no Sera write.
         self.assertNotRegex(section, r"\bpost\(|\b(task|action|act|seraPost)\(|method:")
         self.assertEqual(sorted(set(re.findall(r'fetch\("(/api/[a-z-]+)', section))),
@@ -41146,13 +41165,22 @@ class MindLinksTests(unittest.TestCase):
         self.assertIn({"from": "world:1", "to": "lesson:marsh wight", "kind": "creature",
                        "term": "Marsh wight"}, links)
 
-    def test_a_text_naming_many_things_keeps_only_the_first_few(self):
+    def test_a_text_naming_many_things_links_to_them_all(self):
         world = [{"id": n, "kind": "npc", "name": f"Lord Nam{chr(97 + n)}x", "map": "/vell/hollow",
                   "text": "hello"} for n in range(12)]
         world.append({"id": 99, "kind": "book", "name": "roll", "map": "/vell/fen_1",
                       "text": " ".join(row["name"] for row in world)})
         links = self.kl.about_links(self.kl.atlas(self.graph), world, [], [], [])
-        self.assertEqual(len([x for x in links if x["from"] == "world:99"]), self.kl.MAX_ABOUT)
+        self.assertEqual(len([x for x in links if x["from"] == "world:99"]), 12)
+
+    def test_a_text_links_to_an_item_she_examined_by_its_full_name(self):
+        world = [{"id": 1, "kind": "book", "name": "notes", "map": "",
+                  "text": "A Moss Lantern and a torch lit the Archive; no lanterns, no gold coins."}]
+        links = self.kl.about_links(self.kl.atlas(self.graph), world, [], [], [], [
+            ("examine:moss lantern", "a moss lantern"), ("examine:torch", "torch"),
+            ("examine:lanterns", "lanterns"), ("examine:gold", "gold coins")])
+        self.assertEqual([(x["to"], x["kind"]) for x in links],
+                         [("reading:examine:moss lantern", "item")])
 
 
 class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
@@ -41165,11 +41193,15 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(CONTENT_SECURITY_POLICY,
                          "default-src 'self'; script-src 'self'; object-src 'none'; "
                          "frame-ancestors 'none'; base-uri 'none'")
-        for path in ("/", "/app.js", "/style.css", "/api/state?include=phase",
+        for path in ("/", "/app.js", "/style.css", "/cytoscape-3.35.1.min.js",
+                     "/api/state?include=phase",
                      "/api/knowledge", "/api/terrain", "/api/feedback", "/metrics",
                      "/missing"):
             head, _ = await self.raw_get(path)
             self.assertIn(f"Content-Security-Policy: {CONTENT_SECURITY_POLICY}\r\n", head, path)
+            # Only the library, whose name has its version, may be kept.
+            self.assertIn("Cache-Control: public, max-age=31536000, immutable\r\n"
+                          if "cytoscape" in path else "Cache-Control: no-store\r\n", head, path)
 
     def test_the_page_has_nothing_the_policy_would_refuse(self):
         import re
@@ -60798,14 +60830,14 @@ class FirestormPackTacticsTests(unittest.TestCase):
 
     def test_every_walk_of_a_fielded_cone_build_casts(self):
         """A walk home (no farm) while she fields the aoe build casts into
-        the pack and, cornered, at those beside her, by a cone helper with
-        the walk's safety; fielding melee, the walk splits as before."""
+        the pack and, cornered, at those beside her, by an attack helper with
+        the walk's safety; fielding melee, by the melee build's rules."""
         client, _, walk = self.walk((9, 8), (10, 8), errand="aoe")
         self.assertTrue(self.defend(client, walk))
         self.assertEqual(len(self.casts(client)), 1)
         self.assertIn("farm-pack-cast", self.actions(client))
-        self.assertIs(walk._cone_helper.safety, walk.safety)
-        self.assertIsNone(walk._cone_helper.walk_terrain_lent)
+        self.assertIs(walk._attack_helper.safety, walk.safety)
+        self.assertIsNone(walk._attack_helper.walk_terrain_lent)
         self.assertNotIn(True, client.combat)
         client, _, walk = self.walk(*self.CORNER, transit=True,
                                     walls=self.CORNER_WALLS, hp=296,
@@ -60816,24 +60848,24 @@ class FirestormPackTacticsTests(unittest.TestCase):
         self.assertIn("navigation-cornered-cast", self.actions(client))
         client, _, walk = self.walk((9, 8), (10, 8), errand="melee")
         self.assertTrue(self.defend(client, walk))
-        self.assertEqual(client.fired, [])
-        self.assertEqual(len(client.direct_moves), 1)
-        self.assertIsNone(walk._cone_helper)
+        self.assertEqual(len(self.casts(client)), 1)
+        self.assertEqual(client.direct_moves, [])
+        self.assertTrue(walk._attack_helper.graded_build(client))
 
     def test_a_walk_cone_waits_for_the_heal_of_the_walks_safety_now(self):
         """A recovery's careful walk replaces the walk's safety mid-walk
-        (RecoveryTask._careful): the cone helper fights with the safety the
+        (RecoveryTask._careful): the attack helper fights with the safety the
         walk has now, so a heal that one has in flight holds the cone."""
         client, _, walk = self.walk((9, 8), (10, 8), errand="aoe")
         self.assertTrue(self.defend(client, walk))
         self.assertEqual(len(self.casts(client)), 1)
-        self.wait(client, walk._cone_helper, damage=12)
+        self.wait(client, walk._attack_helper, damage=12)
         walk.safety = SafetyPolicy()
         walk.safety._heal_pending = (time.monotonic(), 0, self.HEAL,
                                      c.TYPE_SPELL, 1)
         self.defend(client, walk)
         self.assertEqual(len(self.casts(client)), 1)
-        self.assertIs(walk._cone_helper.safety, walk.safety)
+        self.assertIs(walk._attack_helper.safety, walk.safety)
 
     def test_a_walk_cone_is_settled_before_a_sword_swing(self):
         """Her cone kills one of two: the cone case ends with the cast
@@ -60844,9 +60876,10 @@ class FirestormPackTacticsTests(unittest.TestCase):
         client, _, walk = self.walk((9, 8), (10, 8), errand="aoe")
         client.state.stats["weapon_speed"] = self.SWING_TIME
         self.assertTrue(self.defend(client, walk))
-        helper = walk._cone_helper
+        helper = walk._attack_helper
         self.assertIsNotNone(helper._cone_cast_sent)
         client.state.map.tile(10, 8).objects.clear()  # it died
+        client.state.stats["sp"] = 0  # no cone for the one left
         self.wait(client, helper, damage=12)
         walk._last_defense_action = 0.0
         self.assertTrue(self.defend(client, walk))
@@ -60856,7 +60889,8 @@ class FirestormPackTacticsTests(unittest.TestCase):
         # A pack again, after the swing's timer.
         client.state.map.tile(10, 8).objects[3] = MapObject(
             3, 1, 0, 0, name="kobold", target_id=101, target_hp=100)
-        self.wait(client, helper, seconds=4.0)
+        client.state.stats["sp"] = 86
+        self.wait(client, helper, seconds=11.0)
         self.assertTrue(self.defend(client, walk))
         self.assertEqual(len(self.casts(client)), 2)
         self.assertNotIn("cast-dropped", self.actions(client))
@@ -61481,6 +61515,588 @@ class MeleePackClearTests(unittest.TestCase):
         with patch.object(policy, "_usable_heal", lambda _self, _client: spell):
             self.assertEqual(task.heal_first(client, threats), task.HEAL_FIRST_RATIO)
             self.assertEqual(task.heal_first(client, threats, lesson=False), 0.0)
+
+
+class AttackOnTheWayTests(unittest.TestCase):
+    """The one attack decision on every build and walk (owner report,
+    2026-12-22: "I even saw her not really fighting much at all when moving
+    to her farm or her current target, even if a few firestorm casts would
+    kill off her enemies quicker"; COMBAT.md, "Fighting on the way")."""
+
+    def setUp(self):
+        self.base = FirestormPackTacticsTests()
+        # A fixed whole second, so that half-second steps add up exactly
+        # (an uptime near a power of two loses a bit in now + 2.0 - now).
+        self.now = 100_000.0
+        clock = patch("time.monotonic", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def walk(self, *kobolds, farm=False, transit=True, wizardry=52, levels=None,
+             **options):
+        """A melee build on her way over /road (or, with ``transit`` False,
+        on /test): an errand, or a farm's walk."""
+        client, _, walk = self.base.walk(
+            *kobolds, transit=transit, fielded=False,
+            errand=None if farm else "melee", **options)
+        next(item for item in client.state.inventory
+             if item.name == "wizardry spells").extra["level"] = wizardry
+        client.state.stats.update(dam=65, weapon_speed=2.25, level=64)
+        if farm:
+            walk.task.combat_skill = walk.task.combat_spell = ""
+        table = {"kobold": 60, **(levels or {})}
+        walk.navigation.graph.monster_level = (
+            lambda name, visual="", map_path=None: table.get(name, 0))
+        return client, walk
+
+    def hits(self, client, who="kobold", damage=9):
+        client.state.messages.append(
+            (time.time(), 2, "", f"{who} hit you for {damage} (0) slash damage."))
+
+    def pressed(self, client, walk, who="kobold", damage=9):
+        """One tick under its hits, then another once they have lasted."""
+        self.hits(client, who, damage)
+        first = self.base.defend(client, walk)
+        self.now += walk.PRESSED_SECONDS
+        walk._last_moved_at = self.now  # she keeps walking
+        self.hits(client, who, damage)
+        return first, self.base.defend(client, walk)
+
+    def casts(self, client):
+        return len(self.base.casts(client))
+
+    def test_a_pack_that_keeps_hitting_her_is_burnt_on_every_walk(self):
+        for farm in (False, True):
+            with self.subTest(farm=farm):
+                client, walk = self.walk((9, 8), (10, 8), farm=farm)
+                first, then = self.pressed(client, walk)
+                self.assertFalse(first)  # one hit stops no walk
+                self.assertTrue(then)
+                self.assertEqual(self.casts(client), 1)
+                self.assertIn("navigation-pressed", self.base.actions(client))
+                self.assertEqual(client.direct_moves, [])
+                # Between casts she holds, combat off, for the next one.
+                self.hits(client)
+                self.assertTrue(self.base.defend(client, walk))
+                self.assertFalse(client.state.combat)
+                self.assertEqual(client.swings, [])
+                self.now += 2.0
+                self.hits(client)
+                self.assertTrue(self.base.defend(client, walk))
+                self.assertEqual((self.casts(client), client.dropped), (2, []))
+
+    def test_harmless_or_passed_creatures_stop_no_walk(self):
+        # Their hits do nothing to her.
+        client, walk = self.walk((9, 8), (10, 8))
+        self.assertEqual(self.pressed(client, walk, damage=1), (False, False))
+        self.assertEqual((client.fired, client.combat.count(True)), ([], 0))
+        # She left the one that hit her behind.
+        client, walk = self.walk((9, 8))
+        self.hits(client, damage=30)
+        self.assertFalse(self.base.defend(client, walk))
+        client.state.map.tiles.clear()
+        self.now += walk.PRESSED_SECONDS
+        walk._last_moved_at = self.now
+        self.assertFalse(self.base.defend(client, walk))
+        self.assertEqual((client.fired, client.combat.count(True)), ([], 0))
+
+    def test_one_attacker_gets_the_faster_attack(self):
+        client, walk = self.walk((9, 8))
+        self.assertEqual(self.pressed(client, walk), (False, True))
+        self.assertEqual(self.casts(client), 1)
+        self.assertIn("lone-cast", self.base.actions(client))
+        # Low Wizardry against a strong weapon, or a cast that would leave
+        # less than half her SP: her weapon.
+        for name, options in (("weak cone", {"wizardry": 1}), ("low sp", {"sp": 50})):
+            with self.subTest(name):
+                client, walk = self.walk((9, 8), **options)
+                self.assertEqual(self.pressed(client, walk), (False, True))
+                self.assertEqual(client.fired, [])
+                self.assertIs(client.combat[-1], True)
+
+    def test_an_outclassed_attacker_is_fought_only_with_the_cone(self):
+        weak = {"kobold": 20}
+        client, walk = self.walk((9, 8), levels=weak)
+        self.assertEqual(self.pressed(client, walk), (False, True))
+        self.assertEqual(self.casts(client), 1)
+        # Mid-fight, short of SP, she finishes it with her weapon.
+        client.state.stats["sp"] = 20
+        self.now += 2.0
+        self.hits(client)
+        self.assertTrue(self.base.defend(client, walk))
+        self.assertIs(client.combat[-1], True)
+        # Short of SP from the start she walks on.
+        client, walk = self.walk((9, 8), levels=weak, sp=20)
+        self.assertEqual(self.pressed(client, walk), (False, False))
+        self.assertNotIn(True, client.combat)
+
+    def test_dangerous_hurt_or_out_of_mana_she_walks_on(self):
+        for name, options in (("dangerous", {"levels": {"troll": 90}}),
+                              ("hurt", {"hp": 120, "heal": False}),
+                              ("no mana for two", {"sp": 10})):
+            with self.subTest(name):
+                client, walk = self.walk((9, 8), (10, 8), **options)
+                if name == "dangerous":
+                    client.state.map.tile(3, 8).objects[3] = MapObject(
+                        3, 1, 0, 0, name="troll", target_id=300, target_hp=100)
+                self.pressed(client, walk)
+                self.assertEqual(self.base.casts(client), [])
+                self.assertNotIn(True, client.combat)
+                self.assertNotIn("navigation-pressed", self.base.actions(client))
+
+    def test_no_cone_where_magic_is_refused(self):
+        client, walk = self.walk((9, 8), (10, 8))
+        with patch("atrinik_bot.tasks.spell_blocked_here", lambda client: True):
+            self.pressed(client, walk)
+        self.assertEqual(client.fired, [])
+        # A map authored without magic, or without harm (a town), from the
+        # first tick; on either build.
+        for flag in ("no_magic", "no_harm"):
+            for fielded in (False, True):
+                with self.subTest(flag, fielded=fielded):
+                    client, walk = self.walk((9, 8), (10, 8))
+                    if fielded:
+                        client, _, walk = self.base.walk(
+                            (9, 8), (10, 8), transit=True)
+                    setattr(walk.navigation.graph.nodes["/road"], flag, True)
+                    self.pressed(client, walk)
+                    self.assertEqual(client.fired, [])
+
+    def test_a_refused_harmful_cast_is_not_repeated_there(self):
+        client, walk = self.walk((9, 8), (10, 8))
+        self.pressed(client, walk)
+        self.assertEqual(self.casts(client), 1)
+        client.state.messages.append((
+            time.time(), 2, "",
+            "Powerful countermagic cancels all harmful magic here!"))
+        for _ in range(3):
+            self.now += 2.0
+            self.hits(client)
+            self.base.defend(client, walk)
+        self.assertEqual(self.casts(client), 1)
+
+    def test_no_cone_burns_players_or_peaceful_creatures(self):
+        for name, extra in (
+                ("player", MapObject(3, 1, 0, 0, name="Somebody", target_id=300,
+                                     name_color="ffffff", target_hp=100)),
+                ("peaceful", MapObject(3, 1, 0, 0, name="cow", target_id=300,
+                                       target_hp=100))):
+            for corner in (False, True):
+                with self.subTest(name, corner=corner):
+                    kobolds = self.base.CORNER if corner else ((9, 8), (10, 8))
+                    client, walk = self.walk(
+                        *kobolds, walls=self.base.CORNER_WALLS if corner else ())
+                    walk.navigation.graph.nodes["/road"].peaceful_identities.add("cow")
+                    x, y = (6, 10) if corner else (11, 8)
+                    client.state.map.tile(x, y).objects[3] = extra
+                    if corner:
+                        self.hits(client)
+                        QuestTests._corner(walk, client)
+                        self.base.defend(client, walk)
+                    else:
+                        self.pressed(client, walk)
+                    for aimed in client.aimed:
+                        self.assertNotEqual(aimed, 300)
+                    task = walk._attack_helper
+                    task.walk_spared = frozenset({300} if name == "peaceful" else ())
+                    for tag, (kx, ky) in enumerate(kobolds, start=100):
+                        shot = task.cone_shot(client, kx, ky, tag, {100, 101, 102, 300})
+                        if shot is not None and tag in client.aimed:
+                            self.assertEqual(shot.dangerous, 0)
+                    if not corner:
+                        self.assertEqual(client.fired, [])
+
+    def march(self, client, walk, ticks=30, *, hp=None, damage=5, who="kobold"):
+        """``ticks`` half seconds under its hits, walking on whenever the
+        defence lets her: whether it stopped her, tick by tick."""
+        offset = time.time() - self.now
+        stopped = []
+        with patch("time.time", lambda: self.now + offset):
+            for _ in range(ticks):
+                self.now += 0.5
+                walk.navigation._last_progress = self.now
+                self.hits(client, who, damage)
+                if hp is not None:
+                    client.state.stats["hp"] = hp
+                stopped.append(self.base.defend(client, walk))
+                if not stopped[-1]:
+                    walk._last_moved_at = self.now
+        return stopped
+
+    def test_one_she_cannot_get_at_stops_no_walk(self):
+        """Three squares off, with no mana for the cone: she walks on, on
+        either walk, rather than stand under its hits."""
+        for farm in (False, True):
+            with self.subTest(farm=farm):
+                client, walk = self.walk((11, 8), farm=farm, sp=20)
+                self.assertNotIn(True, self.march(client, walk))
+                self.assertNotIn(True, client.combat)
+
+    def test_a_fight_that_goes_nowhere_ends(self):
+        def say(client, text):
+            client.state.messages.append((time.time(), 2, "", text))
+
+        client, walk = self.walk((9, 8), sp=20)
+        stopped = self.march(client, walk, 60)
+        self.assertTrue(stopped[6])
+        # Her swings did nothing to it for 10 s: she walks on, and does not
+        # turn back to it at once.
+        self.assertNotIn(True, stopped[30:])
+        # One that keeps stepping off and back starts no new count.
+        client, walk = self.walk((9, 8), sp=20)
+        kobold = client.state.map.tile(9, 8).objects[3]
+        stopped = []
+        for turn in range(40):
+            here, there = ((9, 8), (10, 8))[::1 if turn % 2 == 0 else -1]
+            client.state.map.tile(*there).objects.pop(3, None)
+            client.state.map.tile(*here).objects[3] = kobold
+            stopped += self.march(client, walk, 2)
+        self.assertLess(sum(stopped), 45)
+        self.assertNotIn(True, stopped[60:])
+        # Hurting it she stays at it, but not for ever without a kill.
+        for kills in (True, False):
+            with self.subTest(kills=kills):
+                client, walk = self.walk((9, 8), sp=20)
+                stopped = []
+                offset = time.time() - self.now
+                for turn in range(20):
+                    stopped += self.march(client, walk, 8)
+                    with patch("time.time", lambda: self.now + offset):
+                        say(client, "You hit kobold for 9 (0) with slash.")
+                        if kills:
+                            say(client, "You killed kobold with slash.")
+                self.assertTrue(all(stopped[6:120]))
+                self.assertEqual(all(stopped[120:]), kills)
+
+    def test_healing_after_a_fight_she_left_is_not_being_cornered(self):
+        """Hit hard and healed between the hits, she gives up on one she
+        cannot hurt, heals and walks on; she does not go back at it while
+        the pause runs."""
+        for damage, healed, seen in ((12, 60, 0.6), (16, 75, 0.01)):
+            with self.subTest(damage=damage):
+                client, walk = self.walk((9, 8), sp=20)
+                offset = time.time() - self.now
+                maxhp = hp = client.state.stats["maxhp"]
+                paused, commits = [], 0
+                for _ in range(90):
+                    hp -= damage
+                    fired, noted = len(client.fired), len(client.recorded)
+                    stopped = self.march(client, walk, 1, hp=hp, damage=damage)
+                    if [tag for _, tag in client.fired[fired:]] == [43]:
+                        hp = min(maxhp, hp + healed)
+                        client.state.messages.append((
+                            self.now + offset, 2, "",
+                            f"You are healed for {healed} hit points."))
+                        client.state.stat_observed_at = {
+                            "action_time": self.now + seen}
+                    client.state.stats.update(hp=hp, sp=20)
+                    if self.now < walk._pressed_pause_until:
+                        paused += stopped
+                        commits += sum(
+                            action == "navigation-target-commit"
+                            for action, _ in client.recorded[noted:])
+                self.assertEqual(len(paused), 60)
+                self.assertLess(sum(paused), 30)
+                self.assertEqual(commits, 0)
+
+    def test_boxed_in_with_losing_heals_she_fights_on(self):
+        """Walled in with one she is hurting, her heals start to lose: the
+        fight on her way ends, and the cornered rule takes it up within
+        seconds, however often she heals."""
+        client, walk = self.walk(self.base.CORNER[0], sp=20,
+                                 walls=self.base.CORNER_WALLS)
+        offset = time.time() - self.now
+        maxhp = hp = client.state.stats["maxhp"]
+        quiet = longest = 0
+        with patch("time.time", lambda: self.now + offset):
+            for tick in range(100):
+                self.now += 0.5
+                walk.navigation._last_progress = self.now
+                self.hits(client, damage=12)
+                hp = max(1, hp - 12)
+                client.state.stats["hp"] = hp
+                if tick % 4 == 0:
+                    client.state.messages.append((
+                        time.time(), 2, "", "You hit kobold for 9 (0) with slash."))
+                fired, orders = len(client.fired), len(client.combat)
+                with patch("atrinik_bot.navigation.healing_outpaced",
+                           lambda *_: tick >= 16):
+                    self.base.defend(client, walk)
+                if 43 in [tag for _, tag in client.fired[fired:]]:
+                    hp = min(maxhp, hp + 60)
+                    client.state.stat_observed_at = {
+                        "action_time": self.now + 0.01}
+                    client.state.messages.append((
+                        time.time(), 2, "", "You are healed for 60 hit points."))
+                quiet = 0 if True in client.combat[orders:] else quiet + 1
+                if tick >= 16:
+                    longest = max(longest, quiet)
+        self.assertLess(longest, 24)  # 12 s
+
+    def test_she_walks_on_when_the_fight_is_no_longer_worth_it(self):
+        def futile(client, walk):
+            walk._attack_helper._cone_futile_ids.update(
+                {tag: self.now + 600 for tag in (100, 101)})
+
+        def hurt(client, walk):
+            client.state.stats["hp"] = 150
+
+        def drained(client, walk):
+            client.state.stats["sp"] = 5
+        for name, change in (("futile", futile), ("hurt", hurt), ("drained", drained)):
+            with self.subTest(name):
+                client, walk = self.walk((9, 8), (10, 8), heal=False)
+                client.state.stats.update(sp=400, maxsp=400)
+                # Longer than TRANSIT_CORNERED_SECONDS, her cones landing.
+                with patch.object(FarmTask, "_settle_cone_effect"):
+                    self.assertTrue(self.march(client, walk, 14)[-1])
+                casts = self.casts(client)
+                self.assertTrue(casts)
+                change(client, walk)
+                stopped = self.march(
+                    client, walk, 30, hp=client.state.stats["hp"])
+                self.assertEqual(self.casts(client), casts)
+                if name == "hurt":
+                    # With no heal, the critical escape runs, as before.
+                    self.assertIn("navigation-critical-escape",
+                                  self.base.actions(client))
+                    continue
+                self.assertNotIn(True, stopped[2:])
+                self.assertEqual(client.direct_moves, [])
+
+    def test_a_neutral_farms_walk_fights_or_walks_on(self):
+        client, walk = self.walk((9, 8), (10, 8), farm=True)
+        walk.task.neutral_targets = True
+        stopped = self.march(client, walk, 10)
+        self.assertTrue(stopped[-1])
+        self.assertTrue(self.casts(client))
+        self.assertEqual(client.direct_moves, [])
+
+    def test_a_caster_without_a_shot_at_two_walks_on(self):
+        # One on either side: no cone covers both.
+        client, _, walk = self.base.walk((6, 8), (10, 8), transit=True, errand="aoe")
+        client.state.stats.update(dam=65, weapon_speed=2.25, level=64)
+        walk.navigation.graph.monster_level = lambda *_, **__: 60
+        self.assertNotIn(True, self.march(client, walk))
+        self.assertEqual((client.fired, client.direct_moves), ([], []))
+
+    def test_a_careful_walk_keeps_its_early_lines(self):
+        from .navigation import RecoveryTask
+        for careful in (False, True):
+            with self.subTest(careful=careful):
+                client, walk = self.walk((9, 8))
+                if careful:
+                    RecoveryTask._careful(
+                        RecoveryTask, walk)
+                    self.assertTrue(walk.careful)
+                maxhp = client.state.stats["maxhp"]
+                self.march(client, walk, 12, hp=int(maxhp * 0.62))
+                self.assertEqual(bool(self.base.casts(client)), not careful)
+
+    def test_losing_heals_end_the_fight(self):
+        client, walk = self.walk((9, 8), (10, 8))
+        with patch("atrinik_bot.navigation.healing_outpaced", lambda *_: True):
+            self.pressed(client, walk)
+        self.assertNotIn("navigation-pressed", self.base.actions(client))
+        self.assertEqual(self.base.casts(client), [])
+
+    def test_a_peaceful_creature_set_aside_is_not_burnt(self):
+        client, walk = self.walk(*self.base.CORNER, walls=self.base.CORNER_WALLS)
+        walk.navigation.graph.nodes["/road"].peaceful_identities.add("cow")
+        client.state.map.tile(6, 10).objects[3] = MapObject(
+            3, 1, 0, 0, name="cow", target_id=300, target_hp=100)
+        shots = []
+        send = FarmTask.send_cone_cast
+
+        async def spy(task, client, spell, shot):
+            shots.append(shot)
+            return await send(task, client, spell, shot)
+        self.hits(client)
+        QuestTests._corner(walk, client)
+        with patch.object(FarmTask, "send_cone_cast", spy), \
+                patch("atrinik_bot.navigation.target_set_aside",
+                      lambda state, target_id: target_id == 300):
+            self.base.defend(client, walk)
+        for shot in shots:
+            self.assertNotIn(300, shot.covered)
+            self.assertEqual(shot.dangerous, 0)
+
+    def test_a_player_hitting_her_is_run_from_not_fought(self):
+        client, walk = self.walk(hp=60, heal=False)
+        client.state.map.tile(9, 8).objects[3] = MapObject(
+            3, 1, 0, 0, name="Somebody", target_id=300, name_color="ffffff",
+            target_hp=100)
+        self.hits(client, "Somebody")
+        with patch("atrinik_bot.navigation.out_of_heals_and_recall",
+                   lambda *_: True):
+            self.assertTrue(self.base.defend(client, walk))
+        self.assertIn("navigation-critical-escape", self.base.actions(client))
+        self.assertEqual(client.aimed, [])
+        self.assertNotIn(True, client.combat)
+
+    def test_she_walks_on_with_half_her_mana(self):
+        client, walk = self.walk(sp=50)
+        walk._defending = True
+        self.base.defend(client, walk)
+        self.assertFalse(walk._defending)
+        client, walk = self.walk(sp=40)
+        walk._defending = True
+        self.assertTrue(self.base.defend(client, walk))
+        self.assertTrue(walk._defending)
+
+    def test_the_farm_asks_the_same_question(self):
+        """On her farm a melee build casts at one enemy too, not at an
+        immune one, nor while the farm trains her weapon's skill."""
+        def farm(immune=(), **attributes):
+            client, task = self.base.farm((9, 8), fielded=False)
+            task.combat_skill = task.combat_spell = ""
+            for key, value in attributes.items():
+                setattr(task, key, value)
+            client.state.stats.update(dam=65, weapon_speed=2.25)
+            next(item for item in client.state.inventory
+                 if item.name == "wizardry spells").extra["level"] = 52
+            client.state.inventory.append(Item(
+                45, item_type=c.TYPE_SKILL, name="slash weapons", extra={"level": 50}))
+            with patch("atrinik_bot.tasks.authored_cone_immunities",
+                       return_value={name: frozenset({"fire"}) for name in immune}):
+                self.base.tick(client, task)
+            return client
+
+        self.assertEqual(self.casts(farm()), 1)
+        for client in (farm(immune=("kobold",)),
+                       farm(combat_skill="slash weapons", combat_skill_until_level=60)):
+            self.assertEqual(client.fired, [])
+            self.assertIs(client.combat[-1], True)
+
+    def row(self, *, sp=86, back=(), tough=3):
+        """She clears a row of five (COMBAT.md, "Pulling a row in turn") on
+        a melee build, without regeneration. A resident that senses her is
+        beside her the next half second; ``tough`` casts or swings kill it.
+        ``back``: {the one she first hurts: the one that comes back then}."""
+        from .test_farm_visits import HOME, RowInTurnTests
+
+        graph, plan = RowInTurnTests().plan()
+        client, _ = self.base.farm(sp=sp, fielded=False)
+        task = FarmTask(zone=HOME, target="skeleton", patrol=plan.patrol,
+                        **plan.farm_kwargs())
+        task.map_node, task.map_bounds = graph.nodes[HOME], (24, 3)
+        view = client.state.map
+        view.path, view.world_x, view.world_y = HOME, 20, 1
+        client.state.stats.update(dam=65, weapon_speed=2.25)
+        next(item for item in client.state.inventory
+             if item.name == "wizardry spells").extra["level"] = 52
+        up = {x: tough for x in RowInTurnTests.ROW}
+        awake, pulled, order, log, back = {}, set(), [], [], dict(back)
+
+        async def move(direction, run=False):
+            dx, dy = c.DIRECTION_DELTAS[direction]
+            view.world_x, view.world_y = view.world_x + dx, view.world_y + dy
+
+        client.move = client.move_direct = move
+
+        def square(x):
+            return (awake.get(x, x) - view.world_x + 8, 1 - view.world_y + 8)
+
+        start = time.time() - self.now
+        clock = patch("time.time", lambda: start + self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+        def says(text):
+            client.state.messages.append((time.time(), 2, "", text))
+
+        for _ in range(600):
+            view.tiles.clear()
+            for x in up:
+                if x not in awake and (x in pulled or abs(x - view.world_x) <= 3):
+                    taken = [side for side in (-1, 1)
+                             if view.world_x + side not in awake.values()]
+                    awake[x] = view.world_x + taken[0]
+                tile = square(x)
+                if 0 <= tile[0] < view.width:
+                    view.tile(*tile).objects[3] = MapObject(
+                        3, 1, 0, 0, name="skeleton", target_id=100 + x,
+                        target_hp=100 * up[x] // tough)
+            fired, swings = len(client.fired), len(client.swings)
+            for _ in awake:
+                says("skeleton hit you for 9 (0) slash damage.")
+            self.base.tick(client, task)
+            struck = set()
+            if len(client.fired) > fired and client.fired[-1][1] != self.base.FIRESTORM:
+                pulled.add(client.aimed[-1] - 100)  # her ranged pull
+            elif len(client.fired) > fired:
+                target = client.aimed[-1]
+                shot = task.cone_shot(
+                    client, *next((x, y) for x, y, obj in view.targets(friendly=False)
+                                  if obj.target_id == target), target,
+                    {100 + x for x in awake})
+                self.assertEqual(shot.bystanders, 0)
+                struck = {target_id - 100 for target_id in shot.covered}
+                client.state.stats["sp"] -= 13
+                log.append((len(awake), client.state.stats["sp"]))
+            elif len(client.swings) > swings:
+                struck = {client.swings[-1] - 100}
+                log.append((len(awake), "swing"))
+            for x in struck:
+                up[x] -= 1
+                if x in back:
+                    up[back.pop(x)] = tough
+                says("You hit skeleton for 90 (0) with fire.")
+                if not up[x]:
+                    says("You killed skeleton with firestorm.")
+                    del up[x]
+                    awake.pop(x, None)
+                    pulled.discard(x)
+                    order.append(x)
+                    task.restart_sweep()
+            self.now += 0.5
+            self.base.wait(client, task, 0.5)
+            if not up:
+                break
+        return client, order, log
+
+    def test_a_row_pulled_in_turn_wakes_no_neighbour_and_keeps_her_heals(self):
+        """One comes after another: her cone burns only those she fights,
+        and what she casts at one leaves half her SP for the next ones."""
+        client, order, log = self.row()
+        self.assertEqual(order, [17, 12, 8, 4, 0])
+        self.assertEqual({fighting for fighting, _ in log}, {1})
+        self.assertEqual([sp for _, sp in log if sp != "swing"], [73, 60, 47])
+        # One comes back during the next one's fight: the cone takes both,
+        # and three heals' SP stay hers.
+        client, order, log = self.row(back={8: 12})
+        self.assertEqual((sorted(order), order[:2], order[-2:]),
+                         ([0, 4, 8, 12, 12, 17], [17, 12], [4, 0]))
+        pair = [sp for fighting, sp in log if fighting == 2]
+        self.assertEqual(pair[:2], [34, 21])
+        # A third cast at the two would leave 5 SP, less than three heals.
+        client, order, log = self.row(sp=70, back={8: 12}, tough=4)
+        self.assertEqual([sp for fighting, sp in log if fighting == 2][:3],
+                         [31, 18, "swing"])
+        self.assertEqual(client.state.stats["sp"], 18)
+        # One asleep in the cone behind the one she fights: her weapon.
+        client, task = self.base.farm((9, 8), (12, 8), fielded=False)
+        task.combat_skill = task.combat_spell = ""
+        task.aggressive_detection_ranges = {"kobold": 3}
+        self.base.tick(client, task)
+        self.assertEqual(client.fired, [])
+        self.assertIs(client.combat[-1], True)
+
+    def test_no_pull_with_a_cone_on_a_weapons_build(self):
+        """It reaches four tiles: cast at one seven away it wakes nobody."""
+        client, task = self.base.farm((1, 8), fielded=False)
+        task.combat_skill = task.combat_spell = ""
+        self.assertIsNone(task.pull_spell_item(client))
+        self.base.tick(client, task)
+        self.assertEqual(client.fired, [])
+
+    def test_cornered_on_the_farm_she_casts_on_every_build(self):
+        client, task = self.base.farm((9, 8), fielded=False)
+        task.combat_skill = task.combat_spell = ""
+        entry = (9, 8, client.state.map.tile(9, 8).objects[3])
+        self.assertTrue(asyncio.run(task.cone_stand(
+            client, [entry], "cornered-breakout", 0.4)))
+        self.assertEqual(self.casts(client), 1)
 
 
 class StormWorld:
@@ -62601,16 +63217,20 @@ class StormPullPlannerTests(unittest.TestCase):
                                   ("fireflies", 24)})
 
         # Live she farmed one pudding for two hours: seven of the fifteen
-        # spawns (the orc and slime clusters) had no pull square.
+        # spawns (the orc and slime clusters) had no clear pull square. Five
+        # of them she now pulls in turn (test_farm_visits.RowInTurnTests).
         melee = farm("")
-        self.assertEqual(len(melee.pull_squares), 8)
+        self.assertEqual(len(melee.pull_squares), 13)
+        self.assertEqual(len(melee.turn_squares), 5)
         self.assertEqual(melee.storm_groups, {})
+        clear = {goal: square for goal, square in melee.pull_squares.items()
+                 if square not in melee.turn_squares}
         storm = farm("firestorm")
         self.assertEqual(set(storm.pull_squares),
                          {(spawn.x, spawn.y) for spawn in spawns})
         self.assertEqual(
             {goal: square for goal, square in storm.pull_squares.items()
-             if goal in melee.pull_squares}, melee.pull_squares)
+             if goal in clear}, clear)
         for goal, members in storm.storm_groups.items():
             self.assertIn(goal, storm.patrol)
             self.assertTrue(2 <= len(members) <= 3, members)
@@ -63706,12 +64326,12 @@ class InternalsTests(unittest.TestCase):
         from .navigation import RecoveryTask, _ArriveTask
         recovery = RecoveryTask(self.graph)
         home = recovery._home_walk = NavigateThenTask(self.graph, "/home", _ArriveTask())
-        home._cone_helper = FarmTask()
+        home._attack_helper = FarmTask()
         self.engine.task = recovery
         tree = internals.task_tree(self.engine)
         self.assertEqual(tree, [recovery, home, home.navigation, home.task])
         for hidden in (recovery.guard, recovery._defense, recovery._defense.navigation,
-                       recovery.services, home._cone_helper):
+                       recovery.services, home._attack_helper):
             self.assertNotIn(hidden, tree)
         plan = internals.plan(self.client, self.engine)
         self.assertEqual(plan["navigation"]["destination"], "/home")
@@ -63893,8 +64513,8 @@ class InternalsTests(unittest.TestCase):
         trip._voyage = (MapEdge("/a", "/isle", 1, 1), object(), talk)
         trip._started, trip._standing = other, idle
         other.status = TaskStatus.RUNNING
-        trip._cone_helper = FarmTask()
-        trip._cone_helper.status = TaskStatus.RUNNING
+        trip._attack_helper = FarmTask()
+        trip._attack_helper.status = TaskStatus.RUNNING
         self.engine.task = trip
         self.assertEqual(internals.task_tree(self.engine), [trip, talk, other])
         # A town trip keeps the paused farm only for its recall bookkeeping:
@@ -64105,6 +64725,9 @@ from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
                           RepulseTests)
 
 
+# The Mind page's knowledge graph (test_mind_graph.py).
+from .test_mind_graph import (MindGraphTests, MindLibraryTests,  # noqa: E402,F401
+                              ReadingsTests)
 # Her knowledge of the world and the slow gear examine (test_knowledge.py).
 from .test_knowledge import (CuriosityTests, KnowledgeCaptureTests,  # noqa: E402,F401
                              LeadReaderTests,
@@ -64123,6 +64746,12 @@ from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
 from .test_agenda import (ExploreChoiceTests, OutingTests,  # noqa: E402,F401
                           QuestChoiceTests, QuestStepTests, TriesTests,
                           WayHomeTests)
+
+# A farm row pulled in turn, visits next door while a farm map respawns, and
+# the waiting state (test_farm_visits.py).
+from .test_farm_visits import (FarmedSpotTests, FarmVisitTests,  # noqa: E402,F401
+                               RespawnMathTests, RowInTurnTests,
+                               WaitingStateTests)
 
 
 if __name__ == "__main__":

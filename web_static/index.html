@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#121618">
   <title>Atrinik Observer</title>
-  <link rel="stylesheet" href="/style.css?v=28">
+  <!-- Its id tells the graph library that its one style rule is here already: it adds no style element, which the policy would block. -->
+  <link rel="stylesheet" id="__________cytoscape_stylesheet" href="/style.css?v=29">
 </head>
 <body class="view-mind">
   <header class="topbar">
@@ -46,12 +47,16 @@
         <div class="row between"><h2 id="m-graph-title">Knowledge graph</h2><span id="m-graph-count" class="muted small"></span></div>
         <div class="m-graph-tools">
           <div class="chips" role="group" aria-label="Group the graph"><button type="button" class="chip" data-group="place" aria-pressed="true">By place</button><button type="button" class="chip" data-group="topic" aria-pressed="false">By topic</button></div>
-          <div class="chips"><button type="button" id="m-graph-expand" class="chip">Expand all</button><button type="button" id="m-graph-collapse" class="chip">Collapse all</button></div>
+          <div class="chips"><button type="button" id="m-graph-expand" class="chip">Open all</button><button type="button" id="m-graph-collapse" class="chip">Fold all</button><button type="button" id="m-graph-tidy" class="chip" title="Lay everything out afresh. Nothing else moves the nodes.">Tidy up</button></div>
+          <label class="m-graph-search"><input id="m-graph-find" type="search" placeholder="Find in the graph" aria-label="Find in the graph: Enter goes to the next match"><small id="m-graph-found" class="muted" aria-live="polite"></small></label>
         </div>
         <div id="m-graph-kinds" class="chips" role="group" aria-label="Kinds shown in the graph"></div>
-        <div id="m-graph-wrap" class="m-graph-wrap"><svg id="m-graph" role="group" aria-label="Knowledge graph: regions holding places, places holding what belongs there, and what each text is about. Arrow keys move between nodes, Enter opens a group or shows a node."></svg></div>
+        <div class="m-graph-box">
+          <div id="m-graph-wrap" class="m-graph-wrap" tabindex="0" role="application" aria-label="Knowledge graph. Arrow keys step between nodes, Page Up and Page Down go out to a group and back in, Enter folds or opens a group, plus and minus zoom, 0 shows everything, Escape lets go. The Knowledge and lore card lists the same as text." aria-describedby="m-graph-detail"><div id="m-graph" aria-hidden="true"></div><p id="m-graph-note" class="m-graph-note muted" hidden></p><div id="m-graph-tip" class="m-graph-tip" hidden></div></div>
+          <div class="m-graph-zoom" role="group" aria-label="Zoom"><button type="button" id="m-graph-in" aria-label="Zoom in" title="Zoom in">+</button><button type="button" id="m-graph-out" aria-label="Zoom out" title="Zoom out">−</button><button type="button" id="m-graph-fit" aria-label="Show everything" title="Show everything">⤢</button></div>
+        </div>
         <p id="m-graph-bound" class="muted small" hidden></p>
-        <div id="m-graph-detail" class="m-detail"><span class="muted small">Tap a bubble to open it, and a node to see what she knows about it and what it links to. Solid lines: belongs there; dashed: about.</span></div>
+        <div id="m-graph-detail" class="m-detail" tabindex="-1" aria-live="polite"></div>
       </section>
     </div>
     <div class="mind-cols">
@@ -364,6 +369,7 @@
     </nav>
   </main>
   <div id="toast" role="status"></div>
-  <script src="/app.js?v=62"></script>
+  <script src="/cytoscape-3.35.1.min.js"></script>
+  <script src="/app.js?v=63"></script>
 </body>
 </html>

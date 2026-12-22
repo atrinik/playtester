@@ -41,6 +41,7 @@ except ModuleNotFoundError:
 from . import ailments
 from . import constants as c
 from . import dialogue_edges
+from . import farm_visits
 from . import lock_trials
 from . import requirements as req
 from . import route_blocks
@@ -82,7 +83,9 @@ from .tasks import (ApartmentUpgradeTask, BankBalanceTask, BankTask, BindSavebed
                     CorpseLootHost, corpse_looter, loot_contact_harmless,
                     corpse_tile_standable, movement_ack_timeout, SERVER_TICK_SECONDS,
                     healing_outpaced, outruns, recent_hostile_attackers,
-                    recent_hostile_contact, passer_contact, PasserPest,
+                    other_player, own_hits_since, recent_damage_taken,
+                    recent_hostile_contact,
+                    passer_contact, PasserPest,
                     retreat_mobility, unresolved_hostile_contact,
                     combat_allowed, heal_waiting, out_of_heals_and_recall,
                     UnpreparedHold, empty_recall_wand,
@@ -194,6 +197,9 @@ class NamedSpawn:
     # (``item_condition``, server spawn_point.c): ``level`` is only the
     # archetype's, no guide to what spawns.
     rerolled: bool = False
+    # The mean seconds its spawn point takes to bring one back
+    # (spawn_point_seconds), 0 when not authored.
+    respawn_seconds: float = 0.0
 
     def available_at(self, minute: float) -> bool:
         if self.start_minute is None or self.end_minute is None:
@@ -215,6 +221,25 @@ class NamedSpawn:
         """Tiles a pull square keeps from this resident."""
         radius = max(1, self.aggro_radius)
         return max(radius, RANGED_RESIDENT_RADIUS) if self.ranged else radius
+
+
+# One server tick (server config.h MAX_TIME, 125000 microseconds).
+SERVER_TICK_SECONDS = 0.125
+
+
+def spawn_point_seconds(speed, grace) -> float:
+    """The mean seconds a spawn point with no creature out takes to spawn
+    one: it runs once every 1/speed server ticks, and each run goes on with
+    a chance of 1 in ``grace`` (server spawn_point.c process_func). 0 when
+    its speed is not a usable number."""
+    try:
+        rate = abs(float(speed or 0))
+        chances = max(1, int(grace or 1))
+    except (TypeError, ValueError):
+        return 0.0
+    if rate <= 0 or not math.isfinite(rate):
+        return 0.0
+    return SERVER_TICK_SECONDS / rate * chances
 
 
 @dataclass(slots=True, frozen=True)
@@ -348,10 +373,13 @@ class MapNode:
     # The map header's ``pvp 1``: players may attack each other here.
     pvp: bool = False
     # The map header's ``unique 1`` (per-player maps that keep what is
-    # dropped) and ``no_harm 1`` (towns), and whether a shop floor or shop
-    # mat lies on it: no map to drop junk food on (food_drop_map).
+    # dropped) and ``no_harm 1`` (towns; no harmful spell works there), and
+    # whether a shop floor or shop mat lies on it: no map to drop junk food
+    # on (food_drop_map).
     unique: bool = False
     no_harm: bool = False
+    # The map header's ``no_magic 1``: no spell works there at all.
+    no_magic: bool = False
     shop: bool = False
 
     def lock_allowed(self, point: tuple[int, int], access=False) -> bool:
@@ -874,6 +902,7 @@ class WorldGraph:
             self.nodes[key].pvp = str(one(attrs, "pvp", "0") or "0").strip() not in ("", "0")
             self.nodes[key].unique = str(one(attrs, "unique", "0") or "0").strip() not in ("", "0")
             self.nodes[key].no_harm = str(one(attrs, "no_harm", "0") or "0").strip() not in ("", "0")
+            self.nodes[key].no_magic = str(one(attrs, "no_magic", "0") or "0").strip() not in ("", "0")
             parsed_maps[key] = (path, parsed)
 
         auto_exits: dict[str, list[tuple[int, int, int, str, bool]]] = defaultdict(list)
@@ -1188,12 +1217,18 @@ class WorldGraph:
                             one(attrs, "speed", base.get("speed")) or 0))
                     except (TypeError, ValueError):
                         spawn_speed = 0.0
+                    point_base = archetypes.get(
+                        parent["arch"], {}).get("attrs", {})
                     spawn = NamedSpawn(
                         source, x, y, str(explicit_name or name),
                         tuple(dict.fromkeys(candidates)),
                         start_minute, end_minute, spawn_level,
                         authored_peaceful, max(aggro_radii, default=0),
-                        spawn_hp, spawn_speed, rerolled)
+                        spawn_hp, spawn_speed, rerolled,
+                        spawn_point_seconds(
+                            one(parent["attrs"], "speed", point_base.get("speed")),
+                            one(parent["attrs"], "last_grace",
+                                point_base.get("last_grace"))))
                     if spawn not in self.named_spawns[source]:
                         self.named_spawns[source].append(spawn)
                 destination = one(attrs, "slaying", base.get("slaying"))
@@ -1239,10 +1274,10 @@ class WorldGraph:
                                          child_base.get("slaying")) or ""
                             apartment_returns[region].append(
                                 (source, x, y, name or obj["arch"], automatic))
+                hidden = obj_type == "66" and any(
+                    str(one(attrs, flag, base.get(flag)) or "0") == "1"
+                    for flag in ("sys_object", "invisible"))
                 if obj_type == "66" and destination:
-                    hidden = any(
-                        str(one(attrs, flag, base.get(flag)) or "0") == "1"
-                        for flag in ("sys_object", "invisible"))
                     node.edges.append(MapEdge(
                         source, _resolve(source, destination), x, y,
                         int(one(attrs, "hp", base.get("hp")) or 0),
@@ -1308,7 +1343,7 @@ class WorldGraph:
                         node.edges.append(MapEdge(
                             source, source, x, y, int(one(attrs, "hp") or 0),
                             int(one(attrs, "sp") or 0), "exit",
-                            name or obj["arch"], automatic,
+                            name or obj["arch"], automatic, hidden,
                         ))
                     elif tiled not in (9, 10):
                         # exit_find() pairs destination-less exits of the same
@@ -6282,6 +6317,20 @@ class NavigateThenTask(BotTask):
     # Off the destination map, fight back only once something has been
     # hitting her and the route has made no progress for this long.
     TRANSIT_CORNERED_SECONDS = 4.0
+    # Or for attackers that press her (_pressing): in this reach, hitting
+    # her this long, at this share of her health lost in 5 s; and she walks
+    # on after a fight with this share of her SP (a caster build waits for
+    # 80%).
+    PRESSED_REACH = 4
+    PRESSED_SECONDS = 2.0
+    PRESSED_DAMAGE = 0.02
+    # Once she has stood in such fights this long without doing damage, or
+    # that long without a kill, she walks on, and stops for none during the
+    # pause; after as long without one the count starts afresh.
+    PRESSED_STALL_SECONDS = 10.0
+    PRESSED_KILL_SECONDS = 60.0
+    PRESSED_PAUSE_SECONDS = 30.0
+    RESUME_SP_SHARE = 0.5
     # A held-fire halo that alone leaves no route yields after this long.
     HALO_YIELD_SECONDS = 5.0
     # A pack avoidance replans once for a halo; its ticks this close
@@ -6467,12 +6516,26 @@ class NavigateThenTask(BotTask):
         # is recorded once.
         self._cone_split_noted: tuple[tuple[int, ...], str] = ((), "")
         # A walk's cone fight: whether its hold has begun (one clear when
-        # it does), the cone helper of a fielded cone build when the walk
-        # is not a farm's (_walk_cone_task: its build and spell, and the
-        # helper), and the terrain lent to them (_walk_terrain).
+        # it does), the attack helper when the walk is not a farm's
+        # (_attack_task: its cone and the helper), and the terrain lent to
+        # them (_walk_terrain).
         self._cone_holding = False
-        self._cone_helper_for: tuple[str, str] = ("", "")
-        self._cone_helper: FarmTask | None = None
+        self._attack_helper_for = ""
+        self._attack_helper: FarmTask | None = None
+        # The attackers pressing her on her way (_pressing): since when
+        # each kept hitting her, those she stopped to fight, when she last
+        # stood in such a fight (monotonic, wall clock), how long she has
+        # without damage and without a kill, and until when she stops for
+        # none (PRESSED_PAUSE_SECONDS).
+        self._pressed_since: dict[int, float] = {}
+        self._pressing_ids: set[int] = set()
+        self._pressed_at = (float("-inf"), 0.0)
+        self._pressed_idle = 0.0
+        self._pressed_unkilled = 0.0
+        self._pressed_pause_until = 0.0
+        # A walk home over known hazards (RecoveryTask._careful): it heals
+        # and flees by its own early lines, never the graded one.
+        self.careful = False
         self._terrain_cache: tuple[Any, dict, frozenset] | None = None
         # The pack-avoidance replan's last tick: the map, every halo square
         # a replan has been made around since it began, and when. A halo
@@ -7132,56 +7195,170 @@ class NavigateThenTask(BotTask):
                             node.walkable(*point, allow_locked=allow_locked)):
                         self.navigation._threat_blocked.add(point)
 
-    def _walk_cone_task(self, client: AtrinikClient):
-        """Whose cone the walk's pack and cornered fights cast
-        (_defend_while_navigating), or None. A farm's walk: the farm, when
-        it fields a cone caster build that can cast it now
-        (FarmTask.cone_caster_spell); a farm that does not keeps its walk
-        as it was. Any other walk (home, a vendor, storage, a quest step):
-        while she fields a cone caster build (the client's
-        ``active_build``, builds.build_spell), a cone helper: a FarmTask
-        with no farm map, fielding that spell, used only for its cone,
-        cast and hold rules, with the walk's safety."""
-        task = self.task
-        if not isinstance(task, FarmTask):
-            task = self._fielded_cone_helper(client)
-        if task is not None and task.cone_caster_spell(client) is not None:
-            return task
-        return None
-
-    def _fielded_cone_helper(self, client: AtrinikClient):
-        """The cone helper for the build she fields (_walk_cone_task), made
-        once per build and spell, or None for a build without a cone."""
+    def _attack_task(self, client: AtrinikClient) -> FarmTask:
+        """Whose attack rules the walk fights by (FarmTask.attack_now): a
+        farm walk's farm; for any other walk (home, a vendor, a quest
+        step, exploring) a helper, a FarmTask with no farm map used only
+        for those rules, with the walk's safety and the build she fields
+        (the client's ``active_build``: a cone caster's casts by the cone
+        caster's rules, builds.build_spell), made once per build."""
+        if isinstance(self.task, FarmTask):
+            return self.task
         build = str(getattr(client, "active_build", "") or "")
         spell = ""
         if build in builds.BUILDS:
             levels = getattr(self.navigation.graph, "spell_levels", None)
             spell = builds.build_spell(
                 build, client.state, levels() if callable(levels) else {})
-        if (build, spell) != self._cone_helper_for:
-            self._cone_helper_for = (build, spell)
-            self._cone_helper = None
-            if spell and CONE_SPELL.search(spell):
-                helper = FarmTask(combat_skill="wizardry spells",
-                                  combat_spell=spell, safety=self.safety)
-                helper.fielded_caster = True
-                # Made mid-call: lent the walk's terrain as from the start.
-                helper.walk_terrain_lent = self._walk_terrain(client)
-                self._cone_helper = helper
-        if self._cone_helper is not None:
-            # The walk's safety as it is now: a recovery's careful walk
-            # replaces it mid-walk (RecoveryTask._careful), and a cone must
-            # see the heal that safety has in flight (cast_timer_ready).
-            self._cone_helper.safety = self.safety
-        return self._cone_helper
+        cone = spell if spell and CONE_SPELL.search(spell) else ""
+        if self._attack_helper is None or self._attack_helper_for != cone:
+            self._attack_helper_for = cone
+            helper = (FarmTask(combat_skill="wizardry spells", combat_spell=cone,
+                               safety=self.safety)
+                      if cone else FarmTask(safety=self.safety))
+            helper.fielded_caster = bool(cone)
+            helper.outclassed_ids = functools.partial(
+                type(self).outclassed_in, graph=self.navigation.graph)
+            # Made mid-call: lent the walk's terrain as from the start.
+            helper.walk_terrain_lent = self._walk_terrain(client)
+            self._attack_helper = helper
+        # The walk's safety as it is now: a recovery's careful walk
+        # replaces it mid-walk (RecoveryTask._careful), and a cone must
+        # see the heal that safety has in flight (cast_timer_ready).
+        self._attack_helper.safety = self.safety
+        return self._attack_helper
+
+    def _dangerous(self, client: AtrinikClient, obj) -> bool:
+        """Whether its authored level is DANGEROUS_LEVEL_GAP or more above
+        hers."""
+        resolver = getattr(self.navigation.graph, "monster_level", None)
+        return resolver is not None and resolver(
+            obj.name, map_object_visual_name(client, obj),
+            map_path=client.state.map.path) >= int(
+                client.state.stats.get("level", 0) or 0) + self.DANGEROUS_LEVEL_GAP
+
+    def _graded_line(self, client: AtrinikClient, attack: FarmTask,
+                     fighters: list) -> float | None:
+        """The graded flee line of a walk's fight (graded_fight_line), or
+        None where the fixed lines decide: a caster build, a careful walk,
+        heals that lose (healing_outpaced), a failing outlook."""
+        if (self.careful or not attack.graded_build(client) or
+                healing_outpaced(client)):
+            return None
+        return attack.graded_fight_line(client, fighters)
+
+    def _fight_line(self, client: AtrinikClient, attack: FarmTask,
+                    fighters: list) -> float:
+        """Her flee line in a walk's fight, as on the farm: the pack's
+        (pack_flee_line), or the graded one when lower."""
+        line = attack.pack_flee_line(client, fighters)
+        graded = self._graded_line(client, attack, fighters)
+        return line if graded is None else min(line, graded)
+
+    def _pressing(self, client: AtrinikClient, threats,
+                  outclassed: set[int], attack: FarmTask) -> list:
+        """The attackers that go on hitting her as she walks, when she
+        stops to fight them (COMBAT.md, "Fighting on the way"); else [].
+
+        One presses her once its kind has hit or missed her, within
+        PRESSED_REACH, for PRESSED_SECONDS, and she has lost
+        PRESSED_DAMAGE of her health in the last 5 s: one she leaves
+        behind, or one that does her no harm, stops no walk. Its fight
+        goes on while it is in reach, the contact lasts and it gets
+        somewhere (PRESSED_STALL_SECONDS). She stops only for a fight she
+        takes (attack_plan) above its flee line, with nothing dangerous or
+        out of her league near and her heals keeping up: with her cone, or
+        with her weapon at one beside her; an outclassed one only with her
+        cone, or to finish it. Never on a care crossing, in a critical
+        escape or starving, nor on a neutral farm's own map."""
+        m = client.state.map
+        now = time.monotonic()
+        started, self._pressing_ids = self._pressing_ids, set()
+        if (not recent_hostile_contact(client, 3.0) or self._escaping or
+                self.navigation.care_holds_fire(m.path) or
+                starving_without_food(client) or
+                (attack.neutral_targets and
+                 m.path == self.navigation.destination)):
+            self._pressed_since.clear()
+            return []
+        near = [entry for entry in threats if entry[0] <= self.PRESSED_REACH]
+        hitting = {entry[3].target_id for entry in near
+                   if self._hit_by(client, entry[3])}
+        self._pressed_since = {
+            target_id: self._pressed_since.get(target_id, now)
+            for target_id in hitting}
+        maxhp = max(1, int(client.state.stats.get("maxhp", 1) or 1))
+        harmed = (recent_damage_taken(client, 5.0) >=
+                  self.PRESSED_DAMAGE * maxhp)
+        ids = {target_id for target_id, since in self._pressed_since.items()
+               if target_id in started or
+               (harmed and now - since >= self.PRESSED_SECONDS)}
+        if (not ids or now < self._pressed_pause_until or
+                healing_outpaced(client) or
+                any(attack.out_of_league(client, entry[3]) for entry in near) or
+                any(self._dangerous(client, entry[3]) for entry in threats
+                    if entry[0] <= self.PRESSED_REACH + 1)):
+            return []
+        if self._press_stalled(client, now):
+            return []
+        # Once she stops, whoever would join in is in the fight; passers-by
+        # only when they hit her and her cone goes at them.
+        others = [entry for entry in near
+                  if entry[3].target_id not in outclassed]
+        for fighters in ([entry for entry in near if entry in others or
+                          entry[3].target_id in hitting], others):
+            if not any(entry[3].target_id in ids for entry in fighters):
+                continue
+            fight_ids = {entry[3].target_id for entry in fighters}
+            mode = attack.attack_plan(client, fighters, fight_ids)[0]
+            if mode == "melee" and (
+                    (fight_ids & outclassed) - started or
+                    not any(entry[0] <= 1 and entry[3].target_id in ids
+                            for entry in fighters)):
+                continue
+            if mode and (int(client.state.stats.get("hp", 0) or 0) / maxhp >
+                         self._fight_line(client, attack, fighters)):
+                self._pressing_ids = fight_ids
+                # Her time in it, tick by tick: a gap between fights is none.
+                spent = min(1.0, now - self._pressed_at[0])
+                self._pressed_idle += spent
+                self._pressed_unkilled += spent
+                self._pressed_at = now, time.time()
+                if not started:
+                    recorder = getattr(client, "record_action", None)
+                    if recorder is not None:
+                        recorder("navigation-pressed",
+                                 f"targets={','.join(map(str, sorted(fight_ids)))} "
+                                 f"attack={mode}")
+                return fighters
+        return []
+
+    def _press_stalled(self, client: AtrinikClient, now: float) -> bool:
+        """Whether the fights she stopped for get nowhere: she has stood in
+        them PRESSED_STALL_SECONDS without doing damage, or
+        PRESSED_KILL_SECONDS without a kill (its healing outpaces her).
+        Then she stops for none for PRESSED_PAUSE_SECONDS. One that comes
+        and goes counts on, however short each stop."""
+        at, wall = self._pressed_at
+        hurt, killed = own_hits_since(client, wall)
+        fresh = now - at > self.PRESSED_PAUSE_SECONDS
+        if hurt or fresh:
+            self._pressed_idle = 0.0
+        if killed or fresh:
+            self._pressed_unkilled = 0.0
+        if (self._pressed_idle < self.PRESSED_STALL_SECONDS and
+                self._pressed_unkilled < self.PRESSED_KILL_SECONDS):
+            return False
+        self._pressed_pause_until = now + self.PRESSED_PAUSE_SECONDS
+        self._pressed_idle = self._pressed_unkilled = 0.0
+        return True
 
     @staticmethod
-    def _note_walk_melee(client: AtrinikClient, cone_task) -> None:
-        """A walk's sword fight with a cone caster's farm: the caster
-        combat guard stands aside (FarmTask._note_melee_fallback), as for
-        the farm's own sword fallback."""
-        if cone_task is not None:
-            cone_task._note_melee_fallback(client, time.monotonic())
+    def _note_walk_melee(client: AtrinikClient, attack: FarmTask) -> None:
+        """A walk's sword fight: the caster combat guard stands aside
+        (FarmTask._note_melee_fallback), as for the farm's own sword
+        fallback."""
+        attack._note_melee_fallback(client, time.monotonic())
 
     async def _cornered_split(self, client: AtrinikClient, nearby,
                               fightable=None):
@@ -8057,14 +8234,14 @@ class NavigateThenTask(BotTask):
         home's hold while its rod's recall is under way) passes False:
         every attacker is fought as before.
 
-        For the length of the call the walk lends its farm, and the cone
-        helper of a fielded cone build (_walk_cone_task), the terrain of
+        For the length of the call the walk lends its farm, or the attack
+        helper of any other walk (_attack_task), the terrain of
         the map she stands on (FarmTask.walk_terrain), so their cone and
         ray rules see its walls, those across its seams and its casters.
         """
         lent = [task for task in (
             self.task if isinstance(self.task, FarmTask) else None,
-            self._cone_helper) if task is not None]
+            self._attack_helper) if task is not None]
         terrain = self._walk_terrain(client)
         now = time.monotonic()
         for task in lent:
@@ -8080,9 +8257,10 @@ class NavigateThenTask(BotTask):
             return await self._defend_walk(client, own_walk=own_walk,
                                            passers=passers)
         finally:
-            for task in (*lent, self._cone_helper):
+            for task in (*lent, self._attack_helper):
                 if task is not None:
                     task.walk_terrain_lent = None
+                    task.walk_spared = frozenset()
 
     def _walk_terrain(self, client: AtrinikClient):
         """The map she stands on as FarmTask.walk_terrain takes it: its
@@ -8119,6 +8297,10 @@ class NavigateThenTask(BotTask):
                 self._last_moved_at = time.monotonic()
         cx, cy = m.width // 2, m.height // 2
         threats = []
+        # Creatures no cone may burn (FarmTask.spared), and the players
+        # hitting her: never fought, but run from.
+        spared = set()
+        players = []
         node = getattr(self.navigation.graph, "nodes", {}).get(m.path)
         destination_node = getattr(
             self.navigation.graph, "nodes", {}).get(
@@ -8126,6 +8308,31 @@ class NavigateThenTask(BotTask):
         global_peaceful = getattr(
             self.navigation.graph, "peaceful_monster_identities", set())
         for x, y, obj in m.targets(friendly=False):
+            distance = max(abs(x - cx), abs(y - cy))
+            if other_player(client, obj):
+                spared.add(obj.target_id)
+                if self._hit_by(client, obj):
+                    players.append((distance, x, y, obj))
+                continue
+            identities = (
+                WorldGraph._semantic_name(obj.name),
+                WorldGraph._semantic_name(
+                    map_object_visual_name(client, obj)),
+            )
+            peaceful = (node is not None and
+                        any(identity in node.peaceful_identities
+                            for identity in identities if identity)) or any(
+                                identity in global_peaceful
+                                for identity in identities if identity)
+            # A matching species is requested only after reaching the
+            # authored farm. Treating passive trees/animals on a transit
+            # map as targets creates pack-avoid walls and route loops.
+            if peaceful and (
+                    not isinstance(self.task, FarmTask) or
+                    m.path != self.navigation.destination or
+                    self.task.ignore_unrequested_peaceful(client, obj, node)):
+                spared.add(obj.target_id)
+                continue
             if target_set_aside(client.state, obj.target_id):
                 continue  # cannot be selected; still counted as a threat elsewhere
             if (isinstance(self.task, FarmTask) and
@@ -8137,11 +8344,6 @@ class NavigateThenTask(BotTask):
                     m.path == self.navigation.destination and
                     not self.task.within_farm_map(client, x, y)):
                 continue
-            identities = (
-                WorldGraph._semantic_name(obj.name),
-                WorldGraph._semantic_name(
-                    map_object_visual_name(client, obj)),
-            )
             world_x = m.world_x + x - cx
             world_y = m.world_y + y - cy
             if (node is not None and
@@ -8155,23 +8357,10 @@ class NavigateThenTask(BotTask):
                 # adjacent map will classify and handle it after the seam is
                 # crossed. Actual hit text still overrides this filter.
                 continue
-            peaceful = (node is not None and
-                        any(identity in node.peaceful_identities
-                            for identity in identities if identity)) or any(
-                                identity in global_peaceful
-                                for identity in identities if identity)
             destination_peaceful = (
                 destination_node is not None and
                 any(identity in destination_node.peaceful_identities
                     for identity in identities if identity))
-            if peaceful and isinstance(self.task, FarmTask):
-                # A matching species is requested only after reaching the
-                # authored farm. Treating passive trees/animals on a transit
-                # map as targets creates pack-avoid walls and route loops.
-                if (m.path != self.navigation.destination or
-                        self.task.ignore_unrequested_peaceful(
-                            client, obj, node)):
-                    continue
             if (destination_peaceful and isinstance(self.task, FarmTask) and
                     m.path != self.navigation.destination and
                     not recent_hostile_contact(client)):
@@ -8181,10 +8370,9 @@ class NavigateThenTask(BotTask):
                 # to path to its foreign coordinate deadlocks the last route
                 # edge. Treat the destination's authored passive identity as
                 # authoritative until combat text proves it attacked.
+                spared.add(obj.target_id)
                 continue
-            if peaceful and not isinstance(self.task, FarmTask):
-                continue
-            threats.append((max(abs(x - cx), abs(y - cy)), x, y, obj))
+            threats.append((distance, x, y, obj))
         if isinstance(self.task, FarmTask):
             self.task.observe_engaged_target(client, threats)
             if await self.task.restore_normal_weapon(
@@ -8194,8 +8382,23 @@ class NavigateThenTask(BotTask):
         if isinstance(self.task, FarmTask) and self.task._engaged_target:
             committed_id = self.task._engaged_target[0]
         nearby = [threat for threat in threats if threat[0] <= 4]
-        # Pack counts leave out creatures far below her (_outclassed_ids).
+        attack = self._attack_task(client)
+        attack.walk_spared = frozenset(spared)
+        # Pack counts leave out creatures far below her (_outclassed_ids),
+        # but those that press her are fought (_pressing).
         outclassed = self._outclassed_ids(client, threats)
+        was_pressed = bool(self._pressing_ids)
+        pressing = self._pressing(client, threats, outclassed, attack)
+        if was_pressed and not pressing:
+            # She walks on: standing to fight was no cornered walk
+            # (TRANSIT_CORNERED_SECONDS).
+            self._last_moved_at = time.monotonic()
+        if pressing:
+            pressing_ids = {threat[3].target_id for threat in pressing}
+            outclassed -= pressing_ids
+            if committed_id not in pressing_ids:
+                committed_id = min(pressing, key=lambda threat: threat[0])[
+                    3].target_id
         # Passers-by (_passers_by; COMBAT.md, "Passers-by on the way"): of
         # those, the ones she is not here for are left out of every fight
         # below but the one she fights of them, and their hits alone start
@@ -8261,7 +8464,7 @@ class NavigateThenTask(BotTask):
                  (self.navigation.status == TaskStatus.FAILED or
                   time.monotonic() - self._last_moved_at >=
                   self.TRANSIT_CORNERED_SECONDS)) and
-            blocker is None)
+            blocker is None and not pressing)
         # The seam fight replaces the pack split and avoidance only with an
         # attacker beside her; with the pack still at range they run as
         # before, so she never closes in on it.
@@ -8310,10 +8513,9 @@ class NavigateThenTask(BotTask):
         maxhp = max(1, client.state.stats.get("maxhp", 1))
         ratio = hp / maxhp
         # Two nearby enemies are never fought one at a time: she splits
-        # them before committing to one. The one area-control option is a
-        # fielded cone caster farm's Firestorm (_walk_cone_task): where she
-        # would fight, above the pack flee line, she casts into the pack
-        # first (COMBAT.md, "Packs on a walk").
+        # them before committing to one, unless the farm's own attack
+        # decision (FarmTask.attack_now) wins them: her cone, or her weapon
+        # on the adds (COMBAT.md, "Packs on a walk").
         overwhelmed = sum(threat[3].target_id not in outclassed
                           for threat in nearby) >= 2
         # A healthy character may reserve a deliberate training finisher
@@ -8348,16 +8550,26 @@ class NavigateThenTask(BotTask):
                 return True
         heal_action = self.safety._heal_action
         last_food = self.safety._last_food
-        safe = await self.safety.enforce(client)
+        # In a fight her outlook holds she heals and flees by the graded
+        # line, as on the farm (graded_fight_line).
+        graded = (self._graded_line(client, attack, fight_nearby)
+                  if fight_nearby and not hold_fire and contact else None)
+        safe = await (self.safety.enforce(client) if graded is None else
+                      self.safety.enforce(
+                          client, line=graded,
+                          heal_line=graded + attack.GRADED_HEAL_BAND,
+                          heal_to=attack.heal_first(
+                              client, fight_nearby, lesson=False)))
         safety_action_issued = (
             self.safety._heal_action != heal_action or
             self.safety._last_food != last_food)
         escape_due = (own_walk and not isinstance(self.task, FarmTask) and
                       not safety_action_issued and
-                      self._critical_escape_due(client, ratio, nearby))
+                      self._critical_escape_due(client, ratio,
+                                                nearby + players))
         if (escape_due and
                 await self._retreat_step(
-                    client, nearby, avoid_backtrack=True, gain_only=True)):
+                    client, nearby + players, avoid_backtrack=True, gain_only=True)):
             # Critical with no heal and no recall, and attacked: run, combat
             # off, starving or not (only resting is futile then). With no
             # step that gains distance the defence below stands.
@@ -8396,16 +8608,8 @@ class NavigateThenTask(BotTask):
             hold_fire = hold_fire and not approach_stand
         player_level = int(client.state.stats.get("level", 0) or 0)
         resolver = getattr(self.navigation.graph, "monster_level", None)
-        dangerous = []
-        if resolver is not None:
-            for threat in threats:
-                obj = threat[3]
-                authored_level = resolver(
-                    obj.name, map_object_visual_name(client, obj),
-                    map_path=m.path)
-                if (authored_level >=
-                        player_level + self.DANGEROUS_LEVEL_GAP):
-                    dangerous.append(threat)
+        dangerous = [threat for threat in threats
+                     if self._dangerous(client, threat[3])]
         if dangerous:
             danger_ids = {threat[3].target_id for threat in dangerous}
             manageable = [threat for threat in threats
@@ -8489,17 +8693,23 @@ class NavigateThenTask(BotTask):
         # below would restart the timer it waits for.
         safety_hold = not safe and (not starving_without_food(client) or
                                     heal_waiting(client))
-        # A fielded cone caster farm's pack on her way (COMBAT.md, "Packs
-        # on a walk"): where she would fight it (no hold-fire: cornered,
-        # an approach stand, seam contact, the farm's own map),
-        # overwhelmed, with no heal, safety hold or critical escape under
-        # way, and above the farm's pack flee line, she fights it as the
-        # farm does: Firestorm into it (pack_cast, a shot covering two or
-        # more and waking no bystander), holding between casts
-        # (cone_pack_hold, by her own retreat step). A pack she cannot win
-        # (cone_pack_hopeless, or no such shot) is split as before
-        # (navigation-pack-split, its reason). Not on a neutral farm,
-        # whose residents do not fight until woken.
+        if (safety_hold and (safety_action_issued or heal_waiting(client)) and
+                time.monotonic() < self._pressed_pause_until):
+            # Healing up after a fight that got nowhere (_press_stalled) is
+            # not being cornered: she walks on once healed, not back into
+            # it. A fight that ended otherwise keeps the cornered rule:
+            # boxed in with her heals losing, she fights.
+            self._last_moved_at = time.monotonic()
+        # A pack on her way (COMBAT.md, "Packs on a walk"): where she would
+        # fight it (no hold-fire: pressed, cornered, an approach stand,
+        # seam contact, the farm's own map), overwhelmed, with no heal,
+        # safety hold or critical escape under way, and above the fight's
+        # flee line, she fights it as the farm does (FarmTask.attack_now):
+        # her cone into it (a shot covering two or more and waking no
+        # bystander), holding between casts, or her weapon at the adds. A
+        # pack she does not win so is split (navigation-pack-split, its
+        # reason). Not on a neutral farm, whose residents do not fight
+        # until woken.
         # A stand holding a doorway, corridor or safe square fights there:
         # the split's retreat step would give the square up. Not with more
         # than APPROACH_PACK_CAP beside her, nor with heals losing: then
@@ -8514,40 +8724,35 @@ class NavigateThenTask(BotTask):
         # (FarmTask.is_active_threat) count, so she never opens on an idle
         # group the farm would leave; off it every threat she would fight
         # does (she fights there only cornered, standing or under contact).
-        cone_task = self._walk_cone_task(client)
-        cone_pack = []
-        if cone_task is not None:
-            cone_pack = [threat for threat in fight_nearby
-                         if threat[0] <= cone_task.CONE_MAX_RANGE]
-            if (cone_task is self.task and
-                    m.path == self.navigation.destination):
-                attackers = recent_hostile_attackers(client)
-                cone_pack = [threat for threat in cone_pack
-                             if cone_task.is_active_threat(
-                                 client, threat, threats, attackers)]
-        cone_case = bool(
-            cone_task is not None and overwhelmed and len(cone_pack) >= 2 and
-            not cone_task.neutral_targets and not hold_fire and
+        cone_caster = attack.cone_caster_spell(client) is not None
+        fights = cone_caster or attack.graded_build(client)
+        pack = [threat for threat in fight_nearby
+                if threat[0] <= attack.CONE_MAX_RANGE]
+        if attack is self.task and m.path == self.navigation.destination:
+            attackers = recent_hostile_attackers(client)
+            pack = [threat for threat in pack
+                    if attack.is_active_threat(
+                        client, threat, threats, attackers)]
+        pack_case = bool(
+            fights and overwhelmed and len(pack) >= 2 and
+            not (attack.neutral_targets and
+                 m.path == self.navigation.destination) and not hold_fire and
             not safety_hold and not escape_due and
             not safety_action_issued and
-            ratio > cone_task.pack_flee_line(client, cone_pack))
-        if not cone_case:
+            ratio > self._fight_line(client, attack, pack))
+        cone_case = pack_case and cone_caster
+        # The pack is her weapon's: the adds first (pack_add_first).
+        weapon_pack = False
+        if not pack_case:
             self._cone_holding = False
-        if cone_case:
-            now = time.monotonic()
-            await cone_task.hold_caster_combat_off(client, now)
-            cone_task._settle_cone_effect(client, now)
-            fight_ids = {threat[3].target_id for threat in cone_pack}
+        if pack_case:
+            if cone_caster:
+                now = time.monotonic()
+                await attack.hold_caster_combat_off(client, now)
+                attack._settle_cone_effect(client, now)
+            fight_ids = {threat[3].target_id for threat in pack}
             if committed_id:
                 fight_ids.add(committed_id)
-            if await cone_task.pack_cast(client, cone_pack, fight_ids,
-                                         min_covered=2):
-                # A cast sends its own clear first (send_cone_cast).
-                self._cone_holding = True
-                self._cone_split_noted = ((), "")
-                self._defending = True
-                self._last_defense_action = time.monotonic()
-                return True
 
             # Between casts: one gaining step of her own from one beside
             # her, none while she holds a defensible square (holding).
@@ -8566,18 +8771,28 @@ class NavigateThenTask(BotTask):
                 return await self._retreat_step(
                     client, nearby, avoid_backtrack=True, gain_only=True)
 
-            if await cone_task.cone_pack_hold(client, cone_pack, step):
-                if entering and not cleared:
+            fight = await attack.attack_now(client, pack, fight_ids,
+                                            step=step, min_covered=2)
+            if fight in ("cast", "hold"):
+                # A cast sends its own clear first (send_cone_cast).
+                if fight == "hold" and entering and not cleared:
                     await client.clear_actions()
+                if fight == "cast":
+                    self._cone_split_noted = ((), "")
+                    self._last_defense_action = time.monotonic()
                 self._cone_holding = True
                 self._defending = True
                 return True
             self._cone_holding = False
+            if fight == "melee":
+                weapon_pack = True
+                nearest = attack.pack_add_first(client, pack)
+        if pack_case and not weapon_pack:
             # No reason means she can no longer cast it (dry: the hold
             # found no cone).
             noted = (tuple(sorted(threat[3].target_id
-                                  for threat in cone_pack)),
-                     cone_task._pack_split_reason or "cannot-cast")
+                                  for threat in pack)),
+                     attack._pack_split_reason or "cannot-cast")
             if noted != self._cone_split_noted:
                 self._cone_split_noted = noted
                 recorder = getattr(client, "record_action", None)
@@ -8589,7 +8804,7 @@ class NavigateThenTask(BotTask):
                 len(pull_pack) >= 2 and
                 (pack_offensive is None or hold_fire) and
                 not self._cornered_target and not seam_beside and
-                not approach_stand):
+                not approach_stand and not weapon_pack):
             # A cornered fight at range is not turned into a pack avoidance
             # (combat off, replan) between its own ticks.
             if await self._bypass_pack_blocked_exit(client):
@@ -8678,7 +8893,7 @@ class NavigateThenTask(BotTask):
                     self._defending = True
                     self._last_defense_action = time.monotonic()
                     return True
-        if (overwhelmed and pack_offensive is None and
+        if (overwhelmed and pack_offensive is None and not weapon_pack and
                 await self._bypass_pack_blocked_exit(client)):
             return False
         if not safe and safety_action_issued:
@@ -8718,7 +8933,7 @@ class NavigateThenTask(BotTask):
                     int(getattr(threat[3], "target_hp", 0) or 100),
                     threat[3].target_id))
         split = (overwhelmed and not hold_fire and not safety_hold and
-                 not seam_beside and not holding)
+                 not seam_beside and not holding and not weapon_pack)
         cornered = None
         if split and not escape_due:
             cornered = await self._cornered_split(
@@ -8729,16 +8944,15 @@ class NavigateThenTask(BotTask):
                 return True
             # Cornered (no retreat square): the fight below, at the
             # attacker beside her, rather than combat off every tick with
-            # nowhere to go. A fielded cone caster farm's walk casts
-            # Firestorm at those beside her first, as the farm's cornered
-            # breakout does (FarmTask.cone_stand: the sword below when she
-            # has no SP or no cone reaches one).
-            if cone_task is not None and beside:
+            # nowhere to go. Her cone goes at those beside her first, as in
+            # the farm's cornered breakout (FarmTask.cone_stand: the sword
+            # below when she has no SP or no cone reaches one).
+            if fights and beside:
                 now = time.monotonic()
-                if not cone_case:
-                    await cone_task.hold_caster_combat_off(client, now)
-                    cone_task._settle_cone_effect(client, now)
-                if await cone_task.cone_stand(
+                if cone_caster and not cone_case:
+                    await attack.hold_caster_combat_off(client, now)
+                    attack._settle_cone_effect(client, now)
+                if await attack.cone_stand(
                         client, beside, "navigation-cornered", ratio):
                     self._defending = True
                     self._last_defense_action = time.monotonic()
@@ -8855,7 +9069,7 @@ class NavigateThenTask(BotTask):
                     nearest[0] > 1 or not recent_hostile_contact(client, 3.0)):
                 # Survival: an adjacent attacker she can neither cast at nor
                 # step away from is fought, here and now.
-                self._note_walk_melee(client, cone_task)
+                self._note_walk_melee(client, attack)
                 await client.set_combat(True, force=True)
             self._last_defense_action = time.monotonic()
             return True
@@ -8874,6 +9088,15 @@ class NavigateThenTask(BotTask):
         if (nearest is not None and nearest[0] <= 4 and
                 not (self._escaping and nearest[0] > 2)):
             self._defending = True
+            if (not weapon_pack and cornered is None and
+                    not safety_action_issued and
+                    await attack.attack_now(
+                        client, [nearest],
+                        {threat[3].target_id for threat in pressing} |
+                        {nearest[3].target_id}) in ("cast", "hold")):
+                # One enemy: her cone when it kills faster than her weapon.
+                self._last_defense_action = time.monotonic()
+                return True
             if (isinstance(self.task, FarmTask) and
                     self.task._engaged_target is not None and
                     self.task._engaged_target[0] == nearest[3].target_id and
@@ -8904,7 +9127,7 @@ class NavigateThenTask(BotTask):
                     isinstance(self.task, FarmTask) and
                     self.task.target_pattern and
                     self.task.target_pattern.search(semantic))
-                self._note_walk_melee(client, cone_task)
+                self._note_walk_melee(client, attack)
                 await client.set_combat(True, force=force)
                 if nearest[0] > 1:
                     await self._combat_step_toward(client, x, y)
@@ -8929,9 +9152,13 @@ class NavigateThenTask(BotTask):
             # food above all. Live: Sera held four squares from Saruthar with
             # food 0 until starvation killed her. With food on her, safety
             # eats it and the hold stands.
+            # Nor does she rest under attack where she would walk on.
             recovered = starving_without_food(client) or (
+                hold_fire and contact) or (
                 ratio > self.safety.heal_below and
-                (maxsp <= 0 or sp / maxsp >= 0.80))
+                (maxsp <= 0 or sp / maxsp >= (
+                    self.RESUME_SP_SHARE if attack.graded_build(client)
+                    else 0.80)))
             if not recovered:
                 if getattr(client.state, "combat", False):
                     await client.set_combat(False)
@@ -13755,6 +13982,12 @@ class FarmSpawnPlan:
     resident_speed: dict[str, float]
     storm_groups: dict[tuple[int, int], tuple[tuple[int, int, str, int], ...]]
     aggressive_detection_ranges: dict[str, int]
+    # In-turn squares: a pull square inside the reach of one neighbour that
+    # is pulled before it -> that neighbour's spawn square (None: no
+    # neighbour reaches it). The farm goes there only while the neighbour is
+    # down (FarmTask.turn_patrol_skip).
+    turn_squares: dict[tuple[int, int],
+                       tuple[int, int] | None] = field(default_factory=dict)
 
     def farm_kwargs(self) -> dict:
         """FarmTask's keyword arguments for this map data (no patrol)."""
@@ -13772,12 +14005,14 @@ class FarmSpawnPlan:
             "resident_hp": self.resident_hp or None,
             "resident_speed": self.resident_speed or None,
             "storm_groups": self.storm_groups or None,
+            "turn_squares": self.turn_squares or None,
         }
 
 
 def farm_spawn_plan(graph: "WorldGraph", zone: str, target: str, *,
                     build_spell: str = "", radius_pulls: bool = True,
-                    spot_aggressive: bool = False) -> FarmSpawnPlan:
+                    spot_aggressive: bool = False,
+                    in_turn: bool = False) -> FarmSpawnPlan:
     """The resident spawn data for farming ``target`` on ``zone``.
 
     ``build_spell`` is the fielded caster build's spell ("" for none): a
@@ -13785,7 +14020,9 @@ def farm_spawn_plan(graph: "WorldGraph", zone: str, target: str, *,
     square. ``radius_pulls`` allows one-at-a-time pulls from clear squares
     (the circuit: only analyzer spots), and ``spot_aggressive`` counts the
     spot as aggressive even when the targets are not (the analyzer's
-    ``aggressive_spawns``).
+    ``aggressive_spawns``). ``in_turn`` adds in-turn squares (COMBAT.md,
+    "Pulling a row in turn") for spawns with no clear square, unless the
+    build pulls them as storm groups.
     """
     priorities = graph.farm_priorities(zone, target)
     node = graph.nodes.get(zone)
@@ -14005,6 +14242,86 @@ def farm_spawn_plan(graph: "WorldGraph", zone: str, target: str, *,
         for x, y, _, _ in members:
             grouped.add((x, y))
             pull_squares.setdefault((x, y), goal)
+    # Spawns with no clear square, pulled in turn: from a square that at
+    # most one neighbour reaches, one pulled before it. Live, on
+    # 2026-12-22, four of the five spawns of an Underground City II corridor
+    # had none: she stood at the fifth's square while they were up, for 5 to
+    # 32 minutes each.
+    turn_squares: dict[tuple[int, int], tuple[int, int] | None] = {}
+    # Spawn square -> the spawn squares pulled before it, itself included:
+    # the way to its turn's successor goes over their ground.
+    before: dict[tuple[int, int], frozenset[tuple[int, int]]] = {
+        square: frozenset({square}) for square in pull_squares}
+
+    def turn_square(spawn: NamedSpawn):
+        own = (spawn.x, spawn.y)
+        found = []
+        for point in perimeter(spawn):
+            if not walkable(point) or point in patrol:
+                continue
+            # By spawn square: one spawn point lists every kind it can roll.
+            reach = {(other.x, other.y): other for other in residents
+                     if (other.x, other.y) != own and
+                     max(abs(point[0] - other.x), abs(point[1] - other.y)) <=
+                     other.pull_clearance_radius}
+            if len(reach) > 1 or not set(reach) <= set(before):
+                continue
+            # One that shoots or casts would join from range if it came
+            # back during the fight.
+            if any((other.x, other.y) in reach and
+                   (other.ranged or caster_spawn(other))
+                   for other in residents):
+                continue
+            clearance = min((
+                max(abs(point[0] - other.x), abs(point[1] - other.y)) -
+                other.pull_clearance_radius
+                for other in residents
+                if (other.x, other.y) != own and
+                (other.x, other.y) not in reach), default=99)
+            mobility = sum(
+                walkable((point[0] + sx, point[1] + sy))
+                for sx, sy in c.DIRECTION_DELTAS.values())
+            found.append((not reach, clearance, mobility, point,
+                          next(iter(reach), None)))
+        return max(found, key=lambda entry: entry[:4]) if found else None
+
+    waiting = list(unpulled) if in_turn and not storm_pulls else []
+    added = bool(waiting)
+    while added:
+        added = False
+        for spawn in waiting:
+            own = (spawn.x, spawn.y)
+            found = None if own in before else turn_square(spawn)
+            if found is None:
+                continue
+            *_, goal, neighbour = found
+            earlier = before[neighbour] if neighbour else frozenset()
+            before[own] = earlier | {own}
+            turn_squares[goal] = neighbour
+            patrol.append(goal)
+            pull_squares[own] = goal
+            pull_avoidance[goal] = avoidance(goal, earlier)
+            added = True
+    if turn_squares:
+        # Each in-turn square right after its neighbour's own pull square,
+        # from which she sees whether that neighbour is down; where the row
+        # branches, she comes back to that square before the next branch.
+        after: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        for goal, neighbour in turn_squares.items():
+            if neighbour is not None:
+                after.setdefault(pull_squares[neighbour], []).append(goal)
+        followed = {goal for goals in after.values() for goal in goals}
+        ordered: list[tuple[int, int]] = []
+        pending = [(goal, None) for goal in reversed(patrol)
+                   if goal not in followed]
+        while pending:
+            goal, source = pending.pop()
+            if source is not None and ordered[-1] != source:
+                ordered.append(source)
+            ordered.append(goal)
+            pending.extend((branch, goal)
+                           for branch in reversed(after.get(goal, ())))
+        patrol[:] = ordered
     # Every resident kind's maximum health (the storm pull budget) and
     # slowest arch speed (how long its chase lasts).
     resident_hp: dict[str, int] = {}
@@ -14047,7 +14364,8 @@ def farm_spawn_plan(graph: "WorldGraph", zone: str, target: str, *,
                          for spawn in residents],
         resident_hp=resident_hp, resident_speed=resident_speed,
         storm_groups=storm_groups,
-        aggressive_detection_ranges=aggressive_detection_ranges)
+        aggressive_detection_ranges=aggressive_detection_ranges,
+        turn_squares=turn_squares)
 
 
 class KeyHuntTask(NavigateThenTask):
@@ -14332,6 +14650,22 @@ class FarmCircuitTask(BotTask):
         self.child: NavigateThenTask | None = None
         self._farm_started_at = 0.0
         self._empty_spawn_since = 0.0
+        # Nothing up on her farm and nothing else to do: she waits for its
+        # respawns (_note_waiting; the dashboard and the state metric).
+        self.waiting_for_respawns = False
+        # The short visit to a neighbouring map under way (farm_visits.py),
+        # its map's farm children, kept with what they learned (corpses,
+        # blocked tiles), when each map was last left cleared, and until
+        # when a neighbour is not tried again (all on ``clock``).
+        self._visit: farm_visits.FarmVisit | None = None
+        self._visit_children: dict[str, tuple[tuple, NavigateThenTask]] = {}
+        self._visit_cleared: dict[str, float] = {}
+        self._visit_retry: dict[str, float] = {}
+        # The last visit and when it ended (time.time(), as deaths are
+        # stamped): a death just after it is still its (_failed_visit).
+        self._last_visit: tuple[farm_visits.FarmVisit, float] | None = None
+        self._visit_check_at = 0.0
+        self._visit_refusals = ""
         self._current_map_path = ""
         self._starting_exp = 0
         self._current_exp = 0
@@ -14645,6 +14979,14 @@ class FarmCircuitTask(BotTask):
             return False
         failure_map = str(failure.get("map", ""))
         path = failure_map if failure_map in active_paths else ""
+        visit = self._failed_visit(failure)
+        if self._visit is not None:
+            self._end_visit(client, str(failure.get("action")))
+        if visit is not None:
+            # The neighbour is left alone, as a failed farm map is.
+            self._last_visit = None
+            self._quarantine_farm_path(
+                client, visit.path, f"{failure.get('action')} on a visit")
         # The destination can be suitable while its only approach is not (the
         # live Old Outpost trial proved exactly this). During the ordinary farm
         # NavigateThen child, attribute a transit failure to the requested
@@ -14656,6 +14998,9 @@ class FarmCircuitTask(BotTask):
         # reads RUNNING again (NavigateThenTask's zone containment), so the
         # rule above would take it as one on the way.
         seam = False
+        if not path and visit is not None:
+            # She went there for this farm: its lesson, as across a seam.
+            path, seam = visit.home_map, True
         if not path:
             path = self._seam_failure_leg(client, failure)
             seam = bool(path)
@@ -14739,6 +15084,10 @@ class FarmCircuitTask(BotTask):
         "_shopping", "_recall_shopping", "_utility_shopping", "_heal_restock",
         "_ship_key", "_spell_purchase", "_cure", "_restoration", "_uncurse",
         "_key_hunt")
+    # Those that take her off her farm's maps: _capability uses what she
+    # carries where she stands.
+    TRIP_ATTRIBUTES = tuple(name for name in SERVICE_ATTRIBUTES
+                            if name != "_capability")
 
     def _seam_failure_leg(self, client: AtrinikClient, failure: dict) -> str:
         """The leg map a failure just off the spot's maps counts for, or "".
@@ -16245,22 +16594,289 @@ class FarmCircuitTask(BotTask):
         return True
 
     def _new_child(self) -> NavigateThenTask:
+        # A new farm child is always her leg's: a visit's is dropped, and
+        # with it what the old farm's visits knew of the clock.
+        self._visit = None
         zone, target = self.legs[self.leg_index]
         return self._farm_trip(zone, target)
 
+    # Visits to a neighbouring map while hers respawns (farm_visits.py).
+
+    def _note_waiting(self, client: AtrinikClient, waiting: bool) -> None:
+        """Whether she now waits for her farm's respawns, for the dashboard
+        and the state metric (metrics.BotMetrics.waiting)."""
+        self.waiting_for_respawns = waiting
+        note = getattr(getattr(client, "metrics", None), "waiting", None)
+        if note is not None:
+            note(waiting)
+
+    def _failed_visit(self, failure: dict) -> "farm_visits.FarmVisit | None":
+        """The visit a death or emergency recall belongs to: the one under
+        way, or one that ended within FARM_SEAM_FAILURE_SECONDS before it,
+        when it happened on the neighbour or on a map tiled to that (a
+        retreat over its other seam), not on her own farm's maps and not on
+        a maintenance trip, whose failures are no farm's."""
+        visit = self._visit
+        if visit is None and self._last_visit is not None:
+            last, ended = self._last_visit
+            when = float(failure.get("time", 0.0) or 0.0)
+            if when - ended <= self.FARM_SEAM_FAILURE_SECONDS:
+                visit = last
+        where = str(failure.get("map", ""))
+        legs = {path for path, _ in self.legs}
+        if (visit is None or visit.home_map not in legs or where in legs or
+                any(getattr(self, name, None) is not None
+                    for name in self.TRIP_ATTRIBUTES)):
+            return None
+        return visit if where == visit.path or any(
+            where == path for path, _, _ in
+            self.graph._seam_neighbours(visit.path)) else None
+
+    def _swap_farm(self, child: NavigateThenTask) -> None:
+        """Put ``child`` in place of her farm child, for a visit or back
+        from one: a recall in flight and a hold on new pulls go with her."""
+        before, self.child = self.child, child
+        if (before is not None and isinstance(before.task, FarmTask) and
+                isinstance(child.task, FarmTask)):
+            for name in (*self.RECALL_STATE, "hold_new_pulls"):
+                if hasattr(before.task, name):
+                    setattr(child.task, name, getattr(before.task, name))
+            child.task.restart_sweep()
+        self._farm_started_at = 0.0
+        self._empty_spawn_since = 0.0
+
+    def _visit_rating(self, client: AtrinikClient, path: str,
+                      blocked) -> tuple[dict | None, str]:
+        """The rating of the neighbouring map ``path`` for a visit, or None
+        and why she stays off it: every rule the spot choice has
+        (_analyzer_farm_choice), with nothing let through as a fallback.
+        ``blocked``: route_death_blocked_maps."""
+        now = time.time()
+        state = client.state
+        for name in ("farm_zone_quarantine", "route_hazards"):
+            if float((getattr(state, name, None) or {}).get(path, 0.0) or 0.0) > now:
+                return None, "quarantined" if name[0] == "f" else "route-hazard"
+        if path in blocked:
+            return None, "route-death"
+        if any(isinstance(entry, dict) and path in entry.get("maps", ()) and
+               float(entry.get("until", 0.0) or 0.0) > now
+               for entry in (getattr(state, "farm_xp_yield", None) or {}).values()):
+            return None, "low-xp"
+        residents = [spawn for spawn in self.graph.named_spawns.get(path, ())
+                     if not spawn.peaceful]
+        marked = out_of_league_marks(client)
+        if any(FarmTask._kind_key(name) in marked for spawn in residents
+               for name in (spawn.named, *spawn.candidates) if name):
+            return None, "out-of-league"
+        analyzer = getattr(client, "farm_analyzer", None)
+        ratings = getattr(analyzer, "spot_ratings", None)
+        raw = "maps" + path
+        spot = ((ratings({"path": raw, "map_paths": [raw]}) or {}).get(
+            self._build_name) if callable(ratings) else None)
+        if not spot or not farm_analyzer_plan.encounter_rated(spot):
+            return None, "unrated"
+        exposure = self.graph.seam_exposure((path,))
+        adjusted = farm_analyzer_plan.seam_adjusted(
+            spot, exposure, getattr(analyzer, "profile", None))
+        if adjusted is None:
+            return None, "pack"
+        if exposure.casters:
+            return None, "casters"
+        if (not farm_analyzer_plan.encounter_passes(adjusted) or
+                farm_analyzer_plan.encounter_deadly(adjusted) or
+                farm_analyzer_plan.risky_spot(adjusted)):
+            return None, "danger"
+        if farm_analyzer_plan.pays_no_xp(adjusted):
+            return None, "no-xp"
+        legs = analyzer_spot_legs(adjusted, self.graph)
+        if not legs or not legs[0][1]:
+            return None, "unrated"
+        if kit_hazardous_spot(client, adjusted, legs, self.graph):
+            return None, "kit-hazard"
+        return adjusted, ""
+
+    def _visit_child(self, path: str, rating: dict) -> NavigateThenTask:
+        """The farm of the neighbour ``path``, fought as her own farm is
+        (_farm_trip): the one of an earlier visit, with what it learned,
+        while her build, margins and the rating are the same."""
+        level = self_improvement.effective_level(
+            self._adaptations.get(self._spot_key()))
+        legs = analyzer_spot_legs(rating, self.graph)
+        made_for = (self._spot_key(), self._build_name, self._build_spell,
+                    level, legs)
+        kept = self._visit_children.get(path)
+        if kept is not None and kept[0] == made_for:
+            return kept[1]
+        child = self._farm_trip(path, legs[0][1], rating=rating)
+        # An optional trip: never through a pack to get there.
+        child.navigation.allow_ranged_hazard_fallback = False
+        self._visit_children[path] = (made_for, child)
+        return child
+
+    def _start_visit(self, client: AtrinikClient) -> bool:
+        """While her farm map is empty, go to the neighbouring map with the
+        most to fight, when one is safe (_visit_rating), near, and expected
+        to have more up than her own map will by the time she is back."""
+        now = self.clock()
+        home = self.legs[self.leg_index][0]
+        here = client.state.map
+        if (now < self._visit_check_at or not self._analyzer_safety or
+                self.combat_spell or here.path != home or
+                self.child is None or cure_funding_farm(client) or
+                any(getattr(self, name, None) is not None
+                    for name in self.SERVICE_ATTRIBUTES)):
+            return False
+        self._visit_check_at = now + farm_visits.CHECK_SECONDS
+        blocked = route_death_blocked_maps(client, self.graph, search=False)
+        if blocked is None:
+            return False
+        pace = route_costs.seconds_per_tile(client.state.stats)
+        spawns = self.graph.named_spawns
+        legs = {path for path, _ in self.legs}
+        choices, refused = [], []
+        for path, _, _ in self.graph._seam_neighbours(home):
+            if path in legs or not spawns.get(path):
+                continue
+            name = path.rsplit("/", 1)[-1]
+            if self._visit_retry.get(path, 0.0) > now:
+                refused.append(f"{name}=backoff")
+                continue
+            rating, why = self._visit_rating(client, path, blocked)
+            if rating is None:
+                refused.append(f"{name}={why}")
+                continue
+            child = self._visit_child(path, rating)
+            tiles = farm_visits.seam_walk_tiles(
+                self.graph, home, (here.world_x, here.world_y), path,
+                child.task.patrol)
+            if tiles is None or tiles * pace > farm_visits.MAX_WALK_SECONDS:
+                refused.append(f"{name}={'no-way' if tiles is None else 'far'}")
+                continue
+            walk = tiles * pace
+            left = self._visit_cleared.get(path)
+            # Only the spawns the visit would fight there.
+            pulled = [spawn for spawn in spawns[path]
+                      if (spawn.x, spawn.y) in child.task.pull_squares]
+            ready = farm_visits.expected_ready(
+                pulled, None if left is None else now - left + walk)
+            # What her own map brings back meanwhile: the visit must be
+            # worth more than waiting, or she would pace between the two.
+            stay = ready * float(rating.get("avg_kill_seconds") or 0.0)
+            missed = farm_visits.expected_ready(
+                spawns.get(home, ()), 2 * walk + stay)
+            if ready < max(farm_visits.MIN_READY, missed):
+                refused.append(f"{name}=not-worth-it")
+                continue
+            choices.append((ready - missed, path, child, ready, walk))
+        recorder = getattr(client, "record_action", None)
+        if not choices:
+            noted = " ".join(refused)
+            if recorder is not None and noted != self._visit_refusals:
+                recorder("farm-visit-none", noted or "no neighbour with spawns")
+            self._visit_refusals = noted
+            return False
+        _, path, child, ready, walk = max(choices, key=lambda entry: entry[:2])
+        self._visit = farm_visits.FarmVisit(
+            path=path, home=self.child, home_map=home, started_at=now)
+        self._visit_cleared[home] = now
+        self._swap_farm(child)
+        child.task.patrol_stalled = False
+        self._visit_refusals = ""
+        if recorder is not None:
+            recorder("farm-visit-start",
+                     f"{path} while {home} respawns: ready={ready:.1f} "
+                     f"walk={walk:.0f}s")
+        return True
+
+    def _end_visit(self, client: AtrinikClient, reason: str, *,
+                   back_off: bool = False) -> None:
+        """Back to her own farm, its child as she left it."""
+        visit, self._visit = self._visit, None
+        if visit is None:
+            return
+        now = self.clock()
+        self._swap_farm(visit.home)
+        self._last_visit = visit, time.time()
+        if visit.arrived_at and reason in ("swept", "quiet", "time"):
+            # Its own end; cut short, others may still be up there.
+            self._visit_cleared[visit.path] = now
+        if back_off:
+            self._visit_retry[visit.path] = now + farm_visits.BACKOFF_SECONDS
+            self._visit_children.pop(visit.path, None)
+        self._visit_check_at = now + farm_visits.CHECK_SECONDS
+        # Time and experience off her farm are not the spot's.
+        self._tier_progress_at = None
+        self._yield_at = None
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("farm-visit-end",
+                     f"{visit.path} reason={reason} "
+                     f"seconds={now - visit.started_at:.0f}")
+
+    def _watch_visit(self, client: AtrinikClient) -> None:
+        """End a visit that is over (farm_visits.py), never in the middle
+        of a fight, loot or a rest."""
+        visit = self._visit
+        if visit is None or self.child is None:
+            return
+        farm, now, where = self.child.task, self.clock(), client.state.map.path
+        busy = (self._busy_finishing_fight_or_loot(client, farm) or
+                self._farm_resting(client, farm))
+        if where not in (visit.path, visit.home_map):
+            # A recall or a retreat took her elsewhere, or the walk's route
+            # did: that neighbour is not tried again soon. A fight she took
+            # over one of the neighbour's seams is finished first.
+            if not busy or not any(
+                    where == path for path, _, _ in
+                    self.graph._seam_neighbours(visit.path)):
+                self._end_visit(client, "left", back_off=not visit.arrived_at)
+            return
+        if where == visit.path and not visit.arrived_at:
+            visit.arrived_at = visit.active_at = now
+            visit.exp = self._current_exp
+        live = self._live_matching_targets(client, farm)
+        if live:
+            farm.restart_sweep()
+        if live or busy or self._current_exp > visit.exp:
+            visit.active_at, visit.exp = now, self._current_exp
+        if busy:
+            return
+        if self._unprepared_hold.holding():
+            self._end_visit(client, "unprepared")
+        elif farm.patrol_stalled:
+            self._end_visit(client, "patrol-stalled", back_off=True)
+        elif (now - visit.started_at >= farm_visits.MAX_VISIT_SECONDS or
+              visit.arrived_at and
+              now - visit.arrived_at >= farm_visits.MAX_STAY_SECONDS):
+            self._end_visit(client, "time")
+        elif where == visit.path and not live and (
+                farm.patrol_swept() and now - visit.active_at >= 3.0 or
+                now - visit.active_at >= farm_visits.QUIET_SECONDS):
+            self._end_visit(
+                client, "swept" if farm.patrol_swept() else "quiet")
+
     def _farm_trip(self, zone: str, target: str, *,
-                   hunt: tuple[KeyCarrier, str] | None = None
-                   ) -> NavigateThenTask:
+                   hunt: tuple[KeyCarrier, str] | None = None,
+                   rating: dict | None = None) -> NavigateThenTask:
         """The walk to ``zone`` and the farm of ``target`` there, fought as
         the circuit fights (its build, spawn plan and margins): its own
         leg, or with ``hunt`` (carrier, lock id) a KeyHuntTask, which
-        keeps the circuit's leg and spot bookkeeping as it is."""
-        spot = None if hunt else self.spot
+        keeps the circuit's leg and spot bookkeeping as it is. ``rating``:
+        the analyzer's for a visited neighbour (_visit_child), read in
+        place of the spot's; the spot's lessons still apply."""
+        spot = None if hunt else rating or self.spot
         plan = farm_spawn_plan(
             self.graph, zone, target, build_spell=self._build_spell,
             radius_pulls=self._analyzer_safety,
             spot_aggressive=float(
-                (spot or {}).get("aggressive_spawns", 0) or 0) > 0)
+                (spot or {}).get("aggressive_spawns", 0) or 0) > 0,
+            # In turn, two may come at once: only with her weapon, whose
+            # spots allow a pack of two (SINGLE_TARGET_MAX_AGGRO_PACK; a
+            # spell in training and the bow allow one). A key hunt goes for
+            # one carrier, and a caster build pulls storm groups.
+            in_turn=(hunt is None and self._build_name == "melee" and
+                     not self._build_spell and not self.combat_skill and
+                     not self.combat_spell))
         aggressive = plan.aggressive
         # A fielded caster build fights with its spell, spells only (the
         # farm's Wizardry kite); the circuit's own training plan, and its
@@ -20887,11 +21503,21 @@ class FarmCircuitTask(BotTask):
             log.info("scheduled farm leg unavailable; switching to %s",
                      self.legs[self.leg_index][0])
             return
+        if (client.state.map.path != self.child.navigation.destination or
+                any(getattr(self, name) is not None
+                    for name in self.SERVICE_ATTRIBUTES)):
+            self._note_waiting(client, False)
+        if self._visit is not None and any(
+                getattr(self, name) is not None
+                for name in self.TRIP_ATTRIBUTES):
+            # A trip begins only between fights: the visit is over.
+            self._end_visit(client, "service")
         if await self._tick_running_service(client):
             return
         if await self._tick_town_curiosity(client):
             return
         self._time_identify_trip(client)
+        self._watch_visit(client)
         farm = self.child.task
         # All active maintenance branches returned above. Checkpoint only at
         # this boundary so reconnect cannot split a bank, shop, storage, or
@@ -21285,6 +21911,9 @@ class FarmCircuitTask(BotTask):
             defended = await self.child._defend_while_navigating(client)
             if (self.child.train_held and isinstance(farm, FarmTask) and
                     self.child.status == TaskStatus.FAILED):
+                if self._visit is not None:
+                    self._end_visit(client, "approach-held", back_off=True)
+                    return
                 await self._leave_train_held_spot(client, farm)
                 return
             if defended:
@@ -21297,6 +21926,9 @@ class FarmCircuitTask(BotTask):
                 self.child.navigation._last_progress = time.monotonic()
             await self.child.navigation.tick(client)
             if self.child.navigation.status == TaskStatus.FAILED:
+                if self._visit is not None:
+                    self._end_visit(client, "no-route", back_off=True)
+                    return
                 if self._retry_unavoidable_return_route(client):
                     return
                 if (isinstance(farm, FarmTask) and
@@ -21317,6 +21949,9 @@ class FarmCircuitTask(BotTask):
         if client.state.map.path == self.child.navigation.destination:
             self.child.navigation.complete()
         await self.child.tick(client)
+        if self.child.status == TaskStatus.FAILED and self._visit is not None:
+            self._end_visit(client, "failed", back_off=True)
+            return
         if self.child.status == TaskStatus.FAILED:
             if self.child.train_held and isinstance(farm, FarmTask):
                 await self._leave_train_held_spot(client, farm)
@@ -21325,6 +21960,9 @@ class FarmCircuitTask(BotTask):
             return
         if self.child.navigation.status != TaskStatus.COMPLETE:
             self._farm_started_at = 0.0
+            return
+        if self._visit is not None:
+            # Its end is _watch_visit's; her spot's checks and dwell wait.
             return
         if (isinstance(farm, FarmTask) and farm.patrol_stalled and
                 not self._busy_finishing_fight_or_loot(client, farm) and
@@ -21348,18 +21986,25 @@ class FarmCircuitTask(BotTask):
                         if isinstance(farm, FarmTask) else 0)
         if live_targets:
             self._empty_spawn_since = 0.0
+            if isinstance(farm, FarmTask):
+                farm.restart_sweep()
         named_spawn_empty = bool(
             isinstance(farm, FarmTask) and farm.priority_spawns and
             self._has_proper_named_priority(farm))
         patrol_swept_empty = bool(
             isinstance(farm, FarmTask) and farm.patrol and
-            farm._patrol_index >= len(farm.patrol))
-        if (isinstance(farm, FarmTask) and
-                (named_spawn_empty or patrol_swept_empty) and
-                live_targets == 0 and elapsed >= 15.0 and
-                not self._busy_finishing_fight_or_loot(client, farm) and
-                not self._farm_resting(client, farm) and
-                not self._unprepared_hold.holding()):
+            # Squares passed before their turn count in the index.
+            (farm.patrol_swept() if farm.turn_squares else
+             farm._patrol_index >= len(farm.patrol)))
+        empty = bool(
+            isinstance(farm, FarmTask) and
+            (named_spawn_empty or patrol_swept_empty) and
+            live_targets == 0 and
+            not self._busy_finishing_fight_or_loot(client, farm) and
+            not self._farm_resting(client, farm) and
+            not self._unprepared_hold.holding())
+        self._note_waiting(client, empty)
+        if empty and elapsed >= 15.0:
             if not self._empty_spawn_since:
                 self._empty_spawn_since = now
                 return
@@ -21369,7 +22014,12 @@ class FarmCircuitTask(BotTask):
             # When every other leg is time-gated, "switching" back to this
             # leg only recreates FarmTask. Besides needless path churn, that
             # discards its terminal empty-corpse and blocked-tile memory.
+            # A visit to a neighbouring map keeps the child, and them.
             if next_leg == self.leg_index:
+                if self._start_visit(client):
+                    self._note_waiting(client, False)
+                    await client.clear_actions()
+                    await client.set_combat(False)
                 return
             await client.clear_actions()
             await client.set_combat(False)
@@ -21766,6 +22416,7 @@ class RecoveryTask(BotTask):
         if walk.safety.heal_below < self.HAZARD_HEAL_BELOW:
             walk.safety = SafetyPolicy(heal_below=self.HAZARD_HEAL_BELOW,
                                        flee_below=self.HAZARD_FLEE_BELOW)
+        walk.careful = True
 
     def _start_ordinary_home_walk(self, client: AtrinikClient,
                                   home: tuple[str, tuple[int, int]]
