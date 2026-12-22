@@ -4031,8 +4031,29 @@ class ManaCrystal:
         return True
 
 
+# What cast_identify (server/spell_effect.c) says when it identified nothing.
+IDENTIFY_NOTHING_MESSAGE = re.compile(
+    r"^You can't reach anything unidentified in your inventory\.", re.I)
+IDENTIFY_TOO_STRONG_MESSAGE = re.compile(
+    r"^The .+ is too powerful for this identify!", re.I)
+# A cast the place refused (cast_spell): no fault of what cast it.
+CAST_BLOCKED_MESSAGE = re.compile(
+    r"^(?:Something blocks |Powerful countermagic cancels )", re.I)
+# A device that cannot fire now (types/rod.c).
+DEVICE_REFUSED_MESSAGE = re.compile(
+    r"^The .+ (?:whines for a while, but nothing happens|"
+    r"is impossible to handle for you)", re.I)
+
+
 class InventoryCapabilityTask(BotTask):
-    """Use a known spell or identified consumable/device for maintenance."""
+    """Use a known spell or identified consumable/device for maintenance.
+
+    One attempt uses one source. A source that had no effect gives way to
+    the others for MISS_SECONDS, and a wand that said poof is left out
+    until it is recharged (``candidates``); ``try_next`` says whether the
+    next one may be used at once. What was learned is kept on the client,
+    in memory only: after a restart an empty wand costs one more try.
+    """
 
     PURPOSE_IDENTIFY = "identify"
     PURPOSE_DISEASE = "disease"
@@ -4040,6 +4061,10 @@ class InventoryCapabilityTask(BotTask):
     PURPOSE_CONFUSION = "confusion"
     PURPOSE_DEPLETION = "depletion"
     TIMEOUT_SECONDS = 8.0
+    # A source without effect comes after every other one for this long.
+    MISS_SECONDS = 2 * 3600.0
+    # Above every source's level (_identify_limits).
+    NO_LEVEL_HELPS = 1_000_000
 
     def __init__(self, purpose: str):
         if purpose not in (
@@ -4051,13 +4076,62 @@ class InventoryCapabilityTask(BotTask):
         self.purpose = purpose
         self._source_tag = 0
         self._source_type = 0
+        # Kept from before its use, which may use it up.
+        self._source_level = 0
         self._previous_ranged_tag = 0
         self._unknown_tags: set[int] = set()
         self._feedback_start = 0
         self._sent_at = 0.0
+        # The same moment on the messages' clock, and their count then.
+        self._sent_wall = 0.0
+        self._sent_position = 0
         self._device_apply_at = 0.0
         self._restore_at = 0.0
         self._result: tuple[bool, str] | None = None
+        # Its device or spell had no effect, which cost no consumable.
+        self._gives_way = False
+
+    @staticmethod
+    def _misses(client: AtrinikClient) -> dict[tuple[str, int], tuple[int, float]]:
+        """Uses without effect in a row, and when the last was, per
+        (purpose, source tag)."""
+        misses = getattr(client, "capability_misses", None)
+        if misses is None:
+            misses = client.capability_misses = {}
+        return misses
+
+    @staticmethod
+    def _identify_limits(client: AtrinikClient) -> dict[int, int]:
+        """The highest source level that failed to identify each item tag."""
+        limits = getattr(client, "identify_limits", None)
+        if limits is None:
+            limits = client.identify_limits = {}
+        return limits
+
+    @staticmethod
+    def _level(item: Item) -> int:
+        match = re.search(r"\(lvl (\d+)\)", item.name)
+        return int(match.group(1)) if match else 0
+
+    @classmethod
+    def _unidentified_tags(cls, client: AtrinikClient) -> set[int]:
+        policy = InventoryPolicy()
+        return {item.tag for item in client.state.inventory
+                if cls._safe_item(item) and not policy.identified(item)}
+
+    @classmethod
+    def _miss_rank(cls, client: AtrinikClient, purpose: str, tag: int) -> int:
+        """0 for a source without a recent miss, else its misses in a row."""
+        count, at = cls._misses(client).get((purpose, tag), (0, 0.0))
+        return count if time.monotonic() - at < cls.MISS_SECONDS else 0
+
+    def try_next(self, client: AtrinikClient) -> bool:
+        """Whether, after this failure, another source without a recent miss
+        may be used at once. Not after a scroll or potion, so sources that
+        all fail cost at most one consumable per retry."""
+        return self._gives_way and any(
+            not self._miss_rank(client, self.purpose, item.tag)
+            for item in self.candidates(client, self.purpose)[:1])
 
     @staticmethod
     def _safe_item(item: Item) -> bool:
@@ -4066,7 +4140,12 @@ class InventoryCapabilityTask(BotTask):
 
     @classmethod
     def candidates(cls, client: AtrinikClient, purpose: str) -> list[Item]:
-        """Return usable sources in renewable/cheap-first order."""
+        """Return usable sources in renewable/cheap-first order.
+
+        A wand known to be empty is left out, and so is an identify source
+        no stronger than one that already failed on every unknown item she
+        carries. Sources with a recent miss come last, fewest misses first.
+        """
         policy = InventoryPolicy()
         spell_names = {
             cls.PURPOSE_IDENTIFY: ("identify",),
@@ -4094,6 +4173,7 @@ class InventoryCapabilityTask(BotTask):
             item for item in client.state.inventory
             if item.item_type in (c.TYPE_ROD, c.TYPE_WAND) and
             policy.identified(item) and cls._safe_item(item) and
+            not wand_known_empty(client, item) and
             any(name in item.name.casefold() for name in item_names)
         ]
         consumables = [
@@ -4104,9 +4184,21 @@ class InventoryCapabilityTask(BotTask):
         ]
         # Spells cost only regenerating SP; rods regenerate charges; wands and
         # finally one-shot consumables follow in that order.
-        devices.sort(key=lambda item: item.item_type != c.TYPE_ROD)
-        consumables.sort(key=lambda item: item.item_type != c.TYPE_SCROLL)
-        return spells + devices + consumables
+        # The strongest of a kind first: where it fails, a weaker one would.
+        devices.sort(key=lambda item: (
+            item.item_type != c.TYPE_ROD, -cls._level(item)))
+        consumables.sort(key=lambda item: (
+            item.item_type != c.TYPE_SCROLL, -cls._level(item)))
+        sources = spells + devices + consumables
+        if purpose == cls.PURPOSE_IDENTIFY and (
+                limits := cls._identify_limits(client)):
+            beaten = min((limits.get(tag, -1) for tag in
+                          cls._unidentified_tags(client)), default=-1)
+            # A spell or an unnamed level is not judged by its level.
+            sources = [item for item in sources
+                       if not 0 < cls._level(item) <= beaten]
+        return sorted(sources, key=lambda item: cls._miss_rank(
+            client, purpose, item.tag))
 
     def _remaining_unknown(self, client: AtrinikClient) -> set[int]:
         policy = InventoryPolicy()
@@ -4135,6 +4227,57 @@ class InventoryCapabilityTask(BotTask):
             return True
         return ailments.cured_text(self.purpose, [self._feedback(client)])
 
+    def _no_effect(self, client: AtrinikClient) -> str | None:
+        """Why the source just used had no effect, once the server said so
+        or TIMEOUT_SECONDS passed; None while that is open. Notes what it
+        says of the source, for the next pick (``candidates``)."""
+        if (self._source_type == c.TYPE_WAND and
+                observe_wand_feedback(client, self._source_tag, self._sent_wall)):
+            self._gives_way = True
+            return f"{self.purpose} wand is empty"
+        texts = [str(entry[3]).strip() for entry in
+                 client.state.messages_since(self._sent_position)
+                 if len(entry) > 3]
+
+        def said(pattern: re.Pattern) -> bool:
+            return any(pattern.match(text) for text in texts)
+        if said(CAST_BLOCKED_MESSAGE):
+            return f"{self.purpose} capability is blocked here"
+        nothing = (self.purpose == self.PURPOSE_IDENTIFY and
+                   said(IDENTIFY_NOTHING_MESSAGE))
+        refused = (self._source_type in (c.TYPE_ROD, c.TYPE_WAND) and
+                   said(DEVICE_REFUSED_MESSAGE))
+        if (not nothing and not refused and
+                time.monotonic() - self._sent_at <= self.TIMEOUT_SECONDS):
+            return None
+        reason = f"{self.purpose} capability produced no verified effect"
+        if (self._source_type not in (c.TYPE_SCROLL, c.TYPE_POTION) and
+                fire_refusal(client, self._sent_position)):
+            # The server dropped the FIRE itself: the source was never used.
+            return reason
+        if nothing and (level := self._source_level):
+            if not said(IDENTIFY_TOO_STRONG_MESSAGE):
+                # Not even refused: no source of any level reaches them.
+                level = self.NO_LEVEL_HELPS
+            limits = self._identify_limits(client)
+            for tag in self._remaining_unknown(client):
+                limits[tag] = max(level, limits.get(tag, 0))
+        self._note_miss(client)
+        return reason
+
+    def _note_miss(self, client: AtrinikClient) -> None:
+        key = self.purpose, self._source_tag
+        self._misses(client)[key] = (
+            self._miss_rank(client, *key) + 1, time.monotonic())
+        self._gives_way = self._source_type not in (
+            c.TYPE_SCROLL, c.TYPE_POTION)
+
+    def _sent(self, client: AtrinikClient) -> None:
+        """Note the moment before the source is used."""
+        self._sent_at = time.monotonic()
+        self._sent_wall = time.time()
+        self._sent_position = client.state.message_count
+
     async def _finish_after_device_restore(
             self, client: AtrinikClient, success: bool, reason: str) -> None:
         source = client.state.items.get(self._source_tag)
@@ -4153,11 +4296,7 @@ class InventoryCapabilityTask(BotTask):
         if self.status == TaskStatus.READY:
             await self.start(client)
             self._feedback_start = client.state.message_count
-            policy = InventoryPolicy()
-            self._unknown_tags = {
-                item.tag for item in client.state.inventory
-                if self._safe_item(item) and not policy.identified(item)
-            }
+            self._unknown_tags = self._unidentified_tags(client)
         if self._result is not None:
             source = client.state.items.get(self._source_tag)
             restore = client.state.items.get(self._previous_ranged_tag)
@@ -4174,11 +4313,10 @@ class InventoryCapabilityTask(BotTask):
             return
         if self._sent_at:
             if self._succeeded(client):
+                self._misses(client).pop((self.purpose, self._source_tag), None)
                 await self._finish_after_device_restore(client, True, "")
-            elif time.monotonic() - self._sent_at > self.TIMEOUT_SECONDS:
-                await self._finish_after_device_restore(
-                    client, False,
-                    f"{self.purpose} capability produced no verified effect")
+            elif (reason := self._no_effect(client)) is not None:
+                await self._finish_after_device_restore(client, False, reason)
             return
         if self._device_apply_at:
             await self.start_device_if_ready(client)
@@ -4190,6 +4328,7 @@ class InventoryCapabilityTask(BotTask):
         source = candidates[0]
         self._source_tag = source.tag
         self._source_type = source.item_type
+        self._source_level = self._level(source)
         if source.item_type in (c.TYPE_ROD, c.TYPE_WAND):
             if not source.flags & c.ITEM_APPLIED:
                 self._previous_ranged_tag = int(
@@ -4197,12 +4336,14 @@ class InventoryCapabilityTask(BotTask):
                 await client.apply(source.tag)
                 self._device_apply_at = time.monotonic()
                 return
+            self._sent(client)
             await client.fire(0)
         elif source.item_type == c.TYPE_SPELL:
+            self._sent(client)
             await client.fire(0, source.tag)
         else:
+            self._sent(client)
             await client.apply(source.tag)
-        self._sent_at = time.monotonic()
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder(
@@ -4215,10 +4356,11 @@ class InventoryCapabilityTask(BotTask):
             return False
         source = client.state.items.get(self._source_tag)
         if source is not None and source.flags & c.ITEM_APPLIED:
+            self._sent(client)
             await client.fire(0)
-            self._sent_at = time.monotonic()
             return True
         if time.monotonic() - self._device_apply_at > 3.0:
+            self._note_miss(client)
             self.fail(f"could not ready {self.purpose} device")
         return True
 

@@ -4051,6 +4051,17 @@ disease never ends by itself; only a cure removes it (server `disease.c`).
   poison. Any disease is cured that way, harmless or not; poison only with
   `POISON_CURE_SECONDS` (15 s) or more left. Blindness, slowness and
   paralysis have no cure and wear off.
+- **A source that does nothing gives way** (`InventoryCapabilityTask`; the
+  same for identify and depletion). A wand that says poof is known empty
+  and left out until it is recharged (`wand_known_empty`); she goes on to
+  the next source at once. Any other source without effect comes after the
+  rest for `MISS_SECONDS` (2 h). A spell or device gives way at once, a
+  scroll or potion only after the 30-minute back-off, so sources that all
+  fail cost one consumable per back-off. An identify that names its items
+  too powerful also rules out every source of that level or lower until she
+  carries another unknown item. All of this is kept in memory only: after a
+  restart an empty wand costs one more try. Scrolls of recharge go to her
+  recall wand alone.
 - **Else a trip, for a disease that costs her** (`_disease_cure_trip`), with
   3,000 copper or more: the nearest priest she can reach (cure disease,
   1,000 copper), ranked off the loop while she farms on; if none, or that

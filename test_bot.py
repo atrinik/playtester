@@ -64511,7 +64511,8 @@ from .test_knowledge import (CuriosityTests, KnowledgeCaptureTests,  # noqa: E40
                              SlowExamineTests)
 
 # Diseases, poison and their cures (test_ailments.py).
-from .test_ailments import (AilmentCureTests, StatusPacketTests)  # noqa: E402,F401
+from .test_ailments import (AilmentCureTests, CapabilitySourceTests,  # noqa: E402,F401
+                            StatusPacketTests)
 
 # Owner-started reading trips (test_reading.py).
 from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
