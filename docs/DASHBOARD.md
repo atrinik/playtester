@@ -62,7 +62,8 @@ nodes stood alone. The owner chose:
 | --- | --- |
 | How to group | Region, then place, then what she learned there; a "By topic" switch regroups the same nodes |
 | How to stay readable | Collapsed bubbles that open in place on a tap; where she is starts open; "Collapse all" resets |
-| What a text links to | Names already in her mind and the authored place and region names; "read here" solid, "about this" dashed |
+| What a text links to | Names already in her mind and the authored place and region names; "belongs here" solid, "about this" dashed |
+| What books, paintings and carried items hang off | What they are about, not where she read them; keys and special drops keep their place |
 
 **Regions and places.** A place is every map of one name in one region,
 so a library's floors or a town's maps are one place. Its region is the
@@ -76,6 +77,16 @@ folder is another). So a dungeon in no named region, spread over many maps
 of one name in one folder, is one place, and its name a place name to link
 by. The journal, quests, combat lessons and leads without a place have their
 own groups.
+
+**What belongs to a place.** NPCs, signs, magic mouths, doors, gates,
+levers and the server's lines about a map belong to the map she met them
+on. A key or special drop belongs to the one map the game's content puts
+it on, wherever she examined it. Books, paintings and every other item
+belong to none: they sit in the groups Books, Paintings and Items, and
+reach places, creatures, quests and items only by what their text names. A
+lead or a fact belongs where its source does. The details of such a node
+say "Read at" and the place; that is never a link. The rule and its
+reasons are in [LEARNING_AND_FEEDBACK.md](LEARNING_AND_FEEDBACK.md), 4.17.
 
 The page marks where she is only once the server has placed her map (in
 its next answer); until then her mark stays where she was. Without that
@@ -96,8 +107,8 @@ or more and not a common word ("Tower", "Shop") or a role ("Guard",
 them. A region of the same name as a place wins. An NPC is linked once, to
 their most recently seen row. A lesson whose kind ends in an attack or a
 spell ("rune of fire", "poison cloud") is no creature ("fire ant" is), and
-coins are no item. A text gets no link to itself, to where it was read
-(its place and the regions above it), to its NPC's other rows, or to an
+coins are no item. A text gets no link to itself, to where it
+belongs (its place and the regions above it), to its NPC's other rows, or to an
 item lead that came from it. Each text keeps at most eight about links.
 
 The route works these out only when asked (`links=1`, which the Mind page
@@ -106,7 +117,7 @@ kept for the same rows, and a new one is worked out off the event loop.
 
 **Drawing.** A closed bubble shows how many things it holds and grows with
 them. A link between hidden things is drawn between the bubbles that
-stand for them, once. Solid lines are "read here" (or one inside the
+stand for them, once. Solid lines are "belongs here" (or one inside the
 other); dashed lines are "about this". "By topic" groups the same nodes as
 people, places, items, creatures, quests and texts. "Expand all" opens
 every bubble; at most 180 nodes are drawn (where she is and the chosen
@@ -125,6 +136,12 @@ one node linked to nothing, and all 127 were drawn at once. Now they form
 two clusters (104 nodes, and the 23 of the combat lessons, as no text she
 read names those creatures yet), no node is linked to nothing, and the
 page opens on 14 bubbles.
+
+Those counts are from before books, paintings and items left the maps she
+read them on (2026-12-22, `app.js?v=61`). On her live data that evening 52
+of 83 leads hung off a library or wherever else she had read their book;
+now they sit under Books. The Items group links to nothing else until a
+text names an item in it.
 
 ## Data and polling
 
@@ -154,5 +171,5 @@ move. Selecting a node only redraws.
   Content-Security-Policy is unchanged.
 - Every control keeps its id, handler and behaviour. Stop is still one
   tap away in the Live view's HUD.
-- Asset versions: `app.js?v=60`, `style.css?v=28`. The home-lab role pins
+- Asset versions: `app.js?v=61`, `style.css?v=28`. The home-lab role pins
   these exact versions.

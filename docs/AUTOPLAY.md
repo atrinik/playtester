@@ -82,6 +82,14 @@ Not covered yet: levers, buttons and doors opened by what a sign says. She
 records what she would try at each one, and tries them only with the owner's
 `try_locks` flag (LEARNING_AND_FEEDBACK.md 4.4).
 
+## Places with no way back
+
+Some places can only be left by a key found there, or not on foot at all.
+`agenda.one_way_maps` finds them: the maps she can walk to from her savebed but
+not back from. She goes there only with a ready rod of recall, which her walk
+home uses, and does such a quest in one go: the walk out may need its reward.
+The search runs on the planner worker, once per set of keys.
+
 ## Exploring
 
 A candidate is a map she can reach from her savebed, has not seen, and that is

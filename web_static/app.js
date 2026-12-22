@@ -650,7 +650,7 @@ function renderSlowLists() {
   if (sig === lastSlowSig) return;
   lastSlowSig = sig;
   $("#quest-journal").innerHTML = (slow.quest_journal || []).map(q => `<div class="quest ${esc(q.status)}"><strong>${esc(q.name)}</strong><span class="flag">${esc(q.status)}</span></div>`).join("") || '<span class="muted">Journal not loaded — press Refresh.</span>';
-  $("#quests").innerHTML = (slow.quests || []).map(q => `<div class="quest"><strong>${esc(q.name)}</strong><button class="small" data-quest="${esc(q.name)}">Run</button><small>Level ${esc(q.suggested_level)} · ${esc(q.availability)}</small></div>`).join("");
+  $("#quests").innerHTML = (slow.quests || []).map(q => `<div class="quest"><strong>${esc(q.name)}</strong><button class="small" data-quest="${esc(q.name)}">Run</button><small>Level ${esc(q.suggested_level)} · ${esc(q.availability)}</small>${(q.requirements || []).map(r => `<small>${esc(r)}</small>`).join("")}</div>`).join("");
   $$("[data-quest]").forEach(b => (b.onclick = () => task(b, `Started quest ${b.dataset.quest}`, { type: "quest", name: b.dataset.quest })));
   // Spots come from the farming analyzer's ranking for the preferred objective.
   $("#farm-spot").innerHTML = (slow.farm_spots || []).map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("") || '<option value="">Waiting for the farming analyzer…</option>';
@@ -998,6 +998,11 @@ async function pollKnowledge() {
     if (r.ok) { const k = await r.json(); renderFacts(k); renderKnowledge(k); }
   } finally { knowledgeBusy = false; }
 }
+// Where a reading belongs, else where she read it.
+function readingPlace(o) {
+  const at = o.read_on || o;
+  return `${o.map && o.read_on ? `${esc(o.map)} · ` : ""}${o.read_on ? "read at " : ""}${esc(at.map)}${at.x == null ? "" : ` (${esc(at.x)}, ${esc(at.y)})`}`;
+}
 function renderKnowledge(k) {
   const counts = k.counts || {}, select = $("#knowledge-kind"), chosen = select.value;
   const kinds = Object.keys(counts).sort();
@@ -1011,7 +1016,7 @@ function renderKnowledge(k) {
   $("#knowledge").innerHTML = (k.observations || []).map(o => `<div class="reading">
     <div class="reading-head"><b>${esc(KIND_LABELS[o.source_kind] || o.source_kind)}</b><span>${esc(o.source_name || o.source_key)}</span><span class="flag">${esc(o.attribution)}</span>${o.seen > 1 ? `<span class="flag">×${esc(o.seen)}</span>` : ""}<time>${esc(when(o.last_at))}</time></div>
     <p>${esc(clean(o.text))}</p>
-    <small>${esc(o.map)}${o.x == null ? "" : ` (${esc(o.x)}, ${esc(o.y)})`} · ${esc(o.source_key)}</small>
+    <small>${readingPlace(o)} · ${esc(o.source_key)}</small>
   </div>`).join("") || '<span class="muted">Nothing read yet.</span>';
 }
 $("#knowledge-kind").onchange = pollKnowledge;
@@ -1869,7 +1874,10 @@ function placeLabel(path) {
 // Nodes keyed by id: {id, kind, label, texts, meta, links:Set, parent}.
 // Regions hold places (every map of one name in one region: a library's
 // floors are one place), places hold what she learned there. Edges are
-// "here" (read there, or one inside the other) or "about" (a text names it).
+// "here" (it belongs there, or one inside the other) or "about" (a text
+// names it). A book, a painting or an item belongs to no place (the server
+// blanks its map, unless the content places that item): it sits in a group
+// of its kind, and where she read it is only a line of its details.
 function knowledgeModel() {
   const k = mind.knowledge || {}, nodes = new Map(), edges = new Map();
   const add = (id, kind, label, extra = {}) => { let n = nodes.get(id); if (!n) { n = { id, kind, label, texts: [], meta: [], links: new Set(), parent: "", ...extra }; nodes.set(id, n); } return n; };
@@ -1901,6 +1909,15 @@ function knowledgeModel() {
     return id;
   };
   const hub = (kind, label) => add(`hub:${kind}`, kind, label, { hub: true }).id;
+  const LOOSE = { book: ["book", "Books"], scroll: ["book", "Books"], painting: ["painting", "Paintings"], item: ["item", "Items"], examine: ["item", "Items"], digest: ["journal", "Journal"] };
+  // Where a text sits: its place, or the group of what it is.
+  const seat = (map, kind) => map ? place(map) : LOOSE[kind] ? hub(...LOOSE[kind]) : "";
+  // Once a node, the newest (rows come newest first).
+  const readOn = (n, row) => {
+    if (!row.read_on || n.readOn) return;
+    n.readOn = row.read_on.map;
+    n.meta.push(`Read at ${placeLabel(n.readOn)}`);
+  };
   for (const key of Object.keys(TOPICS)) add(`topic:${key}`, "topic", TOPICS[key], { topic: true });
   // Where she is, once the server has placed her map (it does on its next
   // answer); until then where she was, so no stand-in place comes and goes.
@@ -1912,10 +1929,13 @@ function knowledgeModel() {
   for (const w of k.world || []) {
     const kind = w.kind === "digest" ? "journal" : KNOW_KINDS[w.kind] ? w.kind : "reading";
     const id = kind === "journal" ? `journal:${w.id}` : `${kind}:${w.source_key || w.id}`;
-    const n = add(id, kind, kind === "journal" ? `Journal, ${when(w.first_at)}` : (w.name || placeName(w.map)));
+    const n = add(id, kind, kind === "journal" ? `Journal, ${when(w.first_at)}` : (w.name || (w.map ? placeName(w.map) : KNOW_KINDS[kind][0].replace(/s$/, ""))));
     n.texts.push({ text: w.summary || w.text, full: w.text, at: w.last_at, by: w.read_by });
     n.at = Math.max(n.at || 0, w.last_at || 0);
-    if (w.map) { n.map = w.map; n.parent = place(w.map); link(id, n.parent); } else { n.parent = kind === "journal" ? hub("journal", "Journal") : region(""); link(id, n.parent); }
+    if (w.map) n.map = w.map;
+    readOn(n, w);
+    n.parent = seat(w.map, w.kind) || region("");
+    link(id, n.parent);
     byWorld.set(w.id, id);
   }
   for (const l of k.leads || []) {
@@ -1925,6 +1945,7 @@ function knowledgeModel() {
     n.meta.push(`${LEAD_KINDS[l.kind] || l.kind} · ${l.status}${l.note ? ` · ${l.note}` : ""}`);
     n.at = l.updated_at; n.map = l.map;
     const from = byWorld.get(l.knowledge_id);
+    readOn(n, l);
     n.parent = l.map ? place(l.map) : from ? nodes.get(from).parent : hub("lead", "Leads");
     link(id, from || n.parent);
   }
@@ -1949,7 +1970,8 @@ function knowledgeModel() {
     n.meta.push(`${f.status} · ${Math.round((f.confidence || 0) * 100)}%${String(f.parser || "").startsWith("llm/") ? " · hypothesis" : ""}`);
     n.at = f.updated_at;
     if (f.map) n.map = f.map;
-    n.parent = f.map ? place(f.map) : hub("fact", "Facts");
+    readOn(n, f);
+    n.parent = seat(f.map, "") || hub("fact", "Facts");
     link(id, n.parent);
   }
   for (const o of k.observations || []) {
@@ -1958,7 +1980,8 @@ function knowledgeModel() {
     if (n.texts.length < 5) n.texts.push({ text: o.text, at: o.last_at, by: KIND_LABELS[o.source_kind] || o.source_kind });
     n.at = Math.max(n.at || 0, o.last_at || 0);
     if (o.map) n.map = o.map;
-    n.parent = o.map ? place(o.map) : hub("reading", "Readings");
+    readOn(n, o);
+    n.parent = seat(o.map, o.source_kind) || hub("reading", "Readings");
     link(id, n.parent);
   }
   // What each text names (the server matched her own names and the
@@ -2029,7 +2052,8 @@ function graphSize() {
   return [Math.max(280, wrap.clientWidth || 600), Math.max(260, wrap.clientHeight || 380)];
 }
 // The grouping: by place (regions hold places, places what she learned
-// there, and the journal, quests and lessons their own groups) or by topic.
+// there, and books, paintings, items, the journal, quests and lessons their
+// own groups) or by topic.
 const GROUP_KEY = "observer.graph-group";
 const byTopic = () => mind.group === "topic";
 function inMode(v) { return byTopic() ? !v.hub : v.kind !== "topic"; }
@@ -2247,7 +2271,7 @@ function linkChips(label, ids, model) {
 }
 function renderGraphDetail() {
   const box = $("#m-graph-detail"), model = mind.model, v = model && mind.selected ? model.nodes.get(mind.selected) : null;
-  if (!v) { box.replaceChildren(node("span", "muted small", "Tap a bubble to open it, and a node to see what she knows about it and what it links to. Solid lines: read there; dashed: about.")); return; }
+  if (!v) { box.replaceChildren(node("span", "muted small", "Tap a bubble to open it, and a node to see what she knows about it and what it links to. Solid lines: belongs there; dashed: about.")); return; }
   const group = isGroup(v);
   const head = node("div", "reading-head");
   head.append(node("b", "", KNOW_KINDS[v.kind][0].replace(/s$/, "")), node("strong", "", v.label));

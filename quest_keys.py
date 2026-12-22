@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
-from . import planner, unlocks
+from . import unlocks
 
 
 def fetchable(graph: Any, access: Iterable[str], level: int) -> dict[str, tuple]:
@@ -32,11 +32,13 @@ def fetchable(graph: Any, access: Iterable[str], level: int) -> dict[str, tuple]
 
 
 def next_key(graph: Any, origin: tuple[str, tuple[int, int]], access: frozenset[str],
-             goals: tuple[str, ...], carriers: dict[str, tuple]) -> tuple[Any, str] | None:
+             goals: tuple[str, ...], level: int) -> tuple[Any, str] | None:
     """(carrier, lock id) of the key to fetch now on the way to every map of
-    ``goals``, or None when the ``carriers``' keys open no way. A few
-    whole-world searches: for the planner worker (PlannedKeys)."""
-    graph = graph.planner_view(planner.worker_generation())
+    ``goals``, or None when no key a carrier up to ``level`` holds opens one.
+    A few whole-world searches: for the planner worker (planner.Answers)."""
+    carriers = fetchable(graph, access, level)
+    if not carriers:
+        return None
     source, xy = origin
 
     def opens(keys: set[str]) -> bool:
@@ -60,37 +62,3 @@ def next_key(graph: Any, origin: tuple[str, tuple[int, int]], access: frozenset[
     return min(((carrier, lock_id) for lock_id in needed for carrier in carriers[lock_id]
                 if in_reach(carrier)),
                key=lambda found: (found[0].level, found[1]), default=None)
-
-
-class PlannedKeys:
-    """next_key's answers, worked out on the planner worker and kept while
-    her keys and her level stay the same."""
-
-    LIMIT = 64
-
-    def __init__(self, graph: Any):
-        self.graph = graph
-        self._jobs: dict[tuple, Any] = {}
-
-    def next(self, origin: tuple[str, tuple[int, int]], access: frozenset[str],
-             goals: Iterable[str], level: int) -> tuple[Any, str] | None | bool:
-        """The key to fetch, None for no way, or False while it is worked out."""
-        goals = tuple(sorted(set(goals)))
-        carriers = fetchable(self.graph, access, level)
-        if not carriers:
-            return None
-        key = (origin, access, goals, frozenset(carriers))
-        job = self._jobs.get(key)
-        if job is None:
-            if len(self._jobs) >= self.LIMIT:
-                self._jobs.clear()
-            self.graph.planner_view()
-            job = self._jobs[key] = planner.submit(
-                next_key, self.graph, origin, access, goals, carriers)
-        if not job.done():
-            return False
-        if job.cancelled() or job.exception() is not None:
-            # A replaced planner worker, or a start square she cannot stand on.
-            del self._jobs[key]
-            return None
-        return job.result()

@@ -16,10 +16,12 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from . import navigation, quest_keys, route_events, unlocks
+from . import (constants as c, navigation, planner, quest_keys, route_events,
+               unlocks)
 from .catalog_quest_tasks import (POLICIES, RECOMMENDED_QUEST_ORDER, active_part,
                                   quest_level, quest_transit_level)
 from .route_blocks import active_subjects, map_subject
@@ -50,6 +52,9 @@ EXPLORE_MAPS = 3
 # How a postponement by a locked door starts (Agenda._key).
 NO_WAY = "no way to"
 
+# What ends a trip as DANGER, in her decisions.
+DANGER_ACTIONS = ("death", "emergency-recall")
+
 # How a trip ended (Agenda.finish).
 DONE, FAILED, DANGER = "done", "failed", "danger"
 
@@ -67,6 +72,27 @@ class Choice:
     # For a key: the monster that carries it, and the lock it opens.
     carrier: Any = None
     lock_id: str = ""
+    # She cannot walk home from there: a quest is done in one go.
+    one_way: bool = False
+
+
+def one_way_maps(graph: Any, home: tuple[str, tuple[int, int]],
+                 access: Any) -> frozenset[str]:
+    """The maps she can walk to from ``home`` but not back from: one
+    whole-world search, for the planner worker (planner.Answers)."""
+    rooms, _, offsets, targets, *_ = graph._component_states(
+        *home, None, allow_locked=access)
+    entered_from: dict[int, list[int]] = defaultdict(list)
+    for room in range(len(rooms)):
+        for target in targets[offsets[room]:offsets[room + 1]]:
+            entered_from[target].append(room)
+    back, queue = {0}, [0]
+    while queue:
+        for room in entered_from[queue.pop()]:
+            if room not in back:
+                back.add(room)
+                queue.append(room)
+    return frozenset(path for path, _ in rooms) - {rooms[room][0] for room in back}
 
 
 def clock_text(at: float) -> str:
@@ -88,12 +114,19 @@ def rested(client: Any) -> bool:
                for now, most in (("hp", "maxhp"), ("sp", "maxsp")))
 
 
+def ready_rod(client: Any) -> bool:
+    """A rod of recall that can fire: her walk home uses it, but never a
+    wand or the spell (navigation.recall_home_walk)."""
+    return any(item.item_type == c.TYPE_ROD
+               for item in navigation.FarmTask.emergency_recall_candidates(client))
+
+
 class Agenda:
     def __init__(self, graph: Any):
         self.graph = graph
+        self.answers = planner.Answers(graph)
         self.why = ""
         self.postponed: dict[str, str] = {}
-        self.keys = quest_keys.PlannedKeys(graph)
         self._readable: frozenset[str] | None = None
         self._content: Any = None
 
@@ -126,12 +159,15 @@ class Agenda:
                 float(value.get("until") or 0.0) + FORGET_SECONDS > now}
         if row is not None:
             kept[key] = row
-        newest = sorted(kept.items(), key=lambda pair: -float(pair[1]["until"]))
+        # Too many: maps she has merely seen go first, never a wait.
+        newest = sorted(kept.items(), key=lambda pair: (
+            pair[1].get("why") == "seen", -float(pair[1]["until"])))
         client.set_outing_tries(dict(newest[:MAX_TRIES]))
 
     def finish(self, client: Any, choice: Choice, ended: str, why: str = "",
-               *, now: float | None = None) -> str:
-        """Keep how ``choice`` ended; how long it waits, as text."""
+               *, since: float = 0.0, now: float | None = None) -> str:
+        """Keep how ``choice``, started at ``since``, ended; how long it
+        waits, as text."""
         now = time.time() if now is None else now
         if choice.kind == EXPLORE:
             self._keep(client, EXPLORE, {
@@ -151,16 +187,19 @@ class Agenda:
         row.update(until=until, level=quest_transit_level(client), why=why[:300])
         self._keep(client, choice.key, row, now)
         if ended == DANGER:
-            self._avoid_death_map(client, choice, until)
+            self._avoid_danger_map(client, choice, since, until)
         return f"tries again after {clock_text(until)}"
 
     @staticmethod
-    def _avoid_death_map(client: Any, choice: Choice, until: float) -> None:
-        """The next try goes round the map she died on, when there is a way
-        round (navigation relaxes a hazard only without one)."""
+    def _avoid_danger_map(client: Any, choice: Choice, since: float,
+                          until: float) -> None:
+        """The next try goes round the map she died on or recalled from,
+        when there is a way round (navigation relaxes a hazard only without
+        one)."""
         path = next((str(record.get("map") or "")
                      for record in reversed(getattr(client, "decision_history", ()))
-                     if record.get("action") == "death"), "")
+                     if record.get("action") in DANGER_ACTIONS and
+                     float(record.get("time") or 0.0) >= since), "")
         goals = set(choice.maps)
         if choice.quest:
             goals.update(quest_maps(client, choice.quest))
@@ -181,19 +220,30 @@ class Agenda:
         if reach is None:
             self.why = "working out where she can go"
             return None
-        return (self._quest(client, reach, now) or
-                self._key(client, reach, origin, access, now) or
-                self._explore(client, reach, now))
+        # Where she cannot walk home from she goes only with a ready rod.
+        answered, one_way = self.answers.ask(one_way_maps, origin[:2], access)
+        if not answered or one_way is None:
+            self.why = "working out where she can come back from"
+            return None
+        return (self._quest(client, reach, one_way, now) or
+                self._key(client, reach, one_way, origin[:2], access, now) or
+                self._explore(client, reach, one_way, now))
 
-    def _quest(self, client: Any, reach: Iterable[str], now: float) -> Choice | None:
+    def _quest(self, client: Any, reach: Iterable[str], one_way: Iterable[str],
+               now: float) -> Choice | None:
         """The first open quest nothing postpones; started ones first."""
         quests = client.state.quests
         names = [name for name in RECOMMENDED_QUEST_ORDER if name in POLICIES and
                  (name not in quests or quests[name].status != "completed")]
         postponed = {name: self.quest_refusal(client, name, reach, now) for name in names}
-        self._note_postponed(client, {name: why for name, why in postponed.items() if why})
+        stranded = {name for name in names if not postponed[name] and
+                    not set(one_way).isdisjoint(quest_maps(client, name))}
+        if not ready_rod(client):
+            postponed.update(dict.fromkeys(
+                stranded, "no way to walk home, and no ready rod of recall"))
         ready = sorted((name for name in names if not postponed[name]),
                        key=lambda name: name not in quests)
+        self._note_postponed(client, {name: why for name, why in postponed.items() if why})
         if not ready:
             self.why = ("every open quest waits" if names else "every quest is done")
             return None
@@ -202,7 +252,7 @@ class Agenda:
         why = ("she has started it" if name in quests else
                "the next open quest within her strength")
         return Choice(QUEST, f"quest:{name}", f"Quest: {name}" + (f" ({part})" if part else ""),
-                      why, quest=name)
+                      why, quest=name, one_way=name in stranded)
 
     def quest_refusal(self, client: Any, name: str, reach: Iterable[str],
                       now: float) -> str:
@@ -231,23 +281,27 @@ class Agenda:
                 return refused
         return ""
 
-    def _key(self, client: Any, reach: Iterable[str], origin: tuple, access: Any,
-             now: float) -> Choice | None:
+    def _key(self, client: Any, reach: Iterable[str], one_way: Iterable[str],
+             home: tuple, access: Any, now: float) -> Choice | None:
         """The key to fetch for the first quest a locked door holds up."""
         if access is True:
             return None
         level = quest_transit_level(client)
         for name, why in list(self.postponed.items()):
-            if not why.startswith(NO_WAY):
+            goals = tuple(path for path in quest_maps(client, name) if path not in reach)
+            if not goals or not why.startswith(NO_WAY):
                 continue
-            goals = [path for path in quest_maps(client, name) if path not in reach]
-            found = self.keys.next(origin[:2], frozenset(access), goals, level)
-            if found is False:
+            answered, found = self.answers.ask(
+                quest_keys.next_key, home, frozenset(access), goals, level)
+            if not answered:
                 self.why = f"working out which keys {name} needs"
                 return None
             if found is None:
                 continue
             carrier, lock_id = found
+            if carrier.map_path in one_way and not ready_rod(client):
+                self.why = f"{carrier.key_name}: no way to walk home, and no ready rod of recall"
+                continue
             key = f"key:{lock_id}"
             waits = (self.waits(client, key, now) or
                      self._map_refusal(client, carrier.map_path))
@@ -272,7 +326,8 @@ class Agenda:
                 client.record_action("quest-postponed", f"{name}: {why}")
         self.postponed = postponed
 
-    def _explore(self, client: Any, reach: Iterable[str], now: float) -> Choice | None:
+    def _explore(self, client: Any, reach: Iterable[str], one_way: Iterable[str],
+                 now: float) -> Choice | None:
         """An unseen map near her strength: a new region first, then one with
         something to hear or read, then the nearest."""
         waits = self.waits(client, EXPLORE, now)
@@ -283,8 +338,10 @@ class Agenda:
         limit = quest_transit_level(client) + NEAR_LEVELS
         quarantine = getattr(client.state, "farm_zone_quarantine", {}) or {}
         nodes = self.graph.nodes
+        if ready_rod(client):
+            one_way = ()
         unseen = {path for path in reach
-                  if path not in seen and not nodes[path].pvp and
+                  if path not in seen and path not in one_way and not nodes[path].pvp and
                   "/apartments/" not in path and
                   float(quarantine.get(path, 0.0) or 0.0) <= now and
                   map_level(self.graph, path) <= limit and

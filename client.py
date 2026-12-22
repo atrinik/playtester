@@ -831,7 +831,9 @@ class AtrinikClient:
                 for key, row in (tries.items() if isinstance(tries, dict) else ())
                 if isinstance(row, dict) and
                 isinstance(row.get("until"), (int, float)) and
-                math.isfinite(row["until"])}
+                math.isfinite(row["until"]) and
+                all(isinstance(row.get(name, 0), kind) for name, kind in (
+                    ("level", (int, type(None))), ("deaths", int), ("fails", int)))}
             hazards = record.get("route_hazards", {})
             self.state.route_hazards = {
                 str(path): float(until)
