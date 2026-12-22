@@ -45,7 +45,7 @@ from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_far
                          ShopUpgradeSweepTask, WorldGraph, key_hunt_retry_at)
 from . import route_blocks
 from . import terrain
-from . import embeddings, internals, knowledge_links, route_events, route_shadow, sera_chat, storage
+from . import embeddings, internals, knowledge, knowledge_links, route_events, route_shadow, sera_chat, storage
 from .choices import ChoiceBroker
 from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
@@ -684,7 +684,7 @@ class DashboardState:
             paths = sorted({str(p) for p in paths if p})
             key = json.dumps([id(graph), len(getattr(graph, "nodes", ()) or ()), here, paths,
                               [(r.get("id"), r.get("last_at"), r.get("map"), r.get("name")) for r in world],
-                              [(r.get("id"), r.get("updated_at"), r.get("subject")) for r in leads],
+                              [(r.get("id"), r.get("updated_at"), r.get("map"), r.get("subject")) for r in leads],
                               quests, [t.get("kind") for t in lessons]], default=str)
             cached = getattr(self, "_mind_links_cache", None)
             if cached is not None and cached[0] == key:
@@ -1835,6 +1835,10 @@ class WebControlServer:
                     observations, counts, busy = [], {}, True
                     facts, fact_counts, hypothesis_counts = [], {}, {}
                     world, world_counts, leads = [], {}, []
+            # Where each row belongs, which is not always where she read it.
+            content = getattr(self.client, "authored_content", None)
+            world, leads, facts, observations = (
+                knowledge.placed(rows, content) for rows in (world, leads, facts, observations))
             # Where each row sits and what each text is about, from the
             # full texts (knowledge_links.py), for the Mind graph: only on
             # ?links=1 (Sera's chat tool reads this route too, and its
@@ -1842,7 +1846,9 @@ class WebControlServer:
             places = {}
             if (params.get("links") or [""])[0] == "1":
                 places = await self.dashboard.mind_links(world, leads, [
-                    *(row.get("map") for row in facts), *(row.get("map") for row in observations)])
+                    *(row.get("map") for row in (*facts, *observations)),
+                    *(row["read_on"]["map"] for row in (*world, *leads, *facts, *observations)
+                      if "read_on" in row)])
             # A short excerpt each: the chat's context is small, and
             # search_knowledge finds the full text by meaning.
             world = [{**row, "text": str(row.get("text") or "")[:WORLD_EXCERPT]}
@@ -2098,6 +2104,12 @@ class WebControlServer:
         if not text:
             return 400, {"error": "say what to look for"}
         hits = await service.search_async(text, SEARCH_SCOPES[scope], limit=limit, role=role)
+        if hits and scope == "knowledge":
+            # A text found by meaning says where it belongs, as above.
+            content = getattr(self.client, "authored_content", None)
+            hits = [{**hit, "meta": knowledge.place(hit["meta"], hit["meta"].get("source"),
+                                                    hit["meta"].get("name"), content)}
+                    for hit in hits]
         result: dict[str, Any] = {"enabled": True, "scope": scope, "model": service.model,
                                   "hits": [] if hits is None else hits}
         if scope == "situations":

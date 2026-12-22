@@ -755,7 +755,9 @@ TOOLS: tuple[Tool, ...] = (
           "her world knowledge under 'world' (NPC dialogue, books, signs, "
           "paintings and item stories she met, newest first, with 'world_counts' "
           "by kind) and her 'leads' (places, quests and item hints a local "
-          "model drew from it, label 'lead'). Never present a hypothesis "
+          "model drew from it, label 'lead'). A row's 'map' is the place it "
+          "belongs to; 'read_on' is only where she happened to read or examine "
+          "it, never what it is about. Never present a hypothesis "
           "or a lead as true.", get_knowledge, {
               "kind": _string("Only observations of this source kind (see 'counts')."),
               "limit": _integer("Newest observations to return.", minimum=1, maximum=200),
@@ -787,7 +789,8 @@ TOOLS: tuple[Tool, ...] = (
     _read("search_knowledge", "Search her knowledge",
           "Search, by meaning, the lore books, scrolls, quest texts and NPC dialogue "
           "she has read, for text related to a question. Each hit has its source, "
-          "name, map and similarity (0 to 1). Off (enabled false, no hits) unless "
+          "name, similarity (0 to 1) and the 'map' it belongs to, if any; "
+          "'read_on' is only where she read it, not what it is about. Off (enabled false, no hits) unless "
           "the owner set an embedding endpoint.", search_knowledge, {
               "query": _string("What to look for, in plain words.", minLength=1,
                                maxLength=500, pattern=NON_BLANK),
