@@ -126,6 +126,14 @@ def _limit(params: dict[str, list[str]], key: str, default: int) -> int:
     return max(1, min(value, WORLD_LIMIT))
 
 
+def _excerpt(row: dict[str, Any]) -> dict[str, Any]:
+    """The row with at most WORLD_EXCERPT characters of its text, and how
+    many were left out (``cut``) if any were."""
+    text = str(row.get("text") or "")
+    left = len(text) - WORLD_EXCERPT
+    return {**row, "text": text[:WORLD_EXCERPT], **({"cut": left} if left > 0 else {})}
+
+
 def _knowledge_rows(memory: BotMemory, character: str,
                     params: dict[str, list[str]]) -> tuple[Any, ...]:
     """/api/knowledge's rows and counts. A locked database raises at once
@@ -718,16 +726,20 @@ class DashboardState:
             here = str(getattr(game_map, "path", "") or "")
             paths = sorted({str(p) for p in paths if p})
             items = sorted(set(items))
-            key = json.dumps([id(graph), len(getattr(graph, "nodes", ()) or ()), here, paths,
+            # What the texts name: scanned again only when a text or a name
+            # changed, not when she walked.
+            texts = json.dumps([id(graph), len(getattr(graph, "nodes", ()) or ()),
                               [(r.get("id"), r.get("last_at"), r.get("map"), r.get("name")) for r in world],
                               [(r.get("id"), r.get("updated_at"), r.get("map"), r.get("subject")) for r in leads],
                               quests, [t.get("kind") for t in lessons], items], default=str)
+            key = (texts, here, tuple(paths))
             cached = getattr(self, "_mind_links_cache", None)
             if cached is not None and cached[0] == key:
                 return cached[1]
+            about = cached[1]["about"] if cached is not None and cached[0][0] == texts else None
             found = await asyncio.to_thread(
                 knowledge_links.mind_links, graph, world, leads, quests, lessons,
-                here=here, paths=paths, items=items)
+                here=here, paths=paths, items=items, about=about)
             self._mind_links_cache = (key, found)
             return found
         except Exception:
@@ -1838,11 +1850,7 @@ class WebControlServer:
                      for row in observations if row.get("source_kind") in knowledge.EXAMINED])
             # A short excerpt each: the chat's context is small, and
             # search_knowledge finds the full text by meaning.
-            world = [{**row, "text": str(row.get("text") or "")[:WORLD_EXCERPT]}
-                     for row in world]
-            if "per_source" in params:
-                observations = [{**row, "text": str(row.get("text") or "")[:WORLD_EXCERPT]}
-                                for row in observations]
+            world = [_excerpt(row) for row in world]
             await self._reply(writer, 200, _json_bytes({
                 "observations": observations, "counts": counts, "busy": busy,
                 "facts": facts, "fact_counts": fact_counts,

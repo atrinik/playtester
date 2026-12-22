@@ -1898,13 +1898,15 @@ function knowledgeModel() {
   };
   const regions = k.regions || {}, places = k.places || {};
   const pathOf = new Map(Object.entries(places).map(([path, p]) => [p.key, path]));
+  // Regions that lie in each other (a mistake in the content) lie in none.
+  const loops = key => { const seen = new Set(); for (let up = (regions[key] || {}).parent; up && !seen.has(up); up = (regions[up] || {}).parent) { if (up === key) return true; seen.add(up); } return false; };
   // A region, inside the region it lies in; "Elsewhere" for none.
   const region = (key, depth = 0) => {
     const id = `region:${key || ""}`;
     if (nodes.has(id)) return id;
     const r = regions[key];
     const n = add(id, "region", key ? (r && r.name) || key : "Elsewhere", { meta: key ? [] : ["Places in no region of their own"] });
-    if (r && r.parent && depth < 12) { n.parent = region(r.parent, depth + 1); link(id, n.parent, "lies"); }
+    if (r && r.parent && depth < 12 && !loops(key)) { n.parent = region(r.parent, depth + 1); link(id, n.parent, "lies"); }
     return id;
   };
   const place = path => {
@@ -1933,7 +1935,7 @@ function knowledgeModel() {
     const kind = w.kind === "digest" ? "journal" : KNOW_KINDS[w.kind] ? w.kind : "reading";
     const id = kind === "journal" ? `journal:${w.id}` : `${kind}:${w.source_key || w.id}`;
     const n = add(id, kind, kind === "journal" ? `Journal, ${when(w.first_at)}` : (w.name || (w.map ? placeName(w.map) : KNOW_KINDS[kind][0].replace(/s$/, ""))));
-    n.texts.push({ text: w.summary || w.text, full: w.text, at: w.last_at, by: w.read_by });
+    n.texts.push({ text: w.summary || w.text, full: w.text, cut: w.summary ? 0 : w.cut || 0, at: w.last_at, by: w.read_by });
     n.at = Math.max(n.at || 0, w.last_at || 0);
     if (w.map) n.map = w.map;
     readOn(n, w);
@@ -1941,19 +1943,24 @@ function knowledgeModel() {
     byWorld.set(w.id, id);
     if (w.source_key && kind !== "journal") bySource.set(w.source_key, id);
   }
+  // How many of a source's texts did not come with the answer.
+  const counted = (n, o) => { n.got = (n.got || 0) + 1; n.more = Math.max(0, (o.texts || 0) - n.got); };
   for (const o of k.observations || []) {
     // A text kept as world knowledge too is one node, not two.
     const twin = bySource.get(o.source_key);
     if (twin && !twin.startsWith("reading:")) {
-      const n = nodes.get(twin);
-      if (o.text && !n.texts.some(t => (t.full || "").slice(0, 60) === o.text.slice(0, 60))) n.texts.push({ text: o.text, full: o.text, at: o.last_at });
+      const n = nodes.get(twin), same = n.texts.find(t => (t.full || "").slice(0, 60) === (o.text || "").slice(0, 60));
+      if (!same) n.texts.push({ text: o.text, full: o.text, at: o.last_at });
+      // The whole text, where the other row had only its start.
+      else if (same.cut) Object.assign(same, { text: o.text, full: o.text, cut: 0 });
+      counted(n, o);
       continue;
     }
     const id = `reading:${o.source_key}`;
     const n = add(id, "reading", o.source_name || KIND_LABELS[o.source_kind] || o.source_kind);
     n.texts.push({ text: o.text, at: o.last_at, by: KIND_LABELS[o.source_kind] || o.source_kind });
     n.examined = o.source_kind === "examine";
-    n.more = Math.max(0, (o.texts || 0) - n.texts.length);
+    counted(n, o);
     n.at = Math.max(n.at || 0, o.last_at || 0);
     if (o.map) n.map = o.map;
     readOn(n, o);
@@ -2046,6 +2053,9 @@ function graphTree(model, mode) {
   }
   const near = new Map([...nodes.keys()].map(id => [id, new Set()]));
   for (const e of model.edges.values()) if (nodes.has(e.from) && nodes.has(e.to)) { near.get(e.from).add(e.to); near.get(e.to).add(e.from); }
+  // A topic with nothing in it is not drawn.
+  for (const [id, v] of nodes) if (v.kind === "topic" && !kids.has(id)) nodes.delete(id);
+  if (kids.has("")) kids.set("", kids.get("").filter(id => nodes.has(id)));
   // An area is one only once it holds something; until then it is a dot.
   const areas = new Set([...nodes.keys()].filter(id => isArea(id) && kids.has(id)));
   return { nodes, kids, box, areas, near, parentOf, isArea, isGroup, above, anchor };
@@ -2094,12 +2104,12 @@ function packGraph(tree, aspect) {
       for (const [id] of b.at) for (const other of tree.near.get(id)) if (other !== centre && at.has(other)) { const p = at.get(other); cx += p[0]; cy += p[1]; n++; }
       if (n) { cx = Math.round(cx / n / PITCH) * PITCH; cy = Math.round(cy / n / PITCH) * PITCH; }
       // Bigger steps for a big group, or the search takes too long.
-      const size = `${b.w}x${b.h}`, step = Math.max(1, Math.floor(Math.min(b.w, b.h) / PITCH / 8));
-      for (let i = n ? 0 : resume.get(size) || 0; ; i++) {
+      const size = `${b.w}x${b.h}@${cx},${cy}`, step = Math.max(1, Math.floor(Math.min(b.w, b.h) / PITCH / 8));
+      for (let i = resume.get(size) || 0; ; i++) {
         const p = lattice(wide, i + 1)[i], o = [p[0] * step, p[1] * step], r = around(cx + o[0], cy + o[1], b.w, b.h);
         if (rects.some(x => overlaps(x, r))) continue;
         rects.push(r);
-        if (!n) resume.set(size, i + 1);
+        resume.set(size, i + 1);
         for (const [id, x, y] of b.at) at.set(id, [x + cx + o[0], y + cy + o[1]]);
         break;
       }
@@ -2214,10 +2224,10 @@ function graphMemory(mode) {
   if (mind.kept[mode]) return mind.kept[mode];
   let had = null;
   try { had = JSON.parse(localStorage.getItem(GRAPH_KEY + mode)); } catch { /* private mode, or not ours */ }
-  const ok = had && typeof had === "object" ? had : {};
-  const at = new Map(Object.entries(ok.at || {}).filter(([, p]) => Array.isArray(p) && p.every(Number.isFinite)).map(([id, p]) => [id, { x: p[0], y: p[1] }]));
+  const ok = had && typeof had === "object" ? had : {}, list = x => Array.isArray(x) ? x : [];
+  const at = new Map(Object.entries(ok.at || {}).filter(([, p]) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)).map(([id, p]) => [id, { x: p[0], y: p[1] }]));
   const view = ok.view && [ok.view.zoom, ok.view.x, ok.view.y].every(Number.isFinite) && ok.view.zoom > 0 ? ok.view : null;
-  return mind.kept[mode] = { at, folded: new Set(ok.folded || []), hidden: new Set(ok.hidden || []), view };
+  return mind.kept[mode] = { at, folded: new Set(list(ok.folded)), hidden: new Set(list(ok.hidden)), view };
 }
 let graphSaving = 0;
 function saveGraph() {
@@ -2334,6 +2344,8 @@ function graphLabels() {
 }
 const OWN_SIZE = "font-size text-max-width text-margin-y text-background-padding";
 const edgeWords = e => { const word = e.type === "here" ? { npc: "met here", sign: "stands here", fact: "true here" }[(mind.model.nodes.get(e.from) || {}).kind] || RELATIONS.here[0] : RELATIONS[e.type][0]; return e.n > 1 ? `${word} ×${e.n}` : word; };
+const GRAPH_FAILED = "The graph could not be drawn. Knowledge and lore, below, has all of it as text.";
+function graphNote(text) { const note = $("#m-graph-note"); note.textContent = text; note.hidden = !text; }
 // Bring the drawing up to date: only what is new, gone or changed is
 // touched, and what is already drawn is never moved.
 function renderGraph() {
@@ -2344,11 +2356,15 @@ function renderGraph() {
   const tree = mind.tree = graphTree(model, mind.group);
   renderGraphChips(tree);
   const cy = openGraph();
-  if (!cy) return;
-  // The first picture waits for her quests and lessons (another poll), so
-  // they are laid out with the rest; not for ever.
-  if (!memory.at.size && !Object.keys(slow).length && Date.now() - mind.since < 12000) { mind.waiting = true; return; }
-  mind.waiting = false;
+  if (!cy) { if (typeof cytoscape !== "function") graphNote(GRAPH_FAILED); return; }
+  // The first picture is kept, so it waits for all of her knowledge, and for
+  // her quests and lessons (another poll); a bot without a map graph gets
+  // one after a minute.
+  const waited = Date.now() - mind.since, k = mind.knowledge;
+  const ready = wholeAnswer(k) || (!k.busy && waited > 60000 && (k.world || []).length > 0);
+  mind.waiting = !memory.at.size && (!ready || (!Object.keys(slow).length && waited < 12000));
+  graphNote(mind.waiting ? "Waiting for her knowledge…" : "");
+  if (mind.waiting) return;
   const at = arrangeGraph(tree, memory.at, Math.min(2.4, Math.max(0.7, wrap.clientWidth / wrap.clientHeight)));
   let placed = false;
   for (const [id, p] of at) if (!memory.at.has(id)) { memory.at.set(id, p); placed = true; }
@@ -2422,8 +2438,13 @@ function revealNode(id, scroll) {
   if (byTopic() && v.hub || !byTopic() && v.kind === "topic") return;
   const memory = kept();
   memory.hidden.delete(v.kind);
-  if (mind.tree) for (const up of mind.tree.above(id)) memory.folded.delete(up);
+  const tree = mind.tree;
+  if (tree) for (const up of tree.above(id)) memory.folded.delete(up);
   mind.selected = id;
+  // A group shows for what it holds or what names it: those kinds on too.
+  if (tree && tree.isGroup(id) && !(mind.plan && mind.plan.nodes.some(n => n.id === id))) {
+    for (const x of tree.nodes.values()) if (tree.near.get(id).has(x.id) || tree.above(x.id).includes(id)) memory.hidden.delete(x.kind);
+  }
   saveGraph(); renderGraph(); goToNode(id);
   if (scroll) $("#m-graph-wrap").scrollIntoView({ block: "nearest", behavior: stillMotion() ? "auto" : "smooth" });
 }
@@ -2448,8 +2469,8 @@ function linkSentence(id) {
   const e = mind.plan && mind.plan.edges.find(x => x.id === id), name = x => (mind.model.nodes.get(x) || {}).label || x;
   return e ? `${name(e.from)} — ${edgeWords(e)}${e.term && e.n === 1 ? ` (“${e.term}”)` : ""} — ${name(e.to)}` : "";
 }
-// The keyboard: the arrows step to the nearest node that way, Enter folds or
-// opens a group, + and - zoom, 0 shows everything, Escape lets go.
+// The keyboard: the arrows step to the nearest node that way, Page Up and
+// Page Down out to its group and back in, Enter folds or opens a group, + and - zoom, 0 shows everything, Escape lets go.
 function stepGraph(dx, dy) {
   const cy = mind.cy, dots = cy.nodes("[area = 0]"), from = cy.getElementById(mind.selected);
   if (!dots.length) return;
@@ -2463,10 +2484,18 @@ function stepGraph(dx, dy) {
   });
   if (best) { chooseInGraph(best.id()); goToNode(best.id()); }
 }
+// Out to the group around the chosen node, or in to the first thing it holds.
+function stepLevel(out) {
+  const plan = mind.plan, tree = mind.tree;
+  if (!plan || !tree) return;
+  const to = out ? tree.parentOf(mind.selected) : (plan.nodes.find(n => tree.parentOf(n.id) === mind.selected) || {}).id;
+  if (to) { chooseInGraph(to); goToNode(to); }
+}
 $("#m-graph-wrap").addEventListener("keydown", e => {
   if (!mind.cy || e.ctrlKey || e.metaKey || e.altKey || e.target !== e.currentTarget) return;
   const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
   if (step) stepGraph(...step);
+  else if (e.key === "PageUp" || e.key === "PageDown") stepLevel(e.key === "PageUp");
   else if (e.key === "Enter" || e.key === " ") foldGroup(mind.selected);
   else if (e.key === "+" || e.key === "=") zoomGraph(1.3);
   else if (e.key === "-") zoomGraph(1 / 1.3);
@@ -2557,6 +2586,7 @@ function renderGraphBound() {
   note.textContent = out.length ? `Not everything is drawn, only ${out.join(", ")}; the rest is in her memory.` : "";
   note.hidden = !out.length;
 }
+const wholeText = t => `${clean(t.text)}${t.cut ? `… (${t.cut.toLocaleString()} more characters in her memory)` : ""}`;
 function linkChips(label, ids, model) {
   const row = node("div", "m-links"), most = 24;
   row.append(node("small", "muted", label));
@@ -2578,7 +2608,14 @@ function linkChips(label, ids, model) {
 const GRAPH_HINT = "Tap a dot, a link or an area to see what she knows about it. Drag to move, pinch or scroll to zoom; names appear as you come closer. Double-tap a place or area to fold it.";
 function renderGraphDetail() {
   const box = $("#m-graph-detail"), model = mind.model, tree = mind.tree;
-  const show = (parts, sig) => { if (box.dataset.sig === sig) return; box.dataset.sig = sig; box.replaceChildren(...parts); };
+  const show = (parts, sig) => { 
+    if (box.dataset.sig === sig) return;
+    // The keyboard stays in the panel, on Fold where that was pressed.
+    const at = document.activeElement, inside = at !== box && box.contains(at), fold = inside && at.dataset.fold;
+    box.dataset.sig = sig;
+    box.replaceChildren(...parts);
+    if (inside) ((fold && $("#m-graph-detail [data-fold]")) || box).focus({ preventScroll: true });
+  };
   const v = model && tree && tree.nodes.get(mind.selected);
   if (!v) {
     const e = mind.plan && mind.plan.edges.find(x => x.id === mind.selected);
@@ -2596,13 +2633,13 @@ function renderGraphDetail() {
   const parts = [head], sig = [v.id, v.label, v.at, v.texts, v.meta, count, folded, v.id === model.here];
   if (group && (count || folded)) {
     const fold = node("button", "secondary small", folded ? "Open" : "Fold");
-    fold.type = "button"; fold.onclick = () => foldGroup(v.id);
+    fold.type = "button"; fold.dataset.fold = "1"; fold.onclick = () => foldGroup(v.id);
     head.append(fold);
   }
   const up = tree.above(v.id).map(id => tree.nodes.get(id).label).reverse();
   if (up.length) parts.push(node("small", "muted", up.join(" · ")));
   for (const m of v.meta.slice(0, 6)) parts.push(node("small", "", m));
-  for (const t of v.texts.slice(0, 6)) if (t.text) parts.push(node("p", "", clean(t.text)));
+  for (const t of v.texts.slice(0, 6)) if (t.text) parts.push(node("p", "", wholeText(t)));
   const more = Math.max(0, v.texts.length - 6) + (v.more || 0);
   if (more) parts.push(node("small", "muted", `and ${more} earlier text${more === 1 ? "" : "s"} in her memory`));
   // What it holds, then its links by what they mean.
@@ -2628,7 +2665,7 @@ function renderLore() {
   const groups = LORE_ORDER.map(kind => [kind, [...model.nodes.values()].filter(v => v.kind === kind && !v.hub && matches(v)).sort((a, b) => (b.at || 0) - (a.at || 0))]).filter(([, list]) => list.length);
   const k = mind.knowledge || {};
   const wc = k.world_counts || {}, total = Object.values(wc).reduce((a, b) => a + b, 0);
-  $("#m-lore-summary").textContent = `${total.toLocaleString()} texts read (${Object.entries(wc).map(([x, n]) => `${n} ${x === "digest" ? "journal" : x}`).join(", ") || "none yet"}) · ${(k.leads || []).length} leads · ${Object.values(k.fact_counts || {}).reduce((a, b) => a + b, 0)} facts${k.busy ? " · her memory is busy; trying again shortly" : ""}`;
+  $("#m-lore-summary").textContent = `${total.toLocaleString()} texts read (${Object.entries(wc).map(([x, n]) => `${n} ${x === "digest" ? "journal" : x}`).join(", ") || "none yet"}) · ${(k.leads || []).length} leads · ${Object.values(k.fact_counts || {}).reduce((a, b) => a + b, 0)} facts${k.busy || k.late ? " · her memory is busy; trying again shortly" : ""}`;
   const sections = groups.map(([kind, list]) => {
     const box = node("details", `m-group kind-${kind}`);
     box.open = !!q || loreOpen.has(kind);
@@ -2651,7 +2688,9 @@ function renderLore() {
       }
       row.append(head);
       for (const m of v.meta) row.append(node("small", "", m));
-      for (const t of v.texts.slice(0, 3)) if (t.text) row.append(node("p", "", clean(t.text)));
+      for (const t of v.texts.slice(0, 3)) if (t.text) row.append(node("p", "", wholeText(t)));
+      const more = Math.max(0, v.texts.length - 3) + (v.more || 0);
+      if (more) row.append(node("small", "muted", `and ${more} more text${more === 1 ? "" : "s"}`));
       inner.append(row);
     }
     if (list.length > most) {
@@ -2671,6 +2710,12 @@ mind.graphable = v => !!mind.cy && !!mind.model && mind.model.nodes.has(v.id);
 $("#m-lore-search").oninput = renderLore;
 
 // ----- polling and redraws -----
+// Whether an answer has her knowledge, and places for its maps (none until
+// the bot has read its map graph).
+function wholeAnswer(k) {
+  const rows = [...(k.world || []), ...(k.leads || []), ...(k.facts || []), ...(k.observations || [])];
+  return !k.busy && rows.length > 0 && (Object.keys(k.places || {}).length > 0 || !rows.some(r => r.map));
+}
 async function pollMind(now = false) {
   if (!mindShown() || mind.busy) return;
   if (!now && Date.now() - mind.at < 15000) return;
@@ -2681,8 +2726,9 @@ async function pollMind(now = false) {
       fetch("/api/knowledge?per_source=3&fact_limit=10000&world_limit=10000&lead_limit=10000&links=1", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
       fetch("/api/feedback?limit=30", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
     ]);
-    // Her memory was locked: the answer is empty, not her knowledge gone.
-    if (k) mind.knowledge = k.busy && mind.knowledge ? { ...mind.knowledge, busy: true } : k;
+    // Her memory was locked, or the bot is still starting: the answer is
+    // incomplete, not her knowledge gone.
+    if (k) mind.knowledge = !wholeAnswer(k) && mind.knowledge && wholeAnswer(mind.knowledge) ? { ...mind.knowledge, late: true } : k;
     if (f) mind.feedback = f;
     // Never answered yet: say so rather than leave "Loading…".
     if (!mind.knowledge) fill($("#m-lore"), [], "Her knowledge is unavailable; trying again shortly.");
@@ -2696,10 +2742,11 @@ function renderMindKnowledge() {
   // Never loaded: the "unavailable" note stays until an answer comes.
   if (!mind.knowledge) return;
   mind.model = knowledgeModel();
-  const sig = JSON.stringify([mind.model.here, mind.herePath, [...mind.model.nodes.values()].map(v => [v.id, v.label, v.texts.length, v.at, v.status, v.parent]), [...mind.model.edges.keys()], !!(mind.cy && mind.cy.nodes().length), !!mind.knowledge.busy]);
+  const sig = JSON.stringify([mind.model.here, mind.herePath, [...mind.model.nodes.values()].map(v => [v.id, v.label, v.texts.length, v.at, v.status, v.parent]), [...mind.model.edges.keys()], !!(mind.cy && mind.cy.nodes().length), !!(mind.knowledge.busy || mind.knowledge.late)]);
   if (sig === mind.loreSig && !mind.waiting) return;
   mind.loreSig = sig;
-  renderGraph();
+  // The text list never depends on the drawing.
+  try { renderGraph(); } catch (error) { console.error(error); graphNote(GRAPH_FAILED); }
   renderLore();
 }
 function renderMindSlow() {

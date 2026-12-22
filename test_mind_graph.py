@@ -48,7 +48,7 @@ def knowledge(**more) -> dict:
             {"source_key": "examine:reed hat", "source_kind": "examine", "source_name": "reed hat",
              "map": "", "text": "That is a reed hat", "last_at": 9, "texts": 7},
             {"source_key": "sign:inn sign", "source_kind": "sign", "source_name": "inn sign",
-             "map": "/moss/inn", "text": "Rooms to let", "last_at": 8, "texts": 1}],
+             "map": "/moss/inn", "text": "Rooms to let", "last_at": 8, "texts": 4}],
         "facts": [{"id": 8, "kind": "key-name", "subject": "gate", "value": "reed key",
                    "map": "", "status": "confirmed", "confidence": 1, "updated_at": 3,
                    "parser": "x/1", "source_kind": "book", "source_key": "book:Fen lore"}],
@@ -114,7 +114,7 @@ class MindGraphTests(unittest.TestCase):
     def test_a_text_kept_twice_is_one_node(self):
         nodes = self.run_page("""
             return [...knowledgeModel().nodes.values()].map(n => [n.id, n.texts.length, n.more || 0]);""")
-        self.assertIn(["sign:sign:inn sign", 2, 0], nodes)
+        self.assertIn(["sign:sign:inn sign", 2, 3], nodes)
         self.assertNotIn("reading:sign:inn sign", [node[0] for node in nodes])
         # Texts that stay in her memory are counted.
         self.assertIn(["reading:examine:reed hat", 1, 6], nodes)
@@ -169,6 +169,26 @@ class MindGraphTests(unittest.TestCase):
         barn = self.run_page(body, knowledge(places=places), "/moss/barn")
         self.assertEqual(barn[0], "region:fen")
         self.assertEqual(barn[1:], town[1:])
+
+    def test_regions_in_a_loop_are_still_laid_out(self):
+        regions = {"fen": {"name": "Fen", "parent": "isle"}, "isle": {"name": "Moss Isle", "parent": "fen"}}
+        spots, nodes = self.run_page("""
+            const m = knowledgeModel(), t = graphTree(m, "place"), at = arrangeGraph(t, new Map(), 1.4);
+            return [new Set([...at.values()].map(p => `${p.x},${p.y}`)).size, [...t.nodes.keys()].filter(id => !t.areas.has(id)).length];""",
+                                     knowledge(regions=regions))
+        self.assertEqual(spots, nodes)
+
+    def test_a_cut_text_is_made_whole_or_says_so(self):
+        data = knowledge()
+        long = "The reeds of the fen are cut in spring, and dried until the moon of the frogs. " * 8
+        data["world"] += [text(60, "sign", "long sign", text=long[:400], cut=len(long) - 400),
+                          text(61, "book", "long book", text=long[:400], cut=len(long) - 400)]
+        data["observations"].append({"source_key": "sign:long sign", "source_kind": "sign", "map": "",
+                                     "source_name": "long sign", "text": long, "last_at": 9, "texts": 1})
+        out = self.run_page("""
+            const n = knowledgeModel().nodes;
+            return ["sign:sign:long sign", "book:book:long book"].map(id => n.get(id).texts.map(t => [t.text.length, t.cut]));""", data)
+        self.assertEqual(out, [[[len(long), 0]], [[400, len(long) - 400]]])
 
     def test_thousands_of_nodes_are_laid_out_and_all_drawn(self):
         data = knowledge()

@@ -138,11 +138,13 @@ free spot beside what it came from, its place or its group, if it can
 without its area growing over another. Positions, folded groups, the kinds
 switched off and the view are kept in the browser (`localStorage`), one set
 for each grouping, so they survive a reload. A changed window size keeps the
-same spot in the middle. When her memory is locked the answer is empty, and
-the graph stays as it was.
+same spot in the middle. When her memory is locked, or the bot is still
+starting, the answer is incomplete and the graph stays as it was; the first
+layout, which is kept, waits for a complete one.
 
 **Moving around.** Drag, wheel or pinch, the buttons, or the keyboard:
-arrows step to the nearest node, Enter folds or opens a group, `+` and `-`
+arrows step to the nearest node, Page Up and Page Down go out to its group
+and back in, Enter folds or opens a group, `+` and `-`
 zoom, `0` shows everything, Escape lets go. "Find in the graph" goes through
 the matches with Enter. A tap on a node or link shows its details below, a
 pointer over it a small bubble; a double tap folds a place or area. Names of
@@ -157,7 +159,8 @@ same nodes as text, and the details are announced.
 the three newest texts of every source she read or examined
 (`per_source=3`), and a node says how many earlier ones there are. Before,
 it asked for her newest 100 readings, and hundreds of examines of the same
-few items crowded out the rest. If her facts or readings ever pass the
+few items crowded out the rest. A world text comes as its first 400
+characters, and where it is cut the page says how many are left out. If her facts or readings ever pass the
 bound, a line under the graph says so.
 
 With 2,275 nodes and 3,455 links (invented, on 2026-12-22) the first layout

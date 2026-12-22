@@ -451,6 +451,7 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
 .m-graph-zoom button { width: 34px; height: 34px; padding: 0; font-size: 18px; line-height: 1; background: rgba(23,28,31,.92); }
 .m-graph-tip { position: absolute; z-index: 2; pointer-events: none; display: grid; gap: .1rem; max-width: 260px; background: rgba(10,12,13,.94); border: 1px solid var(--line); border-radius: 8px; padding: .3rem .5rem; font-size: 12px; overflow-wrap: anywhere; }
 .m-graph-tip[hidden] { display: none; }
+.m-graph-note { position: absolute; inset: 45% 1rem auto; margin: 0; text-align: center; pointer-events: none; }
 .m-graph-search { display: flex; align-items: center; gap: .4rem; } .m-graph-search input { width: 11rem; }
 .m-graph-tools { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px; margin-bottom: 4px; }
 .m-detail { background: #121719; border-radius: 6px; padding: .45rem .55rem; display: grid; gap: .25rem; font-size: 12px; max-height: 18rem; overflow: auto; }

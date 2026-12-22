@@ -405,10 +405,13 @@ def about_links(atlas_: Atlas, world: list[dict], leads: list[dict],
 def mind_links(graph: Any, world: list[dict], leads: list[dict],
                quests: list[dict], lessons: list[dict], here: str = "",
                paths: Iterable[str] = (),
-               items: Iterable[tuple[str, str]] = ()) -> dict[str, Any]:
-    """``places``, ``regions`` and ``about`` for /api/knowledge."""
+               items: Iterable[tuple[str, str]] = (),
+               about: list[dict] | None = None) -> dict[str, Any]:
+    """``places``, ``regions`` and ``about`` for /api/knowledge; ``about``
+    when it is already known for these texts."""
     found = atlas(graph)
-    about = about_links(found, world, leads, quests, lessons, items)
+    if about is None:
+        about = about_links(found, world, leads, quests, lessons, items)
     places, regions = found.describe(
         [here, *paths, *(r.get("map") for r in world), *(lead.get("map") for lead in leads)],
         [link["to"] for link in about])

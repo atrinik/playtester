@@ -41521,9 +41521,14 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(".layout(", section)
         self.assertIn("autoungrabify: true", section)
         # A locked database answers with nothing: her knowledge stays drawn.
-        self.assertIn("k.busy && mind.knowledge ? { ...mind.knowledge, busy: true } : k", section)
+        self.assertIn("!wholeAnswer(k) && mind.knowledge && wholeAnswer(mind.knowledge) ? { ...mind.knowledge, late: true } : k", section)
+        # So is one from a bot still starting; the first layout waits too.
+        self.assertIn("return !k.busy && rows.length > 0 && (Object.keys(k.places || {}).length > 0 || !rows.some(r => r.map));", section)
+        self.assertIn("if (mind.waiting) return;", section)
+        # The text list is drawn whatever happens to the graph.
+        self.assertIn("try { renderGraph(); } catch (error) { console.error(error); graphNote(GRAPH_FAILED); }\n  renderLore();", section)
         # Nothing is folded or filtered until the owner does.
-        self.assertIn("folded: new Set(ok.folded || []), hidden: new Set(ok.hidden || [])", section)
+        self.assertIn("folded: new Set(list(ok.folded)), hidden: new Set(list(ok.hidden))", section)
         self.assertIn('data-group="topic"', html)
         self.assertIn("localStorage.setItem(GROUP_KEY, mode)", section)
         # If anything is left out, the page says so.
@@ -41558,6 +41563,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, 200)
             row = body["world"][0]
             self.assertEqual(len(row["text"]), web_server.WORLD_EXCERPT)
+            self.assertEqual(row["cut"], len(text) - web_server.WORLD_EXCERPT)
             self.assertEqual(body["about"], [{"from": f"world:{row['id']}",
                                               "to": "place:isle_of_vell|Gloomhollow",
                                               "kind": "place", "term": "Gloomhollow"}])
@@ -41583,6 +41589,14 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
                               side_effect=AssertionError("scanned again")):
                 status, payload = await self.request(
                     "GET", "/api/knowledge?world_limit=500&lead_limit=500&links=1")
+            self.assertEqual(len(json.loads(payload)["about"]), 1)
+            # She walked: placed again, but no text is scanned again.
+            self.client.state.map.path = "/vell/tower"
+            with patch.object(web_server.knowledge_links, "about_links",
+                              side_effect=AssertionError("scanned again")):
+                status, payload = await self.request(
+                    "GET", "/api/knowledge?world_limit=500&lead_limit=500&links=1")
+            self.assertEqual(json.loads(payload)["places"]["/vell/tower"]["key"], "fenmoor|Tower")
             self.assertEqual(len(json.loads(payload)["about"]), 1)
             # Without a graph, or when the links fail, the rows still come.
             with patch.object(web_server.knowledge_links, "mind_links", side_effect=ValueError("x")), \
@@ -41660,9 +41674,10 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("insertAdjacentHTML", section)
         self.assertNotIn("outerHTML", section)
         self.assertIn("node(", section)
-        # The graph is SVG built element by element; its labels are text.
-        self.assertIn("document.createElementNS(SVG, tag)", section)
-        self.assertIn("label.textContent =", section)
+        # The graph's names are data the library draws on a canvas, and the
+        # bubble at the pointer is made of text nodes.
+        self.assertIn('label: "data(short)"', section)
+        self.assertIn('tip.replaceChildren(node("span", "", linkSentence(ele.id())));', section)
         # It only reads: no POST, no task or action, no Sera write.
         self.assertNotRegex(section, r"\bpost\(|\b(task|action|act|seraPost)\(|method:")
         self.assertEqual(sorted(set(re.findall(r'fetch\("(/api/[a-z-]+)', section))),
