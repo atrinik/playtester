@@ -23,8 +23,9 @@ to do all the quests available to her".
 - **Go here** is one defended walk (`web_server.GoHereTask`), then autoplay.
   Autoplay also takes over when the walk fails, after a death or an emergency
   recall on the way, or after 90 minutes. Only a Stop or another task ends that.
-  A square with a walk-on exit means the map beyond it; next to an occupied
-  square is near enough.
+  A square with a walk-on exit means the map beyond it. When someone stands on
+  the square she ends next to it, or up to 3 squares off when others stand
+  there too. A square behind a counter has no route, so the walk ends at once.
 - A restart never brings a task back: she starts on autoplay, or stays idle
   after a Stop. A farm someone asked for ends with the process.
 - `AutoplayTask.detail()` is the sentence the dashboard shows: what she does and

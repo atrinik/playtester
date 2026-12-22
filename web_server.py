@@ -113,6 +113,10 @@ class GoHereTask(NavigateThenTask):
     TRIP_SECONDS = AutoplayTask.TRIP_SECONDS
     # Beside the square this long, someone stands on it: near enough.
     BESIDE_SECONDS = 10.0
+    # Someone seen on the square this long is staying there: she goes next to
+    # it, or as near as others there let her, up to this far.
+    TAKEN_SECONDS = 3.0
+    NEAR_ENOUGH = 3
 
     def __init__(self, graph: WorldGraph, destination: str,
                  xy: tuple[int, int] | None = None, *, label: str = "",
@@ -125,6 +129,7 @@ class GoHereTask(NavigateThenTask):
         self.follow_up = follow_up
         self._since = (0.0, 0.0)
         self._beside: tuple[tuple[int, int], float] | None = None
+        self._taken_since = 0.0
 
     async def start(self, client: AtrinikClient) -> None:
         self._since = (time.monotonic(), time.time())
@@ -141,6 +146,10 @@ class GoHereTask(NavigateThenTask):
                 self.fail(why)
                 return
             self._settle_beside(client)
+            self._go_near_taken(client)
+            if self.status == TaskStatus.FAILED:
+                await client.clear_actions()
+                return
         # The owner's trip: no lever's ten-second watch on the way.
         lock_trials.quest_trip(client)
         await super().tick(client)
@@ -156,6 +165,32 @@ class GoHereTask(NavigateThenTask):
             self._beside = (at, time.monotonic())
         elif time.monotonic() - self._beside[1] >= self.BESIDE_SECONDS:
             self.navigation.tolerance = 1
+
+    def _go_near_taken(self, client: AtrinikClient) -> None:
+        """End the walk near a square someone stands on. No path leads onto
+        it once she sees them, so live she stood two squares short of a
+        smith and never arrived."""
+        walk, here = self.navigation, client.state.map
+        goal, now = walk.destination_xy, time.monotonic()
+        if (goal is None or walk.tolerance or here.path != walk.destination or
+                goal not in walk._temporary_blocked):
+            self._taken_since = 0.0
+            return
+        self._taken_since = self._taken_since or now
+        if now - self._taken_since < self.TAKEN_SECONDS:
+            return
+        at = (here.world_x, here.world_y)
+        room = walk.graph._component(
+            here.path, at, allow_locked=walk._allow_locked(client)) | {at}
+        for near in range(1, self.NEAR_ENOUGH + 1):
+            free = [(x, y) for x, y in room - walk._temporary_blocked
+                    if max(abs(x - goal[0]), abs(y - goal[1])) == near]
+            if free:
+                walk.tolerance, walk._approach_index = near, 0
+                walk._approach = sorted(free, key=lambda point: max(
+                    abs(point[0] - at[0]), abs(point[1] - at[1])))
+                return
+        self.fail(f"someone stands on {goal[0]},{goal[1]} and nothing near it is free")
 
     def detail(self) -> str:
         """What she is doing and why, for the dashboard."""
