@@ -16,6 +16,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterable
 
@@ -67,20 +68,23 @@ class Choice:
     one_way: bool = False
 
 
-def way_home(graph: Any, path: str, home: tuple[str, tuple[int, int]],
-             access: Any) -> bool:
-    """Whether she can walk home from every place she may arrive at on
-    ``path``. For the planner worker (planner.Answers)."""
-    if path == home[0]:
-        return True
-    arrivals = {(edge.destination_x, edge.destination_y)
-                for item in graph.nodes.values() for edge in item.edges
-                if edge.destination == path}
-    rooms = {min(room): xy for xy in sorted(arrivals)
-             if (room := graph._component(path, xy, allow_locked=access))}
-    return bool(rooms) and all(
-        graph.route_open(path, xy, home[0], [home[1]], allow_locked=access)
-        for xy in rooms.values())
+def one_way_maps(graph: Any, home: tuple[str, tuple[int, int]],
+                 access: Any) -> frozenset[str]:
+    """The maps she can walk to from ``home`` but not back from: one
+    whole-world search, for the planner worker (planner.Answers)."""
+    rooms, _, offsets, targets, *_ = graph._component_states(
+        *home, None, allow_locked=access)
+    entered_from: dict[int, list[int]] = defaultdict(list)
+    for room in range(len(rooms)):
+        for target in targets[offsets[room]:offsets[room + 1]]:
+            entered_from[target].append(room)
+    back, queue = {0}, [0]
+    while queue:
+        for room in entered_from[queue.pop()]:
+            if room not in back:
+                back.add(room)
+                queue.append(room)
+    return frozenset(path for path, _ in rooms) - {rooms[room][0] for room in back}
 
 
 def clock_text(at: float) -> str:
@@ -208,37 +212,28 @@ class Agenda:
         if reach is None:
             self.why = "working out where she can go"
             return None
-        home = origin[:2], access
-        return (self._quest(client, reach, home, now) or
-                self._explore(client, reach, home, now))
-
-    def _way_back(self, client: Any, maps: Iterable[str], home: tuple) -> bool | None:
-        """Whether she can walk home from each of ``maps``; without a way
-        she goes only with a ready rod. None while it is worked out."""
-        answers = [self.answers.ask(way_home, path, *home) for path in maps]
-        if not all(answered for answered, _ in answers):
+        # Where she cannot walk home from she goes only with a ready rod.
+        answered, one_way = self.answers.ask(one_way_maps, origin[:2], access)
+        if not answered or one_way is None:
+            self.why = "working out where she can come back from"
             return None
-        return all(answer for _, answer in answers)
+        return (self._quest(client, reach, one_way, now) or
+                self._explore(client, reach, one_way, now))
 
-    def _quest(self, client: Any, reach: Iterable[str], home: tuple,
+    def _quest(self, client: Any, reach: Iterable[str], one_way: Iterable[str],
                now: float) -> Choice | None:
         """The first open quest nothing postpones; started ones first."""
         quests = client.state.quests
         names = [name for name in RECOMMENDED_QUEST_ORDER if name in POLICIES and
                  (name not in quests or quests[name].status != "completed")]
         postponed = {name: self.quest_refusal(client, name, reach, now) for name in names}
+        stranded = {name for name in names if not postponed[name] and
+                    not set(one_way).isdisjoint(quest_maps(client, name))}
+        if not ready_rod(client):
+            postponed.update(dict.fromkeys(
+                stranded, "no way to walk home, and no ready rod of recall"))
         ready = sorted((name for name in names if not postponed[name]),
                        key=lambda name: name not in quests)
-        one_way = False
-        while ready:
-            back = self._way_back(client, quest_maps(client, ready[0]), home)
-            if back is None:
-                self.why = f"working out the way home for {ready[0]}"
-                return None
-            one_way = not back
-            if back or ready_rod(client):
-                break
-            postponed[ready.pop(0)] = "no way to walk home, and no ready rod of recall"
         self._note_postponed(client, {name: why for name, why in postponed.items() if why})
         if not ready:
             self.why = ("every open quest waits" if names else "every quest is done")
@@ -248,7 +243,7 @@ class Agenda:
         why = ("she has started it" if name in quests else
                "the next open quest within her strength")
         return Choice(QUEST, f"quest:{name}", f"Quest: {name}" + (f" ({part})" if part else ""),
-                      why, quest=name, one_way=one_way)
+                      why, quest=name, one_way=name in stranded)
 
     def quest_refusal(self, client: Any, name: str, reach: Iterable[str],
                       now: float) -> str:
@@ -290,7 +285,7 @@ class Agenda:
                 client.record_action("quest-postponed", f"{name}: {why}")
         self.postponed = postponed
 
-    def _explore(self, client: Any, reach: Iterable[str], home: tuple,
+    def _explore(self, client: Any, reach: Iterable[str], one_way: Iterable[str],
                  now: float) -> Choice | None:
         """An unseen map near her strength: a new region first, then one with
         something to hear or read, then the nearest."""
@@ -302,8 +297,10 @@ class Agenda:
         limit = quest_transit_level(client) + NEAR_LEVELS
         quarantine = getattr(client.state, "farm_zone_quarantine", {}) or {}
         nodes = self.graph.nodes
+        if ready_rod(client):
+            one_way = ()
         unseen = {path for path in reach
-                  if path not in seen and not nodes[path].pvp and
+                  if path not in seen and path not in one_way and not nodes[path].pvp and
                   "/apartments/" not in path and
                   float(quarantine.get(path, 0.0) or 0.0) <= now and
                   map_level(self.graph, path) <= limit and
@@ -315,25 +312,12 @@ class Agenda:
         regions = {nodes[path].region for path in seen if path in nodes}
         readable = self._places_to_read(client)
         hops = navigation.map_hops(self.graph, client.state.map.path)
-        rod = ready_rod(client)
-        for path in sorted(unseen, key=lambda path: (
-                nodes[path].region in regions, path not in readable,
-                hops.get(path, len(nodes)), path)):
-            back = rod or self._way_back(client, (path,), home)
-            if back is None:
-                self.why += "; working out the way home from an unseen map"
-                return None
-            if back:
-                break
-            unseen.discard(path)
-        else:
-            self.why += "; no unseen map she could walk home from is in reach"
-            return None
+        path = min(unseen, key=lambda path: (
+            nodes[path].region in regions, path not in readable,
+            hops.get(path, len(nodes)), path))
         beside = sorted({edge.destination for edge in nodes[path].edges} & unseen - {path},
                         key=lambda other: (other not in readable, other))
-        # The neighbours come along only when their way home is known.
-        maps = (path, *(other for other in beside[:EXPLORE_MAPS - 1]
-                        if rod or self._way_back(client, (other,), home)))
+        maps = (path, *beside[:EXPLORE_MAPS - 1])
         name = nodes[path].name or path
         why = ("a region she has never been to" if nodes[path].region not in regions else
                "someone to talk to or something to read there" if path in readable else

@@ -37401,7 +37401,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=61", page)
+        self.assertIn(b"/app.js?v=62", page)
         self.assertIn(b"/style.css?v=28", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
@@ -40744,7 +40744,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=61", html)
+        self.assertIn("/app.js?v=62", html)
         self.assertIn("/style.css?v=28", html)
 
     def test_the_graph_groups_by_region_and_place_and_dashes_about_links(self):
@@ -64121,7 +64121,8 @@ from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
 
 # Autoplay's chooser and its trips (test_agenda.py).
 from .test_agenda import (ExploreChoiceTests, OutingTests,  # noqa: E402,F401
-                          QuestChoiceTests, QuestStepTests, TriesTests)
+                          QuestChoiceTests, QuestStepTests, TriesTests,
+                          WayHomeTests)
 
 
 if __name__ == "__main__":

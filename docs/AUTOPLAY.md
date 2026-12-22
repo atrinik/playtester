@@ -62,6 +62,14 @@ A trip ends when the quest journal changes, so the survival checks, the shops
 and the chooser get their turn between steps. The journal is the only progress
 kept, so a restart resumes where she was.
 
+## Places with no way back
+
+Some places can only be left by a key found there, or not on foot at all.
+`agenda.one_way_maps` finds them: the maps she can walk to from her savebed but
+not back from. She goes there only with a ready rod of recall, which her walk
+home uses, and does such a quest in one go: the walk out may need its reward.
+The search runs on the planner worker, once per set of keys.
+
 ## Exploring
 
 A candidate is a map she can reach from her savebed, has not seen, and that is
