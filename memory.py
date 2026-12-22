@@ -1190,18 +1190,24 @@ class BotMemory:
 
     def leads(self, character: str, *, status: str = "", limit: int = 100,
               timeout: float = 10.0) -> list[dict[str, Any]]:
-        """Her leads, most recently updated first; one status, or all."""
-        query = f"""SELECT {", ".join(self.LEAD_COLUMNS)} FROM knowledge_leads
-                    WHERE server = ? AND account = ? AND character = ?"""
+        """Her leads, most recently updated first; one status, or all. Each
+        has the kind and name of the text it came from (None once that text
+        is no longer kept); its ``map`` is where she was when she read it
+        (knowledge.placed says whether it belongs there)."""
+        query = f"""SELECT {", ".join("l." + column for column in self.LEAD_COLUMNS)},
+                           k.kind, k.name
+                    FROM knowledge_leads l LEFT JOIN knowledge k ON k.id = l.knowledge_id
+                    WHERE l.server = ? AND l.account = ? AND l.character = ?"""
         params: list[Any] = [self.server, self.account, character.casefold()]
         if status:
-            query += " AND status = ?"
+            query += " AND l.status = ?"
             params.append(status)
-        query += " ORDER BY updated_at DESC, id DESC LIMIT ?"
+        query += " ORDER BY l.updated_at DESC, l.id DESC LIMIT ?"
         params.append(max(1, min(int(limit), 1000)))
+        columns = (*self.LEAD_COLUMNS, "source_kind", "source_name")
         with self._connect(timeout) as db:
             rows = db.execute(query, params).fetchall()
-        return [dict(zip(self.LEAD_COLUMNS, row)) for row in rows]
+        return [dict(zip(columns, row)) for row in rows]
 
     def set_lead_status(self, character: str, lead_id: int, status: str, note: str = "", *,
                         timeout: float = 10.0) -> None:
@@ -1352,12 +1358,12 @@ class BotMemory:
     def facts(self, character: str, *, limit: int = 100, kind: str = "",
               status: str = "", include_hypotheses: bool = False,
               timeout: float = 10.0) -> list[dict[str, Any]]:
-        """Her most recently updated facts, newest first, each with the map
-        and source name of the observation it came from. The interpreter's
+        """Her most recently updated facts, newest first, each with the map,
+        source name and source kind of the observation it came from. The interpreter's
         hypotheses (facts.HYPOTHESIS_PREFIX) are left out unless
         ``include_hypotheses``: only the dashboard asks for them."""
         query = f"""SELECT {", ".join("f." + column for column in FACT_COLUMNS)},
-                           o.map, o.source_name
+                           o.map, o.source_name, o.source_kind
                     FROM facts f LEFT JOIN observations o ON o.id = f.observation_id
                     WHERE f.server = ? AND f.account = ? AND f.character = ?"""
         params: list[Any] = [self.server, self.account, character.casefold()]
@@ -1371,7 +1377,7 @@ class BotMemory:
             params.append(status)
         query += " ORDER BY f.updated_at DESC, f.id DESC LIMIT ?"
         params.append(max(1, min(int(limit), 1000)))
-        columns = (*FACT_COLUMNS, "map", "source_name")
+        columns = (*FACT_COLUMNS, "map", "source_name", "source_kind")
         with self._connect(timeout) as db:
             rows = db.execute(query, params).fetchall()
         return [dict(zip(columns, row)) for row in rows]

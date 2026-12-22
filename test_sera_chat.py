@@ -1992,6 +1992,9 @@ class LeanContextTests(unittest.TestCase):
         full = {spec["function"]["name"]: spec["function"] for spec in sera_chat.tool_specs()}
         menu = {spec["function"]["name"]: spec["function"] for spec in sera_chat.tool_menu()}
         self.assertEqual(list(full), list(menu))
+        # Where she read a text is never taken for what it is about.
+        for name in ("get_knowledge", "search_knowledge"):
+            self.assertIn("'read_on' is only where she read it", menu[name]["description"])
         for name, spec in menu.items():
             self.assertLessEqual(len(spec["description"]),
                                  sera_chat.MENU_DESCRIPTION_CHARS
