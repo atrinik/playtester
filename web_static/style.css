@@ -430,6 +430,7 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
 .m-graph-wrap { position: relative; height: 400px; background: #0b0e10; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 #m-graph { display: block; width: 100%; height: 100%; touch-action: manipulation; }
 #m-graph .edges line { stroke: #3a4549; stroke-width: 1; }
+#m-graph .edges line.about { stroke: #5d6f75; stroke-dasharray: 4 3; }
 #m-graph .edges line.on { stroke: var(--gold); stroke-width: 1.6; }
 #m-graph .edges line.dim { opacity: .25; }
 .gnode { cursor: pointer; outline: none; }
@@ -440,6 +441,12 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
 .gnode.kind-journal circle { fill: #d8d0b8; } .gnode.kind-lead circle { fill: #e3c55b; } .gnode.kind-quest circle { fill: #5bc8b8; }
 .gnode.kind-lesson circle { fill: var(--red); } .gnode.kind-item circle { fill: #c9a27a; } .gnode.kind-fact circle, .gnode.kind-reading circle { fill: #6d7774; }
 .gnode.hub circle { stroke: var(--text); stroke-width: 1.5; }
+.gnode.kind-region circle { fill: #8a7a4a; } .gnode.kind-topic circle { fill: #4f6a70; }
+.gnode.group circle { stroke: var(--text); stroke-width: 1.5; fill-opacity: .85; }
+.gnode.group.open circle { fill-opacity: .2; stroke-dasharray: 3 2; }
+.gnode text.count { fill: #0b0e10; stroke: none; font-size: 9.5px; font-weight: 700; }
+.m-graph-tools { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px; margin-bottom: 4px; }
+.chip.kind-region { --k: #8a7a4a; } .chip.kind-topic { --k: #4f6a70; }
 .gnode.here circle { stroke: var(--gold); stroke-width: 3; }
 .gnode.selected circle { stroke: var(--text); stroke-width: 3; }
 .gnode:focus-visible circle { stroke: var(--gold); stroke-width: 3; }

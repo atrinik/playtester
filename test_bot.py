@@ -38152,8 +38152,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=59", page)
-        self.assertIn(b"/style.css?v=27", page)
+        self.assertIn(b"/app.js?v=60", page)
+        self.assertIn(b"/style.css?v=28", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -41478,9 +41478,10 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(element, mind)
         # No control of hers lives on the Mind page: only the view switch,
         # the map card that opens Live, the routine toggle, the search and
-        # the graph's own chips.
+        # the graph's own chips, grouping and expand and collapse.
         self.assertNotRegex(mind, r"<form|<select|<textarea")
-        self.assertEqual(re.findall(r'<button[^>]*\sid="([^"]+)"', mind), ["m-map-open"])
+        self.assertEqual(re.findall(r'<button[^>]*\sid="([^"]+)"', mind),
+                         ["m-map-open", "m-graph-expand", "m-graph-collapse"])
         # One view at a time; the choice is kept per device, Mind by default.
         self.assertIn("body.view-mind .layout, body:not(.view-mind) .mind { display: none; }", css)
         section = self.mind_section(script)
@@ -41490,8 +41491,81 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=59", html)
-        self.assertIn("/style.css?v=27", html)
+        self.assertIn("/app.js?v=60", html)
+        self.assertIn("/style.css?v=28", html)
+
+    def test_the_graph_groups_by_region_and_place_and_dashes_about_links(self):
+        html, script, css = self.static()
+        section = self.mind_section(script)
+        # Regions hold places (keyed by name in a region, so a place's
+        # floors are one), places what she read there; "Elsewhere" for none.
+        self.assertIn('const id = `place:${p.key}`;', section)
+        self.assertIn('if (!nodes.has(id)) { const r = region(p.region); add(id, "place", p.name, { parent: r }); link(id, r); }', section)
+        self.assertIn('if (r && r.parent && depth < 12) link(id, region(r.parent, depth + 1));', section)
+        # What a text names, from the server, drawn dashed.
+        self.assertIn('for (const a of k.about || []) link(ref(a.from), ref(a.to), "about");', section)
+        self.assertIn("#m-graph .edges line.about { stroke: #5d6f75; stroke-dasharray: 4 3; }", css)
+        # Closed groups stand in for what they hold; a tap opens one in
+        # place; where she is starts open; Collapse all resets.
+        self.assertIn("for (let up = mind.parentOf(id), depth = 0; up && depth < 16; up = mind.parentOf(up), depth++) if (!mind.open.has(up)) at = up;", section)
+        self.assertIn("if (mind.open.has(id)) mind.open.delete(id); else mind.open.add(id);", section)
+        self.assertIn("for (const id of [model.here, ...ancestors(model.here)]) mind.open.add(id);", section)
+        self.assertIn('$("#m-graph-collapse").onclick = () => { mind.open.clear();', section)
+        self.assertIn('g.setAttribute("aria-expanded", String(open));', section)
+        # By topic regroups the same nodes; the choice is kept per device.
+        self.assertIn('data-group="topic"', html)
+        self.assertIn("localStorage.setItem(GROUP_KEY, mind.group)", section)
+        self.assertIn('return byTopic() ? (v.kind === "topic" ? "" : `topic:${topicOf(v)}`) : v.parent || "";', section)
+        # At most 180 drawn, and the page says what it left out.
+        self.assertIn("const GRAPH_CAP = 180;", section)
+        self.assertIn('id="m-graph-bound"', html)
+        self.assertIn("the rest is in her memory, not on this page.", section)
+        # Cards say where as "Region · Place".
+        self.assertIn('head.append(node("span", "muted", placeLabel(v.map)));', section)
+
+    async def test_the_knowledge_route_places_her_texts_and_links_what_they_name(self):
+        from . import web_server
+        with tempfile.TemporaryDirectory() as directory:
+            self.server.dashboard.graph = mind_graph(Path(directory))
+            self.client.config.character = "Sera"
+            self.client._memory_path = Path(directory) / "memory.sqlite3"
+            self.client.state.player_name = "Sera"
+            self.client.load_character_memory("Sera")
+            self.client.state.map.path = "/vell/fen_2"
+            memory = self.client._memory_store()
+            # The name past the excerpt the page gets is still found.
+            text = "Dust. " * 80 + "Seek Gloomhollow."
+            memory.record_knowledge("Sera", {
+                "kind": "book", "source_key": "book:1", "name": "old map", "origin": "authored",
+                "map": "/vell/archive_2", "at": 1.0, "text_hash": "h1", "text": text},
+                caps={"book": 10})
+            status, payload = await self.request(
+                "GET", "/api/knowledge?world_limit=500&lead_limit=500")
+            body = json.loads(payload)
+            self.assertEqual(status, 200)
+            row = body["world"][0]
+            self.assertEqual(len(row["text"]), web_server.WORLD_EXCERPT)
+            self.assertEqual(body["about"], [{"from": f"world:{row['id']}",
+                                              "to": "place:isle_of_vell|Gloomhollow",
+                                              "kind": "place", "term": "Gloomhollow"}])
+            # Where she is and where she read, as places in their regions.
+            self.assertEqual(body["places"]["/vell/fen_2"]["key"], "fenmoor|Fenmoor")
+            self.assertEqual(body["places"]["/vell/archive_2"]["key"], "fenmoor|Quill Archive")
+            self.assertEqual(set(body["regions"]), {"fenmoor", "isle_of_vell"})
+            # The place the text names, by one of its maps, for its region.
+            self.assertEqual(body["places"]["/vell/hollow"]["key"], "isle_of_vell|Gloomhollow")
+            # The page asks for all of it, up to the bound it says it shows.
+            _, script, _ = self.static()
+            self.assertIn(f"const LEAD_LIMIT = {web_server.WORLD_LIMIT};", script)
+            self.assertIn(f"world_limit={web_server.WORLD_LIMIT}&lead_limit={web_server.WORLD_LIMIT}",
+                          script)
+            # Without a graph, or when the links fail, the rows still come.
+            with patch.object(web_server.knowledge_links, "mind_links", side_effect=ValueError("x")), \
+                    self.assertLogs("atrinik_bot.web_server", "ERROR"):
+                status, payload = await self.request("GET", "/api/knowledge")
+            body = json.loads(payload)
+            self.assertEqual((status, len(body["world"]), body["about"], body["places"]),
+                             (200, 1, [], {}))
 
     def test_every_control_keeps_its_element_and_handler(self):
         html, script, _ = self.static()
@@ -41563,6 +41637,166 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             status, payload = await self.request("GET", path)
             self.assertEqual(status, 200, path)
             self.assertIsInstance(json.loads(payload), dict, path)
+
+
+# The Mind graph's places, regions and about links (knowledge_links.py,
+# docs/DASHBOARD.md). Every name here is invented.
+MIND_REGIONS = """region world
+longname The World
+msg
+region not_a_region
+endmsg
+end
+
+region isle_of_vell
+parent world
+longname The Isle of Vell
+end
+
+region fenmoor
+parent isle_of_vell
+longname Fenmoor
+end
+
+region fenmoor_deep
+parent fenmoor
+end
+
+region loop_a
+parent loop_b
+end
+
+region loop_b
+parent loop_a
+end
+"""
+
+
+def mind_graph(directory: Path) -> WorldGraph:
+    """Fenmoor (a town of Vell) with two floors of its Quill Archive and a
+    lower level in an unnamed sub-region; Gloomhollow on the island; a
+    Tower; and a House in four regions."""
+    (directory / "regions.reg").write_text(MIND_REGIONS)
+    graph = WorldGraph(map_root=directory)
+    maps = [("/vell/fen_1", "Fenmoor", "fenmoor"), ("/vell/fen_2", "Fenmoor", "fenmoor_deep"),
+            ("/vell/archive_1", "Quill Archive", "fenmoor"),
+            ("/vell/archive_2", "Quill Archive", "fenmoor_deep"),
+            ("/vell/hollow", "Gloomhollow", "isle_of_vell"), ("/vell/tower", "Tower", "fenmoor"),
+            ("/vell/unnamed", "", "fenmoor"), ("/sea/raft", "Driftwood Raft", "world")]
+    maps += [(f"/house_{i}", "Weathered House", region)
+             for i, region in enumerate(("fenmoor", "isle_of_vell", "world", "loop_a"))]
+    for path, name, region in maps:
+        graph.nodes[path] = MapNode(path, name=name, region=region, width=5, height=5)
+    return graph
+
+
+class MindLinksTests(unittest.TestCase):
+    def setUp(self):
+        from . import knowledge_links
+        self.kl = knowledge_links
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.graph = mind_graph(Path(directory.name))
+
+    def test_regions_fold_unnamed_levels_into_the_named_region_above(self):
+        regions = self.kl.read_regions(self.graph.map_root / "regions.reg")
+        self.assertEqual(set(regions), {"world", "isle_of_vell", "fenmoor", "fenmoor_deep",
+                                        "loop_a", "loop_b"})
+        self.assertEqual(regions["fenmoor"], self.kl.Region("fenmoor", "Fenmoor", "isle_of_vell"))
+        self.assertEqual(self.kl.named_region(regions, "fenmoor_deep"), "fenmoor")
+        # The root, an unknown region and a loop belong to no region.
+        for key in ("world", "nowhere", "loop_a", ""):
+            self.assertEqual(self.kl.named_region(regions, key), "", key)
+        self.assertEqual(self.kl.read_regions(Path("/no/such/regions.reg")), {})
+
+    def test_the_floors_of_one_place_are_one_place_in_its_region(self):
+        found = self.kl.atlas(self.graph)
+        self.assertIs(self.kl.atlas(self.graph), found)
+        places, regions = found.describe(["/vell/archive_1", "/vell/archive_2", "/vell/fen_2",
+                                          "/vell/unnamed", "/sea/raft", "/elsewhere/cellar_b"])
+        self.assertEqual(places["/vell/archive_1"],
+                         {"key": "fenmoor|Quill Archive", "name": "Quill Archive",
+                          "region": "fenmoor"})
+        self.assertEqual(places["/vell/archive_2"], places["/vell/archive_1"])
+        self.assertEqual(places["/vell/fen_2"]["key"], "fenmoor|Fenmoor")
+        # An unnamed map is a place of its own; a map in no region (or not
+        # in her graph) is in none.
+        self.assertEqual(places["/vell/unnamed"], {"key": "/vell/unnamed", "name": "unnamed",
+                                                   "region": "fenmoor"})
+        self.assertEqual(places["/sea/raft"]["region"], "")
+        self.assertEqual(places["/elsewhere/cellar_b"],
+                         {"key": "/elsewhere/cellar_b", "name": "cellar b", "region": ""})
+        # Each region with its named ancestors, so a town hangs off its island.
+        self.assertEqual(regions, {"fenmoor": {"name": "Fenmoor", "parent": "isle_of_vell"},
+                                   "isle_of_vell": {"name": "The Isle of Vell", "parent": ""}})
+
+    def test_texts_link_to_the_names_she_knows_and_no_others(self):
+        world = [
+            {"id": 1, "kind": "book", "name": "diary of a ferryman", "map": "/sea/raft",
+             "text": "We sailed from Fenmoor past the Isle of Vell to Gloomhollow, where "
+                     "Odrin Blackwell keeps a jade lantern. Marsh wights roam the weathered "
+                     "house by the old tower; fire and poison, and 30 silver coins."},
+            {"id": 2, "kind": "npc", "name": "Odrin Blackwell", "map": "/vell/hollow",
+             "text": "Odrin Blackwell at your service. Bring me my jade lantern."},
+            {"id": 3, "kind": "npc", "name": "Odrin Blackwell", "map": "/vell/fen_1",
+             "text": "I am Odrin Blackwell."},
+            {"id": 4, "kind": "npc", "name": "guard", "map": "/vell/fen_1",
+             "text": "Move along. The guard watches the Quill Archive."},
+            {"id": 5, "kind": "sign", "name": "plaque", "map": "/vell/fen_1",
+             "text": "gloomhollow and the guard and a marsh wight's den."},
+        ]
+        leads = [{"id": 7, "kind": "item", "subject": "a jade lantern", "detail": "",
+                  "map": "/vell/hollow", "knowledge_id": 2},
+                 {"id": 8, "kind": "item", "subject": "30 silver coins", "detail": "",
+                  "map": "/vell/hollow", "knowledge_id": 2},
+                 {"id": 9, "kind": "place", "subject": "Gloomhollow",
+                  "detail": "a hollow on the Isle of Vell", "map": "", "knowledge_id": None}]
+        quests = [{"name": "Odrin's Lost Ledger",
+                   "parts": [{"name": "Find it", "description": "Search the Quill Archive."}]}]
+        lessons = [{"kind": "marsh wight"}, {"kind": "fire"}, {"kind": "rune of fire"},
+                   {"kind": "orc"}]
+        links = self.kl.about_links(self.kl.atlas(self.graph), world, leads, quests, lessons)
+        by = {}
+        for link in links:
+            by.setdefault(link["from"], set()).add((link["to"], link["kind"]))
+        self.assertEqual(by["world:1"], {
+            # A region (Fenmoor's own name), the island, a place, the NPC
+            # (both of their rows), the creature (plural) and the item. Not
+            # a "tower" or a "weathered house" (common, or a name of many
+            # places), no attack ("fire"), no money.
+            ("region:fenmoor", "region"), ("region:isle_of_vell", "region"),
+            ("place:isle_of_vell|Gloomhollow", "place"), ("world:2", "npc"), ("world:3", "npc"),
+            ("lesson:marsh wight", "creature"), ("lead:7", "item")})
+        # An NPC's lines name themselves and the lead read from them: no
+        # link to their own other rows or to that lead; where they stand
+        # is read here, so no link to it either.
+        self.assertNotIn("world:2", by)
+        self.assertNotIn("world:3", by)
+        # A lowercase "guard" is no name; the Archive is in its region,
+        # but not where the guard stands.
+        self.assertEqual(by["world:4"], {("place:fenmoor|Quill Archive", "place")})
+        # A single word only as written ("gloomhollow" is no name); a
+        # creature in any case, with its possessive.
+        self.assertEqual(by["world:5"], {("lesson:marsh wight", "creature")})
+        self.assertEqual(by["lead:9"], {("place:isle_of_vell|Gloomhollow", "place"),
+                                        ("region:isle_of_vell", "region")})
+        # Read inside a region: no link to it or to the regions above.
+        read_in = [{**world[0], "map": "/vell/archive_1"}]
+        self.assertEqual({x["to"] for x in self.kl.about_links(
+            self.kl.atlas(self.graph), read_in, [], [], [])}, {"place:isle_of_vell|Gloomhollow"})
+        self.assertEqual(by["quest:Odrin's Lost Ledger"],
+                         {("place:fenmoor|Quill Archive", "place")})
+        # The term as found, for the page's tooltip.
+        self.assertIn({"from": "world:1", "to": "lesson:marsh wight", "kind": "creature",
+                       "term": "Marsh wight"}, links)
+
+    def test_a_text_naming_many_things_keeps_only_the_first_few(self):
+        world = [{"id": n, "kind": "npc", "name": f"Lord Nam{chr(97 + n)}x", "map": "/vell/hollow",
+                  "text": "hello"} for n in range(12)]
+        world.append({"id": 99, "kind": "book", "name": "roll", "map": "/vell/fen_1",
+                      "text": " ".join(row["name"] for row in world)})
+        links = self.kl.about_links(self.kl.atlas(self.graph), world, [], [], [])
+        self.assertEqual(len([x for x in links if x["from"] == "world:99"]), self.kl.MAX_ABOUT)
 
 
 class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):

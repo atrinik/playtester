@@ -1562,7 +1562,11 @@ $("#feedback-repo").onchange = pollFeedback;
 // markup: every text here comes from her memory or the server. Nothing
 // here posts anything.
 const VIEW_KEY = "observer.view";
-const mind = { knowledge: null, feedback: null, sera: null, busy: false, at: 0, graph: null, selected: "", hidden: new Set(["fact", "reading"]), positions: new Map(), graphSig: "", loreSig: "", slowSig: "" };
+const mind = { knowledge: null, feedback: null, sera: null, busy: false, at: 0, graph: null, selected: "", hidden: new Set(["fact", "reading"]), positions: new Map(), graphSig: "", loreSig: "", slowSig: "", open: new Set(), openedAt: "", group: "place" };
+try { if (localStorage.getItem("observer.graph-group") === "topic") mind.group = "topic"; } catch { /* private mode */ }
+// The most leads /api/knowledge sends (web_server.WORLD_LIMIT): pollMind
+// asks for that many texts and leads.
+const LEAD_LIMIT = 500;
 function mindShown() { return document.body.classList.contains("view-mind"); }
 function setView(view, save = true, init = false) {
   const showMind = view !== "live";
@@ -1626,6 +1630,8 @@ function renderMindNow() {
   if (m.path && m.name) mapNames.set(m.path, clean(m.name));
   if (!mindShown()) return;
   copyMiniMap();
+  // A new map of hers: the graph marks (and first opens) where she is.
+  if (m.path && mind.knowledge && mind.model && mind.hereAt !== m.path) { mind.hereAt = m.path; renderMindKnowledge(); }
   // Rebuilt only when what it shows changes, not on every pulse.
   const t0 = live.task, a0 = live.current_action, tg0 = live.target;
   const sig = JSON.stringify([s.hp, s.maxhp, s.sp, s.maxsp, s.food, s.level, s.speed, s.weapon_speed, s.weight_limit, lp.progress_percent, lp.next_experience, lp.remaining_experience, live.character, live.phase, m.name, m.region, m.x, m.y,
@@ -1841,18 +1847,62 @@ function renderMindGuidance() {
 
 // ----- Knowledge: one model for the graph and the cards -----
 const KNOW_KINDS = {
-  place: ["Places", "place"], npc: ["NPC dialogue", "npc"], item: ["Items", "item"], book: ["Books", "book"], painting: ["Paintings", "painting"], sign: ["Signs", "sign"],
-  journal: ["Journal", "journal"], lead: ["Leads", "lead"], quest: ["Quests", "quest"], lesson: ["Combat lessons", "lesson"], fact: ["Facts", "fact"], reading: ["Readings", "reading"],
+  region: ["Regions", "region"], place: ["Places", "place"], npc: ["NPC dialogue", "npc"], item: ["Items", "item"], book: ["Books", "book"], painting: ["Paintings", "painting"], sign: ["Signs", "sign"],
+  journal: ["Journal", "journal"], lead: ["Leads", "lead"], quest: ["Quests", "quest"], lesson: ["Combat lessons", "lesson"], fact: ["Facts", "fact"], reading: ["Readings", "reading"], topic: ["Topics", "topic"],
 };
 const LEAD_KINDS = { item: "Item", place: "Place", npc_need: "Someone needs", quest: "Quest", npc: "NPC" };
-// Nodes keyed by id: {id, kind, label, title, text, meta, links:Set}.
+// The graph's other grouping: what each node is about.
+const TOPICS = { people: "People", places: "Places", items: "Items", creatures: "Creatures", quests: "Quests", texts: "Texts" };
+function topicOf(v) {
+  if (v.kind === "npc" || (v.kind === "lead" && /^npc/.test(v.leadKind))) return "people";
+  if (v.kind === "place" || v.kind === "region" || (v.kind === "lead" && v.leadKind === "place")) return "places";
+  if (v.kind === "item" || (v.kind === "lead" && v.leadKind === "item")) return "items";
+  if (v.kind === "lesson") return "creatures";
+  if (v.kind === "quest" || (v.kind === "lead" && v.leadKind === "quest")) return "quests";
+  return "texts";
+}
+// Where a map is, from /api/knowledge's places and regions: "Region · Place".
+function placeLabel(path) {
+  const k = mind.knowledge || {}, p = (k.places || {})[path], r = p && (k.regions || {})[p.region];
+  return p ? (r ? `${r.name} · ${p.name}` : p.name) : placeName(path);
+}
+// Nodes keyed by id: {id, kind, label, texts, meta, links:Set, parent}.
+// Regions hold places (every map of one name in one region: a library's
+// floors are one place), places hold what she learned there. Edges are
+// "here" (read there, or one inside the other) or "about" (a text names it).
 function knowledgeModel() {
-  const k = mind.knowledge || {}, nodes = new Map();
-  const add = (id, kind, label, extra = {}) => { let n = nodes.get(id); if (!n) { n = { id, kind, label, texts: [], meta: [], links: new Set(), ...extra }; nodes.set(id, n); } return n; };
-  const link = (a, b) => { if (a && b && a !== b) { nodes.get(a).links.add(b); nodes.get(b).links.add(a); } };
-  const place = path => (path ? add(`place:${path}`, "place", placeName(path), { meta: [path] }).id : "");
+  const k = mind.knowledge || {}, nodes = new Map(), edges = new Map();
+  const add = (id, kind, label, extra = {}) => { let n = nodes.get(id); if (!n) { n = { id, kind, label, texts: [], meta: [], links: new Set(), parent: "", ...extra }; nodes.set(id, n); } return n; };
+  const link = (a, b, type = "here") => {
+    if (!a || !b || a === b || !nodes.has(a) || !nodes.has(b)) return;
+    nodes.get(a).links.add(b); nodes.get(b).links.add(a);
+    const key = a < b ? `${a}\n${b}` : `${b}\n${a}`;
+    if (edges.get(key) !== "here") edges.set(key, type);
+  };
+  const regions = k.regions || {}, places = k.places || {};
+  const pathOf = new Map(Object.entries(places).map(([path, p]) => [p.key, path]));
+  // A region, linked to the region it lies in; "Elsewhere" for none.
+  const region = (key, depth = 0) => {
+    const id = `region:${key || ""}`;
+    if (nodes.has(id)) return id;
+    const r = regions[key];
+    add(id, "region", key ? (r && r.name) || key : "Elsewhere", { meta: key ? [] : ["Places in no region of their own"] });
+    if (r && r.parent && depth < 12) link(id, region(r.parent, depth + 1));
+    return id;
+  };
+  const place = path => {
+    if (!path) return "";
+    const p = places[path] || { key: path, name: placeName(path), region: "" };
+    const id = `place:${p.key}`;
+    if (!nodes.has(id)) { const r = region(p.region); add(id, "place", p.name, { parent: r }); link(id, r); }
+    const n = nodes.get(id);
+    if (!n.meta.includes(path)) n.meta.push(path);
+    return id;
+  };
+  const hub = (kind, label) => add(`hub:${kind}`, kind, label, { hub: true }).id;
+  for (const key of Object.keys(TOPICS)) add(`topic:${key}`, "topic", TOPICS[key], { topic: true });
   const here = (live.map || {}).path;
-  if (here) place(here);
+  const hereId = here ? place(here) : "";
   const byWorld = new Map();
   for (const w of k.world || []) {
     const kind = w.kind === "digest" ? "journal" : KNOW_KINDS[w.kind] ? w.kind : "reading";
@@ -1860,31 +1910,32 @@ function knowledgeModel() {
     const n = add(id, kind, kind === "journal" ? `Journal, ${when(w.first_at)}` : (w.name || placeName(w.map)));
     n.texts.push({ text: w.summary || w.text, full: w.text, at: w.last_at, by: w.read_by });
     n.at = Math.max(n.at || 0, w.last_at || 0);
-    if (w.map) { n.map = w.map; link(id, place(w.map)); } else if (kind === "journal") link(id, add("hub:journal", "journal", "Journal", { hub: true }).id);
+    if (w.map) { n.map = w.map; n.parent = place(w.map); link(id, n.parent); } else { n.parent = kind === "journal" ? hub("journal", "Journal") : region(""); link(id, n.parent); }
     byWorld.set(w.id, id);
   }
   for (const l of k.leads || []) {
     const id = `lead:${l.id}`;
-    const n = add(id, "lead", l.subject, { status: l.status });
+    const n = add(id, "lead", l.subject, { status: l.status, leadKind: l.kind });
     n.texts.push({ text: l.detail !== l.subject ? l.detail : "", at: l.updated_at, by: l.model });
     n.meta.push(`${LEAD_KINDS[l.kind] || l.kind} · ${l.status}${l.note ? ` · ${l.note}` : ""}`);
     n.at = l.updated_at; n.map = l.map;
     const from = byWorld.get(l.knowledge_id);
-    if (from) link(id, from); else if (l.map) link(id, place(l.map));
+    n.parent = l.map ? place(l.map) : from ? nodes.get(from).parent : hub("lead", "Leads");
+    link(id, from || n.parent);
   }
   for (const q of slow.quest_journal || []) {
     const id = `quest:${q.name}`;
-    const n = add(id, "quest", q.name, { status: q.status });
+    const n = add(id, "quest", q.name, { status: q.status, parent: hub("quest", "Quests") });
     for (const p of q.parts || []) n.texts.push({ text: `${p.name} (${p.status})${p.description ? `: ${p.description}` : ""}` });
-    link(id, add("hub:quest", "quest", "Quests", { hub: true }).id);
+    link(id, n.parent);
   }
   const lessons = (((slow.internals || {}).combat || {}).lessons || {}).tactics || [];
   for (const t of lessons) {
     const id = `lesson:${t.kind}`;
-    const n = add(id, "lesson", t.kind);
+    const n = add(id, "lesson", t.kind, { parent: hub("lesson", "Combat") });
     n.texts.push({ text: `${TACTIC_WORDS[t.tactic] || t.tactic}${t.reason && t.reason !== t.tactic ? `: ${t.reason}` : ""}`, at: t.at });
     n.at = t.at;
-    link(id, add("hub:combat", "lesson", "Combat", { hub: true }).id);
+    link(id, n.parent);
   }
   for (const f of k.facts || []) {
     const id = `fact:${f.id}`;
@@ -1892,16 +1943,30 @@ function knowledgeModel() {
     n.texts.push({ text: f.detail || f.subject, at: f.updated_at, by: f.parser });
     n.meta.push(`${f.status} · ${Math.round((f.confidence || 0) * 100)}%${String(f.parser || "").startsWith("llm/") ? " · hypothesis" : ""}`);
     n.at = f.updated_at;
-    if (f.map) { n.map = f.map; link(id, place(f.map)); }
+    if (f.map) n.map = f.map;
+    n.parent = f.map ? place(f.map) : hub("fact", "Facts");
+    link(id, n.parent);
   }
   for (const o of k.observations || []) {
     const id = `reading:${o.source_key}`;
     const n = add(id, "reading", o.source_name || KIND_LABELS[o.source_kind] || o.source_kind);
     if (n.texts.length < 5) n.texts.push({ text: o.text, at: o.last_at, by: KIND_LABELS[o.source_kind] || o.source_kind });
     n.at = Math.max(n.at || 0, o.last_at || 0);
-    if (o.map) { n.map = o.map; link(id, place(o.map)); }
+    if (o.map) n.map = o.map;
+    n.parent = o.map ? place(o.map) : hub("reading", "Readings");
+    link(id, n.parent);
   }
-  return { nodes, here: here ? `place:${here}` : "" };
+  // What each text names (the server matched her own names and the
+  // authored place names on the full texts).
+  const ref = r => {
+    const at = String(r).indexOf(":"), kind = String(r).slice(0, at), key = String(r).slice(at + 1);
+    if (kind === "world") return byWorld.get(Number(key)) || "";
+    if (kind === "place") return pathOf.has(key) ? place(pathOf.get(key)) : "";
+    if (kind === "region") return key && regions[key] ? region(key) : "";
+    return ["lead", "quest", "lesson"].includes(kind) ? `${kind}:${key}` : "";
+  };
+  for (const a of k.about || []) link(ref(a.from), ref(a.to), "about");
+  return { nodes, edges, here: hereId };
 }
 
 // ----- the graph: SVG drawn with createElementNS, laid out by a small force simulation -----
@@ -1912,11 +1977,13 @@ function hash(text) { let h = 2166136261; for (let i = 0; i < text.length; i++) 
 function layoutGraph(list, edges, width, height) {
   const n = list.length, area = width * height, k = Math.sqrt(area / Math.max(1, n)) * 0.5;
   const index = new Map(list.map((v, i) => [v.id, i]));
+  const next = new Map(list.map(v => [v.id, []]));
+  for (const [a, b] of edges) { next.get(a).push(b); next.get(b).push(a); }
   const pos = list.map(v => {
     const kept = mind.positions.get(v.id);
     if (kept) return { x: kept.x * width, y: kept.y * height };
-    // New: near a neighbour already placed, else anywhere.
-    const near = [...v.links].map(id => mind.positions.get(id)).find(Boolean);
+    // New: near a neighbour (or the group it came out of) already placed, else anywhere.
+    const near = [...next.get(v.id), mind.parentOf(v.id)].map(id => mind.positions.get(id)).find(Boolean);
     const jx = hash(v.id) - 0.5, jy = hash(`${v.id}y`) - 0.5;
     return near ? { x: near.x * width + jx * k, y: near.y * height + jy * k } : { x: (0.5 + jx * 0.9) * width, y: (0.5 + jy * 0.9) * height };
   });
@@ -1956,9 +2023,46 @@ function graphSize() {
   const wrap = $("#m-graph-wrap");
   return [Math.max(280, wrap.clientWidth || 600), Math.max(260, wrap.clientHeight || 380)];
 }
+// The grouping: by place (regions hold places, places what she learned
+// there, and the journal, quests and lessons their own groups) or by topic.
+const GROUP_KEY = "observer.graph-group";
+const byTopic = () => mind.group === "topic";
+function inMode(v) { return byTopic() ? !v.hub : v.kind !== "topic"; }
+function isGroup(v) { return byTopic() ? v.kind === "topic" : v.kind === "region" || v.kind === "place" || !!v.hub; }
+mind.parentOf = id => {
+  const v = mind.model && mind.model.nodes.get(id);
+  if (!v) return "";
+  return byTopic() ? (v.kind === "topic" ? "" : `topic:${topicOf(v)}`) : v.parent || "";
+};
+// A node is drawn when every group above it is open; else its highest
+// closed group stands for it.
+function standIn(id) {
+  let at = id;
+  for (let up = mind.parentOf(id), depth = 0; up && depth < 16; up = mind.parentOf(up), depth++) if (!mind.open.has(up)) at = up;
+  return at;
+}
+function ancestors(id) { const out = []; for (let up = mind.parentOf(id), depth = 0; up && depth < 16; up = mind.parentOf(up), depth++) out.push(up); return out; }
+// Where she is opens at first (by place): her place and the groups above
+// it. By topic starts closed (her place would open every place).
+function openWhereSheIs(model) {
+  if (byTopic() || mind.openedAt || !model.here) return;
+  mind.openedAt = model.here;
+  for (const id of [model.here, ...ancestors(model.here)]) mind.open.add(id);
+}
+// What the graph can show now: the things (kinds switched on) and the
+// groups holding any of them, or named by one, or where she is.
+function graphShown(model) {
+  const all = [...model.nodes.values()].filter(inMode);
+  const things = all.filter(v => !isGroup(v) && !mind.hidden.has(v.kind));
+  const ids = new Set(things.map(v => v.id)), inside = new Map();
+  for (const v of things) for (const up of ancestors(v.id)) inside.set(up, (inside.get(up) || 0) + 1);
+  const hereUp = new Set(model.here ? [model.here, ...ancestors(model.here)] : []);
+  const groups = all.filter(v => isGroup(v) && (inside.has(v.id) || hereUp.has(v.id) || [...v.links].some(id => ids.has(id))));
+  return { things, groups, inside };
+}
 function renderGraphChips(model) {
   const counts = {};
-  for (const v of model.nodes.values()) if (!v.hub) counts[v.kind] = (counts[v.kind] || 0) + 1;
+  for (const v of model.nodes.values()) if (inMode(v) && !isGroup(v)) counts[v.kind] = (counts[v.kind] || 0) + 1;
   const chips = Object.keys(KNOW_KINDS).filter(kind => counts[kind]).map(kind => {
     const b = node("button", `chip kind-${kind}`, `${KNOW_KINDS[kind][0]} ${counts[kind]}`);
     b.type = "button";
@@ -1967,25 +2071,52 @@ function renderGraphChips(model) {
     return b;
   });
   $("#m-graph-kinds").replaceChildren(...chips);
+  $$("[data-group]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.group === (byTopic() ? "topic" : "place"))));
 }
+// What the page left out: it asks for every row up to the server's bound.
+function renderGraphBound() {
+  const k = mind.knowledge || {}, sum = o => Object.values(o || {}).reduce((a, b) => a + b, 0), out = [];
+  const texts = sum(k.world_counts), facts = sum(k.fact_counts), readings = sum(k.counts);
+  if ((k.world || []).length < texts) out.push(`the newest ${(k.world || []).length} of ${texts.toLocaleString()} texts`);
+  if ((k.leads || []).length >= LEAD_LIMIT) out.push(`the newest ${LEAD_LIMIT} leads`);
+  if ((k.facts || []).length < facts) out.push(`the newest ${(k.facts || []).length} of ${facts.toLocaleString()} facts`);
+  if ((k.observations || []).length < readings) out.push(`the newest ${(k.observations || []).length} of ${readings.toLocaleString()} readings`);
+  const note = $("#m-graph-bound");
+  note.textContent = out.length ? `Showing ${out.join(", ")}; the rest is in her memory, not on this page.` : "";
+  note.hidden = !out.length;
+}
+const GRAPH_CAP = 180;
 function renderGraph() {
   const model = mind.model;
   if (!model) return;
+  openWhereSheIs(model);
   renderGraphChips(model);
-  // Shown: the kinds switched on; a place only with something shown on it.
-  const shownKind = v => !mind.hidden.has(v.kind);
-  let list = [...model.nodes.values()].filter(v => v.kind !== "place" && shownKind(v));
-  const ids = new Set(list.map(v => v.id));
-  for (const v of model.nodes.values()) if (v.kind === "place" && (v.id === model.here || [...v.links].some(id => ids.has(id)))) list.push(v);
+  renderGraphBound();
+  const { things, groups, inside } = graphShown(model);
+  const shownIds = new Set([...things, ...groups].map(v => v.id));
+  let list = [...new Set([...shownIds].map(standIn))].map(id => model.nodes.get(id));
   // The newest first when there are too many for a readable graph.
-  list.sort((a, b) => (b.kind === "place") - (a.kind === "place") || !!b.hub - !!a.hub || (b.at || 0) - (a.at || 0));
-  list = list.slice(0, 180);
-  const shown = new Set(list.map(v => v.id));
-  const edges = [];
-  for (const v of list) for (const id of v.links) if (shown.has(id) && v.id < id) edges.push([v.id, id]);
+  list.sort((a, b) => isGroup(b) - isGroup(a) || (b.at || 0) - (a.at || 0));
+  const capped = list.length > GRAPH_CAP;
+  list = list.slice(0, GRAPH_CAP);
+  const drawn = new Set(list.map(v => v.id));
+  // Each edge between what stands in for its two ends; "here" wins.
+  const joined = new Map();
+  const join = (a, b, type) => {
+    if (!a || !b || a === b || !drawn.has(a) || !drawn.has(b)) return;
+    const key = a < b ? `${a}\n${b}` : `${b}\n${a}`;
+    if (joined.get(key) !== "here") joined.set(key, type);
+  };
+  for (const [key, type] of model.edges) {
+    const [a, b] = key.split("\n");
+    if (shownIds.has(a) && shownIds.has(b)) join(standIn(a), standIn(b), type);
+  }
+  // By topic, each thing hangs off its open topic.
+  if (byTopic()) for (const id of drawn) join(id, mind.parentOf(id), "here");
+  const edges = [...joined].map(([key, type]) => [...key.split("\n"), type]);
   const [width, height] = graphSize();
-  const sig = JSON.stringify([[...shown].sort(), edges, width, height]);
-  $("#m-graph-count").textContent = `${list.length} nodes · ${edges.length} links`;
+  const sig = JSON.stringify([[...drawn].sort(), edges, width, height]);
+  $("#m-graph-count").textContent = `${list.length} drawn${capped ? ` (at most ${GRAPH_CAP})` : ""} of ${things.length + groups.length} · ${edges.length} links`;
   // A new layout only when what is shown or the room changes; a choice
   // only redraws.
   if (sig !== mind.graphSig || !mind.layout) {
@@ -1993,37 +2124,50 @@ function renderGraph() {
     const pos = layoutGraph(list, edges, width, height);
     mind.layout = { list, edges, width, height, at: new Map(list.map((v, i) => [v.id, pos[i]])) };
   }
+  mind.layout.inside = inside;
   drawGraph(model);
 }
 function drawGraph(model) {
-  const { list, edges, width, height, at } = mind.layout;
-  const shown = at;
+  const { list, edges, width, height, at, inside } = mind.layout;
   const svg = $("#m-graph");
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-  const selected = mind.selected && shown.has(mind.selected) ? model.nodes.get(mind.selected) : null;
-  const near = selected ? new Set([selected.id, ...selected.links]) : null;
+  const selected = mind.selected && at.has(mind.selected) ? model.nodes.get(mind.selected) : null;
+  const near = selected ? new Set([selected.id]) : null;
+  if (near) for (const [a, b] of edges) { if (a === selected.id) near.add(b); if (b === selected.id) near.add(a); }
   // The one tab stop: the chosen node if drawn, else where she is, else the first.
   const stop = selected ? selected.id : at.has(model.here) ? model.here : (list[0] || {}).id;
   const lines = svgNode("g", { class: "edges" }), dots = svgNode("g", { class: "nodes" });
-  for (const [a, b] of edges) {
+  for (const [a, b, type] of edges) {
     const p = at.get(a), q = at.get(b);
-    lines.append(svgNode("line", { x1: p.x.toFixed(1), y1: p.y.toFixed(1), x2: q.x.toFixed(1), y2: q.y.toFixed(1), class: near && near.has(a) && near.has(b) ? "on" : near ? "dim" : "" }));
+    const lit = near && near.has(a) && near.has(b) && (a === selected.id || b === selected.id);
+    lines.append(svgNode("line", { x1: p.x.toFixed(1), y1: p.y.toFixed(1), x2: q.x.toFixed(1), y2: q.y.toFixed(1), class: `${type}${lit ? " on" : near ? " dim" : ""}` }));
   }
+  const few = list.length <= 40;
   for (const v of list) {
-    const p = at.get(v.id), big = v.kind === "place" || v.hub;
-    const g = svgNode("g", { class: `gnode kind-${v.kind}${v.hub ? " hub" : ""}${v.id === model.here ? " here" : ""}${near ? (near.has(v.id) ? (v.id === mind.selected ? " selected" : " near") : " dim") : ""}`, transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`, tabindex: v.id === stop ? "0" : "-1", role: "button" });
+    const p = at.get(v.id), group = isGroup(v), open = group && mind.open.has(v.id), count = inside.get(v.id) || 0;
+    const g = svgNode("g", { class: `gnode kind-${v.kind}${group ? " group" : ""}${open ? " open" : ""}${v.id === model.here ? " here" : ""}${near ? (near.has(v.id) ? (v.id === mind.selected ? " selected" : " near") : " dim") : ""}`, transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`, tabindex: v.id === stop ? "0" : "-1", role: "button" });
     g.dataset.id = v.id;
-    g.setAttribute("aria-label", `${KNOW_KINDS[v.kind][0]}: ${v.label}`);
+    g.setAttribute("aria-label", group ? `${KNOW_KINDS[v.kind][0].replace(/s$/, "")}: ${v.label}, ${count} inside, ${open ? "open" : "closed"}` : `${KNOW_KINDS[v.kind][0]}: ${v.label}`);
+    if (group) g.setAttribute("aria-expanded", String(open));
     const title = svgNode("title", {});
-    title.textContent = v.label;
-    g.append(title, svgNode("circle", { r: big ? (v.id === model.here ? 9 : 7) : 4.5 }));
-    // Labels: hubs and where she is always, places where there is room
-    // (not on a phone), the rest when chosen or beside the choice.
-    if (v.hub || v.id === model.here || (big && width >= 560) || (near && near.has(v.id))) {
+    title.textContent = group ? `${v.label} (${count})` : v.label;
+    // A closed group grows with what it holds; an open one is a small ring.
+    const r = group ? (open ? 6 : 7 + Math.min(10, Math.sqrt(count) * 1.8)) : 4.5;
+    g.append(title, svgNode("circle", { r: (v.id === model.here ? r + 2 : r).toFixed(1) }));
+    if (group && !open && count) {
+      const n = svgNode("text", { class: "count", y: "3.5", "text-anchor": "middle" });
+      n.textContent = String(count);
+      g.append(n);
+    }
+    // Labels: groups where there is room, where she is, and the choice and
+    // what is beside it.
+    if ((group && (few || width >= 560 || !open)) || v.id === model.here || v.id === mind.selected || (near && near.size <= 15 && near.has(v.id))) {
       // Anchored inward near the sides, so no label runs off the graph.
       const anchor = p.x < 90 ? "start" : p.x > width - 90 ? "end" : "middle";
-      const label = svgNode("text", { x: anchor === "start" ? -6 : anchor === "end" ? 6 : 0, y: big ? -11 : -8, "text-anchor": anchor });
-      label.textContent = v.label.length > 28 ? `${v.label.slice(0, 27)}…` : v.label;
+      const label = svgNode("text", { x: anchor === "start" ? -6 : anchor === "end" ? 6 : 0, y: -r - 4, "text-anchor": anchor });
+      // Shorter on a phone, where the bubbles sit closer.
+      const room = width >= 560 ? 28 : 18;
+      label.textContent = v.label.length > room ? `${v.label.slice(0, room - 1)}…` : v.label;
       g.append(label);
     }
     dots.append(g);
@@ -2031,14 +2175,30 @@ function drawGraph(model) {
   svg.replaceChildren(lines, dots);
   renderGraphDetail();
 }
-function selectNode(id, scroll) {
-  mind.selected = mind.selected === id ? "" : id;
+// A tap: a group opens or closes and is chosen; anything else is chosen
+// (or let go).
+function tapNode(id) {
+  const v = mind.model && mind.model.nodes.get(id);
+  if (v && isGroup(v)) {
+    if (mind.open.has(id)) mind.open.delete(id); else mind.open.add(id);
+    mind.selected = id;
+  } else mind.selected = mind.selected === id ? "" : id;
   renderGraph();
-  if (scroll && mind.selected) $("#m-graph-wrap").scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+// Show one node: its kind on, its groups open, and chosen.
+function revealNode(id, scroll) {
+  const v = mind.model && mind.model.nodes.get(id);
+  if (!v) return;
+  mind.hidden.delete(v.kind);
+  for (const up of ancestors(id)) mind.open.add(up);
+  mind.selected = id;
+  mind.graphSig = "";
+  renderGraph();
+  if (scroll) $("#m-graph-wrap").scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 $("#m-graph").addEventListener("click", e => {
   const g = e.target.closest(".gnode");
-  if (g) selectNode(g.dataset.id); else if (mind.selected) selectNode(mind.selected);
+  if (g) tapNode(g.dataset.id); else if (mind.selected) { mind.selected = ""; renderGraph(); }
 });
 $("#m-graph").addEventListener("keydown", e => {
   const g = e.target.closest(".gnode");
@@ -2049,30 +2209,50 @@ $("#m-graph").addEventListener("keydown", e => {
     g.setAttribute("tabindex", "-1"); next.setAttribute("tabindex", "0"); next.focus();
     return;
   }
-  if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); selectNode(g.dataset.id); requestAnimationFrame(() => { const again = [...$$("#m-graph .gnode")].find(x => x.dataset.id === g.dataset.id); if (again) again.focus(); }); }
+  if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); tapNode(g.dataset.id); requestAnimationFrame(() => { const again = [...$$("#m-graph .gnode")].find(x => x.dataset.id === g.dataset.id); if (again) again.focus(); }); }
 });
+$$("[data-group]").forEach(b => { b.onclick = () => { mind.group = b.dataset.group === "topic" ? "topic" : "place"; try { localStorage.setItem(GROUP_KEY, mind.group); } catch { /* private mode */ } mind.selected = ""; mind.graphSig = ""; renderGraph(); }; });
+$("#m-graph-collapse").onclick = () => { mind.open.clear(); mind.selected = ""; mind.graphSig = ""; renderGraph(); };
+$("#m-graph-expand").onclick = () => {
+  if (!mind.model) return;
+  for (const v of mind.model.nodes.values()) if (inMode(v) && isGroup(v)) mind.open.add(v.id);
+  mind.graphSig = ""; renderGraph();
+};
+function linkChips(label, ids, model) {
+  const row = node("div", "m-links");
+  row.append(node("small", "muted", label));
+  for (const other of ids.slice(0, 24).map(id => model.nodes.get(id))) {
+    const b = node("button", `chip kind-${other.kind}`, other.label.length > 32 ? `${other.label.slice(0, 31)}…` : other.label);
+    b.type = "button";
+    b.onclick = () => revealNode(other.id);
+    row.append(b);
+  }
+  if (ids.length > 24) row.append(node("small", "muted", `and ${ids.length - 24} more`));
+  return row;
+}
 function renderGraphDetail() {
   const box = $("#m-graph-detail"), model = mind.model, v = model && mind.selected ? model.nodes.get(mind.selected) : null;
-  if (!v) { box.replaceChildren(node("span", "muted small", "Tap a node to see what she knows about it and what it links to.")); return; }
+  if (!v) { box.replaceChildren(node("span", "muted small", "Tap a bubble to open it, and a node to see what she knows about it and what it links to. Solid lines: read there; dashed: about.")); return; }
+  const group = isGroup(v);
   const head = node("div", "reading-head");
   head.append(node("b", "", KNOW_KINDS[v.kind][0].replace(/s$/, "")), node("strong", "", v.label));
   if (v.id === model.here) head.append(node("span", "flag good", "she is here"));
+  if (group) head.append(node("span", "flag", `${(mind.layout.inside || new Map()).get(v.id) || 0} inside`));
   if (v.at) head.append(node("time", "", when(v.at)));
   const parts = [head];
-  for (const m of v.meta) parts.push(node("small", "", m));
+  const up = ancestors(v.id).map(id => model.nodes.get(id)).filter(Boolean).reverse();
+  if (up.length) parts.push(node("small", "muted", up.map(x => x.label).join(" · ")));
+  for (const m of v.meta.slice(0, 6)) parts.push(node("small", "", m));
   for (const t of v.texts.slice(0, 6)) if (t.text) parts.push(node("p", "", clean(t.text)));
-  const links = [...v.links].map(id => model.nodes.get(id)).filter(Boolean);
-  if (links.length) {
-    const row = node("div", "m-links");
-    row.append(node("small", "muted", "Linked: "));
-    for (const other of links.slice(0, 24)) {
-      const b = node("button", `chip kind-${other.kind}`, other.label.length > 32 ? `${other.label.slice(0, 31)}…` : other.label);
-      b.type = "button";
-      b.onclick = () => { if (mind.hidden.has(other.kind)) { mind.hidden.delete(other.kind); } mind.selected = ""; selectNode(other.id); };
-      row.append(b);
-    }
-    parts.push(row);
+  if (group) {
+    const held = [...model.nodes.values()].filter(x => inMode(x) && mind.parentOf(x.id) === v.id && (isGroup(x) || !mind.hidden.has(x.kind))).map(x => x.id);
+    if (held.length) parts.push(linkChips("Inside: ", held, model));
   }
+  const pair = id => model.edges.get(v.id < id ? `${v.id}\n${id}` : `${id}\n${v.id}`);
+  const linked = [...v.links].filter(id => model.nodes.has(id) && inMode(model.nodes.get(id)) && mind.parentOf(id) !== v.id && mind.parentOf(v.id) !== id);
+  const about = linked.filter(id => pair(id) === "about"), read = linked.filter(id => pair(id) !== "about");
+  if (read.length) parts.push(linkChips("Linked: ", read, model));
+  if (about.length) parts.push(linkChips("About: ", about, model));
   box.replaceChildren(...parts);
 }
 new ResizeObserver(() => { if (mindShown() && mind.model) { mind.graphSig = ""; renderGraph(); } }).observe($("#m-graph-wrap"));
@@ -2084,7 +2264,7 @@ function renderLore() {
   const model = mind.model;
   if (!model) return;
   const q = $("#m-lore-search").value.trim().toLowerCase();
-  const matches = v => !q || [v.label, ...v.meta, ...v.texts.map(t => t.text), placeName(v.map)].join(" ").toLowerCase().includes(q);
+  const matches = v => !q || [v.label, ...v.meta, ...v.texts.map(t => t.text), placeLabel(v.map)].join(" ").toLowerCase().includes(q);
   const groups = LORE_ORDER.map(kind => [kind, [...model.nodes.values()].filter(v => v.kind === kind && !v.hub && matches(v)).sort((a, b) => (b.at || 0) - (a.at || 0))]).filter(([, list]) => list.length);
   const k = mind.knowledge || {};
   const wc = k.world_counts || {}, total = Object.values(wc).reduce((a, b) => a + b, 0);
@@ -2100,12 +2280,12 @@ function renderLore() {
       const head = node("div", "reading-head");
       head.append(node("b", "", v.label));
       if (v.status) head.append(node("span", `flag${v.status === "open" || v.status === "active" ? " good" : ""}`, v.status));
-      if (v.map) head.append(node("span", "muted", placeName(v.map)));
+      if (v.map) head.append(node("span", "muted", placeLabel(v.map)));
       if (v.at) head.append(node("time", "", when(v.at)));
       if (mind.graphable(v)) {
         const show = node("button", "secondary small", "Graph");
         show.type = "button"; show.title = "Show it in the graph";
-        show.onclick = () => { mind.hidden.delete(v.kind); mind.selected = ""; selectNode(v.id, true); };
+        show.onclick = () => revealNode(v.id, true);
         head.append(show);
       }
       row.append(head);
@@ -2119,9 +2299,9 @@ function renderLore() {
   });
   fill($("#m-lore"), sections, q ? "Nothing matches." : "She has not read anything yet.");
 }
-// Only a node the graph draws (its kind on, within the cap, or hidden by
-// its chip, which the Graph button switches on).
-mind.graphable = v => !!mind.layout && (mind.layout.at.has(v.id) || mind.hidden.has(v.kind));
+// Any node the graph has: the Graph button opens its groups and switches
+// its kind on.
+mind.graphable = v => !!mind.layout && !!mind.model && mind.model.nodes.has(v.id);
 $("#m-lore-search").oninput = renderLore;
 
 // ----- polling and redraws -----
@@ -2132,7 +2312,7 @@ async function pollMind(now = false) {
   mind.at = Date.now();
   try {
     const [k, f] = await Promise.all([
-      fetch("/api/knowledge?limit=60&fact_limit=60&world_limit=100&lead_limit=100", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
+      fetch("/api/knowledge?limit=100&fact_limit=200&world_limit=500&lead_limit=500", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
       fetch("/api/feedback?limit=30", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
     ]);
     if (k) mind.knowledge = k;
@@ -2149,7 +2329,7 @@ function renderMindKnowledge() {
   // Never loaded: the "unavailable" note stays until an answer comes.
   if (!mind.knowledge) return;
   mind.model = knowledgeModel();
-  const sig = JSON.stringify([...mind.model.nodes.values()].map(v => [v.id, v.label, v.texts.length, v.at, v.status, v.links.size]));
+  const sig = JSON.stringify([mind.model.here, [...mind.model.nodes.values()].map(v => [v.id, v.label, v.texts.length, v.at, v.status, v.links.size]), [...mind.model.edges]]);
   if (sig === mind.loreSig) return;
   mind.loreSig = sig;
   mind.graphSig = "";

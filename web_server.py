@@ -45,7 +45,7 @@ from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_far
                          ShopUpgradeSweepTask, WorldGraph, key_hunt_retry_at)
 from . import route_blocks
 from . import terrain
-from . import embeddings, internals, route_events, route_shadow, sera_chat, storage
+from . import embeddings, internals, knowledge_links, route_events, route_shadow, sera_chat, storage
 from .choices import ChoiceBroker
 from .interpreter import NullInterpreter
 from .navigation_spots import navigation_spot_catalog
@@ -84,9 +84,10 @@ STATIC = Path(__file__).with_name("web_static")
 # The longest the Knowledge tab waits for a locked database (seconds).
 KNOWLEDGE_READ_TIMEOUT = 0.25
 # Characters of each world knowledge row /api/knowledge sends, and the
-# most rows of world knowledge or leads it sends.
+# most rows of world knowledge or leads it sends (the Mind page asks for
+# all of them up to this, and says when there are more).
 WORLD_EXCERPT = 400
-WORLD_LIMIT = 100
+WORLD_LIMIT = 500
 # /api/search (embeddings.py): its scopes and the longest query.
 SEARCH_SCOPES = {"knowledge": embeddings.KNOWLEDGE_KINDS,
                  "situations": embeddings.SITUATION_KINDS}
@@ -661,6 +662,25 @@ class DashboardState:
                              "with only hold-fire (and a ready recall if she had one): "
                              f"{latest.get('detail', '')}")})
         return alerts
+
+    def mind_links(self, world: list[dict[str, Any]], leads: list[dict[str, Any]],
+                    paths: list[Any]) -> dict[str, Any]:
+        """/api/knowledge's ``places``, ``regions`` and ``about``
+        (knowledge_links.py): empty, never an error, when they cannot be
+        worked out (no graph yet)."""
+        graph = getattr(self, "graph", None)
+        if graph is None:
+            return {"places": {}, "regions": {}, "about": []}
+        try:
+            game_map = getattr(getattr(self.client, "state", None), "map", None)
+            lessons = internals._lessons(self.client).get("tactics") or []
+            return knowledge_links.mind_links(
+                graph, world, leads, self.quest_journal(), lessons,
+                here=str(getattr(game_map, "path", "") or ""),
+                paths=[p for p in paths if p])
+        except Exception:
+            log.exception("knowledge links failed")
+            return {"places": {}, "regions": {}, "about": []}
 
     def quest_journal(self) -> list[dict[str, Any]]:
         """Return only the live entries supplied by the server's Q journal."""
@@ -1764,10 +1784,6 @@ class WebControlServer:
                         character, kinds=(world_kind,) if world_kind else (),
                         limit=_limit(params, "world_limit", 20),
                         timeout=KNOWLEDGE_READ_TIMEOUT)
-                    # A short excerpt each: the chat's context is small, and
-                    # search_knowledge finds the full text by meaning.
-                    world = [{**row, "text": str(row.get("text") or "")[:WORLD_EXCERPT]}
-                             for row in world]
                     world_counts = memory.knowledge_counts(
                         character, timeout=KNOWLEDGE_READ_TIMEOUT)
                     leads = memory.leads(
@@ -1777,11 +1793,20 @@ class WebControlServer:
                     observations, counts, busy = [], {}, True
                     facts, fact_counts, hypothesis_counts = [], {}, {}
                     world, world_counts, leads = [], {}, []
+            # Where each row sits and what each text is about, from the
+            # full texts (knowledge_links.py), for the Mind graph.
+            places = self.dashboard.mind_links(world, leads, [
+                *(row.get("map") for row in facts), *(row.get("map") for row in observations)])
+            # A short excerpt each: the chat's context is small, and
+            # search_knowledge finds the full text by meaning.
+            world = [{**row, "text": str(row.get("text") or "")[:WORLD_EXCERPT]}
+                     for row in world]
             await self._reply(writer, 200, _json_bytes({
                 "observations": observations, "counts": counts, "busy": busy,
                 "facts": facts, "fact_counts": fact_counts,
                 "hypothesis_counts": hypothesis_counts,
                 "world": world, "world_counts": world_counts, "leads": leads,
+                **places,
                 "lead_reader": _lead_status(self.client),
                 "curiosity": _curiosity_status(self.client),
                 "persist_tile_facts": bool(getattr(

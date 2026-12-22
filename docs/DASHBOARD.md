@@ -35,17 +35,14 @@ two on tablets and one on phones. The cards, in reading order:
    reason it gave, and the recent entries of her decision ledger in plain
    words. Repetitive steps (a creature in the way, a door step, kiting)
    are folded behind "Show routine".
-3. **Knowledge graph**: places are hubs. The NPCs, books, paintings,
-   signs and items she read there hang off each place; leads hang off the
-   text they came from; facts and readings hang off the place of the
-   reading they came from. Journal entries, quests and monsters with a
-   combat lesson hang off their own hubs. Tap a node to see its text and
+3. **Knowledge graph**: grouped by region and place (see "The knowledge
+   graph" below). Tap a bubble to open it and a node to see its text and
    its links; arrow keys move between nodes. Kind chips hide or show each
    kind (facts and readings start hidden).
 4. **Knowledge and lore**: the same knowledge as cards grouped by kind
    (leads, journal, quests, NPC dialogue, books, paintings, signs, items,
    combat lessons, facts and readings), with one search box over all of
-   them.
+   them. Each card says where it was read as "Region · Place".
 5. **Combat**: her danger outlook, the hostiles she rates, her combat
    lessons (tactic, reason and how long it lasts) and her recent deaths.
 6. **Model calls**: one row for each model user (interpreter, choices,
@@ -56,10 +53,66 @@ two on tablets and one on phones. The cards, in reading order:
    (read-only here; remove them in the Sera tab). Guidance in force (active,
    or a used one-shot override until it expires) comes first.
 
+## The knowledge graph (owner decisions, 2026-12-22)
+
+The first graph linked texts only to the map they were read on, so many
+nodes stood alone. The owner chose:
+
+| Question | Choice |
+| --- | --- |
+| How to group | Region, then place, then what she learned there; a "By topic" switch regroups the same nodes |
+| How to stay readable | Collapsed bubbles that open in place on a tap; where she is starts open; "Collapse all" resets |
+| What a text links to | Names already in her mind and the authored place and region names; "read here" solid, "about this" dashed |
+
+**Regions and places.** A place is every map of one name in one region,
+so a library's floors or a town's maps are one place. Its region is the
+nearest region of the game's `regions.reg` with a name of its own: an
+unnamed sub-region (a dungeon's lower levels) folds into the region above.
+Each region links to the region it lies in, so a town hangs off its
+island. Maps in no region go under "Elsewhere". The journal, quests,
+combat lessons and leads without a place have their own groups.
+
+**About links** (`knowledge_links.py`). The server matches each text's
+full content (not the 400-character excerpt the page gets) against:
+
+- authored place and region names (a leading "The" optional);
+- the NPCs she spoke to (proper names only), her quests, the creatures of
+  her combat lessons (plural allowed) and the items of her item leads.
+
+To keep false links rare: names match as whole words, and single words
+only as written (capitalised), of four letters or more and not a common
+word ("Tower", "Shop"). A place name used by more than three places names
+none of them. A region of the same name as a place wins. Attacks and
+spells ("fire", "magic bullet") are no creature, and coins are no item. A
+text gets no link to itself, to where it was read (its place and the
+regions above it), to its NPC's other rows, or to an item lead that came
+from it. Each text keeps at most eight about links.
+
+**Drawing.** A closed bubble shows how many things it holds and grows with
+them. A link between hidden things is drawn between the bubbles that
+stand for them, once. Solid lines are "read here" (or one inside the
+other); dashed lines are "about this". "By topic" groups the same nodes as
+people, places, items, creatures, quests and texts. "Expand all" opens
+every bubble; at most 180 nodes are drawn, the groups and the newest
+first, and the count above the graph says when some are not drawn.
+
+**Bounds.** The page asks for up to 500 texts and 500 leads (the server's
+`WORLD_LIMIT`), 200 facts and 100 readings. When she has more, a line
+under the graph says how many of each it shows.
+
+On her live data of 2026-12-22 (42 texts, 42 leads, 8 quests, 22
+lessons; facts and readings hidden as at load), the graph has 127 nodes.
+Before, they fell into 21 unlinked clusters (the largest 24 nodes), with
+one node linked to nothing, and all 127 were drawn at once. Now they form
+two clusters (104 nodes, and the 23 of the combat lessons, as no text she
+read names those creatures yet), no node is linked to nothing, and the
+page opens on 14 bubbles.
+
 ## Data and polling
 
 The page uses only the existing read-only endpoints. There is no new
-route.
+route; `/api/knowledge` also answers `places`, `regions` and `about` for
+the graph.
 
 - The live slice (`/api/state?include=…`, once a second) and the pulse
   (`/api/live`, four times a second) feed **Now** and the map card.
@@ -83,5 +136,5 @@ move. Selecting a node only redraws.
   Content-Security-Policy is unchanged.
 - Every control keeps its id, handler and behaviour. Stop is still one
   tap away in the Live view's HUD.
-- Asset versions: `app.js?v=58`, `style.css?v=26`. The home-lab role pins
+- Asset versions: `app.js?v=60`, `style.css?v=28`. The home-lab role pins
   these exact versions.
