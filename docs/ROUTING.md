@@ -956,7 +956,7 @@ because it can cross Dragons Island maps.
   (`uncurse-deferred`). Autoplay hands the circuit over as it does for
   recovery: discretionary trips are dropped, and essential trips and a
   farm fight finish first, for at most `HANDOVER_SECONDS`. No
-  mana-crystal detour takes the circuit meanwhile. She walks home the
+  trip of her own takes the circuit meanwhile. She walks home the
   farm's way (`farm_home_walk`: defended, not strict, with the level-18
   hazard fallback), planned on the worker as any trip is (1.12), unless
   a ready rod of word of recall takes her (1.14). The

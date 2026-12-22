@@ -455,11 +455,11 @@ expires, see below):
   tasks, and between farm pulls when an optional detour is safe
   (`FarmCircuitTask.safe_for_progression_detour`), never while she is
   unprepared for trips (`unprepared_for_trips`) or farming to fund a cure,
-  and, as for the mana-crystal errands, only with a ready recall
+  and, from level 18, only with a ready recall
   (`FarmTask.emergency_recall_candidates`). Never to an owner-blocked map,
   one whose residents are all out of her league, or one where she died,
   or a pack or out-damaged fight failed, on it or on her way there within
-  the errands' danger window (`_mana_crystal_dangers`): that hint waits 15
+  a week (`AutoplayTask._trip_dangers`): that hint waits 15
   minutes, then 30, with the reason recorded, and the third refusal ends
   it. Arriving is done; a failure, a
   dropped connection or another phase taking over counts a try and
