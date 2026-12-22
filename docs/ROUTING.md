@@ -2167,6 +2167,9 @@ the killer's inventory unless she already carries one
 once per character, and this key is not). Nothing went to get it, so the
 farm choice only ever found no route there.
 
+Autoplay's chooser starts the same hunt for a quest behind a locked door
+(AUTOPLAY.md, "Keys for locked quest doors"), with the same records and back-off.
+
 - **Carriers.** `WorldGraph.build` records `key_carriers`: lock id to
   `KeyCarrier` (map, spawn square, monster name, authored level, key name)
   (`_monster_key_carriers`). Only one kind of carrier counts: a hostile
@@ -2202,6 +2205,9 @@ farm choice only ever found no route there.
   | `zechna_temple_key3` | dread gazer master (101) | `zechna_temple_1_1_-3` |
   | `zechna_temple_key4` | raas master (105) | `zechna_temple_1_1_-3` |
   | `zechna_temple_key5` | lom lobon master (104) | `zechna_temple_1_0_-3` |
+
+  A door that asks for a key by its name has the lock id `name:KEY`; the
+  carrier of a key with that name is listed under it too.
 
   Bordok (Underground City Key 2) is unaggressive, and Warden Argoth
   (Asteria Dungeon Key 1) is of the `asteria_guards` faction: neither is

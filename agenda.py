@@ -20,12 +20,14 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from . import constants as c, navigation, planner, route_events, unlocks
+from . import (constants as c, navigation, planner, quest_keys, route_events,
+               unlocks)
 from .catalog_quest_tasks import (POLICIES, RECOMMENDED_QUEST_ORDER, active_part,
                                   quest_level, quest_transit_level, trip_danger)
 from .route_blocks import active_subjects, map_subject
 
 QUEST = "quest"
+KEY = "key"
 EXPLORE = "explore"
 
 # How far above her combat level a quest step or an unseen map may be.
@@ -47,6 +49,9 @@ RESTED_SHARE = 0.95
 SEEN_SECONDS = 30 * 24 * 3600.0
 EXPLORE_MAPS = 3
 
+# How a postponement by a locked door starts (Agenda._key).
+NO_WAY = "no way to"
+
 # How a trip ended (Agenda.finish).
 DONE, FAILED, DANGER = "done", "failed", "danger"
 
@@ -61,6 +66,9 @@ class Choice:
     why: str
     quest: str = ""
     maps: tuple[str, ...] = ()
+    # For a key: the monster that carries it, and the lock it opens.
+    carrier: Any = None
+    lock_id: str = ""
     # She cannot walk home from there: a quest is done in one go.
     one_way: bool = False
 
@@ -164,7 +172,7 @@ class Agenda:
                 "why": "she farms for a while between trips"}, now)
         if ended == DONE:
             self._keep(client, choice.key, None, now)
-            for path in choice.maps:
+            for path in choice.maps if choice.kind == EXPLORE else ():
                 self._keep(client, f"map:{path}", {
                     "until": now + SEEN_SECONDS, "level": None, "why": "seen"}, now)
             return ""
@@ -197,7 +205,10 @@ class Agenda:
 
     # Choosing.
 
-    def choose(self, client: Any, *, now: float | None = None) -> Choice | None:
+    def choose(self, client: Any, *, farming: bool = True,
+               now: float | None = None) -> Choice | None:
+        """Her next trip, or None. A key is fetched only while ``farming``:
+        its fight uses the farm circuit's build and margins."""
         now = time.time() if now is None else now
         self.why = ""
         if not getattr(client.state, "quests_loaded", False):
@@ -218,8 +229,14 @@ class Agenda:
             self.why = "working out where she can come back from"
             return None
         one_way = frozenset(reach) - round_trip
-        return (self._quest(client, reach, one_way, now) or
-                self._explore(client, reach, one_way, now))
+        quest = self._quest(client, reach, one_way, now)
+        if quest is not None:
+            return quest
+        if farming:
+            decided, key = self._key(client, reach, one_way, home, access, now)
+            if key is not None or not decided:
+                return key
+        return self._explore(client, reach, one_way, now)
 
     def _quest(self, client: Any, reach: Iterable[str], one_way: Iterable[str],
                now: float) -> Choice | None:
@@ -267,11 +284,52 @@ class Agenda:
                         f"needs {other} first")
         for path in quest_maps(client, name):
             if path not in reach:
-                return f"no way to {path} with the keys she has"
+                return f"{NO_WAY} {path} with the keys she has"
             refused = self._map_refusal(client, path)
             if refused:
                 return refused
         return ""
+
+    def _key(self, client: Any, reach: Iterable[str], one_way: Iterable[str],
+             home: tuple, access: Any, now: float) -> tuple[bool, Choice | None]:
+        """(decided, the key to fetch for the first quest a locked door
+        holds up)."""
+        if access is True:
+            return True, None
+        quarantine = getattr(client.state, "farm_zone_quarantine", {}) or {}
+        level = quest_transit_level(client)
+        for name, why in list(self.postponed.items()):
+            goals = tuple(path for path in quest_maps(client, name) if path not in reach)
+            if not goals or not why.startswith(NO_WAY):
+                continue
+            answered, found = self.answers.ask(
+                quest_keys.next_key, home, frozenset(access), goals, level)
+            if not answered:
+                self.why = f"working out which keys {name} needs"
+                return False, None
+            if found is None:
+                continue
+            carrier, lock_id = found
+            if carrier.map_path in one_way and not ready_rod(client):
+                self.why = f"{carrier.key_name}: no way to walk home, and no ready rod of recall"
+                continue
+            key = f"key:{lock_id}"
+            hunted = navigation.key_hunt_retry_at(client, lock_id, failures_only=True)
+            closed = float(quarantine.get(carrier.map_path, 0.0) or 0.0)
+            waits = (self.waits(client, key, now) or
+                     (f"hunted lately, tries again after {clock_text(hunted)}"
+                      if hunted > now else "") or
+                     (f"stays off {carrier.map_path} until {clock_text(closed)}"
+                      if closed > now else "") or
+                     self._map_refusal(client, carrier.map_path))
+            if waits:
+                self.why = f"{carrier.key_name}: {waits}"
+                continue
+            return True, Choice(KEY, key, f"Fetching {carrier.key_name}",
+                                f"{carrier.monster_name} carries it, and {name} needs it",
+                                maps=(carrier.map_path,), carrier=carrier,
+                                lock_id=lock_id)
+        return True, None
 
     def _map_refusal(self, client: Any, path: str) -> str:
         if map_subject(path) in active_subjects(client):

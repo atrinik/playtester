@@ -927,7 +927,9 @@ class WorldGraph:
                 self.trial_sites[source] = sites
             for lock_id, carrier in _monster_key_carriers(
                     source, parsed["objects"], archetypes):
-                self.key_carriers.setdefault(lock_id, []).append(carrier)
+                # Some doors ask for the key by its name instead.
+                for opened in (lock_id, name_lock_id(carrier.key_name)):
+                    self.key_carriers.setdefault(opened, []).append(carrier)
             conditional_access: dict[tuple[int, int], str] = {}
             for hint, hint_parent in objects:
                 hint_attrs = hint["attrs"]
@@ -1448,7 +1450,8 @@ class WorldGraph:
             lock_id: kept for lock_id, carriers in self.key_carriers.items()
             if lock_id in gated and (kept := [
                 carrier for carrier in carriers
-                if carrier.key_name.casefold() in
+                if lock_id == name_lock_id(carrier.key_name) or
+                carrier.key_name.casefold() in
                 self.access_item_names.get(lock_id, ())])}
         self.dialogue_npcs = list(dict.fromkeys(npc_interfaces))
         dialogue_edges.compile_graph(
@@ -12397,6 +12400,31 @@ _KEY_HUNT_BACKOFFS = {"key-hunt-failed": KEY_HUNT_BACKOFF_SECONDS,
                       "key-hunt-dropped": KEY_HUNT_RESTART_SECONDS}
 
 
+def note_key_hunt(client: AtrinikClient, hunt: "KeyHuntTask",
+                  ended: str = "") -> None:
+    """Record a hunt's start, or with ``ended`` ("done", or why it failed)
+    its end, for the circuit's hunts and autoplay's alike: a failed one
+    backs off every hunt for its lock (key_hunt_failed_recently)."""
+    lock_id, carrier = hunt.lock_id, hunt.carrier
+    detail = f"{lock_id} from {carrier.monster_name}"
+    if not ended:
+        action = "key-hunt-start"
+        detail += (f" (level {carrier.level}) on {carrier.map_path} "
+                   f"{carrier.x},{carrier.y}")
+    elif ended == "done":
+        action = "key-hunt-done"
+        detail += f" on {carrier.map_path}"
+    else:
+        action = "key-hunt-failed"
+        detail += f" on {carrier.map_path}: {ended}"
+        until = dict(getattr(client, "key_hunt_failed_until", None) or {})
+        until[lock_id] = time.time() + KEY_HUNT_BACKOFF_SECONDS
+        _set_attr(client, "key_hunt_failed_until", until)
+    recorder = getattr(client, "record_action", None)
+    if recorder is not None:
+        recorder(action, detail)
+
+
 def key_hunt_failed_recently(client: AtrinikClient, lock_id: str) -> bool:
     """Whether ``lock_id`` waits before another hunt: a ``key-hunt-failed``
     decision within KEY_HUNT_BACKOFF_SECONDS, a ``key-hunt-start`` or
@@ -12406,17 +12434,25 @@ def key_hunt_failed_recently(client: AtrinikClient, lock_id: str) -> bool:
     return key_hunt_retry_at(client, lock_id) > time.time()
 
 
-def key_hunt_retry_at(client: AtrinikClient, lock_id: str) -> float:
+def key_hunt_retry_at(client: AtrinikClient, lock_id: str, *,
+                      failures_only: bool = False) -> float:
     """When ``lock_id``'s back-off (key_hunt_failed_recently) ends, as a
-    wall-clock time; 0 without one. In-memory only: the dashboard shows it."""
+    wall-clock time; 0 without one. In-memory only: the dashboard shows it.
+    ``failures_only``: a hunt cut short does not count (agenda.py)."""
     until = getattr(client, "key_hunt_failed_until", None) or {}
     retry_at = float(until.get(lock_id, 0.0) or 0.0)
     for record in getattr(client, "decision_history", None) or ():
         if not isinstance(record, dict):
             continue
+        if failures_only and record.get("action") != "key-hunt-failed":
+            continue
         wait = _KEY_HUNT_BACKOFFS.get(record.get("action"))
-        if (wait is not None and
-                str(record.get("detail", "")).split(" ", 1)[0] == lock_id):
+        detail = str(record.get("detail", ""))
+        # An id by a key's name has spaces of its own; older records name
+        # the carrier without "from".
+        if (wait is not None and (detail.startswith(f"{lock_id} from ") or
+                                  detail.split(" ", 1)[0] == lock_id and
+                                  not lock_id.startswith(NAME_LOCK_PREFIX))):
             retry_at = max(retry_at, float(record.get("time", 0.0) or 0.0) + wait)
     return retry_at
 
@@ -16976,35 +17012,27 @@ class FarmCircuitTask(BotTask):
         self._key_hunt_check_at = now + self.KEY_HUNT_CHECK_SECONDS
         if verdict is None:
             return None
-        carrier, lock_id, _ = verdict
+        return self.key_trip(*verdict[:2])
+
+    def key_trip(self, carrier: KeyCarrier, lock_id: str) -> "KeyHuntTask":
+        """The hunt of ``carrier`` for its key, fought as this circuit fights."""
         # As analyzer_spot_legs writes a leg's target: a search, so a live
         # name with more to it still matches.
         target = re.escape(carrier.monster_name).replace("\\ ", " ")
-        trip = self._farm_trip(carrier.map_path, target, hunt=(carrier, lock_id))
-        return trip if isinstance(trip, KeyHuntTask) else None
+        return self._farm_trip(carrier.map_path, target, hunt=(carrier, lock_id))
 
     def _settle_key_hunt(self, client: AtrinikClient, hunt: "KeyHuntTask") -> None:
         """Record a finished key hunt; a failed one is not hunted again for
         KEY_HUNT_BACKOFF_SECONDS (key_hunt_failed_recently)."""
         self._key_hunt = None
         self._key_hunt_check_at = self.clock()
-        carrier = hunt.carrier
-        recorder = getattr(client, "record_action", None)
         if hunt.status == TaskStatus.COMPLETE:
-            log.info("key hunt done: %s from %s", hunt.lock_id, carrier.monster_name)
-            if recorder is not None:
-                recorder("key-hunt-done",
-                         f"{hunt.lock_id} from {carrier.monster_name} on "
-                         f"{carrier.map_path}")
+            log.info("key hunt done: %s from %s", hunt.lock_id,
+                     hunt.carrier.monster_name)
+            note_key_hunt(client, hunt, "done")
             return
         log.warning("key hunt for %s failed: %s", hunt.lock_id, hunt.error)
-        until = dict(getattr(client, "key_hunt_failed_until", None) or {})
-        until[hunt.lock_id] = time.time() + KEY_HUNT_BACKOFF_SECONDS
-        _set_attr(client, "key_hunt_failed_until", until)
-        if recorder is not None:
-            recorder("key-hunt-failed",
-                     f"{hunt.lock_id} {carrier.monster_name} on "
-                     f"{carrier.map_path}: {hunt.error}")
+        note_key_hunt(client, hunt, hunt.error or "failed")
 
     @staticmethod
     def _food_reserve(client: AtrinikClient) -> int:
@@ -19690,7 +19718,7 @@ class FarmCircuitTask(BotTask):
                     recorder = getattr(client, "record_action", None)
                     if recorder is not None:
                         recorder("key-hunt-dropped",
-                                 f"{task.lock_id} {task.carrier.monster_name} "
+                                 f"{task.lock_id} from {task.carrier.monster_name} "
                                  f"on {task.carrier.map_path}: handover")
         return dropped
 
@@ -21851,13 +21879,7 @@ class FarmCircuitTask(BotTask):
             await client.set_combat(False)
             self._key_hunt = hunt
             self._key_hunt_since = time.time()
-            recorder = getattr(client, "record_action", None)
-            if recorder is not None:
-                carrier = hunt.carrier
-                recorder("key-hunt-start",
-                         f"{hunt.lock_id} from {carrier.monster_name} (level "
-                         f"{carrier.level}) on {carrier.map_path} "
-                         f"{carrier.x},{carrier.y}")
+            note_key_hunt(client, hunt)
             await hunt.tick(client)
             return
         # Once a leg changes, leave the respawning farm directly. The generic

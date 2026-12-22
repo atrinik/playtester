@@ -64744,8 +64744,8 @@ from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
 
 # Autoplay's chooser and its trips (test_agenda.py).
 from .test_agenda import (ExploreChoiceTests, OutingTests,  # noqa: E402,F401
-                          QuestChoiceTests, QuestStepTests, TriesTests,
-                          WayHomeTests)
+                          QuestChoiceTests, QuestKeyTests, QuestStepTests,
+                          TriesTests, WayHomeTests)
 
 # A farm row pulled in turn, visits next door while a farm map respawns, and
 # the waiting state (test_farm_visits.py).
