@@ -3992,6 +3992,14 @@ What she does now:
   30 s. Healing, the flee line and the fight rules run as before, and the
   retreat steps again once a threat comes within 4 squares or her health
   falls below the heal line.
+- **A spawn square is no wall** (`FarmTask.patrol_step_direction`). She goes
+  round the squares creatures spawn on where a way goes round them, else
+  over them; kept-out squares, walk-on exits and squares passers-by stand on
+  still close her way. What stands on such a square she fights by the usual
+  rules, hunted or not, or it blocks her step like any other creature. Live
+  on 2026-12-22 a guard's spawn square in a corridor one square wide cut her
+  off from a quest's boss until the step failed. Of the authored maps with a
+  farm patrol, 16 of 314 had a square cut off this way.
 - **A patrol hold is bounded** (`FarmTask.patrol_stall`). The stall clock
   starts at the first hold with no step to a patrol square she is not on.
   A patrol step that lands (one only sent is not: a wall learned square by

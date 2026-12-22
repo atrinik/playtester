@@ -12581,10 +12581,16 @@ class FarmTask(BotTask):
             held: frozenset[tuple[int, int]] = frozenset(),
             node=None) -> int:
         """Find one authored-map step without crossing a coordinate seam,
-        round ``excluded``, the map's occupied squares, its walk-on exits
-        (but the goal: one teleports her off the patrol) and ``held``
-        (squares passers-by stand on; unlike the others they may close the
-        goal). ``node``: the map to route on, the farm map by default."""
+        round ``excluded``, the map's walk-on exits (but the goal: one
+        teleports her off the patrol) and ``held`` (squares passers-by
+        stand on; unlike the others they may close the goal). Round its
+        occupied squares too, where a way goes round them, else over them.
+        ``node``: the map to route on, the farm map by default.
+
+        An occupied square is where a creature spawns, no wall. Live on
+        2026-12-22 a guard's, in a corridor one square wide, cut her off
+        from the boss beyond it. Whatever stands there she fights by the
+        usual rules, or it blocks her step like any other creature."""
         node = node if node is not None else self.map_node
         if node is None or start == goal:
             return 0
@@ -12593,18 +12599,20 @@ class FarmTask(BotTask):
         if not all(0 <= x < width and 0 <= y < height
                    for x, y in (start, goal)):
             return 0
-        blocked = (set(excluded or ()) | set(node.occupied) |
-                   set(node.automatic_exits))
-        blocked.discard(start)
+        blocked = set(excluded or ()) | set(node.automatic_exits)
         blocked.discard(goal)
-        blocked |= set(held) - {start}
-        walkable = bytes(
-            (x, y) == start or (
-                (x, y) not in blocked and node.walkable(x, y))
-            for y in range(height) for x in range(width))
-        result = grid_search(
-            width, height, walkable, start[1] * width + start[0],
-            (goal[1] * width + goal[0],))
+        blocked |= set(held)
+        spawns = set(node.occupied) - blocked - {start, goal}
+        for closed in ((blocked | spawns, blocked) if spawns else (blocked,)):
+            walkable = bytes(
+                (x, y) == start or (
+                    (x, y) not in closed and node.walkable(x, y))
+                for y in range(height) for x in range(width))
+            result = grid_search(
+                width, height, walkable, start[1] * width + start[0],
+                (goal[1] * width + goal[0],))
+            if result.status == "found":
+                break
         if result.status != "found" or len(result.path) < 2:
             return 0
         step = result.path[1] % width, result.path[1] // width
