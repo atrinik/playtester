@@ -389,7 +389,8 @@ spellcasting.", "Powerful countermagic cancels all spellcasting here!") in
 answer to her own recent cast, the square of the cast (or the whole map)
 is kept as a confirmed `tile-property: no_magic` fact, besides the one-hour
 mark idle survival already sets; "Powerful countermagic cancels all
-harmful magic here!" is kept as `no_harm` and changes nothing. A fact is
+harmful magic here!" is kept as `no_harm`, and she casts no cone on that
+square for an hour. A fact is
 kept only when the refusal certainly belongs to the cast: no step was in
 flight when she cast (sent after a map update last moved her), and for a
 square she still stands where she cast,

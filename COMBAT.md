@@ -2903,14 +2903,16 @@ caster (dry or not) or spell-only training (`graded_build`):
   Heals that lose (`healing-outpaced`) still disengage her at her fixed
   lines: a fight her heals do not keep up with is not one she wins. When the outlook fails, the fixed lines decide as before, and the
   recall rules after them.
-- **Her cone at the adds** (`melee_pack_fight`, `pack_cone_spell`). With
+- **Her cone at the adds** (`attack_now`, `pack_cone_spell`; on every
+  walk too, and at one enemy: [Fighting on the way](#fighting-on-the-way-owner-request-2026-12-22)). With
   a cone spell she knows (Firestorm before Icestorm) and a pack the cone
   rules would fight (`cone_pack_hopeless` is empty: up to 6 with SP for a
   cast a member, casters in reach included), she casts it when her SP
   beyond the healing reserve pays it and her timer allows, at the shot
   covering the most adds (`best_cone_shot` `adds_first`: an authored
   caster is never preferred as the target), covering at least two of
-  the fight. While such a cast is due (her SP pays it and the shot
+  the fight, while the cone does more damage a second than her weapon
+  (`cone_outpaces_weapon`). While such a cast is due (her SP pays it and the shot
   exists) she holds combat off between casts, as a fielded caster does
   (`hold_caster_combat_off`: a hit's retarget is answered at once and a
   heal does not turn combat back on): her own swing would take the
@@ -3672,20 +3674,20 @@ below it was never reached; 100 of the 102 attacks on her missed.
 - **Firestorm before the split** (owner decision, 2026-12-18). Most of
   her fights happen on walks, and a farm circuit's walk had only the
   cone finisher: a pack on the way was split with combat off, and
-  cornered she swung the sword. Now, when the walk's farm is a fielded
-  cone caster's that can cast (`FarmTask.cone_caster_spell`), the walk's
-  defence (`_defend_while_navigating`, `_walk_cone_task`) fights a pack
+  cornered she swung the sword. Now the walk's
+  defence (`_defend_while_navigating`, `_attack_task`) fights a pack
   as the farm does ([Firestorm pack tactics](#firestorm-pack-tactics-2026-12-06))
   before it would split it. It does so when she is overwhelmed (two or
   more within 4 tiles), with no hold-fire, no safety hold, no critical
   escape and no heal or meal sent this tick, and with her health above the
-  farm's pack flee line (`pack_flee_line`) for the pack: the walk's fight
+  farm's flee line for the pack (`_fight_line`: `pack_flee_line`, or the
+  graded line of a fight her outlook holds): the walk's fight
   threats within `CONE_MAX_RANGE`, passers-by left out, and on the farm
   map only the farm's active threats (`FarmTask.is_active_threat`: hitting
   her, engaged, or within their detection radius), so she never opens on
   an idle group the farm would leave. Off the farm map every such threat
-  counts: there she fights only cornered, in an approach stand or under
-  seam contact. Then the farm's
+  counts: there she fights only pressed, cornered, in an approach stand or
+  under seam contact. Then, for a fielded cone caster, the farm's
   combat guard holds (`hold_caster_combat_off`), the last cone is judged
   (`_settle_cone_effect`), and she casts at the pack (`pack_cast`, the
   shot covering at least two of it, waking no bystander: only the pack
@@ -3703,14 +3705,14 @@ below it was never reached; 100 of the 102 attacks on her missed.
   The walk's ranged pack pull stays out of it. Not on a neutral farm.
   Hold-fire keeps its meaning: on a transit map she still walks past a
   pack that leaves her alone. She casts only where she would fight it:
-  cornered, an approach stand, seam contact, or the farm's own map.
-- **Every walk.** A walk that is not a farm's (home, a vendor, storage,
-  the apartment, a quest step) fights the same way while she fields a
-  cone caster build (the client's `active_build` with a cone spell,
-  `builds.build_spell`): its cone helper is a `FarmTask` with no farm
-  map, fielding that spell, used only for its cone, cast and hold rules,
-  with the walk's safety (`_fielded_cone_helper`). A farm's walk keeps
-  its farm's build: a farm that fields no cone casts none on its walk.
+  pressed, cornered, an approach stand, seam contact, or the farm's own map.
+- **Every walk, every build.** A walk that is not a farm's (home, a
+  vendor, storage, the apartment, a quest step, exploring) fights the same
+  way: its attack helper is a `FarmTask` with no farm map, used only for
+  its attack rules, with the walk's safety (`_attack_task`). It fields the
+  cone of a cone caster build (the client's `active_build`,
+  `builds.build_spell`); on any other build it casts the cone she knows
+  (`pack_cone_spell`).
 - **Cornered, the cone first.** A cornered fight (above) with attackers
   beside her casts the cone at them first (`FarmTask.cone_stand`, recorded
   `navigation-cornered-cast`; any bystander but a dangerous one), holding
@@ -3720,8 +3722,7 @@ below it was never reached; 100 of the 102 attacks on her missed.
   combat guard stands aside (`_note_melee_fallback`).
 - **XP.** Kill XP is split by each skill's share of the damage
   (`award_kill_exp`), so a walk's pack kills now feed Wizardry rather
-  than her weapon's skill (owner accepted, 2026-12-18). A melee build's
-  walk is unchanged.
+  than her weapon's skill (owner accepted, 2026-12-18).
 
 Accepted limits: the level gap reads authored levels only, not her
 equipment or theirs; a pack split (one she does not cast into) that
@@ -3731,7 +3732,83 @@ every active threat but its passers-by (its walk hands the farm the
 authored levels: `outclassed_ids`), with its cornered breakout
 unchanged. A walk's cone fight casts at the walk's tick (the engine's
 cone wake is the farm tick's), and after it the walk's usual recovery
-hold waits for 80% SP.
+hold waits for 80% SP (50% unless she fields a caster build).
+
+## Fighting on the way (owner request, 2026-12-22)
+
+The owner: "I even saw her not really fighting much at all when moving to
+her farm or her current target, even if a few firestorm casts would kill
+off her enemies quicker." On her farm a melee build already cast at packs
+("Every build" above). Its walks never did: the walk's cone was a fielded
+caster build's only, and off the destination map she held fire and walked on
+under every attack until she had not moved for 4 s. Measured on her at
+level 64 (Wizardry 52), a Firestorm did about 94 damage a second to each
+enemy it covered and her sword about 21, so the cone was the better attack
+even at one enemy.
+
+- **One decision** (`FarmTask.attack_plan`, carried out by `attack_now`),
+  asked by the farm's tick and by every walk's defence, on every build. It
+  answers "cone" (cast, or hold combat off until her timer allows it),
+  "melee", or nothing: the caller splits the pack. A fielded cone caster's
+  packs keep their own rules (`pack_cast`, `cone_pack_hold`).
+- **The faster attack** (`cone_outpaces_weapon`). The cone's hits on
+  everyone it covers, at her Wizardry level and less their authored
+  protection, over its 1.125 s timer, against her `dam` over her
+  `weapon_speed`. Two enemies in the cone double it.
+- **One enemy** (`lone_cone_shot`, recorded `lone-cast`). The cone when it
+  is the faster attack, wakes nobody and, on a build that is not a
+  caster's, leaves half her SP (`LONE_CAST_SP_SHARE`) for a pack, a heal
+  and an escape. Else her weapon. Not on a neutral farm, nor while the
+  farm trains her weapon's skill (kill XP goes by damage).
+- **Pulls** (`pull_spell_item`). A farm without a spell of its own never
+  picks a cone to pull with: it reaches four tiles, and pulls start up to
+  seven away. In a row pulled
+  [in turn](#pulling-a-row-in-turn-owner-decision-2026-12-22) her cone wakes
+  no neighbour, unless she is cornered (`cone_stand`); one after another
+  they cost her no more than half her SP, and two at once never the healing
+  reserve.
+- **Pressed on her way** (`_pressing`, recorded `navigation-pressed`). On
+  a transit map she still walks past whoever leaves her alone, and past one
+  she outruns or that does her no harm. She stops for attackers within 4
+  tiles whose kind has gone on hitting or missing her for 2 s
+  (`PRESSED_SECONDS`) while she lost 2% of her health in 5 s
+  (`PRESSED_DAMAGE`), when the decision above has an attack for them and
+  her health is above that fight's flee line. Whoever stands within those 4
+  tiles is then in the fight. With her weapon she stops only for one beside
+  her: a shooter she cannot get at stops no walk. Never with an
+  out-of-league creature that near or a dangerous one within 5 tiles, on a
+  care crossing, in a critical escape or starving, while her heals lose
+  (`healing_outpaced`), or on a neutral farm's own map. Once she has
+  stood in such fights for 10 s without doing damage
+  (`PRESSED_STALL_SECONDS`) or 60 s without a kill, gaps between them aside,
+  she walks on and stops for none for 30 s; standing to heal meanwhile does
+  not count as cornered. When a fight ends so, or is no longer
+  one she takes, she walks on, without resting under their hits.
+  A creature far below her is fought only with the cone, or to finish one
+  she has begun; otherwise it stays a passer-by (below).
+- **Mana.** Every cast leaves the healing reserve. After a fight she walks
+  on with half her SP (`RESUME_SP_SHARE`; a caster build waits for 80%).
+- **Lines.** In a walk's fight whose outlook holds, a build that is not a
+  caster's heals and flees by the graded line, topping up before the next
+  burst (`heal_first`), as on the farm; not while her heals lose, nor on a
+  careful walk home (`RecoveryTask._careful`), which keeps its early lines.
+  Retreats, the critical escape, recalls and heals still come first.
+- **Never burnt** (`FarmTask.spared`). Another player (a party member
+  included) is never a target of the farm or a walk (`other_player`: by
+  her authored names, or a white name without them), and no cone is aimed
+  at or covers one, nor a peaceful creature she is not here for. A player who hits her still
+  counts for the critical escape.
+- **Where magic is refused** (`harmful_magic_refused`) no cone is cast: a
+  map authored `no_magic` or `no_harm` (towns), or a square or map whose
+  refusal the server has sent her within the hour.
+- **Cornered** on any build, the cone goes first at those beside her when it
+  is the faster attack (`cone_stand`).
+
+Accepted limits: the comparison takes every swing to hit and every cone to
+do its average, so it favours the weapon. A kind is known by its name in
+the hit text: of two alike, both count as hitting her. The contact test
+sees only hits and misses, so a caster beyond 4 tiles stops no walk; her
+way out of its reach is the answer to it.
 
 ## Passers-by on the way (owner decisions, 2026-12-11)
 
@@ -3769,6 +3846,8 @@ recall is under way is an exception: she holds rather than walks
   turn combat on (`attack_player_retarget`); after safety she turns it off
   and clears the target, and the tick ends there, as a clear in the same
   server tick would drop them (`socket_server_command_queue_reset`).
+- **One that presses her** is fought when her cone goes at it
+  ([Fighting on the way](#fighting-on-the-way-owner-request-2026-12-22)).
 - **Safety is unchanged.** Heals, the flee line and its attacker count
   (neutral farms too), out-healed retreats, emergency recall and retreat
   steps count passers-by. Alone, outclassed creatures call an emergency
