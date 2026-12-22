@@ -848,6 +848,69 @@ class OutingTests(AgendaFixture):
         circuit._selling = None
         self.assertTrue(self.start())
 
+    def after_a_trip(self, *, ended=agenda.DONE, errands=60.0, near=True):
+        """She ended a trip deep in a cave, /deep/1, with her savebed and the
+        farm far away; the quest's next place is beside her or not."""
+        self.open(MUSHROOM)
+        self.start()
+        goal = agenda.quest_maps(self.client, MUSHROOM)[0]
+        for path in [f"/deep/{step}" for step in range(1, 6)]:
+            self.graph.nodes[path] = node(path)
+        link = lambda source, target: self.graph.nodes[source].edges.append(
+            navigation.MapEdge(source, target, 0, 0))
+        for step in range(1, 5):
+            link(f"/deep/{step}", f"/deep/{step + 1}")
+        link("/deep/5", HOME)
+        link("/deep/1" if near else HOME, goal)
+        state = self.client.state
+        state.map.path, state.savebed_map, state.savebed_xy = "/deep/1", HOME, (1, 1)
+        self.task._circuit_since = time.monotonic() - errands
+        asyncio.run(self.task._end_outing(self.client, ended, "why"))
+        if ended != agenda.DONE:
+            self.client.set_outing_tries({})
+
+    def go_on(self):
+        with mock.patch.object(autoplay_module, "analyzer_farm_selection",
+                               return_value=([("/valley/farm", "rat")], {"name": "farm"})), \
+                mock.patch.object(autoplay_module, "farm_home_walk",
+                                  lambda *args: Walk("home")), \
+                mock.patch.object(QuestStepTask, "start", mock.AsyncMock()):
+            self.tick()
+        return self.task.phase if self.task.child is not None else ""
+
+    def test_her_next_quest_nearby_comes_before_the_recall_home(self):
+        self.after_a_trip()
+        self.assertEqual(self.go_on(), agenda.QUEST)
+
+    def test_she_still_goes_home_first(self):
+        for why, how in (("the quest is nearer to home", {"near": False}),
+                         ("her errands are due", {"errands": 3600.0}),
+                         ("the trip failed", {"ended": agenda.FAILED})):
+            with self.subTest(why):
+                self.setUp()
+                self.after_a_trip(**how)
+                self.assertEqual(self.go_on(), "farm-home-first")
+
+    def test_with_no_quest_due_she_goes_home_at_once(self):
+        self.after_a_trip()
+        self.client.state.quests.clear()
+        with mock.patch.object(self.task.agenda, "_quest", return_value=None):
+            self.assertEqual(self.go_on(), "farm-home-first")
+
+    def test_she_waits_only_a_while_for_the_choice(self):
+        self.after_a_trip()
+        self.client.state.quests_loaded = False
+        self.assertEqual(self.go_on(), "")
+        self.client.state.quests_loaded = True
+        self.task._agenda_at = 0.0
+        self.assertEqual(self.go_on(), agenda.QUEST)
+        self.setUp()
+        self.after_a_trip()
+        self.client.state.quests_loaded = False
+        self.assertEqual(self.go_on(), "")
+        self.task._next_choice_until = time.monotonic()
+        self.assertEqual(self.go_on(), "farm-home-first")
+
     def test_with_nowhere_to_farm_she_still_goes(self):
         self.open(MUSHROOM)
         with mock.patch.object(autoplay_module, "analyzer_farm_selection", return_value=None), \
@@ -863,7 +926,7 @@ class OutingTests(AgendaFixture):
         self.task.phase, self.task.child = "adaptive-farming", circuit
         self.task._circuit, self.task._circuit_since = circuit, -1e9
         asked = []
-        self.task.agenda.choose = lambda client, farming: asked.append(farming) or choice
+        self.task.agenda.choose = lambda client, farming, **_: asked.append(farming) or choice
         with mock.patch.object(navigation.KeyHuntTask, "start", mock.AsyncMock()):
             self.assertTrue(asyncio.run(self.task._start_outing(self.client)))
         hunt = self.task.child
@@ -896,7 +959,7 @@ class OutingTests(AgendaFixture):
 
     def test_with_no_farm_circuit_no_key_is_fetched(self):
         asked = []
-        self.task.agenda.choose = lambda client, farming: asked.append(farming)
+        self.task.agenda.choose = lambda client, farming, **_: asked.append(farming)
         self.assertFalse(self.start())
         self.assertEqual(asked, [False])
 

@@ -57,6 +57,14 @@ and while no town trip is running; until then she says that her errands come
 first. If no farm spot is usable, it starts
 directly.
 
+After a trip that ended well deep in a dungeon, far from her savebed and from
+the farm spot, she looks for her next open quest before she recalls home to
+farm (owner decision, 2026-12-22). She takes it from there when its next place
+is no farther by map changes than from her savebed and she last started
+farming, with its town errands, within `ERRANDS_FRESH_SECONDS` (45 minutes).
+She waits at most `NEXT_CHOICE_SECONDS` (30 s) for the choice. Otherwise she
+recalls home as before. The rules below hold there too.
+
 No trip starts while she
 
 - is unprepared (`unprepared_for_trips`),
