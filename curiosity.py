@@ -22,9 +22,11 @@ outing does one thing:
   any action (a teleport, a quest step, an item, an enemy, code, a check)
   is never asked for, so a curious talk never changes her quests, money or
   position. At most one talk every ``TALK_SECONDS``;
-- walk next to an authored sign on her map at most ``RADIUS`` squares away
-  that she has not read, and bump it; the observation filter attributes
-  its text (her own bump) and knowledge.py keeps it.
+- walk onto an authored sign on her map at most ``RADIUS`` squares away
+  that she has not read, and apply it: an ordinary sign is read only when
+  applied (types/sign.c; stepping on reads only a walk-on one, a magic
+  mouth). The observation filter attributes its text (her own apply) and
+  knowledge.py keeps it; a sign whose text never comes is no read.
 
 An outing gives up after ``OUTING_LIMIT_SECONDS``, and a target tried once
 is not tried again in this process. ``Curiosity.counts`` (the dashboard's
@@ -56,7 +58,7 @@ from pathlib import Path
 from typing import Any
 
 from . import constants as c
-from . import knowledge
+from . import knowledge, observations
 from .tasks import BotTask, TaskStatus
 
 log = logging.getLogger(__name__)
@@ -286,13 +288,21 @@ class CuriosityTask(BotTask):
 
     def __init__(self, graph: Any, target: Target, *, clock=time.monotonic,
                  safety: Any = None, limit_seconds: float = OUTING_LIMIT_SECONDS,
-                 outing: bool = True):
+                 outing: bool = True, map_leaves: int = 0):
         super().__init__(f"curiosity:{target.kind}:{target.name}")
         self.safety = safety
         self.limit_seconds = limit_seconds
         # False: one stop of an owner's reading trip (reading.py), which
         # neither spaces nor counts her own outings.
         self.outing = outing
+        # Times her walk there may take her off its map and back (a way
+        # round through the next map, a push over the edge); one more ends
+        # it. An outing's walk stays on her map (0).
+        self.map_leaves = map_leaves
+        self.leaves = 0
+        self._off_map = False
+        # Wall clock of her apply on a sign: its text comes after it.
+        self.applied_at = 0.0
         self.graph = graph
         self.target = target
         self.clock = clock
@@ -378,12 +388,13 @@ class CuriosityTask(BotTask):
 
     async def _approach(self, client: Any) -> None:
         from .navigation import NavigateThenTask, _ArriveTask
-        m = client.state.map
-        if m.path != self.target.map:
-            self.fail("she left the map")
+        off = left_map(self, client)
+        if off and self.leaves > self.map_leaves:
+            self.fail(left_map_reason(self))
             return
-        near = 2 if self.target.kind == "npc" else 1
-        if _distance(client, self.target.x, self.target.y) <= near:
+        # A sign is read where it lies: she stands on it.
+        near = 2 if self.target.kind == "npc" else 0
+        if not off and _distance(client, self.target.x, self.target.y) <= near:
             self.child = None
             self.stage, self.waited_from = "act", self.clock()
             self.acting_since = time.time()
@@ -470,22 +481,55 @@ class CuriosityTask(BotTask):
 
     async def _sign(self, client: Any) -> None:
         if self.stage == "act":
-            m = client.state.map
-            dx, dy = self.target.x - m.world_x, self.target.y - m.world_y
-            step = (max(-1, min(1, dx)), max(-1, min(1, dy)))
-            if step == (0, 0):
-                # On its square already: stepping on was the read.
-                self.complete()
+            # Applied where it lies (the item on her square): the server
+            # reads an ordinary sign only so (types/sign.c).
+            own = observations.plain(self.target.name)
+            sign = next((item for item in client.state.ground
+                         if item.item_type in (0, observations.TYPE_SIGN) and
+                         observations.plain(item.name) == own), None)
+            if sign is None:
+                self.fail("no sign underfoot")
                 return
-            direction = next((d for d, delta in c.DIRECTION_DELTAS.items()
-                              if delta == step), 0)
-            # A bump into it (or a step onto it): the observation filter
-            # attributes its text to her own move.
-            await client.move(direction)
+            self.applied_at = time.time()
+            await client.apply(sign.tag)
             self.stage, self.waited_from = "read", self.clock()
             return
-        if self.clock() - self.waited_from >= SIGN_WAIT_SECONDS:
+        if _sign_text_came(client, self.target, self.applied_at):
             self.complete()
+        elif self.clock() - self.waited_from >= SIGN_WAIT_SECONDS:
+            self.fail("the sign gave no text")
+
+
+def left_map(task: Any, client: Any) -> bool:
+    """Whether she stands off ``task.target``'s map, counting each time she
+    leaves it (``task.leaves``)."""
+    off = client.state.map.path != task.target.map
+    if off and not task._off_map:
+        task.leaves += 1
+    task._off_map = off
+    return off
+
+
+def left_map_reason(task: Any) -> str:
+    if not task.map_leaves:
+        return "she left the map"
+    return f"she left the map {task.leaves} times"
+
+
+def _sign_text_came(client: Any, target: Target, since: float) -> bool:
+    """Whether the sign's authored text reached her after ``since`` (wall
+    clock), as the observation filter matches it; without authored content
+    to tell, any message after it."""
+    content = getattr(client, "authored_content", None)
+    digests = {source.msg_hash for source in
+               (content.at(target.map, target.x, target.y) if content is not None else ())
+               if source.key == target.key and source.msg_hash}
+    for entry in getattr(client.state, "messages", ()):
+        if float(entry[0]) < since:
+            continue
+        if not digests or observations.text_hash(str(entry[-1])) in digests:
+            return True
+    return False
 
 
 class _Since:

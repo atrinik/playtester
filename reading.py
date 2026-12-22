@@ -19,7 +19,10 @@ Then she:
   ``curiosity.NPC_AGAIN_SECONDS``, and talks as her curiosity does: plain
   pages only (no action, code, check or inheritance), so a talk never
   changes her quests, money or position;
-- reads every authored sign there she has not read (a bump, as curiosity);
+- reads every authored sign there she has not read (she applies it where
+  it lies, as curiosity);
+- a stop's walk may cross the next map and come back (``MAP_LEAVES``):
+  some maps join their parts only through a neighbour;
 - stands on each library bookcase (a container the server fills with
   random books when the map loads: ``AuthoredContent.libraries``), opens it
   and reads the books inside where they lie: a book applied in an open
@@ -72,6 +75,10 @@ BOOKS_PER_CASE = 12
 OPEN_WAIT_SECONDS = 3.0
 BOOK_WAIT_SECONDS = 3.0
 ATTACKS_PER_TRIP = 3
+# Times a stop's walk may take her off its map and back (a map whose
+# squares join only through the next one, a push over the edge); one more
+# ends that stop.
+MAP_LEAVES = 3
 # The stock names of library bookcases (arch/items/container/shelfs); a
 # map may rename one (AuthoredContent.library_names).
 CASE_NAMES = re.compile(r"(?:bookcase|shelf)", re.I)
@@ -254,6 +261,9 @@ class BookcaseTask(BotTask):
         self.safety = safety
         self.limit_seconds = limit_seconds
         self.child: BotTask | None = None
+        self.map_leaves = MAP_LEAVES
+        self.leaves = 0
+        self._off_map = False
         self.stage = "approach"
         self.started = 0.0
         self.waited_from = 0.0
@@ -291,10 +301,11 @@ class BookcaseTask(BotTask):
 
     async def _approach(self, client: Any) -> None:
         from .navigation import NavigateThenTask, _ArriveTask
-        if client.state.map.path != self.target.map:
-            self.fail("she left the map")
+        off = curiosity.left_map(self, client)
+        if off and self.leaves > self.map_leaves:
+            self.fail(curiosity.left_map_reason(self))
             return
-        if _distance(client, self.target.x, self.target.y) == 0:
+        if not off and _distance(client, self.target.x, self.target.y) == 0:
             self.child = None
             self.stage = "open"
             self.acting_since = time.time()
@@ -471,7 +482,7 @@ class ReadingTripTask(BotTask):
             return BookcaseTask(self.graph, stop, clock=self.clock, safety=self.safety)
         return curiosity.CuriosityTask(self.graph, stop, clock=self.clock,
                                        safety=self.safety, limit_seconds=STOP_SECONDS,
-                                       outing=False)
+                                       outing=False, map_leaves=MAP_LEAVES)
 
     def _child_ended(self, client: Any, child: BotTask) -> None:
         if self.walking_to and not isinstance(child, (BookcaseTask, curiosity.CuriosityTask)):

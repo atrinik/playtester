@@ -1031,18 +1031,49 @@ class CuriosityTests(unittest.TestCase):
         status = self.client.curiosity.status()
         self.assertEqual((status["failed"], status["endings"]), (1, {"taken over": 1}))
 
-    def test_a_sign_is_bumped(self):
+    def sign_underfoot(self):
+        """A sign on (5, 6) with her on it, its item on her square: (target, sign)."""
         from . import curiosity
-        from .observations import AuthoredSource
+        from .model import Item
+        from .observations import AuthoredSource, text_hash
         self.graph.dialogue_npcs = []
-        sign = AuthoredSource("sign", "sign", "/town/square", 5, 6, "abc")
+        sign = AuthoredSource("sign", "sign", "/town/square", 5, 6,
+                              text_hash("Mind the mill race."))
         self.client.authored_content.sources[("/town/square", 5, 6)] = [sign]
         target = curiosity.next_target(self.client, self.graph)
         self.assertEqual((target.kind, target.key), ("sign", sign.key))
+        self.client.state.map.world_x, self.client.state.map.world_y = 5, 6
+        # As the server sends it: the items on her square come without
+        # their type (esrv_draw_look).
+        self.client.state.place_item(Item(77, name="sign"), 0)
+        return target, sign
+
+    def test_a_sign_is_read_by_applying_it_where_it_lies(self):
+        # Stepping on an ordinary sign reads nothing (types/sign.c: only a
+        # walk-on one, a magic mouth): live, 2026-12-22, a trip counted a
+        # sign read and kept no text.
+        from . import curiosity
+        target, sign = self.sign_underfoot()
         task = curiosity.CuriosityTask(self.graph, target, clock=lambda: self.now[0])
         asyncio.run(task.tick(self.client))
         asyncio.run(task.tick(self.client))
-        self.assertEqual(self.client.moves, [4])    # south-east, onto (5, 6)
+        self.assertEqual((self.client.applied, self.client.moves), ([77], []))
+        self.client.state.add_message(0, "000080", "Mind the mill race.")
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, curiosity.TaskStatus.COMPLETE)
+
+    def test_a_sign_that_gave_no_text_is_no_read(self):
+        from . import curiosity
+        target, sign = self.sign_underfoot()
+        task = curiosity.CuriosityTask(self.graph, target, clock=lambda: self.now[0])
+        asyncio.run(task.tick(self.client))
+        asyncio.run(task.tick(self.client))
+        # Another line is not its text.
+        self.client.state.add_message(0, "ffffff", "You hear a bell.")
+        self.now[0] += curiosity.SIGN_WAIT_SECONDS
+        asyncio.run(task.tick(self.client))
+        self.assertEqual((task.status, task.error),
+                         (curiosity.TaskStatus.FAILED, "the sign gave no text"))
 
     def test_outings_are_spaced(self):
         from . import curiosity
