@@ -4665,7 +4665,10 @@ class FarmTask(BotTask):
                  resident_speed: dict[str, float] | None = None,
                  storm_groups: dict[
                      tuple[int, int],
-                     Sequence[tuple[int, int, str, int]]] | None = None):
+                     Sequence[tuple[int, int, str, int]]] | None = None,
+                 turn_squares: dict[
+                     tuple[int, int],
+                     tuple[int, int] | None] | None = None):
         super().__init__(f"farm:{target or item or zone or 'current-zone'}")
         self.zone = zone
         self.target_pattern = re.compile(target, re.I) if target else None
@@ -4745,6 +4748,15 @@ class FarmTask(BotTask):
             (int(spawn[0]), int(spawn[1])): (int(goal[0]), int(goal[1]))
             for spawn, goal in (pull_squares or {}).items()
         }
+        # Pull squares taken in turn (turn_patrol_skip): each inside the
+        # reach of one neighbour's spawn square, pulled before it (or None).
+        self.turn_squares = {
+            (int(goal[0]), int(goal[1])): (
+                (int(near[0]), int(near[1])) if near else None)
+            for goal, near in (turn_squares or {}).items()}
+        # Patrol squares she stood on (or held beside) since something was
+        # last up: with all of them, the map is swept (patrol_swept).
+        self.patrol_seen: set[tuple[int, int]] = set()
         # Every aggressive resident's spawn (x, y, the radius it acquires her
         # within) on the farm map: the retreat keeps out of unengaged ones
         # (retreat_hazards).
@@ -8089,6 +8101,37 @@ class FarmTask(BotTask):
                  default=max(self.resident_hp.values()))
         share = min(100, int(getattr(obj, "target_hp", 0) or 100))
         return max(1, hp * share // 100)
+
+    def patrol_swept(self) -> bool:
+        """Whether she stood on every patrol square since something she
+        farms was last in view (patrol_seen, which the circuit clears)."""
+        return bool(self.patrol) and all(
+            (int(x), int(y)) in self.patrol_seen for x, y in self.patrol)
+
+    def turn_patrol_skip(self, client: AtrinikClient,
+                         goal: tuple[int, int]) -> bool:
+        """Whether the patrol passes its next square ``goal`` for now: an
+        in-turn square (turn_squares) that is not her turn yet.
+
+        It lies inside one neighbour's reach, so she goes there only with
+        that neighbour's spawn square in view (nothing shows her whether it
+        is down otherwise) and no two creatures in view reaching the square:
+        one alone is the pull itself, or the neighbour back up.
+        """
+        goal = (int(goal[0]), int(goal[1]))
+        if goal not in self.turn_squares:
+            return False
+        m = client.state.map
+        near = self.turn_squares[goal]
+        if near is not None and (abs(near[0] - m.world_x) > m.width // 2 or
+                                 abs(near[1] - m.world_y) > m.height // 2):
+            return True
+        reaching = {
+            obj.target_id for x, y, obj in m.targets(friendly=False)
+            if max(abs(m.world_x + x - m.width // 2 - goal[0]),
+                   abs(m.world_y + y - m.height // 2 - goal[1])) <=
+            self.detection_radius(client, obj)}
+        return len(reaching) > 1
 
     def storm_patrol_skip(self, client: AtrinikClient,
                           goal: tuple[int, int]) -> bool:
@@ -12215,7 +12258,8 @@ class FarmTask(BotTask):
             index = (self._patrol_index + offset) % count
             goal = tuple(self.patrol[index])
             if (goal == here or goal in self._patrol_relaxed or
-                    self.storm_patrol_skip(client, goal)):
+                    self.storm_patrol_skip(client, goal) or
+                    self.turn_patrol_skip(client, goal)):
                 continue
             # Learned blocks are left out of the probe too: once the goal is
             # let through the kept-out squares, the patrol's own reset
@@ -13386,13 +13430,18 @@ class FarmTask(BotTask):
                 else:
                     return
             world_x, world_y = self.patrol[self._patrol_index % len(self.patrol)]
-            if (client.state.map.world_x, client.state.map.world_y) == (world_x, world_y):
+            here = (client.state.map.world_x, client.state.map.world_y)
+            if any((int(x), int(y)) == here for x, y in self.patrol):
+                self.patrol_seen.add(here)
+            if here == (world_x, world_y):
                 self._patrol_index += 1
                 world_x, world_y = self.patrol[self._patrol_index % len(self.patrol)]
             # A storm group square whose group she cannot pay is passed
-            # (storm_patrol_skip); with none she can pay she holds.
+            # (storm_patrol_skip), and an in-turn square before its turn
+            # (turn_patrol_skip); with none left she holds.
             for _ in range(len(self.patrol)):
-                if not self.storm_patrol_skip(client, (world_x, world_y)):
+                if not (self.storm_patrol_skip(client, (world_x, world_y)) or
+                        self.turn_patrol_skip(client, (world_x, world_y))):
                     break
                 self._patrol_index += 1
                 world_x, world_y = self.patrol[
@@ -13406,6 +13455,7 @@ class FarmTask(BotTask):
                     client, (client.state.map.world_x,
                              client.state.map.world_y),
                     (world_x, world_y)):
+                self.patrol_seen.add((int(world_x), int(world_y)))
                 self._patrol_index += 1
                 self._patrol_stall_since = None
                 self._last_action = time.monotonic()

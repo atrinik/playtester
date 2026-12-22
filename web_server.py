@@ -824,7 +824,12 @@ class DashboardState:
                     current._current_map_path ==
                     current.child.navigation.destination and
                     current.child.navigation.status == TaskStatus.COMPLETE)
+                away = current._visit
                 phase = ("maintenance" if service is not None else
+                         "waiting for respawns"
+                         if at_farm and current.waiting_for_respawns else
+                         "visiting " + away.path.rsplit("/", 1)[-1] +
+                         " while her farm respawns" if away is not None else
                          "farming" if at_farm else "traveling")
                 elapsed = (max(0.0, now - current._farm_started_at)
                            if at_farm and current._farm_started_at else 0.0)
@@ -1342,9 +1347,9 @@ class DashboardState:
         client = self.client
         state = client.state
         predicted = None
-        choice = self._farm_choice()
+        choice = self._farmed_choice()
         if choice is not None:
-            # The spot autoplay farms, not the analyzer's #1 (approach
+            # The spot she farms, not the analyzer's #1 (approach
             # preference and live failures can pass over it).
             rate = choice[2].get("xp_hour")
             if isinstance(rate, (int, float)) and not isinstance(rate, bool):
@@ -1387,6 +1392,26 @@ class DashboardState:
         if getattr(self.client, "farm_analyzer", None) is None:
             return None
         return analyzer_farm_choice(self.client, self.graph, search=False)
+
+    def _farmed_choice(self):
+        """The (objective, legs, spot) she farms now: the running circuit's,
+        in the latest rating of it, else autoplay's choice (_farm_choice).
+        None for a circuit of no analyzer spot, which has no prediction.
+
+        Live, on 2026-12-22, the gauge showed 2.2M XP/h, the choice's, while
+        she farmed a spot the owner had posted, rated 1.6M."""
+        choice = self._farm_choice()
+        circuit = internals.farm_circuit(self.engine)
+        if circuit is None:
+            return choice
+        spot = getattr(circuit, "spot", None)
+        if not spot:
+            return None
+        spot = circuit._ranked_spot(self.client) or spot
+        rate = circuit._predicted_xp_hour(self.client, spot)
+        return (choice[0] if choice is not None
+                else effective_farm_objective(self.client.state),
+                circuit.legs, spot if rate is None else {**spot, "xp_hour": rate})
 
     def _farmed_objective(self) -> str:
         """The objective she farms now, after depletion and its fallback."""
@@ -1433,8 +1458,9 @@ class DashboardState:
                 objective, seam_ranking(self.client, self.graph, objective)))
         # The ranking follows what she farms now; the toggle shows the choice.
         snapshot["selected_objective"] = chosen
-        # The spot autoplay farms, with its rank in that objective's ranking.
+        # The spot she farms, with its rank in that objective's ranking.
         snapshot["farmed_spot"] = None
+        choice = self._farmed_choice()
         if choice is not None:
             spot = choice[2]
             ranked = [item.get("path")
