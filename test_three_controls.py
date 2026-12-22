@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from . import builds
+from . import builds, lock_trials
 from .autoplay import AutoplayTask
 from .client import AtrinikClient, ClientConfig
 from .navigation import MapEdge, MapNode, WorldGraph
@@ -109,6 +109,13 @@ class GoHereTests(ThreeControlsFixture):
         self.assertEqual(walk.label, "East Field (3, 4)")
         self.end(complete=())
         self.assertEqual(self.engine.task.target_level, 80)
+
+    def test_no_lever_is_tried_on_the_way(self):
+        walk = self.go()
+        lock_trials.offers(self.client).quest_trip_at = float("-inf")
+        with mock.patch("atrinik_bot.navigation.NavigateThenTask.tick", mock.AsyncMock()):
+            asyncio.run(walk.tick(self.client))
+        self.assertGreater(lock_trials.offers(self.client).quest_trip_at, 0)
 
     def test_a_walk_that_fails_goes_back_to_autoplay(self):
         self.go()

@@ -3166,15 +3166,31 @@ default). Where the code differs from 4.4:
   subject and verdict a UTC day) saying what she would try and why she
   would or would not, and nothing is sent. With it on, the first allowed
   one becomes a `LockTrialTask`, which the engine ticks instead of the
-  trip or farm until it ends; a Stop or a new task drops it (a lever left
-  pulled is recorded as `lock-trial-unrestored`; one offered and not yet
-  started is only dropped). An object whose trial ended, however it
+  trip or farm until it ends; a Stop, a new task or a lost connection
+  drops it, and it is never resumed (one offered and not yet started is
+  only dropped). An object whose trial ended, however it
   ended, is not offered again that UTC day. A failed retreat send still
   leaves the object `forbidden` and the day stopped. Her stored
   budget, lock rows and (flag on only) facts for a map are read once in
-  30 s, so offers add no database read to each step. The trip's
-  own timers keep running meanwhile, so the supervised session should
-  watch for a stall right after a trial.
+  30 s, so offers add no database read to each step. A walk that a trial
+  interrupted restarts its stall and crossing timers
+  (`NavigateTask._resume_after_trial`).
+- **Reaching it.** An object counts as in reach only when her map has a way
+  of at most 5 steps to it (for a door, to a square beside it): one behind a
+  wall is not offered. She first stops the trip's walk and stands still for
+  half a second. Live, on 2026-12-22, every click was aimed while steps were
+  still under way, so it ended a square too far on. A click that moves her
+  nowhere is sent once more, then given up.
+- **What is underfoot.** The server sends no type for things on the ground,
+  so the object is known by its whole name; two things of that name refuse.
+  Until 2026-12-22 the trial asked for the type, so no lever or sign could
+  pass. The list gets a second to arrive.
+- **What it costs a trip.** Trials that tried nothing may take about 6 s a
+  UTC day in all (`FRUITLESS_SECONDS`); after that none is offered that day.
+  On a quest or key trip of autoplay's, and on Go here, no lever or other object that changes
+  the world is offered, since its watch takes 10 s: she tries it when she
+  farms or explores there. (A quest task started by itself, without
+  autoplay, does not say so and still offers them.)
 - **Candidates.** Doors with a lock id (`slaying`), handles, signs that
   are not magic mouths, and other root objects with a connection or an
   event script, of a type that is not a receiver or a walk-on or drop
@@ -3208,7 +3224,8 @@ default). Where the code differs from 4.4:
 - **The shared budget** (`ProbeBudget`, her memory's `probe_budget`
   state): 3 a UTC day across trials and, once P10 lands, ROUTING's probes,
   once a subject a day, and stopped for the day by a spawn, damage
-  (a trap that went off) or a map change. Signs count too. A door's refusal does not stop it.
+  (a trap that went off) or a map change. Signs count too, and a sign she
+  has tried waits 7 days, like a settled lock. A door's refusal does not stop it.
 - **Traps.** Before the first trial of a door or lever she fires Find
   Traps when she has the skill. Only "You can't detect any trap here."
   lets the trial go on. Trap signs or a spotted trap ("You spot a ...")
@@ -3239,8 +3256,18 @@ default). Where the code differs from 4.4:
   resets within the watch still counts and a monster crossing a gate's
   square does not. A changed tile
   makes the lever `toggled` and a candidate `lever-opens` fact. A lever
-  with `exp 0` is pulled again (`restore`); one she cannot restore is
-  recorded as `lock-trial-unrestored`.
+  with `exp 0` is pulled again (`restore`).
+- **A lever left pulled.** When a threat is near at the end of the watch,
+  the connection is lost, or another task takes over (Go here, and autoplay
+  after it), she leaves the lever (`lock-trial-restore-later`) and puts it
+  back once it is safe (`PendingRestore`): within 5 minutes, from at most 12
+  steps away, one try a minute, at half her health or more, alone by `/who`,
+  and only while its face still shows the pull. Pulling it back is watched
+  for a spawn, damage or a map change like the first pull. A face as before
+  the pull means it is back already (a restarted server resets it). No other
+  trial is offered meanwhile. A Stop, the time running out or a face she
+  cannot read ends it as `lock-trial-unrestored`. So does a spawn or damage
+  at once: she never pulls a lever again that did that.
 - **Facts only order candidates** (`rank_candidates(sites, facts, *,
   origin=None)`): a deterministic fact about the site weighs its
   confidence (twice when confirmed), an LLM fact (`parser` "llm/...")
