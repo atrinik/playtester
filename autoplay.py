@@ -54,6 +54,16 @@ class AutoplayTask(BotTask):
     # Rebuilds its child from the server's state after a reconnect.
     survives_disconnect = True
 
+    # What she does and why in the other phases, for detail().
+    PHASE_WORDS = {
+        "temple-food": "Fetching food: she is hungry",
+        "owner-hint": "Going to a place you pointed out",
+        "lead-errand": "Following up something she read",
+        "curiosity": "Having a look around nearby: something here is new to her",
+        "recovery": "Recovering: farming is not safe for her now",
+        "errand-home": "Going home first: an errand is due there",
+        "farm-home-first": "Going home first: her farm is nearer from there",
+    }
     # Her own trips (agenda.py), as phases.
     OUTINGS = (agenda.QUEST, agenda.KEY, agenda.EXPLORE)
     # One of them ends after this long.
@@ -246,8 +256,11 @@ class AutoplayTask(BotTask):
         if self._outing is not None:
             return f"{self._outing.label}: {self._outing.why}"
         if self.phase == "adaptive-farming" and self.child is not None:
-            return "Farming" + (f": {self.agenda.why}" if self.agenda.why else "")
-        return ""
+            place = str((getattr(self.child, "spot", None) or {}).get("name") or "")
+            return ("Farming" + (f" at {place}" if place else "") +
+                    (f": {self.agenda.why}" if self.agenda.why else ""))
+        choosing = "Choosing what to do next"
+        return choosing if self.child is None else self.PHASE_WORDS.get(self.phase, choosing)
 
     async def _start_next(self, client: AtrinikClient) -> bool:
         """Start her next trip, if one is due, in this order: an owner hint,

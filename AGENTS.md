@@ -128,7 +128,11 @@
   farming, with a stated reason for each choice and each postponement. Quests
   come first; a death or failure makes that one quest or map wait, longer each
   time, and never blocks another. Don't give a quest or errand its own path,
-  timer or knob: extend the quest catalog or the agenda. Survival (food,
+  timer or knob: extend the quest catalog or the agenda.
+  The dashboard has three controls and no more: Start, Stop and Go here (owner
+  decision, 2026-12-22, "we don't need all these knobs"). Everything else on it
+  is read-only, but for the Sera chat. Other tasks and actions stay on
+  `/api/task` and `/api/action` for the chat and MCP. Survival (food,
   recovery, a ready recall, the cure fund) always goes first.
 - The dashboard chat with Sera (docs/CHAT.md, `sera_chat.py`) stays off
   unless the owner sets `--chat-url`; its model calls run on their own

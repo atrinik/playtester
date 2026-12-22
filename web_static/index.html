@@ -6,16 +6,16 @@
   <meta name="theme-color" content="#121618">
   <title>Atrinik Observer</title>
   <!-- Its id tells the graph library that its one style rule is here already: it adds no style element, which the policy would block. -->
-  <link rel="stylesheet" id="__________cytoscape_stylesheet" href="/style.css?v=29">
+  <link rel="stylesheet" id="__________cytoscape_stylesheet" href="/style.css?v=30">
 </head>
 <body class="view-mind">
   <header class="topbar">
     <div class="brand"><b>Atrinik</b> observer <span id="build" class="build" title="Playtester build"></span></div>
-    <!-- Two views (docs/DASHBOARD.md): Mind, a read-only overview, and
-         Live & controls, the map with every panel and control. -->
+    <!-- Two views (docs/DASHBOARD.md): Mind, an overview of what she knows,
+         and Live, the map with every panel. -->
     <div class="view-switch" role="group" aria-label="View">
       <button type="button" data-view="mind" aria-pressed="true" title="Her status, decisions, knowledge and lessons">Mind</button>
-      <button type="button" data-view="live" aria-pressed="false" title="The live map with every panel and control">Live<span class="wide-only"> &amp; controls</span></button>
+      <button type="button" data-view="live" aria-pressed="false" title="The live map with every panel">Live<span class="wide-only"> map</span></button>
     </div>
     <div class="who">
       <strong id="character">No character</strong>
@@ -27,8 +27,22 @@
     <div id="alerts" class="alerts" role="status" aria-live="polite"></div>
   </header>
 
+  <!-- What she does and why, and her only three controls, in both views. -->
+  <section class="command" aria-label="What she is doing, and her controls">
+    <p id="doing" class="doing" role="status" aria-live="polite">Loading…</p>
+    <div class="command-row">
+      <button type="button" id="start" class="primary" title="Start autoplay: she chooses quests, exploring and farming herself">Start</button>
+      <button type="button" id="stop" class="danger" title="Stop everything: she only keeps herself alive until you press Start">Stop</button>
+      <form id="go-form" class="go-form">
+        <input id="go-place" list="go-places" placeholder="Place, or tap the map" aria-label="Where she should go: a place, a map path, or a square tapped on the live map" autocomplete="off" maxlength="300">
+        <datalist id="go-places"></datalist>
+        <button type="submit" title="Go to that place now, then back to autoplay">Go here</button>
+      </form>
+    </div>
+  </section>
+
   <!-- Mind: read-only. Every text from her memory is set as text, never
-       as markup; nothing here changes what she does. -->
+       as markup; no card here changes what she does. -->
   <main id="mind" class="mind" aria-label="Her mind">
     <!-- Her status and the graph on top; the other cards in balanced
          columns below. -->
@@ -40,7 +54,7 @@
             <div id="m-vitals" class="m-vitals"></div>
             <dl id="m-status" class="m-facts"></dl>
           </div>
-          <button type="button" id="m-map-open" class="m-map" title="Open the live map and controls" aria-label="Open the live map and controls"><canvas id="m-map" width="320" height="200"></canvas><span>Open live map</span></button>
+          <button type="button" id="m-map-open" class="m-map" title="Open the live map" aria-label="Open the live map"><canvas id="m-map" width="320" height="200"></canvas><span>Open live map</span></button>
         </div>
       </section>
       <section class="card m-graph" aria-labelledby="m-graph-title">
@@ -93,7 +107,7 @@
       <section class="card m-guidance" aria-labelledby="m-guidance-title">
         <h2 id="m-guidance-title">Your guidance</h2>
         <div id="m-guidance" class="list"><span class="muted">Loading…</span></div>
-        <p class="muted small">Read-only here: remove guidance in Live &amp; controls → Sera.</p>
+        <p class="muted small">Read-only here: remove guidance in Live → Sera.</p>
       </section>
     </div>
   </main>
@@ -102,19 +116,15 @@
        Wide screens keep the drawers beside the map; narrower ones slide them
        over it, one at a time (phones: up from the bottom). -->
   <main class="layout">
-    <aside id="drawer-left" class="drawer left" tabindex="-1" aria-label="Character and autoplay">
+    <aside id="drawer-left" class="drawer left" tabindex="-1" aria-label="Character and task">
       <div class="drawer-head">
-        <h2>Character and autoplay</h2>
-        <button type="button" class="drawer-close" data-close="left" aria-label="Close character and autoplay" title="Close">×</button>
+        <h2>Character and task</h2>
+        <button type="button" class="drawer-close" data-close="left" aria-label="Close character and task" title="Close">×</button>
       </div>
       <div class="drawer-body scroll">
         <section class="card automation">
-          <h2>Autoplay</h2>
+          <h2>Task</h2>
           <div id="task" class="task">Idle</div>
-          <div class="buttons">
-            <button id="resume" class="primary" title="Start the full campaign from the current character state">Start autoplay</button>
-            <button id="stop" class="danger" title="Stop the current task and cancel queued movement">Stop</button>
-          </div>
           <details id="trace-box"><summary>Task details</summary><div id="trace" class="trace"></div></details>
         </section>
 
@@ -138,7 +148,6 @@
         <div class="hud-line">
           <div id="target" class="target muted">No target</div>
           <div id="action-now" class="action-now muted"></div>
-          <button id="stop-quick" type="button" class="danger small" title="Stop the current task and cancel queued movement">Stop</button>
         </div>
       </div>
       <div class="map-toolbar">
@@ -171,7 +180,7 @@
           <button data-tab="quests">Quests</button>
           <button data-tab="farming">Farming</button>
           <button data-tab="knowledge">Knowledge</button>
-          <button data-tab="tasks">Tasks</button>
+          <button data-tab="routes">Routes</button>
           <button data-tab="feedback">Feedback</button>
           <button data-tab="internals">Internals</button>
         </nav>
@@ -184,7 +193,7 @@
           <select id="inv-category"></select>
         </div>
         <div id="inventory" class="inv-grid scroll"></div>
-        <div id="item-detail" class="item-detail muted">Select an item to see details and actions.</div>
+        <div id="item-detail" class="item-detail muted">Select an item to see its details.</div>
       </div>
 
       <div id="tab-activity" class="tab">
@@ -198,8 +207,6 @@
       <div id="tab-chat" class="tab">
         <div id="dialogue" class="dialogue"></div>
         <div id="messages" class="messages scroll"></div>
-        <form id="chat-form" class="row"><input id="chat-input" placeholder="Say in game" autocomplete="off"><button>Say</button></form>
-        <form id="command-form" class="row"><input id="command-input" placeholder="/command" autocomplete="off"><button class="secondary">Run</button></form>
       </div>
 
       <div id="tab-sera" class="tab">
@@ -217,24 +224,19 @@
       </div>
 
       <div id="tab-quests" class="tab scroll">
-        <div class="row between"><h2>Journal</h2><button id="refresh-quests" class="secondary small">Refresh</button></div>
+        <h2>Journal</h2>
         <div id="quest-journal" class="list"></div>
-        <div class="row between"><h2>Formal quests</h2><button id="run-all" class="secondary small">Run all</button></div>
+        <h2>Formal quests</h2>
         <div id="quests" class="list"></div>
       </div>
 
       <div id="tab-farming" class="tab scroll">
         <div class="row between"><h2>Farming analyzer</h2><span id="fa-status" class="muted small"></span></div>
-        <div id="fa-objectives" class="segmented" role="radiogroup" aria-label="Preferred farming objective"></div>
         <p id="fa-profile" class="muted small"></p>
         <div id="fa-ranking" class="list"></div>
         <h3>Key hunts</h3>
         <div id="key-hunts" class="list"><span class="muted">Loading…</span></div>
         <h3>Combat build</h3>
-        <p class="muted small">This spot</p>
-        <div id="build-spot" class="segmented" role="radiogroup" aria-label="Combat build for the farmed spot"></div>
-        <p class="muted small">Every spot</p>
-        <div id="build-every" class="segmented" role="radiogroup" aria-label="Combat build for every spot"></div>
         <div id="build-status" class="list"></div>
         <h3>Trends (24 h)</h3>
         <div id="fa-trends" class="trends"><span class="muted">Collecting samples…</span></div>
@@ -292,27 +294,9 @@
         <p class="muted small">What she already keeps for her own use, shown as it is: her running tasks, the trip she walks and its learned plan, her heal and flee lines and spell budget, the hostiles in view and how she rates them, the decision ledger's last reasons, refusals, casts and splits, her interpreter's last readings, and the event loop's lag, the planner worker and stalls per hour. Route alternatives are not kept after planning, so only a declined trip's cheaper route and the shadow comparison show. Nothing here plans, reads her memory database or changes what she does. Read-only.</p>
       </div>
 
-      <div id="tab-tasks" class="tab scroll">
-        <p class="muted small">Starting any of these replaces autoplay until it finishes; use <b>Start autoplay</b> to return to the campaign.</p>
+      <div id="tab-routes" class="tab scroll">
         <section class="form">
-          <h2>Autoplay</h2>
-          <div class="row"><label>Until level <input id="auto-level" type="number" min="1" max="115" value="115"></label><button id="run-auto">Start</button></div>
-        </section>
-        <section class="form">
-          <h2>Farm</h2>
-          <select id="farm-spot"></select>
-          <div class="row"><label>Until level <input id="farm-level" type="number" min="0" value="0"></label><button id="run-farm">Farm</button></div>
-        </section>
-        <section class="form">
-          <h2>Go to</h2>
-          <select id="nav-spot"></select>
-          <div class="row"><input id="nav-map" placeholder="/map/path"><input id="nav-x" type="number" placeholder="X"><input id="nav-y" type="number" placeholder="Y"><button id="run-nav">Go</button></div>
-        </section>
-        <section class="form">
-          <h2>Reading trip</h2>
-          <p class="muted small">She walks to a town or library, talks to each NPC whose greeting is a plain page, reads unread signs and the books in library bookcases where they lie, then goes back to her task. Her safety rules still apply; a map above her level is refused. What she reads goes to her knowledge.</p>
-          <select id="reading-spot" aria-label="Reading destination"></select>
-          <div class="row"><input id="reading-map" placeholder="or /map/path" autocomplete="off"><label><input id="reading-return" type="checkbox" checked> Return to her task</label><button id="run-reading">Read</button></div>
+          <h2>Last reading trip</h2>
           <div id="reading-last" class="list"><span class="muted">No reading trip yet.</span></div>
         </section>
         <section class="form">
@@ -327,9 +311,7 @@
         </section>
         <section class="form">
           <h2>Owner blocks</h2>
-          <p class="muted small">A blocked map, exit or seam is a wall for her routes until it expires (a blocked map stays usable as a destination). Only an essential trip (food while hungry, a cure, the depletion service, a savebed move, what funds them, and the recovery phase's walk home) crosses one, when every route does: at full HP and SP with a ready recall if she owns one, holding fire. A food trip, hungry or starving, waits only for a ready recall, and with none crosses with hold-fire alone. Each crossing is listed below.</p>
-          <div class="row"><input id="block-subject" placeholder="/map/path, exit:/map:X,Y>/map, seam:/map>/map or talk:/map:NPC>/map" autocomplete="off" maxlength="512"><button id="block-here" class="secondary small" title="Fill in the map she stands on">Her map</button></div>
-          <div class="row"><select id="block-duration" aria-label="Block duration"><option value="3600">1 hour</option><option value="10800">3 hours</option><option value="21600">6 hours</option><option value="43200">12 hours</option><option value="86400">1 day</option><option value="259200">3 days</option><option value="604800">7 days</option></select><input id="block-note" placeholder="Note (optional)" autocomplete="off" maxlength="200"><button id="block-add">Block</button></div>
+          <p class="muted small">A blocked map, exit or seam is a wall for her routes until it expires (a blocked map stays usable as a destination). Only an essential trip (food while hungry, a cure, the depletion service, a savebed move, what funds them, and the recovery phase's walk home) crosses one, when every route does: at full HP and SP with a ready recall if she owns one, holding fire. A food trip, hungry or starving, waits only for a ready recall, and with none crosses with hold-fire alone. Each crossing is listed below. Read-only.</p>
           <div id="route-blocks" class="list"><span class="muted">Loading…</span></div>
           <h3>Care crossings</h3>
           <div id="route-care" class="list"><span class="muted">Loading…</span></div>
@@ -344,22 +326,13 @@
           <p class="muted small">With learned route costs off, she still plans each trip, and scores the farm spots, the way the flag would: travel time plus content and learned danger, a one-death budget for errands, and care for essential trips. This lists how often that agreed with her real plan and the last differences, for the owner's report before any flip. Read-only.</p>
           <div id="route-shadow" class="list"><span class="muted">Loading…</span></div>
         </section>
-        <section class="form">
-          <h2>Bank</h2>
-          <div class="row"><input id="banker" placeholder="Banker NPC name"><input id="bank-amount" value="all"><button id="bank">Deposit</button></div>
-        </section>
-        <section class="form">
-          <h2>Sell junk</h2>
-          <textarea id="junk-patterns" rows="3" placeholder="Regex patterns, one per line"></textarea>
-          <button id="sell-junk">Sell on this shop floor</button>
-        </section>
       </div>
     </aside>
 
     <div id="scrim" class="scrim"></div>
 
     <nav class="dock" aria-label="Open a panel">
-      <button type="button" data-dock="left" title="Character and autoplay"><i aria-hidden="true">♟</i><span>Character</span></button>
+      <button type="button" data-dock="left" title="Character and task"><i aria-hidden="true">♟</i><span>Character</span></button>
       <button type="button" data-dock="sera" title="Chat with Sera"><i aria-hidden="true">✦</i><span>Sera</span><b class="badge" data-badge-of="sera-badge"></b></button>
       <button type="button" data-dock="inventory" title="Inventory"><i aria-hidden="true">▦</i><span>Bag</span></button>
       <button type="button" data-dock="equipment" title="Equipment"><i aria-hidden="true">⛨</i><span>Gear</span></button>
@@ -370,6 +343,6 @@
   </main>
   <div id="toast" role="status"></div>
   <script src="/cytoscape-3.35.1.min.js"></script>
-  <script src="/app.js?v=63"></script>
+  <script src="/app.js?v=64"></script>
 </body>
 </html>

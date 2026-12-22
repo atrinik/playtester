@@ -37412,8 +37412,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=63", page)
-        self.assertIn(b"/style.css?v=29", page)
+        self.assertIn(b"/app.js?v=64", page)
+        self.assertIn(b"/style.css?v=30", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -40756,8 +40756,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=63", html)
-        self.assertIn("/style.css?v=29", html)
+        self.assertIn("/app.js?v=64", html)
+        self.assertIn("/style.css?v=30", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
         html, script, css = self.static()
@@ -40914,15 +40914,36 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
                     self.server, {"query": ["roads"]})
             self.assertEqual([hit["meta"]["map"] for hit in found["hits"]], ["", "/vell/fen_1"])
 
-    def test_every_control_keeps_its_element_and_handler(self):
-        html, script, _ = self.static()
-        layout = html[html.index('<main class="layout">'):html.index("</main>", html.index('<main class="layout">'))]
-        for control in ("resume", "stop", "stop-quick", "run-auto", "run-farm", "run-nav",
-                        "bank", "sell-junk", "block-add", "block-here", "refresh-quests",
-                        "run-all", "chat-form", "command-form", "sera-form", "sera-new",
-                        "inv-search", "farm-spot", "nav-spot"):
-            self.assertIn(f'id="{control}"', layout, control)
-            self.assertRegex(script, rf'\$\("#{control}"\)\.(onclick|onsubmit|onchange|oninput|addEventListener)', control)
+    def test_the_dashboard_has_three_controls(self):
+        import re
+        html, script, css = self.static()
+        # Start, Stop and Go here, above both views, so on every screen.
+        bar = html[html.index('<section class="command"'):html.index('<main id="mind"')]
+        self.assertEqual(re.findall(r"<button[^>]*>([^<]+)</button>", bar), ["Start", "Stop", "Go here"])
+        self.assertIn('id="doing"', bar)
+        self.assertNotRegex(css, r"\.command[a-z-]*[^{}]*\{[^}]*display: none")
+        # They are all that posts, but for the chat with Sera.
+        self.assertEqual(re.findall(r'\btask\(.*?\{ type: "([a-z_]+)"', script),
+                         ["autoplay", "stop", "navigate"])
+        self.assertNotIn("/api/action", script)
+        self.assertNotIn("/api/route-blocks", script)
+        self.assertEqual(sorted(set(re.findall(r'(?:ost)\("(/api/[a-z/-]+)"', script))),
+                         ["/api/sera/confirm", "/api/sera/dismiss", "/api/sera/guidance",
+                          "/api/sera/message", "/api/sera/session"])
+        self.assertIn('{ type: "autoplay", until_level: 115 }', script)
+        # The panels only show, search and filter; the forms are the chat's
+        # and Go here's.
+        self.assertEqual(re.findall(r'<form id="([a-z-]+)"', html), ["go-form", "sera-form"])
+        self.assertNotIn("<textarea", html)
+        layout = html[html.index('<main class="layout">'):]
+        self.assertEqual(sorted(re.findall(r'<(?:select|input)[^>]*\sid="([^"]+)"', layout)), [
+            "activity-mode", "activity-search", "fact-kind", "feedback-kind", "feedback-repo",
+            "inv-category", "inv-search", "knowledge-kind", "sera-input", "show-names"])
+        # A tap on the live map only chooses the square.
+        click = script[script.index('canvas.addEventListener("click"'):script.index('$$("[data-zoom]")')]
+        self.assertIn("goSquare = {", click)
+        self.assertNotIn("task(", click)
+
         # Panels poll only when their tab shows in the Live view.
         self.assertIn('function tabVisible(name) { return !mindShown() && document.body.classList.contains("right-open") && activeTab() === name; }', script)
 
@@ -41236,13 +41257,13 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
                         'id="action-now"', 'id="coords"', 'id="ground"', "data-zoom"):
             self.assertIn(element, stage)
         left = html[html.index('<aside id="drawer-left"'):html.index('<section class="stage')]
-        for element in ('id="task"', 'id="resume"', 'id="stop"', 'id="trace"', 'id="stats"',
+        for element in ('id="task"', 'id="trace"', 'id="stats"',
                         'id="skills"', 'id="protections"', 'id="wealth"', 'id="depletion"'):
             self.assertIn(element, left)
         right = html[html.index('<aside id="drawer-right"'):html.index('<nav class="dock"')]
         tabs = re.findall(r'data-tab="([a-z]+)"', right)
         self.assertEqual(sorted(tabs), sorted(["sera", "inventory", "equipment", "chat", "activity",
-                                               "quests", "farming", "knowledge", "tasks",
+                                               "quests", "farming", "knowledge", "routes",
                                                "feedback", "internals"]))
         for tab in tabs:
             self.assertIn(f'id="tab-{tab}"', right)
@@ -41274,10 +41295,6 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("if (!mindShown() && document.body.classList.contains(\"right-open\")) panelShown(activeTab());", layout)
         # The drawers and the toast both see the measured dock height.
         self.assertIn('document.documentElement.style.setProperty("--dock-h"', layout)
-        # Stop stays one tap away above the map; nothing starts open before
-        # the script has chosen.
-        self.assertIn('id="stop-quick"', stage)
-        self.assertIn('$("#stop-quick").onclick', script)
         # The body opens on the Mind view (docs/DASHBOARD.md), no drawer open.
         self.assertIn('<body class="view-mind">', html)
         self.assertIn('e.key !== "Escape"', layout)
@@ -64746,6 +64763,10 @@ from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
 from .test_agenda import (ExploreChoiceTests, OutingTests,  # noqa: E402,F401
                           QuestChoiceTests, QuestKeyTests, QuestStepTests,
                           TriesTests, WayHomeTests)
+
+# The dashboard's three controls (test_three_controls.py).
+from .test_three_controls import (AutoplayDetailTests, CommandBarTextTests,  # noqa: E402,F401
+                                  GoHereTests, StartTests)
 
 # A farm row pulled in turn, visits next door while a farm map respawns, and
 # the waiting state (test_farm_visits.py).

@@ -43,6 +43,7 @@ from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_far
                          seam_ranking, measured_yield_summary,
                          CARE_OWNER_BLOCK, CARE_WAIT_SECONDS,
                          FarmCircuitTask, KeyHuntTask, NavigateTask, NavigateThenTask,
+                         _ArriveTask, recall_first_walk,
                          ShopUpgradeSweepTask, WorldGraph, key_hunt_retry_at)
 from . import route_blocks
 from . import terrain
@@ -60,6 +61,7 @@ from .unlocks import gate_counts, unlock_state
 from .operator_assist import (KEY_HEADER, MAX_GOLD_PER_RUN, OperatorAssist,
                               OperatorAssistRefused, key_matches)
 from .quest_tasks import EscapingDesertedIslandTask
+from .catalog_quest_tasks import trip_failure
 from .quests import QuestDefinition, QuestObjective, flatten_parts, load_catalog
 from .tasks import (BankTask, BotTask, BuyShopUpgradeTask, DepositItemsTask,
                     FarmTask, InventoryPolicy, JunkPolicy, RetrieveItemsTask,
@@ -99,6 +101,49 @@ SEARCH_SCOPES = {"knowledge": embeddings.KNOWLEDGE_KINDS,
 SEARCH_QUERY_CHARS = 500
 CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; object-src 'none'; "
                            "frame-ancestors 'none'; base-uri 'none'")
+
+
+class GoHereTask(NavigateThenTask):
+    """The owner's Go here: one defended walk to a place. ``follow_up``
+    (TaskEngine._follow_up) puts her back on autoplay however it ends."""
+
+    # It plans again from where she stands after a reconnect.
+    survives_disconnect = True
+    # As long as one of autoplay's own trips.
+    TRIP_SECONDS = AutoplayTask.TRIP_SECONDS
+
+    def __init__(self, graph: WorldGraph, destination: str,
+                 xy: tuple[int, int] | None = None, *, label: str = "",
+                 resume: dict[str, Any] | None = None, follow_up: Any = None):
+        super().__init__(graph, destination, _ArriveTask("arrive"),
+                         destination_xy=xy, combat_approach=True)
+        self.name = f"go-here:{destination}"
+        self.label = label or destination
+        self.resume = resume
+        self.follow_up = follow_up
+        self._since = (0.0, 0.0)
+
+    async def start(self, client: AtrinikClient) -> None:
+        self._since = (time.monotonic(), time.time())
+        await super().start(client)
+
+    async def tick(self, client: AtrinikClient) -> None:
+        if self.status != TaskStatus.READY:
+            # She never walks back into what just killed her.
+            why = trip_failure(client, self._since[1])
+            if not why and time.monotonic() - self._since[0] > self.TRIP_SECONDS:
+                why = f"it took over {self.TRIP_SECONDS / 60:.0f} minutes"
+            if why:
+                await client.clear_actions()
+                self.fail(why)
+                return
+        await super().tick(client)
+
+    def detail(self) -> str:
+        """What she is doing and why, for the dashboard."""
+        return (f"Going to {self.label}: you asked her to"
+                + (", then back to autoplay" if self.resume else ""))
+
 
 def _lead_status(client: Any) -> dict[str, Any]:
     """The lead reader's counters (leads.py), or off."""
@@ -836,7 +881,7 @@ class DashboardState:
             if destination_xy is not None:
                 entry["coordinates"] = list(destination_xy)
             now = time.monotonic()
-            if isinstance(current, (AutoplayTask, reading.ReadingTripTask)):
+            if isinstance(current, (AutoplayTask, GoHereTask, reading.ReadingTripTask)):
                 entry["detail"] = current.detail()
             if isinstance(current, FarmCircuitTask):
                 minute = current.server_clock.game_minute()
@@ -2240,15 +2285,18 @@ class WebControlServer:
         resuming = _RESUMING.get()
         if not resuming:
             # Any task the dashboard starts ends the owner's Stop hold; a
-            # reading trip's return never does (_resume_after_trip).
+            # trip's return never does (_resume_after_trip).
             self.engine.owner_stop_hold = False
         previous = self.engine.task
         if previous is not None:
             previous.fail("replaced by operator")
         if self.client.state.phase == "playing":
-            await self.client.clear_actions()
-            await self.client.set_combat(False)
-            await self.client.clear_target()
+            # A connection lost just now must not lose a trip's return.
+            with (contextlib.suppress(ConnectionError) if resuming
+                  else contextlib.nullcontext()):
+                await self.client.clear_actions()
+                await self.client.set_combat(False)
+                await self.client.clear_target()
         if resuming and (self.engine.task is not None or self.engine.owner_stop_hold or
                          getattr(self.engine, "operator_hold", "")):
             # The owner stopped her, or started something, meanwhile.
@@ -2265,7 +2313,7 @@ class WebControlServer:
         current = self.engine.task
         if current is None:
             return None
-        if isinstance(current, reading.ReadingTripTask):
+        if isinstance(current, (GoHereTask, reading.ReadingTripTask)):
             return current.resume
         if self._posted is not None and self._posted[0] is current and \
                 self._posted[1].get("type") in RESUMABLE_TASKS:
@@ -2274,9 +2322,60 @@ class WebControlServer:
             return {"type": "autoplay", "until_level": current.target_level}
         return None
 
-    async def _resume_after_trip(self, request: dict[str, Any]) -> None:
-        """Restart the task she had before a reading trip (the engine's
-        follow-up, TaskEngine._follow_up), as the dashboard would."""
+    def _autoplay_request(self) -> dict[str, Any]:
+        """The request that puts her on autoplay, to the level she had."""
+        request = self._resume_request()
+        return (request if request is not None and request.get("type") == "autoplay"
+                else {"type": "autoplay", "until_level": 115})
+
+    def _start_on_auto(self) -> None:
+        """Start means everything on auto: a farming objective or build
+        pinned earlier goes, and a learn errand that gave up is due again.
+        The dashboard has no control to take one back with."""
+        on_auto = getattr(self.client, "play_on_auto", None)
+        if on_auto is not None:
+            on_auto()
+        if getattr(self.client, "learn_errand_failed", None):
+            self._retry_learn()
+
+    def _place(self, destination: str, xy: tuple[int, int] | None
+               ) -> tuple[str, tuple[int, int] | None, str]:
+        """Where Go here leads: (map, square, its name). A square past the
+        map's edge, as the live map shows, is on the map tiled there."""
+        for _ in range(2):   # A corner without a map of its own: side by side.
+            node = self.graph.nodes[destination]
+            if xy is None or (0 <= xy[0] < node.width and 0 <= xy[1] < node.height):
+                break
+            side = tuple((value >= size) - (value < 0)
+                         for value, size in zip(xy, (node.width, node.height)))
+            tiled = terrain.tile_directions(node)
+            step = next((d for d in (side, (side[0], 0), (0, side[1]))
+                         if d in tiled and tiled[d] in self.graph.nodes), None)
+            if step is None:
+                raise ValueError("that square is off the map")
+            beside = self.graph.nodes[tiled[step]]
+            xy = tuple(value - (size if d > 0 else -other if d < 0 else 0)
+                       for value, d, size, other in zip(
+                           xy, step, (node.width, node.height),
+                           (beside.width, beside.height)))
+            destination = tiled[step]
+        node = self.graph.nodes[destination]
+        if xy is not None and not (0 <= xy[0] < node.width and 0 <= xy[1] < node.height):
+            raise ValueError("that square is off the map")
+        if xy is not None and node.terrain and not node.walkable(*xy):
+            raise ValueError("she cannot stand on that square")
+        label = next((spot["name"] for spot in navigation_spot_catalog(self.graph)
+                      if (spot["destination"], spot["x"], spot["y"]) ==
+                      (destination, *(xy or (None, None)))), "")
+        if not label:
+            label = (node.name or destination) + (f" ({xy[0]}, {xy[1]})" if xy else "")
+        return destination, xy, label
+
+    async def _resume_after_trip(self, request: dict[str, Any],
+                                 trip: str = "reading-trip") -> None:
+        """Restart the task she had before a reading trip, or autoplay after
+        Go here (the engine's follow-up, TaskEngine._follow_up), as the
+        dashboard would."""
         attempts = [dict(request)]
         if request.get("analyzer_spot") and request.get("legs"):
             # The spot may have left the ranking meanwhile: its legs then.
@@ -2288,17 +2387,17 @@ class WebControlServer:
                 try:
                     result = await self._set_task(attempt)
                 except ValueError as error:
-                    log.warning("reading trip: could not return to %s: %s",
+                    log.warning("%s: could not return to %s: %s", trip,
                                 attempt.get("type"), error)
-                    self.client.record_action("reading-trip-return-failed",
+                    self.client.record_action(f"{trip}-return-failed",
                                               str(error)[:200])
                     continue
                 if result.get("ok"):
-                    self.client.record_action("reading-trip-return",
+                    self.client.record_action(f"{trip}-return",
                                               str(result.get("task", "")))
                 else:
-                    log.info("reading trip: no return, the owner took over")
-                    self.client.record_action("reading-trip-return-skipped",
+                    log.info("%s: no return, the owner took over", trip)
+                    self.client.record_action(f"{trip}-return-skipped",
                                               "the owner took over")
                 return
         finally:
@@ -2362,6 +2461,8 @@ class WebControlServer:
         if kind == "autoplay":
             until = max(1, min(115, int(data.get("until_level", 115) or 115)))
             self._persist_operator_stop(False)
+            if not _RESUMING.get():
+                self._start_on_auto()
             return await self._replace_task(AutoplayTask(self.graph, target_level=until))
         if kind == "quest":
             name = str(data.get("name", ""))
@@ -2380,7 +2481,19 @@ class WebControlServer:
             xy = None
             if data.get("x") not in (None, "") and data.get("y") not in (None, ""):
                 xy = (int(data["x"]), int(data["y"]))
-            return await self._replace_task(NavigateTask(self.graph, destination, xy))
+            destination, xy, label = self._place(destination, xy)
+            resume = None
+            if data.get("return_after", True) not in (False, "false", "0", 0):
+                resume = self._autoplay_request()
+                # She plays on by herself, so the Stop before it is over.
+                self._persist_operator_stop(False)
+            walk = GoHereTask(
+                self.graph, destination, xy, label=label, resume=resume,
+                follow_up=(functools.partial(self._resume_after_trip, resume, "go-here")
+                           if resume else None))
+            if destination != self.client.state.map.path:
+                recall_first_walk(walk)
+            return await self._replace_task(walk)
         if kind == "reading_trip":
             label, maps = reading.resolve(
                 self.graph, str(data.get("destination", "")),
@@ -2579,6 +2692,26 @@ class WebControlServer:
         if survival is not None:
             survival.hold(self.client, reason)
 
+    def _retry_learn(self, spell: str = "") -> list[str]:
+        """Make the learn errands that gave up (or ``spell``'s) due again."""
+        failed = dict(getattr(self.client, "learn_errand_failed", None) or {})
+        if not failed:
+            raise ValueError("no learn errand has given up")
+        if spell and spell not in failed:
+            raise ValueError(f"the learn errand for {spell!r} has not given up")
+        retried = [spell] if spell else list(failed)
+        failures = dict(getattr(self.client, "learn_errand_failures", None) or {})
+        for name in retried:
+            failed.pop(name, None)
+            failures.pop(name, None)
+        self.client.learn_errand_failed = failed
+        self.client.learn_errand_failures = failures
+        # The retried spells' route or dialogue backoffs end too
+        # (_needs_learn_spell), never a seller's money refusal.
+        self.client.learn_errand_retry = set(
+            getattr(self.client, "learn_errand_retry", None) or ()) | set(retried)
+        return retried
+
     async def _action(self, data: dict[str, Any]) -> dict[str, Any]:
         kind = str(data.get("type", ""))
         if (getattr(self.engine, "operator_hold", "") and
@@ -2606,23 +2739,8 @@ class WebControlServer:
             return {"ok": True, "spot": spot, "build": choice}
         if kind == "retry_learn":
             # The operator retries a "get this build" errand that gave up.
-            failed = dict(getattr(self.client, "learn_errand_failed", None) or {})
-            if not failed:
-                raise ValueError("no learn errand has given up")
             spell = str(data.get("spell", "") or "")
-            if spell and spell not in failed:
-                raise ValueError(f"the learn errand for {spell!r} has not given up")
-            retried = [spell] if spell else list(failed)
-            failures = dict(getattr(self.client, "learn_errand_failures", None) or {})
-            for name in retried:
-                failed.pop(name, None)
-                failures.pop(name, None)
-            self.client.learn_errand_failed = failed
-            self.client.learn_errand_failures = failures
-            # The retried spells' route or dialogue backoffs end too
-            # (_needs_learn_spell), never a seller's money refusal.
-            self.client.learn_errand_retry = set(
-                getattr(self.client, "learn_errand_retry", None) or ()) | set(retried)
+            retried = self._retry_learn(spell)
             return {"ok": True, "retried": retried}
         if kind == "chat":
             text = str(data.get("text", "")).strip()

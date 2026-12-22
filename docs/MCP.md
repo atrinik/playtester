@@ -36,7 +36,7 @@ validation, but serves these routes and nothing else (404 otherwise):
 `controls.ROUTES` is that list on both ends: `controls.LoopbackDashboard`
 refuses any other route before it connects, and refuses a socket path that
 is not a socket owned by its own user. So there is no second path into the
-task engine: a tool does exactly what the matching dashboard button does,
+task engine: a tool does exactly what the dashboard's own request would,
 and the dashboard's error comes back as the tool's error.
 
 Out of reach by design: the owner-only operator assist route, the feedback
@@ -148,7 +148,7 @@ Selling is `raw-flagged` like dropping: a sold item is gone.
 | `task_stop` | task | `/api/task` `stop` |
 | `task_autoplay` | task | `/api/task` `autoplay` |
 | `task_quest` | task | `/api/task` `quest` |
-| `task_navigate` | task | `/api/task` `navigate` |
+| `task_navigate` | task | `/api/task` `navigate` (Go here: autoplay follows unless `return_after` is false) |
 | `task_reading_trip` | task | `/api/task` `reading_trip` |
 | `task_farm` | task | `/api/task` `farm` |
 | `task_farm_circuit` | task | `/api/task` `farm_circuit` |

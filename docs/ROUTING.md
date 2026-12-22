@@ -2417,7 +2417,7 @@ savebed walks use the ship with the key; existing tests pass.
   hook LEARNING F8 fills. They are always empty here, and the component
   planner does not read them yet; F8 amends 4.3 as LEARNING 4.5 says.
   `fingerprint` is the item and quest state digest 4.4's `inputs` uses.
-- **Dashboard.** `/api/state` has an `unlocks` field, and the Tasks tab has
+- **Dashboard.** `/api/state` has an `unlocks` field, and the Routes tab has
   a read-only **Unlocks** section. It lists the lock ids she can open, with
   the matching items, where each is carried and the gated tile count, the
   ambiguous key names she carries, and the state fingerprint. Quest gates and transports wait for P4, which
@@ -2723,7 +2723,7 @@ holds the flag's offer; `NavigateTask` takes a voyage with
   flag, each compiled voyage with its requirement, side effects and status
   (offered, flag off, requirement not met, journal not loaded, refused, no
   known route back, never: moves her savebed), and each quest-gated exit,
-  open or closed. The Tasks tab shows it read-only under **Voyages**.
+  open or closed. The Routes tab shows it read-only under **Voyages**.
 
 **P5. `feat(memory)`: record route events.** The `route_events`,
 `route_traversals` and `route_requirements` tables, the recorders from 4.4,
@@ -2823,7 +2823,7 @@ three tables. The planner is unchanged. Notes against the text above:
   load is a live death too, and is not migrated. Map visits in the decision
   ledger from before that load seed untimed `map:` traversal counts. The
   7-day age limit applies to migrated rows as to live ones.
-- **Dashboard.** `/api/state` has a `route_learned` field and the Tasks tab
+- **Dashboard.** `/api/state` has a `route_learned` field and the Routes tab
   a read-only **Learned routes** section: the 25 subjects with the highest
   provisional cost (4.4's weights and half-lives, without the kit rule or
   traversal recovery, which are P6's), their signals, the last event and
@@ -2963,7 +2963,7 @@ the live plans. Notes against the text above:
   first difference and what the shadow saves by part, trimmed field by
   field to stay valid JSON within 8,000 characters. The `route-shadow`
   command summarises it per trip kind, read-only, for the divergence
-  report; the Tasks tab's **Shadow routes** section shows the counts, the
+  report; the Routes tab's **Shadow routes** section shows the counts, the
   last farm comparison and the last 20 differences.
 - **Farm score.** It scores the usable spots of `analyzer_farm_choice`
   without #94's block (quarantine and kit hazard as live, the top 25 of

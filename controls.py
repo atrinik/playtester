@@ -8,7 +8,7 @@ proposal (``run``).
 
 Every handler goes through the running bot's dashboard over its
 owner-only controls socket (``LoopbackDashboard``, mode 0600, in the
-directory of the runtime state file): the routes the dashboard's own buttons use
+directory of the runtime state file): the routes that act
 (``/api/task``, ``/api/action``) and the read routes it polls
 (``/api/state``, ``/api/knowledge``, ``/api/search``, ``/metrics``).
 There is no second
@@ -28,10 +28,9 @@ Risk flags:
 ``read``
     Reads her state; changes nothing.
 ``task``
-    Replaces her current task or changes a farming setting, as the
-    dashboard's task buttons do.
+    Replaces her current task or changes a farming setting.
 ``raw``
-    One raw game action, as the dashboard's manual controls send.
+    One raw game action.
 ``raw-flagged``
     An action other players see (chat, a typed command) or that can lose
     an item (drop, selling).
@@ -827,11 +826,15 @@ TOOLS: tuple[Tool, ...] = (
                 "name": _string("A quest name from get_quests, or 'all'.",
                                 minLength=1)}, ["name"]),
     _action("task", "navigate", "task_navigate", "Go somewhere", TASK,
-            "Walk to an authored map, optionally to one tile on it.", {
+            "Go to a place now: walk to an authored map, optionally to one tile on it. "
+            "Autoplay goes on by itself afterwards.", {
                 "destination": _string("Authored map path, e.g. a navigation spot's "
                                        "'path' from get_routes.", pattern="^/"),
                 "x": _integer("Optional tile x on that map (with y).", minimum=0),
-                "y": _integer("Optional tile y on that map (with x).", minimum=0)},
+                "y": _integer("Optional tile y on that map (with x).", minimum=0),
+                "return_after": {"type": "boolean", "description":
+                                 "Go on with autoplay afterwards (default true); false "
+                                 "leaves her there without a task."}},
             ["destination"], dependentRequired={"x": ["y"], "y": ["x"]}),
     _action("task", "reading_trip", "task_reading_trip", "Reading trip", TASK,
             "Send her to read: she walks to a town or library (or any authored map), "
