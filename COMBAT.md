@@ -3773,7 +3773,8 @@ even at one enemy.
   (`healing_outpaced`), or on a neutral farm's own map. Once she has
   stood in such fights for 10 s without doing damage
   (`PRESSED_STALL_SECONDS`) or 60 s without a kill, gaps between them aside,
-  she walks on and stops for none for 30 s. When a fight ends so, or is no longer
+  she walks on and stops for none for 30 s; standing to heal meanwhile does
+  not count as cornered. When a fight ends so, or is no longer
   one she takes, she walks on, without resting under their hits.
   A creature far below her is fought only with the cone, or to finish one
   she has begun; otherwise it stays a passer-by (below).

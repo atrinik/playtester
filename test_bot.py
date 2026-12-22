@@ -62436,6 +62436,37 @@ class AttackOnTheWayTests(unittest.TestCase):
                 self.assertTrue(all(stopped[6:120]))
                 self.assertEqual(all(stopped[120:]), kills)
 
+    def test_healing_after_a_fight_she_left_is_not_being_cornered(self):
+        """Hit hard and healed between the hits, she gives up on one she
+        cannot hurt, heals and walks on; she does not go back at it while
+        the pause runs."""
+        for damage, healed, seen in ((12, 60, 0.6), (16, 75, 0.01)):
+            with self.subTest(damage=damage):
+                client, walk = self.walk((9, 8), sp=20)
+                offset = time.time() - self.now
+                maxhp = hp = client.state.stats["maxhp"]
+                paused, commits = [], 0
+                for _ in range(90):
+                    hp -= damage
+                    fired, noted = len(client.fired), len(client.recorded)
+                    stopped = self.march(client, walk, 1, hp=hp, damage=damage)
+                    if [tag for _, tag in client.fired[fired:]] == [43]:
+                        hp = min(maxhp, hp + healed)
+                        client.state.messages.append((
+                            self.now + offset, 2, "",
+                            f"You are healed for {healed} hit points."))
+                        client.state.stat_observed_at = {
+                            "action_time": self.now + seen}
+                    client.state.stats.update(hp=hp, sp=20)
+                    if self.now < walk._pressed_pause_until:
+                        paused += stopped
+                        commits += sum(
+                            action == "navigation-target-commit"
+                            for action, _ in client.recorded[noted:])
+                self.assertEqual(len(paused), 60)
+                self.assertLess(sum(paused), 30)
+                self.assertEqual(commits, 0)
+
     def test_she_walks_on_when_the_fight_is_no_longer_worth_it(self):
         def futile(client, walk):
             walk._attack_helper._cone_futile_ids.update(
