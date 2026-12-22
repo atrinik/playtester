@@ -317,7 +317,7 @@ class Agenda:
                 self.why = f"{carrier.key_name}: no way to walk home, and no ready rod of recall"
                 continue
             key = f"key:{lock_id}"
-            hunted = navigation.key_hunt_retry_at(client, lock_id)
+            hunted = navigation.key_hunt_retry_at(client, lock_id, failures_only=True)
             closed = float(quarantine.get(carrier.map_path, 0.0) or 0.0)
             waits = (self.waits(client, key, now) or
                      (f"hunted lately, tries again after {clock_text(hunted)}"

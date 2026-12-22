@@ -2200,12 +2200,14 @@ Autoplay's chooser starts the same hunt for a quest behind a locked door
   | `king_rhun_vault` | stone giant king Rhun (30) | `old_outpost_a_0203` |
   | `underground_city_key1` | Vlassa (40) | `underground_city_4_0` |
   | `underground_city_key_drow` | drow annihilator (56) | `underground_city_5_2_-1` |
-  | the door's key by its name (`name:KEY`) | the carrier of a key with that name | |
-| `zechna_temple_key1` | demilich master researcher (58) | `zechna_temple_0_1` |
+  | `zechna_temple_key1` | demilich master researcher (58) | `zechna_temple_0_1` |
   | `zechna_temple_key2` | skeleton mage master (79) | `zechna_temple_0_0_-1` |
   | `zechna_temple_key3` | dread gazer master (101) | `zechna_temple_1_1_-3` |
   | `zechna_temple_key4` | raas master (105) | `zechna_temple_1_1_-3` |
   | `zechna_temple_key5` | lom lobon master (104) | `zechna_temple_1_0_-3` |
+
+  A door that asks for a key by its name has the lock id `name:KEY`; the
+  carrier of a key with that name is listed under it too.
 
   Bordok (Underground City Key 2) is unaggressive, and Warden Argoth
   (Asteria Dungeon Key 1) is of the `asteria_guards` faction: neither is

@@ -77,8 +77,8 @@ The search takes several whole-world passes, so it runs on the planner worker,
 once per set of keys she holds. The trip itself is the farm's key hunt
 (`navigation.KeyHuntTask`), fought with her farming build, so it starts only from
 a running farm circuit. Its walk may cross hazard maps as a quest's walk does. A
-failed hunt waits like any other trip. It also backs off the farm's own hunts for
-that key, and theirs back off this one (`note_key_hunt`).
+failed hunt waits like any other trip, but never less than the farm's own 6 hours:
+the two share that back-off (`note_key_hunt`).
 
 Not covered yet: levers, buttons and doors opened by what a sign says. She
 records what she would try at each one, and tries them only with the owner's

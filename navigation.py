@@ -12207,20 +12207,25 @@ def key_hunt_failed_recently(client: AtrinikClient, lock_id: str) -> bool:
     return key_hunt_retry_at(client, lock_id) > time.time()
 
 
-def key_hunt_retry_at(client: AtrinikClient, lock_id: str) -> float:
+def key_hunt_retry_at(client: AtrinikClient, lock_id: str, *,
+                      failures_only: bool = False) -> float:
     """When ``lock_id``'s back-off (key_hunt_failed_recently) ends, as a
-    wall-clock time; 0 without one. In-memory only: the dashboard shows it."""
+    wall-clock time; 0 without one. In-memory only: the dashboard shows it.
+    ``failures_only``: a hunt cut short does not count (agenda.py)."""
     until = getattr(client, "key_hunt_failed_until", None) or {}
     retry_at = float(until.get(lock_id, 0.0) or 0.0)
     for record in getattr(client, "decision_history", None) or ():
         if not isinstance(record, dict):
+            continue
+        if failures_only and record.get("action") != "key-hunt-failed":
             continue
         wait = _KEY_HUNT_BACKOFFS.get(record.get("action"))
         detail = str(record.get("detail", ""))
         # An id by a key's name has spaces of its own; older records name
         # the carrier without "from".
         if (wait is not None and (detail.startswith(f"{lock_id} from ") or
-                                  detail.split(" ", 1)[0] == lock_id)):
+                                  detail.split(" ", 1)[0] == lock_id and
+                                  not lock_id.startswith(NAME_LOCK_PREFIX))):
             retry_at = max(retry_at, float(record.get("time", 0.0) or 0.0) + wait)
     return retry_at
 

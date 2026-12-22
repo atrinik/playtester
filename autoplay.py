@@ -922,6 +922,8 @@ class AutoplayTask(BotTask):
                 danger = (self._outing is not None and
                           trip_failure(client, self._outing_epoch))
                 if danger:
+                    if self._outing.kind == agenda.KEY:
+                        note_key_hunt(client, self.child, danger)
                     self.agenda.finish(client, self._outing, agenda.DANGER, danger,
                                        since=self._outing_epoch)
                 self._outing = None

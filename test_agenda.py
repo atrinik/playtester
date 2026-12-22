@@ -314,6 +314,10 @@ class QuestKeyTests(AgendaFixture):
 
     def test_a_farms_failed_hunt_or_a_closed_map_waits(self):
         self.shut()
+        # One that food or recovery cut short costs no wait.
+        self.client.record_action(
+            "key-hunt-start", "outer from Den Mother (level 20) on /den 2,0")
+        self.assertEqual(self.agenda.choose(self.client).kind, agenda.KEY)
         self.client.record_action("key-hunt-failed", "outer from Den Mother on /den: no key")
         self.assertIsNone(self.agenda.choose(self.client))
         self.assertIn("hunted lately", self.agenda.why)
@@ -751,6 +755,20 @@ class OutingTests(AgendaFixture):
         asyncio.run(self.task._end_outing(self.client, agenda.FAILED, "no key"))
         self.assertEqual(self.actions("key-hunt-failed"),
                          ["outer from Den Mother on /den: no key"])
+        asyncio.run(self.task._set_child(self.client, "adaptive-farming", circuit))
+        with mock.patch.object(navigation.KeyHuntTask, "start", mock.AsyncMock()):
+            self.task._agenda_at = 0.0
+            self.task._circuit, self.task._circuit_since = circuit, -1e9
+            self.assertTrue(asyncio.run(self.task._start_outing(self.client)))
+
+        async def dies(hunt, client):
+            client.record_action("death", "")
+            raise ConnectionError
+
+        with mock.patch.object(navigation.KeyHuntTask, "tick", dies):
+            with self.assertRaises(ConnectionError):
+                self.tick()
+        self.assertIn("death", self.actions("key-hunt-failed")[-1])
         self.assertGreater(navigation.key_hunt_retry_at(self.client, "outer"),
                            time.time() + navigation.KEY_HUNT_RESTART_SECONDS)
 
