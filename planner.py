@@ -317,28 +317,39 @@ class Answers:
     worker as ``fn(graph's planner view, *args)`` and kept per arguments."""
 
     LIMIT = 256
+    # A job this old is given up, and the worker replaced if one job has
+    # held it as long (unstick).
+    MAX_PENDING_SECONDS = 300.0
 
     def __init__(self, graph: Any):
         self.graph = graph
-        self._jobs: dict[tuple, concurrent.futures.Future] = {}
+        self._jobs: dict[tuple, tuple[concurrent.futures.Future, float]] = {}
 
     def ask(self, fn: Callable[..., Any], *args: Any) -> tuple[bool, Any]:
         """(answered, the answer). A search that failed answers None once
         and is asked again the next time."""
         key = (fn, *args)
-        job = self._jobs.get(key)
-        if job is None:
+        if key not in self._jobs:
             if len(self._jobs) >= self.LIMIT:
                 self._jobs.clear()
             # Made here, warm for the worker (navigation._BackgroundPlan).
             self.graph.planner_view()
-            job = self._jobs[key] = submit(self._answer, fn, self.graph, args)
+            self._jobs[key] = (submit(self._answer, fn, self.graph, args),
+                               time.monotonic())
+        job, asked_at = self._jobs[key]
         if not job.done():
-            return False, None
-        if job.cancelled() or job.exception() is not None:
-            del self._jobs[key]
-            return True, None
-        return True, job.result()
+            if time.monotonic() - asked_at <= self.MAX_PENDING_SECONDS:
+                return False, None
+            why = unstick(self.MAX_PENDING_SECONDS) or "no answer in time"
+        elif job.cancelled():
+            why = "cancelled"
+        elif job.exception() is not None:
+            why = repr(job.exception())
+        else:
+            return True, job.result()
+        log.warning("planner question %s failed: %s", fn.__name__, why)
+        del self._jobs[key]
+        return True, None
 
     @staticmethod
     def _answer(fn: Callable[..., Any], graph: Any, args: tuple) -> Any:

@@ -68,10 +68,10 @@ class Choice:
     one_way: bool = False
 
 
-def one_way_maps(graph: Any, home: tuple[str, tuple[int, int]],
+def round_trip_maps(graph: Any, home: tuple[str, tuple[int, int]],
                  access: Any) -> frozenset[str]:
-    """The maps she can walk to from ``home`` but not back from: one
-    whole-world search, for the planner worker (planner.Answers)."""
+    """The maps she can walk to from ``home`` and back: one whole-world
+    search, for the planner worker (planner.Answers)."""
     rooms, _, offsets, targets, *_ = graph._component_states(
         *home, None, allow_locked=access)
     entered_from: dict[int, list[int]] = defaultdict(list)
@@ -84,7 +84,7 @@ def one_way_maps(graph: Any, home: tuple[str, tuple[int, int]],
             if room not in back:
                 back.add(room)
                 queue.append(room)
-    return frozenset(path for path, _ in rooms) - {rooms[room][0] for room in back}
+    return frozenset(rooms[room][0] for room in back)
 
 
 def clock_text(at: float) -> str:
@@ -213,10 +213,13 @@ class Agenda:
             self.why = "working out where she can go"
             return None
         # Where she cannot walk home from she goes only with a ready rod.
-        answered, one_way = self.answers.ask(one_way_maps, origin[:2], access)
-        if not answered or one_way is None:
+        # Asked by the room she starts from, not her square, so it is asked once.
+        home = origin[0], origin[2]
+        answered, round_trip = self.answers.ask(round_trip_maps, home, access)
+        if not answered or round_trip is None:
             self.why = "working out where she can come back from"
             return None
+        one_way = frozenset(reach) - round_trip
         return (self._quest(client, reach, one_way, now) or
                 self._explore(client, reach, one_way, now))
 
