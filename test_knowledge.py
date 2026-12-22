@@ -349,6 +349,7 @@ class KnowledgeCaptureTests(unittest.TestCase):
                 "Object key\ntype 21\nname key\nend\nObject ring\ntype 70\nname ring\nend\n"
                 "Object ogre\ntype 80\nname ogre\nend\nObject book\ntype 8\nname book\nend\n"
                 "Object vault_key\ntype 21\nname Vault Key\nend\nObject staff\ntype 79\nend\n"
+                "Object pouch\ntype 122\nend\n"
                 "Object quest_container\ntype 120\nend\nObject event_obj\ntype 118\nend\n"
                 "Object worn_key\ntype 21\nname worn key\nend\n")
             (root / "arch" / "all.trs").write_text(
@@ -361,7 +362,7 @@ class KnowledgeCaptureTests(unittest.TestCase):
                 "arch key\nname tin key\nx 4\ny 4\nend\n"
                 # A key and a quest's item under their archetypes' names.
                 "arch vault_key\nx 5\ny 5\nend\narch ogre\nx 6\ny 6\narch quest_container\n"
-                "arch staff\nend\nend\nend\n"
+                "arch pouch\narch staff\nend\nend\nend\nend\n"
                 # What a script sells, and a key a treasure list drops too.
                 "arch ogre\nx 7\ny 7\narch event_obj\narch ring\nname moss charm\nend\nend\nend\n"
                 "arch worn_key\nx 8\ny 8\nend\narch book\nname Moss Lore\nx 5\ny 5\nend\n")

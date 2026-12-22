@@ -538,7 +538,7 @@ def authored_item_name(content: AuthoredContent, shown: str) -> str | None:
 def load_authored_content() -> AuthoredContent | None:
     """The authored-text index of the locked content, or None without it.
 
-    Scans a few thousand map files once (about 1.3 s); call it at
+    Scans a few thousand map files once (about 2 s); call it at
     start-up, never from the tick loop.
     """
     try:

@@ -2343,7 +2343,7 @@ server:
   (`arch/materials`). The server's other generated books (bestiary,
   artifact and spell path texts, `readable.c`) are not indexed, so they are
   dropped as unmatched, like player-edited books. The index is scanned once
-  when `web` or `autoplay` starts (about 1.3 s); without it only
+  when `web` or `autoplay` starts (about 2 s); without it only
   unattributed fact lines are kept.
 - "Characters she has seen" are chat senders, `/who` names and players in
   view since the process started; they are kept only in memory, so the set

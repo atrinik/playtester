@@ -801,6 +801,9 @@ MENU_DESCRIPTIONS = {
                      "'hypotheses' the interpreter's unconfirmed guesses. Never present "
                      "a hypothesis as true. 'map' is where a thing belongs; 'read_on' "
                      "is only where she read it.",
+    "search_knowledge": "Search, by meaning, the lore, quest texts and NPC dialogue she "
+                        "has read. A hit's 'map' is where it belongs, if anywhere; "
+                        "'read_on' is only where she read it, not what it is about.",
     "find_similar_situations": "Her past fights, deaths and route failures most like "
                                "her situation now (or query's), by meaning. For "
                                "information only: it never decides a fight.",
