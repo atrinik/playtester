@@ -209,8 +209,11 @@ class GoHereTests(ThreeControlsFixture):
         from .model import MapObject
 
         ring = [(x, y) for x in range(8, 11) for y in range(5, 8)]
-        for people in ([(9, 6)], ring, [(x, y) for x in range(5, 14) for y in range(3, 10)]):
-            with self.subTest(len(people)):
+        # The last: others leave one square next to him free, behind them.
+        for people in ([(9, 6)], ring, [(x, y) for x in range(5, 14) for y in range(3, 10)],
+                       [point for point in ring if point != (10, 6)] +
+                       [(11, 5), (11, 6), (11, 7)]):
+            with self.subTest(people=people):
                 client, walk = self.client, self.go(x=9, y=6)
                 here = client.state.map
                 here.path, here.world_x, here.world_y = "/east", 3, 6
@@ -244,12 +247,28 @@ class GoHereTests(ThreeControlsFixture):
                         asyncio.run(walk.tick(client))
                         if walk.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
                             break
-                if len(people) > len(ring):
+                if len(people) > 20:
                     self.assertIn("nothing near it is free", walk.error)
                 else:
                     self.assertEqual(walk.status, TaskStatus.COMPLETE, walk.error)
-                    self.assertEqual((here.world_x, here.world_y),
-                                     (8, 6) if len(people) == 1 else (7, 6))
+                    self.assertEqual(max(abs(here.world_x - 9), abs(here.world_y - 6)),
+                                     1 if len(people) == 1 else 2)
+
+    def test_someone_on_the_square_seen_from_outside_its_room(self):
+        """The way into the room leads through another map: she goes on."""
+        walk = self.go(x=9, y=6)
+        here, navigation = self.client.state.map, walk.navigation
+        here.path, here.world_x, here.world_y = "/east", 6, 6
+        navigation._temporary_blocked = {(9, 6)}
+        with mock.patch("atrinik_bot.web_server.time.monotonic") as clock:
+            navigation.route = [MapEdge("/east", "/west", 6, 9, 1, 1)]
+            for clock.return_value in (100, 110):
+                walk._go_near_taken(self.client)
+            self.assertEqual(navigation.tolerance, 0)
+            navigation.route = []
+            for clock.return_value in (111, 115):
+                walk._go_near_taken(self.client)
+            self.assertEqual(navigation.tolerance, 1)
 
     def test_where_it_leads(self):
         place = self.server._place

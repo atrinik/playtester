@@ -173,6 +173,8 @@ class GoHereTask(NavigateThenTask):
         walk, here = self.navigation, client.state.map
         goal, now = walk.destination_xy, time.monotonic()
         if (goal is None or walk.tolerance or here.path != walk.destination or
+                # Not yet in its room: that may lead through another map.
+                walk.route or walk.planning or
                 goal not in walk._temporary_blocked):
             self._taken_since = 0.0
             return
@@ -180,15 +182,19 @@ class GoHereTask(NavigateThenTask):
         if now - self._taken_since < self.TAKEN_SECONDS:
             return
         at = (here.world_x, here.world_y)
-        room = walk.graph._component(
-            here.path, at, allow_locked=walk._allow_locked(client)) | {at}
+        doors = walk._allow_locked(client)
+        room = walk.graph._component(here.path, at, allow_locked=doors) | {at}
         for near in range(1, self.NEAR_ENOUGH + 1):
+            # The squares she can walk to past everyone standing there.
             free = [(x, y) for x, y in room - walk._temporary_blocked
-                    if max(abs(x - goal[0]), abs(y - goal[1])) == near]
+                    if max(abs(x - goal[0]), abs(y - goal[1])) == near and
+                    walk.graph.local_path(here.path, at, (x, y), allow_locked=doors,
+                                          excluded=walk._temporary_blocked)]
             if free:
                 walk.tolerance, walk._approach_index = near, 0
-                walk._approach = sorted(free, key=lambda point: max(
-                    abs(point[0] - at[0]), abs(point[1] - at[1])))
+                walk._approach = sorted(free, key=lambda point: (
+                    max(abs(point[0] - at[0]), abs(point[1] - at[1])),
+                    abs(point[0] - at[0]) + abs(point[1] - at[1])))
                 return
         self.fail(f"someone stands on {goal[0]},{goal[1]} and nothing near it is free")
 
