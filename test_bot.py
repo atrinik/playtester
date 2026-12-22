@@ -41518,7 +41518,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("for (const id of [model.here, ...ancestors(model.here)]) mind.open.add(id);", section)
         # Only a map the server placed is where she is (no stand-in place
         # for a map it has not answered for yet, which would reopen groups).
-        self.assertIn("if (now && places[now]) mind.herePath = now;", section)
+        self.assertIn('if (!now) mind.herePath = ""; else if (places[now]) mind.herePath = now;', section)
+        self.assertIn('const here = mind.herePath && places[mind.herePath] ? mind.herePath : "";', section)
         self.assertIn('$("#m-graph-collapse").onclick = () => { mind.open.clear();', section)
         self.assertIn('g.setAttribute("aria-expanded", String(open));', section)
         # By topic regroups the same nodes; the choice is kept per device.

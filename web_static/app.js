@@ -1905,7 +1905,7 @@ function knowledgeModel() {
   // Where she is, once the server has placed her map (it does on its next
   // answer); until then where she was, so no stand-in place comes and goes.
   const now = (live.map || {}).path;
-  if (now && places[now]) mind.herePath = now;
+  if (!now) mind.herePath = ""; else if (places[now]) mind.herePath = now;
   const here = mind.herePath && places[mind.herePath] ? mind.herePath : "";
   const hereId = here ? place(here) : "";
   const byWorld = new Map();
