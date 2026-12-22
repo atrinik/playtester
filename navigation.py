@@ -90,6 +90,7 @@ from .tasks import (ApartmentUpgradeTask, BankBalanceTask, BankTask, BindSavebed
                     combat_allowed, heal_waiting, out_of_heals_and_recall,
                     UnpreparedHold, empty_recall_wand,
                     usable_recharge_scroll, wand_charges, wand_known_empty, recall_wands,
+                    empty_wands,
                     area_caster_identities, tiled_neighbours,
                     MAX_AGGRO_RANGE, safe_square_route,
                     CONE_SPELL, authored_cone_immunities, cone_element,
@@ -347,6 +348,9 @@ class MapEdge:
     # An exit authored invisible to players (sys_object or invisible): a
     # first use is a secret exit found (route_variety.SECRET_EXIT).
     hidden: bool = False
+    # The square she steps on to make this exit appear, for a short while
+    # (_exit_trigger, NavigateTask._open_exit).
+    trigger: tuple[int, int] | None = None
 
 
 @dataclass(slots=True)
@@ -425,6 +429,25 @@ def _placed_at(obj: dict, parent_of: dict[int, dict | None]) -> tuple[int, int]:
                 point[index] = int(one(node["attrs"], axis) or 0)
         node = parent_of.get(id(node))
     return int(point[0] or 0), int(point[1] or 0)
+
+
+def _exit_trigger(creator: dict, objects: list[tuple[dict, dict | None]],
+                  archetypes: dict[str, dict]) -> tuple[int, int] | None:
+    """The square of a pedestal a player's own step sets off (its ``hp`` is
+    the type it wants, 1 a player) and that is connected to ``creator``, or
+    None. A creator makes what it holds only when triggered (creator.c)."""
+    def of(node: dict, key: str) -> str:
+        base = archetypes.get(node["arch"], {}).get("attrs", {})
+        return str(one(node["attrs"], key, base.get(key)) or "")
+
+    connection = of(creator, "connected")
+    for obj, parent in objects:
+        if (connection and parent is None and of(obj, "connected") == connection and
+                of(obj, "type") == str(c.TYPE_PEDESTAL) and of(obj, "hp") == "1" and
+                of(obj, "walk_on") == "1" and
+                not of(obj, "slaying") and not of(obj, "race")):
+            return _coord(obj, parent, "x"), _coord(obj, parent, "y")
+    return None
 
 
 def _loose_key(obj: dict, parent_of: dict[int, dict | None],
@@ -1280,12 +1303,21 @@ class WorldGraph:
                 hidden = obj_type == "66" and any(
                     str(one(attrs, flag, base.get(flag)) or "0") == "1"
                     for flag in ("sys_object", "invisible"))
+                trigger = None
+                if obj_type == "66" and parent is not None and str(one(
+                        parent["attrs"], "type", archetypes.get(
+                            parent["arch"], {}).get("attrs", {}).get("type"))
+                        ) == str(c.TYPE_CREATOR):
+                    # Not there until something sets the creator off.
+                    trigger = _exit_trigger(parent, objects, archetypes)
+                    if trigger is None:
+                        continue
                 if obj_type == "66" and destination:
                     node.edges.append(MapEdge(
                         source, _resolve(source, destination), x, y,
                         int(one(attrs, "hp", base.get("hp")) or 0),
                         int(one(attrs, "sp", base.get("sp")) or 0),
-                        "exit", name or obj["arch"], automatic, hidden,
+                        "exit", name or obj["arch"], automatic, hidden, trigger,
                     ))
                     # Some authored exit events conditionally redirect by
                     # appending a suffix to the ordinary exit path (notably
@@ -3231,13 +3263,71 @@ class NavigateTask(BotTask):
     # The walk's own crossing taken this often within this long, nothing
     # else having moved her between maps meanwhile, is a loop; so is one
     # taken LOOP_DRIVEN_CROSSINGS times in the short window, whatever took
-    # her back (_note_crossing).
+    # her back, or in the long one without a hit (_note_crossing).
     LOOP_CROSSINGS = 3
     LOOP_WINDOW_SECONDS = 600.0
     LOOP_DRIVEN_CROSSINGS = 8
     LOOP_DRIVEN_SECONDS = 120.0
     # She was last seen this close to a crossing the walk itself took.
     LOOP_CROSSING_REACH = 2
+
+    # An exit applied this often, for this long, that took her nowhere is
+    # not there or does nothing (_exit_does_nothing).
+    EXIT_TRIES = 8
+    EXIT_TRY_SECONDS = 10.0
+    # Tries further apart than this are different visits.
+    EXIT_TRY_GAP_SECONDS = 30.0
+    # An exit she makes appear is walked to for this long after her step on
+    # its trigger, then made again, at most EXIT_OPENINGS times a trip.
+    EXIT_OPEN_SECONDS = 15.0
+    EXIT_OPENINGS = 3
+
+    def _exit_does_nothing(self, client: AtrinikClient, edge: MapEdge) -> bool:
+        """She is about to apply ``edge`` under her. Whether she has tried it
+        for long enough: it is then closed for the trip, as a looping
+        crossing is. Live, she applied a portal that was not there about
+        once a second for more than ten minutes, and nothing ended it."""
+        now = time.monotonic()
+        tried, since, last, tries = self._exit_tries
+        if tried != edge or now - last > self.EXIT_TRY_GAP_SECONDS:
+            since, tries = now, 0
+        if tries < self.EXIT_TRIES or now - since < self.EXIT_TRY_SECONDS:
+            self._exit_tries = edge, since, now, tries + 1
+            return False
+        self._close_exit(client, edge, f"applied {tries} times")
+        return True
+
+    def _close_exit(self, client: AtrinikClient, edge: MapEdge, why: str) -> None:
+        self._exit_tries = None, 0.0, 0.0, 0
+        self._looped_edges.add((edge.source, edge.destination, edge.x, edge.y))
+        self._loop_replan = True
+        if self._route_plans is not None:
+            self._route_plans.forget("route")
+        self._record(client, "navigation-exit-dead",
+                     f"{edge.source} -> {edge.destination} at={edge.x},{edge.y}: "
+                     f"{why} and it led nowhere; closed for this trip")
+
+    def _exit_is_open(self) -> bool:
+        return time.monotonic() - self._exit_opened_at < self.EXIT_OPEN_SECONDS
+
+    async def _open_exit(self, client: AtrinikClient, edge: MapEdge) -> bool:
+        """Step on ``edge``'s trigger first, so the exit is there; True while
+        that has the tick. It lasts only a while, so it is made again when
+        she did not get through in time."""
+        here = client.state.map.world_x, client.state.map.world_y
+        opened = self._exit_is_open()
+        if here == edge.trigger:
+            if not opened:
+                if self._exit_openings >= self.EXIT_OPENINGS:
+                    self._close_exit(client, edge, f"opened {self._exit_openings} times")
+                    return True
+                self._exit_openings += 1
+                self._record(client, "navigation-exit-open",
+                             f"{edge.source} -> {edge.destination} at={edge.x},{edge.y}: "
+                             f"stepped on {here[0]},{here[1]}")
+                self._exit_opened_at = time.monotonic()
+            return False
+        return not opened and await self._click_path(client, *edge.trigger)
 
     def _note_crossing(self, client: AtrinikClient, edge: MapEdge) -> None:
         """The walk took ``edge``. A route never takes one crossing twice, so
@@ -3257,7 +3347,12 @@ class NavigateTask(BotTask):
         taken = [when for _, other, when in self._crossings if other == key]
         own = sum(when > self._driven_at for when in taken)
         quick = sum(now - when <= self.LOOP_DRIVEN_SECONDS for when in taken)
-        if own < self.LOOP_CROSSINGS and quick < self.LOOP_DRIVEN_CROSSINGS:
+        often = taken[-self.LOOP_DRIVEN_CROSSINGS:]
+        if (own < self.LOOP_CROSSINGS and quick < self.LOOP_DRIVEN_CROSSINGS and
+                # Slower laps look like a fight that keeps driving her back,
+                # but there was none in any of these.
+                (len(often) < self.LOOP_DRIVEN_CROSSINGS or
+                 self._fought_within(client, now - often[0]))):
             return
         self._crossings = []
         if edge.kind == "tile" and any(
@@ -3272,6 +3367,18 @@ class NavigateTask(BotTask):
                      f"{edge.source} -> {edge.destination} at={edge.x},{edge.y}: "
                      f"taken {len(taken)} times without getting closer; "
                      "closed for this trip")
+
+    @staticmethod
+    def _fought_within(client: AtrinikClient, seconds: float) -> bool:
+        """Whether an enemy hit her or she killed one in the last ``seconds``,
+        or her kept messages do not go back that far."""
+        since = time.time() - seconds
+        messages = client.state.messages
+        return (recent_hostile_contact(client, seconds) or
+                bool(client.state.message_offset and messages and
+                     messages[0][0] > since) or
+                any(entry[0] >= since and str(entry[-1]).casefold().startswith("you killed ")
+                    for entry in messages))
 
     def _off_map(self, path: str, x: int, y: int) -> bool:
         node = self.graph.nodes[path]
@@ -3584,6 +3691,12 @@ class NavigateTask(BotTask):
         # When something other than the walk last took her to another map.
         self._driven_at = 0.0
         self._looped_edges: set[tuple] = set()
+        # (exit, first try, last try, tries) of the exit she applies in vain,
+        # and when and how often she made one appear.
+        self._exit_tries: tuple[MapEdge | None, float, float, int] = (
+            None, 0.0, 0.0, 0)
+        self._exit_opened_at = float("-inf")
+        self._exit_openings = 0
         self._loop_replan = False
         # (map, x, y) seam departures that rejected the step onto them and
         # when each rejection expires (time.monotonic()), with how often each
@@ -3687,6 +3800,8 @@ class NavigateTask(BotTask):
         await super().start(client)
         self._crossings, self._loop_replan = [], False
         self._looped_edges = set()
+        self._exit_tries = None, 0.0, 0.0, 0
+        self._exit_opened_at, self._exit_openings = float("-inf"), 0
         self._last_position = (
             client.state.map.path, client.state.map.world_x,
             client.state.map.world_y)
@@ -6461,10 +6576,18 @@ class NavigateTask(BotTask):
             return
         if await self._bump_boundary_door(client, edge):
             return
+        if edge.trigger is not None and await self._open_exit(client, edge):
+            return
         if (edge.kind == "exit" and
                 (client.state.map.world_x, client.state.map.world_y) ==
                 (edge.x, edge.y)):
             exit_item = self._ground_exit(client, edge)
+            if (time.monotonic() - self._last_action >= (
+                    0.4 if exit_item is not None else 1.0) and
+                    # One she just made appear is made again instead.
+                    (edge.trigger is None or not self._exit_is_open()) and
+                    self._exit_does_nothing(client, edge)):
+                return
             if (exit_item is not None and
                     time.monotonic() - self._last_action >= 0.4):
                 # Stairs and similar type-66 exits do not trigger when merely
@@ -16871,6 +16994,9 @@ class FarmCircuitTask(BotTask):
                 if hasattr(before.task, name):
                     setattr(child.task, name, getattr(before.task, name))
             child.task.restart_sweep()
+        # A child resumed after minutes last moved long ago: that is not
+        # being cornered (NavigateThenTask.TRANSIT_CORNERED_SECONDS).
+        child._defending, child._last_moved_at = False, time.monotonic()
         self._farm_started_at = 0.0
         self._empty_spawn_since = 0.0
 
@@ -17054,10 +17180,12 @@ class FarmCircuitTask(BotTask):
         if where not in (visit.path, visit.home_map):
             # A recall or a retreat took her elsewhere, or the walk's route
             # did: that neighbour is not tried again soon. A fight she took
-            # over one of the neighbour's seams is finished first.
-            if not busy or not any(
+            # over one of the neighbour's seams is finished first; further
+            # off only hits she takes now count, as what she engaged before
+            # a recall stays noted.
+            if not _contact_this_life(client) and (not busy or not any(
                     where == path for path, _, _ in
-                    self.graph._seam_neighbours(visit.path)):
+                    self.graph._seam_neighbours(visit.path))):
                 self._end_visit(client, "left", back_off=not visit.arrived_at)
             return
         if where == visit.path and not visit.arrived_at:
@@ -18402,7 +18530,8 @@ class FarmCircuitTask(BotTask):
     def _sell_tags(self, client: AtrinikClient) -> set[int]:
         """Sold although otherwise preserved: cursed or damned potions,
         spare recall wands known empty (one recall wand is kept, and
-        recharged: recharge_recall_wand), duplicate plain containers
+        recharged: recharge_recall_wand), every other empty wand
+        (tasks.empty_wands), duplicate plain containers
         (one of each name is kept; only an empty-weight duplicate goes),
         consumables she never uses (tasks.dead_weight_consumables), spare
         empty key rings (storage.spare_key_rings), and,
@@ -18415,6 +18544,14 @@ class FarmCircuitTask(BotTask):
         tags.update(item.tag for item in dead_weight_consumables(client))
         tags.update(item.tag for item in self._recall_wands(client)[1:]
                     if wand_known_empty(client, item))
+        # Only a recall wand is ever recharged, so any other empty one is
+        # dead weight that costs an identify or a cure one failed try a day.
+        empty = empty_wands(client)
+        tags.update(item.tag for item in client.state.inventory
+                    if item.tag in empty and policy.identified(item) and
+                    not re.search(r"\bword of recall\b", item.name, re.I) and
+                    not item.flags & (c.ITEM_APPLIED | c.ITEM_UNPAID | c.ITEM_LOCKED |
+                                      c.ITEM_CURSED | c.ITEM_DAMNED))
         groups: dict[str, list[Item]] = {}
         # Sacks she carries to place (_sack_due) are not sold as duplicates.
         sacks = {item.tag for item in storage.sack_stock(client.state.inventory)}
@@ -18975,7 +19112,9 @@ class FarmCircuitTask(BotTask):
         return (self._disease_suspected and bool(self._disease_costs(client)) and
                 not self._disease_cures(client) and
                 BuyShopUpgradeTask.wallet_value(client) >= 3_000 and
-                self.clock() >= self._cure_retry_at)
+                self.clock() >= self._cure_retry_at and
+                time.time() >= float(getattr(
+                    client.state, "paid_cure_retry_until", 0.0) or 0.0))
 
     def _new_disease_cure(self) -> NavigateThenTask:
         return mark_essential(NavigateThenTask(
@@ -21160,6 +21299,11 @@ class FarmCircuitTask(BotTask):
                         self._cure_retry_at = self.clock() + (
                             self.PAID_RESTORATION_RETRY_SECONDS if paid
                             else 60.0)
+                        deferrer = getattr(client, "defer_paid_cure", None)
+                        if paid and deferrer is not None:
+                            # Survives restarts, which rebuild this task.
+                            deferrer(time.time() +
+                                     self.PAID_RESTORATION_RETRY_SECONDS)
                     else:
                         self._cure_retry_at = self.clock() + 1800.0
                 elif getattr(self._cure, "temple_cure", False):

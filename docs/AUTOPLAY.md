@@ -23,8 +23,9 @@ to do all the quests available to her".
 - **Go here** is one defended walk (`web_server.GoHereTask`), then autoplay.
   Autoplay also takes over when the walk fails, after a death or an emergency
   recall on the way, or after 90 minutes. Only a Stop or another task ends that.
-  A square with a walk-on exit means the map beyond it; next to an occupied
-  square is near enough.
+  A square with a walk-on exit means the map beyond it. When someone stands on
+  the square she ends next to it, or up to 3 squares off when others stand
+  there too. A square behind a counter has no route, so the walk ends at once.
 - A restart never brings a task back: she starts on autoplay, or stays idle
   after a Stop. A farm someone asked for ends with the process.
 - `AutoplayTask.detail()` is the sentence the dashboard shows: what she does and
@@ -52,7 +53,8 @@ them, as before.
 
 The farm circuit runs first, for at least `CIRCUIT_FIRST_SECONDS`, so she
 sells, banks and restocks between trips. A trip then starts only between pulls
-and while no town trip is running. If no farm spot is usable, it starts
+and while no town trip is running; until then she says that her errands come
+first. If no farm spot is usable, it starts
 directly.
 
 No trip starts while she
@@ -71,12 +73,13 @@ recorded once (`quest-postponed`) and shown with the quest on the dashboard.
 | Her combat level is more than `NEAR_LEVELS` (5) below the step's level | "wants about level N; she fights at M" |
 | It waits after a failure or a death | "tries again after TIME: REASON" |
 | The step needs another quest's item | "needs QUEST first" |
-| The step's place is out of reach with her keys | "no way to MAP with the keys she has" |
+| The step's place, or the room it is in on a map she can reach, is out of reach with her keys | "no way to MAP with the keys she has" |
 | The owner blocked its map, or its residents are out of her league | says so |
 
 A quest's level is the first number of `SUGGESTED_LEVELS`; a harder step has
-its own (`PartPolicy.level`). A step that buys something is tried, and waits
-with the merchant's refusal as its reason.
+its own (`PartPolicy.level`). A step that buys something walks
+to the square its stock lies on, reads the price, and pays by crossing the shop
+mat. When she cannot pay, it waits with the price as its reason.
 
 A trip ends when the quest journal changes, so the survival checks, the shops
 and the chooser get their turn between steps. The journal is the only progress

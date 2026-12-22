@@ -460,6 +460,48 @@ class FarmVisitTests(VisitCase):
             circuit._watch_visit(client)
         self.assertIsNotNone(circuit._visit)
 
+    def test_a_fight_on_the_way_is_finished_before_the_visit_ends(self):
+        """Hits on a map between the two: the visit ends once they stop,
+        whatever she engaged before (a recall leaves that noted)."""
+        client = Client(rated())
+        circuit = self.circuit(client)
+        self.assertTrue(circuit._start_visit(client))
+        client.state.map.path = "/test/pass"
+        circuit.child.task._engaged_target = (
+            100, EAST, 6, 1, time.monotonic())
+        client.state.add_message(
+            c.CHAT_TYPE_GAME, "ffffff", "giant rat hit you for 5 (-1) impact damage.")
+        circuit._watch_visit(client)
+        self.assertIsNotNone(circuit._visit)
+        stamp, *rest = client.state.messages[-1]
+        client.state.messages[-1] = (stamp - 60.0, *rest)
+        circuit._watch_visit(client)
+        self.assertIsNone(circuit._visit)
+
+    def test_a_hit_line_keeps_her_on_a_visit_past_its_time(self):
+        client = Client(rated())
+        circuit = self.circuit(client)
+        self.assertTrue(circuit._start_visit(client))
+        client.state.map.path = EAST
+        circuit._watch_visit(client)
+        self.now += farm_visits.MAX_VISIT_SECONDS + 1
+        client.state.add_message(
+            c.CHAT_TYPE_GAME, "ffffff", "giant rat hit you for 5 (-1) impact damage.")
+        circuit._watch_visit(client)
+        self.assertIsNotNone(circuit._visit)
+
+    def test_a_resumed_farm_does_not_start_cornered(self):
+        client = Client(rated())
+        circuit = self.circuit(client)
+        home = circuit.child
+        home._defending, home._last_moved_at = True, time.monotonic() - 600.0
+        self.assertTrue(circuit._start_visit(client))
+        circuit._end_visit(client, "swept")
+        self.assertIs(circuit.child, home)
+        self.assertFalse(home._defending)
+        self.assertLess(time.monotonic() - home._last_moved_at,
+                        home.TRANSIT_CORNERED_SECONDS)
+
     def test_a_death_on_a_visit_is_her_farms_lesson(self):
         client = Client(rated())
         circuit = self.circuit(client)

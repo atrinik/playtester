@@ -9,7 +9,7 @@ import re
 import sqlite3
 import time
 
-from . import (agenda, curiosity, guidance, lock_trials, reading, route_events,
+from . import (agenda, ailments, curiosity, guidance, lock_trials, reading, route_events,
                self_improvement, unlocks)
 from .client import AtrinikClient
 from .catalog_quest_tasks import (POLICIES, QuestStepTask, allow_quest_transit,
@@ -32,10 +32,91 @@ from .alerts import HUNGRY_FOOD
 from .hunger import food_obsolete
 from .quest_tasks import EscapingDesertedIslandTask
 from .route_blocks import active_subjects, map_subject
-from .tasks import (BotTask, FarmTask, SafetyPolicy, TaskStatus,
-                    unprepared_for_trips)
+from .tasks import (BotTask, FarmTask, InventoryCapabilityTask, SafetyPolicy,
+                    TaskStatus, recent_hostile_contact, unprepared_for_trips)
 
 log = logging.getLogger(__name__)
+
+
+class TripCures:
+    """The cures she carries, used on a trip of her own (COMBAT.md,
+    "Ailments"): the farm circuit, which cures her otherwise, does not run
+    then. Only what she carries: a trip to a priest waits for the farm."""
+
+    PURPOSES = (InventoryCapabilityTask.PURPOSE_DISEASE,
+                InventoryCapabilityTask.PURPOSE_POISON,
+                InventoryCapabilityTask.PURPOSE_CONFUSION)
+    RETRY_SECONDS = 30 * 60.0
+    # An enemy this near is a fight, or about to be one: her casting range.
+    QUIET_RADIUS = 8
+    # After a fight broke a cure off.
+    FIGHT_RETRY_SECONDS = 10.0
+
+    def __init__(self) -> None:
+        self.task: InventoryCapabilityTask | None = None
+        self._retry_at: dict[str, float] = {}
+
+    def _due(self, client: AtrinikClient) -> str:
+        """What to cure now, or ""."""
+        if not getattr(client.state, "statuses_known", False):
+            return ""
+        now, wall = time.monotonic(), time.time()
+        for purpose in self.PURPOSES:
+            if now < self._retry_at.get(purpose, 0.0):
+                continue
+            least = (FarmCircuitTask.POISON_CURE_SECONDS
+                     if purpose == InventoryCapabilityTask.PURPOSE_POISON else 0.0)
+            if (any(status.seconds_left(wall) >= least
+                    for status in ailments.active(client.state, purpose)) and
+                    InventoryCapabilityTask.candidates(client, purpose)):
+                return purpose
+        return ""
+
+    def _quiet(self, client: AtrinikClient) -> bool:
+        view = client.state.map
+        return (not recent_hostile_contact(client) and not any(
+            max(abs(x - view.width // 2), abs(y - view.height // 2)) <= self.QUIET_RADIUS
+            for x, y, _ in view.targets(friendly=False)) and
+            # An opened corpse is loot she is about to take.
+            not any("corpse" in item.name.casefold() and
+                    client.state.inventories.get(item.tag)
+                    for item in client.state.ground))
+
+    async def interrupted(self, client: AtrinikClient, safety: SafetyPolicy) -> None:
+        """Break a running cure off for a fight: the trip's own task fights,
+        flees and recalls, and it does not run meanwhile. Low health alone is
+        no reason: she heals, and a cure of what drains her goes on."""
+        if self.task is None:
+            return
+        if not recent_hostile_contact(client):
+            await safety.enforce(client)
+            return
+        task, self.task = self.task, None
+        self._retry_at[task.purpose] = time.monotonic() + self.FIGHT_RETRY_SECONDS
+        await task.abandon(client)
+
+    async def tick(self, client: AtrinikClient) -> bool:
+        """One step of a cure; True while it, not the trip, has the tick."""
+        if self.task is None:
+            purpose = self._due(client)
+            if not purpose or not self._quiet(client):
+                return False
+            await client.clear_actions()
+            await client.set_combat(False)
+            client.record_action("trip-cure", f"{purpose} via=" + (
+                InventoryCapabilityTask.candidates(client, purpose)[0].name))
+            self.task = InventoryCapabilityTask(purpose)
+        task = self.task
+        await task.tick(client)
+        if task.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
+            self.task = None
+            failed = task.status == TaskStatus.FAILED
+            if failed:
+                log.warning("%s cure on a trip failed: %s", task.purpose, task.error)
+            self._retry_at[task.purpose] = time.monotonic() + (
+                1.0 if not failed else 0.0 if task.try_next(client)
+                else self.RETRY_SECONDS)
+        return True
 
 
 class AutoplayTask(BotTask):
@@ -112,7 +193,10 @@ class AutoplayTask(BotTask):
         self._outing: agenda.Choice | None = None
         self._outing_since = 0.0
         self._outing_epoch = 0.0
+        # Why no trip may start (_trip_hold), as last recorded.
+        self._trips_held = ""
         self._agenda_at = 0.0
+        self._trip_cures = TripCures()
         # The farm circuit since the last trip, and since when.
         self._circuit: BotTask | None = None
         self._circuit_since = 0.0
@@ -299,14 +383,17 @@ class AutoplayTask(BotTask):
             if (now - self._circuit_since < self.CIRCUIT_FIRST_SECONDS or
                     any(getattr(self.child, name) is not None
                         for name in self.child.SERVICE_ATTRIBUTES)):
+                # Not a quest passed over: live, a Stop and Start looked so.
+                self.agenda.why = "her errands come first, then her next trip"
                 return False
         self._agenda_at = now + self.AGENDA_SECONDS
         hold = self._trip_hold(client)
         if hold:
-            if self.agenda.why != hold:
+            if self._trips_held != hold:
                 client.record_action("autoplay-trips-wait", hold)
-            self.agenda.why = hold
+            self._trips_held = self.agenda.why = hold
             return False
+        self._trips_held = ""
         choice = self.agenda.choose(
             client, farming=isinstance(self.child, FarmCircuitTask))
         if choice is None:
@@ -345,6 +432,7 @@ class AutoplayTask(BotTask):
         """Tell the agenda how her trip ended; she farms next."""
         choice, self._outing = self._outing, None
         child, self.child = self.child, None
+        self._trip_cures.task = None
         assert choice is not None
         if choice.kind == agenda.EXPLORE and ended == agenda.DONE:
             if choice.maps[0] in child.reached:
@@ -919,6 +1007,12 @@ class AutoplayTask(BotTask):
                 await client.clear_actions()
                 self.child.complete()
             try:
+                if self._outing is not None:
+                    await self._trip_cures.interrupted(client, self.safety)
+                    if await self._trip_cures.tick(client):
+                        return
+                else:
+                    self._trip_cures.task = None
                 if not ended:
                     await self.child.tick(client)
                 if isinstance(self.child, (FarmCircuitTask, RecoveryTask)):
@@ -943,6 +1037,7 @@ class AutoplayTask(BotTask):
                     self.agenda.finish(client, self._outing, agenda.DANGER, danger,
                                        since=self._outing_epoch)
                 self._outing = None
+                self._trip_cures.task = None
                 if self.phase == "owner-hint":
                     self._owner_hint_ended(client, False, "the connection dropped")
                 if self.phase == "lead-errand":

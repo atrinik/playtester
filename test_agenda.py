@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from . import (agenda, autoplay as autoplay_module, constants as c, lock_trials,
+from . import (agenda, ailments, autoplay as autoplay_module, constants as c, lock_trials,
                navigation, planner, quest_keys, reading, requirements)
 from .autoplay import AutoplayTask
 from .catalog_quest_tasks import (NPC, POLICIES, RECOMMENDED_QUEST_ORDER,
@@ -238,8 +238,8 @@ class QuestKeyTests(AgendaFixture):
 
     def next(self, access=(), level=50):
         graph = lanes()
-        return quest_keys.next_key(graph, self.START, frozenset(access), ("/vault",),
-                                   level)
+        return quest_keys.next_key(graph, self.START, frozenset(access),
+                                   (("/vault", 2, 0),), level)
 
     def test_keys_behind_each_other_are_fetched_in_order(self):
         carrier, lock = self.next()
@@ -255,7 +255,39 @@ class QuestKeyTests(AgendaFixture):
         graph.nodes["/den"].locks[(1, 0)] = requirements.requires(
             requirements.Item("never"))
         self.assertIsNone(quest_keys.next_key(
-            graph, self.START, frozenset(), ("/vault",), 50))
+            graph, self.START, frozenset(), (("/vault", 2, 0),), 50))
+
+    def test_a_room_shut_off_on_a_reachable_map_is_no_way_there(self):
+        """Live, she chose a quest whose prisoner sat behind a locked door on
+        a map she could reach."""
+        graph, never = lanes(), requirements.requires(requirements.Item("outer"))
+        graph.nodes["/den"] = navigation.MapNode("/den", width=9, height=1)
+        graph.nodes["/den"].terrain = {(x, 0): 1 for x in range(9)}
+        graph.nodes["/den"].locks[(4, 0)] = never
+        near, far = ("/den", 1, 0), ("/den", 8, 0)
+        self.assertEqual(quest_keys.shut_places(
+            graph, self.START, frozenset(), (near, far, ("/vault", 2, 0))), {far})
+        # With its key it is open, so that is the key to fetch.
+        self.assertEqual(quest_keys.shut_places(
+            graph, self.START, frozenset({"outer"}), (near, far)), frozenset())
+        self.assertEqual(quest_keys.next_key(
+            graph, self.START, frozenset(), (far,), 50)[1], "outer")
+
+    def test_a_quest_in_a_shut_off_room_waits(self):
+        self.open(MUSHROOM)
+        place = agenda.quest_places(self.client, MUSHROOM)[0]
+
+        def ask(fn, *args):
+            if fn is quest_keys.shut_places:
+                self.assertIn(place, args[-1])
+                return True, frozenset({place})
+            return True, (None if fn is quest_keys.next_key else
+                          frozenset(self.graph.nodes))
+
+        self.agenda.answers.ask = ask
+        choice = self.agenda.choose(self.client)
+        self.assertNotEqual(getattr(choice, "quest", ""), MUSHROOM)
+        self.assertTrue(self.agenda.postponed[MUSHROOM].startswith(agenda.NO_WAY))
 
     def test_a_door_that_asks_for_a_name_knows_its_carrier(self):
         """The world graph lists a carrier under its key's name too, and
@@ -293,8 +325,8 @@ class QuestKeyTests(AgendaFixture):
                          (agenda.KEY, carrier, "outer"))
         self.assertIn(MUSHROOM, choice.why)
         self.assertEqual(self.asked[-1][2:], (
-            tuple(path for path in agenda.quest_maps(self.client, MUSHROOM)
-                  if path in self.closed), 50))
+            tuple(place for place in agenda.quest_places(self.client, MUSHROOM)
+                  if place[0] in self.closed), 50))
         # A failed hunt waits as any trip does, and holds up nothing else.
         self.agenda.finish(self.client, choice, agenda.FAILED, "no key after 30 minutes")
         self.assertIsNone(self.agenda.choose(self.client))
@@ -650,6 +682,85 @@ class OutingTests(AgendaFixture):
                 self.tick()
         self.assertEqual(self.client.state.outing_tries[f"quest:{MUSHROOM}"]["deaths"], 1)
 
+    def test_a_stop_leaves_no_wait_and_her_errands_say_so(self):
+        """Live, 2026-12-22: after a Stop and Start she went shopping first,
+        and nothing said why the quest she was doing had to wait."""
+        self.open(MUSHROOM)
+        self.assertTrue(self.start())
+        self.task.fail("stopped by operator")
+        self.assertEqual(self.client.state.outing_tries, {})
+        self.task = again = AutoplayTask(self.graph, target_level=115)
+        again.phase, again.child = "adaptive-farming", FarmCircuitTask(
+            WorldGraph(), [("/valley/farm", "rat")])
+        self.assertFalse(self.start())
+        self.assertIn("her errands come first", again.detail())
+        again._circuit_since -= again.CIRCUIT_FIRST_SECONDS + 1
+        self.assertTrue(self.start())
+        self.assertEqual(again._outing.quest, MUSHROOM)
+
+    def test_a_carried_cure_is_used_on_the_way(self):
+        """The farm circuit cures her otherwise, and does not run now."""
+        self.open(MUSHROOM)
+        self.assertTrue(self.start())
+        state = self.client.state
+        state.place_item(Item(60, item_type=c.TYPE_POTION, quality=80,
+                              name="potion of cure sickness (lvl 15)"), state.player_tag)
+        state.statuses_known = True
+        state.statuses = {"poison:1": ailments.Status("poison:1", "poison", 90, time.time())}
+        walked, applied = [], []
+
+        async def walk(task, client):
+            walked.append(1)
+
+        async def apply(tag):
+            applied.append(tag)
+            state.statuses = {}
+
+        self.client.apply = apply
+        self.client.clear_actions = self.client.set_combat = mock.AsyncMock()
+        with mock.patch.object(QuestStepTask, "tick", walk):
+            # Not in a fight.
+            state.add_message(c.CHAT_TYPE_GAME, "ffffff",
+                              "giant rat hit you for 5 (-1) impact damage.")
+            self.tick()
+            self.assertEqual((walked, applied), ([1], []))
+            stamp, *rest = state.messages[-1]
+            state.messages[-1] = (stamp - 60.0, *rest)
+            self.tick()
+            self.tick()
+            self.assertEqual((walked, applied), ([1], [60]))
+            self.tick()
+        self.assertEqual((walked, applied), ([1, 1], [60]))
+        self.assertEqual(self.actions("trip-cure"),
+                         ["poison via=potion of cure sickness (lvl 15)"])
+
+    def test_a_fight_breaks_a_cure_off(self):
+        """The trip's own task fights, flees and recalls: it goes on at once."""
+        self.open(MUSHROOM)
+        self.assertTrue(self.start())
+        state, walked = self.client.state, []
+        state.place_item(Item(60, item_type=c.TYPE_POTION, quality=80,
+                              name="potion of cure sickness (lvl 15)"), state.player_tag)
+        state.statuses_known = True
+        state.statuses = {"poison:1": ailments.Status("poison:1", "poison", 90, time.time())}
+
+        async def walk(task, client):
+            walked.append(1)
+
+        # A potion that never answers.
+        self.client.apply = self.client.clear_actions = mock.AsyncMock()
+        self.client.set_combat = mock.AsyncMock()
+        with mock.patch.object(QuestStepTask, "tick", walk):
+            self.tick()
+            self.tick()
+            self.assertEqual(walked, [])
+            state.add_message(c.CHAT_TYPE_GAME, "ffffff",
+                              "giant rat hit you for 5 (-1) impact damage.")
+            self.tick()
+            self.tick()
+        self.assertEqual(walked, [1, 1])
+        self.assertIsNone(self.task._trip_cures.task)
+
     def test_exploring_that_never_got_there_fails(self):
         self.graph.nodes["/valley/mill"] = node("/valley/mill", "/valley/barn")
         self.graph.nodes["/valley/barn"] = node("/valley/barn")
@@ -875,11 +986,12 @@ class QuestStepTests(AgendaFixture):
         asyncio.run(task.tick(self.client))
         self.assertEqual(task.status, TaskStatus.COMPLETE)
 
-    def test_the_walk_to_a_merchant_stops_beside_him(self):
+    def test_the_walk_to_shop_stock_ends_on_its_square(self):
         task = QuestStepTask(WorldGraph(), POLICIES[TELESCOPE])
         action = POLICIES[TELESCOPE].parts["A Clear Crystal"].action
         walk = task._new_action_task(action, "A Clear Crystal", client=self.client)
-        self.assertEqual(walk.navigation.tolerance, 2)
+        self.assertEqual(walk.navigation.tolerance, 0)
+        self.assertEqual(walk.navigation.destination_xy, (action.place.x, action.place.y))
 
     def test_the_empty_bottle_is_not_the_filled_one(self):
         part = POLICIES[TELESCOPE].parts["The Thirsty Tree"]

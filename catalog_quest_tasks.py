@@ -12,11 +12,12 @@ from . import constants as c
 from . import planner
 from .client import AtrinikClient
 from .navigation import (PLANNING, BackgroundPlans, FarmCircuitTask, NavigateTask,
-                         NavigateThenTask, WorldGraph, farm_spawn_plan)
+                         NavigateThenTask, ShopUpgradeSweepTask, WorldGraph,
+                         farm_spawn_plan)
 from .quest_tasks import DialogTask, EscapingDesertedIslandTask
 from .quests import (QuestDefinition, QuestObjective, dialogue_choices,
                      flatten_parts, load_catalog)
-from .tasks import (BotTask, FarmTask, LootPolicy, ManaCrystal, SafetyPolicy,
+from .tasks import (BotTask, BuyGroundItemsTask, FarmTask, LootPolicy, ManaCrystal, SafetyPolicy,
                     TaskStatus, map_object_semantic)
 
 
@@ -146,7 +147,7 @@ POLICIES: dict[str, QuestPolicy] = {
             "The Shard": _part(_dialog("Jonaslen", object_arch="blue_crystal_fragment"), "Albar", "get_shard"),
             "Information Gathering": _part(_dialog("Jonaslen"), "Jonaslen", "ask_flash"),
             "The Flash": _part(_dialog("Albar"), "Albar", "report_flash"),
-            "A Clear Crystal": _part(Action("buy", _p("/shattered_islands/world_6_51", 15, 16), "Morg'eean", "clear crystal"), "Albar", "get_clear_crystal"),
+            "A Clear Crystal": _part(Action("buy", _p("/shattered_islands/world_6_51_-1", 20, 15), item="clear crystal"), "Albar", "get_clear_crystal"),
             "Ancient Wood": _part(_dialog("Silmedsen", object_arch="silmedsen_potion_bottle"), "Albar", "get_wood"),
             "The Thirsty Tree": _part(Action("apply", _p("/shattered_islands/world_13_5", 7, 10), item="potion bottle"), "Silmedsen", "get_morliana_water",
                                       face="potion_cyan.101"),
@@ -873,30 +874,44 @@ class AcquireContainerItemsTask(BotTask):
 
 
 class BuyItemTask(BotTask):
-    def __init__(self, graph: WorldGraph, place: Place, npc: str, item: str):
+    """Buy a quest item from the shop square its stock lies on.
+
+    ``place`` is the stock's own square: Classic shops sell what lies on
+    their floor, and no merchant answers a spoken "buy". The price is read
+    first, so a purchase she cannot pay for fails with that as its reason
+    and she never carries unpaid goods to the mat. Crossing the mat pays;
+    a restart between the two resumes with the crossing.
+    """
+
+    def __init__(self, graph: WorldGraph, place: Place, item: str):
         super().__init__(f"buy:{item}")
-        self.navigation = NavigateTask(graph, place.map_path, (place.x, place.y), tolerance=2)
-        self.npc, self.item = npc, item
-        self.sent = False
-        self.sent_at = 0.0
+        self.graph, self.item = graph, item
+        self.pattern = re.compile(re.escape(item), re.I)
+        self.navigation = NavigateTask(graph, place.map_path, (place.x, place.y))
+        self.purchase = BuyGroundItemsTask(self.pattern.pattern, 1, cash_reserve=0)
+        self.checkout: ShopUpgradeSweepTask | None = None
 
     async def tick(self, client: AtrinikClient) -> None:
         if self.status == TaskStatus.READY:
             await self.start(client)
-        if any(self.item.casefold() in i.name.casefold() for i in client.state.inventory):
+        carried = [item for item in client.state.inventory
+                   if self.pattern.search(item.name)]
+        if any(not item.flags & c.ITEM_UNPAID for item in carried):
             self.complete()
             return
-        if self.navigation.status != TaskStatus.COMPLETE:
-            await self.navigation.tick(client)
-            return
-        if not self.sent:
-            await client.talk(f"buy 1 {self.item}", self.npc)
-            self.sent = True
-            self.sent_at = time.monotonic()
-            return
-        if time.monotonic() - self.sent_at < 2.0:
-            return
-        self.fail(f"could not buy {self.item}; check money and merchant stock")
+        if carried and self.checkout is None:
+            # No waypoints: the sweep only pays for what she carries.
+            self.checkout = ShopUpgradeSweepTask(
+                self.graph, (), allow_hostile_transit=True)
+        child = (self.checkout or
+                 (self.purchase if self.navigation.status == TaskStatus.COMPLETE
+                  else self.navigation))
+        await child.tick(client)
+        if child.status == TaskStatus.FAILED:
+            self.fail(f"could not buy {self.item}: {child.error}")
+        elif (child is self.checkout and child.status == TaskStatus.COMPLETE and
+              not any(self.pattern.search(item.name) for item in client.state.inventory)):
+            self.fail(f"could not buy {self.item}: it was gone before she paid")
 
 
 # A quest kill step with no progress this long fails (QuestKillTask.idle);
@@ -1120,6 +1135,7 @@ class CatalogQuestTask(BotTask):
                              objective.archetype.replace("_", " "), re.I)
         return sum(i.quantity for i in client.state.inventory
                    if pattern.search(i.name) and
+                   not i.flags & c.ITEM_UNPAID and
                    (not face or client.faces.get(i.face) == face)) >= objective.quantity
 
     async def _crystal_ready(self, client: AtrinikClient, capacity: int) -> bool | None:
@@ -1244,7 +1260,7 @@ class CatalogQuestTask(BotTask):
         if action.kind == "container_sweep":
             return AcquireContainerItemsTask(self.graph, action)
         if action.kind == "buy":
-            return BuyItemTask(self.graph, action.place, action.npc, action.item)
+            return BuyItemTask(self.graph, action.place, action.item)
         if action.kind == "dependency":
             return DependencyQuestTask(
                 self.graph, action.item, action.target, self.catalog)
@@ -1412,9 +1428,7 @@ class QuestStepTask(CatalogQuestTask):
         if (client is not None and action.kind in self.BARE_WALKS and
                 action.place is not None and
                 client.state.map.path != action.place.map_path):
-            # A merchant stands on his own square.
-            return defended_walk(self.graph, action.place, client,
-                                 tolerance=2 if action.kind == "buy" else 0)
+            return defended_walk(self.graph, action.place, client)
         return super()._new_action_task(action, part_name, client=client)
 
     async def tick(self, client: AtrinikClient) -> None:

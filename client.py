@@ -805,6 +805,11 @@ class AtrinikClient:
             except (TypeError, ValueError):
                 self.state.paid_restoration_retry_until = 0.0
             try:
+                self.state.paid_cure_retry_until = max(
+                    0.0, float(record.get("paid_cure_retry_until", 0.0) or 0.0))
+            except (TypeError, ValueError):
+                self.state.paid_cure_retry_until = 0.0
+            try:
                 self.state.cure_funding_farm_since = max(0.0, float(
                     record.get("cure_funding_farm_since", 0.0) or 0.0))
                 self.state.cure_funding_farm_deaths = max(0, int(
@@ -861,6 +866,13 @@ class AtrinikClient:
                 if isinstance(key, str) and key and
                 isinstance(at, (int, float)) and not isinstance(at, bool) and
                 math.isfinite(at) and at > 0), key=lambda entry: entry[1]))
+            wands = record.get("empty_wands", {})
+            self.state.empty_wands = {
+                str(name): (int(row[0]), float(row[1]))
+                for name, row in (wands.items() if isinstance(wands, dict) else ())
+                if isinstance(row, (list, tuple)) and len(row) == 2 and
+                all(isinstance(value, (int, float)) and math.isfinite(value)
+                    for value in row)}
             self.state.unpaid_stock = {}
             quarantine = record.get("farm_zone_quarantine", {})
             if isinstance(quarantine, dict):
@@ -1003,6 +1015,7 @@ class AtrinikClient:
             self.state.heal_restock_retry_until = 0.0
             self.state.apartment_storage = []
             self.state.paid_restoration_retry_until = 0.0
+            self.state.paid_cure_retry_until = 0.0
             self.state.cure_funding_farm_since = 0.0
             self.state.cure_funding_farm_deaths = 0
             self.state.cure_funding_farm_counted_at = 0.0
@@ -1013,6 +1026,7 @@ class AtrinikClient:
             self.state.route_map_visits, self.state.route_edge_uses = {}, {}
             self.state.vendor_quotes = {}
             self.state.upgrade_purchases = {}
+            self.state.empty_wands = {}
             self.state.unpaid_stock = {}
             self.state.farm_zone_quarantine = {}
             self.state.farm_xp_yield = {}
@@ -1361,6 +1375,16 @@ class AtrinikClient:
                 self.state.paid_restoration_retry_until)
         self._persist_character_memory()
 
+    def defer_paid_cure(self, until: float) -> None:
+        """As ``defer_paid_restoration``, for a priest's cure of a disease."""
+        self.state.paid_cure_retry_until = max(0.0, float(until))
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})[
+            "paid_cure_retry_until"] = self.state.paid_cure_retry_until
+        self._persist_character_memory()
+
     def set_cure_funding_farm(self, *, since: float, deaths: int = 0,
                               counted_at: float = 0.0, funded_at: float = 0.0,
                               retry_until: float = 0.0) -> None:
@@ -1477,6 +1501,15 @@ class AtrinikClient:
             return
         self._runtime_memory.setdefault(character, {})[
             "upgrade_purchases"] = dict(purchases)
+        self._persist_character_memory()
+
+    def save_empty_wands(self) -> None:
+        """Persist which of her wands are empty (tasks.note_empty_wands)."""
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})[
+            "empty_wands"] = dict(self.state.empty_wands)
         self._persist_character_memory()
 
     def set_farm_adaptation(self, key: str, record: dict) -> None:

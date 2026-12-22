@@ -124,6 +124,8 @@ class Agenda:
         self.answers = planner.Answers(graph)
         self.why = ""
         self.postponed: dict[str, str] = {}
+        # Quest places in a part of their map she cannot get to.
+        self.shut: frozenset[tuple] = frozenset()
         self._readable: frozenset[str] | None = None
         self._content: Any = None
 
@@ -228,6 +230,13 @@ class Agenda:
         if not answered or round_trip is None:
             self.why = "working out where she can come back from"
             return None
+        # Reaching a place's map is not reaching its room.
+        answered, shut = self.answers.ask(
+            quest_keys.shut_places, home, access, ALL_PLACES)
+        if not answered:
+            self.why = "working out which quest places are shut off"
+            return None
+        self.shut = shut or frozenset()
         one_way = frozenset(reach) - round_trip
         quest = self._quest(client, reach, one_way, now)
         if quest is not None:
@@ -282,8 +291,8 @@ class Agenda:
                 return (f"the item {other} gives is not in her bags"
                         if done is not None and done.status == "completed" else
                         f"needs {other} first")
-        for path in quest_maps(client, name):
-            if path not in reach:
+        for path, x, y in quest_places(client, name):
+            if path not in reach or (path, x, y) in self.shut:
                 return f"{NO_WAY} {path} with the keys she has"
             refused = self._map_refusal(client, path)
             if refused:
@@ -299,7 +308,8 @@ class Agenda:
         quarantine = getattr(client.state, "farm_zone_quarantine", {}) or {}
         level = quest_transit_level(client)
         for name, why in list(self.postponed.items()):
-            goals = tuple(path for path in quest_maps(client, name) if path not in reach)
+            goals = tuple(place for place in quest_places(client, name)
+                          if place[0] not in reach or place in self.shut)
             if not goals or not why.startswith(NO_WAY):
                 continue
             answered, found = self.answers.ask(
@@ -410,8 +420,8 @@ class Agenda:
         return self._readable
 
 
-def quest_maps(client: Any, name: str) -> list[str]:
-    """The maps the quest's next step goes to."""
+def quest_places(client: Any, name: str) -> list[tuple[str, int, int]]:
+    """The places, as (map, x, y), the quest's next step goes to."""
     policy = POLICIES[name]
     part = policy.parts.get(active_part(client, policy))
     if part is None:
@@ -420,4 +430,20 @@ def quest_maps(client: Any, name: str) -> list[str]:
         places = [part.turnin_place]
     else:
         places = [part.action.place, part.turnin_place]
-    return list(dict.fromkeys(place.map_path for place in places if place is not None))
+    return list(dict.fromkeys(
+        (place.map_path, place.x, place.y) for place in places if place is not None))
+
+
+def quest_maps(client: Any, name: str) -> list[str]:
+    """The maps the quest's next step goes to."""
+    return list(dict.fromkeys(path for path, _, _ in quest_places(client, name)))
+
+
+# Every quest's places, asked about at once (Agenda.choose).
+ALL_PLACES = tuple(sorted({
+    (place.map_path, place.x, place.y)
+    for policy in POLICIES.values()
+    for place in (policy.start.place, *(
+        place for part in policy.parts.values()
+        for place in (part.action.place, part.turnin_place)))
+    if place is not None}))

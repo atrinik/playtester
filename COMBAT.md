@@ -4101,7 +4101,7 @@ change, and time next door does not count for them. She goes back once the
 neighbour is swept, quiet for 45 s, after 240 s there or 600 s in all, or
 when anything takes her off the two maps (`farm-visit-end reason=...`),
 never mid-fight, mid-loot or mid-rest: a fight she takes over the
-neighbour's other seam is finished first. A neighbour she cannot reach or
+neighbour's other seam, or hits she takes further off, are finished first. A neighbour she cannot reach or
 patrol is left alone for 30 minutes. A death or emergency recall there, or
 over that seam up to 30 s after the visit, ends it, quarantines the neighbour
 and teaches her farm, as one across a seam does; a recall in flight goes on.
@@ -4140,7 +4140,7 @@ disease never ends by itself; only a cure removes it (server `disease.c`).
   paralysis have no cure and wear off.
 - **A source that does nothing gives way** (`InventoryCapabilityTask`; the
   same for identify and depletion). A wand that says poof is left out until
-  it is recharged, or for `RECHECK_SECONDS` (24 h). Any other source
+  it is recharged, or for `EMPTY_WAND_RECHECK_SECONDS` (24 h). Any other source
   without effect comes after the rest for `MISS_SECONDS` (2 h; a rod out
   of charge only for `RECALL_DEVICE_RETRY_SECONDS`). After a spell or
   device the next source follows at once, after a scroll or potion only
@@ -4149,8 +4149,9 @@ disease never ends by itself; only a cure removes it (server `disease.c`).
   rules out every source of that level or lower until she carries another
   unknown item (or for 24 h). A cast waits for her action timer: the
   server drops an earlier device FIRE without a word. All of this is kept
-  by item name, because each reconnect changes the tags, and in memory
-  only: after a restart an empty wand costs one more try. Two wands of the
+  by item name, because each reconnect changes the tags; only the empty
+  wands are kept across a restart, while she gets no other of that name,
+  and one that is no recall wand is sold on her next junk sale. Two wands of the
   same name, only one of them empty, cannot be told apart after a
   reconnect: that costs a try as well. Likewise a wand or unknown item
   that took the place of one with the same name (and weight) may wait out
@@ -4161,16 +4162,22 @@ disease never ends by itself; only a cure removes it (server `disease.c`).
   1,000 copper), ranked off the loop while she farms on; if none, or that
   trip failed, the shop's potion of cure illness. After a temple cure no new
   trip for `DISEASE_TRIP_SECONDS` (2 h): what infected her may do so again.
-  A priest she paid for nothing is not paid again for 6 h.
+  A priest she paid for nothing is not paid again for 6 h, a restart
+  included.
   Poison is over before any trip would end.
 - **Recorded** as `ailment` (what, its cost, `decision=cure via=...`,
   `trip` or `carry-on reason=...`) whenever one of these changes, the same
   note at most once in `AILMENT_NOTE_SECONDS` (10 min), and `ailment-trip`
   (the priest or the shop). `/api/state` lists them under `conditions.ailments`.
 
-Accepted limits: the cures run in the farm circuit, so a quest walk does not
-stop for one, and she drinks none mid-fight. The 6 h after a cure she paid
-for nothing do not outlast a restart of the bot.
+On a trip of her own (a quest step, a key, exploring) the farm circuit does
+not run, so autoplay uses the cures she carries itself (`TripCures`,
+`trip-cure`): a disease, poison or confusion, by the server's list only, once
+no enemy hit her for 5 s, none is within 8 squares and no corpse lies open.
+The trip then goes on, and at once when an enemy hits her.
+A cure that needs a priest or a shop waits until she farms again.
+
+Accepted limit: she drinks none mid-fight.
 
 ## Patrols in her way (owner request, 2026-12-21)
 

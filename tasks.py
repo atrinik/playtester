@@ -1291,14 +1291,47 @@ def wand_charges(client: AtrinikClient) -> dict[int, int]:
     return charges
 
 
-def empty_wand_names(client: AtrinikClient) -> dict[str, tuple[int, float]]:
-    """How many wands of a name were empty when one last said poof, and when
-    (InventoryCapabilityTask): kept by casefolded name, as a reconnect
-    changes tags."""
-    names = getattr(client, "empty_wand_names", None)
-    if names is None:
-        names = client.empty_wand_names = {}
-    return names
+# An empty wand is tried once more after this long, in case one of the same
+# name took its place.
+EMPTY_WAND_RECHECK_SECONDS = 24 * 3600.0
+
+
+def note_empty_wands(client: AtrinikClient, name: str, count: int) -> None:
+    """Keep in her memory that ``count`` wands of this name are empty (0
+    forgets it): by casefolded name, as a reconnect changes tags, and
+    across restarts, where each empty one used to cost one more try."""
+    names = dict(getattr(client.state, "empty_wands", {}))
+    if count > 0:
+        names[name.casefold()] = count, time.time()
+    elif names.pop(name.casefold(), None) is None:
+        return
+    client.state.empty_wands = names
+    save = getattr(client, "save_empty_wands", None)
+    if save is not None:
+        save()
+
+
+def empty_wands(client: AtrinikClient) -> set[int]:
+    """The tags of her wands known to be empty: those that said poof on
+    this connection, and all of one name while she carries no more of it
+    than were empty before (``note_empty_wands``). Once she carries more, the
+    name says nothing: selling the empty one would leave the full one."""
+    wands = [item for item in client.state.inventory
+             if item.item_type == c.TYPE_WAND]
+    carried = Counter(item.name.casefold() for item in wands)
+    names = getattr(client.state, "empty_wands", {})
+    if client.state.inventory:
+        # Sold or given away, or a new one came: it starts unknown.
+        for name in [name for name, (count, _) in names.items()
+                     if not 0 < carried[name] <= count]:
+            note_empty_wands(client, name, 0)
+        names = getattr(client.state, "empty_wands", {})
+    now = time.time()
+    known = {name for name, (count, at) in names.items()
+             if 0 < carried[name] <= count and
+             now - at < EMPTY_WAND_RECHECK_SECONDS}
+    return {item.tag for item in wands if wand_known_empty(client, item) or
+            item.name.casefold() in known and not wand_charges(client).get(item.tag)}
 
 
 def wand_poof_names(client: AtrinikClient, tag: int, match: re.Match) -> bool:
@@ -4105,11 +4138,11 @@ class InventoryCapabilityTask(BotTask):
 
     One attempt uses one source. A source that had no effect gives way to
     the others for MISS_SECONDS, and a wand that said poof is left out
-    until it is recharged, or for RECHECK_SECONDS (``candidates``);
-    ``try_next`` says whether the next one may be used at once. What was
-    learned is kept on the client by item name, since every reconnect (a
-    progress checkpoint, every few minutes) gives her items new tags, and
-    in memory only: after a restart an empty wand costs one more try.
+    until it is recharged, or for EMPTY_WAND_RECHECK_SECONDS
+    (``empty_wands``); ``try_next`` says whether the next one may be used
+    at once. What was learned is kept by item name, since every reconnect
+    (a progress checkpoint, every few minutes) gives her items new tags:
+    the empty wands in her memory, the rest until a restart.
     """
 
     PURPOSE_IDENTIFY = "identify"
@@ -4120,8 +4153,8 @@ class InventoryCapabilityTask(BotTask):
     TIMEOUT_SECONDS = 8.0
     # A source without effect comes after every other one for this long.
     MISS_SECONDS = 2 * 3600.0
-    # An empty wand, or an item too strong for a source, is tried once more
-    # after this long, in case one of the same name took its place.
+    # An item too strong for a source is tried once more after this long, in
+    # case one of the same name took its place.
     RECHECK_SECONDS = 24 * 3600.0
     # A source is fired once her action timer ran out, at the latest after
     # this long: the server drops an earlier FIRE of a device without a word.
@@ -4182,22 +4215,6 @@ class InventoryCapabilityTask(BotTask):
     def _look(item: Item) -> tuple:
         """What an unknown item keeps through a reconnect."""
         return item.name, item.item_type, item.weight
-
-    @classmethod
-    def _empty_wands(cls, client: AtrinikClient) -> set[int]:
-        """The tags of her wands known to be empty: those that said poof on
-        this connection, and all of one name while she carries no more of
-        it than were empty before (``empty_wand_names``)."""
-        wands = [item for item in client.state.inventory
-                 if item.item_type == c.TYPE_WAND]
-        carried = Counter(item.name.casefold() for item in wands)
-        now = time.monotonic()
-        names = {name for name, (count, at) in
-                 empty_wand_names(client).items()
-                 if carried[name] <= count and now - at < cls.RECHECK_SECONDS}
-        return {item.tag for item in wands
-                if item.name.casefold() in names or
-                wand_known_empty(client, item)}
 
     @staticmethod
     def _level(item: Item) -> int:
@@ -4277,7 +4294,7 @@ class InventoryCapabilityTask(BotTask):
             item.name.casefold() in spell_names and
             int(item.extra.get("cost", 0) or 0) <= sp
         ]
-        empty = cls._empty_wands(client)
+        empty = empty_wands(client)
         devices = [
             item for item in client.state.inventory
             if item.item_type in (c.TYPE_ROD, c.TYPE_WAND) and
@@ -4345,9 +4362,9 @@ class InventoryCapabilityTask(BotTask):
                 source.flags & c.ITEM_APPLIED and
                 observe_wand_feedback(client, self._source_tag, self._sent_wall)):
             name = source.name.casefold()
-            empty_wand_names(client)[name] = sum(
+            note_empty_wands(client, name, sum(
                 item.name.casefold() == name and wand_known_empty(client, item)
-                for item in client.state.inventory), time.monotonic()
+                for item in client.state.inventory))
             self._gives_way = True
             return f"{self.purpose} wand is empty"
         texts = [str(entry[3]).strip() for entry in
@@ -4486,6 +4503,19 @@ class InventoryCapabilityTask(BotTask):
             recorder(
                 "inventory-capability",
                 f"{self.purpose} via {source.name} type={source.item_type}")
+
+    async def abandon(self, client: AtrinikClient) -> None:
+        """Stop here, with her own ranged item back in hand if this swapped
+        it for a device: also when the server has yet to answer the swap, as
+        it takes them in order. A restore already sent is not sent again:
+        applying an item twice puts it away."""
+        if not self._device_apply_at or self._result is not None:
+            return
+        source = client.state.items.get(self._source_tag)
+        if client.state.items.get(self._previous_ranged_tag) is not None:
+            await client.apply(self._previous_ranged_tag)
+        elif source is not None and source.flags & c.ITEM_APPLIED:
+            await client.apply(source.tag)
 
     async def start_device_if_ready(self, client: AtrinikClient) -> bool:
         """Fire a device after its applied-state update (testable helper)."""
@@ -5726,7 +5756,7 @@ class FarmTask(BotTask):
                                       r"then explodes!?$")
                 if glowed:
                     wand_charges(client).pop(wand_tag, None)
-                    empty_wand_names(client).pop(wand_name.casefold(), None)
+                    note_empty_wands(client, wand_name, 0)
                     self._wand_examined.discard(wand_tag)
                 elif not exploded:
                     if now - sent_at <= self.RECHARGE_ANSWER_SECONDS:
@@ -14261,8 +14291,21 @@ class BuyShopUpgradeTask(BotTask):
         # A free slot displaces nothing, so no caster displacement margin.
         margin = (scorer.displacement_margin(baseline[1], effective)
                   if baseline is not None and not free else 0)
-        return (improvement if improvement >= self.min_improvement + margin
-                else -1)
+        if improvement < self.min_improvement + margin:
+            return -1
+        # The name score is no common scale: the stock was just examined, so
+        # its armour class and protections count in full, while what she
+        # wears counts by its name until its own examine is answered, which
+        # every reconnect undoes. Live, plain starter armour so beat her
+        # best mail. Where stats are known for both, they must agree.
+        if not effective and baseline is not None:
+            gain = scorer.known_value(candidate)
+            for rival in current if len(slots) == 1 or free else [baseline[1]]:
+                owned = scorer.known_value(rival)
+                if (gain is not None and owned is not None and
+                        gain - owned < self.min_improvement):
+                    return -1
+        return improvement
 
     def _select(self, client: AtrinikClient) -> Item | None:
         candidates = [item for item in client.state.ground

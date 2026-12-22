@@ -34,10 +34,39 @@ def fetchable(graph: Any, access: Iterable[str], level: int) -> dict[str, tuple]
     return found
 
 
+# She talks, takes and opens from this close (NavigateThenTask's approach).
+NEAR = 2
+
+
+def place_open(graph: Any, rooms: Iterable[tuple], access: frozenset[str],
+               place: tuple[str, int, int]) -> bool:
+    """Whether one of the reached ``rooms`` comes near ``place``: another
+    part of its map, behind a locked door, does not count."""
+    path, x, y = place
+    node = graph.nodes.get(path)
+    if node is None:
+        return False
+    return any(
+        (path, min(room)) in rooms
+        for px in range(x - NEAR, x + NEAR + 1) for py in range(y - NEAR, y + NEAR + 1)
+        if node.walkable(px, py, allow_locked=access) and
+        (room := graph._component(path, (px, py), allow_locked=access)))
+
+
+def shut_places(graph: Any, origin: tuple[str, tuple[int, int]], access: frozenset[str],
+                places: tuple[tuple[str, int, int], ...]) -> frozenset[tuple]:
+    """Those of ``places`` whose map she reaches from ``origin``, but not the
+    room they are in. One whole-world search, for the planner worker."""
+    rooms = set(graph._component_states(*origin, None, allow_locked=access)[0])
+    maps = {path for path, _ in rooms}
+    return frozenset(place for place in places if place[0] in maps and
+                     not place_open(graph, rooms, access, place))
+
+
 def next_key(graph: Any, origin: tuple[str, tuple[int, int]], access: frozenset[str],
-             goals: tuple[str, ...], level: int) -> tuple[Any, str] | None:
-    """(carrier, lock id) of the key to fetch now on the way to every map of
-    ``goals``, or None when no key a carrier up to ``level`` holds opens one.
+             goals: tuple[tuple[str, int, int], ...], level: int) -> tuple[Any, str] | None:
+    """(carrier, lock id) of the key to fetch now on the way to every place of
+    ``goals`` (map, x, y), or None when no key a carrier up to ``level`` holds opens one.
     A few whole-world searches: for the planner worker (planner.Answers)."""
     carriers = fetchable(graph, access, level)
     if not carriers:
@@ -47,8 +76,9 @@ def next_key(graph: Any, origin: tuple[str, tuple[int, int]], access: frozenset[
     def opens(keys: set[str]) -> bool:
         # An urgent route waits for one search, not for all of them.
         planner.serve_urgent()
-        return all(goal in graph.reachable_maps(
-            source, xy, allow_locked=access | keys, stop_maps={goal}) for goal in goals)
+        rooms = set(graph._component_states(
+            source, xy, None, allow_locked=access | keys)[0])
+        return all(place_open(graph, rooms, access | keys, goal) for goal in goals)
 
     needed = set(carriers)
     if not opens(needed):

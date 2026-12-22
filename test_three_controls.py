@@ -203,6 +203,73 @@ class GoHereTests(ThreeControlsFixture):
                 walk._settle_beside(self.client)
                 self.assertEqual(walk.navigation.tolerance, tolerance, at)
 
+    def test_a_square_someone_stands_on_ends_next_to_them(self):
+        """Live, 2026-12-22: sent to a smith's square, she stopped two short
+        of him and never arrived."""
+        from .model import MapObject
+
+        ring = [(x, y) for x in range(8, 11) for y in range(5, 8)]
+        # The last: others leave one square next to him free, behind them.
+        for people in ([(9, 6)], ring, [(x, y) for x in range(5, 14) for y in range(3, 10)],
+                       [point for point in ring if point != (10, 6)] +
+                       [(11, 5), (11, 6), (11, 7)]):
+            with self.subTest(people=people):
+                client, walk = self.client, self.go(x=9, y=6)
+                here = client.state.map
+                here.path, here.world_x, here.world_y = "/east", 3, 6
+                client.state.phase = "playing"
+                client.state.stats.update({"level": 9, "hp": 9, "maxhp": 9, "speed": 1})
+                smith = MapObject(0, 0, 0, 0, target_id=7, name="Smith", is_friend=True)
+                seen = lambda view, friendly=None: [] if friendly is False else [
+                    (here.width // 2 + x - here.world_x,
+                     here.height // 2 + y - here.world_y, smith) for x, y in people]
+                client.clear_actions = client.set_combat = mock.AsyncMock()
+                clock, click = [1000.0], walk.navigation._click_path
+
+                async def step(client, x, y):
+                    """The real walk decides; a path she has takes a step."""
+                    walk.navigation._movement_blockers(client)
+                    path = self.graph.local_path(
+                        "/east", (here.world_x, here.world_y), (x, y),
+                        excluded=walk.navigation._temporary_blocked)
+                    if not path:
+                        return await click(client, x, y)
+                    if len(path) > 1:
+                        here.world_x, here.world_y = path[1]
+                    return True
+
+                walk.navigation._click_path = step
+                with mock.patch("atrinik_bot.web_server.time.monotonic",
+                                lambda: clock[0]), \
+                        mock.patch.object(type(here), "targets", seen):
+                    for _ in range(60):
+                        clock[0] += 0.5
+                        asyncio.run(walk.tick(client))
+                        if walk.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
+                            break
+                if len(people) > 20:
+                    self.assertIn("nothing near it is free", walk.error)
+                else:
+                    self.assertEqual(walk.status, TaskStatus.COMPLETE, walk.error)
+                    self.assertEqual(max(abs(here.world_x - 9), abs(here.world_y - 6)),
+                                     1 if len(people) == 1 else 2)
+
+    def test_someone_on_the_square_seen_from_outside_its_room(self):
+        """The way into the room leads through another map: she goes on."""
+        walk = self.go(x=9, y=6)
+        here, navigation = self.client.state.map, walk.navigation
+        here.path, here.world_x, here.world_y = "/east", 6, 6
+        navigation._temporary_blocked = {(9, 6)}
+        with mock.patch("atrinik_bot.web_server.time.monotonic") as clock:
+            navigation.route = [MapEdge("/east", "/west", 6, 9, 1, 1)]
+            for clock.return_value in (100, 110):
+                walk._go_near_taken(self.client)
+            self.assertEqual(navigation.tolerance, 0)
+            navigation.route = []
+            for clock.return_value in (111, 115):
+                walk._go_near_taken(self.client)
+            self.assertEqual(navigation.tolerance, 1)
+
     def test_where_it_leads(self):
         place = self.server._place
         self.assertEqual(place("/east", None), ("/east", None, "East Field"))

@@ -482,9 +482,22 @@ Dungeon maps are never pack hazards, however dense: Underground City
   recall, a death) starts the count afresh, and so does another goal; a trip
   that starts again opens them all. Something the graph does not know can
   also carry her back each time, so 8 of the same crossing within 2 minutes
-  (`LOOP_DRIVEN_CROSSINGS`) close it whatever took her back. Such a lap of
-  more than about 17 s is not caught: it looks the same as a fight that keeps
-  driving her back.
+  (`LOOP_DRIVEN_CROSSINGS`) close it whatever took her back, and so do 8
+  within the 10 minutes when no enemy hit her and she killed none in all that
+  time: otherwise it may be a fight that keeps driving her back. Farm walks have no time limit
+  of their own, so for them this is the only bound.
+- **Exits that do nothing (2026-12-22).** An exit under her that she applied
+  `EXIT_TRIES` (8) times over at least `EXIT_TRY_SECONDS` (10 s) without
+  leaving is closed for the trip like a looping crossing, and recorded as
+  `navigation-exit-dead`. Without this she applied one that was not there
+  about once a second until the trip ended.
+- **Exits she makes appear.** An exit inside a creator is not on the map until
+  something connected to the creator is set off. When a pedestal that a
+  player's own step sets off is connected to it, the edge keeps that square
+  as `MapEdge.trigger`: the walk steps on it first (`navigation-exit-open`)
+  and has `EXIT_OPEN_SECONDS` (15 s) to get through before it steps on it
+  again, at most `EXIT_OPENINGS` (3) times a trip. An exit in any other
+  creator is no edge at all.
 - `_failed_tile_crossings` (`navigation.py:1673`, filled at `2519`) holds
   seam crossings that stalled, so `_retry_stalled_tile_crossing`
   (`navigation.py:2450-2595`) tries another row or column.
@@ -669,7 +682,10 @@ starvations.
   view (the current one and its predecessor's are kept) and only that
   worker thread plans on it, so no lock is held while
   planning and the loop never waits for the worker. The native searches release the GIL;
-  the Python parts share it at the interpreter's switch interval, so the
+  the Python parts share it at the interpreter's switch interval
+  (`planner.SWITCH_INTERVAL`, 0.5 ms: each file, socket or SQLite call on the
+  loop waits about that long for it, and at Python's 5 ms a few hundred of
+  them were a stall, issue 220), so the
   loop is slowed, never held (a replay of the incident's ranking: worst
   loop lag 12 ms, against 15 s on the loop before).
 - **One component refresh per ranking.** A failed plan is retried once
