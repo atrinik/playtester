@@ -4323,7 +4323,10 @@ class InventoryCapabilityTask(BotTask):
                 not (device and said(DEVICE_REFUSED_MESSAGE)) and
                 time.monotonic() - self._sent_at <= self.TIMEOUT_SECONDS):
             return None
-        if nothing and (level := self._source_level):
+        remaining = self._remaining_unknown(client)
+        # With no unknown item to hold it against (only a cursed or unpaid
+        # one, say), it is a miss like any other.
+        if nothing and remaining and (level := self._source_level):
             # The items were too strong, not the source at fault: its level
             # rules it out for them alone, and it keeps its place.
             if not said(IDENTIFY_TOO_STRONG_MESSAGE):
@@ -4331,7 +4334,7 @@ class InventoryCapabilityTask(BotTask):
                 level = self.NO_LEVEL_HELPS
             limits, now = self._identify_limits(client), time.monotonic()
             looks = Counter(self._look(client.state.items[tag])
-                            for tag in self._remaining_unknown(client))
+                            for tag in remaining)
             for look, count in looks.items():
                 known, carried, at = limits.get(look, (0, 0, 0.0))
                 if carried < count or now - at >= self.RECHECK_SECONDS:

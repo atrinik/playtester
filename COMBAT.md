@@ -4065,7 +4065,9 @@ disease never ends by itself; only a cure removes it (server `disease.c`).
   by item name, because each reconnect changes the tags, and in memory
   only: after a restart an empty wand costs one more try. Two wands of the
   same name, only one of them empty, cannot be told apart after a
-  reconnect: that costs a try as well. Scrolls of recharge go to her
+  reconnect: that costs a try as well. Likewise a wand or unknown item
+  that took the place of one with the same name (and weight) may wait out
+  the 24 h. Scrolls of recharge go to her
   recall wand alone.
 - **Else a trip, for a disease that costs her** (`_disease_cure_trip`), with
   3,000 copper or more: the nearest priest she can reach (cure disease,

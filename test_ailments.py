@@ -558,6 +558,40 @@ class CapabilitySourceTests(unittest.TestCase):
         # On the very next tick, without a gap for another service.
         self.assertTrue(self.ready("depletion"))
 
+    def test_an_identify_with_nothing_of_hers_to_try_is_no_loop(self):
+        # Needed for the cursed item alone, which no limit is kept for.
+        self.unknown()
+        self.state.items[20].flags |= c.ITEM_CURSED
+        self.carry(30, "wand of identify (lvl 25)", c.TYPE_WAND)
+        self.answers[30] = [
+            "The sword is too powerful for this identify!",
+            "You can't reach anything unidentified in your inventory."]
+        self.assertEqual(self.attempt()[0], "FAILED")
+        self.assertFalse(self.ready())
+        self.assertEqual(self.fired, [30])
+
+    def test_a_timer_that_never_ends_is_not_waited_for_forever(self):
+        self.unknown()
+        self.carry(30, "wand of identify (lvl 25)", c.TYPE_WAND)
+        self.state.stats["action_time"] = 500.0
+        self.answers[30] = self.identified()
+        status, seconds = self.attempt()
+        self.assertEqual(status, "COMPLETE")
+        self.assertLess(seconds, 12.0)
+
+    def test_a_poof_after_another_device_was_readied_is_not_the_wands(self):
+        self.carry(20, "depletion", c.TYPE_FORCE)
+        self.carry(30, "wand of remove depletion (lvl 25)", c.TYPE_WAND)
+
+        def swapped():
+            self.state.items[30].flags &= ~c.ITEM_APPLIED
+            self.state.items[21].flags |= c.ITEM_APPLIED
+            self.state.equipment[c.EQUIP_WEAPON_RANGED] = 21
+            return ["The wand says poof."]
+        self.answers[30] = swapped
+        self.assertEqual(self.attempt("depletion")[0], "FAILED")
+        self.assertEqual(self.sources("depletion"), [30])
+
     def test_a_blocked_square_blames_no_source(self):
         for text in ("Something blocks the magic of your wand.",
                      "Powerful countermagic cancels all spellcasting here!"):
