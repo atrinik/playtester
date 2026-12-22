@@ -824,6 +824,20 @@ def cone_damage_since(client: AtrinikClient, since: float,
     return hits
 
 
+def own_hits_since(client: AtrinikClient, since: float) -> tuple[bool, bool]:
+    """Whether she did damage, and whether she killed, since ``since``
+    (wall clock), by her own hit and kill lines, any attack's."""
+    hurt = killed = False
+    for entry in reversed(getattr(client.state, "messages", ())):
+        if float(entry[0]) < since:
+            break
+        text = str(entry[-1])
+        match = CONE_HIT_MESSAGE.match(text)
+        hurt = hurt or bool(match and int(match.group(2)))
+        killed = killed or text.startswith("You killed ")
+    return hurt or killed, killed
+
+
 def melee_intended(client: AtrinikClient, seconds: float = 2.0) -> bool:
     """Whether something turned combat on on purpose this recently (her
     last combat order was on: a sword breakout, a stand, navigation's

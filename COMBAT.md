@@ -3770,9 +3770,10 @@ even at one enemy.
   her: a shooter she cannot get at stops no walk. Never with an
   out-of-league creature that near or a dangerous one within 5 tiles, on a
   care crossing, in a critical escape or starving, while her heals lose
-  (`healing_outpaced`), or on a neutral farm's own map. A fight that takes
-  no health off any of them for 10 s ends (`PRESSED_STALL_SECONDS`), and she
-  stops for none for 30 s after it. When a fight ends so, or is no longer
+  (`healing_outpaced`), or on a neutral farm's own map. Once she has
+  stood in such fights for 10 s without doing damage
+  (`PRESSED_STALL_SECONDS`) or 60 s without a kill, gaps between them aside,
+  she walks on and stops for none for 30 s. When a fight ends so, or is no longer
   one she takes, she walks on, without resting under their hits.
   A creature far below her is fought only with the cone, or to finish one
   she has begun; otherwise it stays a passer-by (below).

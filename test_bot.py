@@ -62401,20 +62401,40 @@ class AttackOnTheWayTests(unittest.TestCase):
                 self.assertNotIn(True, client.combat)
 
     def test_a_fight_that_goes_nowhere_ends(self):
+        def say(client, text):
+            client.state.messages.append((time.time(), 2, "", text))
+
         client, walk = self.walk((9, 8), sp=20)
         stopped = self.march(client, walk, 60)
         self.assertTrue(stopped[6])
-        # Her swings took nothing off it for 10 s: she walks on, and does
-        # not turn back to it at once.
+        # Her swings did nothing to it for 10 s: she walks on, and does not
+        # turn back to it at once.
         self.assertNotIn(True, stopped[30:])
-        # Hurting it, she stays at it.
+        # One that keeps stepping off and back starts no new count.
         client, walk = self.walk((9, 8), sp=20)
         kobold = client.state.map.tile(9, 8).objects[3]
-        self.march(client, walk, 6)
-        for health in (80, 60, 40):
-            client.state.map.tile(9, 8).objects[3] = dataclasses.replace(
-                kobold, target_hp=health)
-            self.assertNotIn(False, self.march(client, walk, 14))
+        stopped = []
+        for turn in range(40):
+            here, there = ((9, 8), (10, 8))[::1 if turn % 2 == 0 else -1]
+            client.state.map.tile(*there).objects.pop(3, None)
+            client.state.map.tile(*here).objects[3] = kobold
+            stopped += self.march(client, walk, 2)
+        self.assertLess(sum(stopped), 45)
+        self.assertNotIn(True, stopped[60:])
+        # Hurting it she stays at it, but not for ever without a kill.
+        for kills in (True, False):
+            with self.subTest(kills=kills):
+                client, walk = self.walk((9, 8), sp=20)
+                stopped = []
+                offset = time.time() - self.now
+                for turn in range(20):
+                    stopped += self.march(client, walk, 8)
+                    with patch("time.time", lambda: self.now + offset):
+                        say(client, "You hit kobold for 9 (0) with slash.")
+                        if kills:
+                            say(client, "You killed kobold with slash.")
+                self.assertTrue(all(stopped[6:120]))
+                self.assertEqual(all(stopped[120:]), kills)
 
     def test_she_walks_on_when_the_fight_is_no_longer_worth_it(self):
         def futile(client, walk):

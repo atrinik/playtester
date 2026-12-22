@@ -82,7 +82,8 @@ from .tasks import (ApartmentUpgradeTask, BankBalanceTask, BankTask, BindSavebed
                     CorpseLootHost, corpse_looter, loot_contact_harmless,
                     corpse_tile_standable, movement_ack_timeout, SERVER_TICK_SECONDS,
                     healing_outpaced, outruns, recent_hostile_attackers,
-                    other_player, recent_damage_taken, recent_hostile_contact,
+                    other_player, own_hits_since, recent_damage_taken,
+                    recent_hostile_contact,
                     passer_contact, PasserPest,
                     retreat_mobility, unresolved_hostile_contact,
                     combat_allowed, heal_waiting, out_of_heals_and_recall,
@@ -6274,9 +6275,11 @@ class NavigateThenTask(BotTask):
     PRESSED_REACH = 4
     PRESSED_SECONDS = 2.0
     PRESSED_DAMAGE = 0.02
-    # Such a fight that takes no health off any of them for this long is
-    # over, and they press her again only after the pause.
+    # Once she has stood in such fights this long without doing damage, or
+    # that long without a kill, she walks on, and stops for none during the
+    # pause; after as long without one the count starts afresh.
     PRESSED_STALL_SECONDS = 10.0
+    PRESSED_KILL_SECONDS = 60.0
     PRESSED_PAUSE_SECONDS = 30.0
     RESUME_SP_SHARE = 0.5
     # A held-fire halo that alone leaves no route yields after this long.
@@ -6471,13 +6474,15 @@ class NavigateThenTask(BotTask):
         self._attack_helper_for = ""
         self._attack_helper: FarmTask | None = None
         # The attackers pressing her on her way (_pressing): since when
-        # each kept hitting her, those she stopped to fight, the lowest
-        # health seen of each, when that last fell, and until when she
-        # stops for none (PRESSED_PAUSE_SECONDS).
+        # each kept hitting her, those she stopped to fight, when she last
+        # stood in such a fight (monotonic, wall clock), how long she has
+        # without damage and without a kill, and until when she stops for
+        # none (PRESSED_PAUSE_SECONDS).
         self._pressed_since: dict[int, float] = {}
         self._pressing_ids: set[int] = set()
-        self._pressed_health: dict[int, int] = {}
-        self._pressed_progress = 0.0
+        self._pressed_at = (float("-inf"), 0.0)
+        self._pressed_idle = 0.0
+        self._pressed_unkilled = 0.0
         self._pressed_pause_until = 0.0
         # A walk home over known hazards (RecoveryTask._careful): it heals
         # and flees by its own early lines, never the graded one.
@@ -7245,8 +7250,7 @@ class NavigateThenTask(BotTask):
                 any(self._dangerous(client, entry[3]) for entry in threats
                     if entry[0] <= self.PRESSED_REACH + 1)):
             return []
-        if self._press_stalled(near, bool(started), now):
-            self._pressed_pause_until = now + self.PRESSED_PAUSE_SECONDS
+        if self._press_stalled(client, now):
             return []
         # Once she stops, whoever would join in is in the fight; passers-by
         # only when they hit her and her cone goes at them.
@@ -7266,6 +7270,11 @@ class NavigateThenTask(BotTask):
             if mode and (int(client.state.stats.get("hp", 0) or 0) / maxhp >
                          self._fight_line(client, attack, fighters)):
                 self._pressing_ids = fight_ids
+                # Her time in it, tick by tick: a gap between fights is none.
+                spent = min(1.0, now - self._pressed_at[0])
+                self._pressed_idle += spent
+                self._pressed_unkilled += spent
+                self._pressed_at = now, time.time()
                 if not started:
                     recorder = getattr(client, "record_action", None)
                     if recorder is not None:
@@ -7275,19 +7284,25 @@ class NavigateThenTask(BotTask):
                 return fighters
         return []
 
-    def _press_stalled(self, near: list, fighting: bool, now: float) -> bool:
-        """Whether the fight she stopped for has taken no health off any of
-        ``near`` for PRESSED_STALL_SECONDS."""
-        if not fighting:
-            self._pressed_health = {}
-            self._pressed_progress = now
-        for entry in near:
-            health = int(getattr(entry[3], "target_hp", 0) or 100)
-            lowest = self._pressed_health.setdefault(entry[3].target_id, health)
-            if health < lowest:
-                self._pressed_health[entry[3].target_id] = health
-                self._pressed_progress = now
-        return now - self._pressed_progress >= self.PRESSED_STALL_SECONDS
+    def _press_stalled(self, client: AtrinikClient, now: float) -> bool:
+        """Whether the fights she stopped for get nowhere: she has stood in
+        them PRESSED_STALL_SECONDS without doing damage, or
+        PRESSED_KILL_SECONDS without a kill (its healing outpaces her).
+        Then she stops for none for PRESSED_PAUSE_SECONDS. One that comes
+        and goes counts on, however short each stop."""
+        at, wall = self._pressed_at
+        hurt, killed = own_hits_since(client, wall)
+        fresh = now - at > self.PRESSED_PAUSE_SECONDS
+        if hurt or fresh:
+            self._pressed_idle = 0.0
+        if killed or fresh:
+            self._pressed_unkilled = 0.0
+        if (self._pressed_idle < self.PRESSED_STALL_SECONDS and
+                self._pressed_unkilled < self.PRESSED_KILL_SECONDS):
+            return False
+        self._pressed_pause_until = now + self.PRESSED_PAUSE_SECONDS
+        self._pressed_idle = self._pressed_unkilled = 0.0
+        return True
 
     @staticmethod
     def _note_walk_melee(client: AtrinikClient, attack: FarmTask) -> None:
