@@ -130,6 +130,8 @@ SHADOW_KEYS_LIMIT = 5000
 
 # Why a trial ends when she is no longer playing (disconnected).
 CONNECTION_LOST = "connection lost"
+# Why it ends when another task takes over (Go here, and autoplay after it).
+TASK_REPLACED = "task replaced"
 
 # The shared daily budget, in her memory's state (one row a character).
 BUDGET_KIND = "probe_budget"
@@ -946,7 +948,8 @@ def _offer(client: Any, host: str) -> None:
 
 
 def quest_trip(client: Any) -> None:
-    """Autoplay's word, each tick, that her trip is for a quest."""
+    """A trip's word, each tick, that a lever's watch would hold it up:
+    autoplay's quest and key trips, and the owner's Go here."""
     offers(client).quest_trip_at = time.monotonic()
 
 
@@ -1079,30 +1082,32 @@ def disconnected(client: Any) -> None:
 def abandon(client: Any, reason: str) -> None:
     """A trial dropped before it ended (a Stop, a new task, the flag off):
     a lever pulled and not restored is recorded as lock-trial-unrestored,
-    unless only the connection was lost (PendingRestore)."""
+    unless she plays on: only the connection was lost, or another task took
+    over (PendingRestore)."""
     state = offers(client)
+    plays_on = reason in (CONNECTION_LOST, TASK_REPLACED)
     task = state.task
     if task is not None and task.status == TaskStatus.READY:
         # Offered and never started: nothing was tried, so it may be
         # offered again today.
         state.task = None
         state.cache = None
-        if state.restore is not None and reason != CONNECTION_LOST:
+        if state.restore is not None and not plays_on:
             _unrestored(client, state.restore.site, reason)
         return
     if task is not None and task.status == TaskStatus.RUNNING and task.left_pulled:
-        if reason == CONNECTION_LOST:
+        if plays_on:
             task.leave_pulled(client, reason)
         else:
             task.unrestored_logged = True
             _unrestored(client, task.site, reason)
         task.fail(reason)
     elif task is not None and task.restoring is not None and (
-            reason != CONNECTION_LOST or state.restore is None) and \
+            not plays_on or state.restore is None) and \
             not task.unrestored_logged:
         # Dropped for good, or in the middle of the pull back.
         _unrestored(client, task.site, reason)
-    elif task is None and state.restore is not None and reason != CONNECTION_LOST:
+    elif task is None and state.restore is not None and not plays_on:
         _unrestored(client, state.restore.site, reason)
     finished(client)
 

@@ -3187,7 +3187,7 @@ default). Where the code differs from 4.4:
   pass. The list gets a second to arrive.
 - **What it costs a trip.** Trials that tried nothing may take about 6 s a
   UTC day in all (`FRUITLESS_SECONDS`); after that none is offered that day.
-  On a quest or key trip of autoplay's no lever or other object that changes
+  On a quest or key trip of autoplay's, and on Go here, no lever or other object that changes
   the world is offered, since its watch takes 10 s: she tries it when she
   farms or explores there. (A quest task started by itself, without
   autoplay, does not say so and still offers them.)
@@ -3257,17 +3257,17 @@ default). Where the code differs from 4.4:
   square does not. A changed tile
   makes the lever `toggled` and a candidate `lever-opens` fact. A lever
   with `exp 0` is pulled again (`restore`).
-- **A lever left pulled.** When a threat is near at the end of the watch, or
-  the connection is lost, she leaves the lever (`lock-trial-restore-later`)
-  and puts it back once it is safe (`PendingRestore`): within 5 minutes,
-  from at most 12 steps away, one try a minute, at half her health or more,
-  alone by `/who`, and only while its face still shows the pull. Pulling it
-  back is watched for a spawn, damage or a map change like the first pull. A
-  face as before the pull means it is back already (a restarted server
-  resets it). No other trial is offered meanwhile. A Stop, a new task, the
-  time running out or a face she cannot read ends it as
-  `lock-trial-unrestored`. So does a spawn or damage at once: she never
-  pulls a lever again that did that.
+- **A lever left pulled.** When a threat is near at the end of the watch,
+  the connection is lost, or another task takes over (Go here, and autoplay
+  after it), she leaves the lever (`lock-trial-restore-later`) and puts it
+  back once it is safe (`PendingRestore`): within 5 minutes, from at most 12
+  steps away, one try a minute, at half her health or more, alone by `/who`,
+  and only while its face still shows the pull. Pulling it back is watched
+  for a spawn, damage or a map change like the first pull. A face as before
+  the pull means it is back already (a restarted server resets it). No other
+  trial is offered meanwhile. A Stop, the time running out or a face she
+  cannot read ends it as `lock-trial-unrestored`. So does a spawn or damage
+  at once: she never pulls a lever again that did that.
 - **Facts only order candidates** (`rank_candidates(sites, facts, *,
   origin=None)`): a deterministic fact about the site weighs its
   confidence (twice when confirmed), an LLM fact (`parser` "llm/...")

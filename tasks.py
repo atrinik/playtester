@@ -16473,11 +16473,13 @@ class TaskEngine:
     def set_task(self, task: BotTask | None) -> None:
         if task is not self.task:
             # A lock trial belongs to the task that offered it: a Stop or a
-            # new task drops it (and records a lever left pulled).
+            # new task drops it. A lever left pulled is recorded on a Stop,
+            # and still put back when another task goes on.
             from . import lock_trials
             if (lock_trials.pending(self.client) is not None or
                     lock_trials.offers(self.client).restore is not None):
-                lock_trials.abandon(self.client, "task stopped")
+                lock_trials.abandon(self.client, "task stopped" if task is None
+                                    else lock_trials.TASK_REPLACED)
         self.task = task
         if task is not None:
             recorder = getattr(self.client, "record_action", None)
@@ -16788,9 +16790,8 @@ class TaskEngine:
         if owner is None:
             trial.engine_task = owner = task
         if owner is not task:
-            # Stopped or replaced meanwhile: the trial goes with it (an
-            # unrestored lever is recorded).
-            lock_trials.abandon(self.client, "task stopped")
+            # Replaced meanwhile: the trial goes with it.
+            lock_trials.abandon(self.client, lock_trials.TASK_REPLACED)
             return False
         self.client.action_context = trial.name
         try:

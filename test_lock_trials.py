@@ -1181,6 +1181,45 @@ class LockTrialWalkTests(LockTrialCase):
         task._snapshot(client)
         self.assertEqual(task.before["lever"], {4: (31, 0, 0)})
 
+    def test_a_restore_from_far_off_waits_for_a_slow_walk(self):
+        client = self.client([site(exp=0)])
+        self.pulled(client, site(exp=0))
+        lt.disconnected(client)
+        m = client.state.map
+        m.world_x, goal = 13, []
+        self.now += 1.5
+        lt.offer(client, "navigation")
+        task = lt.pending(client)
+        client.move_to_view = AsyncMock(
+            side_effect=lambda x, y: goal.append(m.world_x + x - m.width // 2))
+        for tick in range(48):
+            asyncio.run(task.tick(client))
+            self.now += 0.25
+            if goal and tick % 5 == 4 and m.world_x > goal[-1]:  # 1.25 s a step
+                m.world_x -= 1
+        self.assertEqual((task.phase, task.error), ("who", ""))
+
+    def test_another_task_still_puts_the_lever_back(self):
+        # Go here takes over from autoplay, and hands back to it.
+        from .tasks import BotTask, TaskEngine
+        for later in (False, True):
+            client = self.client([site(exp=0)])
+            task = self.pulled(client, site(exp=0))
+            engine = TaskEngine(client)
+            engine.task = task.engine_task = BotTask("autoplay")
+            if later:
+                lt.disconnected(client)
+            engine.set_task(BotTask("go-here"))
+            engine._end_task(engine.task)
+            engine.set_task(BotTask("autoplay"))
+            self.assertIsNone(lt.pending(client))
+            self.assertFalse(self.actions(client, "lock-trial-unrestored"))
+            self.put_back(client)
+            self.assertEqual(client.apply.await_count, 2)
+            self.assertTrue(self.actions(client, "lock-trial-restored"))
+            self.directory = tempfile.TemporaryDirectory()
+            self.addCleanup(self.directory.cleanup)
+
     def test_somebody_online_only_delays_a_restore(self):
         client = self.client([site(exp=0)])
         self.pulled(client, site(exp=0))

@@ -30,7 +30,7 @@ from .autoplay import AutoplayTask
 from .build_info import build_info
 from .farm_analyzer import (DEFAULT_OBJECTIVE, OBJECTIVES, SUMMARY_FIELDS,
                             encounter_warning, risky_approach, risky_spot)
-from . import guidance, self_improvement
+from . import guidance, lock_trials, self_improvement
 from .client import AtrinikClient, map_object_visual_name
 from .equipment import equipment_report
 from .feedback import (KINDS as FEEDBACK_KINDS, REPOS as FEEDBACK_REPOS,
@@ -141,6 +141,8 @@ class GoHereTask(NavigateThenTask):
                 self.fail(why)
                 return
             self._settle_beside(client)
+        # The owner's trip: no lever's ten-second watch on the way.
+        lock_trials.quest_trip(client)
         await super().tick(client)
 
     def _settle_beside(self, client: AtrinikClient) -> None:
