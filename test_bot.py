@@ -37412,7 +37412,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=64", page)
+        self.assertIn(b"/app.js?v=65", page)
         self.assertIn(b"/style.css?v=30", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
@@ -40756,7 +40756,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=64", html)
+        self.assertIn("/app.js?v=65", html)
         self.assertIn("/style.css?v=30", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
@@ -64767,6 +64767,9 @@ from .test_agenda import (ExploreChoiceTests, OutingTests,  # noqa: E402,F401
 # The dashboard's three controls (test_three_controls.py).
 from .test_three_controls import (AutoplayDetailTests, CommandBarTextTests,  # noqa: E402,F401
                                   GoHereTests, StartTests)
+
+# Crossings that lead elsewhere, and walks that loop (test_crossings.py).
+from .test_crossings import CrossingGraphTests, CrossingLoopTests  # noqa: E402,F401
 
 # A farm row pulled in turn, visits next door while a farm map respawns, and
 # the waiting state (test_farm_visits.py).

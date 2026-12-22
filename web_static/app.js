@@ -1153,7 +1153,7 @@ function internalsPlan(p) {
       const extra = [l.budget != null ? `budget ${learnedCost(l.budget)}` : "", l.care ? `care: ${l.care}` : "", l.crossed.length ? `crosses ${l.crossed.join(", ")}` : "", l.candidate_edges ? `cheaper route not taken: ${l.candidate_edges} edges` : "", l.strict_relaxed ? "strict plan relaxed" : "", l.reason].filter(Boolean);
       rows.push(internalsRow("Learned plan", l.outcome, l.outcome === "planned" ? "good" : "warn", [c, ...extra].join(" · ")));
     }
-    for (const e of n.excluded_edges) rows.push(internalsRow(`Excluded edge ${e.edge}`, blockSpan(e.remaining_seconds), "warn", "this trip's routes avoid it"));
+    for (const e of n.excluded_edges) rows.push(internalsRow(`Excluded edge ${e.edge}`, e.remaining_seconds === null ? "whole trip" : blockSpan(e.remaining_seconds), "warn", "this trip's routes avoid it"));
     if (n.background_plans.length) rows.push(node("small", "muted", `Background plans: ${n.background_plans.join(", ")}`));
   }
   if (p.farm) rows.push(internalsRow(`Farm: ${p.farm.spot || "unknown spot"}`, p.farm.objective || "", "", `${p.farm.analyzer_driven ? "chosen by the analyzer" : "chosen by hand"} · leg ${p.farm.leg + 1} of ${p.farm.leg_count}${p.farm.legs.length ? `: ${p.farm.legs.map(m => m.split("/").pop()).join(", ")}` : ""}`));

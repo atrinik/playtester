@@ -151,7 +151,13 @@ Edge sources:
   above or below (`navigation.py:860-874`). When no such map exists, or the
   exit has no `last_heal`, its own coordinates (`hp`/`sp`) lead there on the
   same map, as `exit.c` does (added 2026-12-22: maps whose parts join only by
-  such ladders were out of her reach).
+  such ladders were out of her reach). Such stairs with `xrays` lead one
+  square on, as in `exit.c`: the way they face going down, the opposite way
+  going up. Past the map's edge that is a square of the map tiled there
+  (`WorldGraph._stair_landing`; 2026-12-22: 146 stairs led one square off in
+  the graph, 4 of them to the wrong map). Three of them land in a wall and
+  are no way through: the server drops her beside it, onto stairs leading
+  back.
 - **Auto-connected exits.** Other destination-less exits are paired within
   five tiles by type and subtype, as `exit_find()` does
   (`navigation.py:875-883`, `896-907`; 172 such edges). Shop mats crossing a
@@ -282,6 +288,14 @@ G9.
   component (`_tile_transitions`, `navigation.py:1228-1283`); exits must be
   reachable by `local_path` (`_transition`, `navigation.py:1285-1340`). The
   graph is then searched with native `graph_search`.
+- **Seam squares that lead on (2026-12-22).** A crossing whose arrival square
+  holds a walk-on exit is not used: stepping onto it takes her on at once, so
+  she never stands on the map across the seam. The seam is crossed on another
+  square, or not at all when it has none; `_step_to_open_boundary`, which
+  crosses beside an occupied square, keeps to the same rule. The authored maps have 14 such
+  crossing squares, on 12 seams. Unnoticed, one made her step across, be
+  lifted to the surface, take the stairs back down beside the seam and step
+  across again, a lap every three seconds.
 - **Diagonal seam crossings (2026-12-17).** The server moves a player one
   square in any of eight directions and checks only the square stepped onto
   (`move.c` `move_ob()`, no corner-cutting rule), across map edges too
@@ -455,6 +469,22 @@ Dungeon maps are never pack hazards, however dense: Underground City
   cached per start component and inputs): no hazard tier, strict-safety
   avoidance or owner block. A walled or strict trip whose only allowed way
   on is held can still have it excluded, and fails as before.
+- **Loops (2026-12-22).** Every map change counts as progress for the stall
+  timers, so a walk can circle for ever where the graph is wrong about a
+  crossing. A route never takes one crossing twice, so the third time the
+  walk itself takes the same one towards the same goal within 10 minutes
+  (`LOOP_CROSSINGS`, `LOOP_WINDOW_SECONDS`, `NavigateTask._note_crossing`)
+  closes it for the rest of the trip, records `navigation-loop` and replans.
+  Of a seam only that crossing square is closed; a second looping square
+  closes the whole seam. Waiting mends no such crossing, so a trip with no
+  other way fails at once and its owner's usual wait follows. A map change
+  that was not the walk's own next crossing (a retreat, a lead-away, a
+  recall, a death) starts the count afresh, and so does another goal; a trip
+  that starts again opens them all. Something the graph does not know can
+  also carry her back each time, so 8 of the same crossing within 2 minutes
+  (`LOOP_DRIVEN_CROSSINGS`) close it whatever took her back. Such a lap of
+  more than about 17 s is not caught: it looks the same as a fight that keeps
+  driving her back.
 - `_failed_tile_crossings` (`navigation.py:1673`, filled at `2519`) holds
   seam crossings that stalled, so `_retry_stalled_tile_crossing`
   (`navigation.py:2450-2595`) tries another row or column.
