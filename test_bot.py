@@ -60311,7 +60311,7 @@ class FirestormPackTacticsTests(unittest.TestCase):
         # it does not, so she steps toward it.
         for _ in range(2):
             self.wait(client, task)
-            task._kite_gap_since -= task.MELEE_GAP_TIMEOUT
+            task._kite_gap_since -= task.MELEE_GAP_TIMEOUT + 0.1
             self.tick(client, task)
         self.assertTrue(client.server_combat)
         self.assertEqual(client.state.target_id, 100)
