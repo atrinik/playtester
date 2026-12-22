@@ -909,6 +909,9 @@ class BuyItemTask(BotTask):
         await child.tick(client)
         if child.status == TaskStatus.FAILED:
             self.fail(f"could not buy {self.item}: {child.error}")
+        elif (child is self.checkout and child.status == TaskStatus.COMPLETE and
+              not any(self.pattern.search(item.name) for item in client.state.inventory)):
+            self.fail(f"could not buy {self.item}: it was gone before she paid")
 
 
 # A quest kill step with no progress this long fails (QuestKillTask.idle);

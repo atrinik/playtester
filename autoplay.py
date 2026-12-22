@@ -47,8 +47,10 @@ class TripCures:
                 InventoryCapabilityTask.PURPOSE_POISON,
                 InventoryCapabilityTask.PURPOSE_CONFUSION)
     RETRY_SECONDS = 30 * 60.0
-    # An enemy this near is a fight about to start.
-    QUIET_RADIUS = 5
+    # An enemy this near is a fight, or about to be one: her casting range.
+    QUIET_RADIUS = 8
+    # After a fight broke a cure off.
+    FIGHT_RETRY_SECONDS = 10.0
 
     def __init__(self) -> None:
         self.task: InventoryCapabilityTask | None = None
@@ -72,9 +74,23 @@ class TripCures:
 
     def _quiet(self, client: AtrinikClient) -> bool:
         view = client.state.map
-        return not recent_hostile_contact(client) and not any(
+        return (not recent_hostile_contact(client) and not any(
             max(abs(x - view.width // 2), abs(y - view.height // 2)) <= self.QUIET_RADIUS
-            for x, y, _ in view.targets(friendly=False))
+            for x, y, _ in view.targets(friendly=False)) and
+            # An opened corpse is loot she is about to take.
+            not any("corpse" in item.name.casefold() and
+                    client.state.inventories.get(item.tag)
+                    for item in client.state.ground))
+
+    async def interrupted(self, client: AtrinikClient, safety: SafetyPolicy) -> None:
+        """Break a running cure off for a fight or for her health: the trip's
+        own task fights, flees and recalls, and it does not run meanwhile."""
+        if self.task is not None and (
+                recent_hostile_contact(client) or not await safety.enforce(client)):
+            self._retry_at[self.task.purpose] = time.monotonic() + self.FIGHT_RETRY_SECONDS
+            # Her weapon back in hand, if the cure swapped it for a device.
+            await self.task._finish_after_device_restore(client, False, "a fight")
+            self.task = None
 
     async def tick(self, client: AtrinikClient) -> bool:
         """One step of a cure; True while it, not the trip, has the tick."""
@@ -989,8 +1005,7 @@ class AutoplayTask(BotTask):
                 self.child.complete()
             try:
                 if self._outing is not None:
-                    if self._trip_cures.task is not None:
-                        await self.safety.enforce(client)
+                    await self._trip_cures.interrupted(client, self.safety)
                     if await self._trip_cures.tick(client):
                         return
                 else:

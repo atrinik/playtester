@@ -3350,9 +3350,9 @@ class NavigateTask(BotTask):
         often = taken[-self.LOOP_DRIVEN_CROSSINGS:]
         if (own < self.LOOP_CROSSINGS and quick < self.LOOP_DRIVEN_CROSSINGS and
                 # Slower laps look like a fight that keeps driving her back,
-                # but nothing hit her in any of these.
+                # but there was none in any of these.
                 (len(often) < self.LOOP_DRIVEN_CROSSINGS or
-                 recent_hostile_contact(client, now - often[0]))):
+                 self._fought_within(client, now - often[0]))):
             return
         self._crossings = []
         if edge.kind == "tile" and any(
@@ -3367,6 +3367,18 @@ class NavigateTask(BotTask):
                      f"{edge.source} -> {edge.destination} at={edge.x},{edge.y}: "
                      f"taken {len(taken)} times without getting closer; "
                      "closed for this trip")
+
+    @staticmethod
+    def _fought_within(client: AtrinikClient, seconds: float) -> bool:
+        """Whether an enemy hit her or she killed one in the last ``seconds``,
+        or her kept messages do not go back that far."""
+        since = time.time() - seconds
+        messages = client.state.messages
+        return (recent_hostile_contact(client, seconds) or
+                bool(client.state.message_offset and messages and
+                     messages[0][0] > since) or
+                any(entry[0] >= since and str(entry[-1]).casefold().startswith("you killed ")
+                    for entry in messages))
 
     def _off_map(self, path: str, x: int, y: int) -> bool:
         node = self.graph.nodes[path]
@@ -3679,6 +3691,12 @@ class NavigateTask(BotTask):
         # When something other than the walk last took her to another map.
         self._driven_at = 0.0
         self._looped_edges: set[tuple] = set()
+        # (exit, first try, last try, tries) of the exit she applies in vain,
+        # and when and how often she made one appear.
+        self._exit_tries: tuple[MapEdge | None, float, float, int] = (
+            None, 0.0, 0.0, 0)
+        self._exit_opened_at = float("-inf")
+        self._exit_openings = 0
         self._loop_replan = False
         # (map, x, y) seam departures that rejected the step onto them and
         # when each rejection expires (time.monotonic()), with how often each
@@ -3691,12 +3709,6 @@ class NavigateTask(BotTask):
         # The step onto a seam departure being timed: ((map, start,
         # departure), first seen, the send then seen, when the timer
         # started or None); see _retry_stalled_tile_crossing.
-        # (exit, first try, last try, tries) of the exit she applies in vain,
-        # and when and how often she made one appear.
-        self._exit_tries: tuple[MapEdge | None, float, float, int] = (
-            None, 0.0, 0.0, 0)
-        self._exit_opened_at = float("-inf")
-        self._exit_openings = 0
         self._departure_attempt: tuple[
             tuple, float, float, float | None] | None = None
         # The kind of essential trip this is (ESSENTIAL_TRIPS), or "".
@@ -3788,6 +3800,8 @@ class NavigateTask(BotTask):
         await super().start(client)
         self._crossings, self._loop_replan = [], False
         self._looped_edges = set()
+        self._exit_tries = None, 0.0, 0.0, 0
+        self._exit_opened_at, self._exit_openings = float("-inf"), 0
         self._last_position = (
             client.state.map.path, client.state.map.world_x,
             client.state.map.world_y)
@@ -3800,8 +3814,6 @@ class NavigateTask(BotTask):
             self._planning, self.route = "start", []
             self._planning_stop = True
         else:
-        self._exit_tries = None, 0.0, 0.0, 0
-        self._exit_opened_at, self._exit_openings = float("-inf"), 0
             self.route = route
         self._last_progress = time.monotonic()
 
@@ -6564,10 +6576,18 @@ class NavigateTask(BotTask):
             return
         if await self._bump_boundary_door(client, edge):
             return
+        if edge.trigger is not None and await self._open_exit(client, edge):
+            return
         if (edge.kind == "exit" and
                 (client.state.map.world_x, client.state.map.world_y) ==
                 (edge.x, edge.y)):
             exit_item = self._ground_exit(client, edge)
+            if (time.monotonic() - self._last_action >= (
+                    0.4 if exit_item is not None else 1.0) and
+                    # One she just made appear is made again instead.
+                    (edge.trigger is None or not self._exit_is_open()) and
+                    self._exit_does_nothing(client, edge)):
+                return
             if (exit_item is not None and
                     time.monotonic() - self._last_action >= 0.4):
                 # Stairs and similar type-66 exits do not trigger when merely
@@ -6576,18 +6596,10 @@ class NavigateTask(BotTask):
                 await client.apply(exit_item.tag)
                 self._last_action = time.monotonic()
                 return
-        if edge.trigger is not None and await self._open_exit(client, edge):
-            return
             if (exit_item is None and
                     time.monotonic() - self._last_action >= 1.0):
                 # The below-inventory window is paginated and can omit an
                 # applicable exit tag. Tag zero uses the protocol's apply-below
-            if (time.monotonic() - self._last_action >= (
-                    0.4 if exit_item is not None else 1.0) and
-                    # One she just made appear is made again instead.
-                    (edge.trigger is None or not self._exit_is_open()) and
-                    self._exit_does_nothing(client, edge)):
-                return
                 # form, which examines the current square for an exit.
                 await client.apply(0)
                 self._last_action = time.monotonic()

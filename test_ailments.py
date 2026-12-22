@@ -16,7 +16,8 @@ from .client import AtrinikClient, ClientConfig
 from .model import GameState, Item
 from .navigation import PLANNING, FarmCircuitTask, WorldGraph
 from .protocol import Cursor, Packet, ProtocolError
-from .tasks import EMPTY_WAND_RECHECK_SECONDS, InventoryCapabilityTask, TaskStatus
+from .tasks import (EMPTY_WAND_RECHECK_SECONDS, InventoryCapabilityTask, TaskStatus,
+                    note_empty_wands)
 
 HUNGER = ("You feel more hungry than usual.  You also feel an urge\n"
           "to refer to yourself in plural.")
@@ -525,6 +526,9 @@ class CapabilitySourceTests(unittest.TestCase):
         # None of it lasts for good.
         self.state.remove_item(50)
         self.state.remove_item(51)
+        # Nor does she know which of the two she has left: one more try.
+        self.assertEqual(self.sources(), [2030])
+        note_empty_wands(self.client, "wand of identify (lvl 40)", 1)
         self.assertEqual(self.sources(), [])
         self.now[0] += InventoryCapabilityTask.RECHECK_SECONDS
         name, (count, at) = next(iter(self.state.empty_wands.items()))

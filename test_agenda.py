@@ -734,6 +734,33 @@ class OutingTests(AgendaFixture):
         self.assertEqual(self.actions("trip-cure"),
                          ["poison via=potion of cure sickness (lvl 15)"])
 
+    def test_a_fight_breaks_a_cure_off(self):
+        """The trip's own task fights, flees and recalls: it goes on at once."""
+        self.open(MUSHROOM)
+        self.assertTrue(self.start())
+        state, walked = self.client.state, []
+        state.place_item(Item(60, item_type=c.TYPE_POTION, quality=80,
+                              name="potion of cure sickness (lvl 15)"), state.player_tag)
+        state.statuses_known = True
+        state.statuses = {"poison:1": ailments.Status("poison:1", "poison", 90, time.time())}
+
+        async def walk(task, client):
+            walked.append(1)
+
+        # A potion that never answers.
+        self.client.apply = self.client.clear_actions = mock.AsyncMock()
+        self.client.set_combat = mock.AsyncMock()
+        with mock.patch.object(QuestStepTask, "tick", walk):
+            self.tick()
+            self.tick()
+            self.assertEqual(walked, [])
+            state.add_message(c.CHAT_TYPE_GAME, "ffffff",
+                              "giant rat hit you for 5 (-1) impact damage.")
+            self.tick()
+            self.tick()
+        self.assertEqual(walked, [1, 1])
+        self.assertIsNone(self.task._trip_cures.task)
+
     def test_exploring_that_never_got_there_fails(self):
         self.graph.nodes["/valley/mill"] = node("/valley/mill", "/valley/barn")
         self.graph.nodes["/valley/barn"] = node("/valley/barn")

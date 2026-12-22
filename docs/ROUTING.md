@@ -483,8 +483,8 @@ Dungeon maps are never pack hazards, however dense: Underground City
   that starts again opens them all. Something the graph does not know can
   also carry her back each time, so 8 of the same crossing within 2 minutes
   (`LOOP_DRIVEN_CROSSINGS`) close it whatever took her back, and so do 8
-  within the 10 minutes when no enemy hit her in all that time: with a hit it
-  may be a fight that keeps driving her back. Farm walks have no time limit
+  within the 10 minutes when no enemy hit her and she killed none in all that
+  time: otherwise it may be a fight that keeps driving her back. Farm walks have no time limit
   of their own, so for them this is the only bound.
 - **Exits that do nothing (2026-12-22).** An exit under her that she applied
   `EXIT_TRIES` (8) times over at least `EXIT_TRY_SECONDS` (10 s) without

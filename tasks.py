@@ -1314,21 +1314,24 @@ def note_empty_wands(client: AtrinikClient, name: str, count: int) -> None:
 def empty_wands(client: AtrinikClient) -> set[int]:
     """The tags of her wands known to be empty: those that said poof on
     this connection, and all of one name while she carries no more of it
-    than were empty before (``note_empty_wands``)."""
+    than were empty before (``note_empty_wands``). Once she carries more, the
+    name says nothing: selling the empty one would leave the full one."""
     wands = [item for item in client.state.inventory
              if item.item_type == c.TYPE_WAND]
     carried = Counter(item.name.casefold() for item in wands)
     names = getattr(client.state, "empty_wands", {})
     if client.state.inventory:
-        # Sold or given away: a new one of that name starts unknown.
-        for name in [name for name in names if not carried[name]]:
+        # Sold or given away, or a new one came: it starts unknown.
+        for name in [name for name, (count, _) in names.items()
+                     if not 0 < carried[name] <= count]:
             note_empty_wands(client, name, 0)
+        names = getattr(client.state, "empty_wands", {})
     now = time.time()
     known = {name for name, (count, at) in names.items()
-             if carried[name] <= count and
+             if 0 < carried[name] <= count and
              now - at < EMPTY_WAND_RECHECK_SECONDS}
-    return {item.tag for item in wands
-            if item.name.casefold() in known or wand_known_empty(client, item)}
+    return {item.tag for item in wands if wand_known_empty(client, item) or
+            item.name.casefold() in known and not wand_charges(client).get(item.tag)}
 
 
 def wand_poof_names(client: AtrinikClient, tag: int, match: re.Match) -> bool:

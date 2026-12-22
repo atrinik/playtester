@@ -4150,8 +4150,8 @@ disease never ends by itself; only a cure removes it (server `disease.c`).
   unknown item (or for 24 h). A cast waits for her action timer: the
   server drops an earlier device FIRE without a word. All of this is kept
   by item name, because each reconnect changes the tags; only the empty
-  wands are kept across a restart, and one that is no recall wand is sold
-  on her next junk sale. Two wands of the
+  wands are kept across a restart, while she gets no other of that name,
+  and one that is no recall wand is sold on her next junk sale. Two wands of the
   same name, only one of them empty, cannot be told apart after a
   reconnect: that costs a try as well. Likewise a wand or unknown item
   that took the place of one with the same name (and weight) may wait out
@@ -4173,7 +4173,8 @@ disease never ends by itself; only a cure removes it (server `disease.c`).
 On a trip of her own (a quest step, a key, exploring) the farm circuit does
 not run, so autoplay uses the cures she carries itself (`TripCures`,
 `trip-cure`): a disease, poison or confusion, by the server's list only, once
-no enemy hit her for 5 s and none is within 5 squares. The trip then goes on.
+no enemy hit her for 5 s, none is within 8 squares and no corpse lies open.
+The trip then goes on, and at once when an enemy hits her or she needs a heal.
 A cure that needs a priest or a shop waits until she farms again.
 
 Accepted limit: she drinks none mid-fight.

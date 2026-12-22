@@ -82,6 +82,19 @@ class QuestPurchaseTests(unittest.TestCase):
             asyncio.run(task.tick(client))
         tick.assert_awaited_once()
 
+    def test_stock_lost_before_the_mat_fails_the_step(self):
+        client, task = self.client(), self.task()
+
+        async def lose(sweep, client):
+            client.state.items.pop(20, None)
+            sweep.complete()
+
+        with mock.patch.object(quests.ShopUpgradeSweepTask, "tick", lose):
+            for _ in range(5):
+                asyncio.run(task.tick(client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertIn("gone before she paid", task.error)
+
     def test_unpaid_stock_is_not_the_quests_item_yet(self):
         client = self.client()
         client.faces = {}
@@ -184,9 +197,20 @@ class EmptyWandTests(unittest.TestCase):
             self.assertEqual(empty_wands(again), set())
             self.carry(again, 5)
             self.assertEqual(empty_wands(again), {5})
-            # A second one of the name may be full.
+            # A second one of the name may be full, also once the empty one
+            # is sold and the count fits again.
             self.carry(again, 6)
             self.assertEqual(empty_wands(again), set())
+            del again.state.items[5]
+            self.assertEqual(empty_wands(again), set())
+
+    def test_a_wand_with_charges_is_never_empty_by_its_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            client = self.client(folder)
+            self.carry(client, 1)
+            note_empty_wands(client, self.WAND, 1)
+            client.wand_charges = {1: 9}
+            self.assertEqual(empty_wands(client), set())
 
     def test_one_she_no_longer_has_is_forgotten(self):
         with tempfile.TemporaryDirectory() as folder:

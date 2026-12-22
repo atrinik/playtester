@@ -262,7 +262,8 @@ class CrossingLoopTests(unittest.TestCase):
         self.assertEqual(task._looped_edges, {("/yard", "/barn", 3, 2)})
 
     def test_slow_laps_no_fight_explains_are_a_loop_too(self):
-        for hit in (False, True):
+        for hit in ("", "giant rat hit you for 5 (-1) impact damage.",
+                    "You killed giant rat."):
             client, task = self.world()
             seam = MapEdge("/yard", "/barn", 3, 2, kind="tile")
             for lap in range(NavigateTask.LOOP_DRIVEN_CROSSINGS):
@@ -273,8 +274,7 @@ class CrossingLoopTests(unittest.TestCase):
                 self.crossed(task, client, seam, "/barn", 0, 0)
                 if hit:
                     client.state.add_message(
-                        c.CHAT_TYPE_GAME, "ffffff",
-                        "giant rat hit you for 5 (-1) impact damage.")
+                        c.CHAT_TYPE_GAME, "ffffff", hit)
                 task.route = [MapEdge("/barn", "/loft", 2, 4, 0, 0)]
                 self.place(client, "/yard", 2, 2)
                 task._record_progress(client)
