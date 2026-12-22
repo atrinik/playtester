@@ -22,7 +22,7 @@ from typing import Any, Iterable
 
 from . import constants as c, navigation, planner, route_events, unlocks
 from .catalog_quest_tasks import (POLICIES, RECOMMENDED_QUEST_ORDER, active_part,
-                                  quest_level, quest_transit_level)
+                                  quest_level, quest_transit_level, trip_danger)
 from .route_blocks import active_subjects, map_subject
 
 QUEST = "quest"
@@ -46,9 +46,6 @@ RESTED_SHARE = 0.95
 # except for a map she recalled out of.
 SEEN_SECONDS = 30 * 24 * 3600.0
 EXPLORE_MAPS = 3
-
-# What ends a trip as DANGER, in her decisions.
-DANGER_ACTIONS = ("death", "emergency-recall")
 
 # How a trip ended (Agenda.finish).
 DONE, FAILED, DANGER = "done", "failed", "danger"
@@ -190,7 +187,7 @@ class Agenda:
         one)."""
         path = next((str(record.get("map") or "")
                      for record in reversed(getattr(client, "decision_history", ()))
-                     if record.get("action") in DANGER_ACTIONS and
+                     if trip_danger(record) and
                      float(record.get("time") or 0.0) >= since), "")
         goals = set(choice.maps)
         if choice.quest:

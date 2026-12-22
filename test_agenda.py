@@ -21,7 +21,7 @@ from . import (agenda, autoplay as autoplay_module, constants as c, navigation, 
 from .autoplay import AutoplayTask
 from .catalog_quest_tasks import (NPC, POLICIES, RECOMMENDED_QUEST_ORDER,
                                   SUGGESTED_LEVELS, CatalogQuestTask, QuestStepTask,
-                                  active_part, defended_walk, quest_level)
+                                  active_part, defended_walk, quest_level, trip_failure)
 from .client import AtrinikClient, ClientConfig
 from .quests import QuestObjective
 from .model import Item, QuestPartProgress, QuestProgress
@@ -335,6 +335,17 @@ class TriesTests(AgendaFixture):
         self.assertEqual(self.client.state.route_hazards, {})
         self.client.state.map.path = "/valley/pass"
         self.client.record_action("emergency-recall", "via rod")
+        self.agenda.finish(self.client, self.choice(), agenda.DANGER, "recall", since=started)
+        self.assertEqual(set(self.client.state.route_hazards), {"/valley/pass"})
+
+    def test_a_lock_trials_recall_ends_the_trip_too(self):
+        started = time.time()
+        self.client.state.map.path = "/valley/pass"
+        self.client.record_action("lock-trial-recall", "lever: readied rod of recall")
+        self.assertEqual(trip_failure(self.client, started), "")
+        self.client.record_action("lock-trial-recall", "lever: rod of recall")
+        self.assertEqual(trip_failure(self.client, started),
+                         "lock-trial-recall during the trip")
         self.agenda.finish(self.client, self.choice(), agenda.DANGER, "recall", since=started)
         self.assertEqual(set(self.client.state.route_hazards), {"/valley/pass"})
 
