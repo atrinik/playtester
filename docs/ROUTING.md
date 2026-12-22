@@ -486,6 +486,18 @@ Dungeon maps are never pack hazards, however dense: Underground City
   within the 10 minutes when no enemy hit her in all that time: with a hit it
   may be a fight that keeps driving her back. Farm walks have no time limit
   of their own, so for them this is the only bound.
+- **Exits that do nothing (2026-12-22).** An exit under her that she applied
+  `EXIT_TRIES` (8) times over at least `EXIT_TRY_SECONDS` (10 s) without
+  leaving is closed for the trip like a looping crossing, and recorded as
+  `navigation-exit-dead`. Without this she applied one that was not there
+  about once a second until the trip ended.
+- **Exits she makes appear.** An exit inside a creator is not on the map until
+  something connected to the creator is set off. When a pedestal that a
+  player's own step sets off is connected to it, the edge keeps that square
+  as `MapEdge.trigger`: the walk steps on it first (`navigation-exit-open`)
+  and has `EXIT_OPEN_SECONDS` (15 s) to get through before it steps on it
+  again, at most `EXIT_OPENINGS` (3) times a trip. An exit in any other
+  creator is no edge at all.
 - `_failed_tile_crossings` (`navigation.py:1673`, filled at `2519`) holds
   seam crossings that stalled, so `_retry_stalled_tile_crossing`
   (`navigation.py:2450-2595`) tries another row or column.

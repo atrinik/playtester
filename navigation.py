@@ -348,6 +348,9 @@ class MapEdge:
     # An exit authored invisible to players (sys_object or invisible): a
     # first use is a secret exit found (route_variety.SECRET_EXIT).
     hidden: bool = False
+    # The square she steps on to make this exit appear, for a short while
+    # (_exit_trigger, NavigateTask._open_exit).
+    trigger: tuple[int, int] | None = None
 
 
 @dataclass(slots=True)
@@ -426,6 +429,25 @@ def _placed_at(obj: dict, parent_of: dict[int, dict | None]) -> tuple[int, int]:
                 point[index] = int(one(node["attrs"], axis) or 0)
         node = parent_of.get(id(node))
     return int(point[0] or 0), int(point[1] or 0)
+
+
+def _exit_trigger(creator: dict, objects: list[tuple[dict, dict | None]],
+                  archetypes: dict[str, dict]) -> tuple[int, int] | None:
+    """The square of a pedestal a player's own step sets off (its ``hp`` is
+    the type it wants, 1 a player) and that is connected to ``creator``, or
+    None. A creator makes what it holds only when triggered (creator.c)."""
+    def of(node: dict, key: str) -> str:
+        base = archetypes.get(node["arch"], {}).get("attrs", {})
+        return str(one(node["attrs"], key, base.get(key)) or "")
+
+    connection = of(creator, "connected")
+    for obj, parent in objects:
+        if (connection and parent is None and of(obj, "connected") == connection and
+                of(obj, "type") == str(c.TYPE_PEDESTAL) and of(obj, "hp") == "1" and
+                of(obj, "walk_on") == "1" and
+                not of(obj, "slaying") and not of(obj, "race")):
+            return _coord(obj, parent, "x"), _coord(obj, parent, "y")
+    return None
 
 
 def _loose_key(obj: dict, parent_of: dict[int, dict | None],
@@ -1281,12 +1303,21 @@ class WorldGraph:
                 hidden = obj_type == "66" and any(
                     str(one(attrs, flag, base.get(flag)) or "0") == "1"
                     for flag in ("sys_object", "invisible"))
+                trigger = None
+                if obj_type == "66" and parent is not None and str(one(
+                        parent["attrs"], "type", archetypes.get(
+                            parent["arch"], {}).get("attrs", {}).get("type"))
+                        ) == str(c.TYPE_CREATOR):
+                    # Not there until something sets the creator off.
+                    trigger = _exit_trigger(parent, objects, archetypes)
+                    if trigger is None:
+                        continue
                 if obj_type == "66" and destination:
                     node.edges.append(MapEdge(
                         source, _resolve(source, destination), x, y,
                         int(one(attrs, "hp", base.get("hp")) or 0),
                         int(one(attrs, "sp", base.get("sp")) or 0),
-                        "exit", name or obj["arch"], automatic, hidden,
+                        "exit", name or obj["arch"], automatic, hidden, trigger,
                     ))
                     # Some authored exit events conditionally redirect by
                     # appending a suffix to the ordinary exit path (notably
@@ -3240,6 +3271,64 @@ class NavigateTask(BotTask):
     # She was last seen this close to a crossing the walk itself took.
     LOOP_CROSSING_REACH = 2
 
+    # An exit applied this often, for this long, that took her nowhere is
+    # not there or does nothing (_exit_does_nothing).
+    EXIT_TRIES = 8
+    EXIT_TRY_SECONDS = 10.0
+    # Tries further apart than this are different visits.
+    EXIT_TRY_GAP_SECONDS = 30.0
+    # An exit she makes appear is walked to for this long after her step on
+    # its trigger, then made again, at most EXIT_OPENINGS times a trip.
+    EXIT_OPEN_SECONDS = 15.0
+    EXIT_OPENINGS = 3
+
+    def _exit_does_nothing(self, client: AtrinikClient, edge: MapEdge) -> bool:
+        """She is about to apply ``edge`` under her. Whether she has tried it
+        for long enough: it is then closed for the trip, as a looping
+        crossing is. Live, she applied a portal that was not there about
+        once a second for more than ten minutes, and nothing ended it."""
+        now = time.monotonic()
+        tried, since, last, tries = self._exit_tries
+        if tried != edge or now - last > self.EXIT_TRY_GAP_SECONDS:
+            since, tries = now, 0
+        if tries < self.EXIT_TRIES or now - since < self.EXIT_TRY_SECONDS:
+            self._exit_tries = edge, since, now, tries + 1
+            return False
+        self._close_exit(client, edge, f"applied {tries} times")
+        return True
+
+    def _close_exit(self, client: AtrinikClient, edge: MapEdge, why: str) -> None:
+        self._exit_tries = None, 0.0, 0.0, 0
+        self._looped_edges.add((edge.source, edge.destination, edge.x, edge.y))
+        self._loop_replan = True
+        if self._route_plans is not None:
+            self._route_plans.forget("route")
+        self._record(client, "navigation-exit-dead",
+                     f"{edge.source} -> {edge.destination} at={edge.x},{edge.y}: "
+                     f"{why} and it led nowhere; closed for this trip")
+
+    def _exit_is_open(self) -> bool:
+        return time.monotonic() - self._exit_opened_at < self.EXIT_OPEN_SECONDS
+
+    async def _open_exit(self, client: AtrinikClient, edge: MapEdge) -> bool:
+        """Step on ``edge``'s trigger first, so the exit is there; True while
+        that has the tick. It lasts only a while, so it is made again when
+        she did not get through in time."""
+        here = client.state.map.world_x, client.state.map.world_y
+        opened = self._exit_is_open()
+        if here == edge.trigger:
+            if not opened:
+                if self._exit_openings >= self.EXIT_OPENINGS:
+                    self._close_exit(client, edge, f"opened {self._exit_openings} times")
+                    return True
+                self._exit_openings += 1
+                self._record(client, "navigation-exit-open",
+                             f"{edge.source} -> {edge.destination} at={edge.x},{edge.y}: "
+                             f"stepped on {here[0]},{here[1]}")
+                self._exit_opened_at = time.monotonic()
+            return False
+        return not opened and await self._click_path(client, *edge.trigger)
+
     def _note_crossing(self, client: AtrinikClient, edge: MapEdge) -> None:
         """The walk took ``edge``. A route never takes one crossing twice, so
         LOOP_CROSSINGS of the same one bring her no closer, whatever map she
@@ -3602,6 +3691,12 @@ class NavigateTask(BotTask):
         # The step onto a seam departure being timed: ((map, start,
         # departure), first seen, the send then seen, when the timer
         # started or None); see _retry_stalled_tile_crossing.
+        # (exit, first try, last try, tries) of the exit she applies in vain,
+        # and when and how often she made one appear.
+        self._exit_tries: tuple[MapEdge | None, float, float, int] = (
+            None, 0.0, 0.0, 0)
+        self._exit_opened_at = float("-inf")
+        self._exit_openings = 0
         self._departure_attempt: tuple[
             tuple, float, float, float | None] | None = None
         # The kind of essential trip this is (ESSENTIAL_TRIPS), or "".
@@ -3705,6 +3800,8 @@ class NavigateTask(BotTask):
             self._planning, self.route = "start", []
             self._planning_stop = True
         else:
+        self._exit_tries = None, 0.0, 0.0, 0
+        self._exit_opened_at, self._exit_openings = float("-inf"), 0
             self.route = route
         self._last_progress = time.monotonic()
 
@@ -6479,10 +6576,18 @@ class NavigateTask(BotTask):
                 await client.apply(exit_item.tag)
                 self._last_action = time.monotonic()
                 return
+        if edge.trigger is not None and await self._open_exit(client, edge):
+            return
             if (exit_item is None and
                     time.monotonic() - self._last_action >= 1.0):
                 # The below-inventory window is paginated and can omit an
                 # applicable exit tag. Tag zero uses the protocol's apply-below
+            if (time.monotonic() - self._last_action >= (
+                    0.4 if exit_item is not None else 1.0) and
+                    # One she just made appear is made again instead.
+                    (edge.trigger is None or not self._exit_is_open()) and
+                    self._exit_does_nothing(client, edge)):
+                return
                 # form, which examines the current square for an exit.
                 await client.apply(0)
                 self._last_action = time.monotonic()

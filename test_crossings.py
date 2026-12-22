@@ -282,6 +282,126 @@ class CrossingLoopTests(unittest.TestCase):
                 task._looped_edges,
                 set() if hit else {("/yard", "/barn", 3, 2)})
 
+    def portal(self, *, trigger=None, server=True, way_round=False):
+        """/hall's exit at (4, 0) leads to /shrine, if it is there: with a
+        ``trigger`` only for a while after a step onto that square."""
+        graph = WorldGraph()
+        for path in ("/hall", "/shrine", "/lane"):
+            graph.nodes[path] = MapNode(path, width=5, height=1)
+            graph.nodes[path].terrain = {(x, 0): 1 for x in range(5)}
+        graph.nodes["/hall"].edges = [MapEdge(
+            "/hall", "/shrine", 4, 0, 1, 0, "exit", "exit", trigger=trigger)]
+        if way_round:
+            graph.nodes["/hall"].edges.append(
+                MapEdge("/hall", "/lane", 0, 0, 0, 0, "exit", "gate"))
+            graph.nodes["/lane"].edges = [
+                MapEdge("/lane", "/shrine", 4, 0, 1, 0, "exit", "gate")]
+        client = AtrinikClient(ClientConfig())
+        client.state.phase = "playing"
+        client.state.stats.update({"level": 60, "hp": 100, "maxhp": 100, "speed": 10})
+        self.place(client, "/hall", 3, 0)
+        self.clock, self.applied, self.steps = 1000.0, 0, []
+        opened = [float("-inf")]
+
+        async def nothing(*args, **kwargs):
+            return None
+
+        async def apply(tag):
+            here = client.state.map.path, client.state.map.world_x
+            self.applied += here == ("/hall", 4)
+            if here == ("/hall", 4) and (
+                    self.clock - opened[0] < 17.0 if trigger else False) and server:
+                self.place(client, "/shrine", 1, 0)
+            elif here == ("/hall", 0):
+                self.place(client, "/lane", 0, 0)
+            elif here == ("/lane", 4):
+                self.place(client, "/shrine", 1, 0)
+
+        async def step(task_client, x, y):
+            if (x, y) != (client.state.map.world_x, client.state.map.world_y):
+                self.steps.append((x, y))
+                if (x, y) == trigger:
+                    opened[0] = self.clock
+            self.place(client, client.state.map.path, x, y)
+            return True
+
+        client.clear_actions = client.set_combat = client.clear_target = nothing
+        client.apply = apply
+        task = NavigateTask(graph, "/shrine", (1, 0))
+        task._click_path = step
+
+        def monotonic():
+            self.clock += 0.01
+            return self.clock
+
+        with patch.object(navigation.time, "monotonic", monotonic):
+            for _ in range(400):
+                self.clock += 0.5
+                asyncio.run(task.tick(client))
+                if task.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
+                    break
+        return client, task
+
+    def dead(self, client):
+        return [record for record in client.decision_history
+                if record["action"] == "navigation-exit-dead"]
+
+    def test_an_exit_that_does_nothing_is_closed_for_the_trip(self):
+        """Live, 2026-12-22: she applied a portal that was not there about
+        once a second for more than ten minutes."""
+        client, task = self.portal()
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertLess(self.applied, 25)
+        self.assertEqual(len(self.dead(client)), 1)
+        client, task = self.portal(way_round=True)
+        self.assertEqual(task.status, TaskStatus.COMPLETE, task.error)
+
+    def test_she_steps_on_the_trigger_of_an_exit_first(self):
+        client, task = self.portal(trigger=(1, 0))
+        self.assertEqual(task.status, TaskStatus.COMPLETE, task.error)
+        self.assertEqual(self.steps[:2], [(1, 0), (4, 0)])
+        self.assertEqual(self.dead(client), [])
+
+    def test_starting_on_the_trigger_costs_one_round(self):
+        client, task = self.portal(trigger=(3, 0))
+        self.assertEqual(task.status, TaskStatus.COMPLETE, task.error)
+        self.assertEqual(self.steps, [(4, 0), (3, 0), (4, 0)])
+
+    def test_a_trigger_that_makes_nothing_is_given_up(self):
+        client, task = self.portal(trigger=(1, 0), server=False)
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertEqual(self.steps.count((1, 0)), NavigateTask.EXIT_OPENINGS + 1)
+        self.assertEqual(len(self.dead(client)), 1)
+
+    def test_an_exit_in_a_creator_needs_its_pedestal(self):
+        def block(arch, x, y, *attrs):
+            return {"arch": arch, "attrs": {"x": [str(x)], "y": [str(y)],
+                                            **{k: [v] for k, v in attrs}}}
+        archetypes = {"plate": {"attrs": {"type": "17", "walk_on": "1"}},
+                      "maker": {"attrs": {"type": "42"}}}
+        maker = block("maker", 4, 4, ("connected", "9"))
+        plate = block("plate", 1, 2, ("connected", "9"), ("hp", "1"))
+        find = lambda *objects: navigation._exit_trigger(
+            maker, [(maker, None), *((obj, None) for obj in objects)], archetypes)
+        self.assertEqual(find(plate), (1, 2))
+        # Not one for monsters, one that wants an item, or another circuit's.
+        self.assertIsNone(find(
+            block("plate", 1, 2, ("connected", "9"), ("hp", "80")),
+            block("plate", 1, 2, ("connected", "9"), ("hp", "1"), ("slaying", "gem")),
+            block("plate", 1, 2, ("connected", "8"), ("hp", "1"))))
+
+    def test_every_exit_in_a_creator_has_a_trigger_she_can_reach(self):
+        """The authored maps: each such edge starts from its own map."""
+        from .test_bot import built_graph
+        graph = built_graph()
+        made = [edge for node in graph.nodes.values() for edge in node.edges
+                if edge.trigger is not None]
+        self.assertTrue(made)
+        for edge in made:
+            self.assertIn((edge.x, edge.y), {
+                near for x, y in graph._component(edge.source, edge.trigger)
+                for near in ((x + dx, y + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1))})
+
     def test_a_voyage_in_the_lap_does_not_hide_the_loop(self):
         client, task = self.world()
         seam = MapEdge("/yard", "/barn", 3, 2, kind="tile")
