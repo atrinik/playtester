@@ -7494,6 +7494,158 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         asyncio.run(task.tick(client))
         self.assertEqual(client.direct_moves, [])
 
+    def test_farm_patrol_goes_over_a_spawn_square_only_with_no_way_round(self):
+        # Live on 2026-12-22 a guard's spawn square in a corridor one square
+        # wide cut her off from the boss her quest step hunts beyond it.
+        client = self._combat_client()
+        task = self._patrol_farm(client, at=(1, 5), goal=(5, 5))
+        node = task.map_node
+        east = next(direction for direction, delta in
+                    c.DIRECTION_DELTAS.items() if delta == (1, 0))
+        # Open ground: round it.
+        node.occupied = {(2, 5), (5, 5)}
+        self.assertNotIn(task.patrol_step_direction((1, 5), (5, 5)),
+                         (0, east))
+        # One row: over it, but over nothing kept out or held.
+        node.terrain = {(x, 5): 1 for x in range(12)}
+        self.assertEqual(task.patrol_step_direction((1, 5), (5, 5)), east)
+        self.assertEqual(
+            task.patrol_step_direction((1, 5), (5, 5), {(2, 5)}), 0)
+        self.assertEqual(task.patrol_step_direction(
+            (1, 5), (5, 5), held=frozenset({(2, 5)})), 0)
+        node.automatic_exits = {(3, 5)}
+        self.assertEqual(task.patrol_step_direction((1, 5), (5, 5)), 0)
+
+    def test_farm_patrol_fights_the_guard_on_its_way_and_walks_on(self):
+        # The guard is not what she hunts, but it stands in her only way.
+        client = self._combat_client()
+        client.state.stats.update(hp=100, maxhp=100)
+        task = self._patrol_farm(client, at=(1, 5), goal=(9, 5))
+        task.target_pattern = re.compile("goblin captain", re.I)
+        task.map_node.terrain = {(x, 5): 1 for x in range(12)}
+        task.map_node.occupied = {(5, 5), (9, 5)}
+
+        def tick(guard=True):
+            m = client.state.map
+            m.tiles.clear()
+            if guard:
+                m.tile(8 + 5 - m.world_x, 8).objects[3] = MapObject(
+                    3, 1, 0, 0, name="goblin guard", target_id=300,
+                    target_hp=100)
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+
+        def step(guard=True):
+            sent = len(client.direct_moves)
+            tick(guard)
+            self.assertEqual(len(client.direct_moves), sent + 1)
+            dx, dy = c.DIRECTION_DELTAS[client.direct_moves[-1][0]]
+            client.state.map.world_x += dx
+            client.state.map.world_y += dy
+
+        step()
+        self.assertEqual(client.state.map.world_x, 2)
+        self.assertIsNone(task._engaged_target)
+        tick()
+        self.assertEqual(task._engaged_target[0], 300)
+        # It is dead: she walks on over its square to the captain's.
+        task.release_engagement(300)
+        client.state.target_id = 0
+        client.state.map.world_x = 4
+        for x in (5, 6, 7):
+            step(guard=False)
+            self.assertEqual(client.state.map.world_x, x)
+        self.assertNotIn("patrol-hold",
+                         [action for action, _ in client.recorded])
+
+    def test_farm_patrol_gives_up_past_spawn_squares_that_stay_taken(self):
+        # Someone she does not fight stands on each: she tries them, then
+        # they are walls, and the stall ends the patrol. She does not walk
+        # from one to the other for good, nor wait once per goal.
+        cases = (
+            # One row to two squares beyond.
+            ({(x, 5): 1 for x in range(12)}, {(4, 5)}, [(9, 5), (11, 5)]),
+            # A ring with two ways to one square.
+            ({(x, y): 1 for x in range(12) for y in range(3, 8)
+              if x in (0, 11) or y in (3, 7)}, {(6, 3), (6, 7)}, [(11, 5)]),
+            # A goal at either end of the row.
+            ({(x, 5): 1 for x in range(12)}, {(2, 5), (9, 5)},
+             [(0, 5), (11, 5)]),
+        )
+        for terrain, taken, patrol in cases:
+            with self.subTest(taken=taken), patch.object(
+                    time, "monotonic") as clock:
+                clock.return_value = 1000.0
+                client = self._combat_client()
+                client.state.stats.update(hp=100, maxhp=100, exp=500)
+                start = (0, 5) if (0, 5) not in patrol else (5, 5)
+                task = self._patrol_farm(client, at=start, goal=patrol[0])
+                task.patrol = patrol
+                task.map_node.terrain = terrain
+                task.map_node.occupied = set(taken)
+                m = client.state.map
+                bumps = 0
+                while clock.return_value < 1400 and not task.patrol_stalled:
+                    sent = len(client.direct_moves)
+                    asyncio.run(task.tick(client))
+                    if len(client.direct_moves) > sent:
+                        *_, to_x, to_y, _ = task._patrol_step_attempt
+                        if (to_x, to_y) in taken:
+                            bumps += 1
+                        else:
+                            m.world_x, m.world_y = to_x, to_y
+                    clock.return_value += 1.0
+                self.assertTrue(task.patrol_stalled)
+                self.assertEqual(
+                    bumps, len(taken) * task.SPAWN_WALL_BUMPS)
+                self.assertFalse(task._patrol_relaxed)
+                # A kill may have opened the way: she tries again.
+                client.state.stats["exp"] = 501
+                sent = len(client.direct_moves)
+                asyncio.run(task.tick(client))
+                self.assertFalse(task._spawn_bumps)
+                self.assertEqual(len(client.direct_moves), sent + 1)
+
+    def test_farm_patrol_counts_no_step_a_fight_moved_her_on_from(self):
+        # Her step onto the spawn square landed; a fight then took her
+        # elsewhere before the patrol looked again.
+        client = self._combat_client()
+        task = self._patrol_farm(client, at=(1, 5), goal=(9, 5))
+        task.map_node.terrain = {(x, 5): 1 for x in range(12)}
+        task.map_node.occupied = {(5, 5)}
+        for _ in range(task.SPAWN_WALL_BUMPS + 1):
+            task._patrol_step_attempt = ("/test", 4, 5, 5, 5, time.monotonic())
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+        self.assertFalse(task._spawn_bumps)
+
+    def test_farm_patrol_keeps_off_the_spawn_square_of_one_not_fought(self):
+        client = self._combat_client()
+        client.state.stats.update(hp=100, maxhp=100)
+        task = self._patrol_farm(client, at=(1, 5), goal=(11, 5))
+        task.map_node.terrain = {(x, 5): 1 for x in range(12)}
+        task.map_node.occupied = {(6, 5)}
+        client.state.map.tile(13, 8).objects[3] = MapObject(
+            3, 1, 0, 0, name="cave troll", target_id=300, target_hp=100)
+        task.aggressive_detection_ranges = {"cave troll": 3}
+        client.out_of_league_kinds = {"cave troll": time.monotonic() + 600}
+        task._last_action = 0
+        asyncio.run(task.tick(client))
+        self.assertEqual(client.direct_moves, [])
+
+    def test_farm_patrol_goes_into_a_passer_by_before_over_a_spawn(self):
+        client = self._combat_client()
+        task = self._patrol_farm(client, at=(0, 5), goal=(11, 5))
+        # A ring: a passer-by on the upper way, a spawn square on the lower.
+        task.map_node.terrain = {
+            (x, y): 1 for x in range(12) for y in range(3, 8)
+            if x in (0, 11) or y in (3, 7)}
+        task.map_node.occupied = {(6, 7)}
+        direction, through = task.patrol_step(
+            (0, 5), (11, 5), set(), {(6, 3): None})
+        self.assertTrue(through)
+        self.assertEqual(c.DIRECTION_DELTAS[direction], (0, -1))
+
     def test_farm_patrol_forgets_learned_blocks_that_cut_its_way(self):
         client = self._combat_client()
         task = self._patrol_farm(client)
