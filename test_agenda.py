@@ -16,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from . import (agenda, autoplay as autoplay_module, constants as c, lock_trials,
+from . import (agenda, ailments, autoplay as autoplay_module, constants as c, lock_trials,
                navigation, planner, quest_keys, reading, requirements)
 from .autoplay import AutoplayTask
 from .catalog_quest_tasks import (NPC, POLICIES, RECOMMENDED_QUEST_ORDER,
@@ -665,6 +665,42 @@ class OutingTests(AgendaFixture):
         again._circuit_since -= again.CIRCUIT_FIRST_SECONDS + 1
         self.assertTrue(self.start())
         self.assertEqual(again._outing.quest, MUSHROOM)
+
+    def test_a_carried_cure_is_used_on_the_way(self):
+        """The farm circuit cures her otherwise, and does not run now."""
+        self.open(MUSHROOM)
+        self.assertTrue(self.start())
+        state = self.client.state
+        state.place_item(Item(60, item_type=c.TYPE_POTION, quality=80,
+                              name="potion of cure sickness (lvl 15)"), state.player_tag)
+        state.statuses_known = True
+        state.statuses = {"poison:1": ailments.Status("poison:1", "poison", 90, time.time())}
+        walked, applied = [], []
+
+        async def walk(task, client):
+            walked.append(1)
+
+        async def apply(tag):
+            applied.append(tag)
+            state.statuses = {}
+
+        self.client.apply = apply
+        self.client.clear_actions = self.client.set_combat = mock.AsyncMock()
+        with mock.patch.object(QuestStepTask, "tick", walk):
+            # Not in a fight.
+            state.add_message(c.CHAT_TYPE_GAME, "ffffff",
+                              "giant rat hit you for 5 (-1) impact damage.")
+            self.tick()
+            self.assertEqual((walked, applied), ([1], []))
+            stamp, *rest = state.messages[-1]
+            state.messages[-1] = (stamp - 60.0, *rest)
+            self.tick()
+            self.tick()
+            self.assertEqual((walked, applied), ([1], [60]))
+            self.tick()
+        self.assertEqual((walked, applied), ([1, 1], [60]))
+        self.assertEqual(self.actions("trip-cure"),
+                         ["poison via=potion of cure sickness (lvl 15)"])
 
     def test_exploring_that_never_got_there_fails(self):
         self.graph.nodes["/valley/mill"] = node("/valley/mill", "/valley/barn")

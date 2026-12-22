@@ -377,6 +377,8 @@ class GameState:
     # Wall-clock time before which a paid-but-ineffective temple restoration
     # is not attempted again.
     paid_restoration_retry_until: float = 0.0
+    # The same for a disease (FarmCircuitTask._needs_disease_cure_purchase).
+    paid_cure_retry_until: float = 0.0
     # The cure-funding farm (navigation.cure_funding_farm): the wall-clock
     # time it started (0 while none runs), the deaths counted since and
     # the time up to which they are counted, when the cure first became

@@ -4051,6 +4051,10 @@ class ProtocolTests(unittest.TestCase):
             restored.load_character_memory("Sera")
             self.assertAlmostEqual(
                 restored.state.paid_restoration_retry_until, paid_until)
+            client.defer_paid_cure(paid_until)
+            restored.load_character_memory("Sera")
+            self.assertAlmostEqual(
+                restored.state.paid_cure_retry_until, paid_until)
             quarantine_until = time.time() + 3600
             client.quarantine_farm_zone("/dangerous/farm", quarantine_until)
             restored.load_character_memory("Sera")

@@ -283,6 +283,27 @@ class AilmentCureTests(unittest.TestCase):
         self.assertFalse(
             self.circuit._needs_disease_cure_purchase(self.client))
 
+    def test_a_paid_cure_that_failed_waits_across_a_restart(self):
+        self.rich()
+        self.suffer(("disease:tapeworms", "tapeworms", -1))
+
+        async def tick(client):
+            pass
+
+        kept = []
+        self.client.defer_paid_cure = kept.append
+        self.circuit._cure = SimpleNamespace(
+            tick=tick, error="temple service took payment but failed",
+            temple_cure=True, status=TaskStatus.FAILED)
+        asyncio.run(self.circuit._tick_running_service_now(self.client))
+        self.assertAlmostEqual(
+            kept[0], time.time() + self.circuit.PAID_RESTORATION_RETRY_SECONDS, delta=5)
+        # The restart rebuilds the circuit; her memory keeps the wait.
+        self.circuit._cure_retry_at = 0.0
+        self.assertTrue(self.circuit._needs_disease_cure_purchase(self.client))
+        self.client.state.paid_cure_retry_until = kept[0]
+        self.assertFalse(self.circuit._needs_disease_cure_purchase(self.client))
+
 
 class CapabilitySourceTests(unittest.TestCase):
     """A source without effect gives way to the next one

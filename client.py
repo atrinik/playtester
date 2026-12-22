@@ -805,6 +805,11 @@ class AtrinikClient:
             except (TypeError, ValueError):
                 self.state.paid_restoration_retry_until = 0.0
             try:
+                self.state.paid_cure_retry_until = max(
+                    0.0, float(record.get("paid_cure_retry_until", 0.0) or 0.0))
+            except (TypeError, ValueError):
+                self.state.paid_cure_retry_until = 0.0
+            try:
                 self.state.cure_funding_farm_since = max(0.0, float(
                     record.get("cure_funding_farm_since", 0.0) or 0.0))
                 self.state.cure_funding_farm_deaths = max(0, int(
@@ -1010,6 +1015,7 @@ class AtrinikClient:
             self.state.heal_restock_retry_until = 0.0
             self.state.apartment_storage = []
             self.state.paid_restoration_retry_until = 0.0
+            self.state.paid_cure_retry_until = 0.0
             self.state.cure_funding_farm_since = 0.0
             self.state.cure_funding_farm_deaths = 0
             self.state.cure_funding_farm_counted_at = 0.0
@@ -1367,6 +1373,16 @@ class AtrinikClient:
         self._runtime_memory.setdefault(character, {})[
             "paid_restoration_retry_until"] = (
                 self.state.paid_restoration_retry_until)
+        self._persist_character_memory()
+
+    def defer_paid_cure(self, until: float) -> None:
+        """As ``defer_paid_restoration``, for a priest's cure of a disease."""
+        self.state.paid_cure_retry_until = max(0.0, float(until))
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})[
+            "paid_cure_retry_until"] = self.state.paid_cure_retry_until
         self._persist_character_memory()
 
     def set_cure_funding_farm(self, *, since: float, deaths: int = 0,

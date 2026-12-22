@@ -18990,7 +18990,9 @@ class FarmCircuitTask(BotTask):
         return (self._disease_suspected and bool(self._disease_costs(client)) and
                 not self._disease_cures(client) and
                 BuyShopUpgradeTask.wallet_value(client) >= 3_000 and
-                self.clock() >= self._cure_retry_at)
+                self.clock() >= self._cure_retry_at and
+                time.time() >= float(getattr(
+                    client.state, "paid_cure_retry_until", 0.0) or 0.0))
 
     def _new_disease_cure(self) -> NavigateThenTask:
         return mark_essential(NavigateThenTask(
@@ -21175,6 +21177,11 @@ class FarmCircuitTask(BotTask):
                         self._cure_retry_at = self.clock() + (
                             self.PAID_RESTORATION_RETRY_SECONDS if paid
                             else 60.0)
+                        deferrer = getattr(client, "defer_paid_cure", None)
+                        if paid and deferrer is not None:
+                            # Survives restarts, which rebuild this task.
+                            deferrer(time.time() +
+                                     self.PAID_RESTORATION_RETRY_SECONDS)
                     else:
                         self._cure_retry_at = self.clock() + 1800.0
                 elif getattr(self._cure, "temple_cure", False):
