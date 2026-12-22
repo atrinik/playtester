@@ -68,15 +68,17 @@ kept, so a restart resumes where she was.
 When a quest's place is out of reach, `quest_keys.next_key` looks for keys that
 open a way. It considers every named monster that hands its key to whoever
 kills it (`WorldGraph.key_carriers`) and is no stronger than her combat level.
-From these it keeps the fewest keys that together open the way, leaving out the
-strongest carrier first, and picks one whose carrier she can walk up to now. A
+From these it drops every key the way opens without, the strongest carrier's
+first, and picks one whose carrier she can walk up to now. A
 key behind another key's door is therefore fetched second. Doors that ask for a
 key by its name count too.
 
 The search takes several whole-world passes, so it runs on the planner worker,
 once per set of keys she holds. The trip itself is the farm's key hunt
-(`navigation.KeyHuntTask`), fought with her farming build. A failed hunt waits
-like any other trip.
+(`navigation.KeyHuntTask`), fought with her farming build, so it starts only from
+a running farm circuit. Its walk may cross hazard maps as a quest's walk does. A
+failed hunt waits like any other trip. It also backs off the farm's own hunts for
+that key, and theirs back off this one (`note_key_hunt`).
 
 Not covered yet: levers, buttons and doors opened by what a sign says. She
 records what she would try at each one, and tries them only with the owner's

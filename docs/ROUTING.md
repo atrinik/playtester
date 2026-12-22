@@ -2167,6 +2167,9 @@ the killer's inventory unless she already carries one
 once per character, and this key is not). Nothing went to get it, so the
 farm choice only ever found no route there.
 
+Autoplay's chooser starts the same hunt for a quest behind a locked door
+(AUTOPLAY.md, "Keys for locked quest doors"), with the same records and back-off.
+
 - **Carriers.** `WorldGraph.build` records `key_carriers`: lock id to
   `KeyCarrier` (map, spawn square, monster name, authored level, key name)
   (`_monster_key_carriers`). Only one kind of carrier counts: a hostile
@@ -2197,7 +2200,8 @@ farm choice only ever found no route there.
   | `king_rhun_vault` | stone giant king Rhun (30) | `old_outpost_a_0203` |
   | `underground_city_key1` | Vlassa (40) | `underground_city_4_0` |
   | `underground_city_key_drow` | drow annihilator (56) | `underground_city_5_2_-1` |
-  | `zechna_temple_key1` | demilich master researcher (58) | `zechna_temple_0_1` |
+  | the door's key by its name (`name:KEY`) | the carrier of a key with that name | |
+| `zechna_temple_key1` | demilich master researcher (58) | `zechna_temple_0_1` |
   | `zechna_temple_key2` | skeleton mage master (79) | `zechna_temple_0_0_-1` |
   | `zechna_temple_key3` | dread gazer master (101) | `zechna_temple_1_1_-3` |
   | `zechna_temple_key4` | raas master (105) | `zechna_temple_1_1_-3` |

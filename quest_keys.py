@@ -2,9 +2,9 @@
 
 A quest's place can lie behind several locks whose keys sit behind each
 other: a named monster holds the key to the door that shuts off the next
-one. ``next_key`` works out, from the world graph alone, the fewest keys she
-is strong enough to fetch that open a way there, and the first of them she
-can get to now. ``agenda.py`` asks once per set of keys she holds, on the
+one. ``next_key`` works out, from the world graph alone, keys she is strong
+enough to fetch that open a way there, none of them needless, and the first of
+them she can get to now. ``agenda.py`` asks once per set of keys she holds, on the
 planner worker, and autoplay fetches that key (navigation.KeyHuntTask).
 """
 
@@ -12,19 +12,22 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
-from . import unlocks
+from . import planner, unlocks
+from .requirements import NAME_LOCK_PREFIX
 
 
 def fetchable(graph: Any, access: Iterable[str], level: int) -> dict[str, tuple]:
     """Per lock she lacks: the carriers of its key up to ``level``, weakest
-    first. A key whose name fits several locks never shows in her access."""
+    first. A key whose name fits several locks never shows in her access,
+    except for a lock that asks for that very name."""
     ambiguous = unlocks.ambiguous_aliases(getattr(graph, "access_item_names", {}) or {})
     found = {}
     for lock_id, carriers in (getattr(graph, "key_carriers", {}) or {}).items():
         kept = tuple(sorted(
             (carrier for carrier in carriers
              if 0 < carrier.level <= level and
-             carrier.key_name.casefold().strip() not in ambiguous),
+             (lock_id.startswith(NAME_LOCK_PREFIX) or
+              carrier.key_name.casefold().strip() not in ambiguous)),
             key=lambda carrier: (carrier.level, carrier.map_path, carrier.x, carrier.y)))
         if kept and lock_id not in access:
             found[lock_id] = kept
@@ -42,6 +45,8 @@ def next_key(graph: Any, origin: tuple[str, tuple[int, int]], access: frozenset[
     source, xy = origin
 
     def opens(keys: set[str]) -> bool:
+        # An urgent route waits for one search, not for all of them.
+        planner.serve_urgent()
         return all(goal in graph.reachable_maps(
             source, xy, allow_locked=access | keys, stop_maps={goal}) for goal in goals)
 

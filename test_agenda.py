@@ -27,6 +27,7 @@ from .quests import QuestObjective
 from .model import Item, QuestPartProgress, QuestProgress
 from .navigation import FarmCircuitTask, WorldGraph
 from .tasks import BotTask, ManaCrystal, TaskStatus
+from .web_server import DashboardState
 
 HOME = "/town/square"
 CRYSTAL = "Gandyld's Mana Crystal"
@@ -311,8 +312,43 @@ class QuestKeyTests(AgendaFixture):
                                return_value=[ROD]):
             self.assertEqual(self.agenda.choose(self.client).kind, agenda.KEY)
 
+    def test_a_farms_failed_hunt_or_a_closed_map_waits(self):
+        self.shut()
+        self.client.record_action("key-hunt-failed", "outer from Den Mother on /den: no key")
+        self.assertIsNone(self.agenda.choose(self.client))
+        self.assertIn("hunted lately", self.agenda.why)
+        self.client.decision_history.clear()
+        self.client.state.farm_zone_quarantine["/den"] = time.time() + 60
+        self.assertIsNone(self.agenda.choose(self.client))
+        self.assertIn("stays off /den", self.agenda.why)
+
+    def test_no_key_is_chosen_while_she_does_not_farm(self):
+        self.shut()
+        self.assertIsNone(self.agenda.choose(self.client, farming=False))
+        self.assertEqual(self.asked, [])
+
+    def test_a_lock_that_asks_for_a_name_is_told_from_a_longer_one(self):
+        self.client.record_action(
+            "key-hunt-failed", "name:brass key ring from Jailer on /cell: no key")
+        now = time.time()
+        self.assertGreater(navigation.key_hunt_retry_at(self.client, "name:brass key ring"), now)
+        self.assertLess(navigation.key_hunt_retry_at(self.client, "name:brass key"), now)
+        for action, detail in (
+                ("key-hunt-start", "name:brass key from Den Mother (level 20) on /den 2,0"),
+                ("key-hunt-failed", "name:brass key from Den Mother on /den: no key"),
+                ("key-hunt-dropped", "name:brass key from Den Mother on /den: handover"),
+                ("key-hunt-done", "name:brass key from Den Mother on /den"),
+                # As older versions wrote it.
+                ("key-hunt-failed", "outer Den Mother on /den: no key")):
+            found = DashboardState.KEY_HUNT_RECORDS[action].match(detail)
+            self.assertEqual((found["lock"], found["carrier"], found["map"]),
+                             ("outer" if detail[0] == "o" else "name:brass key",
+                              "Den Mother", "/den"))
+
     def test_an_undecided_plan_starts_nothing_else(self):
         self.shut()
+        # Not even a due exploring trip.
+        self.graph.nodes["/valley/mill"] = node("/valley/mill")
         self.answer = (False, None)
         self.assertIsNone(self.agenda.choose(self.client))
         self.assertIn("working out which keys", self.agenda.why)
@@ -700,11 +736,29 @@ class OutingTests(AgendaFixture):
         circuit = FarmCircuitTask(lanes(), [("/valley/farm", "rat")])
         self.task.phase, self.task.child = "adaptive-farming", circuit
         self.task._circuit, self.task._circuit_since = circuit, -1e9
-        self.task.agenda.choose = lambda client: choice
+        asked = []
+        self.task.agenda.choose = lambda client, farming: asked.append(farming) or choice
         with mock.patch.object(navigation.KeyHuntTask, "start", mock.AsyncMock()):
             self.assertTrue(asyncio.run(self.task._start_outing(self.client)))
-        self.assertEqual(self.task.phase, agenda.KEY)
-        self.assertEqual((self.task.child.carrier, self.task.child.lock_id), (carrier, "outer"))
+        hunt = self.task.child
+        self.assertEqual((self.task.phase, asked), (agenda.KEY, [True]))
+        self.assertEqual((hunt.carrier, hunt.lock_id), (carrier, "outer"))
+        # Packs on the only road stop it no more than a quest's walk.
+        self.assertTrue(hunt.navigation.allow_ranged_hazard_fallback)
+        # The farm's own hunts see its start and how it ended.
+        self.assertEqual(self.actions("key-hunt-start"),
+                         ["outer from Den Mother (level 20) on /den 2,0"])
+        asyncio.run(self.task._end_outing(self.client, agenda.FAILED, "no key"))
+        self.assertEqual(self.actions("key-hunt-failed"),
+                         ["outer from Den Mother on /den: no key"])
+        self.assertGreater(navigation.key_hunt_retry_at(self.client, "outer"),
+                           time.time() + navigation.KEY_HUNT_RESTART_SECONDS)
+
+    def test_with_no_farm_circuit_no_key_is_fetched(self):
+        asked = []
+        self.task.agenda.choose = lambda client, farming: asked.append(farming)
+        self.assertFalse(self.start())
+        self.assertEqual(asked, [False])
 
     def test_exploring_visits_maps_with_nothing_to_read(self):
         self.graph.nodes["/valley/mill"] = node("/valley/mill", "/valley/barn")

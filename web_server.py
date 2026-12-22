@@ -354,16 +354,18 @@ class DashboardState:
 
     # A key hunt's records (FarmCircuitTask, KeyHuntTask), each detail
     # starting with the lock id, and how the key_hunts panel reads them.
+    # An id by a key's name has spaces of its own and ends at "from".
+    KEY_HUNT_LOCK = r"^(?P<lock>name:.+?(?= from )|\S+)"
     KEY_HUNT_RECORDS = {
         "key-hunt-start": re.compile(
-            r"^(?P<lock>\S+) from (?P<carrier>.+?) \(level (?P<level>\d+)\) on "
+            KEY_HUNT_LOCK + r" from (?P<carrier>.+?) \(level (?P<level>\d+)\) on "
             r"(?P<map>/\S+) (?P<x>\d+),(?P<y>\d+)$"),
         "key-hunt-failed": re.compile(
-            r"^(?P<lock>\S+) (?P<carrier>.+?) on (?P<map>/\S+): (?P<reason>.*)$"),
+            KEY_HUNT_LOCK + r" (?:from )?(?P<carrier>.+?) on (?P<map>/\S+): (?P<reason>.*)$"),
         "key-hunt-dropped": re.compile(
-            r"^(?P<lock>\S+) (?P<carrier>.+?) on (?P<map>/\S+): (?P<reason>.*)$"),
+            KEY_HUNT_LOCK + r" (?:from )?(?P<carrier>.+?) on (?P<map>/\S+): (?P<reason>.*)$"),
         "key-hunt-done": re.compile(
-            r"^(?P<lock>\S+) from (?P<carrier>.+?) on (?P<map>/\S+)$"),
+            KEY_HUNT_LOCK + r" from (?P<carrier>.+?) on (?P<map>/\S+)$"),
     }
     KEY_HUNT_FALLBACK = "key-hunt-threat-fallback"
 

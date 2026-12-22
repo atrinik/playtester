@@ -12,7 +12,8 @@ import time
 from . import (agenda, curiosity, guidance, reading, route_events, self_improvement,
                unlocks)
 from .client import AtrinikClient
-from .catalog_quest_tasks import POLICIES, QuestStepTask, trip_failure
+from .catalog_quest_tasks import (POLICIES, QuestStepTask, allow_quest_transit,
+                                  trip_failure)
 from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          FarmCircuitTask, NavigateTask, NavigateThenTask, RecoveryTask,
                          _ArriveTask,
@@ -25,7 +26,7 @@ from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          settle_cure_funding_farm,
                          WorldGraph, analyzer_farm_selection,
                          farm_home_first, farm_home_walk,
-                         farming_unsafe_reason, food_reserve, hungry,
+                         farming_unsafe_reason, food_reserve, hungry, note_key_hunt,
                          PLANNING, TempleFoodPlanner)
 from .alerts import HUNGRY_FOOD
 from .hunger import food_obsolete
@@ -292,7 +293,8 @@ class AutoplayTask(BotTask):
                 client.record_action("autoplay-trips-wait", hold)
             self.agenda.why = hold
             return False
-        choice = self.agenda.choose(client)
+        choice = self.agenda.choose(
+            client, farming=isinstance(self.child, FarmCircuitTask))
         if choice is None:
             return False
         if choice.kind == agenda.QUEST:
@@ -303,10 +305,10 @@ class AutoplayTask(BotTask):
                 combat_build=str(getattr(client, "active_build", "") or ""),
                 whole=choice.one_way)
         elif choice.kind == agenda.KEY:
-            # Fought as the farm circuit fights, with its build and margins.
-            circuit = (self.child if isinstance(self.child, FarmCircuitTask) else
-                       FarmCircuitTask(self.graph, [(choice.carrier.map_path, "")]))
-            task = circuit.key_trip(choice.carrier, choice.lock_id)
+            # Fought as the farm circuit fights, with its build and margins;
+            # its walk crosses hazard maps as a quest's does.
+            task = self.child.key_trip(choice.carrier, choice.lock_id)
+            allow_quest_transit(task.navigation, client)
         else:
             task = reading.ExploreTask(self.graph, choice.maps, label=choice.label,
                                        safety=self.safety)
@@ -319,6 +321,8 @@ class AutoplayTask(BotTask):
         except ConnectionError:
             self.child = None
             raise
+        if choice.kind == agenda.KEY:
+            note_key_hunt(client, task)
         self._outing = choice
         self._outing_since, self._outing_epoch = now, time.time()
         return True
@@ -333,6 +337,8 @@ class AutoplayTask(BotTask):
                 choice = dataclasses.replace(choice, maps=tuple(sorted(child.reached)))
             else:
                 ended, why = agenda.FAILED, f"she never got to {choice.maps[0]}"
+        if choice.kind == agenda.KEY:
+            note_key_hunt(client, child, "done" if ended == agenda.DONE else why or ended)
         waits = self.agenda.finish(client, choice, ended, why, since=self._outing_epoch)
         client.record_action(
             f"autoplay-trip-{ended}",
