@@ -65,7 +65,8 @@ REFUSAL_ACTIONS = frozenset({
     "farm-area-quarantine", "farm-route-death-hold", "recovery-home-unsafe-route",
 })
 COMBAT_ACTIONS = frozenset({
-    "farm-pack-cast", "farm-pack-split", "navigation-pack-split",
+    "farm-pack-cast", "lone-cast", "navigation-pressed",
+    "farm-pack-split", "navigation-pack-split",
     "navigation-cornered-cast", "navigation-cornered-fight",
     "cornered-breakout", "cornered-breakout-cast", "pursued-cast",
     "pursued-stand", "pursued-stand-cast", "pursued-stand-declined",
@@ -115,12 +116,12 @@ TICKED_ATTRIBUTES = ("child", "navigation", "dialog", "task", "chest_navigation"
                      "return_navigation", "settlement", "retrieve", "then_retrieve",
                      "_leg")
 # Held but never ticked as tasks of their own, so never followed by the
-# RUNNING fallback: a walk's hidden cone helper, a recovery's standing
+# RUNNING fallback: a walk's hidden attack helper, a recovery's standing
 # guard, defence walk and services holder, and autoplay's set-aside child.
-# Tasks held but never ticked: a walk's cone helper, a recovery's guard and
+# Tasks held but never ticked: a walk's attack helper, a recovery's guard and
 # holder, a stalled child kept for its watch, and the paused farm a service
 # trip keeps only for its recall bookkeeping (recall_first / recall_home).
-NOT_TICKED = frozenset({"_cone_helper", "guard", "_defense", "services", "_stall_child",
+NOT_TICKED = frozenset({"_attack_helper", "guard", "_defense", "services", "_stall_child",
                         "recall_first", "recall_home"})
 
 
@@ -135,7 +136,7 @@ def _children(task: BotTask) -> list[BotTask]:
     (TICKED_ATTRIBUTES), a NavigateTask's voyage dialogue, and any other
     task it holds that is RUNNING (not NOT_TICKED). A recovery ticks its walk home and its services holder's
     services, never its standing guard or defence (which stay ready) as
-    tasks of their own; a walk's hidden cone helper is not a task she
+    tasks of their own; a walk's hidden attack helper is not a task she
     runs either."""
     if isinstance(task, RecoveryTask):
         found = [task._home_walk] if _live(getattr(task, "_home_walk", None)) else []
@@ -491,7 +492,7 @@ def _danger(client: Any, farm: FarmTask | None) -> dict[str, Any]:
     """Her graded danger (FarmTask.danger_outlook; owner request,
     2026-12-21: make it visible): her outlook now, her last graded fight
     line and how she last fought a pack as a non-caster build
-    (melee_pack_fight), the cone she clears packs with, and her learned
+    (attack_now), the cone she clears packs with, and her learned
     bursts (GameState.combat_kinds), worst first."""
     stats = client.state.stats
     maxhp = max(1, int(stats.get("maxhp", 1) or 1))
@@ -545,8 +546,8 @@ def combat(client: Any, engine: Any, graph: Any) -> dict[str, Any]:
     offensive casts and the ledger's last casts, splits and flights."""
     tasks = task_tree(engine)
     walk = _first(tasks, NavigateThenTask)
-    helper = getattr(walk, "_cone_helper", None) if walk is not None else None
-    # Her farm, not the walk's hidden cone helper (a FarmTask too).
+    helper = getattr(walk, "_attack_helper", None) if walk is not None else None
+    # Her farm, not the walk's hidden attack helper (a FarmTask too).
     farm = next((task for task in tasks
                  if isinstance(task, FarmTask) and task is not helper), None)
     safety = (getattr(farm, "safety", None) or getattr(walk, "safety", None) or
