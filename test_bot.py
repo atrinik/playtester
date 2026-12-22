@@ -62467,6 +62467,40 @@ class AttackOnTheWayTests(unittest.TestCase):
                 self.assertLess(sum(paused), 30)
                 self.assertEqual(commits, 0)
 
+    def test_boxed_in_with_losing_heals_she_fights_on(self):
+        """Walled in with one she is hurting, her heals start to lose: the
+        fight on her way ends, and the cornered rule takes it up within
+        seconds, however often she heals."""
+        client, walk = self.walk(self.base.CORNER[0], sp=20,
+                                 walls=self.base.CORNER_WALLS)
+        offset = time.time() - self.now
+        maxhp = hp = client.state.stats["maxhp"]
+        quiet = longest = 0
+        with patch("time.time", lambda: self.now + offset):
+            for tick in range(100):
+                self.now += 0.5
+                walk.navigation._last_progress = self.now
+                self.hits(client, damage=12)
+                hp = max(1, hp - 12)
+                client.state.stats["hp"] = hp
+                if tick % 4 == 0:
+                    client.state.messages.append((
+                        time.time(), 2, "", "You hit kobold for 9 (0) with slash."))
+                fired, orders = len(client.fired), len(client.combat)
+                with patch("atrinik_bot.navigation.healing_outpaced",
+                           lambda *_: tick >= 16):
+                    self.base.defend(client, walk)
+                if 43 in [tag for _, tag in client.fired[fired:]]:
+                    hp = min(maxhp, hp + 60)
+                    client.state.stat_observed_at = {
+                        "action_time": self.now + 0.01}
+                    client.state.messages.append((
+                        time.time(), 2, "", "You are healed for 60 hit points."))
+                quiet = 0 if True in client.combat[orders:] else quiet + 1
+                if tick >= 16:
+                    longest = max(longest, quiet)
+        self.assertLess(longest, 24)  # 12 s
+
     def test_she_walks_on_when_the_fight_is_no_longer_worth_it(self):
         def futile(client, walk):
             walk._attack_helper._cone_futile_ids.update(

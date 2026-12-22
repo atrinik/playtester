@@ -8645,10 +8645,11 @@ class NavigateThenTask(BotTask):
         safety_hold = not safe and (not starving_without_food(client) or
                                     heal_waiting(client))
         if (safety_hold and (safety_action_issued or heal_waiting(client)) and
-                time.monotonic() - self._pressed_at[0] <
-                self.PRESSED_PAUSE_SECONDS):
-            # Healing up after a fight she left (_pressing) is not being
-            # cornered: she walks on once healed, not back into it.
+                time.monotonic() < self._pressed_pause_until):
+            # Healing up after a fight that got nowhere (_press_stalled) is
+            # not being cornered: she walks on once healed, not back into
+            # it. A fight that ended otherwise keeps the cornered rule:
+            # boxed in with her heals losing, she fights.
             self._last_moved_at = time.monotonic()
         # A pack on her way (COMBAT.md, "Packs on a walk"): where she would
         # fight it (no hold-fire: pressed, cornered, an approach stand,
