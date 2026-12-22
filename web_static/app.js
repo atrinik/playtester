@@ -1902,7 +1902,11 @@ function knowledgeModel() {
   };
   const hub = (kind, label) => add(`hub:${kind}`, kind, label, { hub: true }).id;
   for (const key of Object.keys(TOPICS)) add(`topic:${key}`, "topic", TOPICS[key], { topic: true });
-  const here = (live.map || {}).path;
+  // Where she is, once the server has placed her map (it does on its next
+  // answer); until then where she was, so no stand-in place comes and goes.
+  const now = (live.map || {}).path;
+  if (now && places[now]) mind.herePath = now;
+  const here = mind.herePath && places[mind.herePath] ? mind.herePath : "";
   const hereId = here ? place(here) : "";
   const byWorld = new Map();
   for (const w of k.world || []) {

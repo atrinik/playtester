@@ -72,7 +72,11 @@ Each region links to the region it lies in, and the regions above a region
 shown are drawn too, so a town hangs off its island. Maps in no region go
 under "Elsewhere"; there a place is one name in one folder (the
 overworld's tiles, all "World", are one place; a "Cellar" in another
-folder is another). The journal, quests,
+folder is another). So a dungeon in no named region, spread over many maps
+of one folder, is one place, and its name a place name to link by.
+
+The page marks where she is only once the server has placed her map (in
+its next answer); until then her mark stays where she was. The journal, quests,
 combat lessons and leads without a place have their own groups.
 
 **About links** (`knowledge_links.py`). The server matches each text's

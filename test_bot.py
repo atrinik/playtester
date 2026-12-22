@@ -41516,6 +41516,9 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("for (let up = mind.parentOf(id), depth = 0; up && depth < 16; up = mind.parentOf(up), depth++) if (!mind.open.has(up)) at = up;", section)
         self.assertIn("if (mind.open.has(id)) mind.open.delete(id); else mind.open.add(id);", section)
         self.assertIn("for (const id of [model.here, ...ancestors(model.here)]) mind.open.add(id);", section)
+        # Only a map the server placed is where she is (no stand-in place
+        # for a map it has not answered for yet, which would reopen groups).
+        self.assertIn("if (now && places[now]) mind.herePath = now;", section)
         self.assertIn('$("#m-graph-collapse").onclick = () => { mind.open.clear();', section)
         self.assertIn('g.setAttribute("aria-expanded", String(open));', section)
         # By topic regroups the same nodes; the choice is kept per device.
@@ -41749,6 +41752,11 @@ class MindLinksTests(unittest.TestCase):
         self.assertEqual(places["/wild/tile_1_1"], places["/wild/tile_1_2"])
         self.assertEqual(places["/wild/tile_1_1"]["key"], "/wild|Wilds")
         self.assertNotEqual(places["/sea/house_2"]["key"], places["/east/house_3"]["key"])
+        # A name in one folder outside regions is one place, and a term.
+        links = self.kl.about_links(found, [{"id": 1, "kind": "sign", "name": "sign",
+                                             "map": "/vell/fen_1", "text": "Beware the Wilds."}],
+                                    [], [], [])
+        self.assertEqual([x["to"] for x in links], ["place:/wild|Wilds"])
         self.assertEqual(places["/elsewhere/cellar_b"],
                          {"key": "/elsewhere/cellar_b", "name": "cellar b", "region": ""})
         # Each region with its named ancestors, so a town hangs off its island.
