@@ -58,6 +58,8 @@ class PartPolicy:
     # The step is done once her quest crystal holds this much: the crystals
     # before and after it share one name.
     capacity: int = 0
+    # The step's item shows this face: the item before it has the same name.
+    face: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,9 +123,9 @@ def _dialog(npc: str, *, place: Place | None = None,
 def _part(action: Action, npc: str = "", uid: str = "", *,
           turnin_choices: tuple[str, ...] = (),
           objective_pattern: str = "", level: int = 0,
-          capacity: int = 0) -> PartPolicy:
+          capacity: int = 0, face: str = "") -> PartPolicy:
     return PartPolicy(action, npc, NPC.get(npc), uid, turnin_choices,
-                      objective_pattern, level, capacity)
+                      objective_pattern, level, capacity, face)
 
 
 POLICIES: dict[str, QuestPolicy] = {
@@ -146,7 +148,8 @@ POLICIES: dict[str, QuestPolicy] = {
             "The Flash": _part(_dialog("Albar"), "Albar", "report_flash"),
             "A Clear Crystal": _part(Action("buy", _p("/shattered_islands/world_6_51", 15, 16), "Morg'eean", "clear crystal"), "Albar", "get_clear_crystal"),
             "Ancient Wood": _part(_dialog("Silmedsen", object_arch="silmedsen_potion_bottle"), "Albar", "get_wood"),
-            "The Thirsty Tree": _part(Action("apply", _p("/shattered_islands/world_13_5", 7, 10), item="potion bottle"), "Silmedsen", "get_morliana_water"),
+            "The Thirsty Tree": _part(Action("apply", _p("/shattered_islands/world_13_5", 7, 10), item="potion bottle"), "Silmedsen", "get_morliana_water",
+                                      face="potion_cyan.101"),
         }),
     "Crazymix's Alchemical Reagents": QuestPolicy(
         "Crazymix's Alchemical Reagents", _dialog("Crimdon Crazymix"), {
@@ -180,7 +183,9 @@ POLICIES: dict[str, QuestPolicy] = {
         "Galann's Revenge", _dialog("Galann Strongfist"), {
             "Enemy of the Past": _part(Action(
                 "kill", _p("/shattered_islands/strakewood_island/old_outpost/old_outpost_0202", 12, 20),
-                target="Torathog", patrol=((12, 20),)), "Galann Strongfist", "kill_torathog"),
+                target="Torathog", patrol=((12, 20),)), "Galann Strongfist", "kill_torathog",
+                # Trolls stand on the way there, as for the crystal's pool.
+                level=30),
         }),
     # Each part dips the crystal in a concoction pool (the pool's apply
     # script, pool_concoction.py). The second pool is in King Rhun's vault,
@@ -652,13 +657,15 @@ class ArrivedTask(BotTask):
 
 
 def defended_walk(graph: WorldGraph, place: Place,
-                  client: AtrinikClient | None = None) -> NavigateThenTask:
+                  client: AtrinikClient | None = None, *,
+                  tolerance: int = 0) -> NavigateThenTask:
     """Walk to a quest place, fighting back and healing early on the way;
     with ``client``, across hazard maps from her level (allow_quest_transit)."""
     heal, flee = DialogAtTask.HAZARD_SAFETY
     walk = NavigateThenTask(
         graph, place.map_path, ArrivedTask(), destination_xy=(place.x, place.y),
         combat_approach=True, safety=SafetyPolicy(heal_below=heal, flee_below=flee))
+    walk.navigation.tolerance = tolerance
     if client is not None:
         allow_quest_transit(walk.navigation, client)
     return walk
@@ -798,7 +805,7 @@ class AcquireContainerItemTask(BotTask):
             self.last_action = time.monotonic()
             return
         container_names = re.compile(
-            r"\b(chest|box|luggage|cabinet|drawer|barrel|sack|bag|bookcase|bookshelf)\b",
+            r"\b(chest|box|luggage|cabinet|desk|drawer|barrel|sack|bag|bookcase|bookshelf)\b",
             re.I)
         container = next((i for i in client.state.ground
                           if i.tag not in self.opened and
@@ -1096,13 +1103,14 @@ class CatalogQuestTask(BotTask):
 
     @staticmethod
     def _has_objective(client: AtrinikClient, objective: QuestObjective,
-                       pattern_override: str = "") -> bool:
+                       pattern_override: str = "", face: str = "") -> bool:
         if objective.kind != "item":
             return False
         pattern = re.compile(pattern_override or objective.name or
                              objective.archetype.replace("_", " "), re.I)
         return sum(i.quantity for i in client.state.inventory
-                   if pattern.search(i.name)) >= objective.quantity
+                   if pattern.search(i.name) and
+                   (not face or client.faces.get(i.face) == face)) >= objective.quantity
 
     async def _crystal_ready(self, client: AtrinikClient, capacity: int) -> bool | None:
         """Whether her quest crystal holds ``capacity``; None while she
@@ -1324,7 +1332,7 @@ class CatalogQuestTask(BotTask):
         objectives = definition.objectives if definition else []
         live = next((p for p in quest.parts if p.name == part_name), None)
         satisfied = bool(objectives) and all(
-            self._has_objective(client, objective, policy.objective_pattern)
+            self._has_objective(client, objective, policy.objective_pattern, policy.face)
             if objective.kind == "item"
             else bool(live and live.current is not None and live.required is not None
                       and live.current >= live.required)
@@ -1364,7 +1372,8 @@ class QuestStepTask(CatalogQuestTask):
     or finished), so her survival checks, her shops and the chooser get
     their turn before the next step, which resumes from the journal. It
     fails after MAX_CHILDREN trips and talks that changed nothing. Autoplay
-    ends it on a death, an emergency recall and its time limit.
+    ends it on a death, an emergency recall and its time limit. A quest in
+    a place she cannot walk home from runs to its end (``whole``).
     """
 
     MAX_CHILDREN = 6
@@ -1373,12 +1382,14 @@ class QuestStepTask(CatalogQuestTask):
     # Steps whose own task walks undefended: a defended walk goes first.
     BARE_WALKS = frozenset({"apply", "buy", "container", "container_sweep"})
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, whole: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
+        self.whole = whole
         self._journal: tuple | None = None
         self._children = 0
         self._last_child: BotTask | None = None
         self._ended_at = 0.0
+        self._walks_to_start = False
 
     def _journal_now(self, client: AtrinikClient) -> tuple:
         quest = client.state.quests.get(self.policy.name)
@@ -1391,14 +1402,27 @@ class QuestStepTask(CatalogQuestTask):
         if (client is not None and action.kind in self.BARE_WALKS and
                 action.place is not None and
                 client.state.map.path != action.place.map_path):
-            return defended_walk(self.graph, action.place, client)
+            # A merchant stands on his own square.
+            return defended_walk(self.graph, action.place, client,
+                                 tolerance=2 if action.kind == "buy" else 0)
         return super()._new_action_task(action, part_name, client=client)
 
     async def tick(self, client: AtrinikClient) -> None:
+        if self.child is not None and self.policy.start.kind == "visit":
+            # The place itself starts the quest and moves her off its
+            # square, so the walk never arrives: the journal says so.
+            if self.policy.name not in client.state.quests:
+                self._walks_to_start = True
+                if time.monotonic() - self.last_request > 3.0:
+                    await client.request_quests()
+                    self.last_request = time.monotonic()
+            elif self._walks_to_start:
+                self.complete()
+                return
         if self.child is None and client.state.quests_loaded:
             now = self._journal_now(client)
-            if self._journal is None:
-                self._journal = now
+            if self._journal is None or self.whole and now != self._journal:
+                self._journal, self._children = now, 0
             elif now != self._journal:
                 self.complete()
                 return
@@ -1406,6 +1430,11 @@ class QuestStepTask(CatalogQuestTask):
                 return
             elif self._children >= self.MAX_CHILDREN:
                 self.fail(f"{self._children} tries changed nothing in the quest")
+                return
+            quest = client.state.quests.get(self.policy.name)
+            if (quest is not None and quest.status != "completed" and
+                    not active_part(client, self.policy)):
+                self.fail("the quest has no step left to do")
                 return
         await super().tick(client)
         if self.child is not None and self.child is not self._last_child:

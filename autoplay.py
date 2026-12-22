@@ -300,7 +300,8 @@ class AutoplayTask(BotTask):
             # it replaces left on the client (FarmCircuitTask._field_build).
             task = QuestStepTask(
                 self.graph, POLICIES[choice.quest],
-                combat_build=str(getattr(client, "active_build", "") or ""))
+                combat_build=str(getattr(client, "active_build", "") or ""),
+                whole=choice.one_way)
         else:
             task = reading.ExploreTask(self.graph, choice.maps, label=choice.label,
                                        safety=self.safety)
@@ -323,8 +324,11 @@ class AutoplayTask(BotTask):
         child, self.child = self.child, None
         assert choice is not None
         if choice.kind == agenda.EXPLORE and ended == agenda.DONE:
-            choice = dataclasses.replace(choice, maps=tuple(sorted(child.reached)))
-        waits = self.agenda.finish(client, choice, ended, why)
+            if choice.maps[0] in child.reached:
+                choice = dataclasses.replace(choice, maps=tuple(sorted(child.reached)))
+            else:
+                ended, why = agenda.FAILED, f"she never got to {choice.maps[0]}"
+        waits = self.agenda.finish(client, choice, ended, why, since=self._outing_epoch)
         client.record_action(
             f"autoplay-trip-{ended}",
             "; ".join(text for text in (choice.label, why, waits) if text))
@@ -805,6 +809,9 @@ class AutoplayTask(BotTask):
 
         self._forget_stale_recall_note(client)
         settle_cure_funding_farm(client)
+        # First: what ended her trip is kept whatever comes next.
+        if self.child is not None and await self._outing_failed(client):
+            return
         if not hungry(client):
             # Fed: the next hunger episode may try another priest again.
             self._hunger_fallback_used = False
@@ -818,8 +825,6 @@ class AutoplayTask(BotTask):
 
         if self.child is not None:
             if await self._end_stalled_farm(client):
-                return
-            if await self._outing_failed(client):
                 return
             # Her own trips are optional: once farming is unsafe, recovery
             # takes over at once (_set_child closes a curious talk and
@@ -901,7 +906,13 @@ class AutoplayTask(BotTask):
                 if recorder is not None:
                     recorder("autoplay-disconnect",
                              f"{self.phase}: {self.child.name}")
-                # Her quest journal resumes a quest step.
+                # Her quest journal resumes a quest step; a death on the trip
+                # still counts.
+                danger = (self._outing is not None and
+                          trip_failure(client, self._outing_epoch))
+                if danger:
+                    self.agenda.finish(client, self._outing, agenda.DANGER, danger,
+                                       since=self._outing_epoch)
                 self._outing = None
                 if self.phase == "owner-hint":
                     self._owner_hint_ended(client, False, "the connection dropped")

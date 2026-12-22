@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from . import navigation, route_events, unlocks
+from . import constants as c, navigation, planner, route_events, unlocks
 from .catalog_quest_tasks import (POLICIES, RECOMMENDED_QUEST_ORDER, active_part,
                                   quest_level, quest_transit_level)
 from .route_blocks import active_subjects, map_subject
@@ -46,6 +46,9 @@ RESTED_SHARE = 0.95
 SEEN_SECONDS = 30 * 24 * 3600.0
 EXPLORE_MAPS = 3
 
+# What ends a trip as DANGER, in her decisions.
+DANGER_ACTIONS = ("death", "emergency-recall")
+
 # How a trip ended (Agenda.finish).
 DONE, FAILED, DANGER = "done", "failed", "danger"
 
@@ -60,6 +63,24 @@ class Choice:
     why: str
     quest: str = ""
     maps: tuple[str, ...] = ()
+    # She cannot walk home from there: a quest is done in one go.
+    one_way: bool = False
+
+
+def way_home(graph: Any, path: str, home: tuple[str, tuple[int, int]],
+             access: Any) -> bool:
+    """Whether she can walk home from every place she may arrive at on
+    ``path``. For the planner worker (planner.Answers)."""
+    if path == home[0]:
+        return True
+    arrivals = {(edge.destination_x, edge.destination_y)
+                for item in graph.nodes.values() for edge in item.edges
+                if edge.destination == path}
+    rooms = {min(room): xy for xy in sorted(arrivals)
+             if (room := graph._component(path, xy, allow_locked=access))}
+    return bool(rooms) and all(
+        graph.route_open(path, xy, home[0], [home[1]], allow_locked=access)
+        for xy in rooms.values())
 
 
 def clock_text(at: float) -> str:
@@ -81,9 +102,17 @@ def rested(client: Any) -> bool:
                for now, most in (("hp", "maxhp"), ("sp", "maxsp")))
 
 
+def ready_rod(client: Any) -> bool:
+    """A rod of recall that can fire: her walk home uses it, but never a
+    wand or the spell (navigation.recall_home_walk)."""
+    return any(item.item_type == c.TYPE_ROD
+               for item in navigation.FarmTask.emergency_recall_candidates(client))
+
+
 class Agenda:
     def __init__(self, graph: Any):
         self.graph = graph
+        self.answers = planner.Answers(graph)
         self.why = ""
         self.postponed: dict[str, str] = {}
         self._readable: frozenset[str] | None = None
@@ -118,12 +147,15 @@ class Agenda:
                 float(value.get("until") or 0.0) + FORGET_SECONDS > now}
         if row is not None:
             kept[key] = row
-        newest = sorted(kept.items(), key=lambda pair: -float(pair[1]["until"]))
+        # Too many: maps she has merely seen go first, never a wait.
+        newest = sorted(kept.items(), key=lambda pair: (
+            pair[1].get("why") == "seen", -float(pair[1]["until"])))
         client.set_outing_tries(dict(newest[:MAX_TRIES]))
 
     def finish(self, client: Any, choice: Choice, ended: str, why: str = "",
-               *, now: float | None = None) -> str:
-        """Keep how ``choice`` ended; how long it waits, as text."""
+               *, since: float = 0.0, now: float | None = None) -> str:
+        """Keep how ``choice``, started at ``since``, ended; how long it
+        waits, as text."""
         now = time.time() if now is None else now
         if choice.kind == EXPLORE:
             self._keep(client, EXPLORE, {
@@ -143,16 +175,19 @@ class Agenda:
         row.update(until=until, level=quest_transit_level(client), why=why[:300])
         self._keep(client, choice.key, row, now)
         if ended == DANGER:
-            self._avoid_death_map(client, choice, until)
+            self._avoid_danger_map(client, choice, since, until)
         return f"tries again after {clock_text(until)}"
 
     @staticmethod
-    def _avoid_death_map(client: Any, choice: Choice, until: float) -> None:
-        """The next try goes round the map she died on, when there is a way
-        round (navigation relaxes a hazard only without one)."""
+    def _avoid_danger_map(client: Any, choice: Choice, since: float,
+                          until: float) -> None:
+        """The next try goes round the map she died on or recalled from,
+        when there is a way round (navigation relaxes a hazard only without
+        one)."""
         path = next((str(record.get("map") or "")
                      for record in reversed(getattr(client, "decision_history", ()))
-                     if record.get("action") == "death"), "")
+                     if record.get("action") in DANGER_ACTIONS and
+                     float(record.get("time") or 0.0) >= since), "")
         goals = set(choice.maps)
         if choice.quest:
             goals.update(quest_maps(client, choice.quest))
@@ -173,17 +208,38 @@ class Agenda:
         if reach is None:
             self.why = "working out where she can go"
             return None
-        return self._quest(client, reach, now) or self._explore(client, reach, now)
+        home = origin[:2], access
+        return (self._quest(client, reach, home, now) or
+                self._explore(client, reach, home, now))
 
-    def _quest(self, client: Any, reach: Iterable[str], now: float) -> Choice | None:
+    def _way_back(self, client: Any, maps: Iterable[str], home: tuple) -> bool | None:
+        """Whether she can walk home from each of ``maps``; without a way
+        she goes only with a ready rod. None while it is worked out."""
+        answers = [self.answers.ask(way_home, path, *home) for path in maps]
+        if not all(answered for answered, _ in answers):
+            return None
+        return all(answer for _, answer in answers)
+
+    def _quest(self, client: Any, reach: Iterable[str], home: tuple,
+               now: float) -> Choice | None:
         """The first open quest nothing postpones; started ones first."""
         quests = client.state.quests
         names = [name for name in RECOMMENDED_QUEST_ORDER if name in POLICIES and
                  (name not in quests or quests[name].status != "completed")]
         postponed = {name: self.quest_refusal(client, name, reach, now) for name in names}
-        self._note_postponed(client, {name: why for name, why in postponed.items() if why})
         ready = sorted((name for name in names if not postponed[name]),
                        key=lambda name: name not in quests)
+        one_way = False
+        while ready:
+            back = self._way_back(client, quest_maps(client, ready[0]), home)
+            if back is None:
+                self.why = f"working out the way home for {ready[0]}"
+                return None
+            one_way = not back
+            if back or ready_rod(client):
+                break
+            postponed[ready.pop(0)] = "no way to walk home, and no ready rod of recall"
+        self._note_postponed(client, {name: why for name, why in postponed.items() if why})
         if not ready:
             self.why = ("every open quest waits" if names else "every quest is done")
             return None
@@ -192,7 +248,7 @@ class Agenda:
         why = ("she has started it" if name in quests else
                "the next open quest within her strength")
         return Choice(QUEST, f"quest:{name}", f"Quest: {name}" + (f" ({part})" if part else ""),
-                      why, quest=name)
+                      why, quest=name, one_way=one_way)
 
     def quest_refusal(self, client: Any, name: str, reach: Iterable[str],
                       now: float) -> str:
@@ -234,7 +290,8 @@ class Agenda:
                 client.record_action("quest-postponed", f"{name}: {why}")
         self.postponed = postponed
 
-    def _explore(self, client: Any, reach: Iterable[str], now: float) -> Choice | None:
+    def _explore(self, client: Any, reach: Iterable[str], home: tuple,
+                 now: float) -> Choice | None:
         """An unseen map near her strength: a new region first, then one with
         something to hear or read, then the nearest."""
         waits = self.waits(client, EXPLORE, now)
@@ -258,12 +315,25 @@ class Agenda:
         regions = {nodes[path].region for path in seen if path in nodes}
         readable = self._places_to_read(client)
         hops = navigation.map_hops(self.graph, client.state.map.path)
-        path = min(unseen, key=lambda path: (
-            nodes[path].region in regions, path not in readable,
-            hops.get(path, len(nodes)), path))
+        rod = ready_rod(client)
+        for path in sorted(unseen, key=lambda path: (
+                nodes[path].region in regions, path not in readable,
+                hops.get(path, len(nodes)), path)):
+            back = rod or self._way_back(client, (path,), home)
+            if back is None:
+                self.why += "; working out the way home from an unseen map"
+                return None
+            if back:
+                break
+            unseen.discard(path)
+        else:
+            self.why += "; no unseen map she could walk home from is in reach"
+            return None
         beside = sorted({edge.destination for edge in nodes[path].edges} & unseen - {path},
                         key=lambda other: (other not in readable, other))
-        maps = (path, *beside[:EXPLORE_MAPS - 1])
+        # The neighbours come along only when their way home is known.
+        maps = (path, *(other for other in beside[:EXPLORE_MAPS - 1]
+                        if rod or self._way_back(client, (other,), home)))
         name = nodes[path].name or path
         why = ("a region she has never been to" if nodes[path].region not in regions else
                "someone to talk to or something to read there" if path in readable else
