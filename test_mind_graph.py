@@ -201,7 +201,9 @@ class MindGraphTests(unittest.TestCase):
               locked: turns(whole, [busy, 1000], [busy, 900000], [next, 900001]),
               gone: turns(whole, [empty, 1000], [empty, 50000], [empty, 61001], [busy, 61002], [next, 61003]),
               bare: turns(bare, [busy, 1000], [whole, 2000]),
-              noPlaces: turns(whole, [bare, 1000], [bare, 61001]) };""")
+              noPlaces: turns(whole, [bare, 1000], [bare, 61001]),
+              stillBare: turns({ ...bare, facts: [] }, [bare, 1000]),
+              lockThenEmpty: turns(whole, [busy, 1000], [empty, 99000], [empty, 158000], [empty, 159001]) };""")
         every, fewer = out["all"], out["next"]
         self.assertGreater(every, fewer)
         self.assertEqual(out["first"], [[0, False], [every, False]])
@@ -212,6 +214,10 @@ class MindGraphTests(unittest.TestCase):
         # Rows without places are still what she knows.
         self.assertEqual(out["bare"], [[every, True], [every, False]])
         self.assertEqual(out["noPlaces"], [[every, True], [every, False]])
+        # An answer that lacks no more than what is shown is taken at once.
+        self.assertEqual(out["stillBare"], [[every, False]])
+        # The minute starts with the first empty answer, not with the lock.
+        self.assertEqual(out["lockThenEmpty"], [[every, True], [every, True], [every, True], [0, False]])
 
     def test_the_first_picture_waits_for_all_of_it_but_not_for_ever(self):
         out = self.run_page("""

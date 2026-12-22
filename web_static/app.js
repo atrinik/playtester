@@ -2240,8 +2240,11 @@ function wholeAnswer(k) {
 const PATIENCE = 60000;
 function keepAnswer(had, k, now) {
   if (!had || wholeAnswer(k) || !answerRows(had).length) return k;
-  const late = had.late || now;
-  return k.busy || now - late < PATIENCE ? { ...had, late } : k;
+  if (k.busy) return { ...had, late: true, lacking: 0 };
+  // It lacks places, but so does what is shown.
+  if (answerRows(k).length && !wholeAnswer(had)) return k;
+  const lacking = had.lacking || now;
+  return now - lacking < PATIENCE ? { ...had, late: true, lacking } : k;
 }
 // Whether the first picture can be drawn: new positions are kept and the view
 // is fitted to it, so it waits for all of her knowledge, and a little for her
