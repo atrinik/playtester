@@ -4051,6 +4051,24 @@ disease never ends by itself; only a cure removes it (server `disease.c`).
   poison. Any disease is cured that way, harmless or not; poison only with
   `POISON_CURE_SECONDS` (15 s) or more left. Blindness, slowness and
   paralysis have no cure and wear off.
+- **A source that does nothing gives way** (`InventoryCapabilityTask`; the
+  same for identify and depletion). A wand that says poof is left out until
+  it is recharged, or for `RECHECK_SECONDS` (24 h). Any other source
+  without effect comes after the rest for `MISS_SECONDS` (2 h; a rod out
+  of charge only for `RECALL_DEVICE_RETRY_SECONDS`). After a spell or
+  device the next source follows at once, after a scroll or potion only
+  when the 30-minute back-off is over, so sources that all fail cost one
+  consumable per back-off. An identify that names her items too powerful
+  rules out every source of that level or lower until she carries another
+  unknown item (or for 24 h). A cast waits for her action timer: the
+  server drops an earlier device FIRE without a word. All of this is kept
+  by item name, because each reconnect changes the tags, and in memory
+  only: after a restart an empty wand costs one more try. Two wands of the
+  same name, only one of them empty, cannot be told apart after a
+  reconnect: that costs a try as well. Likewise a wand or unknown item
+  that took the place of one with the same name (and weight) may wait out
+  the 24 h. Scrolls of recharge go to her
+  recall wand alone.
 - **Else a trip, for a disease that costs her** (`_disease_cure_trip`), with
   3,000 copper or more: the nearest priest she can reach (cure disease,
   1,000 copper), ranked off the loop while she farms on; if none, or that

@@ -59833,6 +59833,16 @@ class FirestormPackTacticsTests(unittest.TestCase):
 
     ACTION_TIME = 1.125
     SWING_TIME = 3.0
+
+    def setUp(self):
+        # Time stands still: only ``wait`` and a test's own stamps move her
+        # timers. On the real clock a slow step, such as the first parse of
+        # the content's creatures inside a fight, outlasted ACTION_TIME on
+        # a CI runner, and she rightly cast where a test had her hold.
+        now = time.monotonic()
+        clock = patch("time.monotonic", lambda: now)
+        clock.start()
+        self.addCleanup(clock.stop)
     HEAL = 43
     FIRESTORM = 44
 
@@ -60301,7 +60311,7 @@ class FirestormPackTacticsTests(unittest.TestCase):
         # it does not, so she steps toward it.
         for _ in range(2):
             self.wait(client, task)
-            task._kite_gap_since -= task.MELEE_GAP_TIMEOUT
+            task._kite_gap_since -= task.MELEE_GAP_TIMEOUT + 0.1
             self.tick(client, task)
         self.assertTrue(client.server_combat)
         self.assertEqual(client.state.target_id, 100)
@@ -64511,7 +64521,8 @@ from .test_knowledge import (CuriosityTests, KnowledgeCaptureTests,  # noqa: E40
                              SlowExamineTests)
 
 # Diseases, poison and their cures (test_ailments.py).
-from .test_ailments import (AilmentCureTests, StatusPacketTests)  # noqa: E402,F401
+from .test_ailments import (AilmentCureTests, CapabilitySourceTests,  # noqa: E402,F401
+                            StatusPacketTests)
 
 # Owner-started reading trips (test_reading.py).
 from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
