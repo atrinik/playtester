@@ -59,12 +59,12 @@ directly.
 
 After a trip that ended well deep in a dungeon, far from her savebed and from
 the farm spot, she looks for her next open quest before she recalls home to
-farm (owner decision, 2026-12-22); an owner hint still comes first. She takes it from there when its next place
-is no farther by map changes than from her savebed and she last started
-farming, with its town errands, within `ERRANDS_FRESH_SECONDS` (45 minutes).
-She waits at most `NEXT_CHOICE_SECONDS` (30 s) for the choice, and not in a
-fight. Otherwise she
-recalls home as before. The rules below hold there too.
+farm (owner decision, 2026-12-22); an owner hint still comes first. She takes
+the quest from there when its next place is no farther by map changes than
+from her savebed and she last started farming, with its town errands, within
+`ERRANDS_FRESH_SECONDS` (45 minutes). She waits at most `NEXT_CHOICE_SECONDS`
+(30 s) for the choice, and not in a fight. Otherwise she recalls home as
+before. The rules below hold there too.
 
 No trip starts while she
 
