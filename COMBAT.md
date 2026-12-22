@@ -4082,7 +4082,7 @@ She waited for things to leave. Where she is in no other danger she now acts.
   neighbours were shut. When it does not apply, the 180 s stall bound stands.
 - **An attacker far off** (`retreat-hold`, on the unseen-contact path): she
   goes on with her patrol instead of standing until it leaves
-  (`farms_on`), and asks for no retreat while it stays farther than
+  (`far_contact`), and asks for no retreat while it stays farther than
   `RETREAT_HOLD_DISTANCE`: one step toward it would make the step back a
   gain, and she would pace between the two. Her patrol stays out of that
   distance (`far_attackers`). Her health lines still turn her back.
@@ -4102,8 +4102,10 @@ She waited for things to leave. Where she is in no other danger she now acts.
   critical escape. It stays her fight while alone and in reach, down to her
   flee line.
 
-Accepted limit: on the farm she does not run past a kind that out-healed
-her, as she would stay on its map with it behind her.
+Accepted limits: on the farm she does not run past a kind that out-healed
+her, as she would stay on its map with it behind her. While a far attacker's
+reach covers every other patrol square and she stands on one, she holds
+there; the no-XP check ends that farm.
 
 ## Safe squares and approach discipline (2026-11-26)
 

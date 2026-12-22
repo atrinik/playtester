@@ -12331,6 +12331,45 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 self.assertEqual(columns, sorted(columns))
                 self.assertEqual(columns[-1], last)
 
+    def test_farm_patrol_goes_on_under_far_fire_past_the_contact_origin(self):
+        # Squares she stood on before, and a contact origin gone stale, are
+        # for an attacker she cannot see: she stood under this one's fire.
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        node = MapNode(path="/test", width=60, height=24)
+        node.terrain = {(x, y): 1 for x in range(60) for y in (1, 2, 3)}
+        task.map_node = node
+        task.map_bounds = (60, 24)
+        task.patrol = [(16, 2), (24, 2)]
+        m = client.state.map
+        start = time.monotonic()
+        task._last_threat_origin = ("/test", 20, 2, start - 60)
+        for x in (18, 19):
+            task._safe_position_history.append(("/test", x, 2, start - 5))
+        visited = []
+        for tick in range(60):
+            now = start + tick * 2.1
+            with patch("time.monotonic", lambda: now), patch(
+                    "time.time", lambda: 1_800_000_000.0 + now):
+                client.state.messages = [
+                    (time.time(), 2, "ff0000", "skeleton priest hit "
+                     "you for 3 (0) magic damage.")]
+                m.tiles.clear()
+                m.tile(8 + 20 - m.world_x, 8 + 9 - m.world_y).objects[3] = (
+                    MapObject(3, 1, 0, 0, name="skeleton priest",
+                              target_id=300, target_hp=100))
+                count = len(client.direct_moves)
+                asyncio.run(task.tick(client))
+            for direction, _ in client.direct_moves[count:]:
+                dx, dy = c.DIRECTION_DELTAS[direction]
+                if (m.world_x + dx, m.world_y + dy) in node.terrain:
+                    m.world_x += dx
+                    m.world_y += dy
+            visited.append(m.world_x)
+        for late in (visited[20:40], visited[40:]):
+            self.assertIn(16, late)
+            self.assertIn(24, late)
+
     def test_farm_tick_takes_no_retreat_for_an_ailment_tick(self):
         client = self._combat_client()
         task = self._corridor_retreat(client)
@@ -58656,7 +58695,7 @@ class SafeRetreatTests(unittest.TestCase):
         self._place(client, monsters)
         self._followed(walk, client, monsters)
         moved = 0
-        for tick in range(40):
+        for tick in range(60):
             walk._last_defense_action = 0.0
             client.direct_moves.clear()
             asyncio.run(walk._defend_while_navigating(client))

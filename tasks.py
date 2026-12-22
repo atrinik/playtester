@@ -11758,12 +11758,11 @@ class FarmTask(BotTask):
             for px in range(wx - reach, wx + reach + 1)
             for py in range(wy - reach, wy + reach + 1)}
 
-    def farms_on(self, client: AtrinikClient) -> bool:
-        """Whether the hold it was given (retreat-hold) still lets her farm
-        on: at or above her heal line, heals not losing, every recent
-        attacker in view and nothing within RETREAT_HOLD_DISTANCE."""
-        now = time.monotonic()
-        if now >= self._farm_on_until or self._outpaced_until > now:
+    def far_contact(self, client: AtrinikClient) -> bool:
+        """Whether what hits her does so from afar and in view: she is at or
+        above her heal line, heals are not losing, every recent attacker is
+        in view and nothing is within RETREAT_HOLD_DISTANCE."""
+        if self._outpaced_until > time.monotonic():
             return False
         m = client.state.map
         cx, cy = m.width // 2, m.height // 2
@@ -12506,13 +12505,15 @@ class FarmTask(BotTask):
             older_anchors = [
                 entry for entry in self._safe_position_history
                 if entry[0] == m.path and entry[1:3] != current]
+            far_contact = self.far_contact(client)
             if origin is None or now - origin[3] > 20.0:
-                if older_anchors:
+                # That retreat is from what she cannot see.
+                if older_anchors and not far_contact:
                     await self.invisible_contact_retreat(client)
                     return
                 self._last_threat_origin = (
                     m.path, m.world_x, m.world_y, now)
-            if not self.farms_on(client):
+            if not (far_contact and now < self._farm_on_until):
                 self._farm_on_until = float("-inf")
                 self._retreat_held = False
                 if (await self.low_health_retreat(client) and
@@ -12524,7 +12525,7 @@ class FarmTask(BotTask):
             # Healthy, whatever hit her far off and in view, and no step
             # gaining on it: she farms on rather than stand and wait for it
             # to leave. A step of hers toward it makes the step back a gain,
-            # so she does not ask again while it stays far (farms_on). Her
+            # so she does not ask again while it stays far (far_contact). Her
             # health lines below still turn her back.
             self._farm_on_until = now + self.FARM_ON_SECONDS
         fighters_near = [entry for entry in safety_threats
