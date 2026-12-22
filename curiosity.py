@@ -519,7 +519,8 @@ def left_map_reason(task: Any) -> str:
 def _sign_text_came(client: Any, target: Target, since: float) -> bool:
     """Whether the sign's authored text reached her after ``since`` (wall
     clock), as the observation filter matches it; without authored content
-    to tell, any message after it."""
+    to tell, any message after it. With content that holds no text for this
+    sign, nothing is its text."""
     content = getattr(client, "authored_content", None)
     digests = {source.msg_hash for source in
                (content.at(target.map, target.x, target.y) if content is not None else ())
@@ -527,7 +528,7 @@ def _sign_text_came(client: Any, target: Target, since: float) -> bool:
     for entry in getattr(client.state, "messages", ()):
         if float(entry[0]) < since:
             continue
-        if not digests or observations.text_hash(str(entry[-1])) in digests:
+        if content is None or observations.text_hash(str(entry[-1])) in digests:
             return True
     return False
 

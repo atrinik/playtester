@@ -1075,6 +1075,20 @@ class CuriosityTests(unittest.TestCase):
         self.assertEqual((task.status, task.error),
                          (curiosity.TaskStatus.FAILED, "the sign gave no text"))
 
+    def test_content_without_the_signs_text_takes_no_line_for_it(self):
+        from . import curiosity
+        target, sign = self.sign_underfoot()
+        task = curiosity.CuriosityTask(self.graph, target, clock=lambda: self.now[0])
+        asyncio.run(task.tick(self.client))
+        # Content reloaded without this sign: a line after her apply is
+        # not its text.
+        self.client.authored_content.sources.clear()
+        asyncio.run(task.tick(self.client))
+        self.client.state.add_message(0, "ffffff", "You hear a bell.")
+        self.now[0] += curiosity.SIGN_WAIT_SECONDS
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.error, "the sign gave no text")
+
     def test_outings_are_spaced(self):
         from . import curiosity
         self.client.state.map.world_x = 9
