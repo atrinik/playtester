@@ -15812,8 +15812,9 @@ class FarmCircuitTask(BotTask):
         even through the pull plan's kept-out squares (FarmTask.patrol_stall):
         to the next ready leg on another map; on an analyzer spot with none, to another
         spot (the map quarantined, as for a farm with no XP); otherwise the
-        circuit ends, saying why, rather than hold there for good. A farm
-        task outside a circuit only records the stall and holds."""
+        circuit ends, saying why, rather than hold there for good. A
+        quest's step fails too (CatalogQuestTask.tick); any other farm task
+        outside a circuit only records the stall and holds."""
         path = self.child.navigation.destination
         # The next ready leg on another map: one on this same map would
         # only stall again.

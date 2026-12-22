@@ -4018,8 +4018,9 @@ What she does now:
   spot (`decision=next-spot`). Otherwise the circuit ends with
   `patrol stalled on <map>: no way to any patrol square`
   (`decision=end`). As the dwell exit, it never moves on mid-fight,
-  mid-loot or mid-rest. A farm task outside a circuit only records the
-  stall and holds.
+  mid-loot or mid-rest. A quest's farm or kill step fails with the same
+  reason; any other farm task outside a circuit only records the stall and
+  holds. A patrol step that lands takes the stall back.
 - **Posted legs with an analyzer spot.** `/api/task` `farm_circuit` with
   `analyzer_spot` always farms the spot's own ranked legs, as before. A
   `legs` list that differs from them used to be dropped without a word.
