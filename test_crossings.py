@@ -1,6 +1,7 @@
 """Crossings that lead somewhere else than the map border says, and the
 guard against walking the same ones for ever (docs/ROUTING.md 1.6, 1.8)."""
 import asyncio
+import concurrent.futures
 import sys
 import tempfile
 import time
@@ -156,9 +157,18 @@ class CrossingLoopTests(unittest.TestCase):
         client.state.map.world_x, client.state.map.world_y = x, y
 
     @staticmethod
-    def run_trip(client, task, ticks=200):
+    def planned(task):
+        """Let the planner worker finish her route: a busy machine is slow,
+        and ticks spent waiting are none of the walk's."""
+        if task._route_plans is not None:
+            concurrent.futures.wait(
+                [plan.future for plan in task._route_plans._plans.values()], timeout=30.0)
+
+    @classmethod
+    def run_trip(cls, client, task, ticks=200):
         for _ in range(ticks):
             asyncio.run(task.tick(client))
+            cls.planned(task)
             if task.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
                 break
 
@@ -338,6 +348,7 @@ class CrossingLoopTests(unittest.TestCase):
             for _ in range(400):
                 self.clock += 0.5
                 asyncio.run(task.tick(client))
+                self.planned(task)
                 if task.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
                     break
         return client, task
