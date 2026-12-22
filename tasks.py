@@ -4559,6 +4559,9 @@ class FarmTask(BotTask):
     # She forgets the squares learned as blocked that cut her patrol's way
     # at most this often (patrol-blocks-reset).
     PATROL_BLOCK_RESET_SECONDS = 60.0
+    # A spawn square that stopped her patrol step this often is a wall until
+    # she gains experience (patrol_step_direction, patrol_stall).
+    SPAWN_WALL_BUMPS = 2
     # A patrol with no step to any square for this long (patrol_stall)
     # routes through the squares the pull plan keeps out of, and once no
     # way is left even so, gives up the patrol (patrol_stalled).
@@ -5118,6 +5121,9 @@ class FarmTask(BotTask):
         # or a gain starts the clock over.
         self._patrol_ticked_at = float("-inf")
         self._patrol_stall_exp = 0
+        # (map, x, y) of a spawn square -> her patrol steps onto it that
+        # failed; at SPAWN_WALL_BUMPS it is a wall (patrol_step_direction).
+        self._spawn_bumps: dict[tuple[str, int, int], int] = {}
         self._patrol_relaxed: set[tuple[int, int]] = set()
         self.patrol_stalled = False
         # When a retreat last noted holding her square (retreat-hold).
@@ -12486,7 +12492,11 @@ class FarmTask(BotTask):
         names its square)."""
         exp = int(client.state.stats.get("exp", 0) or 0)
         on_patrol = any(tuple(point) == here for point in self.patrol)
-        gained, self._patrol_stall_exp = exp > self._patrol_stall_exp, exp
+        before, self._patrol_stall_exp = self._patrol_stall_exp, exp
+        gained = exp > before
+        if gained and before:
+            # What stood in her way may be what she killed.
+            self._spawn_bumps.clear()
         if self._patrol_stall_since is None or on_patrol or gained:
             # Standing on a patrol square she farms from it (the others
             # may wait); a kill's experience is no stall either.
@@ -12567,9 +12577,11 @@ class FarmTask(BotTask):
         """Her patrol step toward ``goal`` round ``excluded``
         (patrol_step_direction), and whether it goes on into passers-by:
         round them where a way goes round them, else on into one, which
-        then blocks her way (FarmTask.tick)."""
+        then blocks her way (FarmTask.tick). A way into one comes before a
+        way round them over a spawn square."""
         direction = (self.patrol_step_direction(
-            here, goal, excluded, held=frozenset(passer_squares))
+            here, goal, excluded, held=frozenset(passer_squares),
+            over_spawns=False)
             if passer_squares else 0)
         through = bool(passer_squares and not direction)
         return (direction or
@@ -12579,18 +12591,22 @@ class FarmTask(BotTask):
             self, start: tuple[int, int], goal: tuple[int, int],
             excluded: set[tuple[int, int]] | None = None, *,
             held: frozenset[tuple[int, int]] = frozenset(),
-            node=None) -> int:
+            over_spawns: bool = True, node=None) -> int:
         """Find one authored-map step without crossing a coordinate seam,
         round ``excluded``, the map's walk-on exits (but the goal: one
         teleports her off the patrol) and ``held`` (squares passers-by
         stand on; unlike the others they may close the goal). Round its
-        occupied squares too, where a way goes round them, else over them.
+        occupied squares too, where a way goes round them, else over them
+        (``over_spawns``).
         ``node``: the map to route on, the farm map by default.
 
         An occupied square is where a creature spawns, no wall. Live on
         2026-12-22 a guard's, in a corridor one square wide, cut her off
-        from the boss beyond it. Whatever stands there she fights by the
-        usual rules, or it blocks her step like any other creature."""
+        from the boss beyond it. What stands there she fights by the usual
+        rules. One that stopped her step SPAWN_WALL_BUMPS times (something
+        she does not fight), or that a creature she will not fight can
+        reach (the tick), is a wall after all: else she would go back and
+        forth between two such squares for good."""
         node = node if node is not None else self.map_node
         if node is None or start == goal:
             return 0
@@ -12603,7 +12619,11 @@ class FarmTask(BotTask):
         blocked.discard(goal)
         blocked |= set(held)
         spawns = set(node.occupied) - blocked - {start, goal}
-        for closed in ((blocked | spawns, blocked) if spawns else (blocked,)):
+        walls = {(x, y) for x, y in spawns
+                 if not over_spawns or self._spawn_bumps.get(
+                     (node.path, x, y), 0) >= self.SPAWN_WALL_BUMPS}
+        for closed in ((blocked | spawns, blocked | walls)
+                       if spawns != walls else (blocked | walls,)):
             walkable = bytes(
                 (x, y) == start or (
                     (x, y) not in closed and node.walkable(x, y))
@@ -13667,6 +13687,7 @@ class FarmTask(BotTask):
                     self._patrol_stall_since = None
                     self.patrol_stalled = False
                     self._patrol_step_attempt = None
+                    self._spawn_bumps.pop((path, to_x, to_y), None)
                 elif (self._patrol_step_through and
                       position == (path, from_x, from_y) and
                       path == client.state.map.path and
@@ -13689,6 +13710,10 @@ class FarmTask(BotTask):
                       now - sent_at >= movement_ack_timeout(client)):
                     self._patrol_blocked.add((path, to_x, to_y))
                     self._patrol_step_attempt = None
+                    if (self.map_node is not None and
+                            (to_x, to_y) in self.map_node.occupied):
+                        self._spawn_bumps[(path, to_x, to_y)] = (
+                            self._spawn_bumps.get((path, to_x, to_y), 0) + 1)
                 else:
                     return
             world_x, world_y = self.patrol[self._patrol_index % len(self.patrol)]
@@ -13743,6 +13768,10 @@ class FarmTask(BotTask):
                                     m.world_x + x - cx + reach + 1)
                     for py in range(m.world_y + y - cy - reach,
                                     m.world_y + y - cy + reach + 1)}
+                # Never over a spawn square in its reach.
+                for px, py in wary & self.map_node.occupied:
+                    self._spawn_bumps[(client.state.map.path, px, py)] = (
+                        self.SPAWN_WALL_BUMPS)
                 direction = 0
                 if wary:
                     direction, self._patrol_step_through = self.patrol_step(
