@@ -432,6 +432,9 @@ class LeadReaderTests(unittest.TestCase):
             self.kept('<t t="The Moon Pearl">\nA pearl that\nglows in the dark. More.',
                       "Moon Pearl"),
             {"Moon Pearl": "The Moon Pearl. A pearl that glows in the dark."})
+        # A whole short sentence borrows nothing.
+        self.assertEqual(self.kept("Thank you. The cave is far from here.",
+                                   "Thank you.", "Thank you"), {})
         # Punctuation around a name is no sentence, nor is an abbreviation.
         self.assertEqual(list(self.kept(
             "They say the cave of St. Moss is hidden under the hill.", "cave of St. Moss.")),
@@ -447,6 +450,9 @@ class LeadReaderTests(unittest.TestCase):
                               + "la la moss and fern " * 40, "hidden grotto").values()
         self.assertIn("hidden grotto", detail)
         self.assertLessEqual(len(detail), 300)
+        (detail,) = self.kept("la la moss and fern " * 40 + "in the hidden grotto",
+                              "hidden grotto").values()
+        self.assertTrue(detail.endswith("hidden grotto"), detail)
         # In the source's name only: the text says nothing of it.
         self.assertEqual(self.kept("Ships leave at dawn for the far isles.", "Fernhollow",
                                    name="To Fernhollow"), {})
@@ -487,6 +493,7 @@ class LeadReaderTests(unittest.TestCase):
         # and delay do not.
         for properties, worth in (
                 ("(lifesaving) (item power+3)", True), ("(Attuned: Moss) (item power+1)", True),
+                ("(makes invisible) (item power+5)", True),
                 ("(hunger+2) (Int-1)", False), ("(delay+2.0s) (wc-3)", False),
                 ("", False)):
             text = ("Herein is detailed an artifact...\nsilver ring of Moss\nIt is a rare "
@@ -494,7 +501,7 @@ class LeadReaderTests(unittest.TestCase):
                         "Properties of this artifact include:\n" + properties
                         if properties else ""))
             with self.subTest(properties=properties):
-                self.assertEqual(self.kept(text, "the ring of Moss"),
+                self.assertEqual(self.kept(text, "Moss", "of Moss", "the ring of Moss"),
                                  {"the ring of Moss": properties} if worth else {})
 
     def test_reading_again_replaces_the_older_prompts_leads(self):

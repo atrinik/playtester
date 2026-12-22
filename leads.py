@@ -164,7 +164,7 @@ _ARTIFACT = re.compile(r"^(.+)\nIt is an? .+\nProperties of this artifact includ
 _RAISED = re.compile(
     r"\((?:(?!item power|hunger|delay)[^()]*\+\d"
     r"|(?:lifesaving|reflect (?:spells|missiles)|see invisible|infravision"
-    r"|xray-vision|stealth|flying)\b|attuned:|slay\b)", re.IGNORECASE)
+    r"|xray-vision|stealth|flying|makes (?:invisible|ethereal))\b|attuned:|slay\b)", re.IGNORECASE)
 # Subjects that point at something without naming it.
 _ARTICLE = re.compile(r"^(?:an?|the|this|that|some|my|your|his|her|their|our)\s+", re.IGNORECASE)
 _NAMELESS = frozenset("""
@@ -202,17 +202,18 @@ def _mention(text: str, subject: str) -> re.Match | None:
 def passage(text: str, subject: str) -> str:
     """What the text itself says about a subject: the properties a book of
     artifacts lists for it, else the first sentence that names it and says
-    more (a bare title borrows the next sentence). Never the model's words,
+    more (a title borrows the sentence after it). Never the model's words,
     so a lead cannot promise what the text does not."""
     artifact = _ARTIFACT_BOOK.search(text)
     if artifact:
         # The server puts the material first ("silver ring of Moss"): the
-        # end of one listed name is enough.
+        # end of one listed name is enough, if it still names a thing.
         bare = _ARTICLE.sub("", _fold(subject))
         listed = [(_fold(name), properties)
                   for name, properties in _ARTIFACT.findall(text, artifact.end())]
-        found = ([properties for name, properties in listed if name == bare]
-                 or [properties for name, properties in listed if name.endswith(" " + bare)])
+        found = [properties for name, properties in listed if name == bare][:1]
+        if not found and " " in bare and not bare.startswith("of "):
+            found = [properties for name, properties in listed if name.endswith(" " + bare)]
         return (_SPACE.sub(" ", found[0]).strip()[:DETAIL_CHARACTERS]
                 if len(found) == 1 else "")
     plain = _SPACE.sub(" ", _TITLE.sub(r"\1. ", text)).strip()
@@ -223,7 +224,11 @@ def passage(text: str, subject: str) -> str:
     for index in named:
         if _adds(sentences[index], subject):
             return _around(sentences[index], subject)
-    return _around(" ".join(sentences[named[0]:named[0] + 2]), subject)
+    titles = {_fold(title).strip(_EDGES) for title in _TITLE.findall(text)}
+    for index in named:
+        if _fold(sentences[index]).strip(_EDGES) in titles:
+            return _around(" ".join(sentences[index:index + 2]), subject)
+    return ""
 
 
 def _around(sentence: str, subject: str) -> str:
@@ -235,7 +240,8 @@ def _around(sentence: str, subject: str) -> str:
         return sentence[:DETAIL_CHARACTERS]
     start = max(0, min(match.start() - DETAIL_CHARACTERS // 2,
                        len(sentence) - DETAIL_CHARACTERS))
-    start = sentence.rfind(" ", 0, start + 1) + 1
+    space = sentence.find(" ", start, match.start())
+    start = space + 1 if space >= 0 else start
     return sentence[start:start + DETAIL_CHARACTERS].strip()
 
 
