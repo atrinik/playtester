@@ -29,6 +29,16 @@ kept) and then screened with her full private terms (account, password,
 host, character, party and every player she has seen) as embeddings.py
 screens what it sends: a text the screen cannot clean is not kept.
 
+**What belongs to a place** (owner request, 2026-12-22). A row stores
+where she was when she met it, which says where it belongs only for what
+stands there: an NPC, a sign, a magic mouth, a door, gate or lever, or a
+line about the map itself (``FIXED``). An item belongs to a map only when
+the content confirms it, wherever she examined it: a key or special drop
+(``AuthoredContent.item_home``). A book, a painting and any other item
+belong to none. ``placed`` decides this when rows are read, so rows kept
+before it follow it too: ``map`` is where a row belongs, or "", and
+``read_on`` where she was when that is somewhere else.
+
 **What reads it.** Her embedding index (embeddings.py) embeds the rows as
 lore and NPC text, so the Sera chat's ``search_knowledge``, the
 interpreter's prompt and her model-made choices find them by meaning; the
@@ -64,6 +74,11 @@ SAVE_TIMEOUT = 0.25
 # Observation source kinds kept as sign knowledge.
 SIGN_SOURCES = frozenset({"sign", "magic_mouth"})
 STORY = "The object has a story:"
+# Source kinds that stand where she met them (module docstring): NPCs, the
+# authored map objects, and the server's lines about the map itself.
+FIXED = frozenset({NPC, SIGN, "magic_mouth", "door", "gate", "lever", "system"})
+# Items: the story kept here, and a whole examine answer (observations.py).
+EXAMINED = frozenset({ITEM, "examine"})
 # The preambles of the books the server writes itself (readable.c:
 # mon_info_msg, artifact_msg, spellpath_msg). The message-file books are
 # authored and in the content index already.
@@ -296,6 +311,43 @@ def capture_observation(client: Any, row: dict[str, Any]) -> int | None:
         return store(client, Entry(ITEM, f"item:{name.casefold()}", clean_name(client, name),
                                    "authored", body, **where))
     return None
+
+
+def home(kind: str, name: str, met_on: str, content: Any) -> str:
+    """The map something she learned belongs to, or "" (module docstring):
+    ``kind`` its source's kind, ``name`` the source's name, ``met_on`` the
+    map she was on, ``content`` the authored content or None."""
+    if kind in FIXED:
+        return met_on
+    if kind in EXAMINED and content is not None:
+        return content.item_home(name)
+    return ""
+
+
+def place(row: dict[str, Any], kind: Any, name: Any, content: Any) -> dict[str, Any]:
+    """The row with ``map`` where it belongs, and ``read_on`` (map, x, y)
+    where she was, when that is not the same map."""
+    met_on = str(row.get("map") or "")
+    belongs = home(str(kind or ""), str(name or ""), met_on, content)
+    if belongs == met_on:
+        return row
+    out = {**row, "map": belongs}
+    if met_on:
+        out["read_on"] = {"map": met_on, "x": row.get("x"), "y": row.get("y")}
+    for axis in ("x", "y"):
+        if axis in out:
+            out[axis] = None
+    return out
+
+
+def placed(rows: list[dict[str, Any]], content: Any) -> list[dict[str, Any]]:
+    """Rows as ``place`` puts them: knowledge rows by their own kind and
+    name, and observations, facts and leads by those of their source
+    (``source_kind``, ``source_name``; a source no longer kept places
+    nothing)."""
+    return [place(row, row["source_kind"], row.get("source_name"), content)
+            if "source_kind" in row else
+            place(row, row.get("kind"), row.get("name"), content) for row in rows]
 
 
 def recent(client: Any, *, kinds: tuple[str, ...] = (), limit: int = 20,
