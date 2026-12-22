@@ -62698,10 +62698,10 @@ class AttackOnTheWayTests(unittest.TestCase):
             self.assertEqual(client.fired, [])
             self.assertIs(client.combat[-1], True)
 
-    def row(self, *, sp=86, back=()):
+    def row(self, *, sp=86, back=(), tough=3):
         """She clears a row of five (COMBAT.md, "Pulling a row in turn") on
         a melee build, without regeneration. A resident that senses her is
-        beside her the next half second; three casts or swings kill it.
+        beside her the next half second; ``tough`` casts or swings kill it.
         ``back``: {the one she first hurts: the one that comes back then}."""
         from .test_farm_visits import HOME, RowInTurnTests
 
@@ -62715,7 +62715,7 @@ class AttackOnTheWayTests(unittest.TestCase):
         client.state.stats.update(dam=65, weapon_speed=2.25)
         next(item for item in client.state.inventory
              if item.name == "wizardry spells").extra["level"] = 52
-        up = {x: 3 for x in RowInTurnTests.ROW}
+        up = {x: tough for x in RowInTurnTests.ROW}
         awake, pulled, order, log, back = {}, set(), [], [], dict(back)
 
         async def move(direction, run=False):
@@ -62746,7 +62746,7 @@ class AttackOnTheWayTests(unittest.TestCase):
                 if 0 <= tile[0] < view.width:
                     view.tile(*tile).objects[3] = MapObject(
                         3, 1, 0, 0, name="skeleton", target_id=100 + x,
-                        target_hp=100 * up[x] // 3)
+                        target_hp=100 * up[x] // tough)
             fired, swings = len(client.fired), len(client.swings)
             for _ in awake:
                 says("skeleton hit you for 9 (0) slash damage.")
@@ -62770,7 +62770,7 @@ class AttackOnTheWayTests(unittest.TestCase):
             for x in struck:
                 up[x] -= 1
                 if x in back:
-                    up[back.pop(x)] = 3
+                    up[back.pop(x)] = tough
                 says("You hit skeleton for 90 (0) with fire.")
                 if not up[x]:
                     says("You killed skeleton with firestorm.")
@@ -62799,7 +62799,18 @@ class AttackOnTheWayTests(unittest.TestCase):
                          ([0, 4, 8, 12, 12, 17], [17, 12], [4, 0]))
         pair = [sp for fighting, sp in log if fighting == 2]
         self.assertEqual(pair[:2], [34, 21])
-        self.assertGreaterEqual(client.state.stats["sp"], 12)
+        # A third cast at the two would leave 5 SP, less than three heals.
+        client, order, log = self.row(sp=70, back={8: 12}, tough=4)
+        self.assertEqual([sp for fighting, sp in log if fighting == 2][:3],
+                         [31, 18, "swing"])
+        self.assertEqual(client.state.stats["sp"], 18)
+        # One asleep in the cone behind the one she fights: her weapon.
+        client, task = self.base.farm((9, 8), (12, 8), fielded=False)
+        task.combat_skill = task.combat_spell = ""
+        task.aggressive_detection_ranges = {"kobold": 3}
+        self.base.tick(client, task)
+        self.assertEqual(client.fired, [])
+        self.assertIs(client.combat[-1], True)
 
     def test_no_pull_with_a_cone_on_a_weapons_build(self):
         """It reaches four tiles: cast at one seven away it wakes nobody."""
