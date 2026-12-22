@@ -1491,6 +1491,8 @@ attacking her, is escaped instead, a step away at a time, and planned again
 (`navigation-route-failure-escape`). An attack is a creature's hit or miss,
 or her block, dodge or parry, in the last 15 seconds. Her own poison, a
 disease's symptoms, a force she carries and chat lines are not attacks.
+(She cures a disease or poison while farming, and goes to a temple for a
+disease that costs her: [COMBAT.md](COMBAT.md), "Ailments".)
 With no attack, the escape ends at the first failure 30 seconds after the
 last escape made under attack, or after the escapes began
 (`navigation-route-failure-escape-ended`). The failure then stands, as it

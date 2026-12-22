@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from . import ailments
 from . import builds
 from . import danger
 from . import constants as c
@@ -2405,6 +2406,7 @@ class AtrinikClient:
             c.C_PAINTING: self._handle_painting,
             c.C_PARTY: self._handle_party,
             c.C_KEEPALIVE: self._handle_keepalive,
+            c.C_PLAYER_STATUS: self._handle_player_status,
         }
         handler = handlers.get(packet_type)
         if handler is None:
@@ -2537,6 +2539,8 @@ class AtrinikClient:
         self.state.party_name = ""
         self.state.operator_vitals = None
         self.state.party_member_digests = set()
+        # The login's snapshot follows with the inventory.
+        self.state.statuses, self.state.statuses_known = {}, False
         # PLAYER arrives before the full ITEM inventory packet. Preserve this
         # explicit barrier across reconnects even though the prior inventory
         # objects remain in memory for those few event-loop turns.
@@ -2599,6 +2603,22 @@ class AtrinikClient:
         self._party_setup_name = name
         self._party_setup_pending = "form"
         await self.execute_client_command(f"/party form {name}")
+
+    async def _handle_player_status(self, cur: Cursor, raw: bytes) -> None:
+        """Her status effects: diseases, poison and the like (ailments). A
+        malformed packet costs only what it told: they are then unknown, and
+        her messages stand in, rather than the connection lost."""
+        state = self.state
+        try:
+            state.statuses = ailments.read_statuses(
+                cur, state.statuses, time.time())
+        except ProtocolError as error:
+            log.warning("player status ignored: %s", error)
+            state.statuses, state.statuses_known = {}, False
+            return
+        # Only a snapshot names them all.
+        if raw[0] == ailments.SNAPSHOT:
+            state.statuses_known = True
 
     async def _handle_party(self, cur: Cursor, raw: bytes) -> None:
         """Track the legacy CLIENT_CMD_PARTY membership contract."""

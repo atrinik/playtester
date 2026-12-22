@@ -38,6 +38,7 @@ except ModuleNotFoundError:
                                      flatten, load_archetypes, map_files,
                                      parse_blocks)
 
+from . import ailments
 from . import constants as c
 from . import dialogue_edges
 from . import lock_trials
@@ -80,7 +81,7 @@ from .tasks import (ApartmentUpgradeTask, BankBalanceTask, BankTask, BindSavebed
                     TempleFoodTask, TempleServiceTask,
                     CorpseLootHost, corpse_looter, loot_contact_harmless,
                     corpse_tile_standable, movement_ack_timeout, SERVER_TICK_SECONDS,
-                    healing_outpaced, recent_hostile_attackers,
+                    healing_outpaced, outruns, recent_hostile_attackers,
                     recent_hostile_contact, passer_contact, PasserPest,
                     retreat_mobility, unresolved_hostile_contact,
                     combat_allowed, heal_waiting, out_of_heals_and_recall,
@@ -6288,6 +6289,9 @@ class NavigateThenTask(BotTask):
     # within PASSER_CLEAR (the reach of her pack pull): that comes first.
     PASSER_REACH = 4
     PASSER_CLEAR = 6
+    # The dangerous-creature gap (_defend_walk): one this many levels above
+    # her is never fought for being in her way (_hostile_in_way).
+    DANGEROUS_LEVEL_GAP = 4
     # A cornered pack split that holds (nothing beside her, nothing hitting
     # her, no step that gains distance) fights the nearest after this long.
     CORNERED_HOLD_SECONDS = 8.0
@@ -6435,6 +6439,8 @@ class NavigateThenTask(BotTask):
         self._halo_closed_since = 0.0
         self._halo_closed_for: frozenset[int] = frozenset()
         self._last_danger_target = 0
+        # The hostile in her way she fights (_hostile_in_way).
+        self._way_blocker_id = 0
         self._last_pack_signature: tuple[int, ...] = ()
         # The pack and reason of the last navigation-pack-split recorded
         # (a walk's cone pack she splits), so a split repeated each tick
@@ -7383,6 +7389,85 @@ class NavigateThenTask(BotTask):
             ids.discard(blocker[3].target_id)
         return ids, blocker
 
+    def _slips_by(self, client: AtrinikClient, soft, threats,
+                  passers: set[int], ratio: float) -> bool:
+        """Whether she runs past the one creature whose halo closes her way
+        now, rather than wait HALO_YIELD_SECONDS: it alone is about (passers-
+        by aside), she is at or above her heal line and she outruns it
+        (tasks.outruns)."""
+        if len(soft) != 1 or ratio < self.safety.heal_below:
+            return False
+        obj = soft[0][3]
+        if any(entry[0] <= self.PASSER_CLEAR and
+               entry[3].target_id not in passers and
+               entry[3].target_id != obj.target_id for entry in threats):
+            return False
+        graph = self.navigation.graph
+        kinds = {WorldGraph._semantic_name(obj.name),
+                 WorldGraph._semantic_name(
+                     map_object_visual_name(client, obj))} - {""}
+        spawned = max((
+            spawn.speed for spawn in getattr(graph, "named_spawns", {}).get(
+                client.state.map.path, ())
+            if kinds & {WorldGraph._semantic_name(name)
+                        for name in (spawn.named, *spawn.candidates)}),
+            default=0.0)
+        return outruns(client, obj, spawned)
+
+    def _hostile_in_way(self, client: AtrinikClient, threats,
+                        passers: set[int], committed_id: int
+                        ) -> tuple | None:
+        """The hostile she fights because it stands in her way, or None: a
+        wandering one no passer-by rule covers (it is not far below her).
+
+        As a passer-by in her way (_blocking_passer: no way goes round it),
+        and only while nothing else is about: she is committed to no other,
+        none but passers-by is within PASSER_CLEAR, she is at or above her
+        heal line, on no care crossing or critical escape, and it is in her
+        league (an authored level under DANGEROUS_LEVEL_GAP above hers, not
+        a kind that out-healed her). It stays her fight while it is in
+        reach and alone, down to her flee line."""
+        held, self._way_blocker_id = self._way_blocker_id, 0
+        m = client.state.map
+        stats = client.state.stats
+        ratio = (int(stats.get("hp", 0) or 0) /
+                 max(1, int(stats.get("maxhp", 1) or 1)))
+        near = [entry for entry in threats
+                if entry[0] <= self.PASSER_CLEAR and
+                entry[3].target_id not in passers]
+        if (len(near) != 1 or near[0][0] > self.PASSER_REACH or
+                self._escaping or
+                self.navigation.status == TaskStatus.FAILED or
+                self.navigation.care_holds_fire(m.path)):
+            return None
+        entry = near[0]
+        obj = entry[3]
+        if committed_id and committed_id != obj.target_id:
+            return None
+        if ratio <= (self.safety.flee_below if held == obj.target_id
+                     else self.safety.heal_below):
+            return None
+        if held != obj.target_id:
+            resolver = getattr(self.navigation.graph, "monster_level", None)
+            level = resolver(obj.name, map_object_visual_name(client, obj),
+                             map_path=m.path) if resolver else 0
+            rerolled = getattr(self.navigation.graph, "level_rerolled", None)
+            if (rerolled is not None and rerolled(
+                    obj.name, map_object_visual_name(client, obj),
+                    map_path=m.path)):
+                return None  # its authored level says nothing
+            if (not 0 < level < int(stats.get("level", 0) or 0) +
+                    self.DANGEROUS_LEVEL_GAP or
+                    FarmTask.out_of_league(client, obj) or
+                    self._blocking_passer(client, [entry]) is None):
+                return None
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder("navigation-hostile-in-way",
+                         f"target={obj.target_id} level={level}")
+        self._way_blocker_id = obj.target_id
+        return entry
+
     def _blocking_passer(self, client: AtrinikClient, near) -> tuple | None:
         """The passer-by among ``near`` that blocks her way, or None.
 
@@ -8096,11 +8181,17 @@ class NavigateThenTask(BotTask):
         # below but the one she fights of them, and their hits alone start
         # none. Retreats, the critical escape and safety still count them
         # (nearby).
+        passers_judged = passers
         if not passers:
             self._passer_blocker_id = 0
         passers, blocker = (
             self._passers_by(client, threats, outclassed, committed_id)
             if passers else (set(), None))
+        if blocker is None and passers_judged:
+            blocker = self._hostile_in_way(client, threats, passers,
+                                           committed_id)
+        else:
+            self._way_blocker_id = 0
         if committed_id in passers:
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
@@ -8292,7 +8383,8 @@ class NavigateThenTask(BotTask):
                 authored_level = resolver(
                     obj.name, map_object_visual_name(client, obj),
                     map_path=m.path)
-                if authored_level >= player_level + 4:
+                if (authored_level >=
+                        player_level + self.DANGEROUS_LEVEL_GAP):
                     dangerous.append(threat)
         if dangerous:
             danger_ids = {threat[3].target_id for threat in dangerous}
@@ -8684,7 +8776,8 @@ class NavigateThenTask(BotTask):
                 # The wait belongs to these creatures; a newcomer restarts it.
                 self._halo_closed_since = now
                 self._halo_closed_for = soft_ids
-            elif now - self._halo_closed_since >= self.HALO_YIELD_SECONDS:
+            elif (now - self._halo_closed_since >= self.HALO_YIELD_SECONDS or
+                  self._slips_by(client, soft, threats, passers, ratio)):
                 yielded = {threat[3].target_id for threat in soft}
                 self._halo_yield |= yielded
                 self._halo_closed_since = 0.0
@@ -14362,6 +14455,14 @@ class FarmCircuitTask(BotTask):
         self._cure_apply_at = 0.0
         self._disease_message_index = 0
         self._disease_suspected = False
+        # What it is, "" while only its symptoms' words show it.
+        self._disease_name = ""
+        self._ailment_notes: list[tuple[str, str]] = []
+        # Until when the shop's potion stands in for a priest whose trip
+        # failed.
+        self._temple_cure_retry_at = 0.0
+        # When each ailment note was last recorded (AILMENT_NOTE_SECONDS).
+        self._ailment_noted_at: dict[tuple[str, str], float] = {}
         self._restoration: NavigateThenTask | None = None
         self._restoration_retry_at = 0.0
         # Freeing cursed or damned gear at a temple (_uncurse_due): the
@@ -14440,7 +14541,8 @@ class FarmCircuitTask(BotTask):
         "_cure_funding_retry_at", "_banking_retry_at", "_bank_sync_retry_at",
         "_shopping_retry_at", "_recall_shopping_retry_at",
         "_utility_shopping_retry_at", "_ship_key_retry_at", "_spell_retry_at",
-        "_cure_retry_at", "_restoration_retry_at", "_heal_restock_retry_at",
+        "_cure_retry_at", "_temple_cure_retry_at", "_restoration_retry_at",
+        "_heal_restock_retry_at",
         "_recharge_read_until", "_storage_backoff_until",
         "_uncurse_retry_at", "_uncurse_fetch_retry_at",
     )
@@ -16718,6 +16820,13 @@ class FarmCircuitTask(BotTask):
                     for item in client.state.inventory))
         elif purpose == InventoryCapabilityTask.PURPOSE_DISEASE:
             needed = self._disease_suspected
+        elif purpose == InventoryCapabilityTask.PURPOSE_POISON:
+            # One nearly worn off costs less than its cure.
+            needed = any(status.seconds_left(time.time()) >=
+                         self.POISON_CURE_SECONDS for status in
+                         ailments.active(client.state, ailments.POISON))
+        elif purpose == InventoryCapabilityTask.PURPOSE_CONFUSION:
+            needed = bool(ailments.active(client.state, ailments.CONFUSION))
         elif purpose == InventoryCapabilityTask.PURPOSE_DEPLETION:
             needed = self._has_depletion(client)
         else:
@@ -17909,26 +18018,104 @@ class FarmCircuitTask(BotTask):
                 getattr(self.graph, "savebed_names", {}).get((target[0], *target[1])),)))),
             destination_xy=target[1], combat_approach=True), "savebed")
 
+    # Poison wearing off sooner than this is left to: its cure is a potion.
+    POISON_CURE_SECONDS = 15.0
+    # After a temple cure, no trip for a new disease for this long.
+    DISEASE_TRIP_SECONDS = 2 * 3600.0
+    # What every priest asks (Temple.py), and what she keeps back.
+    DISEASE_SERVICE_COST = 1_000
+    # The same ailment and decision is recorded once in this long.
+    AILMENT_NOTE_SECONDS = 600.0
+
     def _observe_disease(self, client: AtrinikClient) -> None:
+        """Whether she is diseased, and with what: the server's status
+        effects (ailments), or her messages until it has sent them."""
         for entry in client.state.messages_since(self._disease_message_index):
-            text = (entry[3] if len(entry) > 3 else "").casefold()
-            if "you are healed from disease" in text:
+            if len(entry) < 4 or entry[1] in c.PLAYER_CHAT_TYPES:
+                continue
+            text = entry[3]
+            symptom = ailments.disease_in_text(text)
+            if ailments.cured_text(ailments.DISEASE, [text]):
                 self._disease_suspected = False
+                self._disease_name = ""
                 self._cure_apply_at = 0.0
-            elif any(marker in text for marker in (
+            elif symptom or any(marker in text.casefold() for marker in (
                     "your illness seems less severe", "your feet itch",
-                    "can't control your sphincter", "cannot control your sphincter",
-                    "athelete's foot hit you", "athlete's foot hit you")):
+                    "you suddenly feel ill", "control your sphincter")):
                 self._disease_suspected = True
+                self._disease_name = symptom or self._disease_name
         self._disease_message_index = client.state.message_count
+        if getattr(client.state, "statuses_known", False):
+            found = ailments.active(client.state, ailments.DISEASE)
+            self._disease_suspected = bool(found)
+            # The one that costs her decides.
+            self._disease_name = max(
+                (status.name for status in found),
+                key=lambda name: (bool(ailments.disease_cost(
+                    name, food_obsolete(client))), name),
+                default="")
+        self._note_ailments(client)
+
+    def _disease_costs(self, client: AtrinikClient) -> str:
+        """What her disease costs her, "" for nothing worth a trip."""
+        return (ailments.disease_cost(self._disease_name,
+                                      food_obsolete(client))
+                if self._disease_suspected else "")
+
+    def _note_ailments(self, client: AtrinikClient) -> None:
+        """Record what ails her and what she does about it, when either
+        changes (``ailment``)."""
+        notes = []
+        if self._disease_suspected:
+            cost = self._disease_costs(client)
+            notes.append((f"disease={self._disease_name or 'unknown'} "
+                          f"cost={cost or 'none'}", self._ailment_decision(
+                              client, InventoryCapabilityTask.PURPOSE_DISEASE)
+                          or ("carry-on reason=harmless" if not cost else
+                              "trip" if self._needs_disease_cure_purchase(client)
+                              else "carry-on reason=no-money"
+                              if BuyShopUpgradeTask.wallet_value(client) < 3_000
+                              else "carry-on reason=trip-waits")))
+        # Each poison has its own key: one note covers them.
+        for kind in sorted({status.kind for status in
+                            ailments.active(client.state)} -
+                           {ailments.DISEASE}):
+            decision = ""
+            if kind in (ailments.POISON, ailments.CONFUSION):
+                decision = self._ailment_decision(client, kind)
+            notes.append((kind, decision or "carry-on reason=wears-off"))
+        if notes == self._ailment_notes:
+            return
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            # A new poisoning a fight, say, is not a new record each time.
+            now = self.clock()
+            self._ailment_noted_at = {
+                note: at for note, at in self._ailment_noted_at.items()
+                if now - at < self.AILMENT_NOTE_SECONDS}
+            for note in notes:
+                if (note not in self._ailment_notes and
+                        note not in self._ailment_noted_at):
+                    self._ailment_noted_at[note] = now
+                    recorder("ailment", f"{note[0]} decision={note[1]}")
+        self._ailment_notes = notes
+
+    def _ailment_decision(self, client: AtrinikClient, purpose: str) -> str:
+        """The cure she carries and will use for ``purpose``, or ""."""
+        if not self._needs_inventory_capability(client, purpose):
+            return ""
+        # Named by what it is, not its level: it is noted once.
+        source = InventoryCapabilityTask.candidates(client, purpose)[0]
+        return f"cure via={source.name}"
 
     @staticmethod
     def _disease_cures(client: AtrinikClient) -> list[Item]:
         return [item for item in client.state.inventory
-                if "cure illness" in item.name.casefold()]
+                if "cure illness" in item.name.casefold() and
+                not item.flags & (c.ITEM_CURSED | c.ITEM_DAMNED)]
 
     def _needs_disease_cure_purchase(self, client: AtrinikClient) -> bool:
-        return (self._disease_suspected and
+        return (self._disease_suspected and bool(self._disease_costs(client)) and
                 not self._disease_cures(client) and
                 BuyShopUpgradeTask.wallet_value(client) >= 3_000 and
                 self.clock() >= self._cure_retry_at)
@@ -17938,6 +18125,43 @@ class FarmCircuitTask(BotTask):
             self.graph, "/shattered_islands/world_5_58",
             BuyGroundItemsTask(r"cure illness", 1, cash_reserve=500),
             destination_xy=(9, 17), combat_approach=True), "cure")
+
+    def _disease_cure_trip(self, client: AtrinikClient
+                           ) -> NavigateThenTask | _Planning:
+        """The trip that cures her: the nearest priest she can reach, whose
+        cure is certain, ranked off the loop; else the shop's potion."""
+        priest = None
+        if self.clock() >= self._temple_cure_retry_at:
+            origin = apartment_exit_origin(client)
+            priest = self._plans.get(
+                "disease-cure", self.graph, client,
+                lambda proxy: rank_temple_priests(
+                    self.graph, proxy, origin=origin, essential="cure"))
+            if priest is PLANNING:
+                return priest
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("ailment-trip", f"disease={self._disease_name or 'unknown'} " + (
+                f"priest={priest.name}" if priest is not None else "shop"))
+        if priest is None:
+            return self._new_disease_cure()
+
+        def present(client: AtrinikClient) -> bool:
+            if getattr(client.state, "statuses_known", False):
+                return bool(ailments.active(client.state, ailments.DISEASE))
+            return not ailments.cured_text(ailments.DISEASE, (
+                entry[3] for entry in client.state.messages_since(
+                    service._feedback_start) if len(entry) > 3))
+
+        service = TempleServiceTask(
+            priest.name, "cure disease", "disease", self.DISEASE_SERVICE_COST,
+            present=present)
+        task = NavigateThenTask(
+            self.graph, priest.map_path, service,
+            destination_xy=(priest.x, priest.y), combat_approach=True)
+        task.navigation.tolerance = 2
+        task.temple_cure = True
+        return mark_essential(task, "cure")
 
     async def _apply_disease_cure(self, client: AtrinikClient) -> bool:
         if not self._disease_suspected:
@@ -17955,7 +18179,8 @@ class FarmCircuitTask(BotTask):
         await client.set_combat(False)
         await client.apply(cure.tag)
         self._cure_apply_at = now
-        self._cure_retry_at = now + 30.0
+        # Never sooner than a trip's own backoff.
+        self._cure_retry_at = max(self._cure_retry_at, now + 30.0)
         log.info("applying identified cure-illness potion")
         return True
 
@@ -18967,7 +19192,7 @@ class FarmCircuitTask(BotTask):
             not last_at or
             time.time() - last_at >= self.UPGRADE_SWEEP_INTERVAL)
         policy_due = level >= 18 and last_policy < self.UPGRADE_SWEEP_POLICY
-        return (not self._disease_suspected and
+        return (not self._needs_disease_cure_purchase(client) and
                 level >= 8 and
                 # The shopper independently preserves 1,000 copper and caps
                 # each purchase at 25% of the wallet. Start inspecting local
@@ -20045,6 +20270,7 @@ class FarmCircuitTask(BotTask):
                     self._capability_succeeded.add(purpose)
                     if purpose == InventoryCapabilityTask.PURPOSE_DISEASE:
                         self._disease_suspected = False
+                        self._disease_name = ""
                     elif purpose == InventoryCapabilityTask.PURPOSE_DEPLETION:
                         setter = getattr(client, "set_depletion_points", None)
                         if setter is not None:
@@ -20061,9 +20287,29 @@ class FarmCircuitTask(BotTask):
             await self._cure.tick(client)
             if self._cure.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
                 if self._cure.status == TaskStatus.FAILED:
-                    log.warning("disease cure purchase failed: %s",
+                    log.warning("disease cure trip failed: %s",
                                 self._cure.error)
-                    self._cure_retry_at = self.clock() + 1800.0
+                    if getattr(self._cure, "temple_cure", False):
+                        # Next the shop's potion, unless the priest was paid
+                        # for nothing (the disease resisted him).
+                        paid = self._cure.error.startswith(
+                            "temple service took payment")
+                        if not paid:
+                            self._temple_cure_retry_at = (
+                                self.clock() + self.DISEASE_TRIP_SECONDS)
+                        self._cure_retry_at = self.clock() + (
+                            self.PAID_RESTORATION_RETRY_SECONDS if paid
+                            else 60.0)
+                    else:
+                        self._cure_retry_at = self.clock() + 1800.0
+                elif getattr(self._cure, "temple_cure", False):
+                    log.info("disease cured at the temple")
+                    self._disease_suspected = False
+                    self._disease_name = ""
+                    # What gave it to her may give it again: not a trip each
+                    # time.
+                    self._cure_retry_at = (
+                        self.clock() + self.DISEASE_TRIP_SECONDS)
                 else:
                     log.info("cure-illness potion acquired; leaving shop to pay")
                     self._cure_retry_at = self.clock() + 30.0
@@ -20660,12 +20906,21 @@ class FarmCircuitTask(BotTask):
                 return
             if await self._apply_disease_cure(client):
                 return
+            for purpose in (InventoryCapabilityTask.PURPOSE_POISON,
+                            InventoryCapabilityTask.PURPOSE_CONFUSION):
+                if self._queue_inventory_capability(client, purpose):
+                    await client.clear_actions()
+                    await client.set_combat(False)
+                    await self._capability.tick(client)
+                    return
             if self._needs_disease_cure_purchase(client):
-                await client.clear_actions()
-                await client.set_combat(False)
-                self._cure = self._new_disease_cure()
-                await self._cure.tick(client)
-                return
+                trip = self._disease_cure_trip(client)
+                if trip is not PLANNING:
+                    await client.clear_actions()
+                    await client.set_combat(False)
+                    self._cure = trip
+                    await self._cure.tick(client)
+                    return
             if self._queue_inventory_capability(
                     client, InventoryCapabilityTask.PURPOSE_DEPLETION):
                 await client.clear_actions()

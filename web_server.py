@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from . import ailments
 from . import builds
 from . import constants as c
 from .catalog_quest_tasks import (AllFormalQuestsTask, CatalogQuestTask,
@@ -34,6 +35,7 @@ from .equipment import equipment_report
 from .feedback import (KINDS as FEEDBACK_KINDS, REPOS as FEEDBACK_REPOS,
                        fold, private_terms, screen as screen_feedback, short_fingerprint)
 from .face_images import FaceImages
+from .hunger import food_obsolete
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .alerts import active as active_alerts
 from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_farm_objective,
@@ -252,6 +254,14 @@ def item_visual_name(client: AtrinikClient, item: Any) -> str:
         if name:
             return name
     return getattr(client, "faces", {}).get(item.face, "")
+
+
+def ailment_report(state) -> list[dict[str, str]]:
+    """Her ailments for /api/state, with what a disease costs her."""
+    return [{"kind": status.kind, "name": status.name,
+             "cost": (ailments.disease_cost(status.name, food_obsolete(state))
+                      if status.kind == ailments.DISEASE else "")}
+            for status in ailments.active(state)]
 
 
 class DashboardState:
@@ -1162,6 +1172,9 @@ class DashboardState:
                 int(state.stats.get("exp", 0) or 0)),
             "target": self.target(),
             "conditions": {
+                # Diseases, poison and passing effects on her (ailments).
+                "ailments": ailment_report(state),
+                "ailments_known": state.statuses_known,
                 "depletion_points": state.depletion_points,
                 "depletion_points_known": state.depletion_points_known,
                 "depletion_threshold":
