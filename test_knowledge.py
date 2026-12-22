@@ -382,19 +382,23 @@ class LeadReaderTests(unittest.TestCase):
 
     def test_a_text_is_read_once_into_a_summary_and_checked_leads(self):
         self.answer({"summary": "The miller wants rat tails from his cellar.", "leads": [
-            {"kind": "quest", "subject": "rat tail", "detail": "the miller pays for one"},
-            {"kind": "place", "subject": "old mill", "detail": "north, rats in the cellar"},
+            {"kind": "quest", "subject": "rat tail"},
+            {"kind": "place", "subject": "old mill"},
             # Not in the text, and not a kind: discarded.
-            {"kind": "place", "subject": "Dragon Peak", "detail": "invented"},
-            {"kind": "treasure", "subject": "cellar", "detail": ""}]})
+            {"kind": "place", "subject": "Dragon Peak"},
+            {"kind": "treasure", "subject": "cellar"}]})
         self.assertEqual(self.reader.step(), self.reader.pace)
         url, request = self.sent[0]
         self.assertTrue(url.endswith("/v1/chat/completions"))
         self.assertEqual(request["model"], "medium")
         self.assertNotIn("think", request)
         self.assertIn("Miller Tom", request["messages"][1]["content"])
-        leads = {(lead["kind"], lead["subject"]) for lead in self.client.memory.leads("Sera")}
-        self.assertEqual(leads, {("quest", "rat tail"), ("place", "old mill")})
+        # The detail is the text's own sentence, never the model's words.
+        leads = {(lead["kind"], lead["subject"], lead["detail"])
+                 for lead in self.client.memory.leads("Sera")}
+        self.assertEqual(leads, {
+            ("quest", "rat tail", "Bring me a rat tail and I will pay you."),
+            ("place", "old mill", "The old mill to the north hides a cellar full of rats.")})
         (row,) = self.client.memory.knowledge("Sera")
         self.assertEqual(row["summary"], "The miller wants rat tails from his cellar.")
         self.assertEqual(self.reader.status()["discarded"], 2)
@@ -404,6 +408,127 @@ class LeadReaderTests(unittest.TestCase):
         self.now[0] += self.reader.pace
         self.reader.step()
         self.assertEqual(len(self.sent), 1)
+
+    def kept(self, text, *subjects, kind="item", name=""):
+        """The leads validate keeps of these subjects, subject to detail."""
+        import json
+        from . import leads
+        _, found, _ = leads.validate(json.dumps({"summary": "s", "leads": [
+            {"kind": kind, "subject": subject} for subject in subjects]}),
+            {"name": name, "text": text})
+        return {lead["subject"]: lead["detail"] for lead in found}
+
+    def test_a_lead_names_something_the_text_says_something_about(self):
+        text = ("Welcome to Fernhollow, traveller. I need help! The hidden cave "
+                "behind the waterfall is full of silver. Fetching a lantern costs "
+                "30 silver coins these days. It is this place that I fear.")
+        self.assertEqual(self.kept(
+            text, "hidden cave", "I need help!", "30 silver coins", "this place", "It",
+            "The hidden cave behind the waterfall is full of silver", kind="place"),
+            {"hidden cave": "The hidden cave behind the waterfall is full of silver."})
+        # A bare name says nothing more; a title borrows the next sentence.
+        self.assertEqual(self.kept("In Memoriam Old Fern.", "Old Fern"), {})
+        self.assertEqual(
+            self.kept('<t t="The Moon Pearl">\nA pearl that\nglows in the dark. More.',
+                      "Moon Pearl"),
+            {"Moon Pearl": "The Moon Pearl. A pearl that glows in the dark."})
+        # A whole short sentence borrows nothing.
+        self.assertEqual(self.kept("Thank you. The cave is far from here.",
+                                   "Thank you.", "Thank you"), {})
+        # Punctuation around a name is no sentence, nor is an abbreviation.
+        self.assertEqual(list(self.kept(
+            "They say the cave of St. Moss is hidden under the hill.", "cave of St. Moss.")),
+            ["cave of St. Moss"])
+        # Whole words, and the first sentence that says something.
+        self.assertEqual(self.kept(
+            "She wore a cloak. Welcome to Fernhollow, friend. The mines of Fernhollow "
+            "hold silver ore. An oak guards the door there.", "Fernhollow", "oak"),
+            {"Fernhollow": "The mines of Fernhollow hold silver ore.",
+             "oak": "An oak guards the door there."})
+        # A verse is one long sentence: the part that names the subject.
+        (detail,) = self.kept("la la moss and fern " * 40 + "in the hidden grotto it sleeps "
+                              + "la la moss and fern " * 40, "hidden grotto").values()
+        self.assertIn("hidden grotto", detail)
+        self.assertLessEqual(len(detail), 300)
+        (detail,) = self.kept("la la moss and fern " * 40 + "in the hidden grotto",
+                              "hidden grotto").values()
+        self.assertTrue(detail.endswith("hidden grotto"), detail)
+        # In the source's name only: the text says nothing of it.
+        self.assertEqual(self.kept("Ships leave at dawn for the far isles.", "Fernhollow",
+                                   name="To Fernhollow"), {})
+
+    def test_lists_and_shop_lines_hold_no_leads(self):
+        for text, subject in (
+                ("Bestiary\nHerein are detailed creatures found in the world around.\n"
+                 "fern beetle\n(air breathing) (very slow movement) (infravision)", "fern beetle"),
+                ("Path of Moss\nHerein are detailed the names of incantations belonging to "
+                 "the path of Moss:\ngreen thumb,\nwall of moss", "wall of moss"),
+                ("You pay 3 silver coins.\ntwo scrolls of moss (lvl 2)\n"
+                 "Pleasure doing business with you!", "scrolls of moss"),
+                ("Splendid choice!\nscroll of moss for sale\n"
+                 "How many do you want to purchase?", "scroll of moss"),
+                ("Welcome, dear customer!\nI can offer you the following.", "dear customer"),
+                ("Are you here to buy one of my moss charms? I can offer you the "
+                 "following spells.", "moss charms"),
+                ("Lift Moss will cost you 30 silver coins. Is that okay?", "Lift Moss"),
+                ("I would be interested in the following items.\nmoss cap, fern belt and "
+                 "old boots", "moss cap")):
+            with self.subTest(text=text[:20]):
+                self.assertEqual(self.kept(text, subject), {})
+        # An NPC who only mentions a list, or paying, is no shop.
+        for text in ("If you pay the ferryman, he shows you the moss cave.",
+                     "You pay the ferryman, and he shows you the moss cave.",
+                     "The ferryman will cost you dearly, but he knows the moss cave."):
+            self.assertEqual(list(self.kept(text, "moss cave", kind="place")), ["moss cave"])
+
+    def test_an_artifact_lead_is_what_wearing_it_raises(self):
+        text = ("Magical Cap\nHerein are detailed some artifacts...\n"
+                "moss cap of wit\nIt is a rare item with a value of 2 silver coins.\n"
+                "Properties of this artifact include: \n(Int+1) (item power+1)\n"
+                "moss cap of gloom\nIt is an unusual item with a value of 5 copper coins.\n"
+                "Properties of this artifact include: \n(Int-1) (Pow-1) (item power+1)")
+        self.assertEqual(self.kept(text, "moss cap of wit", "moss cap of gloom", "Magical Cap"),
+                         {"moss cap of wit": "(Int+1) (item power+1)"})
+        # The server puts the material first; a good flag counts, hunger
+        # and delay do not.
+        for properties, worth in (
+                ("(lifesaving) (item power+3)", True), ("(Attuned: Moss) (item power+1)", True),
+                ("(makes invisible) (item power+5)", True),
+                ("(hunger+2) (Int-1)", False), ("(delay+2.0s) (wc-3)", False),
+                ("", False)):
+            text = ("Herein is detailed an artifact...\nsilver ring of Moss\nIt is a rare "
+                    "item with a value of 2 silver coins.\n" + (
+                        "Properties of this artifact include:\n" + properties
+                        if properties else ""))
+            with self.subTest(properties=properties):
+                self.assertEqual(self.kept(text, "Moss", "of Moss", "the ring of Moss"),
+                                 {"the ring of Moss": properties} if worth else {})
+
+    def test_reading_again_replaces_the_older_prompts_leads(self):
+        memory = self.client.memory
+        (row,) = memory.knowledge("Sera")
+        memory.mark_knowledge_read("Sera", [row["id"]], "leads/medium/l1", summary="Old.")
+        for subject, status in (("pay you", "open"), ("Miller Tom", "unresolved"),
+                                ("cellar", "visited"), ("old mill", "open")):
+            lead, _ = memory.record_lead("Sera", {
+                "kind": "place", "subject": subject, "knowledge_id": row["id"],
+                "model": "leads/medium/l1"}, cap=10)
+            memory.set_lead_status("Sera", lead, status)
+        memory.record_lead("Sera", {"kind": "place", "subject": "elsewhere",
+                                    "knowledge_id": row["id"] + 1,
+                                    "model": "leads/medium/l1"}, cap=10)
+        # An answer that cannot be read takes nothing away.
+        self.replies.append((200, _completion("no JSON")))
+        self.reader.step()
+        self.assertEqual(len(memory.leads("Sera")), 5)
+        (row,) = memory.knowledge("Sera")
+        self.assertEqual((row["summary"], row["read_by"]), ("Old.", self.reader.tag))
+        memory.mark_knowledge_read("Sera", [row["id"]], "leads/medium/l1")
+        self.now[0] += self.reader.pace
+        self.answer({"summary": "New.", "leads": [{"kind": "place", "subject": "old mill"}]})
+        self.reader.step()
+        self.assertEqual({(lead["subject"], lead["status"]) for lead in memory.leads("Sera")},
+                         {("old mill", "open"), ("cellar", "visited"), ("elsewhere", "open")})
 
     def test_reasoning_only_answers_the_text_with_nothing(self):
         self.replies.append((200, _completion("", finish="length")))
@@ -499,7 +624,7 @@ class LeadReaderTests(unittest.TestCase):
                 return write(*args, **kwargs)
             return wrapper
 
-        for name in ("mark_knowledge_read", "record_lead"):
+        for name in ("mark_knowledge_read", "record_lead", "drop_stale_leads"):
             setattr(memory, name, checked(name))
         self.answer({"summary": "A miller.", "leads": [
             {"kind": "quest", "subject": "rat tail", "detail": ""}]})
@@ -511,7 +636,7 @@ class LeadReaderTests(unittest.TestCase):
         self.replies.append((200, _completion("", finish="length")))
         self.reader.step()
         self.assertEqual(self.reader.status()["no_answer"], 1)
-        self.assertEqual(free, [True, True, True])
+        self.assertEqual(free, [True] * 4)
 
     def test_an_endpoint_error_backs_off_and_keeps_the_text_unread(self):
         from . import leads

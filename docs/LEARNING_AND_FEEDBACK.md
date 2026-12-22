@@ -2010,10 +2010,19 @@ embeddings' lore recall and Sera's chat and MCP `get_knowledge`.
 
 **Leads (`leads.py`, memory table `knowledge_leads`).** A `sera-leads`
 thread reads each new knowledge row once with the interpreter's endpoint,
-model (`medium`) and key, at most one call a minute, and asks for up to
-five leads: a place, a quest, an item, or an NPC's need, each with a
-subject quoted from the text. A lead whose subject is not in the text, or
-of another kind, is dropped. The request carries a strict JSON schema
+model and key, at most one call a minute, and asks for a summary and up to
+three leads: a place, a quest or an item worth having. The model only picks
+the subject; the lead's detail is the text's own sentence about it (or an
+artifact's listed properties), so a lead cannot promise what the text does
+not say. Dropped are subjects that are not in the text, whole sentences,
+prices, pronouns and "this place", a subject the text says nothing more
+about, and artifacts that raise nothing. Lists of creatures or spells, and
+the lines of shops and paid services, get a summary and no lead. A new
+prompt version reads every text again, and a usable answer replaces that
+text's older leads, except those she already took up; leads of a text no
+longer stored stay. (Until prompt `l1`, 2026-12-22, there was
+also an "NPC's need" kind: live, nearly every one was a shop's payment line
+or a greeting.) The request carries a strict JSON schema
 and no thinking field (the gateway's rule), at most 6,000 input
 characters and `local_model.BACKGROUND_MAX_TOKENS` (12,288) output
 tokens at temperature 0.6, within the medium group's 16k context. After
@@ -2054,7 +2063,7 @@ An outing gives up after 90 seconds and never retries a target in the
 same process. `/api/knowledge` `curiosity` counts how often she looked,
 found nothing new near, went, finished and failed (with the reasons).
 
-**Errands.** A lead of kind place, quest or NPC need whose subject names
+**Errands.** A lead of kind place or quest (or an older NPC need) whose subject names
 exactly one map of her world graph, or one NPC with an interface, may
 become one walk there, at most one an hour, under the owner hints' trip
 rules and only to a map whose difficulty is at most her level. Each lead

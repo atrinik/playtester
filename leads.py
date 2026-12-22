@@ -5,8 +5,8 @@ Each new knowledge row (knowledge.py: NPC dialogue, a book, a sign, a
 painting, an item story) is read once by the interpreter's endpoint and
 model (``--interpreter-url``, the gateway's ``medium`` group): a short
 summary, and at most ``LEADS_PER_TEXT`` leads, each a place to visit, a
-quest, an item hint or an NPC's need, with the subject copied from the
-text. Once a day the chat's endpoint and model (``--chat-url``, the
+quest or an item worth having, with the subject copied from the text and
+the text's own words about it as the detail. Once a day the chat's endpoint and model (``--chat-url``, the
 gateway's ``large`` group) write a digest of what she learned since the
 last one.
 
@@ -29,7 +29,10 @@ last one.
   about a third of the time; the digest's input is at most ``DIGEST_INPUT_CHARACTERS``
   within the large model's 8k context. No ``think`` field is ever sent.
 - **Validation.** Strict JSON; a lead is kept only when its kind is one of
-  ``LEAD_KINDS`` and its subject appears in the text it came from. Leads
+  ``LEAD_KINDS`` and its subject is a short name the text holds and says
+  something about (``passage``); lists of creatures or spells and a shop's
+  or service's lines give none (``NO_LEADS``). A new ``PROMPT_VERSION``
+  reads every text again, and its leads replace the older version's. Leads
   are suggestions: the dashboard and the Sera chat show them under "leads",
   choices see them as related text, and an errand (curiosity.py) may take
   one up only within her safety rules.
@@ -57,9 +60,9 @@ from .local_model import (BACKGROUND_GATE, BACKGROUND_MAX_TOKENS,
 
 log = logging.getLogger(__name__)
 
-PROMPT_VERSION = "l1"
-LEAD_KINDS = ("place", "quest", "item", "npc_need")
-LEADS_PER_TEXT = 5
+PROMPT_VERSION = "l2"
+LEAD_KINDS = ("place", "quest", "item")
+LEADS_PER_TEXT = 3
 # Leads kept; the open ones last.
 LEAD_CAP = 500
 INPUT_CHARACTERS = 6000
@@ -74,7 +77,10 @@ BACKOFF_MAX = 600.0
 # A text the endpoint refuses this many times is marked read.
 REFUSALS_PER_TEXT = 3
 SUMMARY_CHARACTERS = 300
-SUBJECT_CHARACTERS = 80
+SUBJECT_CHARACTERS = 60
+SUBJECT_WORDS = 7
+# A passage with fewer words besides the subject says nothing about it.
+DETAIL_WORDS = 4
 DETAIL_CHARACTERS = 300
 # The daily digest (the large model, 8k context).
 DIGEST_SECONDS = 24 * 3600.0
@@ -90,14 +96,25 @@ SYSTEM_PROMPT = (
     "You read one text from a fantasy role-playing game, as a player's notes: what "
     "a non-player character said, a book, a sign, a painting's inscription or an "
     "item's story. Answer with JSON only: a one or two sentence summary of what it "
-    "teaches about the game world, and up to five leads a player could follow, "
-    "each one of:\n"
-    "- place: a named place worth visiting;\n"
-    "- quest: a task or quest someone wants done;\n"
-    "- item: a named item and what it is good for or where it is;\n"
-    "- npc_need: what a named character needs or asks for.\n"
-    "Copy each subject exactly as the text writes it. Give no lead the text does "
-    "not state; an empty list is a good answer.")
+    "teaches about the game world, and at most three leads.\n"
+    "A lead is something the text itself gives the player a reason to go to, do or "
+    "look for. Each is one of:\n"
+    "- place: a named or hidden place the text says how to reach, or what is there;\n"
+    "- quest: a task someone asks for and still wants done, or a secret to unlock;\n"
+    "- item: one special item worth having, with what it does or where it is.\n"
+    "subject: the short name of that place, task or item, one to six words copied "
+    "exactly from the text, never a whole sentence and never a person.\n"
+    "These are not leads: monsters or spells that are only listed; an item that "
+    "only harms its wearer; goods, prices and payments of a shop or a service; "
+    "thanks for something already done; greetings and general warnings; scenery; "
+    "what happened in a story and is over. Most texts have no lead or one: an "
+    "empty list is a good answer.\n"
+    "Examples:\n"
+    "\"Behind the waterfall at Fern Hollow is a cave full of silver.\" -> "
+    "[{\"kind\": \"place\", \"subject\": \"waterfall at Fern Hollow\"}]\n"
+    "\"Bring me ten wolf pelts and I will pay you well.\" -> "
+    "[{\"kind\": \"quest\", \"subject\": \"ten wolf pelts\"}]\n"
+    "\"Thank you for slaying that ogre! Be careful out there.\" -> []")
 RESPONSE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -106,11 +123,10 @@ RESPONSE_SCHEMA = {
         "summary": {"type": "string"},
         "leads": {"type": "array", "maxItems": LEADS_PER_TEXT, "items": {
             "type": "object", "additionalProperties": False,
-            "required": ["kind", "subject", "detail"],
+            "required": ["kind", "subject"],
             "properties": {
                 "kind": {"type": "string", "enum": list(LEAD_KINDS)},
-                "subject": {"type": "string"},
-                "detail": {"type": "string"}}}}},
+                "subject": {"type": "string"}}}}},
 }
 DIGEST_PROMPT = (
     "You keep a fantasy game character's journal. From the notes below (what she "
@@ -119,10 +135,114 @@ DIGEST_PROMPT = (
     "leads most worth following next and why. At most 250 words. Use only the "
     "notes.")
 _SPACE = re.compile(r"\s+")
+# Texts that never hold a lead, by the words the server itself writes: a
+# book's list of creatures or of a path's spells (classic readable.c), and
+# a shop's or a paid service's lines (content maps/python). They still get
+# a summary.
+NO_LEADS = re.compile(
+    r"^herein (?:is|are) detailed (?:creatures|the names of incantations)\b"
+    r"|^you pay\b.*\bcoins?\b|\bwill cost you\b.*\bcoins?\b"
+    r"|\bhow many do you want to (?:purchase|sell)\b"
+    r"|\bi can offer you the following\b"
+    r"|\bi would be interested in the following items\b", re.IGNORECASE | re.MULTILINE)
+# Money is what a thing costs, never the thing.
+_MONEY = re.compile(r"\bcoins?\b", re.IGNORECASE)
+# A sentence's end inside a subject; "St. Moss" is a name.
+_SENTENCE = re.compile(r"[!?;:](?:\s|$)|\w{4,}\.\s")
+_EDGES = " \t\"'.,;:"
+_SENTENCE_END = re.compile(r"(?<=[.!?])(?<!\b(?:St|Mr|Dr)\.)\s+|(?<=[.!?][\"')])\s+")
+_TITLE = re.compile(r"<t t=\"([^\"]*)\">")
+# A book of artifacts (classic readable.c): each one's name, its rarity and
+# value, then its properties on one line.
+_ARTIFACT_BOOK = re.compile(r"^herein (?:is|are) detailed (?:an artifact|some artifacts).*$",
+                            re.IGNORECASE | re.MULTILINE)
+_ARTIFACT = re.compile(r"^(.+)\nIt is an? .+\nProperties of this artifact include:\s*\n(.+)$",
+                       re.MULTILINE)
+# What makes an artifact worth having (classic item.c,
+# object_get_description): a property raised or a good flag. Its item power
+# (what wearing it costs), hunger and a weapon's delay are no gain.
+_RAISED = re.compile(
+    r"\((?:(?!item power|hunger|delay)[^()]*\+\d"
+    r"|(?:lifesaving|reflect (?:spells|missiles)|see invisible|infravision"
+    r"|xray-vision|stealth|flying|makes (?:invisible|ethereal))\b|attuned:|slay\b)", re.IGNORECASE)
+# Subjects that point at something without naming it.
+_ARTICLE = re.compile(r"^(?:an?|the|this|that|some|my|your|his|her|their|our)\s+", re.IGNORECASE)
+_NAMELESS = frozenset("""
+    it he she they them him you me i we us here there place places thing things
+    something someone somebody anything town city village shop store house room
+    world area player adventurer adventurers spellcaster spellcasters friend
+    quest task item items treasure treasures reward
+""".split())
 
 
 def _fold(text: Any) -> str:
     return _SPACE.sub(" ", str(text or "")).strip().casefold()
+
+
+def _names_something(subject: str) -> bool:
+    """A subject is a short name: not a sentence, a price or a pronoun."""
+    if (len(subject) > SUBJECT_CHARACTERS or len(subject.split()) > SUBJECT_WORDS
+            or _SENTENCE.search(subject) or _MONEY.search(subject)):
+        return False
+    bare = _ARTICLE.sub("", _fold(subject))
+    return bool(bare) and bare not in _NAMELESS
+
+
+def _adds(detail: str, subject: str) -> bool:
+    """The detail says something its subject does not."""
+    return len(re.findall(r"\w+", _fold(detail).replace(_fold(subject), " "))) >= DETAIL_WORDS
+
+
+def _mention(text: str, subject: str) -> re.Match | None:
+    """Where a text names a subject, as whole words."""
+    words = r"\s+".join(re.escape(word) for word in subject.split())
+    return re.search(rf"(?<!\w){words}(?!\w)", text, re.IGNORECASE) if words else None
+
+
+def passage(text: str, subject: str) -> str:
+    """What the text itself says about a subject: the properties a book of
+    artifacts lists for it, else the first sentence that names it and says
+    more (a title borrows the sentence after it). Never the model's words,
+    so a lead cannot promise what the text does not."""
+    artifact = _ARTIFACT_BOOK.search(text)
+    if artifact:
+        # The server puts the material first ("silver ring of Moss"): the
+        # end of one listed name is enough, if it still names a thing.
+        bare = _ARTICLE.sub("", _fold(subject))
+        listed = [(_fold(name), properties)
+                  for name, properties in _ARTIFACT.findall(text, artifact.end())]
+        found = [properties for name, properties in listed if name == bare][:1]
+        if not found and " " in bare and not bare.startswith("of "):
+            found = [properties for name, properties in listed if name.endswith(" " + bare)]
+        return (_SPACE.sub(" ", found[0]).strip()[:DETAIL_CHARACTERS]
+                if len(found) == 1 else "")
+    plain = _SPACE.sub(" ", _TITLE.sub(r"\1. ", text)).strip()
+    sentences = _SENTENCE_END.split(plain)
+    named = [index for index, sentence in enumerate(sentences) if _mention(sentence, subject)]
+    if not named:
+        return ""
+    for index in named:
+        if _adds(sentences[index], subject):
+            return _around(sentences[index], subject)
+    titles = {_fold(title).strip(_EDGES) for title in _TITLE.findall(text)}
+    for index in named:
+        if _fold(sentences[index]).strip(_EDGES) in titles:
+            return _around(" ".join(sentences[index:index + 2]), subject)
+    return ""
+
+
+def _around(sentence: str, subject: str) -> str:
+    """At most DETAIL_CHARACTERS of a sentence, its subject among them: a
+    verse or a list is one long sentence."""
+    sentence = sentence.strip()
+    match = _mention(sentence, subject)
+    if match is None or match.end() <= DETAIL_CHARACTERS:
+        return sentence[:DETAIL_CHARACTERS]
+    start = max(0, min(match.start() - DETAIL_CHARACTERS // 2,
+                       len(sentence) - DETAIL_CHARACTERS))
+    space = sentence.find(" ", start, match.start())
+    start = space + 1 if space >= 0 else start
+    return sentence[start:start + DETAIL_CHARACTERS].strip()
 
 
 def build_request(model: str, row: dict[str, Any]) -> dict[str, Any]:
@@ -147,7 +267,12 @@ def build_request(model: str, row: dict[str, Any]) -> dict[str, Any]:
 
 def validate(answer: str, row: dict[str, Any]) -> tuple[str, list[dict[str, str]], int]:
     """The summary and the leads an answer gives that pass, and how many
-    leads it gave that did not."""
+    leads it gave that did not.
+
+    A lead passes when its kind is known, its subject is a short name the
+    text holds, and the text says something about it (``passage``, kept as
+    the lead's detail); an artifact must raise something. A text of
+    NO_LEADS gives none."""
     try:
         data = json.loads(answer)
     except (ValueError, RecursionError):
@@ -158,21 +283,24 @@ def validate(answer: str, row: dict[str, Any]) -> tuple[str, list[dict[str, str]
     items = data.get("leads")
     if not isinstance(items, list):
         return summary, [], 0
-    text = _fold(f"{row.get('name', '')}\n{row.get('text', '')}")
+    text = str(row.get("text") or "")
+    if NO_LEADS.search(text):
+        return summary, [], len(items)
     kept, discarded, seen = [], 0, set()
     for item in items[:LEADS_PER_TEXT * 2]:
         if not isinstance(item, dict):
             discarded += 1
             continue
         kind = str(item.get("kind") or "")
-        subject = _SPACE.sub(" ", str(item.get("subject") or "")).strip()
-        if (kind not in LEAD_KINDS or not subject or len(subject) > SUBJECT_CHARACTERS
-                or _fold(subject) not in text or (kind, _fold(subject)) in seen
-                or len(kept) >= LEADS_PER_TEXT):
+        subject = _SPACE.sub(" ", str(item.get("subject") or "")).strip(_EDGES)
+        detail = passage(text, subject) if _names_something(subject) else ""
+        useful = (_RAISED.search(detail) if _ARTIFACT_BOOK.search(text)
+                  else _adds(detail, subject))
+        if (kind not in LEAD_KINDS or not useful
+                or _fold(subject) in seen or len(kept) >= LEADS_PER_TEXT):
             discarded += 1
             continue
-        seen.add((kind, _fold(subject)))
-        detail = _SPACE.sub(" ", str(item.get("detail") or "")).strip()[:DETAIL_CHARACTERS]
+        seen.add(_fold(subject))
         kept.append({"kind": kind, "subject": subject, "detail": detail})
     return summary, kept, discarded
 
@@ -385,8 +513,12 @@ class LeadReader:
                                            "map": str(row.get("map") or ""),
                                            "model": self.tag, "at": self.clock()},
                                cap=LEAD_CAP, timeout=5.0)
-        memory.mark_knowledge_read(character, [row["id"]], self.tag, summary=summary,
-                                   timeout=5.0)
+        if summary:
+            # Read again with a newer prompt or model: what the older one
+            # made of this text goes (a lead she took up stays).
+            memory.drop_stale_leads(character, row["id"], self.tag, timeout=5.0)
+        memory.mark_knowledge_read(character, [row["id"]], self.tag,
+                                   summary=summary or None, timeout=5.0)
         with self._lock:
             self.read += 1
             self.leads += len(found)

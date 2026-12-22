@@ -754,8 +754,8 @@ TOOLS: tuple[Tool, ...] = (
           "their confidence), the offline interpreter's unconfirmed guesses; "
           "her world knowledge under 'world' (NPC dialogue, books, signs, "
           "paintings and item stories she met, newest first, with 'world_counts' "
-          "by kind) and her 'leads' (places, quests, item hints and NPC needs a "
-          "local model drew from it, label 'lead'). Never present a hypothesis "
+          "by kind) and her 'leads' (places, quests and item hints a local "
+          "model drew from it, label 'lead'). Never present a hypothesis "
           "or a lead as true.", get_knowledge, {
               "kind": _string("Only observations of this source kind (see 'counts')."),
               "limit": _integer("Newest observations to return.", minimum=1, maximum=200),

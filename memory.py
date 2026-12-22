@@ -1175,6 +1175,19 @@ class BotMemory:
                 (self.server, self.account, folded, max(1, int(cap))))
             return int(cursor.lastrowid), True
 
+    def drop_stale_leads(self, character: str, knowledge_id: int, model: str, *,
+                         timeout: float = 10.0) -> None:
+        """Forget one text's leads from another reader than ``model`` (a
+        model and prompt version) that she never took up."""
+        with self._connect(timeout) as db:
+            db.execute(
+                """DELETE FROM knowledge_leads
+                   WHERE server = ? AND account = ? AND character = ?
+                     AND knowledge_id = ? AND model != ?
+                     AND status IN ('open', 'unresolved')""",
+                (self.server, self.account, character.casefold(), int(knowledge_id),
+                 str(model)))
+
     def leads(self, character: str, *, status: str = "", limit: int = 100,
               timeout: float = 10.0) -> list[dict[str, Any]]:
         """Her leads, most recently updated first; one status, or all."""
