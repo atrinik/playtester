@@ -232,6 +232,16 @@ def _navigation(task: NavigateTask, client: Any, now: float) -> dict[str, Any]:
     }
 
 
+def farm_circuit(engine):
+    """The farm circuit she runs, or None."""
+    tasks = task_tree(engine)
+    # A recovery's service holder is a circuit too, of no farm spot.
+    holders = {id(getattr(task, "services", None)) for task in tasks
+               if isinstance(task, RecoveryTask)}
+    return next((task for task in tasks if isinstance(task, FarmCircuitTask)
+                 and id(task) not in holders), None)
+
+
 def plan(client: Any, engine: Any, now: float | None = None) -> dict[str, Any]:
     """Her current plan: the task chain, the trip she walks (its route,
     kind and learned plan, which holds the cheapest route a declined trip
@@ -243,11 +253,7 @@ def plan(client: Any, engine: Any, now: float | None = None) -> dict[str, Any]:
     tasks = task_tree(engine)
     root = tasks[0] if tasks else None
     navigation = _first(tasks, NavigateTask)
-    # A recovery's service holder is a circuit too, of no farm spot.
-    holders = {id(getattr(task, "services", None)) for task in tasks
-               if isinstance(task, RecoveryTask)}
-    circuit = next((task for task in tasks if isinstance(task, FarmCircuitTask)
-                    and id(task) not in holders), None)
+    circuit = farm_circuit(engine)
     farm = None
     if circuit is not None:
         spot = getattr(circuit, "spot", None) or {}

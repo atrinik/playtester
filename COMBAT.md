@@ -50,9 +50,10 @@ a pull square. Clearance is now measured against every aggressive resident
 of the map. Residents whose names contain "archer", "bowman", "slinger" or
 "mage" (`RANGED_RESIDENT_MARKERS`) are given a radius of at least 6, because
 they shoot from outside their detection range. The chosen squares are passed
-to `FarmTask` as `pull_squares`. A spawn with no clear square is skipped,
-unless a fielded cone caster can pull it with its neighbours
-([storm pull planner](#storm-pull-planner-2026-12-06)).
+to `FarmTask` as `pull_squares`. A spawn with no clear square is pulled
+[in turn](#pulling-a-row-in-turn-owner-decision-2026-12-22), or by a fielded
+cone caster together with its neighbours
+([storm pull planner](#storm-pull-planner-2026-12-06)); else it is skipped.
 
 When she pulls, the farm records an anchor. It is the pull square of the
 target spawn nearest the target, provided that spawn is within 6 tiles of
@@ -4099,6 +4100,86 @@ Accepted limits: a real unseen
 attacker at full health with a far, non-attacking hostile in view now gets
 a hold, not a sideways step; the unseen-contact retreat and the heal line
 still apply.
+
+## Pulling a row in turn (owner decision, 2026-12-22)
+
+Live, on 2026-12-22, she stood still for minutes at a time on
+`underground_city_4_5_-1`, a corridor three squares wide with five residents
+about four squares apart, each sensing her within three. Only the last one
+has a pull square clear of its neighbours. She stood on that square, the
+other four up and one of them in view, until its resident came back and the
+fight carried her down the corridor. Creatures seen there had been up for 5
+to 32 minutes.
+
+`farm_spawn_plan(in_turn=True)`, which only a circuit's own farm asks for,
+adds in-turn squares for spawns with no clear square. Such a square is in the
+reach of at most one neighbour's spawn, and that neighbour is one she can
+already pull (from a clear square, or in turn before it) and neither shoots
+nor casts. In the corridor each square opens once the resident before it is
+down: 19, 14, 10, 6, 0. The way there may cross the ground of the residents
+pulled before it, never that of the ones still to come. Only her melee build
+pulls in turn, whose spots allow a pack of two; key hunts, quests, storm
+pulls, the bow and skill training plan as before.
+
+The plan only knows spawns, so `FarmTask.turn_patrol_skip` checks what is up.
+The patrol takes each in-turn square from its neighbour's own pull square,
+coming back to that before each branch of the row, and passes one
+
+- while the neighbour's spawn square is out of her view as she sets out, and
+- while two or more creatures in view would sense her on it.
+
+So at most two come at once: the one she pulls, and a neighbour that comes
+back during the fight. Danger rules, rests and margins are unchanged. A map
+with in-turn squares counts as swept once she has stood on every patrol
+square since she last saw something to fight, or gone round them all twice:
+a square she cannot get to holds up no sweep (`FarmTask.patrol_swept`).
+
+## Visits while a farm map respawns (owner decision, 2026-12-22)
+
+With every resident down, a small map gives her nothing for minutes: a spawn
+point runs once in `1 / speed` server ticks and then spawns with a chance of
+1 in `last_grace` (server `spawn_point.c`), 315 s on average for the
+content's ordinary one (`spawn_point_seconds`, `NamedSpawn.respawn_seconds`).
+When her farm is swept and no other leg is ready, the circuit looks for a
+short visit next door (`FarmCircuitTask._start_visit`, `farm_visits.py`).
+
+**Which map.** One tiled to her farm map and outside her circuit, which
+passes every rule of the spot choice with no fallback (`_visit_rating`): not
+quarantined, held for low measured XP, a route hazard or behind a route
+death; no resident out of her
+league; rated by the encounter model for the build she fields, without a
+warning; within her pack size with the seams counted, no caster across a
+seam, not hazardous for her kit, and worth XP. The analyzer rates only maps
+of three spawns or more, so a smaller neighbour is unrated and refused. With
+no such map she waits; `farm-visit-none` says why for each neighbour, once
+per change.
+
+**When.** The first pull square is at most 60 s away over the two maps, at
+least half a creature is expected up there, and at least as many as her own
+map will bring back in the meantime. A map she has just cleared is expected
+empty, so she does not pace between two empty maps.
+
+**How.** The visit is an ordinary farm trip with her farm's lessons and
+margins (`farm-visit-start`). Her own farm child is set aside and resumed as
+it was, and the neighbour's is kept for the next visit, so both remember
+corpses and blocked tiles. The leg, the spot and its measured yield do not
+change, and time next door does not count for them. She goes back once the
+neighbour is swept, quiet for 45 s, after 240 s there or 600 s in all, or
+when anything takes her off the two maps (`farm-visit-end reason=...`),
+never mid-fight, mid-loot or mid-rest: a fight she takes over the
+neighbour's other seam is finished first. A neighbour she cannot reach or
+patrol is left alone for 30 minutes. A death or emergency recall there, or
+over that seam up to 30 s after the visit, ends it, quarantines the neighbour
+and teaches her farm, as one across a seam does; a recall in flight goes on.
+On a maintenance trip neither is the visit's.
+
+**What shows.** While nothing is up the dashboard's circuit reads `waiting
+for respawns`, and `state_seconds_total` counts `waiting`. The analyzer's
+XP rate already includes respawn time: it takes each spawn point's attempt
+rate, so a five-spawn map is capped near 57 kills an hour. The gauge looked
+wrong for another reason: it showed the spot autoplay would choose, not the
+one she farmed. It, and the farmed spot on the dashboard, now follow the
+running circuit (`DashboardState._farmed_choice`).
 
 ## Ailments (owner request, 2026-12-21)
 
