@@ -64768,6 +64768,9 @@ from .test_agenda import (ExploreChoiceTests, OutingTests,  # noqa: E402,F401
 from .test_three_controls import (AutoplayDetailTests, CommandBarTextTests,  # noqa: E402,F401
                                   GoHereTests, StartTests)
 
+# Crossings that lead elsewhere, and walks that loop (test_crossings.py).
+from .test_crossings import CrossingGraphTests, CrossingLoopTests  # noqa: E402,F401
+
 # A farm row pulled in turn, visits next door while a farm map respawns, and
 # the waiting state (test_farm_visits.py).
 from .test_farm_visits import (FarmedSpotTests, FarmVisitTests,  # noqa: E402,F401

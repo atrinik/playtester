@@ -905,6 +905,7 @@ class WorldGraph:
             self.nodes[key].no_magic = str(one(attrs, "no_magic", "0") or "0").strip() not in ("", "0")
             parsed_maps[key] = (path, parsed)
 
+        shifted_stairs: set[MapEdge] = set()
         auto_exits: dict[str, list[tuple[int, int, int, str, bool]]] = defaultdict(list)
         apartment_entrances: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
         apartment_returns: dict[str, list[tuple[str, int, int, str, bool]]] = defaultdict(list)
@@ -1333,10 +1334,24 @@ class WorldGraph:
                         source, 1 if tiled == 9 else -1)
                         if tiled in (9, 10) else None)
                     if vertical in self.nodes:
-                        node.edges.append(MapEdge(
-                            source, vertical, x, y, x, y, "exit",
+                        ax, ay = x, y
+                        facing = int(one(attrs, "direction",
+                                         base.get("direction")) or 0)
+                        if (one(attrs, "xrays", base.get("xrays")) == "1" and
+                                facing in c.DIRECTION_DELTAS):
+                            # exit.c insert_map_func(): such stairs lead one
+                            # square on, the way they face going down and
+                            # the opposite way going up.
+                            dx, dy = c.DIRECTION_DELTAS[facing]
+                            sign = -1 if tiled == 9 else 1
+                            ax, ay = x + sign * dx, y + sign * dy
+                        stair = MapEdge(
+                            source, vertical, x, y, ax, ay, "exit",
                             name or obj["arch"], automatic,
-                        ))
+                        )
+                        node.edges.append(stair)
+                        if (ax, ay) != (x, y):
+                            shifted_stairs.add(stair)
                     elif all(one(attrs, key) not in (None, "-1")
                              for key in ("hp", "sp")):
                         # exit.c: a pathless exit with its own coordinates
@@ -1380,6 +1395,14 @@ class WorldGraph:
                         source, destination, x, y, dx, dy, "exit",
                         f"{name} scripted apartment return", automatic,
                     ))
+
+        # A stair at a map's edge can lead past the edge of the map above or
+        # below: the server puts her on the map tiled there.
+        for source in {stair.source for stair in shifted_stairs}:
+            node = self.nodes[source]
+            node.edges[:] = [
+                self._stair_landing(edge) if edge in shifted_stairs else edge
+                for edge in node.edges]
 
         # Mirror the server's local automatically-connected exit search.
         for source, exits in auto_exits.items():
@@ -1749,6 +1772,25 @@ class WorldGraph:
         suffix = f"{prefix}_{x}_{y}" + (f"_{z}" if z else "")
         return posixpath.join(posixpath.dirname(source), suffix)
 
+    def _stair_landing(self, stair: MapEdge) -> MapEdge:
+        """``stair`` with a landing square past its destination's edge moved
+        onto the map tiled there (get_map_from_coord()); with none there, the
+        server uses the map's own entry square."""
+        node = self.nodes[stair.destination]
+        x, y = stair.destination_x, stair.destination_y
+        side = ((x >= node.width) - (x < 0), (y >= node.height) - (y < 0))
+        if side == (0, 0):
+            return stair
+        beside = self.nodes.get(tile_directions(node).get(side, ""))
+        if beside is None:
+            return replace(stair, destination_x=-1, destination_y=-1)
+        return replace(
+            stair, destination=beside.path,
+            destination_x=x - node.width if side[0] > 0 else
+            x + beside.width if side[0] < 0 else x,
+            destination_y=y - node.height if side[1] > 0 else
+            y + beside.height if side[1] < 0 else y)
+
     def crossing_departures(self, map_path: str, crossing: tuple[int, int],
                             *, allow_locked=False) -> list[tuple[int, int]]:
         """The walkable squares of ``map_path`` she can step onto the seam
@@ -1954,9 +1996,12 @@ class WorldGraph:
         return component
 
     def _tile_transitions(self, edge: MapEdge, start: tuple[int, int], *,
-                          allow_locked: bool = False
+                          allow_locked: bool = False,
+                          excluded: set[tuple] | None = None,
                           ) -> list[tuple[MapEdge, tuple[int, int]]]:
-        """Return one reachable border crossing per destination component."""
+        """Return one reachable border crossing per destination component.
+        ``excluded`` may name single crossing squares (source, destination,
+        x, y): the seam is crossed beside them."""
         source = self.nodes.get(edge.source)
         destination = self.nodes.get(edge.destination)
         if source is None or destination is None:
@@ -2018,7 +2063,12 @@ class WorldGraph:
                       *item[1], allow_locked=allow_locked) and
                   destination.walkable(
                       *item[2], allow_locked=allow_locked) and
-                  item[2] not in destination.occupied]
+                  item[2] not in destination.occupied and
+                  # A walk-on exit there takes her on at once: she never
+                  # stands on this map.
+                  item[2] not in destination.automatic_exits and
+                  not (excluded and (
+                      edge.source, edge.destination, *item[0]) in excluded)]
         best: dict[frozenset[tuple[int, int]],
                    tuple[tuple[int, int], tuple[int, int], tuple[int, int]]] = {}
         def rank(item):
@@ -2206,6 +2256,7 @@ class WorldGraph:
                         continue
                     if excluded and (
                             (edge.source, edge.destination) in excluded or
+                            edge.kind != "tile" and
                             (edge.source, edge.destination, edge.x, edge.y)
                             in excluded):
                         continue
@@ -2224,7 +2275,8 @@ class WorldGraph:
                         continue
                     if edge.kind == "tile":
                         transitions = self._tile_transitions(
-                            edge, position, allow_locked=allow_locked)
+                            edge, position, allow_locked=allow_locked,
+                            excluded=excluded)
                     else:
                         transition = self._transition(
                             edge, position, allow_locked=allow_locked)
@@ -3176,15 +3228,71 @@ class NavigateTask(BotTask):
     # one another (server request.c get_playername_color, map.c blocked()).
     PVP_PLAYER_COLOR = "ff3030"
 
+    # The walk's own crossing taken this often within this long, each time
+    # back where it was taken before, is a loop (_note_crossing).
+    LOOP_CROSSINGS = 3
+    LOOP_WINDOW_SECONDS = 600.0
+    # She was last seen this close to a crossing the walk itself took.
+    LOOP_CROSSING_REACH = 2
+
+    def _note_crossing(self, client: AtrinikClient, edge: MapEdge) -> None:
+        """The walk took ``edge``. A route never takes one crossing twice, so
+        LOOP_CROSSINGS of the same one bring her no closer, whatever map she
+        is on in between (the map graph can be wrong about where a crossing
+        leads): it is closed for the rest of the trip, and the next tick
+        plans without it. Of a seam only the crossing square is closed, and
+        the whole seam once a second square of it loops."""
+        now = time.monotonic()
+        key = (edge.source, edge.destination, edge.x, edge.y)
+        # A walk sent elsewhere meanwhile (_care_hold) counts anew.
+        goal = self.destination, self.destination_xy
+        self._crossings = [
+            item for item in self._crossings
+            if item[0] == goal and now - item[2] <= self.LOOP_WINDOW_SECONDS
+        ] + [(goal, key, now)]
+        if (sum(item[1] == key for item in self._crossings) <
+                self.LOOP_CROSSINGS):
+            return
+        self._crossings = []
+        if edge.kind == "tile":
+            self._failed_tile_crossings.add(key)
+            if any(len(other) == 4 and other[:2] == key[:2]
+                   for other in self._looped_edges):
+                key = key[:2]
+        self._looped_edges.add(key)
+        self._loop_replan = True
+        if self._route_plans is not None:
+            self._route_plans.forget("route")
+        self._record(client, "navigation-loop",
+                     f"{edge.source} -> {edge.destination} at={edge.x},{edge.y}: "
+                     f"taken {self.LOOP_CROSSINGS} times without getting closer; "
+                     "closed for this trip")
+
+    def _note_map_change(self, client: AtrinikClient,
+                         left: tuple[str, int, int]) -> None:
+        """She is on another map than ``left``, where she was last seen: by
+        the walk's own next crossing (_note_crossing), or by something else
+        (a retreat, a lead-away, a death, a recall), after which taking the
+        same crossing again is no loop."""
+        edge = self.route[0] if self.route else None
+        if (edge is not None and edge.kind != dialogue_edges.DIALOGUE and
+                edge.source == left[0] and
+                max(abs(left[1] - edge.x), abs(left[2] - edge.y)) <=
+                self.LOOP_CROSSING_REACH):
+            self._note_crossing(client, edge)
+        else:
+            self._crossings = []
+
     @property
     def _excluded_edges(self) -> set[tuple]:
-        """The live exclusions: (source, destination, x, y) for an exit,
-        (source, destination) for a tile seam. Expired ones are dropped."""
+        """The live exclusions: (source, destination, x, y) for an exit or
+        one looped seam square, (source, destination) for a tile seam.
+        Expired ones are dropped; looped ones last the trip."""
         now = time.monotonic()
         self._edge_exclusions = {
             key: until for key, until in self._edge_exclusions.items()
             if until > now}
-        return set(self._edge_exclusions)
+        return set(self._edge_exclusions) | self._looped_edges
 
     def _exclude_edge(self, edge: MapEdge) -> None:
         """Exclude one exit (other stairs between the maps stay open) or a
@@ -3329,12 +3437,13 @@ class NavigateTask(BotTask):
         the first expiry that reopens it; None when the route is open with
         them, or closed without them too. The first expiry that reopens it,
         not merely the soonest: an unrelated short exclusion (a seam
-        elsewhere) must not spend the trip's one wait."""
+        elsewhere) must not spend the trip's one wait. Looped crossings
+        (_note_crossing) stay closed throughout: waiting mends none."""
         excluded = self._excluded_edges
 
         def still_open(closed: set[tuple]) -> bool:
             _between_searches(client)
-            return self.graph_route_open(client, closed)
+            return self.graph_route_open(client, closed | self._looped_edges)
 
         if not excluded or still_open(excluded) or not still_open(set()):
             return None
@@ -3429,6 +3538,12 @@ class NavigateTask(BotTask):
         # is retried later), never a dangerous one.
         self.strict_safety = False
         self._failed_tile_crossings: set[tuple[str, str, int, int]] = set()
+        # The walk's own crossings of late, (goal, crossing, when), those
+        # closed for the trip because they looped, and whether the route
+        # must be planned again for one (_note_crossing).
+        self._crossings: list[tuple[tuple, tuple, float]] = []
+        self._looped_edges: set[tuple] = set()
+        self._loop_replan = False
         # (map, x, y) seam departures that rejected the step onto them and
         # when each rejection expires (time.monotonic()), with how often each
         # was rejected on this trip; see _reject_departure.
@@ -3529,6 +3644,8 @@ class NavigateTask(BotTask):
 
     async def start(self, client: AtrinikClient) -> None:
         await super().start(client)
+        self._crossings, self._loop_replan = [], False
+        self._looped_edges = set()
         self._last_position = (
             client.state.map.path, client.state.map.world_x,
             client.state.map.world_y)
@@ -5063,6 +5180,7 @@ class NavigateTask(BotTask):
                 position[0] != self._last_position[0]):
                 self._runtime_blocked.clear()
                 self._threat_blocked.clear()
+                self._note_map_change(client, self._last_position)
             self._last_position = position
             self._last_progress = now
 
@@ -5983,6 +6101,7 @@ class NavigateTask(BotTask):
                     not self.graph.crossing_departures(
                         edge.source, crossing, allow_locked=access) or
                     not destination.walkable(*arrival, allow_locked=access) or
+                    arrival in destination.automatic_exits or
                     arrival in destination.occupied):
                 continue
             # To the crossing square itself: local_path ends on the straight
@@ -6178,6 +6297,12 @@ class NavigateTask(BotTask):
             return
         # Her route events: a crossing since the last tick, the edge ahead.
         route_events.note_tick(client, self)
+        if self._loop_replan:
+            self._loop_replan = False
+            await _walker_clear(client)
+            self._issued_goal = self._issued_click = None
+            self._replan(client)
+            return
         if self.care is not None:
             # A crossing with no block left here or ahead is finished.
             self.care_holds_fire(client.state.map.path)
@@ -6277,6 +6402,7 @@ class NavigateTask(BotTask):
             self._issued_click = None
             route_variety.note_crossing(client, edge, exact=self._took_exit(client, edge),
                                         save_timeout=self._save_timeout(client))
+            self._note_crossing(client, edge)
             self.route.pop(0)
             return
         if await self._retry_stalled_tile_crossing(client, edge):
@@ -13473,7 +13599,7 @@ def _plan_on_copy(twin: "NavigateTask", proxy: Any, *, vary: bool = False) -> tu
         # here off the loop (live, 25 event-loop stalls in three days,
         # "grid_search < local_path < _transition").
         try:
-            twin._exclusion_verdict = (frozenset(twin._edge_exclusions),
+            twin._exclusion_verdict = (frozenset(twin._excluded_edges),
                                        twin._exclusion_reopening(proxy))
         except ValueError:
             twin._exclusion_verdict = None

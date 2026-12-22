@@ -60,7 +60,7 @@ PLAN_ACTIONS = frozenset({
 })
 REFUSAL_ACTIONS = frozenset({
     "cure-route-refused", "hostile-route-abort", "planner-timeout",
-    "planner-replaced", "navigation-exclusion-wait",
+    "planner-replaced", "navigation-exclusion-wait", "navigation-loop",
     "navigation-learned-blocks-reset", "farm-zone-quarantine",
     "farm-area-quarantine", "farm-route-death-hold", "recovery-home-unsafe-route",
 })
