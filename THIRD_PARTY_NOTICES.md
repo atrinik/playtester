@@ -21,6 +21,18 @@ or Atrinik game content.
 - `aioquic`, used for the required QUIC transport, is BSD-3-Clause.
 - `scikit-build-core`, used to build the package, is Apache-2.0.
 
+## Vendored files
+
+- `web_static/cytoscape-3.35.1.min.js` is `dist/cytoscape.min.js` of
+  Cytoscape.js 3.35.1, unchanged. It draws the dashboard's knowledge graph.
+  MIT License, Copyright (c) 2016-2026, The Cytoscape Consortium; the full
+  licence text is at the top of the file. It has no dependencies. It comes
+  from `https://registry.npmjs.org/cytoscape/-/cytoscape-3.35.1.tgz`, which
+  matched the integrity npm publishes
+  (`sha512-Eq7vF+RzjDVmUrfm/FpgVHHhnHKEjHLhbLlvbLfsUnDYgQHZ3WoQzMUWPz5F5OCDSBmoobMmL5xGqvrPOmzcAg==`).
+  The file's own checksum, which `test_mind_graph.py` checks, is
+  `sha256:01f8eb13651e2ab576d59b3757006707a916e460828707de37a34b40b7a0ff06`.
+
 The playtester reads Atrinik content and imports content analysis tooling from
 the separately distributed `atrinik/content` `v1.14.0` release at commit
 `49f5aab195feb94820193b3fc835989582da7823` on `main`. The source archive is

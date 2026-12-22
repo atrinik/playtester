@@ -11,7 +11,7 @@ Two things /api/knowledge adds to her rows:
   hangs off its island.
 * ``about``: a text's links to what it names. Only names she already has
   in mind (the NPCs she spoke to, the creatures she fought, her quests,
-  the items of her leads) and the authored place and region names, so a
+  the items of her leads and those she examined) and the authored place and region names, so a
   link stays rare and right; a name is matched as a whole word, single
   words only capitalised and not a common word, and a place name used by
   many places names none of them.
@@ -40,9 +40,6 @@ MAX_PLACES_PER_NAME = 3
 MIN_WORD = 4
 # Shortest item lead subject matched, without its article or count.
 MIN_ITEM = 8
-# The most about links one text gets: past this, a text is a list of
-# names rather than about any one of them.
-MAX_ABOUT = 8
 # Words that are no name on their own, however capitalised.
 GENERIC = frozenset("""
     the world town city village house home shop store inn tavern church temple
@@ -313,10 +310,12 @@ class Matcher:
 
 
 def her_terms(world: list[dict], leads: list[dict], quests: list[dict],
-              lessons: list[dict]) -> list[Term]:
+              lessons: list[dict], items: Iterable[tuple[str, str]] = ()) -> list[Term]:
     """The names she already has in mind, as terms: the NPCs she spoke to
-    (proper names only), her quests, the creatures of her combat lessons
-    and the items of her item leads."""
+    (proper names only), her quests, the creatures of her combat lessons,
+    the items of her item leads and those she examined (``items``: the
+    source key and name of each; a name of several words only, as "torch"
+    or "gauntlets" in a text is seldom hers)."""
     terms = []
     # One link per NPC: to their most recently seen row (one per map she
     # met them on).
@@ -347,20 +346,26 @@ def her_terms(world: list[dict], leads: list[dict], quests: list[dict],
         subject = ARTICLE.sub("", " ".join(str(lead.get("subject") or "").split()))
         if len(subject) >= MIN_ITEM and subject.lower() not in GENERIC and not MONEY.search(subject):
             terms.append(Term(subject, "item", f"lead:{lead['id']}", fold=True))
+    for key, raw in items:
+        name = ARTICLE.sub("", " ".join(str(raw or "").split()))
+        if len(name) >= MIN_ITEM and " " in name and not MONEY.search(name):
+            terms.append(Term(name, "item", f"reading:{key}", fold=True))
     return terms
 
 
 def about_links(atlas_: Atlas, world: list[dict], leads: list[dict],
-                quests: list[dict], lessons: list[dict]) -> list[dict]:
+                quests: list[dict], lessons: list[dict],
+                items: Iterable[tuple[str, str]] = ()) -> list[dict]:
     """Each text's links to what it names: ``{"from", "to", "kind",
     "term"}``. ``from`` and ``to`` are ``world:ID``, ``lead:ID``,
-    ``quest:NAME``, ``lesson:KIND``, ``place:KEY`` or ``region:KEY``.
+    ``quest:NAME``, ``lesson:KIND``, ``reading:SOURCE_KEY``, ``place:KEY``
+    or ``region:KEY``.
 
     World rows are matched on their name and full text, leads on their
     subject and detail, quests on their parts. No link to itself, to where
     it was read (its place and regions) or to the row its lead came
     from."""
-    mine = Matcher(her_terms(world, leads, quests, lessons))
+    mine = Matcher(her_terms(world, leads, quests, lessons, items))
     # The row each lead came from: a lead is already linked to it (read
     # there), so that row's text naming the lead's item is no new link.
     lead_from = {f"lead:{lead['id']}": f"world:{lead['knowledge_id']}"
@@ -394,17 +399,16 @@ def about_links(atlas_: Atlas, world: list[dict], leads: list[dict],
                 continue
             seen.add(term.to)
             links.append({"from": origin, "to": term.to, "kind": term.kind, "term": word})
-            if len(seen) >= MAX_ABOUT:
-                break
     return links
 
 
 def mind_links(graph: Any, world: list[dict], leads: list[dict],
                quests: list[dict], lessons: list[dict], here: str = "",
-               paths: Iterable[str] = ()) -> dict[str, Any]:
+               paths: Iterable[str] = (),
+               items: Iterable[tuple[str, str]] = ()) -> dict[str, Any]:
     """``places``, ``regions`` and ``about`` for /api/knowledge."""
     found = atlas(graph)
-    about = about_links(found, world, leads, quests, lessons)
+    about = about_links(found, world, leads, quests, lessons, items)
     places, regions = found.describe(
         [here, *paths, *(r.get("map") for r in world), *(lead.get("map") for lead in leads)],
         [link["to"] for link in about])

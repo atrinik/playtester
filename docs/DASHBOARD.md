@@ -36,9 +36,8 @@ two on tablets and one on phones. The cards, in reading order:
    words. Repetitive steps (a creature in the way, a door step, kiting)
    are folded behind "Show routine".
 3. **Knowledge graph**: grouped by region and place (see "The knowledge
-   graph" below). Tap a bubble to open it and a node to see its text and
-   its links; arrow keys move between nodes. Kind chips hide or show each
-   kind (facts and readings start hidden).
+   graph" below). All of it is drawn; zoom in for names, tap a node or a
+   link to see what she knows about it. Kind chips hide or show each kind.
 4. **Knowledge and lore**: the same knowledge as cards grouped by kind
    (leads, journal, quests, NPC dialogue, books, paintings, signs, items,
    combat lessons, facts and readings), with one search box over all of
@@ -61,16 +60,20 @@ nodes stood alone. The owner chose:
 | Question | Choice |
 | --- | --- |
 | How to group | Region, then place, then what she learned there; a "By topic" switch regroups the same nodes |
-| How to stay readable | Collapsed bubbles that open in place on a tap; where she is starts open; "Collapse all" resets |
-| What a text links to | Names already in her mind and the authored place and region names; "belongs here" solid, "about this" dashed |
+| What to draw | Every node and every link, always; the first view shows all of it, zoomed out |
+| What may move | Nothing by itself: a refresh changes only what she learned; "Tidy up" lays it out afresh on request |
+| How to stay readable | Zoom in for names; regions and other groups are areas with a soft, titled background; the owner may fold groups or switch kinds off |
+| What a text links to | Names already in her mind and the authored place and region names |
+| How links look | One for each thing they mean, with a word that says it; two nodes may have several |
+| What draws it | Cytoscape.js 3.35.1 (MIT), one vendored file |
 | What books, paintings and carried items hang off | What they are about, not where she read them; keys and special drops keep their place |
 
 **Regions and places.** A place is every map of one name in one region,
 so a library's floors or a town's maps are one place. Its region is the
 nearest region of the game's `regions.reg` with a name of its own: an
 unnamed sub-region (a dungeon's lower levels) folds into the region above.
-Each region links to the region it lies in, and the regions above a region
-shown are drawn too, so a town hangs off its island. Maps in no region go
+Each region is drawn inside the region it lies in, so a town is part of its
+island. Maps in no region go
 under "Elsewhere"; there a place is one name in one folder (the
 overworld's tiles, all "World", are one place; a "Cellar" in another
 folder is another). So a dungeon in no named region, spread over many maps
@@ -88,8 +91,10 @@ lead or a fact belongs where its source does. The details of such a node
 say "Read at" and the place; that is never a link. The rule and its
 reasons are in [LEARNING_AND_FEEDBACK.md](LEARNING_AND_FEEDBACK.md), 4.17.
 
-The page marks where she is only once the server has placed her map (in
-its next answer); until then her mark stays where she was. Without that
+A halo marks where she is, and the line above the graph names it. Walking
+only moves the mark. In a place she knows nothing about there is no node to
+mark, so the region around it is marked. The mark moves once the server has
+placed her map (in its next answer); until then it stays. Without that
 answer (no map graph yet, or the links failed) there is no mark, and with
 no map at all neither.
 
@@ -98,7 +103,9 @@ full content (not the 400-character excerpt the page gets) against:
 
 - authored place and region names (a leading "The" optional);
 - the NPCs she spoke to (proper names only), her quests, the creatures of
-  her combat lessons (plural allowed) and the items of her item leads.
+  her combat lessons (plural allowed), the items of her item leads, and the
+  items she examined (names of several words only: "torch" in a text is
+  seldom the one she held).
 
 To keep false links rare: names match as whole words (across a line
 break), and single words only as written (capitalised), of four letters
@@ -109,39 +116,54 @@ their most recently seen row. A lesson whose kind ends in an attack or a
 spell ("rune of fire", "poison cloud") is no creature ("fire ant" is), and
 coins are no item. A text gets no link to itself, to where it
 belongs (its place and the regions above it), to its NPC's other rows, or to an
-item lead that came from it. Each text keeps at most eight about links.
+item lead that came from it. There is no limit on a text's links.
 
 The route works these out only when asked (`links=1`, which the Mind page
 sends; Sera's chat tool reads the same route without them). The answer is
 kept for the same rows, and a new one is worked out off the event loop.
 
-**Drawing.** A closed bubble shows how many things it holds and grows with
-them. A link between hidden things is drawn between the bubbles that
-stand for them, once. Solid lines are "belongs here" (or one inside the
-other); dashed lines are "about this". "By topic" groups the same nodes as
-people, places, items, creatures, quests and texts. "Expand all" opens
-every bubble; at most 180 nodes are drawn (where she is and the chosen
-node always, then the groups and the newest), and the count above the
-graph says when some are not drawn. Her mark moves to the bubble that
-stands for her place, and her place's groups open again when she moves.
+**What the links say.** A lead is "told by" an NPC, "wanted by" one who
+needs something, or "read in" a book; a fact is "learned from" its text; a
+text "mentions", a lead "is about" and a quest "involves" what it names; an
+NPC was "met here", a sign "stands here". Being inside an area is shown by
+the area, not by a line. A text kept both as world knowledge and as a
+reading is one node.
 
-**Bounds.** The page asks for up to 500 texts and 500 leads (the server's
-`WORLD_LIMIT`), 200 facts and 100 readings. When she has more, a line
-under the graph says how many of each it shows.
+**Drawing.** Cytoscape.js draws on a canvas. The page works out the places
+itself (`graphTree`, `arrangeGraph` and `graphPlan` in `app.js`, plain
+functions that `test_mind_graph.py` runs in node). The first layout packs
+each group around its centre, beside what it links to, with no simulation.
+After that a node that has a position keeps it. A new one takes the nearest
+free spot beside what it came from, its place or its group, if it can
+without its area growing over another. Positions, folded groups, the kinds
+switched off and the view are kept in the browser (`localStorage`), one set
+for each grouping, so they survive a reload. A changed window size keeps the
+same spot in the middle. When her memory is locked the answer is empty, and
+the graph stays as it was.
 
-On her live data of 2026-12-22 (42 texts, 42 leads, 8 quests, 22
-lessons; facts and readings hidden as at load), the graph has 127 nodes.
-Before, they fell into 21 unlinked clusters (the largest 24 nodes), with
-one node linked to nothing, and all 127 were drawn at once. Now they form
-two clusters (104 nodes, and the 23 of the combat lessons, as no text she
-read names those creatures yet), no node is linked to nothing, and the
-page opens on 14 bubbles.
+**Moving around.** Drag, wheel or pinch, the buttons, or the keyboard:
+arrows step to the nearest node, Enter folds or opens a group, `+` and `-`
+zoom, `0` shows everything, Escape lets go. "Find in the graph" goes through
+the matches with Enter. A tap on a node or link shows its details below, a
+pointer over it a small bubble; a double tap folds a place or area. Names of
+areas and places keep one size on the screen and give way to larger groups;
+other names, and the words on links, appear when zoomed in. "By topic"
+groups the same nodes as people, places, items, creatures, quests and texts.
+The canvas means nothing to a screen reader: **Knowledge and lore** lists the
+same nodes as text, and the details are announced.
 
-Those counts are from before books, paintings and items left the maps she
-read them on (2026-12-22, `app.js?v=61`). On her live data that evening 52
-of 83 leads hung off a library or wherever else she had read their book;
-now they sit under Books. The Items group links to nothing else until a
-text names an item in it.
+**Bounds.** The page asks for up to 10,000 rows of each list (the server's
+`WORLD_LIMIT`), which is more texts and leads than her memory holds. It gets
+the three newest texts of every source she read or examined
+(`per_source=3`), and a node says how many earlier ones there are. Before,
+it asked for her newest 100 readings, and hundreds of examines of the same
+few items crowded out the rest. If her facts or readings ever pass the
+bound, a line under the graph says so.
+
+With 2,275 nodes and 3,455 links (invented, on 2026-12-22) the first layout
+took about 0.1 s, and moving and zooming kept 60 frames a second in a
+browser without a graphics card. Her own graph that day had 319 nodes and
+129 links.
 
 ## Data and polling
 
@@ -158,18 +180,22 @@ route; `/api/knowledge?links=1` also answers `places`, `regions` and
   shows. `/api/sera` is already polled every 5 s for the proposal badge.
 
 Everything the page shows from her memory is built as DOM nodes with
-`textContent`, never as HTML. The graph is SVG made with
-`createElementNS`. Its layout is a fixed number of steps of a small
-force simulation, run when the nodes shown or the graph's size change.
-Each node keeps its position across refreshes: when most nodes are
-already placed, a short run settles the new ones while the rest barely
-move. Selecting a node only redraws.
+`textContent`, never as HTML; the graph's names are drawn as canvas text.
+A redraw compares the new nodes and links with those drawn and touches only
+the difference, so an answer that only says "seen again" changes nothing.
 
 ## Constraints kept
 
 - No framework, no CDN and no inline style or script: the
-  Content-Security-Policy is unchanged.
+  Content-Security-Policy is unchanged. The one library is served by the bot
+  itself. It would add a style element, which the policy blocks, unless an
+  element has the id `__________cytoscape_stylesheet`: the page's style sheet
+  link has it, and `style.css` holds the rule.
+- To update the library, take `dist/cytoscape.min.js` from npm's archive
+  after checking the archive against npm's integrity hash. Put the version in
+  its file name, `web_server.GRAPH_LIBRARY`, `index.html`, `.gitattributes`
+  if the pattern changes, `test_mind_graph.py` and `THIRD_PARTY_NOTICES.md`.
 - Every control keeps its id, handler and behaviour. Stop is still one
   tap away in the Live view's HUD.
-- Asset versions: `app.js?v=61`, `style.css?v=28`. The home-lab role pins
-  these exact versions.
+- Asset versions: `app.js?v=62`, `style.css?v=29` and
+  `cytoscape-3.35.1.min.js`. The home-lab role pins the first two exactly.

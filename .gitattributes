@@ -10,3 +10,6 @@
 *.woff filter=lfs diff=lfs merge=lfs -text
 *.woff2 filter=lfs diff=lfs merge=lfs -text
 *.zip filter=lfs diff=lfs merge=lfs -text
+
+# Vendored byte for byte (THIRD_PARTY_NOTICES.md).
+web_static/cytoscape-*.min.js -text -diff -whitespace linguist-vendored
