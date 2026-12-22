@@ -20280,9 +20280,10 @@ class FarmCircuitTask(BotTask):
                                 purpose, self._capability.error)
                     self._capability_succeeded.discard(purpose)
                     # A device or spell without effect gives way to her
-                    # next source at once; else the purpose backs off.
+                    # next source at once, before any paid trip for the
+                    # same need; else the purpose backs off.
                     self._capability_retry_at[purpose] = self.clock() + (
-                        1.0 if self._capability.try_next(client) else 30 * 60)
+                        0.0 if self._capability.try_next(client) else 30 * 60)
                 self._capability = None
             return True
         if self._cure is not None:
