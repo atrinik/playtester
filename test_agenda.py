@@ -650,6 +650,22 @@ class OutingTests(AgendaFixture):
                 self.tick()
         self.assertEqual(self.client.state.outing_tries[f"quest:{MUSHROOM}"]["deaths"], 1)
 
+    def test_a_stop_leaves_no_wait_and_her_errands_say_so(self):
+        """Live, 2026-12-22: after a Stop and Start she went shopping first,
+        and nothing said why the quest she was doing had to wait."""
+        self.open(MUSHROOM)
+        self.assertTrue(self.start())
+        self.task.fail("stopped by operator")
+        self.assertEqual(self.client.state.outing_tries, {})
+        self.task = again = AutoplayTask(self.graph, target_level=115)
+        again.phase, again.child = "adaptive-farming", FarmCircuitTask(
+            WorldGraph(), [("/valley/farm", "rat")])
+        self.assertFalse(self.start())
+        self.assertIn("her errands come first", again.detail())
+        again._circuit_since -= again.CIRCUIT_FIRST_SECONDS + 1
+        self.assertTrue(self.start())
+        self.assertEqual(again._outing.quest, MUSHROOM)
+
     def test_exploring_that_never_got_there_fails(self):
         self.graph.nodes["/valley/mill"] = node("/valley/mill", "/valley/barn")
         self.graph.nodes["/valley/barn"] = node("/valley/barn")
@@ -875,11 +891,12 @@ class QuestStepTests(AgendaFixture):
         asyncio.run(task.tick(self.client))
         self.assertEqual(task.status, TaskStatus.COMPLETE)
 
-    def test_the_walk_to_a_merchant_stops_beside_him(self):
+    def test_the_walk_to_shop_stock_ends_on_its_square(self):
         task = QuestStepTask(WorldGraph(), POLICIES[TELESCOPE])
         action = POLICIES[TELESCOPE].parts["A Clear Crystal"].action
         walk = task._new_action_task(action, "A Clear Crystal", client=self.client)
-        self.assertEqual(walk.navigation.tolerance, 2)
+        self.assertEqual(walk.navigation.tolerance, 0)
+        self.assertEqual(walk.navigation.destination_xy, (action.place.x, action.place.y))
 
     def test_the_empty_bottle_is_not_the_filled_one(self):
         part = POLICIES[TELESCOPE].parts["The Thirsty Tree"]

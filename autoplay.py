@@ -112,6 +112,8 @@ class AutoplayTask(BotTask):
         self._outing: agenda.Choice | None = None
         self._outing_since = 0.0
         self._outing_epoch = 0.0
+        # Why no trip may start (_trip_hold), as last recorded.
+        self._trips_held = ""
         self._agenda_at = 0.0
         # The farm circuit since the last trip, and since when.
         self._circuit: BotTask | None = None
@@ -299,14 +301,17 @@ class AutoplayTask(BotTask):
             if (now - self._circuit_since < self.CIRCUIT_FIRST_SECONDS or
                     any(getattr(self.child, name) is not None
                         for name in self.child.SERVICE_ATTRIBUTES)):
+                # Not a quest passed over: live, a Stop and Start looked so.
+                self.agenda.why = "her errands come first, then her next trip"
                 return False
         self._agenda_at = now + self.AGENDA_SECONDS
         hold = self._trip_hold(client)
         if hold:
-            if self.agenda.why != hold:
+            if self._trips_held != hold:
                 client.record_action("autoplay-trips-wait", hold)
-            self.agenda.why = hold
+            self._trips_held = self.agenda.why = hold
             return False
+        self._trips_held = ""
         choice = self.agenda.choose(
             client, farming=isinstance(self.child, FarmCircuitTask))
         if choice is None:

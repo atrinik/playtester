@@ -52,7 +52,8 @@ them, as before.
 
 The farm circuit runs first, for at least `CIRCUIT_FIRST_SECONDS`, so she
 sells, banks and restocks between trips. A trip then starts only between pulls
-and while no town trip is running. If no farm spot is usable, it starts
+and while no town trip is running; until then she says that her errands come
+first. If no farm spot is usable, it starts
 directly.
 
 No trip starts while she
@@ -75,8 +76,9 @@ recorded once (`quest-postponed`) and shown with the quest on the dashboard.
 | The owner blocked its map, or its residents are out of her league | says so |
 
 A quest's level is the first number of `SUGGESTED_LEVELS`; a harder step has
-its own (`PartPolicy.level`). A step that buys something is tried, and waits
-with the merchant's refusal as its reason.
+its own (`PartPolicy.level`). A step that buys something walks
+to the square its stock lies on, reads the price, and pays by crossing the shop
+mat. When she cannot pay, it waits with the price as its reason.
 
 A trip ends when the quest journal changes, so the survival checks, the shops
 and the chooser get their turn between steps. The journal is the only progress

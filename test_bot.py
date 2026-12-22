@@ -64777,6 +64777,9 @@ from .test_farm_visits import (FarmedSpotTests, FarmVisitTests,  # noqa: E402,F4
                                RespawnMathTests, RowInTurnTests,
                                WaitingStateTests)
 
+# Quest purchases, needless armour and empty wands (test_shop_errands.py).
+from .test_shop_errands import QuestPurchaseTests  # noqa: E402,F401
+
 
 if __name__ == "__main__":
     unittest.main()
