@@ -59833,6 +59833,16 @@ class FirestormPackTacticsTests(unittest.TestCase):
 
     ACTION_TIME = 1.125
     SWING_TIME = 3.0
+
+    def setUp(self):
+        # Time stands still: only ``wait`` and a test's own stamps move her
+        # timers. On the real clock a slow step, such as the first parse of
+        # the content's creatures inside a fight, outlasted ACTION_TIME on
+        # a CI runner, and she rightly cast where a test had her hold.
+        now = time.monotonic()
+        clock = patch("time.monotonic", lambda: now)
+        clock.start()
+        self.addCleanup(clock.stop)
     HEAL = 43
     FIRESTORM = 44
 
