@@ -3311,8 +3311,13 @@ class NavigateTask(BotTask):
         (a retreat, a lead-away, a death, a recall), after which taking the
         same crossing again is no loop unless it goes on and on."""
         edge = self.route[0] if self.route else None
-        if edge is not None and self._took_crossing(
-                edge, left, client.state.map.path):
+        landed = client.state.map.path
+        # On her savebed's map without having been bound for it: a recall or
+        # a death, even where that map is next to the crossing.
+        home = getattr(client.state, "savebed_map", "") or ""
+        if (edge is not None and
+                (landed != home or landed == edge.destination) and
+                self._took_crossing(edge, left, landed)):
             self._note_crossing(client, edge)
         else:
             self._driven_at = time.monotonic()

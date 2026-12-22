@@ -3,11 +3,12 @@ guard against walking the same ones for ever (docs/ROUTING.md 1.6, 1.8)."""
 import asyncio
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from . import navigation
+from . import internals, navigation
 from .client import AtrinikClient, ClientConfig
 from .navigation import MapEdge, MapNode, NavigateTask, WorldGraph
 from .tasks import TaskStatus
@@ -227,6 +228,25 @@ class CrossingLoopTests(unittest.TestCase):
             self.crossed(task, client, road, "/lane", 0, 1)
             self.crossed(task, client, gate, "/yard", 2, 2)
         self.assertEqual(task._looped_edges, set())
+
+    def test_a_recall_to_a_bed_next_to_the_crossing_is_no_loop(self):
+        # /attic is next to /barn: only her savebed there tells a recall.
+        client, task = self.world()
+        client.state.savebed_map = "/attic"
+        seam = MapEdge("/yard", "/barn", 3, 2, kind="tile")
+        stairs = MapEdge("/attic", "/yard", 1, 0, 2, 2, "exit", "stairs")
+        for _ in range(6):
+            self.crossed(task, client, seam, "/attic", 0, 0)
+            self.crossed(task, client, stairs, "/yard", 2, 2)
+        self.assertEqual(task._looped_edges, set())
+
+    def test_the_dashboard_shows_a_looped_crossing(self):
+        client, task = self.world()
+        task._looped_edges = {("/yard", "/barn", 3, 2)}
+        shown = internals._navigation(
+            task, client, time.time())["excluded_edges"]
+        self.assertEqual(shown, [{"edge": "/yard > /barn at 3,2",
+                                  "remaining_seconds": None}])
 
     def test_an_unknown_way_back_every_time_is_a_loop_in_the_end(self):
         client, task = self.world()

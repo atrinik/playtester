@@ -482,7 +482,9 @@ Dungeon maps are never pack hazards, however dense: Underground City
   recall, a death) starts the count afresh, and so does another goal; a trip
   that starts again opens them all. Something the graph does not know can
   also carry her back each time, so 8 of the same crossing within 2 minutes
-  (`LOOP_DRIVEN_CROSSINGS`) close it whatever took her back.
+  (`LOOP_DRIVEN_CROSSINGS`) close it whatever took her back. Such a lap of
+  more than about 17 s is not caught: it looks the same as a fight that keeps
+  driving her back.
 - `_failed_tile_crossings` (`navigation.py:1673`, filled at `2519`) holds
   seam crossings that stalled, so `_retry_stalled_tile_crossing`
   (`navigation.py:2450-2595`) tries another row or column.
