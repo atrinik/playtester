@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from . import constants as c
 from . import internals, navigation
 from .client import AtrinikClient, ClientConfig
 from .navigation import MapEdge, MapNode, NavigateTask, WorldGraph
@@ -259,6 +260,27 @@ class CrossingLoopTests(unittest.TestCase):
             self.place(client, "/yard", 2, 2)
             task._record_progress(client)
         self.assertEqual(task._looped_edges, {("/yard", "/barn", 3, 2)})
+
+    def test_slow_laps_no_fight_explains_are_a_loop_too(self):
+        for hit in (False, True):
+            client, task = self.world()
+            seam = MapEdge("/yard", "/barn", 3, 2, kind="tile")
+            for lap in range(NavigateTask.LOOP_DRIVEN_CROSSINGS):
+                self.assertEqual(task._looped_edges, set(), lap)
+                # A minute a lap.
+                task._crossings = [(goal, key, when - 60.0)
+                                   for goal, key, when in task._crossings]
+                self.crossed(task, client, seam, "/barn", 0, 0)
+                if hit:
+                    client.state.add_message(
+                        c.CHAT_TYPE_GAME, "ffffff",
+                        "giant rat hit you for 5 (-1) impact damage.")
+                task.route = [MapEdge("/barn", "/loft", 2, 4, 0, 0)]
+                self.place(client, "/yard", 2, 2)
+                task._record_progress(client)
+            self.assertEqual(
+                task._looped_edges,
+                set() if hit else {("/yard", "/barn", 3, 2)})
 
     def test_a_voyage_in_the_lap_does_not_hide_the_loop(self):
         client, task = self.world()

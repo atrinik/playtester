@@ -3232,7 +3232,7 @@ class NavigateTask(BotTask):
     # The walk's own crossing taken this often within this long, nothing
     # else having moved her between maps meanwhile, is a loop; so is one
     # taken LOOP_DRIVEN_CROSSINGS times in the short window, whatever took
-    # her back (_note_crossing).
+    # her back, or in the long one without a hit (_note_crossing).
     LOOP_CROSSINGS = 3
     LOOP_WINDOW_SECONDS = 600.0
     LOOP_DRIVEN_CROSSINGS = 8
@@ -3258,7 +3258,12 @@ class NavigateTask(BotTask):
         taken = [when for _, other, when in self._crossings if other == key]
         own = sum(when > self._driven_at for when in taken)
         quick = sum(now - when <= self.LOOP_DRIVEN_SECONDS for when in taken)
-        if own < self.LOOP_CROSSINGS and quick < self.LOOP_DRIVEN_CROSSINGS:
+        often = taken[-self.LOOP_DRIVEN_CROSSINGS:]
+        if (own < self.LOOP_CROSSINGS and quick < self.LOOP_DRIVEN_CROSSINGS and
+                # Slower laps look like a fight that keeps driving her back,
+                # but nothing hit her in any of these.
+                (len(often) < self.LOOP_DRIVEN_CROSSINGS or
+                 recent_hostile_contact(client, now - often[0]))):
             return
         self._crossings = []
         if edge.kind == "tile" and any(
