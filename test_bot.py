@@ -22189,6 +22189,79 @@ class NavigationTests(unittest.TestCase):
             "dark_cave_0101"]
         self.assertIn("fire wyvern", node.caster_identities)
 
+    MINE = "/shattered_islands/eld_woods_island/clearhaven/mine/mine_entrance"
+
+    def test_a_ladder_with_its_own_coordinates_leads_there_on_the_same_map(self):
+        # The server (types/exit.c insert_map_func) tries a ladder's map
+        # above or below first, then its own coordinates on this map. The
+        # mine's parts join only through such ladders, so all of it was
+        # out of her reach.
+        ladders = {(edge.x, edge.y): (edge.destination_x, edge.destination_y)
+                   for edge in self.graph.nodes[self.MINE].edges
+                   if edge.kind == "exit" and edge.destination == self.MINE}
+        self.assertEqual(ladders, {(1, 1): (3, 3), (3, 3): (1, 1),
+                                   (8, 3): (10, 5), (10, 5): (8, 3)})
+        self.assertIn(self.MINE + "_a", self.graph.reachable_maps(self.MINE, (1, 1)))
+        route = self.graph.route_points(self.MINE, (1, 1), self.MINE, [(14, 5)])
+        self.assertEqual([(edge.x, edge.y) for edge in route], [(1, 1), (8, 3)])
+
+    def test_a_stair_to_the_map_below_still_leads_there(self):
+        # A ladder whose map above or below exists goes to that one.
+        found = [edge for node in self.graph.nodes.values() for edge in node.edges
+                 if edge.kind == "exit" and edge.source != edge.destination and
+                 (edge.x, edge.y) == (edge.destination_x, edge.destination_y) and
+                 edge.destination == self.graph._coordinate_neighbor(edge.source, -1)]
+        self.assertTrue(found)
+
+    def test_the_walker_takes_ladders_within_one_map(self):
+        client = AtrinikClient(ClientConfig())
+        client.state.phase = "playing"
+        client.state.stats.update({"level": 60, "hp": 100, "maxhp": 100, "speed": 10})
+        client.state.map.path = self.MINE
+        client.state.map.world_x, client.state.map.world_y = 1, 1
+        ladders = {(1, 1): (3, 3), (8, 3): (10, 5)}
+        taken = []
+
+        def ground():
+            here = (client.state.map.world_x, client.state.map.world_y)
+            client.state.items[7] = Item(7, name="ladder going down", location=0)
+            client.state.inventories[0] = [7] if here in ladders else []
+
+        async def apply(tag):
+            here = (client.state.map.world_x, client.state.map.world_y)
+            taken.append(here)
+            client.state.map.world_x, client.state.map.world_y = ladders[here]
+            ground()
+
+        async def walk(steps):
+            _, (_, x, y) = steps[-1]
+            client.state.map.world_x, client.state.map.world_y = x, y
+            client.walk_finished = (self.MINE, x, y)
+            ground()
+
+        async def move(direction, *args, **kwargs):
+            # Every step on this map's roads is east (3).
+            self.assertEqual(direction, 3)
+            client.state.map.world_x += 1
+            ground()
+
+        async def nothing(*args, **kwargs):
+            return None
+
+        client.apply, client.walk, client.move = apply, walk, move
+        client.clear_actions = client.set_combat = client.clear_target = nothing
+        ground()
+        task = NavigateTask(self.graph, self.MINE, (14, 5))
+        for _ in range(60):
+            if task.status in (TaskStatus.COMPLETE, TaskStatus.FAILED):
+                break
+            task._last_action = 0.0
+            asyncio.run(task.tick(client))
+        self.assertEqual(task.status, TaskStatus.COMPLETE, task.error)
+        self.assertEqual(taken, [(1, 1), (8, 3)])
+        # A ladder taken is a crossing, never a failed click she avoids.
+        self.assertEqual(task._excluded_edges, set())
+
     def test_auto_connected_shop_mat_routes_out_of_shop_component(self):
         source = "/shattered_islands/world_0_69"
         route = self.graph.route_points(

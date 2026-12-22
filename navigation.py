@@ -1292,15 +1292,25 @@ class WorldGraph:
                     # at the invented map-center edge used previously.
                     tiled = int(one(attrs, "last_heal",
                                     base.get("last_heal")) or 0)
-                    if tiled in (9, 10):
-                        vertical = self._coordinate_neighbor(source,
-                                                             1 if tiled == 9 else -1)
-                        if vertical in self.nodes:
-                            node.edges.append(MapEdge(
-                                source, vertical, x, y, x, y, "exit",
-                                name or obj["arch"], automatic,
-                            ))
-                    else:
+                    vertical = (self._coordinate_neighbor(
+                        source, 1 if tiled == 9 else -1)
+                        if tiled in (9, 10) else None)
+                    if vertical in self.nodes:
+                        node.edges.append(MapEdge(
+                            source, vertical, x, y, x, y, "exit",
+                            name or obj["arch"], automatic,
+                        ))
+                    elif all(one(attrs, key) not in (None, "-1")
+                             for key in ("hp", "sp")):
+                        # exit.c: a pathless exit with its own coordinates
+                        # leads to them on this same map, also a ladder or
+                        # stair (last_heal) with no map above or below.
+                        node.edges.append(MapEdge(
+                            source, source, x, y, int(one(attrs, "hp") or 0),
+                            int(one(attrs, "sp") or 0), "exit",
+                            name or obj["arch"], automatic,
+                        ))
+                    elif tiled not in (9, 10):
                         # exit_find() pairs destination-less exits of the same
                         # type/subtype within a five-tile radius. Shop mats use
                         # this to cross an otherwise impassable counter/grate.
@@ -6202,6 +6212,21 @@ class NavigateTask(BotTask):
         if edge.kind == dialogue_edges.DIALOGUE:
             await self._take_voyage(client, edge)
             return
+        if (edge.source == edge.destination and
+                (client.state.map.world_x, client.state.map.world_y) !=
+                (edge.x, edge.y) and
+                (client.state.map.world_x, client.state.map.world_y) in
+                self.graph._component(
+                    edge.destination, (edge.destination_x, edge.destination_y),
+                    allow_locked=self._allow_locked(client))):
+            # Across an exit within one map (a shop mat, a ladder): before
+            # another click at the exit, which has no path from this side.
+            self._issued_goal = None
+            self._issued_click = None
+            route_variety.note_crossing(client, edge, exact=self._took_exit(client, edge),
+                                        save_timeout=self._save_timeout(client))
+            self.route.pop(0)
+            return
         if await self._retry_stalled_tile_crossing(client, edge):
             return
         if await self._bump_boundary_door(client, edge):
@@ -6241,12 +6266,7 @@ class NavigateTask(BotTask):
             self._replan(client)
             return
         if (client.state.map.path == edge.destination and
-                (edge.source != edge.destination or
-                 (client.state.map.world_x, client.state.map.world_y) in
-                 self.graph._component(
-                     edge.destination,
-                     (edge.destination_x, edge.destination_y),
-                     allow_locked=self._allow_locked(client)))):
+                edge.source != edge.destination):
             route_variety.note_crossing(client, edge, exact=self._took_exit(client, edge),
                                         save_timeout=self._save_timeout(client))
             self.route.pop(0)

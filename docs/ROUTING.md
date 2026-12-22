@@ -148,7 +148,10 @@ Edge sources:
   added as an alternative edge (`navigation.py:827-859`). Quest state, which
   decides the real destination, is not modelled.
 - **Destination-less stairs.** `last_heal` 9/10 selects the coordinate map
-  above or below (`navigation.py:860-874`).
+  above or below (`navigation.py:860-874`). When no such map exists, or the
+  exit has no `last_heal`, its own coordinates (`hp`/`sp`) lead there on the
+  same map, as `exit.c` does (added 2026-12-22: maps whose parts join only by
+  such ladders were out of her reach).
 - **Auto-connected exits.** Other destination-less exits are paired within
   five tiles by type and subtype, as `exit_find()` does
   (`navigation.py:875-883`, `896-907`; 470 such edges). Shop mats crossing a
