@@ -16872,6 +16872,9 @@ class FarmCircuitTask(BotTask):
                 if hasattr(before.task, name):
                     setattr(child.task, name, getattr(before.task, name))
             child.task.restart_sweep()
+        # A child resumed after minutes last moved long ago: that is not
+        # being cornered (NavigateThenTask.TRANSIT_CORNERED_SECONDS).
+        child._defending, child._last_moved_at = False, time.monotonic()
         self._farm_started_at = 0.0
         self._empty_spawn_since = 0.0
 
@@ -17055,10 +17058,12 @@ class FarmCircuitTask(BotTask):
         if where not in (visit.path, visit.home_map):
             # A recall or a retreat took her elsewhere, or the walk's route
             # did: that neighbour is not tried again soon. A fight she took
-            # over one of the neighbour's seams is finished first.
-            if not busy or not any(
+            # over one of the neighbour's seams is finished first; further
+            # off only hits she takes now count, as what she engaged before
+            # a recall stays noted.
+            if not _contact_this_life(client) and (not busy or not any(
                     where == path for path, _, _ in
-                    self.graph._seam_neighbours(visit.path)):
+                    self.graph._seam_neighbours(visit.path))):
                 self._end_visit(client, "left", back_off=not visit.arrived_at)
             return
         if where == visit.path and not visit.arrived_at:
