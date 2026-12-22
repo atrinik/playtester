@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 from .hunger import FoodWatch
 
@@ -347,6 +348,10 @@ class GameState:
     last_bank_deposit_at: float = 0.0
     depletion_points: int = 0
     depletion_points_known: bool = False
+    # The status effects the server reports on her, by key
+    # (ailments.Status), and whether it has reported any set since login.
+    statuses: dict[str, Any] = field(default_factory=dict)
+    statuses_known: bool = False
     last_upgrade_shop_sweep_at: float = 0.0
     last_upgrade_shop_sweep_level: int = 0
     last_upgrade_shop_sweep_wallet: int = 0

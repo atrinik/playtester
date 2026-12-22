@@ -1109,8 +1109,12 @@ async def main_async(args: argparse.Namespace) -> None:
             logging.getLogger(__name__).warning(
                 "gear archetype index unavailable: %s", error)
         # And the disease names her fight records ignore, now too (never raises).
-        from .tasks import disease_names
+        from .tasks import authored_monster_speeds, disease_names
         disease_names()
+        # What each disease costs her and how fast each monster is, likewise.
+        from .ailments import disease_costs
+        disease_costs()
+        authored_monster_speeds()
         # What startup built lives as long as she does: keep it out of the
         # garbage collector's full passes (planner.freeze_startup_heap).
         logging.getLogger(__name__).info(
