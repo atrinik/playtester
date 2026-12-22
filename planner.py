@@ -341,6 +341,7 @@ class Answers:
             if time.monotonic() - asked_at <= self.MAX_PENDING_SECONDS:
                 return False, None
             why = unstick(self.MAX_PENDING_SECONDS) or "no answer in time"
+            job.cancel()
         elif job.cancelled():
             why = "cancelled"
         elif job.exception() is not None:

@@ -202,6 +202,7 @@ class Agenda:
 
     def choose(self, client: Any, *, now: float | None = None) -> Choice | None:
         now = time.time() if now is None else now
+        self.why = ""
         if not getattr(client.state, "quests_loaded", False):
             self.why = "waiting for her quest list"
             return None

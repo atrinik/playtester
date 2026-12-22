@@ -202,6 +202,8 @@ class QuestChoiceTests(AgendaFixture):
         with mock.patch.object(planner.Answers, "ask", lambda *args: (False, None)):
             self.assertIsNone(self.agenda.choose(self.client))
         self.assertIn("come back from", self.agenda.why)
+        self.agenda.choose(self.client)
+        self.assertEqual(self.agenda.why, "")
 
 
 class WayHomeTests(unittest.TestCase):
@@ -246,6 +248,7 @@ class WayHomeTests(unittest.TestCase):
             with mock.patch.object(planner, "unstick", return_value="") as unstick:
                 self.assertEqual(answers.ask(max, 2), (True, None))
             unstick.assert_called_once()
+            self.assertTrue(jobs[2].cancelled())
             answers.MAX_PENDING_SECONDS = 300.0
             self.assertEqual(answers.ask(max, 2), (False, None))
         self.assertEqual(len(jobs), 4)
