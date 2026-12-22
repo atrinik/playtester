@@ -312,6 +312,51 @@ def submit(fn: Callable[..., Any], /, *args: Any,
     return worker().submit(fn, *args, priority=priority, brief=brief, **kwargs)
 
 
+class Answers:
+    """Answers to small questions about a graph, worked out on the planner
+    worker as ``fn(graph's planner view, *args)`` and kept per arguments."""
+
+    LIMIT = 256
+    # A job this old is given up, and the worker replaced if one job has
+    # held it as long (unstick).
+    MAX_PENDING_SECONDS = 300.0
+
+    def __init__(self, graph: Any):
+        self.graph = graph
+        self._jobs: dict[tuple, tuple[concurrent.futures.Future, float]] = {}
+
+    def ask(self, fn: Callable[..., Any], *args: Any) -> tuple[bool, Any]:
+        """(answered, the answer). A search that failed answers None once
+        and is asked again the next time."""
+        key = (fn, *args)
+        if key not in self._jobs:
+            if len(self._jobs) >= self.LIMIT:
+                self._jobs.clear()
+            # Made here, warm for the worker (navigation._BackgroundPlan).
+            self.graph.planner_view()
+            self._jobs[key] = (submit(self._answer, fn, self.graph, args),
+                               time.monotonic())
+        job, asked_at = self._jobs[key]
+        if not job.done():
+            if time.monotonic() - asked_at <= self.MAX_PENDING_SECONDS:
+                return False, None
+            why = unstick(self.MAX_PENDING_SECONDS) or "no answer in time"
+            job.cancel()
+        elif job.cancelled():
+            why = "cancelled"
+        elif job.exception() is not None:
+            why = repr(job.exception())
+        else:
+            return True, job.result()
+        log.warning("planner question %s failed: %s", fn.__name__, why)
+        del self._jobs[key]
+        return True, None
+
+    @staticmethod
+    def _answer(fn: Callable[..., Any], graph: Any, args: tuple) -> Any:
+        return fn(graph.planner_view(worker_generation()), *args)
+
+
 def _copy_container(value: Any) -> Any:
     if isinstance(value, dict):
         copied = copy.copy(value)  # keeps a defaultdict's factory

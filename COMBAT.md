@@ -289,141 +289,69 @@ drawing).
   `has_charge(client)` tell whether the crystal holds mana. Code that counts
   on a mana restorer should use them rather than the crystal's presence.
 
-Getting the crystal and upgrading it:
+Getting the crystal and upgrading it is an ordinary quest
+([docs/AUTOPLAY.md](docs/AUTOPLAY.md)); autoplay has no path of its own for
+it. What is particular to it:
 
-- **Opening reward.** At level 18 Gandyld gives her the 50-SP crystal.
-- **Recovery.** If the quest has started and she does not carry the crystal,
-  she checks the apartment chest, once per run and at most once a day
-  after a failed check.
-- **The free upgrade (`ManaCrystalUpgradeTask`).** It runs from level 30
-  while "A Better Crystal" is active. Her crystal's capacity is checked
-  first, by examining it again if an earlier examine went unanswered; a
-  crystal of unknown capacity never goes to the pool. If the capacity is
-  below 100, or she has no crystal, she fights through the Old Outpost and
-  applies the alchemists' pool on `old_outpost_a_0201` (7,8). The route's
-  strongest residents are level 24 troll elite soldiers. She then fights
-  her way back to Gandyld's map on a defended leg (the plain dialogue route
-  finds no way out of the Outpost) and reports, which completes the part
-  and starts "A Stronger Crystal".
-- **Galann's Revenge (`QuestErrandTask`).** From level 30, until the quest
-  is completed, the same detour runs the quest's catalog policy: Galann
-  Strongfist in Brynknot (`world_1_67`) starts it, she kills Torathog
-  (stone giant, level 19) at `old_outpost_0202` (12,20), and Galann gives
-  her the ring of the prayers (mana regeneration +1, poison +8%; content
-  `galann_revenge/quest.xml`), which the equip loop wears where it beats
-  one of her rings. A reconnect afterwards moves the reward into her
-  carried items, as after the opening crystal. It has the trip guards
-  below but no walk-out: a failed trip leaves her where it ended, and
-  autoplay's walk home before farming (`farm_home_first`) takes her out
-  of the Old Outpost. Its time cap follows its route: the crystal trip's
-  30 minutes cover 14 transitions (about 128 s each), and Galann's legs
-  (23 transitions from Brynknot to Torathog and back, counted by the
-  route check) plus 10 for the way from her farm give about 70 minutes.
-  Owner request, 2026-12-06.
-  - **Watch item (resolved 2026-12-11).** `old_outpost_0202` holds lava
-    golems (level 16, immune to fire, 80% fire attack) and the route runs
-    past them, while she has no fire protection. Firestorm does not hurt
-    them: storm groups leave them out, and cones that do no damage mark
-    them immune for a while (`CONE_FUTILE_LIMIT`). Live on 2026-12-11
-    Sera (level 54) circled them, kiting with her spell, and never went
-    on to Torathog. Now they, and the map's stone giant guards and
-    captains, are passers-by (below, "Passers-by on the way"), a pack of
-    golems included: left alone unless one blocks her way or keeps
-    hitting her for a minute, which she fights with her sword.
-  - **The kill fights with her fielded build.** Live, on 2026-12-07, Sera
-    (level 43, fielding the Wizardry cone build) met Torathog's stone
-    giant guards with her sword at full mana: the kill step
-    (`QuestKillTask`) was built bare, with no build and none of the
-    map's resident data, and walked onto his spawn. Autoplay now passes
-    the build she fields (`client.active_build`, left by the circuit it
-    replaces) to the errand. A quest kill step, and a quest farm step
-    with no item, under a caster build whose spell she can cast fights
-    as the farm circuit's farm does: spells only, the build's gear
-    style, and the map's resident spawn data from the same
-    `navigation.farm_spawn_plan` (pull squares, storm groups, the radii
-    the patrol keeps out of, the residents the retreat avoids). A patrol
-    point on a spawn is led by that spawn's clear pull square or, for a
-    cone caster, its storm group square: for Torathog, who has no clear
-    square, a Firestorm group square that wakes him with one stone giant
-    captain. The spawn point itself never follows: walking onto it would
-    wake what the square avoids. A storm square she passes (short of
-    mana, a kind out of her league) holds her until it clears, for at
-    most 10 minutes with no progress (below) and within the errand's time
-    cap. He stays the priority target. Under melee or the bow build, or
-    with no castable spell, the step is as before, and the quest leg's
-    safety margins are unchanged.
-  - **An idle kill step fails.** Live, on 2026-12-18, the kill step stood
-    silent for 46 minutes (see "Patrol steps that do not land") until
-    the errand's ~70-minute cap failed it. Every quest kill step
-    (`QuestKillTask`: an errand's, all formal quests', the CLI's) now
-    fails after `QUEST_KILL_IDLE_SECONDS` (10 minutes) with no progress:
-    the quest counter rising, a move of hers, a fight, a rest, or the
-    target in view (`QuestKillTask.idle`; "kill step idle 10 min: no
-    progress toward Torathog"). A gap of over 30 s between its ticks (a
-    reconnect, a trip away that ends on the same square) counts as
-    progress. A target she sees but never fights keeps the step alive;
-    an errand's time cap bounds that. The errand fails with the step and
-    waits a day, as any failed trip does.
-- **Trip guards.** The trip runs outside the farm circuit, whose death and
-  recall handling never sees it. It fails on a death or emergency recall
-  recorded after it started, and after 30 minutes (Galann's: sized to its
-  route, above). A failed trip waits a day before it is tried again.
-- **Start gates (all four errands).** None starts while she is
-  unprepared (`unprepared_for_trips`) or farms to fund her cure. Each also
-  needs a ready recall source (`FarmTask.emergency_recall_candidates`; a
-  wand known to be empty is none), however she can heal: live, on
-  2026-11-24, a healing spell let her into the Old Outpost with three
-  empty recall wands. The wait is recorded once (`mana-crystal-wait`).
-  Then the errand's own legs are checked, from a fixed origin, not from
-  where she stands (the road from her farm is the farm's): her savebed to
-  Gandyld (opening reward) or to the apartment chest (recovery), from
-  `route_death_origin` as the route-death checks use it (an apartment
-  savebed is left by its recorded return), Gandyld's map to the pool
-  and back (upgrade), and Galann's map to Torathog and back (Galann),
-  along their fewest-transition routes. Without a
-  savebed the leg starts where she stands, and that map is left out. A death on any of those maps (post-mortems
-  and route events' deaths in transit, not to another player), or a pack
-  or out-damaged failure (farm reviews and kit failures) on one of its
-  dungeon maps, those off the overworld, within 7 days
-  (`AutoplayTask.MANA_CRYSTAL_DANGER_SECONDS`) skips the errand until the
-  newest one is a week old, recorded once (`mana-crystal-skipped`). Her
-  Old Outpost deaths came one to three days apart (2026-11-18, 11-19,
-  11-22), so the day's backoff sent her back after each; a week also
-  matches how long route events are kept. An unreadable route-event
-  database is logged once and leaves the other sources to decide.
-- **Backoffs survive restarts.** The failure and danger backoffs are
-  wall-clock deadlines in her character memory
-  (`GameState.mana_crystal_retry_until`, per errand: `start`, `recovery`,
-  `upgrade`, `galann`), not an in-process timer or the bounded decision history,
-  which a loop's records can fill. A failure recorded only in that
-  history before this change no longer backs an errand off; the route
-  check still sees its deaths.
-- **Walking out.** A pool leg that fails, or a trip over its 30 minutes,
-  while she stands on a map with hostile spawns first runs the defended
-  return leg to Gandyld's map (`mana-crystal-walk-out`), for at most 10
-  minutes, and only then fails; a death or recall still ends it at once.
-  Live (2026-11-24) a failed leg left her deep in the Old Outpost and
-  autoplay built its next farm circuit from there. A pack beside the last
-  stairs on no longer fails the leg: she holds by them for up to 3 minutes
-  (ROUTING 1.8). With two or more of the pack near, she fights back while
-  holding only with the cornered-fight fix
-  (https://github.com/atrinik/playtester/pull/132).
-- **Replacement.** Gandyld's dialogue offers no replacement crystal, but the
-  pool's script creates the enhanced crystal whether or not she carries the
-  old one. So the pool trip also replaces a lost crystal.
-- **Not done: the second upgrade (200 SP).** That pool is in King Rhun's
-  vault (`old_outpost_a_0204`), behind a locked door. The key is carried by
-  King Rhun, level 30, among level 25-30 guards. The well entrance needs an
-  orange stone giant key. The task stops after the first upgrade, and the
-  quest policy's vault step is left for a later change. Only King Rhun
-  gives the key: his is in a quest container (`QUEST_TYPE_ITEM_DROP`,
-  server `quest.c`), granted to the player who kills him if she does not
-  carry one; the keys of the lords Relurgh and Chrordir are start
-  equipment, destroyed with them (server `object.c`). The plan: a key leg
-  before the pool, a quest kill of "stone giant king Rhun" on
-  `old_outpost_a_0203` (2,7) until the key is carried, then the dip at
-  (7,17) and the report, under the same gates; first proving that the
-  route planner opens the vault door with the key in her access set.
+- **The pool steps go by capacity.** Gandyld's crystals share one name, so
+  each pool step names the capacity its crystal must hold
+  (`PartPolicy.capacity`: 100, then 200) and `CatalogQuestTask._crystal_ready`
+  examines hers. One she cannot read fails the step and never goes into the
+  pool: it might be the finished one.
+- **A lost crystal needs no search.** The pool's script creates the enhanced
+  crystal whether or not she carries the old one.
+- **The second pool** is in a vault behind a locked door. The chooser says so
+  ("no way to MAP with the keys she has") until she can get in.
+
+### Quest kills
+
+How a quest's kill step fights. Galann's Revenge (Torathog, a stone giant in
+the Old Outpost) taught most of it:
+
+- **Watch item (resolved 2026-12-11).** `old_outpost_0202` holds lava
+  golems (level 16, immune to fire, 80% fire attack) and the route runs
+  past them, while she has no fire protection. Firestorm does not hurt
+  them: storm groups leave them out, and cones that do no damage mark
+  them immune for a while (`CONE_FUTILE_LIMIT`). Live on 2026-12-11
+  Sera (level 54) circled them, kiting with her spell, and never went
+  on to Torathog. Now they, and the map's stone giant guards and
+  captains, are passers-by (below, "Passers-by on the way"), a pack of
+  golems included: left alone unless one blocks her way or keeps
+  hitting her for a minute, which she fights with her sword.
+- **The kill fights with her fielded build.** Live, on 2026-12-07, Sera
+  (level 43, fielding the Wizardry cone build) met Torathog's stone
+  giant guards with her sword at full mana: the kill step
+  (`QuestKillTask`) was built bare, with no build and none of the
+  map's resident data, and walked onto his spawn. Autoplay now passes
+  the build she fields (`client.active_build`, left by the circuit it
+  replaces) to the quest step. A quest kill step, and a quest farm step
+  with no item, under a caster build whose spell she can cast fights
+  as the farm circuit's farm does: spells only, the build's gear
+  style, and the map's resident spawn data from the same
+  `navigation.farm_spawn_plan` (pull squares, storm groups, the radii
+  the patrol keeps out of, the residents the retreat avoids). A patrol
+  point on a spawn is led by that spawn's clear pull square or, for a
+  cone caster, its storm group square: for Torathog, who has no clear
+  square, a Firestorm group square that wakes him with one stone giant
+  captain. The spawn point itself never follows: walking onto it would
+  wake what the square avoids. A storm square she passes (short of
+  mana, a kind out of her league) holds her until it clears, for at
+  most 10 minutes with no progress (below) and within the trip's time
+  cap. He stays the priority target. Under melee or the bow build, or
+  with no castable spell, the step is as before, and the quest leg's
+  safety margins are unchanged.
+- **An idle kill step fails.** Live, on 2026-12-18, the kill step stood
+  silent for 46 minutes (see "Patrol steps that do not land") until
+  the errand's ~70-minute cap failed it. Every quest kill step
+  (`QuestKillTask`: autoplay's, all formal quests', the CLI's) now
+  fails after `QUEST_KILL_IDLE_SECONDS` (10 minutes) with no progress:
+  the quest counter rising, a move of hers, a fight, a rest, or the
+  target in view (`QuestKillTask.idle`; "kill step idle 10 min: no
+  progress toward Torathog"). A gap of over 30 s between its ticks (a
+  reconnect, a trip away that ends on the same square) counts as
+  progress. A target she sees but never fights keeps the step alive;
+  a trip's time cap bounds that. The trip fails with the step and waits
+  as any failed trip does (docs/AUTOPLAY.md).
 
 ## Caster kiting (implemented)
 
@@ -1471,9 +1399,9 @@ rules ([ROUTING 4.5](docs/ROUTING.md)):
     nightfall, say) still moves her.
   - **No optional trip.** The farm circuit starts no ship-key trip, spell
     purchase, or recall, utility or upgrade shopping (checked with the
-    farm's own safety policy), and autoplay starts no mana-crystal detour
-    (its start, recovery or upgrade), whether a circuit runs or not: each
-    is postponed, not rested for (`_start_mana_crystal_detours`). Autoplay
+    farm's own safety policy), and autoplay starts no quest step, exploring
+    trip, hint or lead, whether a circuit runs or not: each is postponed,
+    not rested for (`AutoplayTask._trip_hold`). Autoplay
     still starts the farm circuit, where the farm's rest keeps its
     defence. Essential trips are not delayed: temple food, the recovery
     phase and its cure, and the circuit's food, bank, identify, storage
@@ -1753,7 +1681,7 @@ not block her either.
 
   It makes no optional trip (savebed rebinding, upgrade, spell, utility
   and recall shopping, the ship key, freeing cursed gear at a temple) and
-  no mana-crystal detour. The one
+  no trip of its own (docs/AUTOPLAY.md). The one
   exception is the [healing-potion restock](#healing-potion-restock),
   which otherwise waits while depletion is due: a depleted farm without
   heals is the 2026-11-17 death spiral. On the funding farm it buys only

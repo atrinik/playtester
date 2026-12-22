@@ -464,16 +464,22 @@ class ReadingTripTask(BotTask):
             remaining.remove(stop)
             self.child = self._stop_task(stop)
             return
-        path = next((path for path in self.maps
-                     if self.stops.get(path) and path != here), None)
+        path = self._next_map(here)
         if path is None:
             self._finish(client, self._unreached_reason())
             return
-        from .navigation import NavigateThenTask, _ArriveTask, recall_first_walk
         self.walking_to = path
+        self.child = self._walk(client, path)
+
+    def _next_map(self, here: str) -> str | None:
+        return next((path for path in self.maps
+                     if self.stops.get(path) and path != here), None)
+
+    def _walk(self, client: Any, path: str) -> BotTask:
         # Home first by rod when that is the shorter walk, or the only one
         # (a deep map with no walking route out), as a farm town trip.
-        self.child = recall_first_walk(
+        from .navigation import NavigateThenTask, _ArriveTask, recall_first_walk
+        return recall_first_walk(
             NavigateThenTask(self.graph, path, _ArriveTask("reading-trip"),
                              combat_approach=True, safety=self.safety))
 
@@ -596,3 +602,21 @@ class ReadingTripTask(BotTask):
         return (f"{self.counts['npcs']} talks · {self.counts['signs']} signs · "
                 f"{self.counts['bookcases']} bookcases · {self.books['read']} books · "
                 f"{left} stops left")
+
+
+class ExploreTask(ReadingTripTask):
+    """Her own trip to maps she has not seen (agenda.py): she walks to each,
+    with or without something to read there."""
+
+    def _next_map(self, here: str) -> str | None:
+        if here in self.maps:
+            self.reached.add(here)
+        return next((path for path in self.maps
+                     if path != here and path not in self.unreached and
+                     (path not in self.reached or self.stops.get(path))), None)
+
+    def _walk(self, client: Any, path: str) -> BotTask:
+        from .catalog_quest_tasks import allow_quest_transit
+        walk = super()._walk(client, path)
+        allow_quest_transit(walk.navigation, client)
+        return walk

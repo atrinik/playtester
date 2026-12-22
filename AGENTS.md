@@ -121,7 +121,15 @@
   owner's reading trip (`reading.py`, owner request 2026-12-21) talks by
   the same rule, reads library books where they lie in their bookcase
   (never takes one) and keeps every safety rule; only the owner starts
-  one.
+  one. Her own exploring (`reading.ExploreTask`) keeps the same rules and is
+  started by the agenda alone.
+- Autoplay needs no settings (docs/AUTOPLAY.md, `agenda.py`; owner decisions,
+  2026-12-22): one ordered chooser picks between quests, exploring and
+  farming, with a stated reason for each choice and each postponement. Quests
+  come first; a death or failure makes that one quest or map wait, longer each
+  time, and never blocks another. Don't give a quest or errand its own path,
+  timer or knob: extend the quest catalog or the agenda. Survival (food,
+  recovery, a ready recall, the cure fund) always goes first.
 - The dashboard chat with Sera (docs/CHAT.md, `sera_chat.py`) stays off
   unless the owner sets `--chat-url`; its model calls run on their own
   thread, never the tick loop, and its key comes only from an owner-only

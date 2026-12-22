@@ -2094,6 +2094,12 @@ is tried once (status `errand`, then `visited` or `failed`; `unresolved`
 when it names nothing she can walk to). Any of her safety rules ends the
 walk as it ends any other.
 
+**Exploring on her own (`reading.ExploreTask`; owner decision,
+2026-12-22).** Between farming stretches autoplay picks a map she has not
+seen, near her strength, and up to two unseen neighbours
+([AUTOPLAY.md](AUTOPLAY.md)). She goes there with or without something to
+read, and reads and talks by the reading trips' rules below.
+
 **Reading trips (`reading.py`; owner request, 2026-12-21, "Send her to
 town to read some NPCs. There's also libraries ...").** Her outings read
 little, so the owner can send her to read: `/api/task` `reading_trip`

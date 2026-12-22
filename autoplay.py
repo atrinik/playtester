@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 import re
 import sqlite3
 import time
 
-from . import curiosity, guidance, route_events, self_improvement, storage, unlocks
+from . import (agenda, curiosity, guidance, reading, route_events, self_improvement,
+               unlocks)
 from .client import AtrinikClient
-from .catalog_quest_tasks import (CatalogQuestTask, ManaCrystalUpgradeTask,
-                                  POLICIES, QuestErrandTask)
+from .catalog_quest_tasks import POLICIES, QuestStepTask, trip_failure
 from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          FarmCircuitTask, NavigateTask, NavigateThenTask, RecoveryTask,
                          _ArriveTask,
@@ -20,7 +21,7 @@ from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          cure_funding_farm, cure_funding_farm_alerts,
                          cure_funding_farm_home,
                          has_working_recall, heal_restock_alerts, identify_alerts, bag_alerts,
-                         recall_alerts, route_death_origin, spell_goal_alerts,
+                         recall_alerts, spell_goal_alerts,
                          settle_cure_funding_farm,
                          WorldGraph, analyzer_farm_selection,
                          farm_home_first, farm_home_walk,
@@ -28,17 +29,20 @@ from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          PLANNING, TempleFoodPlanner)
 from .alerts import HUNGRY_FOOD
 from .hunger import food_obsolete
-from .model import apartment_layout
 from .quest_tasks import EscapingDesertedIslandTask
 from .route_blocks import active_subjects, map_subject
-from .tasks import (BotTask, FarmTask, RetrieveItemsTask, SafetyPolicy,
-                    TaskStatus, unprepared_for_trips)
+from .tasks import (BotTask, FarmTask, SafetyPolicy, TaskStatus,
+                    unprepared_for_trips)
 
 log = logging.getLogger(__name__)
 
 
 class AutoplayTask(BotTask):
     """Bootstrap a character and keep autonomous progression running.
+
+    Its agenda (agenda.py, docs/AUTOPLAY.md) chooses between quests,
+    exploring and farming; this root keeps her fed and safe, runs the trip
+    chosen and tells the agenda how it ended.
 
     This root deliberately owns child replacement.  A reconnect between ticks
     preserves the in-memory child; a connection lost during a child's tick
@@ -49,36 +53,18 @@ class AutoplayTask(BotTask):
     # Rebuilds its child from the server's state after a reconnect.
     survives_disconnect = True
 
-    MANA_CRYSTAL_LEVEL = 18
-    MANA_CRYSTAL_QUEST = "Gandyld's Mana Crystal"
-    MANA_CRYSTAL_RECOVERY_RETRY = 24 * 60 * 60
-    # The alchemists' pool lies past Old Outpost maps whose residents reach
-    # level 24 (troll elite soldiers): wait until she outlevels them well.
-    MANA_CRYSTAL_UPGRADE_LEVEL = 30
-    MANA_CRYSTAL_UPGRADE_RETRY = 24 * 60 * 60
-    # Galann's Revenge: Torathog (level 19) hides in the Old Outpost, past
-    # the same level-24 trolls as the crystal's pool, so from the same
-    # level. Its reward, the ring of the prayers (mana regeneration +1,
-    # poison +8%), is worn by the equip loop where it beats a ring she
-    # wears (owner request, 2026-12-06).
-    GALANN_QUEST = "Galann's Revenge"
-    GALANN_LEVEL = MANA_CRYSTAL_UPGRADE_LEVEL
-    GALANN_RETRY = 24 * 60 * 60
-    # Its time cap follows its route: the crystal trip's 30 minutes
-    # (ManaCrystalUpgradeTask.MAX_SECONDS) cover its 14 transitions from
-    # Gandyld to the pool and back, about 128 s each; Galann's legs are
-    # counted (_mana_crystal_errand_maps, 23 from Brynknot to Torathog and
-    # back), plus ERRAND_APPROACH_TRANSITIONS from where she farms.
-    ERRAND_SECONDS_PER_TRANSITION = 128
-    ERRAND_APPROACH_TRANSITIONS = 10
-    # A mana-crystal errand is skipped while a map it crosses saw a death,
-    # or a pack or out-damaged failure, this recently. A week: her Old
-    # Outpost deaths came one to three days apart (2026-11-18, 11-19,
-    # 11-22), so the day-long failure backoff sent her back after each;
-    # route events are kept a week (route_events.EVENT_MAX_AGE).
-    MANA_CRYSTAL_DANGER_SECONDS = 7 * 24 * 60 * 60
-    MANA_CRYSTAL_APARTMENT = (
-        "/shattered_islands/strakewood_island/apartments/apartment_cheap")
+    # Her own trips (agenda.py), as phases.
+    OUTINGS = (agenda.QUEST, agenda.EXPLORE)
+    # One of them ends after this long.
+    TRIP_SECONDS = 90 * 60.0
+    # The farm circuit runs at least this long between them, so she sells,
+    # banks and restocks; the agenda is asked at most this often.
+    CIRCUIT_FIRST_SECONDS = 20.0
+    AGENDA_SECONDS = 10.0
+    # An owner hint or a lead waits while a map on its way saw a death, or a
+    # pack or out-damaged failure, this recently: as long as route events
+    # are kept (route_events.EVENT_MAX_AGE).
+    TRIP_DANGER_SECONDS = 7 * 24 * 60 * 60
     # A switch to the recovery phase, or to an errand trip home
     # (_start_errand_home), waits at most this long for the circuit's
     # essential trip or farm fight: farm combat can pull the next target,
@@ -108,12 +94,18 @@ class AutoplayTask(BotTask):
         self.child: BotTask | None = None
         self.phase = "bootstrap"
         self._intro_complete = False
-        self._mana_recovery_attempted = False
-        # Whether the wait for a ready recall (_mana_crystal_recall_ready)
-        # is already recorded.
-        self._mana_recall_wait_recorded = False
+        # Her next own trip and why (agenda.py): the one under way, since
+        # when (monotonic and wall clock), and when it may be asked again.
+        self.agenda = agenda.Agenda(graph)
+        self._outing: agenda.Choice | None = None
+        self._outing_since = 0.0
+        self._outing_epoch = 0.0
+        self._agenda_at = 0.0
+        # The farm circuit since the last trip, and since when.
+        self._circuit: BotTask | None = None
+        self._circuit_since = 0.0
         # Whether an unreadable route-event database is already logged.
-        self._mana_route_events_warned = False
+        self._route_events_warned = False
         self._retry_at = 0.0
         self._consecutive_failures = 0
         self._awaiting_ranking_recorded = False
@@ -141,9 +133,6 @@ class AutoplayTask(BotTask):
         self._stall_since = 0.0
         self._stall_seen_at = 0.0
         self.safety = SafetyPolicy()
-        # Per errand, the transitions its fixed legs took when its route
-        # was last checked (_mana_crystal_errand_maps).
-        self._errand_transitions: dict[str, int] = {}
         # The owner hint (guidance.py) the "owner-hint" phase walks to.
         self._owner_hint = ""
 
@@ -167,11 +156,7 @@ class AutoplayTask(BotTask):
             return False
         if isinstance(child, FarmCircuitTask):
             return child.needs_outside_food()
-        # Once Gandyld's quest has started, the starter is handing over the
-        # crystal; replacing it then loses the reward until a checkpoint
-        # reconnect, and apartment recovery would look for it in vain.
-        return not (self.phase == "mana-crystal-starter" and
-                    self.MANA_CRYSTAL_QUEST in client.state.quests)
+        return True
 
     async def _start_temple_food(self, client: AtrinikClient) -> bool:
         """Pause the current phase for the free temple food service.
@@ -197,9 +182,6 @@ class AutoplayTask(BotTask):
             log.warning("starving, but no temple priest is reachable")
             return False
         paused = f"{self.phase}: {self.child.name}" if self.child else "idle"
-        if self.phase == "mana-crystal-recovery":
-            # Interrupted before an outcome; it runs again once she has eaten.
-            self._mana_recovery_attempted = False
         await client.clear_actions()
         await client.set_combat(False)
         await client.clear_target()
@@ -258,164 +240,125 @@ class AutoplayTask(BotTask):
             time.monotonic() + FarmCircuitTask.TEMPLE_FOOD_RETRY_SECONDS)
         return False
 
-    async def _start_mana_crystal_detours(self, client: AtrinikClient) -> bool:
-        """Start the mana crystal's start, recovery or upgrade when due.
+    def detail(self) -> str:
+        """What she is doing and why, for the dashboard."""
+        if self._outing is not None:
+            return f"{self._outing.label}: {self._outing.why}"
+        if self.phase == "adaptive-farming" and self.child is not None:
+            return "Farming" + (f": {self.agenda.why}" if self.agenda.why else "")
+        return ""
 
-        Every path that starts one comes here. None starts while she has
-        neither a usable heal nor a ready recall below UNPREPARED_HEALTH
-        (unprepared_for_trips): it is postponed, and she farms (or rests on
-        the farm) meanwhile. Live, on 2026-11-22, the mana-crystal-upgrade
-        errand took her into the Old Outpost with no heals and no recall,
-        and she died there.
+    async def _start_next(self, client: AtrinikClient) -> bool:
+        """Start her next trip, if one is due, in this order: an owner hint,
+        an open quest or exploring (agenda.py), a lead or a curious outing.
+        Without one she farms. The one place that chooses; every caller has
+        made sure nothing under way is cut short."""
+        return (await self._start_owner_hint(client) or
+                await self._start_outing(client) or
+                await self._start_curious(client))
 
-        The errands are optional, so a due one also waits for a ready
-        recall (_mana_crystal_recall_ready), however she can heal, and is
-        skipped while its route is dangerous (_mana_crystal_route_danger).
-        Live, on 2026-11-24, she went back into the Old Outpost with a
-        healing spell, three empty recall wands and three deaths there in
-        the past week.
-        """
-        # Its own safety policy reads the same heal as a farm's would:
-        # SafetyPolicy._usable_heal depends only on her inventory, SP and
-        # the healing patterns, which no farm changes (farms tune only the
-        # heal and flee thresholds).
+    def _trip_hold(self, client: AtrinikClient) -> str:
+        """Why no trip of her own may start now, or ""."""
         if unprepared_for_trips(client, self.safety):
-            return False
-        # Nor while she farms to fund her cure (cure_funding_farm): the
-        # cure comes first, and a detour is no place for a depleted
+            return "she rests: no usable heal and no ready recall"
+        # The cure comes first, and a trip is no place for a depleted
         # character.
         if cure_funding_farm(client) or cure_funding_farm_home(client):
+            return "she earns the money for a cure first"
+        # A recall is the way out when a pack overwhelms her, however well
+        # she heals. Live, on 2026-11-24, a healing spell alone let her into
+        # a dungeon with three empty recall wands.
+        if (int(client.state.stats.get("level", 0) or 0) >= RECALL_REQUIRED_LEVEL and
+                not FarmTask.emergency_recall_candidates(client)):
+            return "she waits for a ready recall"
+        return ""
+
+    async def _start_outing(self, client: AtrinikClient) -> bool:
+        """Start the quest step or exploring trip the agenda chooses."""
+        now = time.monotonic()
+        if now < self._agenda_at:
             return False
-        if self._needs_mana_crystal_start(client):
-            detour, start = "start", self._start_mana_crystal_detour
-        elif self._needs_mana_crystal_recovery(client):
-            detour, start = "recovery", self._start_mana_crystal_recovery
-        elif self._needs_mana_crystal_upgrade(client):
-            detour, start = "upgrade", self._start_mana_crystal_upgrade
-        elif self._needs_galann(client):
-            # Galann's Revenge, through the same Old Outpost and under the
-            # same recall, route and backoff rules ("galann").
-            detour, start = "galann", self._start_galann
+        if isinstance(self.child, FarmCircuitTask):
+            if self.child is not self._circuit:
+                self._circuit, self._circuit_since = self.child, now
+            if (now - self._circuit_since < self.CIRCUIT_FIRST_SECONDS or
+                    any(getattr(self.child, name) is not None
+                        for name in self.child.SERVICE_ATTRIBUTES)):
+                return False
+        self._agenda_at = now + self.AGENDA_SECONDS
+        hold = self._trip_hold(client)
+        if hold:
+            if self.agenda.why != hold:
+                client.record_action("autoplay-trips-wait", hold)
+            self.agenda.why = hold
+            return False
+        choice = self.agenda.choose(client)
+        if choice is None:
+            return False
+        if choice.kind == agenda.QUEST:
+            # Its kills fight with the build she fields, which the circuit
+            # it replaces left on the client (FarmCircuitTask._field_build).
+            task = QuestStepTask(
+                self.graph, POLICIES[choice.quest],
+                combat_build=str(getattr(client, "active_build", "") or ""),
+                whole=choice.one_way)
         else:
-            return False
-        if not self._mana_crystal_recall_ready(client, detour):
-            return False
-        if self._mana_crystal_route_danger(client, detour):
-            return False
-        await start(client)
+            task = reading.ExploreTask(self.graph, choice.maps, label=choice.label,
+                                       safety=self.safety)
+        await client.clear_actions()
+        await client.set_combat(False)
+        await client.clear_target()
+        client.record_action("autoplay-choice", f"{choice.label}: {choice.why}")
+        try:
+            await self._set_child(client, choice.kind, task)
+        except ConnectionError:
+            self.child = None
+            raise
+        self._outing = choice
+        self._outing_since, self._outing_epoch = now, time.time()
         return True
 
-    def _mana_crystal_recall_ready(self, client: AtrinikClient,
-                                   detour: str) -> bool:
-        """Whether she has a ready recall for a mana-crystal errand: the
-        farm's emergency recall candidates (a known-empty wand is none).
-        A healing spell is not enough on its own: on such a long, optional
-        trip a recall is the way out when a pack overwhelms her. The wait
-        is recorded once until a recall is ready again."""
-        if FarmTask.emergency_recall_candidates(client):
-            self._mana_recall_wait_recorded = False
+    async def _end_outing(self, client: AtrinikClient, ended: str, why: str = "") -> None:
+        """Tell the agenda how her trip ended; she farms next."""
+        choice, self._outing = self._outing, None
+        child, self.child = self.child, None
+        assert choice is not None
+        if choice.kind == agenda.EXPLORE and ended == agenda.DONE:
+            if choice.maps[0] in child.reached:
+                choice = dataclasses.replace(choice, maps=tuple(sorted(child.reached)))
+            else:
+                ended, why = agenda.FAILED, f"she never got to {choice.maps[0]}"
+        waits = self.agenda.finish(client, choice, ended, why, since=self._outing_epoch)
+        client.record_action(
+            f"autoplay-trip-{ended}",
+            "; ".join(text for text in (choice.label, why, waits) if text))
+        self._circuit = None
+        await client.clear_actions()
+        await client.set_combat(False)
+        await client.clear_target()
+
+    async def _outing_failed(self, client: AtrinikClient) -> bool:
+        """End her trip on a death, an emergency recall or its time limit:
+        it left the farm circuit, whose own handling never sees them."""
+        if self._outing is None:
+            return False
+        danger = trip_failure(client, self._outing_epoch)
+        if danger:
+            await self._end_outing(client, agenda.DANGER, danger)
             return True
-        if not self._mana_recall_wait_recorded:
-            self._mana_recall_wait_recorded = True
-            recorder = getattr(client, "record_action", None)
-            if recorder is not None:
-                recorder("mana-crystal-wait",
-                         f"{detour}: no ready recall source")
+        if time.monotonic() - self._outing_since > self.TRIP_SECONDS:
+            await self._end_outing(client, agenda.FAILED, "it took over "
+                                   f"{self.TRIP_SECONDS / 60:.0f} minutes")
+            return True
         return False
-
-    def _mana_crystal_backed_off(self, client: AtrinikClient,
-                                 detour: str) -> bool:
-        """Whether the errand ``detour`` waits out a persisted backoff
-        (GameState.mana_crystal_retry_until, a wall-clock deadline)."""
-        backoffs = getattr(client.state, "mana_crystal_retry_until", None) or {}
-        return time.time() < float(backoffs.get(detour, 0.0) or 0.0)
-
-    @staticmethod
-    def _back_off_mana_crystal(client: AtrinikClient, detour: str,
-                               until: float) -> None:
-        """Persist the errand's deadline in her character memory."""
-        setter = getattr(client, "set_mana_crystal_retry", None)
-        if setter is not None:
-            setter(detour, until)
-            return
-        backoffs = dict(getattr(client.state, "mana_crystal_retry_until",
-                                None) or {})
-        backoffs[detour] = float(until)
-        client.state.mana_crystal_retry_until = backoffs
-
-    def _mana_crystal_legs(self, client: AtrinikClient, detour: str
-                           ) -> tuple[list[str], tuple[int, int] | None, bool]:
-        """The errand's own stops from a fixed origin, the square it
-        starts from (None when unknown), and whether that origin is fixed.
-
-        Not from where she happens to stand: the road from her farm is the
-        farm's, and its failures would skip the errand for good. The
-        upgrade runs from Gandyld's map to the pool and back. The opening
-        reward (to Gandyld) and a recovery (to the apartment chest) start
-        from route_death_origin, as the route-death checks do: her
-        savebed, an apartment one left by its recorded return; without
-        one, where she stands, which is then not fixed."""
-        gandyld = ManaCrystalUpgradeTask.GANDYLD_MAP
-        if detour == "galann":
-            # From Galann, to Torathog and back.
-            policy = POLICIES[self.GALANN_QUEST]
-            galann = policy.start.place
-            target = policy.parts["Enemy of the Past"].action.place
-            return [galann.map_path, target.map_path, galann.map_path], None, True
-        if detour == "upgrade":
-            pool = POLICIES[self.MANA_CRYSTAL_QUEST].parts[
-                ManaCrystalUpgradeTask.PART].action.place
-            return ([gandyld, pool.map_path, gandyld] if pool is not None
-                    else [gandyld]), None, True
-        try:
-            origin = route_death_origin(client, self.graph)
-        except Exception:
-            origin = None
-        if origin is not None:
-            home, xy, fixed = origin[0], origin[1], origin[3]
-        else:
-            home, xy, fixed = client.state.map.path, None, False
-        return [home, gandyld if detour == "start"
-                else FarmCircuitTask._apartment(client)], xy, fixed
-
-    def _mana_crystal_errand_maps(self, client: AtrinikClient,
-                                  detour: str) -> set[str]:
-        """The maps the errand ``detour`` crosses: the fewest-transition
-        routes between its stops (_mana_crystal_legs; gates follow her
-        access set), and the stops themselves. An origin that is only
-        where she stands (no savebed) is left out: she is there already,
-        usually farming it."""
-        stops, source_xy, fixed = self._mana_crystal_legs(client, detour)
-        maps = set(stops)
-        try:
-            access = unlocks.unlock_state(client, self.graph).access
-        except Exception:
-            access = None
-        transitions = 0
-        for source, destination in zip(stops, stops[1:]):
-            try:
-                route = self.graph.route(source, destination, access=access,
-                                         source_xy=source_xy)
-            except (ValueError, KeyError):
-                route = []
-            transitions += len(route)
-            maps.update(edge.source for edge in route)
-            maps.update(edge.destination for edge in route)
-            source_xy = None
-        # Its legs' length sizes a quest errand's time cap (_start_galann).
-        self._errand_transitions[detour] = transitions
-        if not fixed and stops[0] not in stops[1:]:
-            maps.discard(stops[0])
-        maps.discard("")
-        return maps
 
     @staticmethod
     def _overworld(path: str) -> bool:
         return re.search(r"/world_-?\d+_-?\d+$", path) is not None
 
-    def _mana_crystal_dangers(self, client: AtrinikClient,
-                              maps: set[str]) -> list[tuple[float, str]]:
-        """Within MANA_CRYSTAL_DANGER_SECONDS, as (time, what): her deaths
+    def _trip_dangers(self, client: AtrinikClient,
+                      maps: set[str]) -> list[tuple[float, str]]:
+        """Within TRIP_DANGER_SECONDS, as (time, what): her deaths
         on ``maps`` (post-mortems, and route events' deaths in transit,
         kept a week), and pack or out-damaged failures (farm reviews and
         kit failures, self_improvement) on the errand's dungeon maps, its
@@ -423,7 +366,7 @@ class AutoplayTask(BotTask):
         farms, whose fights are theirs. A fight with another player in it
         is not the route's."""
         now = time.time()
-        since = now - self.MANA_CRYSTAL_DANGER_SECONDS
+        since = now - self.TRIP_DANGER_SECONDS
         dungeon = {path for path in maps if not self._overworld(path)}
         found: list[tuple[float, str]] = []
 
@@ -454,13 +397,13 @@ class AutoplayTask(BotTask):
             except (sqlite3.Error, OSError, ValueError, AttributeError) as error:
                 # Fail open on the other sources: a busy database never
                 # blocks the errand on its own.
-                if not self._mana_route_events_warned:
-                    self._mana_route_events_warned = True
-                    log.warning("mana-crystal route check: route events "
-                                "not readable (%s)", error)
+                if not self._route_events_warned:
+                    self._route_events_warned = True
+                    log.warning("trip route check: route events not "
+                                "readable (%s)", error)
                 rows = []
             else:
-                self._mana_route_events_warned = False
+                self._route_events_warned = False
             # A death to a player records no route event (route_events).
             found.extend((when, f"death in transit on {subjects[subject]}")
                          for when, subject, signal, _ in rows
@@ -480,168 +423,11 @@ class AutoplayTask(BotTask):
                     found.append((when, f"{cause} failure on {path}"))
         return found
 
-    def _mana_crystal_route_danger(self, client: AtrinikClient,
-                                   detour: str) -> bool:
-        """Whether the errand ``detour`` is skipped for a dangerous route.
-
-        A death on a map the errand crosses, or a pack or out-damaged
-        failure on one of its dungeon maps (_mana_crystal_dangers), within
-        MANA_CRYSTAL_DANGER_SECONDS skips it until the newest one is that
-        old, persisted as its backoff, so the decision
-        (mana-crystal-skipped) is taken and recorded once per window.
-        """
-        dangers = self._mana_crystal_dangers(
-            client, self._mana_crystal_errand_maps(client, detour))
-        if not dangers:
-            return False
-        newest, what = max(dangers)
-        until = newest + self.MANA_CRYSTAL_DANGER_SECONDS
-        self._back_off_mana_crystal(client, detour, until)
-        log.warning("mana-crystal %s skipped: %d recent failure(s) on its "
-                    "route, newest %s", detour, len(dangers), what)
-        recorder = getattr(client, "record_action", None)
-        if recorder is not None:
-            recorder("mana-crystal-skipped",
-                     f"{detour}: {len(dangers)} death(s) or pack failure(s) "
-                     f"on its route within "
-                     f"{self.MANA_CRYSTAL_DANGER_SECONDS // 86400} days, "
-                     f"newest {what}; retry after "
-                     f"{time.strftime('%Y-%m-%d %H:%M', time.gmtime(until))} UTC")
-        return True
-
-    def _needs_mana_crystal_start(self, client: AtrinikClient) -> bool:
-        """Collect Gandyld's safe 50-SP opening reward exactly once."""
-        return bool(
-            client.state.quests_loaded and
-            int(client.state.stats.get("level", 0) or 0) >=
-            self.MANA_CRYSTAL_LEVEL and
-            self.MANA_CRYSTAL_QUEST not in client.state.quests and
-            not any("gandyld's mana crystal" in item.name.casefold()
-                    for item in client.state.inventory) and
-            not self._mana_crystal_backed_off(client, "start")
-        )
-
-    def _has_mana_crystal(self, client: AtrinikClient) -> bool:
-        return any("gandyld's mana crystal" in item.name.casefold()
-                   for item in client.state.inventory)
-
-    def _needs_mana_crystal_recovery(self, client: AtrinikClient) -> bool:
-        quest = client.state.quests.get(self.MANA_CRYSTAL_QUEST)
-        return bool(
-            client.state.quests_loaded and quest is not None and
-            quest.status != "completed" and
-            not self._has_mana_crystal(client) and
-            not self._mana_recovery_attempted and
-            not self._mana_crystal_backed_off(client, "recovery"))
-
-    def _needs_mana_crystal_upgrade(self, client: AtrinikClient) -> bool:
-        """Take the crystal to the alchemists' pool and report to Gandyld.
-
-        The pool also makes a new crystal when hers is lost, so this runs
-        whether or not she carries one.
-        """
-        quest = client.state.quests.get(self.MANA_CRYSTAL_QUEST)
-        return bool(
-            client.state.quests_loaded and quest is not None and
-            quest.status != "completed" and
-            any(part.name == ManaCrystalUpgradeTask.PART and
-                part.status not in ("done", "completed", "failed")
-                for part in quest.parts) and
-            int(client.state.stats.get("level", 0) or 0) >=
-            self.MANA_CRYSTAL_UPGRADE_LEVEL and
-            not self._mana_crystal_backed_off(client, "upgrade"))
-
-    def _needs_galann(self, client: AtrinikClient) -> bool:
-        """Galann's Revenge, until it is completed: start it with Galann,
-        kill Torathog and take the ring (QuestErrandTask)."""
-        if not getattr(client.state, "quests_loaded", False):
-            return False
-        quest = (getattr(client.state, "quests", None) or {}).get(self.GALANN_QUEST)
-        return bool(
-            (quest is None or quest.status != "completed") and
-            int(client.state.stats.get("level", 0) or 0) >= self.GALANN_LEVEL and
-            not self._mana_crystal_backed_off(client, "galann"))
-
-    def _errand_seconds(self, client: AtrinikClient, detour: str) -> float:
-        """A quest errand's time cap, sized to its route: its legs'
-        transitions (counted by the route check, _mana_crystal_errand_maps)
-        and ERRAND_APPROACH_TRANSITIONS, at ERRAND_SECONDS_PER_TRANSITION;
-        never below the crystal trip's 30 minutes."""
-        if detour not in self._errand_transitions:
-            self._mana_crystal_errand_maps(client, detour)
-        transitions = (self._errand_transitions.get(detour, 0) +
-                       self.ERRAND_APPROACH_TRANSITIONS)
-        return max(float(QuestErrandTask.MAX_SECONDS),
-                   transitions * float(self.ERRAND_SECONDS_PER_TRANSITION))
-
-    async def _start_galann(self, client: AtrinikClient) -> None:
-        await client.clear_actions()
-        await client.set_combat(False)
-        await client.clear_target()
-        # The kill fights with the build she fields: the circuit it replaces
-        # left it on the client (FarmCircuitTask._field_build).
-        await self._set_child(client, "galann-revenge", QuestErrandTask(
-            self.graph, POLICIES[self.GALANN_QUEST],
-            max_seconds=self._errand_seconds(client, "galann"),
-            combat_build=str(getattr(client, "active_build", "") or "")))
-
-    async def _start_mana_crystal_upgrade(
-            self, client: AtrinikClient) -> None:
-        await client.clear_actions()
-        await client.set_combat(False)
-        await client.clear_target()
-        await self._set_child(client, "mana-crystal-upgrade",
-                              ManaCrystalUpgradeTask(self.graph))
-
-    async def _start_mana_crystal_detour(
-            self, client: AtrinikClient) -> None:
-        await client.clear_actions()
-        await client.set_combat(False)
-        await client.clear_target()
-        await self._set_child(
-            client, "mana-crystal-starter",
-            CatalogQuestTask(
-                self.graph, POLICIES[self.MANA_CRYSTAL_QUEST],
-                stop_after_start=True,
-                start_reward_pattern=r"Gandyld's Mana Crystal"))
-
-    async def _start_mana_crystal_recovery(
-            self, client: AtrinikClient) -> None:
-        self._mana_recovery_attempted = True
-        # Her own apartment, at the container her index puts the crystal
-        # in (else the first).
-        apartment = FarmCircuitTask._apartment(client)
-        layout = apartment_layout(apartment)
-        row = next((row for row in storage.stored(client.state)
-                    if "mana crystal" in str(row.get("name", "")).casefold()), None)
-        spot = storage.row_spot(row) if row is not None else layout.spots[0]
-        if spot not in layout.spots:
-            spot = layout.spots[0]
-        try:
-            await client.clear_actions()
-            await client.set_combat(False)
-            await client.clear_target()
-            await self._set_child(
-                client, "mana-crystal-recovery",
-                NavigateThenTask(
-                    self.graph, apartment,
-                    RetrieveItemsTask(
-                        layout.container_name(spot), (r"Gandyld's Mana Crystal",),
-                        require_match=True, indexer=storage.plain_indexer()),
-                    destination_xy=spot, combat_approach=True))
-        except ConnectionError:
-            # Setup was interrupted before the recovery ran to an outcome.
-            self._mana_recovery_attempted = False
-            if self.phase == "mana-crystal-recovery":
-                self.child = None
-            raise
-
     def _owner_hint_usable(self, client: AtrinikClient, row: dict) -> bool:
         """A hint is a low-risk step: an authored map that is not the one
         she stands on, not owner-blocked, whose residents are not all
         marked out of her league, and with no recent death or pack failure
-        on it or on her way there (the mana-crystal errands' route check,
-        _mana_crystal_dangers). A dangerous one waits HINT_RETRY_SECONDS,
+        on it or on her way there (_trip_dangers). A dangerous one waits HINT_RETRY_SECONDS,
         recorded on the hint, and longer each time (GuidanceStore.hint_waits)."""
         path = str(row["data"].get("destination") or "")
         if path not in self.graph.nodes:
@@ -656,12 +442,12 @@ class AutoplayTask(BotTask):
             return False
         if residents_out_of_league(self.graph, (path,), out_of_league_marks(client)):
             return False
-        dangers = self._mana_crystal_dangers(client, self._owner_hint_maps(client, path))
+        dangers = self._trip_dangers(client, self._owner_hint_maps(client, path))
         if dangers:
             found = guidance.store(client)
             if found is not None:
                 found.hint_waits(row["id"], f"{max(dangers)[1]} within "
-                                 f"{self.MANA_CRYSTAL_DANGER_SECONDS // 86400} days")
+                                 f"{self.TRIP_DANGER_SECONDS // 86400} days")
             return False
         return True
 
@@ -693,13 +479,7 @@ class AutoplayTask(BotTask):
         found = guidance.store(client)
         if found is None:
             return False
-        if unprepared_for_trips(client, self.safety):
-            return False
-        if cure_funding_farm(client) or cure_funding_farm_home(client):
-            return False
-        # As for the mana-crystal errands (_mana_crystal_recall_ready): an
-        # optional trip waits for a ready recall, however she can heal.
-        if not FarmTask.emergency_recall_candidates(client):
+        if self._trip_hold(client):
             return False
         hint = found.next_hint(lambda row: self._owner_hint_usable(client, row))
         if hint is None:
@@ -746,7 +526,7 @@ class AutoplayTask(BotTask):
             return False
         if residents_out_of_league(self.graph, (path,), out_of_league_marks(client)):
             return False
-        return not self._mana_crystal_dangers(client, self._owner_hint_maps(client, path))
+        return not self._trip_dangers(client, self._owner_hint_maps(client, path))
 
     async def _start_curious(self, client: AtrinikClient) -> bool:
         """An errand from a lead, else a short curious outing
@@ -754,8 +534,7 @@ class AutoplayTask(BotTask):
         rules for the errand's walk; an outing stays on her map."""
         if cure_funding_farm(client) or cure_funding_farm_home(client):
             return False
-        if (not unprepared_for_trips(client, self.safety) and
-                FarmTask.emergency_recall_candidates(client)):
+        if not self._trip_hold(client):
             found = curiosity.next_errand(
                 client, self.graph, lambda path: self._errand_path_usable(client, path))
             if found is not None:
@@ -908,6 +687,12 @@ class AutoplayTask(BotTask):
                 and self.child.status not in (TaskStatus.COMPLETE, TaskStatus.FAILED):
             # Close the dialog a curious talk opened.
             await self.child.abandon(client)
+        if self._outing is not None:
+            # Food or recovery cut her trip short: no failure of its own,
+            # and the agenda picks it up again.
+            client.record_action("autoplay-trip-interrupted",
+                                 f"{self._outing.label}: {phase} took over")
+            self._outing = None
         if isinstance(self.child, FarmCircuitTask) and self.child is not child:
             # Likewise for a curious talk where a town trip ended.
             await self.child.end_town_curiosity(client)
@@ -1024,6 +809,9 @@ class AutoplayTask(BotTask):
 
         self._forget_stale_recall_note(client)
         settle_cure_funding_farm(client)
+        # First: what ended her trip is kept whatever comes next.
+        if self.child is not None and await self._outing_failed(client):
+            return
         if not hungry(client):
             # Fed: the next hunger episode may try another priest again.
             self._hunger_fallback_used = False
@@ -1038,10 +826,10 @@ class AutoplayTask(BotTask):
         if self.child is not None:
             if await self._end_stalled_farm(client):
                 return
-            # Her curiosity and errands are optional: once farming is
-            # unsafe, recovery takes over at once (_set_child closes a
-            # curious talk and counts the errand as failed).
-            if self.phase in ("curiosity", "lead-errand") and \
+            # Her own trips are optional: once farming is unsafe, recovery
+            # takes over at once (_set_child closes a curious talk and
+            # settles the errand or trip).
+            if self.phase in ("curiosity", "lead-errand", *self.OUTINGS) and \
                     farming_unsafe_reason(client):
                 await self._start_recovery(client)
                 return
@@ -1088,23 +876,11 @@ class AutoplayTask(BotTask):
                     # Safe again before the switch (a rod's retry ran out):
                     # farm normally.
                     self.child.hold_new_pulls(False)
-            # Nor while a walk home for errands waits for its handover.
-            if (self.phase == "adaptive-farming" and not errand_home and
-                    isinstance(self.child, FarmCircuitTask) and
+            # Between pulls, her next trip; never while she turns to recovery
+            # or walks home for errands.
+            if (circuit and not errand_home and not unsafe and
                     self.child.safe_for_progression_detour(client) and
-                    await self._start_mana_crystal_detours(client)):
-                return
-            # An owner hint, between pulls, under the same rule.
-            if (self.phase == "adaptive-farming" and not errand_home and not unsafe and
-                    isinstance(self.child, FarmCircuitTask) and
-                    self.child.safe_for_progression_detour(client) and
-                    await self._start_owner_hint(client)):
-                return
-            # Her curiosity and errands from leads (curiosity.py), the same way.
-            if (self.phase == "adaptive-farming" and not errand_home and not unsafe and
-                    isinstance(self.child, FarmCircuitTask) and
-                    self.child.safe_for_progression_detour(client) and
-                    await self._start_curious(client)):
+                    await self._start_next(client)):
                 return
             ended = (self.phase == "temple-food" and food_obsolete(client) and
                      self.child.status not in (TaskStatus.COMPLETE,
@@ -1130,17 +906,42 @@ class AutoplayTask(BotTask):
                 if recorder is not None:
                     recorder("autoplay-disconnect",
                              f"{self.phase}: {self.child.name}")
-                if self.phase == "mana-crystal-recovery":
-                    # The interrupted recovery never ran to an outcome.
-                    self._mana_recovery_attempted = False
+                # Her quest journal resumes a quest step; a death on the trip
+                # still counts.
+                danger = (self._outing is not None and
+                          trip_failure(client, self._outing_epoch))
+                if danger:
+                    self.agenda.finish(client, self._outing, agenda.DANGER, danger,
+                                       since=self._outing_epoch)
+                self._outing = None
                 if self.phase == "owner-hint":
                     self._owner_hint_ended(client, False, "the connection dropped")
                 if self.phase == "lead-errand":
                     curiosity.errand_ended(client, False, "the connection dropped")
                 self.child = None
                 raise
+            except ValueError as exc:
+                # A trip that finds no route raises: it ends the trip, never
+                # autoplay.
+                if self._outing is None:
+                    raise
+                self.child.fail(str(exc))
             if self.child.status not in (
                     TaskStatus.COMPLETE, TaskStatus.FAILED):
+                return
+            if self._outing is not None:
+                failed = self.child.status == TaskStatus.FAILED
+                quest = self._outing.kind == agenda.QUEST
+                await self._end_outing(
+                    client, agenda.FAILED if failed else agenda.DONE,
+                    (self.child.error or "failed") if failed else "")
+                if quest and not failed:
+                    # A quest reward reaches her bags only in the transient
+                    # dialog model; the replay after a reconnect is the
+                    # authoritative inventory.
+                    checkpoint = getattr(client, "checkpoint_reconnect", None)
+                    if checkpoint is not None:
+                        await checkpoint()
                 return
             if self.child.status == TaskStatus.FAILED and self.phase == "owner-hint":
                 # A hint is optional: it counts one try, and she goes on.
@@ -1164,19 +965,6 @@ class AutoplayTask(BotTask):
                 elif self.phase == "farm-home-first":
                     self._farm_home_first_retry_at = (
                         time.monotonic() + self.FARM_HOME_FIRST_RETRY)
-                elif self.phase == "mana-crystal-upgrade":
-                    # A long, hostile trip: do not repeat it every few
-                    # minutes when it cannot succeed, nor after a restart.
-                    self._back_off_mana_crystal(
-                        client, "upgrade",
-                        time.time() + self.MANA_CRYSTAL_UPGRADE_RETRY)
-                elif self.phase == "mana-crystal-recovery":
-                    self._back_off_mana_crystal(
-                        client, "recovery",
-                        time.time() + self.MANA_CRYSTAL_RECOVERY_RETRY)
-                elif self.phase == "galann-revenge":
-                    self._back_off_mana_crystal(
-                        client, "galann", time.time() + self.GALANN_RETRY)
                 await self._recover_child_failure(client)
                 return
             completed_phase = self.phase
@@ -1188,14 +976,6 @@ class AutoplayTask(BotTask):
             self._retry_at = 0.0
             if completed_phase == "intro-quest":
                 self._intro_complete = True
-            elif completed_phase in ("mana-crystal-starter", "galann-revenge"):
-                # Interface reward objects are already in the server-side
-                # inventory, but a reconnect is the authoritative replay
-                # barrier which moves them from the transient dialog model
-                # into the bot's ordinary carried-item model.
-                checkpoint = getattr(client, "checkpoint_reconnect", None)
-                if checkpoint is not None and await checkpoint():
-                    return
             elif completed_phase == "adaptive-farming":
                 if int(client.state.stats.get("level", 0) or 0) >= \
                         self.target_level:
@@ -1226,19 +1006,14 @@ class AutoplayTask(BotTask):
         if farming_unsafe_reason(client):
             await self._start_recovery(client)
             return
-        if await self._start_mana_crystal_detours(client):
-            return
-        # Between tasks: an owner hint to check something out.
-        if await self._start_owner_hint(client):
-            return
-        if await self._start_curious(client):
-            return
-
         # The farming analyzer is the only source of farm spots. Until its
         # first ranking (or a usable, unquarantined spot) exists, stay safe
         # where the character is instead of guessing a spot.
         selection = analyzer_farm_selection(client, self.graph)
         if selection is None:
+            # Nowhere to farm: her next trip starts from here.
+            if await self._start_next(client):
+                return
             if not self._awaiting_ranking_recorded:
                 self._awaiting_ranking_recorded = True
                 analyzer = getattr(client, "farm_analyzer", None)

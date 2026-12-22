@@ -1182,7 +1182,7 @@ class GuidanceTests(SeraFixture):
 class HintAutoplayTests(SeraFixture):
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        # A ready recall, as the mana-crystal errands need.
+        # A ready recall, as her trips need.
         recall = patch("atrinik_bot.autoplay.FarmTask.emergency_recall_candidates",
                        return_value=["recall wand"])
         recall.start()
@@ -1231,14 +1231,15 @@ class HintAutoplayTests(SeraFixture):
         self.store.hint_started(hint["id"])
         self.store.hint_finished(hint["id"], False, "no route")
         self.assertEqual(self.store.items()[0]["status"], "failed")
-        # Autoplay looks for hints between tasks and between farm pulls.
+        # Autoplay looks for hints where it chooses her next trip.
         source = (ROOT / "autoplay.py").read_text()
-        self.assertEqual(source.count("await self._start_owner_hint(client)"), 2)
+        self.assertEqual(source.count("await self._start_owner_hint(client)"), 1)
 
     async def test_the_detour_gates(self):
         hint = self.store.add_hint(self.graph, HINT_MAP, owner_turn=1, owner_words="go")
         task = self.autoplay()
         # No ready recall: no hint walk, however she can heal.
+        self.client.state.stats["level"] = 18
         with patch("atrinik_bot.autoplay.FarmTask.emergency_recall_candidates",
                    return_value=[]):
             self.assertFalse(await task._start_owner_hint(self.client))

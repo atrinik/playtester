@@ -1,0 +1,112 @@
+# Autoplay: what she does next
+
+Owner decisions, 2026-12-22: "everything should be pretty much on auto, she
+should try doing more quests, exploring more of the world, etc. [...] she
+should be learning and exploring much more on her own, solving puzzles, trying
+to do all the quests available to her".
+
+- **Quests first.** Do every quest she is strong enough for, then mix farming
+  and exploring. XP may drop for a while.
+- **Learn from deaths.** Try places near her strength. After a death, come
+  back later, better prepared or by another route, waiting longer each time.
+- Autoplay needs no settings. It is the one task that runs her.
+
+## The order
+
+`AutoplayTask` (`autoplay.py`) keeps her alive and owns one child task.
+`Agenda` (`agenda.py`) chooses her next trip. It is one ordered list, and each
+choice carries its reason:
+
+1. **An owner hint** (`guidance.py`).
+2. **A quest step** (`QuestStepTask`): a quest she has started first, then
+   `RECOMMENDED_QUEST_ORDER`.
+3. **Exploring** (`reading.ExploreTask`), once she has farmed for
+   `FARM_STRETCH_SECONDS` (45 minutes) since the last trip.
+4. **A lead or a short curious outing** (`curiosity.py`).
+5. **Farming**, whenever none of these is due.
+
+Food, the recovery phase and the walk home for errands come before all of
+them, as before.
+
+## When a trip may start
+
+The farm circuit runs first, for at least `CIRCUIT_FIRST_SECONDS`, so she
+sells, banks and restocks between trips. A trip then starts only between pulls
+and while no town trip is running. If no farm spot is usable, it starts
+directly.
+
+No trip starts while she
+
+- is unprepared (`unprepared_for_trips`),
+- farms to pay for a cure, or
+- has no ready recall, from `RECALL_REQUIRED_LEVEL` up.
+
+## Which quest
+
+A quest is tried when nothing below postpones it. Every postponement is
+recorded once (`quest-postponed`) and shown with the quest on the dashboard.
+
+| Check | Reason she gives |
+|---|---|
+| Her combat level is more than `NEAR_LEVELS` (5) below the step's level | "wants about level N; she fights at M" |
+| It waits after a failure or a death | "tries again after TIME: REASON" |
+| The step needs another quest's item | "needs QUEST first" |
+| The step's place is out of reach with her keys | "no way to MAP with the keys she has" |
+| The owner blocked its map, or its residents are out of her league | says so |
+
+A quest's level is the first number of `SUGGESTED_LEVELS`; a harder step has
+its own (`PartPolicy.level`). A step that buys something is tried, and waits
+with the merchant's refusal as its reason.
+
+A trip ends when the quest journal changes, so the survival checks, the shops
+and the chooser get their turn between steps. The journal is the only progress
+kept, so a restart resumes where she was.
+
+## Places with no way back
+
+Some places can only be left by a key found there, or not on foot at all.
+`agenda.round_trip_maps` finds the maps she can walk to from her savebed and
+back; every other map in reach is one of these. She goes there only with a ready rod of recall, which her walk
+home uses, and does such a quest in one go: the walk out may need its reward.
+The search runs on the planner worker, once per set of keys.
+
+## Exploring
+
+A candidate is a map she can reach from her savebed, has not seen, and that is
+at most `NEAR_LEVELS` above her combat level (map difficulty and strongest
+resident). Player-killing maps, apartments, blocked or quarantined maps and
+maps out of her league are left out. The order is:
+
+1. a region she has never been to,
+2. a map with someone to talk to or something to read,
+3. the nearest.
+
+One trip covers the map and up to two unseen neighbours. She walks there,
+talks to the NPCs whose pages are plain, and reads the signs and bookcases.
+What she reads goes into her knowledge, as on an owner's reading trip.
+
+## Failures and deaths
+
+One record per quest or map (`GameState.outing_tries`), kept across restarts,
+replaces the mana-crystal timers and the flat seven-day block.
+
+| End | First wait | Then | At most |
+|---|---|---|---|
+| Death or emergency recall, also a lock trial's | 6 hours | doubles | 7 days |
+| Any other failure | 1 hour | doubles | 1 day |
+
+- A wait ends early once her combat level has risen by `STRONGER_LEVELS` (2).
+- The map she died on becomes a route hazard for the wait, so the next try
+  takes another way when there is one. The trip's own goal is never one.
+- After a death she starts again only with full health and mana.
+- A success clears the record. One quest's wait never holds up another.
+- A trip ends after `TRIP_SECONDS` (90 minutes).
+- A trip that hunger, recovery or a lost connection cuts short costs no wait.
+
+## What this replaced
+
+The mana-crystal starter, recovery and upgrade errands and the Galann errand
+had their own gates, route checks, timers and tasks. They are ordinary quests
+now. The crystal's pool step still checks the crystal's capacity
+(`PartPolicy.capacity`), since the old and the new crystal share a name. A lost
+crystal needs no search of the chest: the pool makes a new one.

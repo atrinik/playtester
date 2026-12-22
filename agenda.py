@@ -1,0 +1,365 @@
+"""What she does next on her own: one ordered chooser (docs/AUTOPLAY.md).
+
+``Agenda.choose`` returns her next quest step or exploring trip, with the
+reason for it, or None: then she farms, and ``Agenda.why`` says why no trip
+is due. ``Agenda.postponed`` keeps, per open quest, why it is not tried now.
+``Agenda.finish`` keeps how a trip ended: a death or a failure makes that
+quest or map wait, longer each time, and never holds up another
+(``GameState.outing_tries``, kept across restarts).
+
+Autoplay owns the trips themselves (AutoplayTask._start_outing): this module
+only reads her state and the world graph.
+"""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Any, Iterable
+
+from . import constants as c, navigation, planner, route_events, unlocks
+from .catalog_quest_tasks import (POLICIES, RECOMMENDED_QUEST_ORDER, active_part,
+                                  quest_level, quest_transit_level, trip_danger)
+from .route_blocks import active_subjects, map_subject
+
+QUEST = "quest"
+EXPLORE = "explore"
+
+# How far above her combat level a quest step or an unseen map may be.
+NEAR_LEVELS = 5
+# She farms this long between exploring trips.
+FARM_STRETCH_SECONDS = 45 * 60.0
+# A wait after a failure doubles from the first to the last value; it ends
+# early once her combat level rose by STRONGER_LEVELS.
+DANGER_WAIT_SECONDS = (6 * 3600.0, 7 * 24 * 3600.0)
+FAILURE_WAIT_SECONDS = (3600.0, 24 * 3600.0)
+STRONGER_LEVELS = 2
+# A record this long past its wait is forgotten, and its count with it.
+FORGET_SECONDS = 14 * 24 * 3600.0
+MAX_TRIES = 200
+# After a death she starts again only with this much health and mana.
+RESTED_SHARE = 0.95
+# An explored map counts as seen this long; her route records say so too,
+# except for a map she recalled out of.
+SEEN_SECONDS = 30 * 24 * 3600.0
+EXPLORE_MAPS = 3
+
+# How a trip ended (Agenda.finish).
+DONE, FAILED, DANGER = "done", "failed", "danger"
+
+
+@dataclass(frozen=True, slots=True)
+class Choice:
+    """One trip: ``key`` names its record in her tries."""
+
+    kind: str
+    key: str
+    label: str
+    why: str
+    quest: str = ""
+    maps: tuple[str, ...] = ()
+    # She cannot walk home from there: a quest is done in one go.
+    one_way: bool = False
+
+
+def round_trip_maps(graph: Any, home: tuple[str, tuple[int, int]],
+                 access: Any) -> frozenset[str]:
+    """The maps she can walk to from ``home`` and back: one whole-world
+    search, for the planner worker (planner.Answers)."""
+    rooms, _, offsets, targets, *_ = graph._component_states(
+        *home, None, allow_locked=access)
+    entered_from: dict[int, list[int]] = defaultdict(list)
+    for room in range(len(rooms)):
+        for target in targets[offsets[room]:offsets[room + 1]]:
+            entered_from[target].append(room)
+    back, queue = {0}, [0]
+    while queue:
+        for room in entered_from[queue.pop()]:
+            if room not in back:
+                back.add(room)
+                queue.append(room)
+    return frozenset(rooms[room][0] for room in back)
+
+
+def clock_text(at: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(at))
+
+
+def map_level(graph: Any, path: str) -> int:
+    """How strong a map is: its difficulty, or its strongest resident."""
+    node = graph.nodes[path]
+    return max([int(node.difficulty or 0)] +
+               [int(spawn.level or 0) for spawn in graph.named_spawns.get(path, ())
+                if not spawn.peaceful])
+
+
+def rested(client: Any) -> bool:
+    stats = client.state.stats
+    return all(int(stats.get(now, 0) or 0) >=
+               RESTED_SHARE * int(stats.get(most, 0) or 0)
+               for now, most in (("hp", "maxhp"), ("sp", "maxsp")))
+
+
+def ready_rod(client: Any) -> bool:
+    """A rod of recall that can fire: her walk home uses it, but never a
+    wand or the spell (navigation.recall_home_walk)."""
+    return any(item.item_type == c.TYPE_ROD
+               for item in navigation.FarmTask.emergency_recall_candidates(client))
+
+
+class Agenda:
+    def __init__(self, graph: Any):
+        self.graph = graph
+        self.answers = planner.Answers(graph)
+        self.why = ""
+        self.postponed: dict[str, str] = {}
+        self._readable: frozenset[str] | None = None
+        self._content: Any = None
+
+    # Her tries.
+
+    @staticmethod
+    def tries(client: Any) -> dict[str, dict[str, Any]]:
+        return getattr(client.state, "outing_tries", None) or {}
+
+    def waits(self, client: Any, key: str, now: float) -> str:
+        """Why ``key`` waits, or "" when it may be tried."""
+        row = self.tries(client).get(key)
+        if not row:
+            return ""
+        why = str(row.get("why") or "failed")
+        until = float(row.get("until") or 0.0)
+        level = row.get("level")
+        stronger = (level is not None and
+                    quest_transit_level(client) >= int(level) + STRONGER_LEVELS)
+        if now < until and not stronger:
+            return f"tries again after {clock_text(until)}: {why}"
+        if row.get("deaths") and not rested(client):
+            return f"rests to full health and mana before another try: {why}"
+        return ""
+
+    def _keep(self, client: Any, key: str, row: dict[str, Any] | None,
+              now: float) -> None:
+        kept = {other: value for other, value in self.tries(client).items()
+                if other != key and
+                float(value.get("until") or 0.0) + FORGET_SECONDS > now}
+        if row is not None:
+            kept[key] = row
+        # Too many: maps she has merely seen go first, never a wait.
+        newest = sorted(kept.items(), key=lambda pair: (
+            pair[1].get("why") == "seen", -float(pair[1]["until"])))
+        client.set_outing_tries(dict(newest[:MAX_TRIES]))
+
+    def finish(self, client: Any, choice: Choice, ended: str, why: str = "",
+               *, since: float = 0.0, now: float | None = None) -> str:
+        """Keep how ``choice``, started at ``since``, ended; how long it
+        waits, as text."""
+        now = time.time() if now is None else now
+        if choice.kind == EXPLORE:
+            self._keep(client, EXPLORE, {
+                "until": now + FARM_STRETCH_SECONDS, "level": None,
+                "why": "she farms for a while between trips"}, now)
+        if ended == DONE:
+            self._keep(client, choice.key, None, now)
+            for path in choice.maps:
+                self._keep(client, f"map:{path}", {
+                    "until": now + SEEN_SECONDS, "level": None, "why": "seen"}, now)
+            return ""
+        row = dict(self.tries(client).get(choice.key) or {})
+        count = "deaths" if ended == DANGER else "fails"
+        row[count] = int(row.get(count) or 0) + 1
+        first, most = DANGER_WAIT_SECONDS if ended == DANGER else FAILURE_WAIT_SECONDS
+        until = now + min(most, first * 2 ** min(20, row[count] - 1))
+        row.update(until=until, level=quest_transit_level(client), why=why[:300])
+        self._keep(client, choice.key, row, now)
+        if ended == DANGER:
+            self._avoid_danger_map(client, choice, since, until)
+        return f"tries again after {clock_text(until)}"
+
+    @staticmethod
+    def _avoid_danger_map(client: Any, choice: Choice, since: float,
+                          until: float) -> None:
+        """The next try goes round the map she died on or recalled from,
+        when there is a way round (navigation relaxes a hazard only without
+        one)."""
+        path = next((str(record.get("map") or "")
+                     for record in reversed(getattr(client, "decision_history", ()))
+                     if trip_danger(record) and
+                     float(record.get("time") or 0.0) >= since), "")
+        goals = set(choice.maps)
+        if choice.quest:
+            goals.update(quest_maps(client, choice.quest))
+        if path and path not in goals:
+            client.remember_route_hazard(path, until)
+
+    # Choosing.
+
+    def choose(self, client: Any, *, now: float | None = None) -> Choice | None:
+        now = time.time() if now is None else now
+        self.why = ""
+        if not getattr(client.state, "quests_loaded", False):
+            self.why = "waiting for her quest list"
+            return None
+        origin = navigation.route_death_origin(client, self.graph)
+        access = unlocks.unlock_state(client, self.graph).access
+        reach = origin and navigation._reachable_from(
+            client, self.graph, origin, frozenset(), access, True)
+        if reach is None:
+            self.why = "working out where she can go"
+            return None
+        # Where she cannot walk home from she goes only with a ready rod.
+        # Asked by the room she starts from, not her square, so it is asked once.
+        home = origin[0], origin[2]
+        answered, round_trip = self.answers.ask(round_trip_maps, home, access)
+        if not answered or round_trip is None:
+            self.why = "working out where she can come back from"
+            return None
+        one_way = frozenset(reach) - round_trip
+        return (self._quest(client, reach, one_way, now) or
+                self._explore(client, reach, one_way, now))
+
+    def _quest(self, client: Any, reach: Iterable[str], one_way: Iterable[str],
+               now: float) -> Choice | None:
+        """The first open quest nothing postpones; started ones first."""
+        quests = client.state.quests
+        names = [name for name in RECOMMENDED_QUEST_ORDER if name in POLICIES and
+                 (name not in quests or quests[name].status != "completed")]
+        postponed = {name: self.quest_refusal(client, name, reach, now) for name in names}
+        stranded = {name for name in names if not postponed[name] and
+                    not set(one_way).isdisjoint(quest_maps(client, name))}
+        if not ready_rod(client):
+            postponed.update(dict.fromkeys(
+                stranded, "no way to walk home, and no ready rod of recall"))
+        ready = sorted((name for name in names if not postponed[name]),
+                       key=lambda name: name not in quests)
+        self._note_postponed(client, {name: why for name, why in postponed.items() if why})
+        if not ready:
+            self.why = ("every open quest waits" if names else "every quest is done")
+            return None
+        name = ready[0]
+        part = active_part(client, POLICIES[name])
+        why = ("she has started it" if name in quests else
+               "the next open quest within her strength")
+        return Choice(QUEST, f"quest:{name}", f"Quest: {name}" + (f" ({part})" if part else ""),
+                      why, quest=name, one_way=name in stranded)
+
+    def quest_refusal(self, client: Any, name: str, reach: Iterable[str],
+                      now: float) -> str:
+        """Why the quest's next step is not tried now, or ""."""
+        policy = POLICIES[name]
+        part = policy.parts.get(active_part(client, policy))
+        level, wanted = quest_transit_level(client), quest_level(name, part)
+        if level + NEAR_LEVELS < wanted:
+            return f"wants about level {wanted}; she fights at {level}"
+        waits = self.waits(client, f"quest:{name}", now)
+        if waits:
+            return waits
+        if part is not None and part.action.kind == "dependency":
+            other = part.action.item
+            if not any(re.search(part.action.target, item.name, re.I)
+                       for item in client.state.inventory):
+                done = client.state.quests.get(other)
+                return (f"the item {other} gives is not in her bags"
+                        if done is not None and done.status == "completed" else
+                        f"needs {other} first")
+        for path in quest_maps(client, name):
+            if path not in reach:
+                return f"no way to {path} with the keys she has"
+            refused = self._map_refusal(client, path)
+            if refused:
+                return refused
+        return ""
+
+    def _map_refusal(self, client: Any, path: str) -> str:
+        if map_subject(path) in active_subjects(client):
+            return f"{path} is blocked by the owner"
+        kinds = navigation.residents_out_of_league(
+            self.graph, (path,), navigation.out_of_league_marks(client))
+        return f"out of her league on {path}: {', '.join(kinds)}" if kinds else ""
+
+    def _note_postponed(self, client: Any, postponed: dict[str, str]) -> None:
+        for name, why in postponed.items():
+            if self.postponed.get(name) != why:
+                client.record_action("quest-postponed", f"{name}: {why}")
+        self.postponed = postponed
+
+    def _explore(self, client: Any, reach: Iterable[str], one_way: Iterable[str],
+                 now: float) -> Choice | None:
+        """An unseen map near her strength: a new region first, then one with
+        something to hear or read, then the nearest."""
+        waits = self.waits(client, EXPLORE, now)
+        if waits:
+            self.why += f"; explores after {clock_text(self.tries(client)[EXPLORE]['until'])}"
+            return None
+        seen = self._seen(client)
+        limit = quest_transit_level(client) + NEAR_LEVELS
+        quarantine = getattr(client.state, "farm_zone_quarantine", {}) or {}
+        nodes = self.graph.nodes
+        if ready_rod(client):
+            one_way = ()
+        unseen = {path for path in reach
+                  if path not in seen and path not in one_way and not nodes[path].pvp and
+                  "/apartments/" not in path and
+                  float(quarantine.get(path, 0.0) or 0.0) <= now and
+                  map_level(self.graph, path) <= limit and
+                  not self.waits(client, f"map:{path}", now) and
+                  not self._map_refusal(client, path)}
+        if not unseen:
+            self.why += "; no unseen map near her strength is in reach"
+            return None
+        regions = {nodes[path].region for path in seen if path in nodes}
+        readable = self._places_to_read(client)
+        hops = navigation.map_hops(self.graph, client.state.map.path)
+        path = min(unseen, key=lambda path: (
+            nodes[path].region in regions, path not in readable,
+            hops.get(path, len(nodes)), path))
+        beside = sorted({edge.destination for edge in nodes[path].edges} & unseen - {path},
+                        key=lambda other: (other not in readable, other))
+        maps = (path, *beside[:EXPLORE_MAPS - 1])
+        name = nodes[path].name or path
+        why = ("a region she has never been to" if nodes[path].region not in regions else
+               "someone to talk to or something to read there" if path in readable else
+               "the nearest map she has not seen")
+        return Choice(EXPLORE, f"map:{path}", f"Exploring {name}", why, maps=maps)
+
+    def _seen(self, client: Any) -> set[str]:
+        """Maps she has walked, from her route records (kept a month)."""
+        seen = {client.state.map.path, *(getattr(client.state, "route_map_visits", {}) or {})}
+        character = getattr(client, "_memory_character", "")
+        if character:
+            try:
+                subjects = client._memory_store().route_traversals(
+                    character, timeout=route_events.WRITE_TIMEOUT)
+            except (sqlite3.Error, OSError, ValueError):
+                subjects = {}
+            prefix = map_subject("")
+            seen.update(subject[len(prefix):] for subject in subjects
+                        if subject.startswith(prefix))
+        return seen
+
+    def _places_to_read(self, client: Any) -> frozenset[str]:
+        """Maps with an NPC to talk to, a sign or a library bookcase."""
+        content = getattr(client, "authored_content", None)
+        if self._readable is None or content is not self._content:
+            self._content = content
+            self._readable = frozenset(
+                {source for source, *_ in getattr(self.graph, "dialogue_npcs", ())} |
+                {key[0] for key in getattr(content, "sources", {})} |
+                set(getattr(content, "libraries", {})))
+        return self._readable
+
+
+def quest_maps(client: Any, name: str) -> list[str]:
+    """The maps the quest's next step goes to."""
+    policy = POLICIES[name]
+    part = policy.parts.get(active_part(client, policy))
+    if part is None:
+        places = [policy.start.place]
+    elif part.action.kind == "dependency":
+        places = [part.turnin_place]
+    else:
+        places = [part.action.place, part.turnin_place]
+    return list(dict.fromkeys(place.map_path for place in places if place is not None))

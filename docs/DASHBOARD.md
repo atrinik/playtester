@@ -202,5 +202,5 @@ the difference, so an answer that only says "seen again" changes nothing.
   if the pattern changes, `test_mind_graph.py` and `THIRD_PARTY_NOTICES.md`.
 - Every control keeps its id, handler and behaviour. Stop is still one
   tap away in the Live view's HUD.
-- Asset versions: `app.js?v=62`, `style.css?v=29` and
+- Asset versions: `app.js?v=63`, `style.css?v=29` and
   `cytoscape-3.35.1.min.js`. The home-lab role pins the first two exactly.

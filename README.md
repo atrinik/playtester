@@ -19,9 +19,9 @@ account and character setup, a live world model, content-derived navigation,
 16 formal quest executors, adaptive farming through level 115, persistent
 memory, and a loopback operator dashboard.
 
-The current `autoplay` command completes the introductory flow and then levels;
-the all-quest runner remains separate, and Zechna is not yet an automated
-completion gate. The roadmap issues track the work needed to turn these pieces
+The `autoplay` command completes the introductory flow, then does every quest
+within her strength, explores and farms ([docs/AUTOPLAY.md](docs/AUTOPLAY.md)).
+Zechna is not yet an automated completion gate. The roadmap issues track the work needed to turn these pieces
 into the single start-to-finish campaign described above.
 
 Design notes: [COMBAT.md](COMBAT.md) describes how she fights, and the
@@ -660,7 +660,7 @@ consumables. The rest goes to her apartment chests, and some is sold:
   items from this container!". A junk sale waits for 8 items, a cure
   shortfall or 65% of her limit, the same encumbrance line, when selling
   brings her back under it or sheds 5% of her limit (weight she cannot
-  sell never sends her for each drop). The dashboard, CLI and mana-crystal chest visits update the
+  sell never sends her for each drop). The dashboard and CLI chest visits update the
   index too, without set labels (the circuit's next visit adds them).
 - **Containers.** The key ring stays. A bag of holding is known by its "of
   ... holding" title or its examine ("It decreases the weight of items
