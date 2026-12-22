@@ -303,6 +303,8 @@ class TriesTests(AgendaFixture):
         self.client.record_action("death", "")
         started = time.time()
         self.client.decision_history[-1]["time"] = started - 5 * 24 * 3600
+        self.agenda.finish(self.client, self.choice(), agenda.DANGER, "recall", since=started)
+        self.assertEqual(self.client.state.route_hazards, {})
         self.client.state.map.path = "/valley/pass"
         self.client.record_action("emergency-recall", "via rod")
         self.agenda.finish(self.client, self.choice(), agenda.DANGER, "recall", since=started)
@@ -463,8 +465,11 @@ class OutingTests(AgendaFixture):
         self.start()
         self.task.child.reached = {"/valley/barn"}
         self.task.child.complete()
-        self.tick()
-        self.assertEqual(self.client.state.outing_tries["map:/valley/mill"]["fails"], 1)
+        with mock.patch.object(reading.ExploreTask, "tick", mock.AsyncMock()):
+            self.tick()
+        row = self.client.state.outing_tries["map:/valley/mill"]
+        self.assertEqual(row["fails"], 1)
+        self.assertIn("never got to /valley/mill", row["why"])
 
     def test_a_trip_that_runs_too_long_fails(self):
         self.open(MUSHROOM)
