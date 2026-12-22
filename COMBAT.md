@@ -3760,6 +3760,12 @@ even at one enemy.
   caster's, leaves half her SP (`LONE_CAST_SP_SHARE`) for a pack, a heal
   and an escape. Else her weapon. Not on a neutral farm, nor while the
   farm trains her weapon's skill (kill XP goes by damage).
+- **Pulls** (`pull_spell_item`). A weapon build never pulls with a cone: it
+  reaches four tiles, and pulls start up to seven away. In a row pulled
+  [in turn](#pulling-a-row-in-turn-owner-decision-2026-12-22) her cone burns
+  only those she fights, so it wakes no neighbour; one after another they
+  cost her no more than half her SP, and two at once never the healing
+  reserve.
 - **Pressed on her way** (`_pressing`, recorded `navigation-pressed`). On
   a transit map she still walks past whoever leaves her alone, and past one
   she outruns or that does her no harm. She stops for attackers within 4

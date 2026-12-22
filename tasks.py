@@ -9991,8 +9991,11 @@ class FarmTask(BotTask):
         configured = self.combat_spell_item(client)
         if configured is not None:
             return configured
+        # Never a cone: it does not reach that far, and in a fight
+        # attack_now casts it.
         return next((item for item in client.state.inventory
                      if item.item_type == c.TYPE_SPELL and
+                     not cone_spell(item) and
                      int(item.extra.get("flags", 0) or 0) &
                      (c.SPELL_DESC_DIRECTION | c.SPELL_DESC_ENEMY) and
                      not re.search(r"heal|cure|protection", item.name, re.I)),

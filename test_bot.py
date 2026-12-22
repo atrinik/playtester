@@ -62698,6 +62698,117 @@ class AttackOnTheWayTests(unittest.TestCase):
             self.assertEqual(client.fired, [])
             self.assertIs(client.combat[-1], True)
 
+    def row(self, *, sp=86, back=()):
+        """She clears a row of five (COMBAT.md, "Pulling a row in turn") on
+        a melee build, without regeneration. A resident that senses her is
+        beside her the next half second; three casts or swings kill it.
+        ``back``: {the one she first hurts: the one that comes back then}."""
+        from .test_farm_visits import HOME, RowInTurnTests
+
+        graph, plan = RowInTurnTests().plan()
+        client, _ = self.base.farm(sp=sp, fielded=False)
+        task = FarmTask(zone=HOME, target="skeleton", patrol=plan.patrol,
+                        **plan.farm_kwargs())
+        task.map_node, task.map_bounds = graph.nodes[HOME], (24, 3)
+        view = client.state.map
+        view.path, view.world_x, view.world_y = HOME, 20, 1
+        client.state.stats.update(dam=65, weapon_speed=2.25)
+        next(item for item in client.state.inventory
+             if item.name == "wizardry spells").extra["level"] = 52
+        up = {x: 3 for x in RowInTurnTests.ROW}
+        awake, pulled, order, log, back = {}, set(), [], [], dict(back)
+
+        async def move(direction, run=False):
+            dx, dy = c.DIRECTION_DELTAS[direction]
+            view.world_x, view.world_y = view.world_x + dx, view.world_y + dy
+
+        client.move = client.move_direct = move
+
+        def square(x):
+            return (awake.get(x, x) - view.world_x + 8, 1 - view.world_y + 8)
+
+        start = time.time() - self.now
+        clock = patch("time.time", lambda: start + self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+        def says(text):
+            client.state.messages.append((time.time(), 2, "", text))
+
+        for _ in range(600):
+            view.tiles.clear()
+            for x in up:
+                if x not in awake and (x in pulled or abs(x - view.world_x) <= 3):
+                    taken = [side for side in (-1, 1)
+                             if view.world_x + side not in awake.values()]
+                    awake[x] = view.world_x + taken[0]
+                tile = square(x)
+                if 0 <= tile[0] < view.width:
+                    view.tile(*tile).objects[3] = MapObject(
+                        3, 1, 0, 0, name="skeleton", target_id=100 + x,
+                        target_hp=100 * up[x] // 3)
+            fired, swings = len(client.fired), len(client.swings)
+            for _ in awake:
+                says("skeleton hit you for 9 (0) slash damage.")
+            self.base.tick(client, task)
+            struck = set()
+            if len(client.fired) > fired and client.fired[-1][1] != self.base.FIRESTORM:
+                pulled.add(client.aimed[-1] - 100)  # her ranged pull
+            elif len(client.fired) > fired:
+                target = client.aimed[-1]
+                shot = task.cone_shot(
+                    client, *next((x, y) for x, y, obj in view.targets(friendly=False)
+                                  if obj.target_id == target), target,
+                    {100 + x for x in awake})
+                self.assertEqual(shot.bystanders, 0)
+                struck = {target_id - 100 for target_id in shot.covered}
+                client.state.stats["sp"] -= 13
+                log.append((len(awake), client.state.stats["sp"]))
+            elif len(client.swings) > swings:
+                struck = {client.swings[-1] - 100}
+                log.append((len(awake), "swing"))
+            for x in struck:
+                up[x] -= 1
+                if x in back:
+                    up[back.pop(x)] = 3
+                says("You hit skeleton for 90 (0) with fire.")
+                if not up[x]:
+                    says("You killed skeleton with firestorm.")
+                    del up[x]
+                    awake.pop(x, None)
+                    pulled.discard(x)
+                    order.append(x)
+                    task.restart_sweep()
+            self.now += 0.5
+            self.base.wait(client, task, 0.5)
+            if not up:
+                break
+        return client, order, log
+
+    def test_a_row_pulled_in_turn_wakes_no_neighbour_and_keeps_her_heals(self):
+        """One comes after another: her cone burns only those she fights,
+        and what she casts at one leaves half her SP for the next ones."""
+        client, order, log = self.row()
+        self.assertEqual(order, [17, 12, 8, 4, 0])
+        self.assertEqual({fighting for fighting, _ in log}, {1})
+        self.assertEqual([sp for _, sp in log if sp != "swing"], [73, 60, 47])
+        # One comes back during the next one's fight: the cone takes both,
+        # and three heals' SP stay hers.
+        client, order, log = self.row(back={8: 12})
+        self.assertEqual((sorted(order), order[:2], order[-2:]),
+                         ([0, 4, 8, 12, 12, 17], [17, 12], [4, 0]))
+        pair = [sp for fighting, sp in log if fighting == 2]
+        self.assertEqual(pair[:2], [34, 21])
+        self.assertGreaterEqual(client.state.stats["sp"], 12)
+
+    def test_no_pull_with_a_cone_on_a_weapons_build(self):
+        """It reaches four tiles: cast at one seven away it wakes nobody."""
+        client, task = self.base.farm((1, 8), fielded=False)
+        task.combat_skill = task.combat_spell = ""
+        self.assertIsNone(task.pull_spell_item(client))
+        self.base.tick(client, task)
+        self.assertEqual(client.fired, [])
+
     def test_cornered_on_the_farm_she_casts_on_every_build(self):
         client, task = self.base.farm((9, 8), fielded=False)
         task.combat_skill = task.combat_spell = ""
