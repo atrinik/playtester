@@ -62255,7 +62255,9 @@ class AttackOnTheWayTests(unittest.TestCase):
 
     def setUp(self):
         self.base = FirestormPackTacticsTests()
-        self.now = time.monotonic()
+        # A fixed whole second, so that half-second steps add up exactly
+        # (an uptime near a power of two loses a bit in now + 2.0 - now).
+        self.now = 100_000.0
         clock = patch("time.monotonic", lambda: self.now)
         clock.start()
         self.addCleanup(clock.stop)
