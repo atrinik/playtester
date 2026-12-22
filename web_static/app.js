@@ -2144,7 +2144,7 @@ function drawGraph(model) {
   const near = selected ? new Set([selected.id]) : null;
   if (near) for (const [a, b] of edges) { if (a === selected.id) near.add(b); if (b === selected.id) near.add(a); }
   // The one tab stop: the chosen node if drawn, else where she is, else the first.
-  const stop = selected ? selected.id : at.has(model.here) ? model.here : (list[0] || {}).id;
+  const stop = selected ? selected.id : model.here && at.has(standIn(model.here)) ? standIn(model.here) : (list[0] || {}).id;
   const lines = svgNode("g", { class: "edges" }), dots = svgNode("g", { class: "nodes" });
   for (const [a, b, type] of edges) {
     const p = at.get(a), q = at.get(b);

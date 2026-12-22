@@ -70,8 +70,9 @@ nearest region of the game's `regions.reg` with a name of its own: an
 unnamed sub-region (a dungeon's lower levels) folds into the region above.
 Each region links to the region it lies in, and the regions above a region
 shown are drawn too, so a town hangs off its island. Maps in no region go
-under "Elsewhere", each map a place of its own (a name ties nothing
-together there: the overworld's maps are all "World"). The journal, quests,
+under "Elsewhere"; there a place is one name in one folder (the
+overworld's tiles, all "World", are one place; a "Cellar" in another
+folder is another). The journal, quests,
 combat lessons and leads without a place have their own groups.
 
 **About links** (`knowledge_links.py`). The server matches each text's
@@ -87,7 +88,7 @@ or more and not a common word ("Tower", "Shop") or a role ("Guard",
 "Shopkeeper"). A place name used by more than three places names none of
 them. A region of the same name as a place wins. An NPC is linked once, to
 their most recently seen row. A lesson whose kind ends in an attack or a
-spell ("rune of fire", "magic bullet") is no creature ("fire ant" is), and
+spell ("rune of fire", "poison cloud") is no creature ("fire ant" is), and
 coins are no item. A text gets no link to itself, to where it was read
 (its place and the regions above it), to its NPC's other rows, or to an
 item lead that came from it. Each text keeps at most eight about links.

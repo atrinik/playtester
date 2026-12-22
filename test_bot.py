@@ -41698,9 +41698,11 @@ def mind_graph(directory: Path) -> WorldGraph:
             ("/vell/archive_1", "Quill Archive", "fenmoor"),
             ("/vell/archive_2", "Quill Archive", "fenmoor_deep"),
             ("/vell/hollow", "Gloomhollow", "isle_of_vell"), ("/vell/tower", "Tower", "fenmoor"),
-            ("/vell/unnamed", "", "fenmoor"), ("/sea/raft", "Driftwood Raft", "world")]
-    maps += [(f"/house_{i}", "Weathered House", region)
-             for i, region in enumerate(("fenmoor", "isle_of_vell", "world", "loop_a"))]
+            ("/vell/unnamed", "", "fenmoor"), ("/sea/raft", "Driftwood Raft", "world"),
+            ("/wild/tile_1_1", "Wilds", "world"), ("/wild/tile_1_2", "Wilds", "world")]
+    maps += [(f"/{folder}/house_{i}", "Weathered House", region)
+             for i, (folder, region) in enumerate((("vell", "fenmoor"), ("vell", "isle_of_vell"),
+                                                   ("sea", "world"), ("east", "loop_a")))]
     for path, name, region in maps:
         graph.nodes[path] = MapNode(path, name=name, region=region, width=5, height=5)
     return graph
@@ -41729,18 +41731,24 @@ class MindLinksTests(unittest.TestCase):
         found = self.kl.atlas(self.graph)
         self.assertIs(self.kl.atlas(self.graph), found)
         places, regions = found.describe(["/vell/archive_1", "/vell/archive_2", "/vell/fen_2",
-                                          "/vell/unnamed", "/sea/raft", "/elsewhere/cellar_b"])
+                                          "/vell/unnamed", "/sea/raft", "/elsewhere/cellar_b",
+                                          "/wild/tile_1_1", "/wild/tile_1_2", "/sea/house_2",
+                                          "/east/house_3"])
         self.assertEqual(places["/vell/archive_1"],
                          {"key": "fenmoor|Quill Archive", "name": "Quill Archive",
                           "region": "fenmoor"})
         self.assertEqual(places["/vell/archive_2"], places["/vell/archive_1"])
         self.assertEqual(places["/vell/fen_2"]["key"], "fenmoor|Fenmoor")
-        # An unnamed map is a place of its own, and so is each map in no
-        # region (or not in her graph): a name ties nothing together there.
+        # An unnamed map is a place of its own, and so is a map not in her
+        # graph. In no region, one name in one folder is one place (the
+        # overworld's tiles), and in another folder another.
         self.assertEqual(places["/vell/unnamed"], {"key": "/vell/unnamed", "name": "unnamed",
                                                    "region": "fenmoor"})
-        self.assertEqual(places["/sea/raft"], {"key": "/sea/raft", "name": "Driftwood Raft",
-                                               "region": ""})
+        self.assertEqual(places["/sea/raft"], {"key": "/sea|Driftwood Raft",
+                                               "name": "Driftwood Raft", "region": ""})
+        self.assertEqual(places["/wild/tile_1_1"], places["/wild/tile_1_2"])
+        self.assertEqual(places["/wild/tile_1_1"]["key"], "/wild|Wilds")
+        self.assertNotEqual(places["/sea/house_2"]["key"], places["/east/house_3"]["key"])
         self.assertEqual(places["/elsewhere/cellar_b"],
                          {"key": "/elsewhere/cellar_b", "name": "cellar b", "region": ""})
         # Each region with its named ancestors, so a town hangs off its island.
@@ -41752,7 +41760,7 @@ class MindLinksTests(unittest.TestCase):
             {"id": 1, "kind": "book", "name": "diary of a ferryman", "map": "/sea/raft",
              "text": "We sailed from Fenmoor past the Isle of Vell to Gloomhollow, where "
                      "Odrin Blackwell keeps a jade lantern. Marsh wights roam the Weathered "
-                     "House by the old Tower; fire and poison, and 30 silver coins. Guard "
+                     "House by the old Tower; fire and poison cloud, and 30 silver coins. Guard "
                      "your purse; a Guard told me so. Fire ants bite."},
             {"id": 2, "kind": "npc", "name": "Odrin Blackwell", "map": "/vell/hollow",
              "text": "Odrin Blackwell at your service. Bring me my jade lantern."},
@@ -41774,7 +41782,7 @@ class MindLinksTests(unittest.TestCase):
         quests = [{"name": "Odrin's Lost Ledger",
                    "parts": [{"name": "Find it", "description": "Search the Quill Archive."}]}]
         lessons = [{"kind": "marsh wight"}, {"kind": "fire"}, {"kind": "rune of fire"},
-                   {"kind": "orc"}, {"kind": "fire ant"}]
+                   {"kind": "orc"}, {"kind": "fire ant"}, {"kind": "poison cloud"}]
         links = self.kl.about_links(self.kl.atlas(self.graph), world, leads, quests, lessons)
         by = {}
         for link in links:

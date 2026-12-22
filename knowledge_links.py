@@ -22,6 +22,7 @@ her rows in.
 
 from __future__ import annotations
 
+import posixpath
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -61,7 +62,8 @@ GENERIC = frozenset("""
 """.split())
 # Lesson kinds that are an attack, a spell or a missile, not a creature.
 NOT_CREATURES = frozenset(c.ATTACK_NAMES) | frozenset(
-    "arrow arrows bolt bolts bullet missile rune spell lightning".split())
+    "arrow arrows bolt bolts bullet missile rune spell lightning storm cloud ray "
+    "blast nova splash wave".split())
 ARTICLE = re.compile(
     r"^(?:an?|the|some|\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+",
     re.IGNORECASE)
@@ -177,10 +179,11 @@ class Atlas:
         name = str(getattr(node, "name", "") or "")
         if not _real_name(name):
             return path, _path_name(path), region
-        # In no region, a name ties nothing together (the overworld's maps
-        # are all "World"): each map is a place of its own.
+        # In no region, a name ties maps together only within one folder
+        # (the overworld's maps are all "World", side by side; a "Cellar"
+        # elsewhere is another place).
         if not region:
-            return path, name, region
+            return f"{posixpath.dirname(path)}|{name}", name, region
         return f"{region}|{name}", name, region
 
     def place(self, path: str) -> tuple[str, str, str]:
