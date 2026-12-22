@@ -273,6 +273,8 @@ class DashboardState:
         self.started_at = time.time()
         # The pulse's last map: (map revision, when built, tiles).
         self._pulse_map: tuple[int, float, dict[str, Any]] | None = None
+        # The pulse map cache's clock (tests hold it still).
+        self.clock = time.monotonic
         # The owner's operator assist, when the dashboard server runs one.
         self.operator_assist: OperatorAssist | None = None
 
@@ -769,7 +771,7 @@ class DashboardState:
     def _pulse_tiles(self, revision: int) -> tuple[int, dict[str, Any]]:
         """The map for the pulse and the revision it shows: the last one
         built while it is fresh, else a new one."""
-        now = time.monotonic()
+        now = self.clock()
         cached = self._pulse_map
         if cached is not None and (cached[0] == revision or
                                    now - cached[1] < self.PULSE_MAP_SECONDS):
