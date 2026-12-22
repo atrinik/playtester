@@ -14866,6 +14866,10 @@ class FarmCircuitTask(BotTask):
         "_shopping", "_recall_shopping", "_utility_shopping", "_heal_restock",
         "_ship_key", "_spell_purchase", "_cure", "_restoration", "_uncurse",
         "_key_hunt")
+    # Those that take her off her farm's maps: _capability uses what she
+    # carries where she stands.
+    TRIP_ATTRIBUTES = tuple(name for name in SERVICE_ATTRIBUTES
+                            if name != "_capability")
 
     def _seam_failure_leg(self, client: AtrinikClient, failure: dict) -> str:
         """The leg map a failure just off the spot's maps counts for, or "".
@@ -16404,7 +16408,7 @@ class FarmCircuitTask(BotTask):
         legs = {path for path, _ in self.legs}
         if (visit is None or visit.home_map not in legs or where in legs or
                 any(getattr(self, name, None) is not None
-                    for name in self.SERVICE_ATTRIBUTES)):
+                    for name in self.TRIP_ATTRIBUTES)):
             return None
         return visit if where == visit.path or any(
             where == path for path, _, _ in
@@ -16575,7 +16579,8 @@ class FarmCircuitTask(BotTask):
         now = self.clock()
         self._swap_farm(visit.home)
         self._last_visit = visit, time.time()
-        if visit.arrived_at:
+        if visit.arrived_at and reason in ("swept", "quiet", "time"):
+            # Its own end; cut short, others may still be up there.
             self._visit_cleared[visit.path] = now
         if back_off:
             self._visit_retry[visit.path] = now + farm_visits.BACKOFF_SECONDS
@@ -21286,7 +21291,7 @@ class FarmCircuitTask(BotTask):
             self._note_waiting(client, False)
         if self._visit is not None and any(
                 getattr(self, name) is not None
-                for name in self.SERVICE_ATTRIBUTES):
+                for name in self.TRIP_ATTRIBUTES):
             # A trip begins only between fights: the visit is over.
             self._end_visit(client, "service")
         if await self._tick_running_service(client):

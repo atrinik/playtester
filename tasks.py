@@ -8109,12 +8109,20 @@ class FarmTask(BotTask):
     def patrol_swept(self) -> bool:
         """Whether she stood on every patrol square since something she
         farms was last in view (restart_sweep), or went round them all twice
-        and could not: a square with no way to it, or never her turn, holds
+        and reached no other: a square with no way to it, or never her turn, holds
         up no sweep. Twice, since the first round passes over the ones she
         walks to through kept-out squares (press_on)."""
         return bool(self.patrol) and (
             self._patrol_index - self._sweep_from >= 2 * len(self.patrol) or
             all((int(x), int(y)) in self.patrol_seen for x, y in self.patrol))
+
+    def note_patrol_square(self, square) -> None:
+        """She stood on (or held beside) a patrol square. One new to this
+        sweep starts the two rounds over: it may open others."""
+        square = (int(square[0]), int(square[1]))
+        if square not in self.patrol_seen:
+            self.patrol_seen.add(square)
+            self._sweep_from = self._patrol_index
 
     def restart_sweep(self) -> None:
         """Something she farms is in view, or she comes to the map anew."""
@@ -8147,7 +8155,6 @@ class FarmTask(BotTask):
             if max(abs(m.world_x + x - m.width // 2 - goal[0]),
                    abs(m.world_y + y - m.height // 2 - goal[1])) <=
             self.detection_radius(client, obj)}
-        self._turn_open = None if len(reaching) > 1 else goal
         return len(reaching) > 1
 
     def storm_patrol_skip(self, client: AtrinikClient,
@@ -12285,7 +12292,7 @@ class FarmTask(BotTask):
             if not direction:
                 continue
             self._patrol_relaxed.add(goal)
-            self._patrol_index = index
+            self._patrol_index = self._sweep_from = index
             if recorder is not None:
                 recorder("patrol-stall",
                          f"decision=route-through goal={goal[0]},{goal[1]} "
@@ -13449,7 +13456,7 @@ class FarmTask(BotTask):
             world_x, world_y = self.patrol[self._patrol_index % len(self.patrol)]
             here = (client.state.map.world_x, client.state.map.world_y)
             if any((int(x), int(y)) == here for x, y in self.patrol):
-                self.patrol_seen.add(here)
+                self.note_patrol_square(here)
             if here == (world_x, world_y):
                 self._patrol_index += 1
                 world_x, world_y = self.patrol[self._patrol_index % len(self.patrol)]
@@ -13459,6 +13466,7 @@ class FarmTask(BotTask):
             for _ in range(len(self.patrol)):
                 if not (self.storm_patrol_skip(client, (world_x, world_y)) or
                         self.turn_patrol_skip(client, (world_x, world_y))):
+                    self._turn_open = (int(world_x), int(world_y))
                     break
                 self._patrol_index += 1
                 world_x, world_y = self.patrol[
@@ -13472,7 +13480,7 @@ class FarmTask(BotTask):
                     client, (client.state.map.world_x,
                              client.state.map.world_y),
                     (world_x, world_y)):
-                self.patrol_seen.add((int(world_x), int(world_y)))
+                self.note_patrol_square((world_x, world_y))
                 self._patrol_index += 1
                 self._patrol_stall_since = None
                 self._last_action = time.monotonic()

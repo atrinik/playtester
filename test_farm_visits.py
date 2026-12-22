@@ -183,6 +183,15 @@ class RowInTurnTests(unittest.TestCase):
         self.assertFalse(farm.patrol_swept())
         farm._patrol_index = 4
         self.assertTrue(farm.patrol_swept())
+        # A square new to the sweep may open others: two more rounds.
+        farm.patrol = [(20, 1), (3, 1), (9, 1)]
+        farm._patrol_index = 6
+        self.assertTrue(farm.patrol_swept())
+        farm.note_patrol_square((9, 1))
+        self.assertFalse(farm.patrol_swept())
+        farm._patrol_index = 12
+        farm.note_patrol_square((9, 1))
+        self.assertTrue(farm.patrol_swept())
         farm.restart_sweep()
         self.assertFalse(farm.patrol_swept())
 
@@ -526,6 +535,23 @@ class FarmVisitTests(VisitCase):
         self.die(client, circuit, EAST)
         self.assertNotIn(EAST, client.state.farm_zone_quarantine)
         self.assertEqual(client.state.farm_adaptations, {})
+
+    def test_using_what_she_carries_ends_no_visit(self):
+        async def serve(*_):
+            return True
+
+        for service, ends in (("_capability", False), ("_banking", True)):
+            client = Client(rated())
+            circuit = self.circuit(client)
+            self.assertTrue(circuit._start_visit(client))
+            client.state.map.path, client.state.map.world_x = EAST, 3
+            circuit._watch_visit(client)
+            setattr(circuit, service, object())
+            with patch.object(FarmCircuitTask, "_tick_running_service", serve):
+                asyncio.run(circuit.tick(client))
+            self.assertEqual(circuit._visit is None, ends, service)
+            # Cut short, the neighbour is not taken for cleared.
+            self.assertNotIn(EAST, circuit._visit_cleared)
 
     def test_a_walk_that_left_the_two_maps_is_not_repeated(self):
         client = Client(rated())
