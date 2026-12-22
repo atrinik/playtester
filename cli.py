@@ -1130,9 +1130,9 @@ async def main_async(args: argparse.Namespace) -> None:
             held = autoplay_hold_reason(client)
             if held:
                 # The owner pressed Stop before this restart: honour it.
-                # Start autoplay on the dashboard clears it.
+                # Start on the dashboard clears it.
                 logging.getLogger(__name__).warning(
-                    "autoplay not started: %s; use Start autoplay on the "
+                    "autoplay not started: %s; press Start on the "
                     "dashboard to resume", held)
                 engine.owner_stop_hold = held.startswith(
                     "stopped by operator")

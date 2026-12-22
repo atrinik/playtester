@@ -4,10 +4,34 @@ The web dashboard (`web_server.py`, `web_static/`) has two views. A switch
 in the top bar moves between them, and each device remembers its choice.
 
 - **Mind** (the default): a read-only overview of who she is and what she
-  knows. It has no control that changes her play.
-- **Live & controls**: the map with its drawers and every panel and
-  control as before (PR #226). Nothing there changed behaviour; it only
-  moved behind the switch.
+  knows.
+- **Live**: the map with its drawers and every panel, all read-only but for
+  the chat with Sera.
+
+## Start, Stop and Go here (owner decision, 2026-12-22)
+
+"We really need to simplify the farming and tasks and autoplay a lot more; we
+don't need all these knobs, everything should be pretty much on auto." So a bar
+under the top bar, the same in both views, holds all there is:
+
+- **One sentence**: what she does and why. It is `AutoplayTask.detail()`, or
+  Go here's own. If she is not on autoplay, it says so. A Go here that ended
+  early gives its reason there for ten minutes.
+- **Start**: autoplay, to level 115, with no form.
+- **Stop**: everything ends; she only keeps herself alive.
+- **Go here**: a place from the list (part of its name is enough), an authored
+  map path, or a square tapped on the live map. A tap only chooses the square;
+  the button sends her. Autoplay goes on afterwards by itself.
+
+What they do on her side is in [AUTOPLAY.md](AUTOPLAY.md).
+
+Gone from the page: the pickers and forms for farms, quests, reading trips,
+levels, banking, selling and route blocks; the farming objective, combat build
+and learn retry; the buttons on items, on the ground and in NPC dialogs; the
+in-game say and command lines; and walking by a click on the map. What they
+showed is still there to read. The server still takes those requests, because
+the Sera chat and MCP use them ([MCP.md](MCP.md)); route blocks have
+`POST /api/route-blocks`.
 
 ## Owner decisions (2026-12-21)
 
@@ -18,7 +42,7 @@ took room from the chat. The owner then chose:
 
 | Question | Choice |
 | --- | --- |
-| What the page opens on | The Mind overview; the map and controls sit behind a "Live & controls" switch |
+| What the page opens on | The Mind overview; the map and controls sit behind a switch (then "Live & controls", now "Live") |
 | How knowledge is drawn | A small node graph (no library) above grouped, searchable cards |
 | The Sera tab's guidance block | A collapsible strip, closed by default, with ended items folded away |
 | The map on the Mind page | A small live map card; tapping it opens the Live view |
@@ -200,7 +224,6 @@ the difference, so an answer that only says "seen again" changes nothing.
   after checking the archive against npm's integrity hash. Put the version in
   its file name, `web_server.GRAPH_LIBRARY`, `index.html`, `.gitattributes`
   if the pattern changes, `test_mind_graph.py` and `THIRD_PARTY_NOTICES.md`.
-- Every control keeps its id, handler and behaviour. Stop is still one
-  tap away in the Live view's HUD.
-- Asset versions: `app.js?v=63`, `style.css?v=29` and
+- Start, Stop and Go here are the only controls, one tap away in both views.
+- Asset versions: `app.js?v=64`, `style.css?v=30` and
   `cytoscape-3.35.1.min.js`. The home-lab role pins the first two exactly.

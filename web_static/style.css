@@ -9,12 +9,12 @@
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
-/* The page never scrolls: the map fills what the top bar leaves, and the
+/* The page never scrolls: the map fills what the top bar and her controls leave, and the
    drawers scroll inside. minmax(0, 1fr): the column is the window's width,
    never its content's (an auto column grew to fit the top bar, and
    overflow: hidden then cut off the right of the page). dvh: a phone's
    browser bars do not push the dock off the screen. */
-body { background: var(--bg); display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); overflow: hidden; height: 100vh; height: 100dvh; }
+body { background: var(--bg); display: grid; grid-template-rows: auto auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr); overflow: hidden; height: 100vh; height: 100dvh; }
 button, input, select, textarea { font: inherit; color: inherit; }
 button { background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: .35rem .7rem; cursor: pointer; }
 button:hover:not(:disabled) { border-color: var(--gold); }
@@ -63,7 +63,6 @@ h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: v
 .task { font-weight: 600; } .task small { display: block; font-weight: 400; color: var(--muted); }
 .task .state { font-size: 11px; padding: 0 .4rem; border-radius: 99px; margin-left: .3rem; }
 .state.running { background: #2f4a37; } .state.failed { background: #4a2a27; } .state.idle { background: var(--panel2); }
-.buttons { display: flex; gap: .4rem; } .buttons button { flex: 1; }
 details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-size: 12px; }
 .trace { font-size: 11px; color: var(--muted); max-height: 180px; overflow: auto; }
 .trace div { padding: .15rem 0; border-top: 1px solid #232b2e; }
@@ -124,7 +123,6 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-
 .item-head { display: grid; grid-template-columns: 56px 1fr; gap: .6rem; align-items: center; }
 .item-head img { width: 56px; height: 56px; object-fit: contain; image-rendering: pixelated; background: #10161a; border-radius: 6px; }
 .item-head strong { display: block; } .item-meta { font-size: 12px; color: var(--muted); }
-.item-actions { display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .5rem; }
 .flag { font-size: 10px; border-radius: 4px; padding: 0 .3rem; margin-right: .2rem; background: var(--panel2); }
 .flag.good { color: var(--green); } .flag.warn { color: var(--gold); } .flag.bad { color: var(--red); } .flag.magic { color: var(--violet); }
 
@@ -139,13 +137,9 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-
 .msg time { color: var(--muted); font-size: 10px; margin-right: .4rem; }
 .dialogue:empty { display: none; }
 .dialogue { background: #121719; border: 1px solid var(--line); border-radius: 8px; padding: .5rem; max-height: 40%; overflow: auto; font-size: 12px; }
-.dialogue button { display: block; width: 100%; text-align: left; margin-top: .25rem; }
 
 /* Lists and forms */
 .list { display: grid; gap: 4px; margin-bottom: .8rem; }
-.segmented { display: flex; flex-wrap: wrap; gap: 4px; }
-.segmented button { flex: 1 1 auto; padding: .3rem .5rem; font-size: 12px; background: var(--panel2); color: var(--muted); border: 1px solid var(--line); }
-.segmented button.active { color: var(--text); border-color: var(--gold); box-shadow: inset 0 -2px var(--gold); }
 .spot { background: #121719; border-radius: 6px; padding: .45rem .55rem; display: grid; gap: .2rem; font-size: 12px; }
 .spot.top { outline: 1px solid var(--gold); }
 .spot-head { display: flex; justify-content: space-between; gap: .5rem; align-items: baseline; }
@@ -156,7 +150,6 @@ details summary { cursor: pointer; color: var(--muted); margin-top: .6rem; font-
 .quest.completed strong { color: var(--green); }
 .form { background: #121719; border-radius: 8px; padding: .6rem; display: grid; gap: .4rem; margin-bottom: .5rem; }
 .form h2 { margin: 0; }
-.form label { color: var(--muted); font-size: 12px; display: flex; gap: .3rem; align-items: center; }
 
 #toast { position: fixed; right: 16px; bottom: 16px; background: #23302a; border: 1px solid #3f6a4c; border-radius: 8px; padding: .55rem .8rem; opacity: 0; transform: translateY(8px); transition: .2s; pointer-events: none; max-width: 420px; white-space: pre-line; overflow-wrap: anywhere; }
 #toast.show { opacity: 1; transform: none; }
@@ -360,10 +353,7 @@ body:not(.left-open) .drawer.left, body:not(.right-open) .drawer.right { display
   .drawer-head .tabs button { flex: 0 0 auto; padding: .6rem .65rem; }
   .sera-turns { min-height: 16rem; }
 }
-/* Stop above the map, while the drawer with the other Stop is closed. */
 .hud-line { align-items: center; }
-#stop-quick { flex: 0 0 auto; margin-left: auto; padding: 0 .55rem; line-height: 1.6; }
-body.left-open #stop-quick { display: none; }
 /* The dock never cuts off a button: it scrolls, and on short screens (a
    phone held sideways) its buttons drop their labels. */
 .dock { overflow-y: auto; scrollbar-width: none; }
@@ -494,4 +484,27 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
   body.view-mind .xp { display: none; }
   #m-lore-search { max-width: 9rem; }
   .m-models th:nth-child(4), .m-models td:nth-child(4) { display: none; }
+}
+.dialogue .flag { display: inline-block; margin: .25rem .25rem 0 0; }
+
+/* What she does and why, and her three controls, under the top bar of both
+   views: one line on wide screens, the sentence above the controls on
+   narrower ones. */
+.command { display: flex; align-items: center; gap: .5rem 1rem; padding: .45rem 1rem; border-bottom: 1px solid var(--line); background: #14191b; min-width: 0; }
+.doing { flex: 1 1 0; min-width: 0; margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.doing span, .doing small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.doing small { -webkit-line-clamp: 2; }
+.command-row { display: flex; gap: .4rem; flex: 0 1 34rem; min-width: 0; }
+.command-row button { white-space: nowrap; font-weight: 600; padding: .4rem .9rem; }
+.go-form { display: flex; gap: .4rem; flex: 1 1 0; min-width: 0; }
+.go-form input { flex: 1 1 0; width: 0; }
+@media (max-width: 899px) and (min-height: 561px), (max-width: 699px) {
+  .command { flex-direction: column; align-items: stretch; padding: .4rem .6rem; }
+  .doing { flex: none; }
+  .command-row { flex: none; }
+}
+@media (max-width: 699px) {
+  /* Touch-sized; 16 px keeps a phone from zooming into the field. */
+  .command-row button { min-height: 40px; padding: .4rem .7rem; }
+  .go-form input { font-size: 16px; }
 }

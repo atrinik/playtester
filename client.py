@@ -458,6 +458,8 @@ class AtrinikClient:
         # messages after a long gap cost no shifting.
         self.review_messages: deque[tuple] = deque(maxlen=post_mortem.REVIEW_HISTORY_LIMIT)
         self._memory_character = ""
+        # Start was pressed before her memory was loaded (play_on_auto).
+        self._auto_on_load = False
         self.decision_history: list[dict] = []
         # The square and message position of the last spell cast.
         # The square, message position and wall-clock time of the last
@@ -1520,6 +1522,24 @@ class AtrinikClient:
         self._runtime_memory.setdefault(character, {})["build_choices"] = dict(choices)
         self._persist_character_memory()
 
+    def play_on_auto(self) -> None:
+        """The owner's Start: a farming objective or combat build pinned
+        earlier goes, so both are chosen for her again. Before she is
+        logged in, as soon as her memory is loaded."""
+        self._auto_on_load = not self._memory_character
+        if self._auto_on_load:
+            return
+        if self.state.farm_objective == DEFAULT_OBJECTIVE and not self.state.build_choices:
+            return
+        self.state.farm_objective, self.state.build_choices = DEFAULT_OBJECTIVE, {}
+        self._runtime_memory.setdefault(self._memory_character, {}).update(
+            farm_objective=DEFAULT_OBJECTIVE, build_choices={})
+        try:
+            self._persist_character_memory()
+        except (OSError, sqlite3.Error):
+            # Start still starts; the next save of her memory keeps it.
+            log.exception("could not persist her farming on auto")
+
     def set_spell_samples(self, samples: dict) -> None:
         """Persist her observed hits per damage spell (bounded)."""
         self.state.spell_samples = builds.load_spell_samples(samples)
@@ -2531,6 +2551,8 @@ class AtrinikClient:
         # objects remain in memory for those few event-loop turns.
         self.state.inventory_replay_complete = False
         self.load_character_memory(self.state.player_name)
+        if self._auto_on_load:
+            self.play_on_auto()
         # A heal's wait (tasks.heal_waiting) never survives a new login.
         self.heal_combat_force = None
         self.heal_waiting_until = 0.0

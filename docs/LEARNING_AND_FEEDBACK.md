@@ -2104,8 +2104,8 @@ read, and reads and talks by the reading trips' rules below.
 town to read some NPCs. There's also libraries ...").** Her outings read
 little, so the owner can send her to read: `/api/task` `reading_trip`
 with a destination, one of `reading.READING_SPOTS` (four towns, six
-libraries; the dashboard's Tasks tab lists them, and MCP's
-`task_reading_trip`) or any authored map path. A map above her level is
+libraries; MCP's `get_routes` lists them for
+`task_reading_trip`, and she can be asked in the Sera chat) or any authored map path. A map above her level is
 refused. On each of the destination's maps she talks to every NPC whose
 interface answers hello with a plain page and whom she has not talked to
 this week (curiosity's talk: plain pages only, so no quest, item, money
