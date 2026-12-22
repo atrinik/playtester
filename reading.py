@@ -10,7 +10,10 @@ town or a library, each a few authored maps) or any authored map path.
 Then she:
 
 - walks to each of its maps in turn (a walk that defends, heals and flees
-  as every walk does);
+  as every walk does). Each walk goes home first by a ready rod of word of
+  recall when the walk from her savebed is the shorter, or the only one
+  (``navigation.recall_first_walk``, as a farm circuit's town trip): from
+  a deep dungeon map with no walking route out she recalls, then walks;
 - on each, goes to every NPC whose authored interface answers ``hello``
   with a plain page and that she has not talked to for
   ``curiosity.NPC_AGAIN_SECONDS``, and talks as her curiosity does: plain
@@ -28,7 +31,9 @@ What she reads reaches her knowledge as any page or book does
 server-written book), and from there the lead reader and the interpreter
 get new text. The trip ends with a summary (``summary()``: who she talked
 to, what she read, the new knowledge rows by kind, what she skipped and
-why), recorded as an action and kept in the engine's last task. With
+why), recorded as an action and kept in the engine's last task. A trip
+that reached none of the maps it planned stops on fails with the first
+reason it could not reach one, so a caller never reads it as done. With
 ``follow_up`` the engine then restarts the task she had before
 (web_server builds it from that task's own request).
 
@@ -56,6 +61,9 @@ from .tasks import BotTask, SafetyPolicy, TaskStatus
 log = logging.getLogger(__name__)
 
 TRIP_SECONDS = 45 * 60.0
+# A failure reason kept at most this long (map paths are long: the part
+# after one is what says why).
+REASON_CHARS = 240
 STOP_SECONDS = 150.0
 # Stops one trip plans at most (on the tick: bounded work).
 MAX_STOPS = 120
@@ -383,6 +391,8 @@ class ReadingTripTask(BotTask):
         self.stops: dict[str, list[curiosity.Target]] = {}
         self.skipped: dict[str, int] = {}
         self.unreached: list[str] = []
+        # Maps with stops she stood on this trip.
+        self.reached: set[str] = set()
         self.walking_to = ""
         self.started = 0.0
         self.attacks = 0
@@ -438,6 +448,7 @@ class ReadingTripTask(BotTask):
         here = client.state.map.path
         remaining = self.stops.get(here, [])
         if remaining:
+            self.reached.add(here)
             stop = min(remaining, key=lambda s: _distance(client, s.x, s.y))
             remaining.remove(stop)
             self.child = self._stop_task(stop)
@@ -445,12 +456,15 @@ class ReadingTripTask(BotTask):
         path = next((path for path in self.maps
                      if self.stops.get(path) and path != here), None)
         if path is None:
-            self._finish(client, "")
+            self._finish(client, self._unreached_reason())
             return
-        from .navigation import NavigateThenTask, _ArriveTask
+        from .navigation import NavigateThenTask, _ArriveTask, recall_first_walk
         self.walking_to = path
-        self.child = NavigateThenTask(self.graph, path, _ArriveTask("reading-trip"),
-                                      combat_approach=True, safety=self.safety)
+        # Home first by rod when that is the shorter walk, or the only one
+        # (a deep map with no walking route out), as a farm town trip.
+        self.child = recall_first_walk(
+            NavigateThenTask(self.graph, path, _ArriveTask("reading-trip"),
+                             combat_approach=True, safety=self.safety))
 
     def _stop_task(self, stop: curiosity.Target) -> BotTask:
         if stop.kind == "bookcase":
@@ -466,7 +480,8 @@ class ReadingTripTask(BotTask):
                 # Nothing more on that map this trip.
                 self.unreached.append(path)
                 self.stops[path] = []
-                self._failed(f"could not reach a map: {child.error or 'ended elsewhere'}")
+                self._note_failure(
+                    f"could not reach {path}: {child.error or 'ended elsewhere'}")
             return
         if isinstance(child, BookcaseTask):
             for outcome, count in child.outcomes.items():
@@ -486,9 +501,22 @@ class ReadingTripTask(BotTask):
             self._failed(child.error or "failed")
 
     def _failed(self, reason: str) -> None:
+        """A stop that failed."""
         self.counts["failed"] += 1
-        reason = reason[:60]
+        self._note_failure(reason)
+
+    def _note_failure(self, reason: str) -> None:
+        reason = reason[:REASON_CHARS]
         self.failures[reason] = self.failures.get(reason, 0) + 1
+
+    def _unreached_reason(self) -> str:
+        """Why a trip that ran out of stops failed: it reached none of the
+        maps it planned stops on (empty when it reached one, or planned
+        none)."""
+        if self.reached or not self.unreached:
+            return ""
+        first = next(iter(self.failures), "")
+        return f"reached none of its maps: {first}" if first else "reached none of its maps"
 
     async def _drop_child(self, client: Any) -> None:
         child, self.child = self.child, None
