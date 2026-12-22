@@ -2042,8 +2042,13 @@ most one short outing every ten minutes (`--no-curiosity`,
   interfaces), and only plain pages are followed: a page with any action,
   code, check or inheritance is never asked for, so a curious talk cannot
   start a quest, take an item or move her;
-- walk next to an authored sign within 15 squares that she has not read,
-  and bump it.
+- walk onto an authored sign within 15 squares that she has not read,
+  and apply it where it lies: an ordinary sign is read only when applied
+  (types/sign.c; stepping on reads only a walk-on one, a magic mouth).
+  Until 2026-12-22 she bumped signs and counted them read, and no sign
+  she bumped reached her knowledge (her sign rows were magic mouths she
+  walked over, which speak on their own); a sign whose authored text
+  does not come within 2 s is now a failed outing, not a read.
 
 An outing gives up after 90 seconds and never retries a target in the
 same process. `/api/knowledge` `curiosity` counts how often she looked,
@@ -2066,7 +2071,7 @@ libraries; the dashboard's Tasks tab lists them, and MCP's
 refused. On each of the destination's maps she talks to every NPC whose
 interface answers hello with a plain page and whom she has not talked to
 this week (curiosity's talk: plain pages only, so no quest, item, money
-or move), bumps every unread authored sign, and reads every library
+or move), applies every unread authored sign where it lies, and reads every library
 bookcase she can stand on. A library bookcase is a container whose
 authored inventory holds a `random_read` treasure (arch/treasures.trs),
 so the server fills it with random books (readable.c: the message file,
@@ -2088,6 +2093,11 @@ v1.197.0, trips posted while she farmed a deep underground city map ended
 in seconds with no walking route out. A trip that reached none of its
 maps fails with the reason (kept up to 240 characters, so the part after
 a long map path stays), so no caller reads it as done.
+A stop's walk may take her off its map and back (`reading.MAP_LEAVES`,
+3 times; a fourth ends that stop): live, 2026-12-22, she reached
+Brynknot's south map on its top row, in a pocket joined to the rest of it
+only through the map above, and every stop there failed at its first
+step. Her own outings still end when she leaves her map.
 The trip ends with a summary (talks, pages, signs, bookcases, books by
 outcome, new knowledge rows by kind, what it skipped and why), in her
 actions and in `last_task.summary`, and then, unless the request says
