@@ -1886,8 +1886,9 @@ function knowledgeModel() {
     const id = `region:${key || ""}`;
     if (nodes.has(id)) return id;
     const r = regions[key];
-    add(id, "region", key ? (r && r.name) || key : "Elsewhere", { meta: key ? [] : ["Places in no region of their own"] });
-    if (r && r.parent && depth < 12) link(id, region(r.parent, depth + 1));
+    const n = add(id, "region", key ? (r && r.name) || key : "Elsewhere", { meta: key ? [] : ["Places in no region of their own"] });
+    // The region it lies in: drawn beside it, so a town hangs off its island.
+    if (r && r.parent && depth < 12) { n.up = region(r.parent, depth + 1); link(id, n.up); }
     return id;
   };
   const place = path => {
@@ -2045,7 +2046,7 @@ function ancestors(id) { const out = []; for (let up = mind.parentOf(id), depth 
 // Where she is opens at first (by place): her place and the groups above
 // it. By topic starts closed (her place would open every place).
 function openWhereSheIs(model) {
-  if (byTopic() || mind.openedAt || !model.here) return;
+  if (byTopic() || mind.openedAt === model.here || !model.here) return;
   mind.openedAt = model.here;
   for (const id of [model.here, ...ancestors(model.here)]) mind.open.add(id);
 }
@@ -2058,6 +2059,11 @@ function graphShown(model) {
   for (const v of things) for (const up of ancestors(v.id)) inside.set(up, (inside.get(up) || 0) + 1);
   const hereUp = new Set(model.here ? [model.here, ...ancestors(model.here)] : []);
   const groups = all.filter(v => isGroup(v) && (inside.has(v.id) || hereUp.has(v.id) || [...v.links].some(id => ids.has(id))));
+  // By place, the regions above a region shown (an island above its town).
+  if (!byTopic()) {
+    const kept = new Set(groups.map(v => v.id));
+    for (const v of [...groups]) for (let up = v.up, depth = 0; up && !kept.has(up) && depth < 12; up = (model.nodes.get(up) || {}).up, depth++) { kept.add(up); groups.push(model.nodes.get(up)); }
+  }
   return { things, groups, inside };
 }
 function renderGraphChips(model) {
@@ -2076,7 +2082,8 @@ function renderGraphChips(model) {
 // What the page left out: it asks for every row up to the server's bound.
 function renderGraphBound() {
   const k = mind.knowledge || {}, sum = o => Object.values(o || {}).reduce((a, b) => a + b, 0), out = [];
-  const texts = sum(k.world_counts), facts = sum(k.fact_counts), readings = sum(k.counts);
+  // The facts list holds the interpreter's hypotheses too.
+  const texts = sum(k.world_counts), facts = sum(k.fact_counts) + sum(k.hypothesis_counts), readings = sum(k.counts);
   if ((k.world || []).length < texts) out.push(`the newest ${(k.world || []).length} of ${texts.toLocaleString()} texts`);
   if ((k.leads || []).length >= LEAD_LIMIT) out.push(`the newest ${LEAD_LIMIT} leads`);
   if ((k.facts || []).length < facts) out.push(`the newest ${(k.facts || []).length} of ${facts.toLocaleString()} facts`);
@@ -2095,8 +2102,10 @@ function renderGraph() {
   const { things, groups, inside } = graphShown(model);
   const shownIds = new Set([...things, ...groups].map(v => v.id));
   let list = [...new Set([...shownIds].map(standIn))].map(id => model.nodes.get(id));
-  // The newest first when there are too many for a readable graph.
-  list.sort((a, b) => isGroup(b) - isGroup(a) || (b.at || 0) - (a.at || 0));
+  // The newest first when there are too many for a readable graph; what
+  // she is at and the choice always.
+  const keep = new Set([model.here, mind.selected].filter(id => id && shownIds.has(id)).map(standIn));
+  list.sort((a, b) => keep.has(b.id) - keep.has(a.id) || isGroup(b) - isGroup(a) || (b.at || 0) - (a.at || 0));
   const capped = list.length > GRAPH_CAP;
   list = list.slice(0, GRAPH_CAP);
   const drawn = new Set(list.map(v => v.id));
@@ -2143,9 +2152,11 @@ function drawGraph(model) {
     lines.append(svgNode("line", { x1: p.x.toFixed(1), y1: p.y.toFixed(1), x2: q.x.toFixed(1), y2: q.y.toFixed(1), class: `${type}${lit ? " on" : near ? " dim" : ""}` }));
   }
   const few = list.length <= 40;
+  // Where she is: her place, or the closed group that stands for it.
+  const hereAt = model.here && at.has(standIn(model.here)) ? standIn(model.here) : "";
   for (const v of list) {
     const p = at.get(v.id), group = isGroup(v), open = group && mind.open.has(v.id), count = inside.get(v.id) || 0;
-    const g = svgNode("g", { class: `gnode kind-${v.kind}${group ? " group" : ""}${open ? " open" : ""}${v.id === model.here ? " here" : ""}${near ? (near.has(v.id) ? (v.id === mind.selected ? " selected" : " near") : " dim") : ""}`, transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`, tabindex: v.id === stop ? "0" : "-1", role: "button" });
+    const g = svgNode("g", { class: `gnode kind-${v.kind}${group ? " group" : ""}${open ? " open" : ""}${v.id === hereAt ? " here" : ""}${near ? (near.has(v.id) ? (v.id === mind.selected ? " selected" : " near") : " dim") : ""}`, transform: `translate(${p.x.toFixed(1)},${p.y.toFixed(1)})`, tabindex: v.id === stop ? "0" : "-1", role: "button" });
     g.dataset.id = v.id;
     g.setAttribute("aria-label", group ? `${KNOW_KINDS[v.kind][0].replace(/s$/, "")}: ${v.label}, ${count} inside, ${open ? "open" : "closed"}` : `${KNOW_KINDS[v.kind][0]}: ${v.label}`);
     if (group) g.setAttribute("aria-expanded", String(open));
@@ -2153,7 +2164,7 @@ function drawGraph(model) {
     title.textContent = group ? `${v.label} (${count})` : v.label;
     // A closed group grows with what it holds; an open one is a small ring.
     const r = group ? (open ? 6 : 7 + Math.min(10, Math.sqrt(count) * 1.8)) : 4.5;
-    g.append(title, svgNode("circle", { r: (v.id === model.here ? r + 2 : r).toFixed(1) }));
+    g.append(title, svgNode("circle", { r: (v.id === hereAt ? r + 2 : r).toFixed(1) }));
     if (group && !open && count) {
       const n = svgNode("text", { class: "count", y: "3.5", "text-anchor": "middle" });
       n.textContent = String(count);
@@ -2161,7 +2172,7 @@ function drawGraph(model) {
     }
     // Labels: groups where there is room, where she is, and the choice and
     // what is beside it.
-    if ((group && (few || width >= 560 || !open)) || v.id === model.here || v.id === mind.selected || (near && near.size <= 15 && near.has(v.id))) {
+    if ((group && (few || width >= 560 || !open)) || v.id === hereAt || v.id === mind.selected || (near && near.size <= 15 && near.has(v.id))) {
       // Anchored inward near the sides, so no label runs off the graph.
       const anchor = p.x < 90 ? "start" : p.x > width - 90 ? "end" : "middle";
       const label = svgNode("text", { x: anchor === "start" ? -6 : anchor === "end" ? 6 : 0, y: -r - 4, "text-anchor": anchor });
@@ -2312,7 +2323,7 @@ async function pollMind(now = false) {
   mind.at = Date.now();
   try {
     const [k, f] = await Promise.all([
-      fetch("/api/knowledge?limit=100&fact_limit=200&world_limit=500&lead_limit=500", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
+      fetch("/api/knowledge?limit=100&fact_limit=200&world_limit=500&lead_limit=500&links=1", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
       fetch("/api/feedback?limit=30", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
     ]);
     if (k) mind.knowledge = k;

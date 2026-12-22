@@ -68,8 +68,10 @@ nodes stood alone. The owner chose:
 so a library's floors or a town's maps are one place. Its region is the
 nearest region of the game's `regions.reg` with a name of its own: an
 unnamed sub-region (a dungeon's lower levels) folds into the region above.
-Each region links to the region it lies in, so a town hangs off its
-island. Maps in no region go under "Elsewhere". The journal, quests,
+Each region links to the region it lies in, and the regions above a region
+shown are drawn too, so a town hangs off its island. Maps in no region go
+under "Elsewhere", each map a place of its own (a name ties nothing
+together there: the overworld's maps are all "World"). The journal, quests,
 combat lessons and leads without a place have their own groups.
 
 **About links** (`knowledge_links.py`). The server matches each text's
@@ -79,22 +81,30 @@ full content (not the 400-character excerpt the page gets) against:
 - the NPCs she spoke to (proper names only), her quests, the creatures of
   her combat lessons (plural allowed) and the items of her item leads.
 
-To keep false links rare: names match as whole words, and single words
-only as written (capitalised), of four letters or more and not a common
-word ("Tower", "Shop"). A place name used by more than three places names
-none of them. A region of the same name as a place wins. Attacks and
-spells ("fire", "magic bullet") are no creature, and coins are no item. A
-text gets no link to itself, to where it was read (its place and the
-regions above it), to its NPC's other rows, or to an item lead that came
-from it. Each text keeps at most eight about links.
+To keep false links rare: names match as whole words (across a line
+break), and single words only as written (capitalised), of four letters
+or more and not a common word ("Tower", "Shop") or a role ("Guard",
+"Shopkeeper"). A place name used by more than three places names none of
+them. A region of the same name as a place wins. An NPC is linked once, to
+their most recently seen row. A lesson whose kind ends in an attack or a
+spell ("rune of fire", "magic bullet") is no creature ("fire ant" is), and
+coins are no item. A text gets no link to itself, to where it was read
+(its place and the regions above it), to its NPC's other rows, or to an
+item lead that came from it. Each text keeps at most eight about links.
+
+The route works these out only when asked (`links=1`, which the Mind page
+sends; Sera's chat tool reads the same route without them). The answer is
+kept for the same rows, and a new one is worked out off the event loop.
 
 **Drawing.** A closed bubble shows how many things it holds and grows with
 them. A link between hidden things is drawn between the bubbles that
 stand for them, once. Solid lines are "read here" (or one inside the
 other); dashed lines are "about this". "By topic" groups the same nodes as
 people, places, items, creatures, quests and texts. "Expand all" opens
-every bubble; at most 180 nodes are drawn, the groups and the newest
-first, and the count above the graph says when some are not drawn.
+every bubble; at most 180 nodes are drawn (where she is and the chosen
+node always, then the groups and the newest), and the count above the
+graph says when some are not drawn. Her mark moves to the bubble that
+stands for her place, and her place's groups open again when she moves.
 
 **Bounds.** The page asks for up to 500 texts and 500 leads (the server's
 `WORLD_LIMIT`), 200 facts and 100 readings. When she has more, a line
@@ -111,8 +121,8 @@ page opens on 14 bubbles.
 ## Data and polling
 
 The page uses only the existing read-only endpoints. There is no new
-route; `/api/knowledge` also answers `places`, `regions` and `about` for
-the graph.
+route; `/api/knowledge?links=1` also answers `places`, `regions` and
+`about` for the graph.
 
 - The live slice (`/api/state?include=…`, once a second) and the pulse
   (`/api/live`, four times a second) feed **Now** and the map card.

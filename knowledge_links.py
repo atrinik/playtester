@@ -51,7 +51,13 @@ GENERIC = frozenset("""
     garden road path beach ocean sea lake river bridge arena smithy barracks
     ruins swamp desert mountain mountains hill hills valley plains woods
     forest wilderness underground north south east west entrance exit
-    unknown map storage apartment well pit portal gate stairs
+    unknown map storage apartment well pit portal gate stairs ship boat
+    shops stores inns taverns churches temples towers caverns dungeons
+    houses rooms halls tombs crypts ruin
+    guard guards shopkeeper merchant priest priestess smith blacksmith mayor
+    captain bartender innkeeper gatekeeper sentry soldier soldiers guide
+    sage teacher trainer banker king queen lord lady sir master mistress
+    wizard mage healer hermit farmer fisherman sailor knight
 """.split())
 # Lesson kinds that are an attack, a spell or a missile, not a creature.
 NOT_CREATURES = frozenset(c.ATTACK_NAMES) | frozenset(
@@ -171,6 +177,10 @@ class Atlas:
         name = str(getattr(node, "name", "") or "")
         if not _real_name(name):
             return path, _path_name(path), region
+        # In no region, a name ties nothing together (the overworld's maps
+        # are all "World"): each map is a place of its own.
+        if not region:
+            return path, name, region
         return f"{region}|{name}", name, region
 
     def place(self, path: str) -> tuple[str, str, str]:
@@ -277,7 +287,9 @@ class Matcher:
         if not table:
             return None
         plural = any(t.plural for terms in table.values() for t in terms)
-        words = "|".join(re.escape(text) for text in sorted(table, key=len, reverse=True))
+        # A name's words across any whitespace (a line break in a book).
+        words = "|".join(r"\s+".join(re.escape(w) for w in text.split())
+                         for text in sorted(table, key=len, reverse=True))
         suffix = "(?:e?s)?" if plural else ""
         return re.compile(rf"(?<![\w'])({words}){suffix}(?![\w])", flags)
 
@@ -288,7 +300,7 @@ class Matcher:
             if pattern is None:
                 continue
             for match in pattern.finditer(text):
-                word = match.group(1)
+                word = " ".join(match.group(1).split())
                 terms = table.get(word.casefold() if fold else word, ())
                 plural = match.end() != match.end(1)
                 for term in terms:
@@ -303,19 +315,28 @@ def her_terms(world: list[dict], leads: list[dict], quests: list[dict],
     (proper names only), her quests, the creatures of her combat lessons
     and the items of her item leads."""
     terms = []
+    # One link per NPC: to their most recently seen row (one per map she
+    # met them on).
+    newest: dict[str, dict] = {}
     for row in world:
         name = " ".join(str(row.get("name") or "").split())
         if row.get("kind") == "npc" and _proper(name):
-            terms.append(Term(name, "npc", f"world:{row['id']}"))
+            if name not in newest or (row.get("last_at") or 0) > (newest[name].get("last_at") or 0):
+                newest[name] = row
+    for name, row in newest.items():
+        terms.append(Term(name, "npc", f"world:{row['id']}"))
     for quest in quests:
-        name = " ".join(str(quest.get("name") or "").split())
+        raw = str(quest.get("name") or "")
+        name = " ".join(raw.split())
         if _proper(name):
-            terms.append(Term(name, "quest", f"quest:{name}"))
+            terms.append(Term(name, "quest", f"quest:{raw}"))
     for lesson in lessons:
         kind = " ".join(str(lesson.get("kind") or "").split())
         words = kind.lower().split()
+        # "rune of fire" is a spell, "fire ant" a creature: the last word
+        # names what it is.
         if (len(kind) >= MIN_WORD + 1 and kind.lower() not in GENERIC and
-                not any(word in NOT_CREATURES for word in words)):
+                kind.lower() not in NOT_CREATURES and words[-1] not in NOT_CREATURES):
             terms.append(Term(kind, "creature", f"lesson:{kind}", fold=True, plural=True))
     for lead in leads:
         if lead.get("kind") != "item":

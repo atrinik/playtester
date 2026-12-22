@@ -663,24 +663,38 @@ class DashboardState:
                              f"{latest.get('detail', '')}")})
         return alerts
 
-    def mind_links(self, world: list[dict[str, Any]], leads: list[dict[str, Any]],
-                    paths: list[Any]) -> dict[str, Any]:
+    async def mind_links(self, world: list[dict[str, Any]], leads: list[dict[str, Any]],
+                         paths: list[Any]) -> dict[str, Any]:
         """/api/knowledge's ``places``, ``regions`` and ``about``
         (knowledge_links.py): empty, never an error, when they cannot be
-        worked out (no graph yet)."""
+        worked out (no graph yet). The matching scans every text, so the
+        last answer is kept for the same rows, and a new one is worked out
+        off the event loop."""
+        empty = {"places": {}, "regions": {}, "about": []}
         graph = getattr(self, "graph", None)
         if graph is None:
-            return {"places": {}, "regions": {}, "about": []}
+            return empty
         try:
             game_map = getattr(getattr(self.client, "state", None), "map", None)
             lessons = internals._lessons(self.client).get("tactics") or []
-            return knowledge_links.mind_links(
-                graph, world, leads, self.quest_journal(), lessons,
-                here=str(getattr(game_map, "path", "") or ""),
-                paths=[p for p in paths if p])
+            quests = self.quest_journal()
+            here = str(getattr(game_map, "path", "") or "")
+            paths = sorted({str(p) for p in paths if p})
+            key = json.dumps([id(graph), len(getattr(graph, "nodes", ()) or ()), here, paths,
+                              [(r.get("id"), r.get("last_at"), r.get("map"), r.get("name")) for r in world],
+                              [(r.get("id"), r.get("updated_at"), r.get("subject")) for r in leads],
+                              quests, [t.get("kind") for t in lessons]], default=str)
+            cached = getattr(self, "_mind_links_cache", None)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            found = await asyncio.to_thread(
+                knowledge_links.mind_links, graph, world, leads, quests, lessons,
+                here=here, paths=paths)
+            self._mind_links_cache = (key, found)
+            return found
         except Exception:
             log.exception("knowledge links failed")
-            return {"places": {}, "regions": {}, "about": []}
+            return empty
 
     def quest_journal(self) -> list[dict[str, Any]]:
         """Return only the live entries supplied by the server's Q journal."""
@@ -1794,9 +1808,13 @@ class WebControlServer:
                     facts, fact_counts, hypothesis_counts = [], {}, {}
                     world, world_counts, leads = [], {}, []
             # Where each row sits and what each text is about, from the
-            # full texts (knowledge_links.py), for the Mind graph.
-            places = self.dashboard.mind_links(world, leads, [
-                *(row.get("map") for row in facts), *(row.get("map") for row in observations)])
+            # full texts (knowledge_links.py), for the Mind graph: only on
+            # ?links=1 (Sera's chat tool reads this route too, and its
+            # context is small).
+            places = {}
+            if (params.get("links") or [""])[0] == "1":
+                places = await self.dashboard.mind_links(world, leads, [
+                    *(row.get("map") for row in facts), *(row.get("map") for row in observations)])
             # A short excerpt each: the chat's context is small, and
             # search_knowledge finds the full text by meaning.
             world = [{**row, "text": str(row.get("text") or "")[:WORLD_EXCERPT]}
