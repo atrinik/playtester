@@ -671,8 +671,18 @@ def defended_walk(graph: WorldGraph, place: Place,
     return walk
 
 
+def trip_danger(record: dict) -> bool:
+    """Whether a decision record is a death or a recall out of danger: her
+    own, or the one that ends a lock trial (lock_trials.py), but not that
+    trial only readying its rod."""
+    action = record.get("action")
+    return (action in ("death", "emergency-recall") or
+            action == "lock-trial-recall" and
+            ": readied " not in str(record.get("detail", "")))
+
+
 def trip_failure(client: AtrinikClient, since: float) -> str:
-    """A death or emergency recall recorded since ``since`` (wall clock),
+    """A death or recall out of danger (trip_danger) recorded since ``since`` (wall clock),
     as the failure of an errand that left the farm circuit, whose death
     and recall handling never sees it; "" when none."""
     for record in reversed(getattr(client, "decision_history", ())):
@@ -680,7 +690,7 @@ def trip_failure(client: AtrinikClient, since: float) -> str:
             continue
         if float(record.get("time", 0.0) or 0.0) < since:
             break
-        if record.get("action") in ("death", "emergency-recall"):
+        if trip_danger(record):
             return f"{record['action']} during the trip"
     return ""
 

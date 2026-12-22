@@ -1952,7 +1952,11 @@ class FarmAnalyzer:
         return {key: {**fields, "analyzer_schema_version": version}
                 for key, fields in FarmAnalyzer._found(
                     styled, (*ENCOUNTER_FIELDS, "name", "xp_hour", "avg_kill_seconds",
-                             "avg_player_attacks_second")).items()
+                             "avg_player_attacks_second",
+                             # What a visit to a map no view ranks reads
+                             # (navigation.FarmCircuitTask._visit_rating).
+                             "map_paths", "monsters", "danger",
+                             "aggressive_spawns", "max_aggro_pack")).items()
                 if fields}
 
     def spot_ratings(self, spot: dict | None) -> dict[str, dict | None]:

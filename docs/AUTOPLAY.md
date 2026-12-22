@@ -114,7 +114,7 @@ replaces the mana-crystal timers and the flat seven-day block.
 
 | End | First wait | Then | At most |
 |---|---|---|---|
-| Death or emergency recall | 6 hours | doubles | 7 days |
+| Death or emergency recall, also a lock trial's | 6 hours | doubles | 7 days |
 | Any other failure | 1 hour | doubles | 1 day |
 
 - A wait ends early once her combat level has risen by `STRONGER_LEVELS` (2).
