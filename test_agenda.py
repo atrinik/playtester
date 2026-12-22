@@ -20,12 +20,14 @@ from . import (agenda, ailments, autoplay as autoplay_module, constants as c, lo
                navigation, planner, quest_keys, reading, requirements)
 from .autoplay import AutoplayTask
 from .catalog_quest_tasks import (NPC, POLICIES, RECOMMENDED_QUEST_ORDER,
-                                  SUGGESTED_LEVELS, CatalogQuestTask, QuestStepTask,
-                                  active_part, defended_walk, quest_level, trip_failure)
+                                   SUGGESTED_LEVELS, Action, CatalogQuestTask,
+                                   PartPolicy, Place, QuestPolicy, QuestStepTask,
+                                   active_part, defended_walk, quest_level,
+                                   trip_failure)
 from .client import AtrinikClient, ClientConfig
 from .quests import QuestObjective
 from .model import Item, QuestPartProgress, QuestProgress
-from .navigation import FarmCircuitTask, WorldGraph
+from .navigation import FarmCircuitTask, MapEdge, MapNode, WorldGraph
 from .tasks import BotTask, ManaCrystal, TaskStatus
 from .web_server import DashboardState
 
@@ -1089,6 +1091,95 @@ class QuestStepTests(AgendaFixture):
         self.begin(PORTAL, next(iter(POLICIES[PORTAL].parts)))
         asyncio.run(task.tick(self.client))
         self.assertEqual(task.status, TaskStatus.COMPLETE)
+
+    def two_rooms(self, *patrol, tunnel=True):
+        """A kill step on /mine, whose rooms (x 0-3 and x 5-8) are joined
+        only through /tunnel, for her at the ladder in the west room."""
+        graph = WorldGraph()
+        for path, wall in (("/mine", 4), ("/tunnel", None)):
+            graph.nodes[path] = MapNode(path, width=9, height=5, terrain={
+                (x, y): 1 for x in range(9) for y in range(5) if x != wall})
+        graph.nodes["/mine"].edges = [MapEdge("/mine", "/tunnel", 0, 0, 1, 1)]
+        if tunnel:
+            graph.nodes["/tunnel"].edges = [MapEdge("/tunnel", "/mine", 8, 4, 8, 4)]
+        self.client.state.map.path = "/mine"
+        self.client.state.map.world_x = self.client.state.map.world_y = 2
+        action = Action("kill", Place("/mine", *patrol[0]), target="mole king",
+                        patrol=patrol)
+        task = CatalogQuestTask(graph, QuestPolicy(
+            MUSHROOM, action, {"The King": PartPolicy(action)}))
+        task.status, task.child = TaskStatus.RUNNING, task._new_action_task(action, "The King")
+        self.begin(MUSHROOM, "The King")
+        return task
+
+    def walk(self, navigation):
+        """Start the walk and tick it until its route is planned."""
+        from .test_crossings import CrossingLoopTests
+
+        asyncio.run(navigation.start(self.client))
+        while navigation._planning:
+            CrossingLoopTests.planned(navigation)
+            asyncio.run(navigation.tick(self.client))
+
+    def test_the_walk_to_a_kill_goes_round_to_the_room_it_is_in(self):
+        navigation_task = self.two_rooms((7, 2)).child.navigation
+        self.walk(navigation_task)
+        self.assertEqual([edge.destination for edge in navigation_task.route],
+                         ["/tunnel", "/mine"])
+        self.assertEqual(navigation_task.status, TaskStatus.RUNNING)
+        # In the right room she has arrived, wherever she stands in it.
+        self.client.state.map.world_x = 6
+        navigation_task = self.two_rooms((7, 2)).child.navigation
+        self.client.state.map.world_x = 6
+        self.walk(navigation_task)
+        asyncio.run(navigation_task.tick(self.client))
+        self.assertEqual(navigation_task.status, TaskStatus.COMPLETE)
+
+    def test_a_kill_in_a_room_with_no_way_in_fails_the_walk(self):
+        navigation_task = self.two_rooms((7, 2), tunnel=False).child.navigation
+        try:
+            self.walk(navigation_task)
+        except ValueError as exc:
+            self.assertIn("no ", str(exc))
+        else:
+            self.assertEqual(navigation_task.status, TaskStatus.FAILED)
+            self.assertIn("no ", navigation_task.error)
+
+    def test_she_patrols_the_room_with_most_of_the_squares(self):
+        child = self.two_rooms((2, 1), (6, 1), (4, 2), (7, 3)).child
+        self.assertEqual(child.task.patrol, [(6, 1), (7, 3)])
+        self.assertEqual(child.navigation.room, ((6, 1), (7, 3)))
+
+    def test_every_farm_and_kill_step_walks_to_its_patrol(self):
+        steps = [(name, part) for name, policy in POLICIES.items()
+                 for part, row in policy.parts.items() if row.action.kind in ("farm", "kill")]
+        self.assertTrue(steps)
+        for name, part in steps:
+            with self.subTest(quest=name, part=part):
+                action = POLICIES[name].parts[part].action
+                graph = WorldGraph()
+                graph.nodes[action.place.map_path] = MapNode(
+                    action.place.map_path, width=25, height=25,
+                    terrain={(x, y): 1 for x in range(25) for y in range(25)})
+                walk = CatalogQuestTask(graph, POLICIES[name])._new_action_task(action, part)
+                self.assertTrue(walk.navigation.room)
+                self.assertEqual(list(walk.navigation.room), walk.task.patrol)
+
+    def test_a_stalled_patrol_ends_the_step(self):
+        task = self.two_rooms((7, 2))
+        task.child.tick = mock.AsyncMock()
+        farm = task.child.task
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        farm.patrol_stalled = True
+        # Never in the middle of a fight.
+        with mock.patch.object(FarmCircuitTask, "_busy_finishing_fight_or_loot",
+                               return_value=True):
+            asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.RUNNING)
+        asyncio.run(task.tick(self.client))
+        self.assertEqual(task.status, TaskStatus.FAILED)
+        self.assertIn("patrol stalled on /mine", task.error)
 
     def test_the_walk_to_shop_stock_ends_on_its_square(self):
         task = QuestStepTask(WorldGraph(), POLICIES[TELESCOPE])

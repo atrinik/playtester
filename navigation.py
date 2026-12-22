@@ -3621,6 +3621,10 @@ class NavigateTask(BotTask):
         self.graph = graph
         self.destination = destination
         self.destination_xy = destination_xy
+        # Without destination_xy: squares of the destination map in the one
+        # room the trip must end in (a map can hold rooms not joined inside
+        # it); it ends as she enters that room. Empty: any room.
+        self.room: tuple[tuple[int, int], ...] = ()
         self.tolerance = tolerance
         self._allow_locked_override = allow_locked
         self.route: list[MapEdge] = []
@@ -4016,7 +4020,7 @@ class NavigateTask(BotTask):
 
     def _goal_points(self) -> list[tuple[int, int]]:
         if self.destination_xy is None:
-            return []
+            return list(self.room)
         if self.tolerance and self._approach:
             return self._approach
         return [self.destination_xy]

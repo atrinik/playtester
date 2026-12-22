@@ -94,6 +94,13 @@ A trip ends when the quest journal changes, so the survival checks, the shops
 and the chooser get their turn between steps. The journal is the only progress
 kept, so a restart resumes where she was.
 
+A map can hold rooms that are not joined inside it. The walk to a quest's farm
+or kill step therefore ends in the room with most of the step's patrol
+squares, going round through other maps if it must, and she patrols that room
+only. With no way into it the step fails with that reason. So does a step
+whose patrol finds no way to any of its squares for `PATROL_STALL_SECONDS`
+(3 minutes), once no fight, loot or rest is under way.
+
 ## Keys for locked quest doors
 
 When a quest's place is out of reach, `quest_keys.next_key` looks for keys that
