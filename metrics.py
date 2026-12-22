@@ -331,7 +331,8 @@ class BotMetrics:
                                       "task", "status")
         self.state_seconds = counter(
             "state_seconds_total",
-            "Seconds spent fighting, resting, travelling, shopping, idle or disconnected.",
+            "Seconds spent fighting, resting, travelling, shopping, waiting for "
+            "respawns, idle or disconnected.",
             "state")
         # Her own readings (observations.py): kept, by source kind, and
         # refused by the ingestion filter, by reason. Both label sets are
@@ -435,6 +436,17 @@ class BotMetrics:
         self._state_since = now
         self.state_seconds.inc((*self.base(), self._state), elapsed)
         self._state = self._classify(action, detail)
+
+    @_never_raises
+    def waiting(self, waiting: bool) -> None:
+        """Whether she waits on a farm map with nothing up
+        (FarmCircuitTask._note_waiting). A rest there stays a rest."""
+        if waiting == (self._state == "waiting") or (
+                waiting and self._state == "resting"):
+            return
+        self._accrue()
+        if self._state != "disconnected":
+            self._state = "waiting" if waiting else "busy"
 
     # Observations.
 

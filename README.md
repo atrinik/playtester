@@ -263,8 +263,10 @@ Gauges, read from live state on each scrape:
 - `skill_level{skill}`, `skill_experience{skill}`;
 - `money_carried_copper`, `money_banked_copper` (only once a balance is
   known);
-- `farm_predicted_xp_per_hour{objective}`: the farming analyzer's estimate for
-  the spot autoplay farms (its usable pick, not always the first-ranked);
+- `farm_predicted_xp_per_hour{objective}`: the farming analyzer's estimate,
+  respawn time included, for the spot she farms (a running circuit's own, else
+  autoplay's usable pick, not always the first-ranked); absent on a circuit
+  of no analyzer spot;
 - `task_info{task}` and `phase_info{phase}`: 1 for the running top-level task
   type and autoplay phase;
 - `server_release_info{release}`: 1 for the live server's release, once her
@@ -306,7 +308,7 @@ Counters:
 | `connections_total`, `reconnects_total`, `disconnects_total` | | game server connections; a failed attempt also counts as a disconnect |
 | `tasks_started_total` | `task` | top-level tasks started |
 | `tasks_finished_total` | `task`, `status` | top-level tasks that completed, failed or were stopped from the dashboard (stopping counts as failed); a task replaced by another is not counted |
-| `state_seconds_total` | `state` | seconds `fighting`, `resting`, `travelling`, `shopping` (shops, temple, NPC dialogue), `busy`, `idle` or `disconnected` (not playing) |
+| `state_seconds_total` | `state` | seconds `fighting`, `resting`, `travelling`, `shopping` (shops, temple, NPC dialogue), `waiting` (on a farm map with nothing up), `busy`, `idle` or `disconnected` (not playing) |
 | `observations_total` | `source` | [observations](#observation-ledger) stored, by source kind; a repeat of a stored reading counts again |
 | `facts_total` | `kind`, `status` | [facts](#facts) first stored, by kind (`tile-property`, `key-name`, ...) and status (`candidate`, `confirmed`) |
 | `fight_positions_total` | `feature`, `outcome` | [fights recorded by terrain](#fights-by-terrain): `corridor`, `doorway`, `room`, `open` or `unknown`, and `won`, `retreated`, `recalled` or `died` |

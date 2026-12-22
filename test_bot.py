@@ -63352,16 +63352,20 @@ class StormPullPlannerTests(unittest.TestCase):
                                   ("fireflies", 24)})
 
         # Live she farmed one pudding for two hours: seven of the fifteen
-        # spawns (the orc and slime clusters) had no pull square.
+        # spawns (the orc and slime clusters) had no clear pull square. Five
+        # of them she now pulls in turn (test_farm_visits.RowInTurnTests).
         melee = farm("")
-        self.assertEqual(len(melee.pull_squares), 8)
+        self.assertEqual(len(melee.pull_squares), 13)
+        self.assertEqual(len(melee.turn_squares), 5)
         self.assertEqual(melee.storm_groups, {})
+        clear = {goal: square for goal, square in melee.pull_squares.items()
+                 if square not in melee.turn_squares}
         storm = farm("firestorm")
         self.assertEqual(set(storm.pull_squares),
                          {(spawn.x, spawn.y) for spawn in spawns})
         self.assertEqual(
             {goal: square for goal, square in storm.pull_squares.items()
-             if goal in melee.pull_squares}, melee.pull_squares)
+             if goal in clear}, clear)
         for goal, members in storm.storm_groups.items():
             self.assertIn(goal, storm.patrol)
             self.assertTrue(2 <= len(members) <= 3, members)
@@ -64869,6 +64873,12 @@ from .test_ailments import (AilmentCureTests, CapabilitySourceTests,  # noqa: E4
 from .test_reading import (BookcaseTests, LibraryIndexTests,  # noqa: E402,F401
                            ReadingStopEdgeTests, ReadingTripRecallTests, ReadingTripTests,
                            TripReturnTests)
+
+# A farm row pulled in turn, visits next door while a farm map respawns, and
+# the waiting state (test_farm_visits.py).
+from .test_farm_visits import (FarmedSpotTests, FarmVisitTests,  # noqa: E402,F401
+                               RespawnMathTests, RowInTurnTests,
+                               WaitingStateTests)
 
 
 if __name__ == "__main__":
