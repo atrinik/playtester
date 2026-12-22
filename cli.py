@@ -10,11 +10,12 @@ import os
 import sys
 import time
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 from . import hunger
 from .build_info import build_info
-from .planner import LoopWatchdog, freeze_startup_heap
+from .planner import LoopWatchdog, freeze_startup_heap, share_interpreter
 from .compatibility import (CompatibilityError, configure_cached_bundle,
                             default_cache_root, doctor, install_bundle,
                             load_lock, preflight_lock)
@@ -1011,6 +1012,29 @@ def build_chat(client: Any, graph: Any, args: argparse.Namespace) -> Any:
     return chat
 
 
+def authored_tables() -> tuple[Callable[[], Any], ...]:
+    """Every table read once from the content and kept: each one reads and
+    parses files, which on the event loop is a stall at its first use."""
+    from . import ailments, equipment, quests, tasks
+    return (
+        equipment.archetypes_by_face, equipment.archetype_values_by_face,
+        quests.quest_item_names, ailments.disease_costs,
+        tasks.equipment_face_catalog, tasks.authored_monster_speeds,
+        tasks.authored_cone_immunities, tasks.authored_cone_protections,
+        tasks.ordinary_provision_names, tasks.authored_plurals,
+        tasks.disease_names)
+
+
+def load_authored_tables() -> None:
+    """Read every authored table now, before play starts."""
+    for table in authored_tables():
+        try:
+            table()
+        except Exception as error:
+            logging.getLogger(__name__).warning(
+                "authored table %s unavailable: %s", table.__name__, error)
+
+
 async def main_async(args: argparse.Namespace) -> None:
     from .autoplay import AutoplayTask, IdleSurvival
     from .catalog_quest_tasks import (AllFormalQuestsTask, CatalogQuestTask,
@@ -1101,20 +1125,9 @@ async def main_async(args: argparse.Namespace) -> None:
         client.authored_content = load_authored_content()
         # The authored walkability her fight records read terrain from.
         client.world_graph = graph
-        # Index gear archetypes by face now, not on her first quiet tick.
-        from .equipment import archetypes_by_face
-        try:
-            archetypes_by_face()
-        except Exception as error:
-            logging.getLogger(__name__).warning(
-                "gear archetype index unavailable: %s", error)
-        # And the disease names her fight records ignore, now too (never raises).
-        from .tasks import authored_monster_speeds, disease_names
-        disease_names()
-        # What each disease costs her and how fast each monster is, likewise.
-        from .ailments import disease_costs
-        disease_costs()
-        authored_monster_speeds()
+        # Not on the first quiet tick that wants one.
+        load_authored_tables()
+        share_interpreter()
         # What startup built lives as long as she does: keep it out of the
         # garbage collector's full passes (planner.freeze_startup_heap).
         logging.getLogger(__name__).info(

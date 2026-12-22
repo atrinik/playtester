@@ -228,6 +228,42 @@ def _knowledge_rows(memory: BotMemory, character: str,
         memory.leads(character, limit=_limit(params, "lead_limit", 30), **wait))
 
 
+def _feedback_rows(memory: BotMemory, character: str, params: dict[str, list[str]],
+                   terms: list[str]) -> tuple[list[dict[str, Any]], dict, bool]:
+    """/api/feedback's items and counts, and whether her memory was busy.
+
+    Checked against the current private ``terms`` on every read: an item
+    naming one is withheld (blanked here, flagged in her memory) until a
+    clean render replaces it."""
+    wait = {"timeout": KNOWLEDGE_READ_TIMEOUT}
+    read_at = time.time()
+    try:
+        items = memory.feedback_items(
+            character, kind=(params.get("kind") or [""])[0],
+            repo=(params.get("repo") or [""])[0],
+            status=(params.get("status") or [""])[0],
+            limit=int((params.get("limit") or ["200"])[0]), **wait)
+        counts = memory.feedback_counts(character, **wait)
+    except sqlite3.OperationalError:
+        return [], {}, True
+    if not items:
+        return [], counts, False
+    try:
+        newly = screen_feedback(items, terms)
+        if newly:
+            memory.withhold_feedback(character, newly, **wait)
+        # Screened with her full terms: a reader without them (the CLI) may
+        # show these (feedback.readable).
+        memory.mark_feedback_screened(
+            character, [item["id"] for item in items if not item["withheld"]],
+            versions={item["id"]: item["updated_at"] for item in items},
+            at=read_at, **wait)
+    except Exception as error:
+        log.warning("feedback screening failed: %s", error)
+        return [], counts, True
+    return items, counts, False
+
+
 # Levels 0-30 of the classic server's new_levels table. Only used when the
 # bundled server source cannot be read; levels past it report unknown progress.
 FALLBACK_EXPERIENCE_THRESHOLDS = (
@@ -1909,9 +1945,11 @@ class WebControlServer:
                 except sqlite3.OperationalError:
                     busy = True
             # Where each row belongs, which is not always where she read it.
+            # Off the event loop too: the Mind page asks for every row.
             content = getattr(self.client, "authored_content", None)
-            world, leads, facts, observations = (
-                knowledge.placed(rows, content) for rows in (world, leads, facts, observations))
+            world, leads, facts, observations = await asyncio.to_thread(
+                lambda: [knowledge.placed(rows, content)
+                         for rows in (world, leads, facts, observations)])
             # Where each row sits and what each text is about, from the
             # full texts (knowledge_links.py), for the Mind graph: only on
             # ?links=1 (Sera's chat tool reads this route too, and its
@@ -1926,18 +1964,18 @@ class WebControlServer:
                      for row in observations if row.get("source_kind") in knowledge.EXAMINED])
             # A short excerpt each: the chat's context is small, and
             # search_knowledge finds the full text by meaning.
-            world = [_excerpt(row) for row in world]
-            await self._reply(writer, 200, _json_bytes({
+            answer = {
                 "observations": observations, "counts": counts, "busy": busy,
                 "facts": facts, "fact_counts": fact_counts,
-                "hypothesis_counts": hypothesis_counts,
-                "world": world, "world_counts": world_counts, "leads": leads,
+                "hypothesis_counts": hypothesis_counts, "world_counts": world_counts, "leads": leads,
                 **places,
                 "lead_reader": _lead_status(self.client),
                 "curiosity": _curiosity_status(self.client),
                 "persist_tile_facts": bool(getattr(
                     self.client.config, "persist_tile_facts", False)),
-                "authored_index": getattr(self.client, "authored_content", None) is not None}))
+                "authored_index": getattr(self.client, "authored_content", None) is not None}
+            await self._reply(writer, 200, await asyncio.to_thread(
+                lambda: _json_bytes({**answer, "world": [_excerpt(row) for row in world]})))
             return
         if method == "GET" and path == "/api/search":
             # Her embedding index (embeddings.py), read-only:
@@ -1970,41 +2008,20 @@ class WebControlServer:
             # 2026-12-11), and the owner rejects or edits with the CLI on
             # CT130 (owner decision, 2026-11-19). There is no feedback
             # write route.
-            params = parse_qs(query)
             character = getattr(self.client, "_memory_character", "")
             items, counts, busy = [], {}, False
-            read_at = time.time()
             if character:
-                memory = self.client._memory_store()
+                # The names come from her live state, so they are read here;
+                # her memory is read and marked off the event loop.
                 try:
-                    items = memory.feedback_items(
-                        character, kind=(params.get("kind") or [""])[0],
-                        repo=(params.get("repo") or [""])[0],
-                        status=(params.get("status") or [""])[0],
-                        limit=int((params.get("limit") or ["200"])[0]),
-                        timeout=KNOWLEDGE_READ_TIMEOUT)
-                    counts = memory.feedback_counts(character, timeout=KNOWLEDGE_READ_TIMEOUT)
-                except sqlite3.OperationalError:
-                    items, counts, busy = [], {}, True
-            if items:
-                # Checked against the current private terms on every read:
-                # an item naming one is withheld (blanked here, flagged in
-                # her memory) until a clean render replaces it.
-                try:
-                    newly = screen_feedback(items, self.client.feedback_private_terms())
-                    memory = self.client._memory_store()
-                    if newly:
-                        memory.withhold_feedback(
-                            character, newly, timeout=KNOWLEDGE_READ_TIMEOUT)
-                    # Screened with her full terms: a reader without them
-                    # (the CLI) may show these (feedback.readable).
-                    memory.mark_feedback_screened(
-                        character, [item["id"] for item in items if not item["withheld"]],
-                        versions={item["id"]: item["updated_at"] for item in items},
-                        at=read_at, timeout=KNOWLEDGE_READ_TIMEOUT)
+                    terms = self.client.feedback_private_terms()
                 except Exception as error:
                     log.warning("feedback screening failed: %s", error)
-                    items, busy = [], True
+                    busy = True
+                else:
+                    items, counts, busy = await asyncio.to_thread(
+                        _feedback_rows, self.client._memory_store(), character,
+                        parse_qs(query), terms)
             for item in items:
                 item["short_fingerprint"] = short_fingerprint(item["fingerprint"])
                 try:
@@ -2107,8 +2124,17 @@ class WebControlServer:
             return
         if method == "POST" and path in ("/api/task", "/api/action"):
             data = json.loads(body or b"{}")
-            result = (await self._set_task(data) if path == "/api/task"
-                      else await self._action(data))
+            if path == "/api/task":
+                result = await self._set_task(data)
+            else:
+                try:
+                    result = await self._action(data)
+                except ConnectionError:
+                    # Every few minutes she reconnects; no fault of ours.
+                    await self._reply(writer, 503, _json_bytes(
+                        {"error": "she is not connected to the game right now; "
+                                  "try again in a moment"}))
+                    return
             await self._reply(writer, 200, _json_bytes(result))
             return
         if method == "GET" and path == GRAPH_LIBRARY:

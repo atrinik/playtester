@@ -47492,6 +47492,45 @@ class FeedbackRouteTests(unittest.IsolatedAsyncioTestCase):
                 status, payload = await self.request("GET", "/api/feedback")
             self.assertEqual((status, json.loads(payload)["busy"]), (200, True))
 
+    async def test_her_memory_is_read_off_the_event_loop(self):
+        """Issue 220: the feedback and knowledge routes read, marked and
+        encoded every row on the loop her connection runs on."""
+        from . import web_server
+        from .memory import BotMemory
+        loop, threads = threading.get_ident(), {}
+
+        def note(name, answer):
+            def call(*args, **kwargs):
+                threads.setdefault(name, set()).add(threading.get_ident())
+                return answer(*args, **kwargs)
+            return call
+
+        with tempfile.TemporaryDirectory() as directory:
+            self.client.config.character = self.client.state.player_name = "Sera"
+            self.client._memory_path = Path(directory) / "memory.sqlite3"
+            self.client.memory = None
+            self.client.load_character_memory("Sera")
+            with patch.object(BotMemory, "feedback_items",
+                              note("feedback", lambda *args, **kwargs: [])), \
+                    patch.object(web_server.knowledge, "placed",
+                                 note("placed", lambda rows, content: rows)):
+                for path in ("/api/feedback", "/api/knowledge"):
+                    status, _ = await self.request("GET", path)
+                    self.assertEqual(status, 200)
+        self.assertEqual(set(threads), {"feedback", "placed"})
+        self.assertNotIn(loop, set().union(*threads.values()))
+
+    async def test_an_action_while_she_is_disconnected_is_refused_plainly(self):
+        async def gone(*args, **kwargs):
+            raise ConnectionError("not connected")
+
+        with patch.object(self.client, "send", gone), \
+                self.assertNoLogs("atrinik_bot.web_server", "ERROR"):
+            status, payload = await self.request(
+                "POST", "/api/action", {"type": "refresh_quests"})
+        self.assertEqual(status, 503)
+        self.assertIn("not connected to the game", json.loads(payload)["error"])
+
     def test_the_tab_builds_drafts_from_text_nodes(self):
         from .web_server import STATIC
         html = (STATIC / "index.html").read_text()
@@ -54231,6 +54270,27 @@ class PlanningOffLoopTests(unittest.TestCase):
             sampler.stop()
             sampler._thread.join(2)
         self.assertFalse(sampler._thread.is_alive())
+
+    def test_every_authored_table_is_read_at_startup(self):
+        """Issue 220: a table first wanted while she played was read and
+        parsed on the event loop. Every one kept for good is listed."""
+        from . import ailments, equipment, quests, tasks
+        from .cli import authored_tables
+        kept = {value for module in (ailments, equipment, quests, tasks)
+                for value in vars(module).values()
+                if callable(getattr(value, "cache_parameters", None)) and
+                value.cache_parameters()["maxsize"] == 1}
+        self.assertEqual({table.__name__ for table in authored_tables()},
+                         {table.__name__ for table in kept})
+
+    def test_the_worker_hands_the_interpreter_back_quickly(self):
+        """Issue 220: at Python's default each file or database call on the
+        loop waited 5 ms beside a computing worker."""
+        from .planner import share_interpreter
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
+        sys.setswitchinterval(0.005)
+        share_interpreter()
+        self.assertLessEqual(sys.getswitchinterval(), 0.001)
 
     def test_startup_objects_are_frozen_out_of_garbage_collection(self):
         from .planner import freeze_startup_heap

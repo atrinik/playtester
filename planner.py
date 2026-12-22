@@ -32,6 +32,8 @@ on the loop shows up on the dashboard. Each record says where the loop was
 held (``StallSampler``: the loop thread's sampled Python stack) and how
 long garbage collection ran in it, so a stall names its code.
 
+``share_interpreter`` keeps the loop's waits for a computing worker short.
+
 ``freeze_startup_heap`` takes the world data built at startup out of the
 garbage collector's full passes (gc.freeze), which otherwise walk every
 one of its objects each time.
@@ -563,6 +565,22 @@ class StallSampler:
 def thread_names() -> dict[int, str]:
     return {thread.ident: thread.name for thread in threading.enumerate()
             if thread.ident is not None}
+
+
+# How long a thread that wants the interpreter waits before the running one
+# must hand it over, in seconds (Python's own default is 0.005).
+SWITCH_INTERVAL = 0.0005
+
+
+def share_interpreter() -> None:
+    """Let the event loop take the interpreter back quickly while the worker
+    computes. Every file, socket or SQLite call on the loop lets go of it,
+    and then waits a whole switch interval for the worker to return it: at
+    the default 5 ms, reading 400 rows took 285 ms beside a busy worker
+    against 0.1 ms alone. Live (atrinik/playtester issue 220) most stalls
+    were such waits, whatever code the loop happened to be in. At this
+    value the same read takes 23 ms and the worker is no slower."""
+    sys.setswitchinterval(SWITCH_INTERVAL)
 
 
 def freeze_startup_heap() -> int:

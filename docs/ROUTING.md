@@ -669,7 +669,10 @@ starvations.
   view (the current one and its predecessor's are kept) and only that
   worker thread plans on it, so no lock is held while
   planning and the loop never waits for the worker. The native searches release the GIL;
-  the Python parts share it at the interpreter's switch interval, so the
+  the Python parts share it at the interpreter's switch interval
+  (`planner.SWITCH_INTERVAL`, 0.5 ms: each file, socket or SQLite call on the
+  loop waits about that long for it, and at Python's 5 ms a few hundred of
+  them were a stall, issue 220), so the
   loop is slowed, never held (a replay of the incident's ranking: worst
   loop lag 12 ms, against 15 s on the loop before).
 - **One component refresh per ranking.** A failed plan is retried once
