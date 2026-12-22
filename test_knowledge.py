@@ -432,6 +432,21 @@ class LeadReaderTests(unittest.TestCase):
             self.kept('<t t="The Moon Pearl">\nA pearl that\nglows in the dark. More.',
                       "Moon Pearl"),
             {"Moon Pearl": "The Moon Pearl. A pearl that glows in the dark."})
+        # Punctuation around a name is no sentence, nor is an abbreviation.
+        self.assertEqual(list(self.kept(
+            "They say the cave of St. Moss is hidden under the hill.", "cave of St. Moss.")),
+            ["cave of St. Moss"])
+        # Whole words, and the first sentence that says something.
+        self.assertEqual(self.kept(
+            "She wore a cloak. Welcome to Fernhollow, friend. The mines of Fernhollow "
+            "hold silver ore. An oak guards the door there.", "Fernhollow", "oak"),
+            {"Fernhollow": "The mines of Fernhollow hold silver ore.",
+             "oak": "An oak guards the door there."})
+        # A verse is one long sentence: the part that names the subject.
+        (detail,) = self.kept("la la moss and fern " * 40 + "in the hidden grotto it sleeps "
+                              + "la la moss and fern " * 40, "hidden grotto").values()
+        self.assertIn("hidden grotto", detail)
+        self.assertLessEqual(len(detail), 300)
         # In the source's name only: the text says nothing of it.
         self.assertEqual(self.kept("Ships leave at dawn for the far isles.", "Fernhollow",
                                    name="To Fernhollow"), {})
@@ -446,12 +461,19 @@ class LeadReaderTests(unittest.TestCase):
                  "Pleasure doing business with you!", "scrolls of moss"),
                 ("Splendid choice!\nscroll of moss for sale\n"
                  "How many do you want to purchase?", "scroll of moss"),
-                ("Welcome, dear customer!\nI can offer you the following.", "dear customer")):
+                ("Welcome, dear customer!\nI can offer you the following.", "dear customer"),
+                ("Are you here to buy one of my moss charms? I can offer you the "
+                 "following spells.", "moss charms"),
+                ("Lift Moss will cost you 30 silver coins. Is that okay?", "Lift Moss"),
+                ("I would be interested in the following items.\nmoss cap, fern belt and "
+                 "old boots", "moss cap")):
             with self.subTest(text=text[:20]):
                 self.assertEqual(self.kept(text, subject), {})
         # An NPC who only mentions a list, or paying, is no shop.
-        self.assertEqual(list(self.kept("If you pay the ferryman, he shows you the moss cave.",
-                                        "moss cave", kind="place")), ["moss cave"])
+        for text in ("If you pay the ferryman, he shows you the moss cave.",
+                     "You pay the ferryman, and he shows you the moss cave.",
+                     "The ferryman will cost you dearly, but he knows the moss cave."):
+            self.assertEqual(list(self.kept(text, "moss cave", kind="place")), ["moss cave"])
 
     def test_an_artifact_lead_is_what_wearing_it_raises(self):
         text = ("Magical Cap\nHerein are detailed some artifacts...\n"
@@ -461,6 +483,19 @@ class LeadReaderTests(unittest.TestCase):
                 "Properties of this artifact include: \n(Int-1) (Pow-1) (item power+1)")
         self.assertEqual(self.kept(text, "moss cap of wit", "moss cap of gloom", "Magical Cap"),
                          {"moss cap of wit": "(Int+1) (item power+1)"})
+        # The server puts the material first; a good flag counts, hunger
+        # and delay do not.
+        for properties, worth in (
+                ("(lifesaving) (item power+3)", True), ("(Attuned: Moss) (item power+1)", True),
+                ("(hunger+2) (Int-1)", False), ("(delay+2.0s) (wc-3)", False),
+                ("", False)):
+            text = ("Herein is detailed an artifact...\nsilver ring of Moss\nIt is a rare "
+                    "item with a value of 2 silver coins.\n" + (
+                        "Properties of this artifact include:\n" + properties
+                        if properties else ""))
+            with self.subTest(properties=properties):
+                self.assertEqual(self.kept(text, "the ring of Moss"),
+                                 {"the ring of Moss": properties} if worth else {})
 
     def test_reading_again_replaces_the_older_prompts_leads(self):
         memory = self.client.memory

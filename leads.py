@@ -137,15 +137,20 @@ DIGEST_PROMPT = (
 _SPACE = re.compile(r"\s+")
 # Texts that never hold a lead, by the words the server itself writes: a
 # book's list of creatures or of a path's spells (classic readable.c), and
-# a shop's or a paid service's lines. They still get a summary.
+# a shop's or a paid service's lines (content maps/python). They still get
+# a summary.
 NO_LEADS = re.compile(
     r"^herein (?:is|are) detailed (?:creatures|the names of incantations)\b"
-    r"|^you pay\b.*\bcoins?\b|^how many do you want to purchase"
-    r"|^i can offer you the following", re.IGNORECASE | re.MULTILINE)
+    r"|^you pay\b.*\bcoins?\b|\bwill cost you\b.*\bcoins?\b"
+    r"|\bhow many do you want to (?:purchase|sell)\b"
+    r"|\bi can offer you the following\b"
+    r"|\bi would be interested in the following items\b", re.IGNORECASE | re.MULTILINE)
 # Money is what a thing costs, never the thing.
 _MONEY = re.compile(r"\bcoins?\b", re.IGNORECASE)
-_SENTENCE = re.compile(r"[.!?;:](?:\s|$)")
-_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+# A sentence's end inside a subject; "St. Moss" is a name.
+_SENTENCE = re.compile(r"[!?;:](?:\s|$)|\w{4,}\.\s")
+_EDGES = " \t\"'.,;:"
+_SENTENCE_END = re.compile(r"(?<=[.!?])(?<!\b(?:St|Mr|Dr)\.)\s+|(?<=[.!?][\"')])\s+")
 _TITLE = re.compile(r"<t t=\"([^\"]*)\">")
 # A book of artifacts (classic readable.c): each one's name, its rarity and
 # value, then its properties on one line.
@@ -153,9 +158,13 @@ _ARTIFACT_BOOK = re.compile(r"^herein (?:is|are) detailed (?:an artifact|some ar
                             re.IGNORECASE | re.MULTILINE)
 _ARTIFACT = re.compile(r"^(.+)\nIt is an? .+\nProperties of this artifact include:\s*\n(.+)$",
                        re.MULTILINE)
-# What makes an artifact worth having: a property raised, its item power
-# (what wearing it costs) aside.
-_RAISED = re.compile(r"\((?!item power)[^()]*\+\d", re.IGNORECASE)
+# What makes an artifact worth having (classic item.c,
+# object_get_description): a property raised or a good flag. Its item power
+# (what wearing it costs), hunger and a weapon's delay are no gain.
+_RAISED = re.compile(
+    r"\((?:(?!item power|hunger|delay)[^()]*\+\d"
+    r"|(?:lifesaving|reflect (?:spells|missiles)|see invisible|infravision"
+    r"|xray-vision|stealth|flying)\b|attuned:|slay\b)", re.IGNORECASE)
 # Subjects that point at something without naming it.
 _ARTICLE = re.compile(r"^(?:an?|the|this|that|some|my|your|his|her|their|our)\s+", re.IGNORECASE)
 _NAMELESS = frozenset("""
@@ -181,29 +190,53 @@ def _names_something(subject: str) -> bool:
 
 def _adds(detail: str, subject: str) -> bool:
     """The detail says something its subject does not."""
-    return len(_fold(detail).replace(_fold(subject), " ").split()) >= DETAIL_WORDS
+    return len(re.findall(r"\w+", _fold(detail).replace(_fold(subject), " "))) >= DETAIL_WORDS
+
+
+def _mention(text: str, subject: str) -> re.Match | None:
+    """Where a text names a subject, as whole words."""
+    words = r"\s+".join(re.escape(word) for word in subject.split())
+    return re.search(rf"(?<!\w){words}(?!\w)", text, re.IGNORECASE) if words else None
 
 
 def passage(text: str, subject: str) -> str:
     """What the text itself says about a subject: the properties a book of
-    artifacts lists for it, else the first sentence naming it (and the next
-    one, after a bare title). Never the model's words, so a lead cannot
-    promise what the text does not."""
-    folded = _fold(subject)
+    artifacts lists for it, else the first sentence that names it and says
+    more (a bare title borrows the next sentence). Never the model's words,
+    so a lead cannot promise what the text does not."""
     artifact = _ARTIFACT_BOOK.search(text)
     if artifact:
-        for name, properties in _ARTIFACT.findall(text, artifact.end()):
-            if _fold(name) == folded:
-                return _SPACE.sub(" ", properties).strip()[:DETAIL_CHARACTERS]
-        return ""
+        # The server puts the material first ("silver ring of Moss"): the
+        # end of one listed name is enough.
+        bare = _ARTICLE.sub("", _fold(subject))
+        listed = [(_fold(name), properties)
+                  for name, properties in _ARTIFACT.findall(text, artifact.end())]
+        found = ([properties for name, properties in listed if name == bare]
+                 or [properties for name, properties in listed if name.endswith(" " + bare)])
+        return (_SPACE.sub(" ", found[0]).strip()[:DETAIL_CHARACTERS]
+                if len(found) == 1 else "")
     plain = _SPACE.sub(" ", _TITLE.sub(r"\1. ", text)).strip()
     sentences = _SENTENCE_END.split(plain)
-    for index, sentence in enumerate(sentences):
-        if folded in _fold(sentence):
-            if not _adds(sentence, subject):
-                sentence = " ".join(sentences[index:index + 2])
-            return sentence.strip()[:DETAIL_CHARACTERS]
-    return ""
+    named = [index for index, sentence in enumerate(sentences) if _mention(sentence, subject)]
+    if not named:
+        return ""
+    for index in named:
+        if _adds(sentences[index], subject):
+            return _around(sentences[index], subject)
+    return _around(" ".join(sentences[named[0]:named[0] + 2]), subject)
+
+
+def _around(sentence: str, subject: str) -> str:
+    """At most DETAIL_CHARACTERS of a sentence, its subject among them: a
+    verse or a list is one long sentence."""
+    sentence = sentence.strip()
+    match = _mention(sentence, subject)
+    if match is None or match.end() <= DETAIL_CHARACTERS:
+        return sentence[:DETAIL_CHARACTERS]
+    start = max(0, min(match.start() - DETAIL_CHARACTERS // 2,
+                       len(sentence) - DETAIL_CHARACTERS))
+    start = sentence.rfind(" ", 0, start + 1) + 1
+    return sentence[start:start + DETAIL_CHARACTERS].strip()
 
 
 def build_request(model: str, row: dict[str, Any]) -> dict[str, Any]:
@@ -253,7 +286,7 @@ def validate(answer: str, row: dict[str, Any]) -> tuple[str, list[dict[str, str]
             discarded += 1
             continue
         kind = str(item.get("kind") or "")
-        subject = _SPACE.sub(" ", str(item.get("subject") or "")).strip()
+        subject = _SPACE.sub(" ", str(item.get("subject") or "")).strip(_EDGES)
         detail = passage(text, subject) if _names_something(subject) else ""
         useful = (_RAISED.search(detail) if _ARTIFACT_BOOK.search(text)
                   else _adds(detail, subject))

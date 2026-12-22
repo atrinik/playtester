@@ -2018,8 +2018,9 @@ not say. Dropped are subjects that are not in the text, whole sentences,
 prices, pronouns and "this place", a subject the text says nothing more
 about, and artifacts that raise nothing. Lists of creatures or spells, and
 the lines of shops and paid services, get a summary and no lead. A new
-prompt version reads every text again, and that text's older leads go,
-except those she already took up. (Until prompt `l1`, 2026-12-22, there was
+prompt version reads every text again, and a usable answer replaces that
+text's older leads, except those she already took up; leads of a text no
+longer stored stay. (Until prompt `l1`, 2026-12-22, there was
 also an "NPC's need" kind: live, nearly every one was a shop's payment line
 or a greeting.) The request carries a strict JSON schema
 and no thinking field (the gateway's rule), at most 6,000 input
@@ -2062,7 +2063,7 @@ An outing gives up after 90 seconds and never retries a target in the
 same process. `/api/knowledge` `curiosity` counts how often she looked,
 found nothing new near, went, finished and failed (with the reasons).
 
-**Errands.** A lead of kind place, quest or NPC need whose subject names
+**Errands.** A lead of kind place or quest (or an older NPC need) whose subject names
 exactly one map of her world graph, or one NPC with an interface, may
 become one walk there, at most one an hour, under the owner hints' trip
 rules and only to a map whose difficulty is at most her level. Each lead
