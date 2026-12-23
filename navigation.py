@@ -9378,7 +9378,9 @@ class NavigateThenTask(BotTask):
                     self._defending = True
                     self._last_defense_action = time.monotonic()
                     return True
+        # Its clear would drop a heal just sent, so not in that tick.
         if (overwhelmed and pack_offensive is None and not weapon_pack and
+                not safety_action_issued and
                 await self._bypass_pack_blocked_exit(client)):
             return False
         if not safe and safety_action_issued:

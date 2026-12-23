@@ -2262,9 +2262,10 @@ Now (`SafetyPolicy.enforce`, `_heal`):
 - **No clear after a heal.** The server drops all her queued commands on a
   clear, so a tick that sent a heal sends no clear after it. On 2026-12-23
   the walk's step away from a dangerous creature (`DANGEROUS_LEVEL_GAP`
-  levels above her) still did: beside one, nearly every scroll and cast was
-  dropped for 100 seconds, until she died. She now steps away on the next
-  tick, as the walk's other retreats do.
+  levels above her) still did: with one within two tiles, nearly every
+  scroll and cast was dropped for 100 seconds, until she died. She now steps
+  away on the next tick, as the walk's other retreats do. The way round a
+  pack at an exit waits for the next tick too.
 - **Casts wait for the timer.** A healing spell, rod or wand (all sent as
   FIRE) first turns combat off, repeated on each tick of the wait since a
   hit turns it back on server side. Her engine ticks every 0.25 s, two

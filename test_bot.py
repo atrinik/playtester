@@ -14744,6 +14744,19 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
                 self.assertEqual(order[2], "clear")
                 self.assertEqual(order[-1], "move")
+                # Nor does the way round a pack at an exit clear a heal.
+                order.clear()
+                graph.monster_level = lambda *args, **kwargs: 1
+                client.state.map.tile(7, 8).objects[3] = MapObject(
+                    3, 2, 0, 0, name="hill giant", target_id=701, target_hp=100)
+                task = NavigateThenTask(
+                    graph, "/farm", BuyGroundItemsTask(r"^staple food$", 5),
+                    combat_approach=True)
+                task._bypass_pack_blocked_exit = record("bypass")
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertEqual(order, ["clear", sent])
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertIn("bypass", order)
 
     def test_unseen_attacker_retreat_never_masks_a_close_visible_creature(self):
         client = self._combat_client()
