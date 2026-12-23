@@ -9,6 +9,7 @@ test_bot) runs them too.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
@@ -806,6 +807,14 @@ class _Graph:
         self.dialogue_npcs = npcs
         self.nodes = nodes or {}
 
+    def nearest_map(self, source, destinations, *, access=None):
+        return min(destinations)
+
+
+def _place(name, *ways, difficulty=1):
+    edges = [type("Edge", (), {"destination": path})() for path in ways]
+    return type("Node", (), {"name": name, "difficulty": difficulty, "edges": edges})()
+
 
 class CuriosityTests(unittest.TestCase):
     """Short outings to learn the world, within limits (curiosity.py)."""
@@ -1352,6 +1361,139 @@ class CuriosityTests(unittest.TestCase):
         self.graph.nodes["/elsewhere"] = mill
         lead, path, xy = curiosity.next_errand(self.client, self.graph, lambda path: True)
         self.assertEqual((path, xy), ("/elsewhere", (4, 5)))
+
+    def test_a_place_is_the_maps_that_share_its_name_and_hang_together(self):
+        from . import curiosity
+        places = curiosity.Places(_Graph("", [], {
+            "/t1": _place("Mistvale", "/t2"), "/t2": _place("Mistvale"),
+            # One way only, from the third to the first.
+            "/t3": _place("Mistvale", "/t1"),
+            "/c1": _place("Caverns", "/t1"), "/c2": _place("Caverns", "/t1"),
+            "/g1": _place("The City of Fernhold", "/g2"), "/g2": _place("The City of Fernhold"),
+            "/v": _place("The Village of Ashby"),
+            "/s1": _place("Sewers", "/s2"), "/s2": _place("Sewers"),
+            "/a": _place("The Lost Mine"), "/b": _place("Lost Mine"),
+            "/x1": _place("The Gulch"), "/x2": _place("City of Gulch"),
+            "/none": _place("")}))
+        for subject, maps in (
+                ("Mistvale", ("/t1", "/t2", "/t3")),
+                ("Caverns", ()),                        # two places apart
+                ("Fernhold", ("/g1", "/g2")), ("the City of Fernhold", ("/g1", "/g2")),
+                ("Ashby", ("/v",)), ("The Sewers", ("/s1", "/s2")),
+                ("sewers", ()), ("ashby", ()),          # no proper name
+                ("the lost mine", ("/a",)), ("Lost Mine", ("/b",)),   # one exact map
+                ("Gulch", ()),                          # two names it could mean
+                ("Nowhere", ()), ("", ())):
+            self.assertEqual(places.maps(subject), maps, subject)
+
+    def test_a_town_lead_walks_to_the_map_she_enters_it_by(self):
+        from . import curiosity
+        self.graph.nodes = {"/t1": _place("Mistvale", "/t2", difficulty=90),
+                            "/t2": _place("Mistvale", "/t3"), "/t3": _place("Mistvale")}
+        self.client.state.stats["level"] = 20
+        asked, enters = [], ["/t3"]
+
+        def nearest(source, destinations, *, access=None):
+            asked.append((source, tuple(destinations)))
+            return enters[0]
+
+        def look():
+            self.client.curiosity = curiosity.Curiosity(clock=lambda: self.now[0])
+            return curiosity.next_errand(self.client, self.graph, lambda path: True)
+
+        self.graph.nearest_map = nearest
+        memory = self.client.memory
+        memory.record_lead("Sera", {"kind": "place", "subject": "Mistvale"}, cap=10)
+        _, path, xy = look()
+        self.assertEqual((path, xy), ("/t3", None))
+        self.assertEqual(asked, [(self.client.state.map.path, ("/t1", "/t2", "/t3"))])
+        # Entered by a map above her level, or no way there: the lead waits.
+        for enters[0] in ("/t1", None):
+            self.assertIsNone(look())
+            self.assertEqual(memory.leads("Sera")[0]["status"], "open")
+        # Every map above her level: no search.
+        asked.clear()
+        self.client.state.stats["level"] = 0
+        for node in self.graph.nodes.values():
+            node.difficulty = 90
+        self.assertIsNone(look())
+        self.assertEqual(asked, [])
+        # Anywhere in the town is a visit.
+        self.client.state.map.path = "/t1"
+        self.assertIsNone(look())
+        self.assertEqual(memory.leads("Sera")[0]["status"], "visited")
+
+    def test_arriving_settles_every_lead_that_names_the_place(self):
+        from . import curiosity
+        self.graph.nodes = {"/g": _place("The City of Fernhold", "/g2"),
+                            "/g2": _place("The City of Fernhold"), "/v": _place("Ashby")}
+        self.client.state.stats["level"] = 20
+        memory = self.client.memory
+        for kind, subject in (("place", "Fernhold"), ("place", "City of Fernhold"),
+                              ("quest", "Fernhold"), ("item", "Fernhold"), ("place", "Ashby")):
+            memory.record_lead("Sera", {"kind": kind, "subject": subject}, cap=10)
+
+        def look(refused="/v"):
+            return curiosity.next_errand(self.client, self.graph,
+                                         lambda path: path != refused)
+
+        def left():
+            return {(row["kind"], row["subject"]) for row in memory.leads("Sera", status="open")}
+
+        lead, path, _ = look()
+        curiosity.errand_started(self.client, lead, path)
+        self.client.curiosity.last_outing = self.now[0]
+        curiosity.errand_ended(self.client, False, "gave up")
+        self.assertTrue(self.client.curiosity.due())   # she looks around where she is
+        self.assertEqual(len(left()), 4)            # a failure settles only its own
+        self.now[0] += curiosity.ERRAND_SECONDS
+        lead, path, _ = look()
+        curiosity.errand_started(self.client, lead, path)
+        self.client.state.map.path = path
+        curiosity.errand_ended(self.client, True, "arrived")
+        self.assertEqual(left(), {("item", "Fernhold"), ("place", "Ashby")})
+
+    def test_a_review_whose_write_failed_is_done_again(self):
+        from . import curiosity
+        self.graph.nodes = {"/v": _place("Ashby")}
+        memory = self.client.memory
+        memory.record_lead("Sera", {"kind": "place", "subject": "Ashby"}, cap=10)
+        memory.set_lead_status("Sera", memory.leads("Sera")[0]["id"], "unresolved")
+        real = memory.set_leads_status
+
+        def locked(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        memory.set_leads_status = locked
+        curiosity.next_errand(self.client, self.graph, lambda path: False)
+        memory.set_leads_status = real
+        self.now[0] += curiosity.ERRAND_LOOK_SECONDS
+        curiosity.next_errand(self.client, self.graph, lambda path: False)
+        self.assertEqual(memory.leads("Sera")[0]["status"], "open")
+
+    def test_unresolved_leads_are_read_again_once_a_start(self):
+        from . import curiosity
+        self.graph.nodes = {"/t1": _place("Mistvale", "/t2"), "/t2": _place("Mistvale"),
+                            "/v": _place("Ashby")}
+        memory = self.client.memory
+        for subject in ("Mistvale", "Ashby", "the door"):
+            memory.record_lead("Sera", {"kind": "place", "subject": subject}, cap=10)
+        memory.set_leads_status("Sera", [
+            (row["id"], "unresolved", "old note") for row in memory.leads("Sera")])
+
+        def rows():
+            return {row["subject"]: (row["status"], row["note"])
+                    for row in memory.leads("Sera")}
+
+        self.assertIsNone(curiosity.next_errand(self.client, self.graph, lambda path: False))
+        self.assertEqual(rows(), {"Mistvale": ("open", ""), "Ashby": ("open", ""),
+                                  "the door": ("unresolved", "old note")})
+        # Later looks leave them alone.
+        memory.set_leads_status("Sera", [
+            (row["id"], "unresolved", "") for row in memory.leads("Sera")])
+        self.now[0] += curiosity.ERRAND_LOOK_SECONDS
+        self.assertIsNone(curiosity.next_errand(self.client, self.graph, lambda path: True))
+        self.assertEqual({status for status, _ in rows().values()}, {"unresolved"})
 
 
 if __name__ == "__main__":

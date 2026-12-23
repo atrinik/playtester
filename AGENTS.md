@@ -52,7 +52,8 @@
   new owner decision.
 - The optional offline interpreter (docs/LEARNING_AND_FEEDBACK.md 4.3.3,
   `interpreter.py`) stays off unless the owner sets `--interpreter-url`;
-  then only authored readings no parser explained go to that local
+  then only authored readings no parser explained and the NPC talk in her
+  screened world knowledge (owner request, 2026-12-22) go to that local
   endpoint, from its own thread, never the tick loop. Its facts (parser
   `llm/...`, confidence at most 0.5) are hypotheses: `BotMemory.facts`
   leaves them out unless asked. Only the dashboard and the lock-trial

@@ -2757,27 +2757,51 @@ class WorldGraph:
         """
         if source == destination:
             return []
-        paths, state_ids, offsets, targets, route_edges = self._route_base()
-        if source not in state_ids or destination not in state_ids:
+        route = self._route_to(source, {destination}, excluded=excluded,
+                               avoided_maps=avoided_maps, access=access,
+                               source_xy=source_xy)
+        if route is None:
             raise ValueError(f"no route from {source} to {destination}")
+        return route
+
+    def nearest_map(self, source: str, destinations: Iterable[str], *, access=None,
+                    source_xy: tuple[int, int] | None = None) -> str | None:
+        """The one of ``destinations`` the fewest map transitions from
+        ``source``, by ``route``'s rules; None when no way leads to any."""
+        goals = set(destinations)
+        if source in goals:
+            return source
+        route = self._route_to(source, goals, access=access, source_xy=source_xy)
+        return None if route is None else route[-1].destination
+
+    def _route_to(self, source: str, destinations: set[str], *,
+                  excluded: set[tuple[str, str]] | None = None,
+                  avoided_maps: set[str] | None = None, access=None,
+                  source_xy: tuple[int, int] | None = None) -> list[MapEdge] | None:
+        """``route`` to whichever of ``destinations`` is nearest (``source``
+        is none of them); None without one."""
+        paths, state_ids, offsets, targets, route_edges = self._route_base()
+        known = [path for path in destinations if path in state_ids]
+        if source not in state_ids or not known:
+            return None
 
         def skipped(edge: MapEdge) -> bool:
             return bool(
                 (excluded and (edge.source, edge.destination) in excluded) or
                 (avoided_maps and edge.destination in avoided_maps and
-                 edge.destination != destination) or
+                 edge.destination not in destinations) or
                 ("/apartments/apartment_" in edge.destination and
-                 edge.destination != destination))
+                 edge.destination not in destinations))
 
         if access is None:
             result = graph_search(
-                offsets, targets, state_ids[source], (state_ids[destination],),
+                offsets, targets, state_ids[source], [state_ids[path] for path in known],
                 metadata=range(len(route_edges)),
                 excluded_edges=(index for index, edge in enumerate(route_edges)
                                 if skipped(edge)),
             )
             if result.status != "found":
-                raise ValueError(f"no route from {source} to {destination}")
+                return None
             return [route_edges[index] for index in result.transitions]
         map_states, components, offsets, targets, metadata, split = (
             self._gated_route_snapshot(access))
@@ -2793,7 +2817,7 @@ class WorldGraph:
                 # Her part of the map; one no edge touches has no way out.
                 mine = components.get((source, min(rest)))
                 starts = [] if mine is None else [mine]
-        goals = tuple(map_states.get(destination, ()))
+        goals = tuple(state for path in known for state in map_states.get(path, ()))
         excluded_edges = frozenset(
             position for position, index in enumerate(metadata)
             if skipped(route_edges[index]))
@@ -2805,8 +2829,6 @@ class WorldGraph:
             if result.status == "found" and (
                     best is None or len(result.transitions) < len(best)):
                 best = [route_edges[index] for index in result.transitions]
-        if best is None:
-            raise ValueError(f"no route from {source} to {destination}")
         return best
 
 
