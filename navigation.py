@@ -6593,7 +6593,8 @@ class NavigateTask(BotTask):
             abs(start[0] - edge.x), abs(start[1] - edge.y)) > 1
         held = {stalled_departure} if onto_departure else set()
         if short:
-            if clicked is None or clicked in source.doors:
+            # None, a step that did arrive, or a door still opening.
+            if clicked in (None, start) or clicked in source.doors:
                 return False
             self._runtime_blocked.add(clicked)
             if self.graph.local_path(
