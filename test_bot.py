@@ -24602,6 +24602,46 @@ class NavigationTests(unittest.TestCase):
             client, 2, 5, time.monotonic(), set())))
         self.assertEqual(client.moves, [6])
 
+    def test_another_crossing_must_lead_where_the_route_goes(self):
+        # A wall splits /goal: the planned crossing (1,5) lands left of it,
+        # every one from (3,4) and (4,4) right of it, a dead end.
+        def world(at):
+            graph, client = self._diagonal_south_seam(set())
+            graph.nodes["/goal"].blocked = {(2, y) for y in range(5)}
+            client.state.map.world_x, client.state.map.world_y = at
+            task = NavigateTask(graph, "/goal")
+            # As the graph makes it: no landing square of its own.
+            edge = MapEdge("/start", "/goal", 1, 5, kind="tile",
+                           label="coordinate 0,1,0")
+            task.route = [edge]
+            task._issued_goal = ("/start", 1, 5)
+            task._last_progress = time.monotonic() - 10.0
+            return client, task, edge
+
+        # A guard stands on (2,4), and the row above is walled: she waits.
+        client, task, _ = world((4, 4))
+        task.graph.nodes["/start"].blocked = {(x, 3) for x in range(5)}
+        self.assertFalse(asyncio.run(task._step_to_open_boundary(
+            client, 1, 5, time.monotonic(), {(2, 4)})))
+        self.assertEqual(client.moves, [])
+        # On the planned side another square will do.
+        client, task, _ = world((0, 4))
+        self.assertTrue(asyncio.run(task._step_to_open_boundary(
+            client, 1, 5, time.monotonic(), {(1, 4)})))
+        self.assertEqual(client.moves, [5])
+        # Rejected on the crossing itself: the one beside it, never (3,5).
+        client, task, edge = world((1, 4))
+        task._issued_click = ("/start", 1, 5)
+        self.assertTrue(asyncio.run(
+            task._retry_stalled_tile_crossing(client, edge)))
+        self.assertEqual((task.route[0].x, task.route[0].y), (0, 5))
+        # Stalled on her way along the border: the crossing was not tried.
+        client, task, edge = world((4, 4))
+        task._issued_click = ("/start", 3, 4)
+        self.assertFalse(asyncio.run(
+            task._retry_stalled_tile_crossing(client, edge)))
+        self.assertEqual(task._failed_tile_crossings, set())
+
     def test_a_door_across_a_diagonal_crossing_is_bumped(self):
         # She stands on (1,4); the crossing (2,5) lands on /goal (2,0),
         # a closed door.

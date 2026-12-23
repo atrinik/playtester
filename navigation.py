@@ -6273,6 +6273,34 @@ class NavigateTask(BotTask):
         self._last_action = now
         return True
 
+    def _landing(self, edge: MapEdge, crossing: tuple[int, int]
+                 ) -> tuple[int, int] | None:
+        """The square of ``edge``'s destination that ``crossing``, a square
+        past the border of its source, is; None when a map is unknown."""
+        source = self.graph.nodes.get(edge.source)
+        destination = self.graph.nodes.get(edge.destination)
+        if source is None or destination is None:
+            return None
+        x, y = crossing
+        return (destination.width - 1 if x < 0 else 0 if x >= source.width else x,
+                destination.height - 1 if y < 0 else 0 if y >= source.height else y)
+
+    def _goes_on(self, edge: MapEdge, crossing: tuple[int, int], access) -> bool:
+        """Whether crossing the seam ``edge`` at ``crossing`` leads on as at
+        its own square: on the next map both landing squares are joined.
+        True when its own is no walkable square (it says nothing then).
+
+        Live, on 2026-12-23, a locked gate led to a stair whose room is on
+        the next map. With guards on the way she crossed the same border
+        five squares off, before the room's wall, found no path to the
+        stair and set the farm behind it aside for a week."""
+        planned = self._landing(edge, (edge.x, edge.y))
+        if planned is None or not self.graph.nodes[edge.destination].walkable(
+                *planned, allow_locked=access):
+            return True
+        return self._landing(edge, crossing) in self.graph._component(
+            edge.destination, planned, allow_locked=access)
+
     async def _step_to_open_boundary(
             self, client: AtrinikClient, world_x: int, world_y: int,
             now: float, blocked: set[tuple[int, int]]) -> bool:
@@ -6295,12 +6323,21 @@ class NavigateTask(BotTask):
             outward = (0, -1 if world_y < 0 else 1)
         start = (m.world_x, m.world_y)
         access = self._allow_locked(client)
+        planned = next((edge for edge in self.route[:1]
+                        if (edge.source, edge.x, edge.y) ==
+                        (m.path, world_x, world_y)), None)
+
+        def goes_on(point: tuple[int, int]) -> bool:
+            step = self._seam_step(m.path, point, outward, access)
+            return step is not None and (planned is None or self._goes_on(
+                planned, (point[0] + step[0], point[1] + step[1]), access))
+
         paths = [
             path for point in candidates
             if point not in blocked and node.walkable(
                 *point, allow_locked=access) and
             (point == start or point not in node.automatic_exits) and
-            self._seam_step(m.path, point, outward, access) is not None
+            goes_on(point)
             if (path := self.graph.local_path(
                 m.path, start, point,
                 allow_locked=access, excluded=blocked))
@@ -6505,6 +6542,10 @@ class NavigateTask(BotTask):
         departures = self.graph.crossing_departures(
             edge.source, (edge.x, edge.y),
             allow_locked=self._allow_locked(client))
+        # A walk along the border (a corridor on the seam) that stalls short
+        # of the crossing says nothing about the crossing.
+        if departures and start not in departures:
+            at_border = False
         clicked = (self._issued_click[1:]
                    if self._issued_click is not None and
                    self._issued_click[0] == edge.source else None)
@@ -6586,7 +6627,8 @@ class NavigateTask(BotTask):
                         edge.source, crossing, allow_locked=access) or
                     not destination.walkable(*arrival, allow_locked=access) or
                     arrival in destination.automatic_exits or
-                    arrival in destination.occupied):
+                    arrival in destination.occupied or
+                    not self._goes_on(edge, crossing, access)):
                 continue
             # To the crossing square itself: local_path ends on the straight
             # departure or, when that is a wall or rejected, beside it.
