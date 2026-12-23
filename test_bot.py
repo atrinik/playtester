@@ -12511,6 +12511,36 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             [c.DIRECTION_DELTAS[move[0]][0] for move in client.direct_moves],
             [1])
 
+    def test_farm_hold_from_an_unseen_opponent_ends(self):
+        # The one she fights went out of view and still strikes; another of
+        # its name stands far off, and no step gains on that one.
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        task.patrol = [(23, 2)]
+        task.remember_engagement(client, 9, 8, 999)
+
+        def tick():
+            client.state.messages = [
+                (time.time(), 2, "cc66ff", "skeleton priest misses you!")]
+            task._last_action = task._last_retreat_step_at = 0.0
+            asyncio.run(task.tick(client))
+
+        tick()
+        tick()
+        self.assertEqual(task._engaged_target[0], 999)
+        self.assertEqual(client.direct_moves, [])
+        held_id, since = task._held_unseen
+        self.assertEqual(held_id, 999)
+        task._held_unseen = (held_id, since - task.UNSEEN_CONTACT_SECONDS)
+        tick()
+        self.assertIn(("unseen-opponent-released", "target=999"),
+                      client.recorded)
+        tick()
+        self.assertNotEqual((task._engaged_target or (0,))[0], 999)
+        for _ in range(3):
+            tick()
+        self.assertTrue(client.direct_moves or client.moves, client.recorded)
+
     def test_farm_patrol_from_a_far_attacker_never_paces(self):
         # Each step toward it made the step back a gain: she paced between
         # two squares for good. She walks to a square out of its reach, and
