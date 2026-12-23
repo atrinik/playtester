@@ -12414,8 +12414,13 @@ class FarmTask(BotTask):
                 self._outpaced_until > now or healing_outpaced(client)):
             return False
         attackers = recent_hostile_attackers(client)
+        # A missile's or a spell's hit names it, not who sent it, and a
+        # blocked blow names nobody here: then it may be anyone in view.
+        known = authored_monster_speeds()
+        nameless = not attackers or any(name not in known for name in attackers)
         cx, cy = m.width // 2, m.height // 2
         return not any(
+            nameless or
             max(abs(x - cx), abs(y - cy)) <= self.RETREAT_HOLD_DISTANCE or
             any(name in map_object_semantic(client, obj).casefold()
                 for name in attackers)

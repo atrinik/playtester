@@ -12600,7 +12600,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn("invisible-retreat",
                       [action for action, _ in client.recorded])
 
-    def _under_unseen_fire(self, *, hp=598, bystander=None, outpaced=False):
+    def _under_unseen_fire(self, *, hp=598, bystander=None, outpaced=False,
+                           hit="ghoul misses you!"):
         """Where she stands over two minutes of hits from nothing in view."""
         client = self._combat_client()
         task = self._corridor_retreat(client)
@@ -12629,10 +12630,12 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                     lambda client: outpaced):
                 client.state.stats["hp"] = hp
                 client.state.messages = [
-                    (time.time(), 2, "ff0000", "ghoul misses you!")]
+                    (time.time(), 2, "ff0000", hit)]
                 m.tiles.clear()
                 if bystander is not None:
+                    # With no x of its own, it keeps beside her.
                     x, y, name = bystander
+                    x = m.world_x if x is None else x
                     m.tile(8 + x - m.world_x, 8 + y - m.world_y).objects[3] = (
                         MapObject(3, 1, 0, 0, name=name, target_id=300,
                                   target_hp=100))
@@ -12659,7 +12662,12 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
     def test_farm_does_not_go_on_unseen_when_hurt_or_out_healed(self):
         for case in ({"hp": 300}, {"outpaced": True},
-                     {"bystander": (20, -4, "ghoul")}):
+                     {"bystander": (20, -4, "ghoul")},
+                     # Close by, whatever its name; and a shooter, whose
+                     # hits name only the missile.
+                     {"bystander": (None, 4, "skeleton priest")},
+                     {"bystander": (20, -4, "skeleton priest"),
+                      "hit": "arrow hit you for 9 damage."}):
             with self.subTest(case):
                 self.assertFalse(any(self._under_unseen_fire(**case)[1]))
 
