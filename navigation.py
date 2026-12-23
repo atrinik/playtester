@@ -353,6 +353,51 @@ class MapEdge:
     trigger: tuple[int, int] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class PullReach:
+    """What can get at a fight at ``square`` (WorldGraph._pull_reach), in
+    the coordinates of its map: ``walked`` holds the squares within
+    farm_analyzer.SEAM_WALK_STEPS steps of it, doors open, and ``opaque``
+    says whether a square blocks sight.
+
+    The server's monsters notice, shoot and cast only in clear sight, but
+    once roused (by sight, or an ally's call) they path to her out of sight.
+    """
+
+    square: tuple[int, int]
+    walked: frozenset[tuple[int, int]]
+    opaque: Callable[[tuple[int, int]], bool]
+
+    def joins(self, x: int, y: int, ring: int, sight: int) -> bool:
+        """Whether a spawn at (x, y) can walk to the fight, or has a clear
+        line within ``sight`` tiles to a square within ``ring`` of it where
+        she can stand. A spawn authored on a square nothing walks on counts
+        by the squares beside it."""
+        if any((x + dx, y + dy) in self.walked
+               for dx in (-1, 0, 1) for dy in (-1, 0, 1)):
+            return True
+        left, top = self.square
+        return any(
+            max(abs(px - x), abs(py - y)) <= sight and self._clear(x, y, px, py)
+            for px in range(left - ring, left + ring + 1)
+            for py in range(top - ring, top + ring + 1)
+            if (px, py) in self.walked)
+
+    def _clear(self, x: int, y: int, px: int, py: int) -> bool:
+        """Whether either way of drawing the line between two squares is
+        clear: a line that only grazes a corner counts as clear."""
+        return any(not any(self.opaque(point) for point in _line(*ends))
+                   for ends in ((x, y, px, py), (px, py, x, y)))
+
+
+def _line(x: int, y: int, px: int, py: int) -> list[tuple[int, int]]:
+    """The squares between two squares, both ends left out."""
+    length = max(abs(px - x), abs(py - y))
+    return [(x + math.floor((px - x) * step / length + 0.5),
+             y + math.floor((py - y) * step / length + 0.5))
+            for step in range(1, length)]
+
+
 @dataclass(slots=True)
 class MapNode:
     path: str
@@ -366,6 +411,8 @@ class MapNode:
     edges: list[MapEdge] = field(default_factory=list)
     terrain: dict[tuple[int, int], int] = field(default_factory=dict)
     blocked: set[tuple[int, int]] = field(default_factory=set)
+    # Squares nothing is seen through (blocksview), closed doors left out.
+    opaque: set[tuple[int, int]] = field(default_factory=set)
     # Gated tiles: locked doors and blocking inventory checkers, each with
     # what passing requires (requirements.py).
     locks: dict[tuple[int, int], Requirement] = field(default_factory=dict)
@@ -792,6 +839,8 @@ class WorldGraph:
         self._route_open_cache: dict[tuple, bool] = {}
         self._seam_exposure_cache: dict[
             frozenset[str], farm_analyzer_plan.SeamExposure] = {}
+        # What reaches a farm map's spawns (_pull_reach), by map and square.
+        self._pull_reach_cache: dict[tuple[str, int, int], PullReach] = {}
         self._world_search_snapshot: tuple[
             tuple[str, ...], dict[str, int], tuple[int, ...],
             tuple[int, ...], tuple[MapEdge, ...]
@@ -810,7 +859,8 @@ class WorldGraph:
     # The derived caches the planners fill as they search; a planner view
     # (planner_view) has its own.
     _PLANNER_CACHES = ("_component_cache", "_aggro_pack_cache", "_route_open_cache",
-                       "_seam_exposure_cache", "_gated_route_snapshots")
+                       "_seam_exposure_cache", "_pull_reach_cache",
+                       "_gated_route_snapshots")
 
     def planner_view(self, generation: int | None = None) -> "WorldGraph":
         """This graph for a planner worker (planner.py): the same map data,
@@ -1004,6 +1054,9 @@ class WorldGraph:
                 no_pass = one(attrs, "no_pass", base.get("no_pass"))
                 if no_pass == "1" and obj_type not in ("20", "64", "66"):
                     node.blocked.add((x, y))
+                if (one(attrs, "blocksview", base.get("blocksview")) == "1" and
+                        obj_type not in ("20", "64", "66")):
+                    node.opaque.add((x, y))
                 if obj_type == "20":
                     node.doors.add((x, y))
                 root_is_monster = (
@@ -1631,6 +1684,50 @@ class WorldGraph:
                 neighbours.setdefault(edge.destination, (dx, dy))
         return [(path, dx, dy) for path, (dx, dy) in sorted(neighbours.items())]
 
+    def _pull_reach(self, map_path: str, x: int, y: int) -> "PullReach":
+        """What can get at a fight at (x, y) of ``map_path``, on it and the
+        maps tiled around it (PullReach)."""
+        key = map_path, x, y
+        cached = self._pull_reach_cache.get(key)
+        if cached is not None:
+            return cached
+        steps = farm_analyzer_plan.SEAM_WALK_STEPS
+        around = [(self.nodes[map_path], 0, 0),
+                  *((self.nodes[other], dx, dy)
+                    for other, dx, dy in self._seam_neighbours(map_path))]
+
+        def place(px: int, py: int) -> tuple[MapNode, tuple[int, int]] | None:
+            for node, dx, dy in around:
+                if 0 <= px - dx < node.width and 0 <= py - dy < node.height:
+                    return node, (px - dx, py - dy)
+            return None
+
+        # Every door counts as open: she opens them, and so do monsters.
+        walked = {(x, y)}
+        frontier = [(x, y)]
+        for _ in range(steps):
+            reached = []
+            for px, py in frontier:
+                for sx in (-1, 0, 1):
+                    for sy in (-1, 0, 1):
+                        point = px + sx, py + sy
+                        if point in walked:
+                            continue
+                        found = place(*point)
+                        if found is not None and found[0].walkable(
+                                *found[1], allow_locked=True):
+                            walked.add(point)
+                            reached.append(point)
+            frontier = reached
+
+        def opaque(point: tuple[int, int]) -> bool:
+            found = place(*point)
+            return found is None or found[1] in found[0].opaque
+
+        reach = PullReach((x, y), frozenset(walked), opaque)
+        self._pull_reach_cache[key] = reach
+        return reach
+
     def seam_exposure(self, map_paths: Iterable[str]
                       ) -> "farm_analyzer_plan.SeamExposure":
         """What maps tiled to a farm spot's maps add to its fights.
@@ -1651,7 +1748,11 @@ class WorldGraph:
         spot's other maps' within detection radius across its own seams,
         which the analyzer, judging each map alone, misses too. ``aggressive`` counts every
         neighbour spawn within SEAM_REACH_TILES. Distances are Chebyshev,
-        ignoring walls, as in the analyzer's own estimate.
+        as in the analyzer's own estimate, but a spawn behind walls is left
+        out: one that can neither walk to the fight nor see it
+        (PullReach.joins). Ignoring walls, dungeon maps whose rooms share
+        only a wall read as packs of three to five (live, 2026-12-23: every
+        Underground City II map worth more than the Burnt Forest).
         """
         spot = frozenset(path for path in map_paths if path in self.nodes)
         cached = self._seam_exposure_cache.get(spot)
@@ -1678,14 +1779,22 @@ class WorldGraph:
             own = [spawn for spawn in farm if not spawn.peaceful]
             for target in farm:
                 ring = max(1, target.aggro_radius)
+                fight = self._pull_reach(path, target.x, target.y)
                 local = int(target.peaceful) + sum(
                     max(abs(target.x - spawn.x), abs(target.y - spawn.y)) <=
-                    spawn.aggro_radius for spawn in own)
+                    spawn.aggro_radius and
+                    fight.joins(spawn.x, spawn.y, ring, spawn.aggro_radius)
+                    for spawn in own)
                 seam = 0
                 for spawn, dx, dy, inside, caster in around:
                     distance = max(abs(target.x - spawn.x - dx),
                                    abs(target.y - spawn.y - dy))
                     detects = distance <= spawn.aggro_radius
+                    if not detects and (inside or distance - ring > reach):
+                        continue
+                    if not fight.joins(spawn.x + dx, spawn.y + dy, ring,
+                                       spawn.aggro_radius if inside else reach):
+                        continue
                     if inside:
                         # The spot's other map, across its own seam: the
                         # analyzer, judging each map alone, misses it too.
@@ -13099,8 +13208,8 @@ def _analyzer_farm_choice(
                     (spare if extra else usable).append(entry)
     if funding:
         # The cure-funding farm takes only a spot with a safe approach and
-        # a safe spot (neither risky_approach nor risky_spot, seam exposure
-        # included) whose danger is under half her health and under every
+        # a safe spot (neither risky_approach nor below_full_safety, seam
+        # exposure included) whose danger is under half her health and under every
         # spot rated hazardous for her kit, and waits when none is left. Live, on
         # 2026-11-23, with the safety view 250 deep, a replay walked down
         # to a 118.3 spot with a risky approach; the circuits that killed
@@ -13125,7 +13234,7 @@ def _analyzer_farm_choice(
                 cap = _spot_danger(spot)
         usable = [entry for entry in usable
                   if not plan.risky_approach(entry[2]) and
-                  not plan.risky_spot(entry[2]) and
+                  not plan.below_full_safety(entry[2]) and
                   _spot_danger(entry[2]) < cap]
     # The encounter verdict (owner decision, 2026-12-05): live, from 2 to 5
     # December, the Burnt Forest circuits, rated 0.003 with a bad pull of
@@ -17078,7 +17187,7 @@ class FarmCircuitTask(BotTask):
             return None, "casters"
         if (not farm_analyzer_plan.encounter_passes(adjusted) or
                 farm_analyzer_plan.encounter_deadly(adjusted) or
-                farm_analyzer_plan.risky_spot(adjusted)):
+                farm_analyzer_plan.below_full_safety(adjusted)):
             return None, "danger"
         if farm_analyzer_plan.pays_no_xp(adjusted):
             return None, "no-xp"

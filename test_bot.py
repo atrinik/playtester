@@ -27112,6 +27112,87 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         alone = graph.seam_exposure([west])
         self.assertEqual((alone.pack, alone.aggressive, alone.maps), (3, 2, (east,)))
 
+    def seam_rooms(self, *, caster=False):
+        """Two 10x10 maps side by side, an orc on each side of the seam, with
+        a wall (x 0 of the east map) between them."""
+        from .navigation import MapEdge, MapNode, NamedSpawn, WorldGraph
+
+        graph = WorldGraph()
+        west, east = "/test/west", "/test/east"
+        for path in (west, east):
+            graph.nodes[path] = MapNode(
+                path, width=10, height=10,
+                terrain={(x, y): 1 for x in range(10) for y in range(10)})
+        graph.nodes[west].edges.append(MapEdge(west, east, 10, 5, kind="tile"))
+        graph.nodes[east].edges.append(MapEdge(east, west, -1, 5, kind="tile"))
+        graph.named_spawns[west].append(
+            NamedSpawn(west, 8, 5, "orc", ("orc",), aggro_radius=6))
+        graph.named_spawns[east].append(
+            NamedSpawn(east, 2, 5, "orc", ("orc",), aggro_radius=6))
+        if caster:
+            graph.nodes[east].caster_identities.add("orc")
+        wall = {(0, y) for y in range(10)}
+        graph.nodes[east].blocked |= wall
+        graph.nodes[east].opaque |= wall
+        return graph, west, east
+
+    def test_a_seam_neighbour_behind_a_wall_does_not_join_the_pack(self):
+        for caster in (False, True):
+            graph, west, _ = self.seam_rooms(caster=caster)
+            exposure = graph.seam_exposure([west])
+            self.assertEqual((exposure.pack, exposure.aggressive, exposure.casters,
+                              exposure.maps), (0, 0, 0, ()))
+
+    def test_a_seam_neighbour_that_can_walk_round_the_wall_joins(self):
+        from .farm_analyzer import SEAM_WALK_STEPS
+
+        graph, west, east = self.seam_rooms()
+        # A door counts as open, and never as a wall.
+        graph.nodes[east].blocked.discard((0, 9))
+        graph.nodes[east].opaque.discard((0, 9))
+        graph.nodes[east].doors.add((0, 9))
+        exposure = graph.seam_exposure([west])
+        self.assertEqual((exposure.pack, exposure.maps), (2, (east,)))
+        # Too long a way round is no way into this fight.
+        with patch("atrinik_bot.farm_analyzer.SEAM_WALK_STEPS", 3):
+            graph._seam_exposure_cache.clear()
+            graph._pull_reach_cache.clear()
+            self.assertGreater(SEAM_WALK_STEPS, 3)
+            self.assertEqual(graph.seam_exposure([west]).pack, 0)
+
+    def test_a_seam_caster_with_a_clear_line_over_water_joins(self):
+        graph, west, east = self.seam_rooms(caster=True)
+        # Nothing walks there, but a bolt crosses it.
+        graph.nodes[east].opaque.clear()
+        exposure = graph.seam_exposure([west])
+        self.assertEqual((exposure.pack, exposure.casters), (2, 1))
+
+    def test_underground_city_rooms_sharing_only_a_wall_are_no_pack(self):
+        graph = built_graph()
+        # Live, 2026-12-23: read as a pack of 3 with 3 casters, the map was
+        # hidden from her ranking; two of the casters stand behind walls.
+        exposure = graph.seam_exposure([self.UC + "4_2_-1"])
+        self.assertEqual((exposure.pack, exposure.casters), (2, 1))
+
+    def test_a_rated_spot_above_the_warning_line_is_not_risky(self):
+        from .farm_analyzer import below_full_safety, risky_spot
+        from .navigation import analyzer_farm_selection
+
+        # Owner decision, 2026-12-23: XP decides among the spots the
+        # encounter model does not warn about.
+        rich = self.encounter_spot("Rich", self.TREES, worst=6.0, safety=0.84, xp=4.3e6)
+        rich["spot_safety_score"] = rich["safety_score"] = 0.84
+        calm = self.encounter_spot("Calm", self.POCKET, worst=1.0, safety=1.0, xp=1.2e6)
+        client = self.client({"xp": [rich, calm]})
+        self.assertEqual(analyzer_farm_selection(client, built_graph())[1]["name"], "Rich")
+        self.assertFalse(risky_spot(rich))
+        self.assertTrue(below_full_safety(rich))
+        self.assertTrue(risky_spot(dict(rich, spot_safety_score=0.79)))
+        # Without the model's rating, anything short of full safety is.
+        self.assertTrue(risky_spot({"spot_safety_score": 0.95}))
+        rich["spot_safety_score"] = 0.79
+        self.assertEqual(analyzer_farm_selection(client, built_graph())[1]["name"], "Calm")
+
     def test_hazardous_fallback_prefers_a_spot_that_is_not_risky(self):
         from . import self_improvement as si
         from .navigation import analyzer_farm_selection

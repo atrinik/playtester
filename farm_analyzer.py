@@ -187,6 +187,11 @@ SINGLE_TARGET_MAX_AGGRO_PACK = 2
 # analyzer models only the spot's own maps, each alone. An orc sorcerer's
 # magic bullet flies until something blocks its line of sight.
 SEAM_REACH_TILES = 10
+# A spawn near a pull joins the seam pack only when it can walk to it in
+# this many steps, doors open, or has a clear line to it
+# (navigation.PullReach): twice the reach, so the way round a wall counts
+# and a monster in the room behind it does not.
+SEAM_WALK_STEPS = 20
 # Danger added per seam caster, the analyzer's own caster bonus.
 SEAM_CASTER_DANGER = 20.0
 # The analyzer report schema that carries the encounter model's fields.
@@ -312,15 +317,31 @@ def spot_safety(spot: dict) -> float:
     return 1.0
 
 
-def risky_spot(spot: dict) -> bool:
-    """Whether one encounter at a ranked spot is expected to cost more than
-    her whole health bar (its own safety below APPROACH_SAFETY_FLOOR).
-
-    Autoplay prefers spots that are neither this nor risky_approach. Live,
-    on 2026-11-23, she farmed the XP view's first spot, an Underground City
-    circuit of spot safety 0.95, and died there to three attackers at once.
-    """
+def below_full_safety(spot: dict) -> bool:
+    """Whether a ranked spot's own safety is short of full (below
+    APPROACH_SAFETY_FLOOR). The cure-funding farm and the farm's visits to
+    neighbouring maps take no such spot."""
     return spot_safety(spot) < APPROACH_SAFETY_FLOOR
+
+
+def risky_spot(spot: dict) -> bool:
+    """Whether a ranked spot's own encounters are too dangerous to farm
+    while a safer spot is left: autoplay prefers spots that are neither this
+    nor risky_approach.
+
+    Rated by the encounter model: its own safety, seam exposure included,
+    is below the model's warning line, ENCOUNTER_WARN_SAFETY (owner
+    decision, 2026-12-23). That safety blends an ordinary and a bad pull, so
+    0.96 is a pull that costs 20 of her 606 health, a bad one 50; asking for
+    1 kept her on the Burnt Forest (1.2M XP/h) while such a spot paid 4.3M.
+
+    Unrated: below full safety. Live, on 2026-11-23, before that model, she
+    farmed the XP view's first spot, an Underground City circuit of spot
+    safety 0.95, and died there to three attackers at once.
+    """
+    if encounter_rated(spot):
+        return spot_safety(spot) < ENCOUNTER_WARN_SAFETY
+    return below_full_safety(spot)
 
 
 def encounter_summary(spot: dict, reasons: int = 3) -> str:
@@ -406,6 +427,8 @@ class SeamExposure:
     SEAM_REACH_TILES of her pull square. ``aggressive`` and ``casters``:
     the neighbours' aggressive spawns, and casters among them, within
     SEAM_REACH_TILES of a pull square; ``maps``: those neighbours' maps.
+    Spawns that can neither walk to the fight nor see it are left out
+    (navigation.PullReach).
     """
 
     pack: int = 0
