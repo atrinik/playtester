@@ -4136,7 +4136,14 @@ at or with a recent route death. Pack sizes do not count, and neither does a
 door inside a map. When she comes to open a new lock, a farm map it leads to
 that is quarantined as unreachable, and for nothing else on record, is let go
 at once (`farm-quarantine-lifted`). The locks she has had a key to are kept in her
-memory, so a key got before a restart still counts.
+memory, so a key got before a restart still counts. The first farm choice on a new
+release lets such maps go too, once (`lift_release_quarantines`): the fault may
+have been in her own walking.
+
+With someone in the way at a border she may cross at another square, or after a
+rejected step try one, but only where the next map leads on as from the planned
+square (`NavigateTask._goes_on`). A corridor along the border that holds her up
+short of the crossing is no rejection of it.
 
 ## Visits while a farm map respawns (owner decision, 2026-12-22)
 

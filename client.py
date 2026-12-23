@@ -908,6 +908,7 @@ class AtrinikClient:
             self.state.farm_locks_seen = frozenset(
                 lock for lock in (locks if isinstance(locks, list) else ())
                 if isinstance(lock, str))
+            self.state.farm_holds_release = str(record.get("farm_holds_release") or "")
             checks = record.get("farm_zone_last_checked", {})
             if isinstance(checks, dict):
                 self.state.farm_zone_last_checked = {
@@ -1041,6 +1042,7 @@ class AtrinikClient:
             self.state.farm_train_holds = {}
             self.state.farm_quarantine_history = {}
             self.state.farm_locks_seen = frozenset()
+            self.state.farm_holds_release = ""
             self.state.farm_zone_last_checked = {}
             self.state.lore_attempt_counts = {}
             self.state.apartment_bed_bound = False
@@ -1837,6 +1839,15 @@ class AtrinikClient:
             "farm_train_holds"] = {
                 key: list(value)
                 for key, value in self.state.farm_train_holds.items()}
+        self._persist_character_memory()
+
+    def note_farm_holds_release(self, release: str) -> None:
+        """Persist that ``release`` has ended the holds it had to."""
+        self.state.farm_holds_release = release
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})["farm_holds_release"] = release
         self._persist_character_memory()
 
     def note_farm_locks(self, locks: Iterable[str]) -> None:

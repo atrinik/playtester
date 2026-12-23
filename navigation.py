@@ -50,6 +50,7 @@ from . import route_events
 from . import planner
 from . import route_shadow
 from . import route_variety
+from .build_info import build_info
 from . import storage
 from . import unlocks
 from .equipment import (ENCUMBRANCE_START, WEIGHT_UNWORN, abandon_gear_examine,
@@ -13368,6 +13369,34 @@ def with_own_approach(client: AtrinikClient, graph: "WorldGraph", spot: dict,
             "approach_safety_score": 1.0}
 
 
+def _shut_out_holds(client: AtrinikClient) -> list[str]:
+    """The farm maps held now for being unreachable and for nothing else on
+    record: a pause after a death there is never cut short."""
+    now, reasons = time.time(), {}
+    for key in getattr(client.state, "farm_quarantine_history", None) or {}:
+        reason, _, where = key.partition("|")
+        reasons.setdefault(where, set()).add(reason)
+    held = getattr(client.state, "farm_zone_quarantine", None) or {}
+    return [path for path, until in held.items()
+            if until > now and reasons.get(path) == {"unreachable"}]
+
+
+def lift_release_quarantines(client: AtrinikClient) -> None:
+    """End, once per release, the hold of every farm map left as
+    unreachable: a release may walk there where the last one could not.
+
+    Live, on 2026-12-23, three failed trips had the best farm she could
+    fight set aside for a week, all for a fault in her own walking."""
+    release, note = build_info()["version"], getattr(client, "note_farm_holds_release", None)
+    if note is None or release in ("", client.state.farm_holds_release):
+        return
+    if held := _shut_out_holds(client):
+        client.lift_farm_quarantines(held)
+        client.record_action("farm-quarantine-lifted",
+                             f"{release} tries again: {', '.join(sorted(held))}")
+    note(release)
+
+
 def lift_key_quarantines(client: AtrinikClient, graph: "WorldGraph") -> None:
     """End the quarantine of every farm map left as unreachable that a lock
     she has come to open since leads to.
@@ -13378,7 +13407,6 @@ def lift_key_quarantines(client: AtrinikClient, graph: "WorldGraph") -> None:
     it. Live, on 2026-12-23, she got a key minutes before the release that
     first looked for new ones."""
     origin = route_death_origin(client, graph)
-    quarantine = getattr(client.state, "farm_zone_quarantine", None) or {}
     if origin is None or not getattr(client.state, "inventory_replay_complete", True):
         return
     access = NavigateTask(graph, origin[0])._allow_locked(client)
@@ -13388,17 +13416,7 @@ def lift_key_quarantines(client: AtrinikClient, graph: "WorldGraph") -> None:
     seen = client.state.farm_locks_seen
     if access <= seen:
         return
-    now, history = time.time(), getattr(client.state, "farm_quarantine_history", None) or {}
-
-    def unreachable(path: str) -> bool:
-        """Being shut out is the only reason on record: a pause after a
-        death there is never cut short."""
-        return {reason for reason, _, where in (key.partition("|") for key in history)
-                if where == path} == {"unreachable"}
-
-    held = [path for path, until in quarantine.items()
-            if until > now and unreachable(path)]
-    if held:
+    if held := _shut_out_holds(client):
         before = _reachable_from(client, graph, origin, frozenset(), seen, True)
         # With what she has seen too: another key it takes may be in a shut ring.
         after = before and _reachable_from(
@@ -13490,6 +13508,7 @@ def _analyzer_farm_choice(
     if analyzer is None:
         return None
     if search:
+        lift_release_quarantines(client)
         lift_key_quarantines(client, graph)
     chosen = getattr(client.state, "farm_objective", DEFAULT_OBJECTIVE)
     quarantine = getattr(client.state, "farm_zone_quarantine", {}) or {}

@@ -30913,6 +30913,10 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         trees = analyzer_spot("Trees", [self.TREES], ["evil treant L13"])
         pocket = analyzer_spot("Pocket", [self.POCKET], ["evil treant L13"])
         client = self.client({"xp": [trees, pocket]})
+        # Her first farm choice on this release is behind her
+        # (navigation.lift_release_quarantines).
+        from .build_info import build_info
+        client.state.farm_holds_release = build_info()["version"]
         circuit = self.circuit(client, trees)
         circuit.child.navigation.status = TaskStatus.FAILED
         circuit.child.navigation.error = "no component route"
