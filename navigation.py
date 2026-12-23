@@ -9148,6 +9148,12 @@ class NavigateThenTask(BotTask):
                 getattr(client.state, "target_id", 0) in danger_ids)
             if closest_danger[0] <= 2 or selected_danger:
                 self._defending = True
+                if safety_action_issued:
+                    # FIRE/APPLY was just sent by SafetyPolicy: a clear in
+                    # this same tick drops it. Live on 2026-12-23 nearly every
+                    # heal for 100 s was lost so, until she died. She steps
+                    # away on the next tick.
+                    return True
                 await client.clear_actions()
                 await client.set_combat(False)
                 if time.monotonic() - self._last_defense_action >= 0.30:
@@ -9372,7 +9378,9 @@ class NavigateThenTask(BotTask):
                     self._defending = True
                     self._last_defense_action = time.monotonic()
                     return True
+        # Its clear would drop a heal just sent, so not in that tick.
         if (overwhelmed and pack_offensive is None and not weapon_pack and
+                not safety_action_issued and
                 await self._bypass_pack_blocked_exit(client)):
             return False
         if not safe and safety_action_issued:

@@ -14700,6 +14700,64 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
         self.assertEqual(client.direct_moves[-1], (7, False))
 
+    def test_a_heal_beside_a_dangerous_monster_is_not_cleared_away(self):
+        # Live on 2026-12-23: beside monsters far above her level each heal
+        # was followed by a clear in the same tick, which empties the server's
+        # queue. For 100 s nearly none landed, until she died.
+        scroll = Item(50, item_type=c.TYPE_SCROLL, quantity=9, quality=100, condition=100,
+                      name="scrolls of minor healing (lvl 20)")
+        spell = Item(51, item_type=c.TYPE_SPELL, name="minor healing")
+        for heal, sent in ((scroll, "apply"), (spell, "fire")):
+            with self.subTest(heal=heal.name):
+                client = self._combat_client()
+                client.state.map.tiles.clear()
+                client.state.map.world_x = client.state.map.world_y = 10
+                client.state.map.tile(9, 8).objects[3] = MapObject(
+                    3, 1, 0, 0, name="hill giant", target_id=700, target_hp=100)
+                client.state.messages = [(
+                    time.time(), 2, "cc66ff", "hill giant hit you for 9 damage.")]
+                client.state.stats.update(hp=8, maxhp=32, sp=50, maxsp=50)
+                client.state.inventory = [heal, *(
+                    Item(tag, item_type=c.TYPE_SKILL, name=name)
+                    for tag, name in ((60, "literacy"), (61, "wizardry spells")))]
+                order = []
+
+                def record(name):
+                    async def send(*args, **kwargs):
+                        order.append(name)
+                    return send
+
+                client.apply, client.fire = record("apply"), record("fire")
+                client.clear_actions, client.move = record("clear"), record("move")
+                node = MapNode(path="/test", width=25, height=25)
+                node.terrain = {(x, y): 1 for x in range(25) for y in range(25)}
+                graph = WorldGraph()
+                graph.nodes = {"/test": node,
+                               "/farm": MapNode(path="/farm", width=24, height=24)}
+                graph.monster_level = lambda *args, **kwargs: 40
+                task = NavigateThenTask(
+                    graph, "/farm", BuyGroundItemsTask(r"^staple food$", 5),
+                    combat_approach=True)
+                self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+                self.assertEqual(order, ["clear", sent])
+                # The heal awaits its answer: now she steps away.
+                self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+                self.assertEqual(order[2], "clear")
+                self.assertEqual(order[-1], "move")
+                # Nor does the way round a pack at an exit clear a heal.
+                order.clear()
+                graph.monster_level = lambda *args, **kwargs: 1
+                client.state.map.tile(7, 8).objects[3] = MapObject(
+                    3, 2, 0, 0, name="hill giant", target_id=701, target_hp=100)
+                task = NavigateThenTask(
+                    graph, "/farm", BuyGroundItemsTask(r"^staple food$", 5),
+                    combat_approach=True)
+                task._bypass_pack_blocked_exit = record("bypass")
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertEqual(order, ["clear", sent])
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertIn("bypass", order)
+
     def test_unseen_attacker_retreat_never_masks_a_close_visible_creature(self):
         client = self._combat_client()
         client.state.map.tiles.clear()
