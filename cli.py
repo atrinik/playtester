@@ -911,7 +911,9 @@ def start_journals(client: Any, args: argparse.Namespace, graph: Any) -> None:
             level=lambda: int(client.state.stats.get("level", 0) or 0),
             big_url=str(getattr(args, "chat_url", "") or ""),
             big_model=str(getattr(args, "chat_model", "") or sera_chat.DEFAULT_MODEL),
-            big_key_file=getattr(args, "chat_key_file", None))
+            big_key_file=getattr(args, "chat_key_file", None),
+            chatting=lambda: bool(getattr(getattr(client, "owner_chat", None),
+                                          "in_use", bool)()))
     except (local_model.ConfigError, ValueError) as error:
         logging.getLogger(__name__).error("journals off: %s", error)
         return
@@ -1035,6 +1037,8 @@ def build_chat(client: Any, graph: Any, args: argparse.Namespace) -> Any:
         logging.getLogger(__name__).error("chat off: %s", error)
         return sera_chat.NullChat()
     if chat.active:
+        # Her journal's large pages leave the chat's slot to the owner.
+        client.owner_chat = chat
         logging.getLogger(__name__).info("chat on: %s", chat.model)
     return chat
 

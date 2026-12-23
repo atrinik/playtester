@@ -278,6 +278,11 @@ DEFAULT_STREAM = object()
 # BUSY_MAX_WAIT seconds, or BUSY_WAIT without one (SeraChat.complete).
 BUSY_WAIT = 5.0
 BUSY_MAX_WAIT = 15.0
+# While one of her journal's large pages holds that slot, the chat waits
+# for it to end first, at most this long.
+PAGE_MAX_WAIT = 90.0
+# The owner is using the chat for this long after a request (in_use).
+IN_USE_SECONDS = 300.0
 
 
 class _Busy(Exception):
@@ -1185,6 +1190,7 @@ class SeraChat:
         self._thread: threading.Thread | None = None
         self._screen: tuple[float, controls.Screen | None] = (float("-inf"), None)
         self.busy = False
+        self._asked_at = float("-inf")
         # What the running turn is doing, for the tab: (session, stage,
         # since). One tuple, swapped whole, so a reader never sees half.
         self._progress: tuple[str, str, float] = ("", "", 0.0)
@@ -1236,6 +1242,14 @@ class SeraChat:
     def pending(self) -> int:
         with self._lock:
             return len(self._queue) + self._reserved + (1 if self.busy else 0)
+
+    def in_use(self) -> bool:
+        """Whether the owner chats now, or did a moment ago: her journal's
+        large pages wait then (they use the same slot)."""
+        return bool(self.pending()) or time.monotonic() - self._asked_at < IN_USE_SECONDS
+
+    def _page_running(self) -> bool:
+        return bool(getattr(getattr(self.client, "journals", None), "large_running", False))
 
     def status(self) -> dict[str, Any]:
         session, stage, since = self._progress
@@ -1534,12 +1548,20 @@ class SeraChat:
         busy, as with a request given up on) is asked once more after
         min(Retry-After, BUSY_MAX_WAIT) seconds (BUSY_WAIT without one),
         when the deadline leaves room; a second 429 is Refused."""
+        self._asked_at = time.monotonic()
         try:
             return self._complete(messages, tools=tools, max_tokens=max_tokens,
                                   deadline=deadline, live=live)
         except _Busy as busy:
             wait = min(BUSY_WAIT if busy.retry_after is None else busy.retry_after,
                        BUSY_MAX_WAIT)
+            waited = 0.0
+            while (self._page_running() and waited < PAGE_MAX_WAIT and
+                    (deadline is None or deadline - time.monotonic() - wait > 2)):
+                self.sleep(1.0)
+                waited += 1.0
+            if waited:
+                wait = 1.0
             if deadline is not None and deadline - time.monotonic() - wait <= 1:
                 raise Refused(str(busy)) from None
             log.info("chat: the model is busy (HTTP 429); asking again in %.0f s", wait)

@@ -84,6 +84,9 @@ ERRAND_KINDS = ("place", "quest", "npc_need")
 # runs on the tick, so its work is bounded.
 ERRAND_LOOK_LEADS = 500     # all she keeps (leads.LEAD_CAP)
 ERRAND_RECHECK_SECONDS = 6 * 3600.0
+# How a walk's error starts when no way leads there that an optional trip
+# may take (NavigateTask): from another place there may be one.
+NO_WAY = ("no component route", "no route to")
 # Outings at one target that an attack may cut short in all (the first is
 # retried, the last is not).
 ATTACKS_PER_TARGET = 2
@@ -689,6 +692,15 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
         cur.places = Places(graph)
     level = int(client.state.stats.get("level", 0) or 0)
     updates: list[tuple[int, str, str]] = []
+    if not cur.reviewed:
+        # Leads given up for want of a way, before such ones stayed open.
+        try:
+            again = again + [
+                lead for lead in memory.leads(character, status="failed",
+                                              limit=ERRAND_LOOK_LEADS, timeout=0.25)
+                if str(lead.get("note") or "").startswith(NO_WAY)]
+        except Exception:
+            return None
     for lead in again:
         if lead.get("kind") in ERRAND_KINDS and \
                 resolve_lead(graph, lead, cur.places) is not None:
@@ -772,8 +784,18 @@ def errand_ended(client: Any, ok: bool, detail: str) -> None:
     cur = state(client)
     if cur.errand_lead is None:
         return
-    _set_status(client, cur.errand_lead, "visited" if ok else "failed", detail)
     recorder = getattr(client, "record_action", None)
+    if not ok and detail.startswith(NO_WAY):
+        # Live, on 2026-12-23: every lead that ever failed did so on a farm
+        # among maps an optional trip avoids. It stays open, is looked at
+        # again after ERRAND_RECHECK_SECONDS (next_errand's ``checked``),
+        # and no hour is spent on it: she never set out.
+        _set_status(client, cur.errand_lead, "open", detail)
+        if recorder is not None:
+            recorder("lead-errand-later", f"{cur.errand_lead}: {detail}")
+        cur.errand_lead, cur.last_errand = None, float("-inf")
+        return
+    _set_status(client, cur.errand_lead, "visited" if ok else "failed", detail)
     if recorder is not None:
         recorder("lead-errand-done" if ok else "lead-errand-failed",
                  f"{cur.errand_lead}: {detail}")

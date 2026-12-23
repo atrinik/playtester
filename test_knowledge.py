@@ -1454,6 +1454,54 @@ class CuriosityTests(unittest.TestCase):
         curiosity.errand_ended(self.client, True, "arrived")
         self.assertEqual(left(), {("item", "Fernhold"), ("place", "Ashby")})
 
+    def test_a_lead_with_no_way_from_here_waits_for_another_place(self):
+        # Live, on 2026-12-23: from her farm every way out crossed maps an
+        # optional trip avoids, and the lead was given up for good.
+        from . import curiosity
+        self.graph.nodes = {"/v": _place("Ashby"), "/w": _place("Fernhold")}
+        self.client.state.stats["level"] = 20
+        memory = self.client.memory
+        for subject in ("Fernhold", "Ashby"):
+            memory.record_lead("Sera", {"kind": "place", "subject": subject}, cap=10)
+
+        def look():
+            self.now[0] += curiosity.ERRAND_LOOK_SECONDS
+            return curiosity.next_errand(self.client, self.graph, lambda path: True)
+
+        def status():
+            return {row["subject"]: row["status"] for row in memory.leads("Sera")}
+
+        tried = []
+        for _ in range(2):          # the other lead gets its turn, without an hour's wait
+            lead, path, _ = look()
+            tried.append(lead["subject"])
+            curiosity.errand_started(self.client, lead, path)
+            curiosity.errand_ended(self.client, False, "no component route from /x (1, 2) to "
+                                   f"{path} []; excluded edges: []")
+        self.assertEqual(sorted(tried), ["Ashby", "Fernhold"])
+        self.assertEqual(set(status().values()), {"open"})
+        self.assertIsNone(look())
+        self.now[0] += curiosity.ERRAND_RECHECK_SECONDS
+        lead, path, _ = look()
+        curiosity.errand_started(self.client, lead, path)
+        curiosity.errand_ended(self.client, False, "gave up")
+        self.assertEqual(status()[lead["subject"]], "failed")
+
+    def test_leads_given_up_for_want_of_a_way_open_again_after_a_start(self):
+        from . import curiosity
+        self.graph.nodes = {"/v": _place("Ashby"), "/w": _place("Fernhold")}
+        self.client.state.stats["level"] = 20
+        memory = self.client.memory
+        for subject, note in (("Ashby", "no component route from /x (1, 2) to /v []"),
+                              ("Fernhold", "gave up")):
+            memory.record_lead("Sera", {"kind": "place", "subject": subject}, cap=10)
+            memory.set_lead_status("Sera", memory.leads("Sera", status="open")[0]["id"],
+                                   "failed", note)
+        lead, _, _ = curiosity.next_errand(self.client, self.graph, lambda path: True)
+        self.assertEqual(lead["subject"], "Ashby")
+        self.assertEqual({row["subject"]: row["status"] for row in memory.leads("Sera")},
+                         {"Ashby": "open", "Fernhold": "failed"})
+
     def test_a_review_whose_write_failed_is_done_again(self):
         from . import curiosity
         self.graph.nodes = {"/v": _place("Ashby")}

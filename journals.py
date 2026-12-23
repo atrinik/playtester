@@ -101,6 +101,8 @@ REWRITE_SECONDS = 3 * 3600.0
 BIG_REWRITE_SECONDS = 8 * 3600.0
 # A page whose request failed or whose answer was no use waits this long.
 RETRY_SECONDS = 3600.0
+# How long a large page waits to look again while the owner chats.
+CHAT_WAIT_SECONDS = 60.0
 # A page whose subject has been gone this long is dropped (at a start the
 # content is read late, and a place may lack some of its texts until then).
 GONE_SECONDS = 3600.0
@@ -624,7 +626,8 @@ class JournalWriter:
                  transport: Transport = urllib_transport,
                  clock: Callable[[], float] = time.time,
                  pace: float = PACE_SECONDS, timeout: float = BACKGROUND_TIMEOUT,
-                 gate: BackgroundGate = BACKGROUND_GATE):
+                 gate: BackgroundGate = BACKGROUND_GATE,
+                 chatting: Callable[[], bool] = lambda: False):
         self.url, self.model, self.__key = endpoint_url(url), model.strip(), key
         self.big_url = endpoint_url(big_url) if big_url.strip() else ""
         self.big_model, self.__big_key = big_model.strip(), big_key
@@ -632,6 +635,10 @@ class JournalWriter:
         self.content, self.level = content, level
         self.transport, self.clock = transport, clock
         self.pace, self.timeout, self.gate = pace, timeout, gate
+        # Whether the owner is using the chat: its key serves one request
+        # at a time, and the large pages use it too.
+        self.chatting = chatting
+        self.large_running = False
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -765,6 +772,8 @@ class JournalWriter:
                 return 0.0
             # A model that does not answer holds up only its own pages.
             until = {big: at for big, (_, at) in self._down.items()}
+            if self.big_url and self.chatting():
+                until[True] = max(until.get(True, 0.0), now + CHAT_WAIT_SECONDS)
             one = next((page for page in waiting
                         if now >= until.get(self._big(page), 0.0)), None)
             if one is None:
@@ -786,11 +795,13 @@ class JournalWriter:
         with self._lock:
             self.sent += 1
         try:
+            self.large_running = big
             try:
                 answer = send(self.transport, self.big_url if big else self.url,
                               self.__big_key if big else self.__key,
                               build_request(model, one), self.timeout, label="journal")
             finally:
+                self.large_running = False
                 if not big:
                     self.gate.release()
         except NoAnswer:
@@ -853,7 +864,8 @@ def build(url: str, *, model: str, key_file: Path | None, graph: Any,
           store: Callable[[], Any], character: Callable[[], str],
           content: Callable[[], Any] = lambda: None,
           level: Callable[[], int] = lambda: 0, big_url: str = "",
-          big_model: str = "", big_key_file: Path | None = None
+          big_model: str = "", big_key_file: Path | None = None,
+          chatting: Callable[[], bool] = lambda: False
           ) -> "JournalWriter | NullJournals":
     """The writer the configuration asks for: ``NullJournals`` with no URL.
     Raises local_model.ConfigError for an unusable URL or key file."""
@@ -864,4 +876,4 @@ def build(url: str, *, model: str, key_file: Path | None, graph: Any,
                if big_url.strip() and big_key_file is not None else "")
     return JournalWriter(url, model=model, key=key, graph=graph, store=store,
                          character=character, content=content, level=level, big_url=big_url,
-                         big_model=big_model, big_key=big_key)
+                         big_model=big_model, big_key=big_key, chatting=chatting)
