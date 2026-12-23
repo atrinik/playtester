@@ -355,8 +355,13 @@ def known_burst(kinds: dict, names: Iterable[str]) -> int:
 
 # -- Lessons between fights (the local model) ---------------------------------
 
-PROMPT_VERSION = "c1"
+PROMPT_VERSION = "c2"
 TACTICS = ("split", "engage", "heal_first")
+# A tactic that holds her back needs a kind that took this share of her
+# health in one burst, or was in a fight that ended in CLOSE_CALLS.
+CAUTIOUS = ("split", "heal_first")
+CAUTIOUS_BURST_SHARE = 0.10
+CLOSE_CALLS = ("recalled", "died")
 MAX_TACTICS = 40
 TACTIC_SECONDS = 6 * 3600.0
 LINE_DELTA_MAX = 0.05
@@ -379,9 +384,12 @@ ERROR_LIMIT = 160
 SYSTEM_PROMPT = (
     "You coach a fantasy role-playing game character between fights. You get her "
     "recent fights as JSON lines: the place, the creature kinds that hit her with "
-    "their hits and worst burst, the outcome (won, retreated, recalled, held, died), "
-    "her lowest health, her mana and the tactic she used. Suggest at most 8 "
-    "adjustments. Each tactic is for one creature kind copied exactly from the "
+    "their hits, their worst burst and the share of her full health it took "
+    "(burst_share), her full health, the outcome (won, retreated, recalled, held, "
+    "died), her lowest health, her mana and the tactic she used. Judge damage by "
+    "burst_share, never by the number alone: under 0.10 is harmless, and a kind she "
+    "beats safely needs no tactic or \"engage\". A retreat alone is no danger. "
+    "Suggest at most 8 adjustments, or none. Each tactic is for one creature kind copied exactly from the "
     "fights: \"split\" (avoid fighting packs with it), \"engage\" (fight its packs "
     "with area spells while she stays healthy), or \"heal_first\" (top up before "
     "fighting it). You may also suggest a change of her flee or heal health line "
@@ -417,18 +425,20 @@ def _clean(text: Any, limit: int) -> str:
 
 def fight_note(row: dict[str, Any], messages: Iterable[Sequence[Any]], *,
                area: str = "", tactic: str = "", min_ratio: float | None = None,
-               sp_ratio: float | None = None) -> dict[str, Any]:
+               sp_ratio: float | None = None, maxhp: int = 0) -> dict[str, Any]:
     """One fight for the lessons: counts and kinds only (no player's name:
     the fight recorder never counts a player as an attacker)."""
     started, ended = _number(row.get("started")), _number(row.get("ended"))
     events = [event for event in damage_events(messages, ended + 1.0,
                                                max(1.0, ended - started + 2.0))
               if event[0] >= started - 1.0]
-    kinds: dict[str, dict[str, int]] = {}
+    kinds: dict[str, dict[str, float]] = {}
     for name in {event[2] for event in events}:
         own = [event for event in events if event[2] == name]
         kinds[name] = {"hits": len(own), "damage": sum(e[1] for e in own),
                        "burst": worst_burst(one_hitter(own))[0]}
+        if maxhp > 0:
+            kinds[name]["burst_share"] = round(kinds[name]["burst"] / maxhp, 2)
     top = sorted(kinds.items(), key=lambda item: -item[1]["damage"])[:NOTE_KINDS]
     note = {"ended": ended, "place": _clean(area or row.get("map", ""), 80),
             "outcome": _clean(row.get("outcome", ""), 20),
@@ -436,6 +446,8 @@ def fight_note(row: dict[str, Any], messages: Iterable[Sequence[Any]], *,
             "peak_attackers": int(_number(row.get("peak_attackers"))),
             "damage": int(_number(row.get("damage_taken"))),
             "kinds": {name: value for name, value in top}}
+    if maxhp > 0:
+        note["full_health"] = int(maxhp)
     if tactic:
         note["tactic"] = _clean(tactic, 40)
     if min_ratio is not None:
@@ -468,10 +480,26 @@ def build_request(model: str, notes: Sequence[dict[str, Any]]) -> dict[str, Any]
     }
 
 
+def harmless(kind: str, notes: Iterable[dict[str, Any]]) -> bool:
+    """Whether every fight with ``kind`` shows it cannot hurt her: known
+    bursts under CAUTIOUS_BURST_SHARE of her health and no close call.
+
+    Live, on 2026-12-23, the model told her every few minutes to avoid or
+    heal before two kinds whose worst burst was 29 of her 614 health: it
+    was never told how much health she has."""
+    fights = [(note, note["kinds"][kind]) for note in notes
+              if kind in (note.get("kinds") or {})]
+    return bool(fights) and all(
+        "burst_share" in entry and
+        _number(entry["burst_share"]) < CAUTIOUS_BURST_SHARE and
+        note.get("outcome") not in CLOSE_CALLS for note, entry in fights)
+
+
 def validate(answer: str, notes: Sequence[dict[str, Any]], now: float
              ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
     """The tactics and line suggestions of an answer that pass, and how
-    many items did not. A tactic's kind must be one of the fights' kinds;
+    many items did not. A tactic's kind must be one of the fights' kinds,
+    and one that holds her back not on a ``harmless`` one;
     a line change must be within LINE_DELTA_MAX."""
     try:
         data = json.loads(answer)
@@ -485,7 +513,8 @@ def validate(answer: str, notes: Sequence[dict[str, Any]], now: float
         kind = _clean(item.get("kind") if isinstance(item, dict) else "",
                       KIND_CHARACTERS).casefold()
         tactic = item.get("tactic") if isinstance(item, dict) else None
-        if kind not in seen_kinds or tactic not in TACTICS or kind in kinds:
+        if (kind not in seen_kinds or tactic not in TACTICS or kind in kinds or
+                tactic in CAUTIOUS and harmless(kind, notes)):
             rejected += 1
             continue
         kinds.add(kind)
