@@ -363,6 +363,8 @@ MAX_SAMPLED_SPELLS = 20
 MAX_SPELL_SAMPLES = 30
 # farm_analyzer.CADENCE_SAMPLES
 MAX_SPELL_GAPS = 60
+# farm_analyzer.HEAL_SAMPLES
+MAX_HEAL_SAMPLES = 30
 
 
 def load_spell_samples(value: Any) -> dict[str, dict]:
@@ -387,6 +389,15 @@ def load_spell_samples(value: Any) -> dict[str, dict]:
             if gaps:
                 samples[spell.casefold()[:64]]["gaps"] = gaps[-MAX_SPELL_GAPS:]
     return samples
+
+
+def load_heal_samples(value: Any) -> list[int]:
+    """Her saved landed heals (HP each), validated and bounded."""
+    if not isinstance(value, list):
+        return []
+    return [heal for heal in value
+            if isinstance(heal, int) and not isinstance(heal, bool) and
+            0 < heal <= 100_000][-MAX_HEAL_SAMPLES:]
 
 
 def load_build_state(value: Any) -> dict:

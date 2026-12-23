@@ -179,9 +179,9 @@ nearly unchanged. Live, Wizardry XP did not move for hours.
   the spell's mana cost; `regen_sp` (the client shows it per second); her
   max mana and the three-heal reserve; her mana crystal's capacity;
   `regen_hp`; her heal spell; and `--meditation` when she has that skill.
-  An analyzer with the server spell model (after v3.11.0) gets the spell
-  itself and counts the hits a cast lands by ring; the locked v3.11.0 gets
-  the mean hit per cast and the bar beyond the reserve (README, "Farming
+  An analyzer with the server spell model (after v3.11.0; the
+  locked v4.3.0 has it) gets the spell itself and counts the hits a cast
+  lands by ring; an older one gets the mean hit per cast and the bar beyond the reserve (README, "Farming
   analyzer"). Magic bullet deals weapon magic, which the locked
   analyzer cannot model, so it is passed as magic: understated only against
   the few monsters that resist magic. No monster archetype resists weapon
@@ -3079,7 +3079,7 @@ On 2026-11-25 she died four times in the Burnt Forest (level 37, 333
 health, a slash weapon, minor healing). Every Burnt Forest spot rated
 safety 1.0 and direct pack 1: authored spawns there stand more than three
 tiles apart, while packs of three to eight formed from wanderers, engaged
-radii, chases and her own retreats. The locked analyzer is now
+radii, chases and her own retreats. The analyzer locked then was
 atrinik/tools v3.11.0 (https://github.com/atrinik/tools/pull/35), whose
 encounter model rates a map by the packs a pull really brings, for a
 combat style, against her health and healing.
@@ -3122,8 +3122,9 @@ unchanged.
   - `--top` `ENCOUNTER_TOP` (5000), so its `results` hold every scored
     candidate and every ranked spot finds its rating.
 
-  It runs only once a heal has landed (with 0 HP/s every pull would rate
-  as unhealed and nearly every spot would warn), then for each new ranking,
+  It runs only once a heal has landed (her last 30 are kept in her
+  character memory, so right after a restart too; with 0 HP/s every pull
+  would rate as unhealed and nearly every spot would warn), then for each new ranking,
   and for another style or a 15% change in her healing at most every ten
   minutes (`encounter_due`, `encounters_differ`): none of these re-runs the
   ranking. Her ranking never waits for it. Its `ENCOUNTER_FIELDS` are copied
@@ -3135,8 +3136,8 @@ unchanged.
   2026-12-05), then kills it (`_cancel_encounters`), so the two never
   share her host's cores, and a result that outlives its ranking is
   dropped. A failed encounter run is logged, shown on the Farming tab
-  and retried after `RETRY_SECONDS` (15 minutes). Each run takes about 15
-  to 30 seconds.
+  and retried after `RETRY_SECONDS` (15 minutes). Each run takes about one
+  to one and a half minutes.
 - **Warnings** (warn only until 2026-12-05; since then also the spot
   choice's verdict, below). The farm circuit
   (`FarmCircuitTask._note_encounter`) records a `farm-spot-encounter`
@@ -3172,7 +3173,7 @@ She keeps farming the circuits, now with the warning.
 
 Accepted limits:
 
-- The encounter run is a second `nice`d analyzer process (about 15 to 30
+- The encounter run is a second `nice`d analyzer process (about 60 to 90
   s) after each ranking and on healing or style changes.
 - The thresholds are calibrated on one character and one zone, as is the
   analyzer's model.
@@ -3405,15 +3406,27 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
   (monster level 11 to 25: Slime Tunnels, the Strakewood and Eld Woods
   islands) rate 0.84 to 1.
 
+Since analyzer v4.3.0 (https://github.com/atrinik/tools/pull/49) the verdict
+sees casters and archers. v3.11.0 charged them a flat 20 or 12 health a pull,
+while one icestorm of an Underground City II sorcerer hits for about 100. On
+2026-12-23 it rated `underground_city_4_2_-1` 0.96 with a bad pull of 6, a
+pass, and she recalled out of every fight there within minutes; with her kit
+of that day v4.3.0 rates it 0.62. `underground_city_3_4_-1` (0.95, now 0.72)
+already failed on its bad pull of 7: she went there because nothing was rated
+yet after a restart. Her Burnt Forest farm `world_17_72` stays at 1.00. The
+limits are unchanged.
+
 Accepted limits: the thresholds are the warning's, calibrated on one
 character and one zone. Until the first encounter run since she started
-has rated a spot, unrated spots pass: after a restart (her heal samples
-are not persisted) or for a character without a landed heal spell no
-encounter run starts, so she may start towards a spot the rating then
-rules out; the next farm tick re-chooses, and a deadly one is left. While
-merged runs keep failing, or stop starting (no heal landed since a
-restart is not this case: then nothing was rated), carried ratings may be
-stale, from another build too. A caster ranking
+has rated a spot, unrated spots pass: for a minute or two after a
+restart's first ranking, until its encounter run is done, or while her
+memory holds no landed heal, she may start towards a spot the rating then
+rules out (until her heals were kept, 2026-12-23, every restart lasted until
+she landed one; the first restart onto that version still does). The kept
+heals are of every heal spell she casts, so a much better one is underrated
+until about 30 new heals have landed; the next farm tick re-chooses, and a deadly one is left. While
+merged runs keep failing, carried ratings may be stale, from another build
+too. A caster ranking
 profile is judged from her own state and the world graph's spell levels,
 so it applies from the first ranking after a restart. A caster ranking profile that her
 bar stops paying (depletion lowers her SP) switches the ranking back to her

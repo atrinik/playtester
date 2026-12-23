@@ -225,5 +225,5 @@ the difference, so an answer that only says "seen again" changes nothing.
   its file name, `web_server.GRAPH_LIBRARY`, `index.html`, `.gitattributes`
   if the pattern changes, `test_mind_graph.py` and `THIRD_PARTY_NOTICES.md`.
 - Start, Stop and Go here are the only controls, one tap away in both views.
-- Asset versions: `app.js?v=64`, `style.css?v=30` and
+- Asset versions: `app.js?v=65`, `style.css?v=30` and
   `cytoscape-3.35.1.min.js`. The home-lab role pins the first two exactly.

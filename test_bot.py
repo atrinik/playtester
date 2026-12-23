@@ -25852,7 +25852,7 @@ class FarmAnalyzerTests(unittest.TestCase):
                                     analyzer_has_spell_model)
 
         analyzer = self.analyzer()
-        # The locked v3.11.0 parser has none of the flags.
+        # A v3.11.0 parser has none of the flags.
         self.assertFalse(analyzer.spell_model)
         cli = analyzer.analyzer_root / "farming_analyzer" / "cli.py"
         cli.write_text("\n".join(f'parser.add_argument("{flag}")'
@@ -56653,6 +56653,8 @@ class BuildPerSpotTests(unittest.TestCase):
         self.assertEqual(circuit._choose_build(client).build, "single")
 
     def test_build_state_and_spell_samples_survive_a_restart(self):
+        from . import builds
+
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "state.json")
             client = AtrinikClient(ClientConfig(character="Sera", runtime_state_path=path))
@@ -56687,6 +56689,45 @@ class BuildPerSpotTests(unittest.TestCase):
             analyzer._load_samples(restored)
             self.assertEqual(restored.state.spell_samples["firestorm"],
                              {"hits": [12], "attack": "fire"})
+            # Her landed heals too: right after a restart her healing is
+            # known, so her farms are rated before she picks one.
+            now = time.time()
+            restored.state.player_tag = 7
+            restored.state.place_item(Item(tag=14, name="minor healing",
+                                           item_type=c.TYPE_SPELL, extra={"cost": 4}), 7)
+            restored.action_history = [
+                {"time": now - 1, "action": "fire", "detail": "minor healing direction=0"}]
+            restored.state.messages = [(now - 0.5, 0, "", "The spell heals you for 17 hp!")]
+            analyzer.observe_spells(restored)
+            analyzer._samples_saved_at -= analyzer.SAMPLE_SAVE_SECONDS
+            analyzer._load_samples(restored)
+            again = AtrinikClient(ClientConfig(character="Sera", runtime_state_path=path))
+            again.state.player_name = "Sera"
+            again.load_character_memory("Sera")
+            self.assertEqual(again.state.heal_samples, [17])
+            started = helper.analyzer()
+            started._load_samples(again, save=False)
+            self.assertEqual(started.heal_samples, [17])
+
+            async def rated_after_a_restart():
+                # The world of the farm tests, with her restored memory.
+                state = helper.client().state
+                state.player_name, again.state = "Sera", state
+                again.load_character_memory("Sera")
+                fresh = helper.analyzer()
+                try:
+                    self.assertTrue(fresh.poll(again))
+                    await fresh._task
+                    # No heal in this process: her saved ones start the run.
+                    self.assertTrue(fresh.poll(again))
+                    await fresh._encounter_task
+                    self.assertTrue(fresh.ratings_known, fresh.encounter_error)
+                finally:
+                    await fresh.close()
+
+            asyncio.run(rated_after_a_restart())
+            self.assertEqual(builds.load_heal_samples([5, True, -1, "9", 0, 8]), [5, 8])
+            self.assertEqual(builds.load_heal_samples({"a": 1}), [])
             for cleanup, args, kwargs in reversed(helper._cleanups):
                 cleanup(*args, **kwargs)
 
@@ -57533,7 +57574,7 @@ class BuildPerSpotTests(unittest.TestCase):
         ranking = aoe.arguments(spell_model=True)
         self.assertIn("--heal-amount", ranking)
         self.assertNotIn("--combat-style", ranking)
-        # The locked v3.11.0 analyzer: the mean hit per cast, the bar beyond
+        # An analyzer without the spell model (v3.11.0): the mean hit per cast, the bar beyond
         # the reserve, the crystal and the healing estimate.
         legacy = aoe.arguments(styled=True)
         for flag, expected in (("--damage-per-attack", "12.5"), ("--attack-delay", "1.38"),

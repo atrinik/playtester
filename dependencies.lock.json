@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "bundle_version": "protocol-v5.106.0-pathfinding-v5.48.0-content-v1.14.0-analyzer-v3.11.0-server-v5.99.0",
+  "bundle_version": "protocol-v5.106.0-pathfinding-v5.48.0-content-v1.14.0-analyzer-v4.3.0-server-v5.99.0",
   "inputs": {
     "content": {
       "repository": "atrinik/content",
@@ -67,14 +67,14 @@
     },
     "farming_analyzer": {
       "repository": "atrinik/tools",
-      "release": "v3.11.0",
-      "revision": "594c7591646ab4177824637fbe0c3219ed11c750",
+      "release": "v4.3.0",
+      "revision": "e7c035cf3418be35498a4e347b64f6d99485e172",
       "license": "MIT",
       "disposition": "external farm-ranking tool run as a separate process; not distributed",
-      "artifact": "atrinik-tools-farming-analyzer-3.11.0.tar.gz",
-      "url": "https://github.com/atrinik/tools/releases/download/v3.11.0/atrinik-tools-farming-analyzer-3.11.0.tar.gz",
-      "sha256": "650ad63727aee97cd3b4376e624241211f292c631f10591762ea6d25138e1afd",
-      "root": "atrinik-tools-farming-analyzer-3.11.0",
+      "artifact": "atrinik-tools-farming-analyzer-4.3.0.tar.gz",
+      "url": "https://github.com/atrinik/tools/releases/download/v4.3.0/atrinik-tools-farming-analyzer-4.3.0.tar.gz",
+      "sha256": "794c19fba6660cb3823390f0757155a2fcaea1c6cb2d6ab4e8d5330c003397fc",
+      "root": "atrinik-tools-farming-analyzer-4.3.0",
       "max_download_bytes": 1048576,
       "max_members": 200,
       "max_unpacked_bytes": 8388608,
