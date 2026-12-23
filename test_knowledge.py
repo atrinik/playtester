@@ -1442,7 +1442,9 @@ class CuriosityTests(unittest.TestCase):
 
         lead, path, _ = look()
         curiosity.errand_started(self.client, lead, path)
+        self.client.curiosity.last_outing = self.now[0]
         curiosity.errand_ended(self.client, False, "gave up")
+        self.assertTrue(self.client.curiosity.due())   # she looks around where she is
         self.assertEqual(len(left()), 4)            # a failure settles only its own
         self.now[0] += curiosity.ERRAND_SECONDS
         lead, path, _ = look()

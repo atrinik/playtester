@@ -780,6 +780,8 @@ def errand_ended(client: Any, ok: bool, detail: str) -> None:
     if ok:
         _visited_too(client, cur)
     cur.errand_lead = None
+    # Look around where she arrived at once.
+    cur.last_outing = float("-inf")
 
 
 def _visited_too(client: Any, cur: Curiosity) -> None:
@@ -801,5 +803,3 @@ def _visited_too(client: Any, cur: Curiosity) -> None:
         memory.set_leads_status(character, updates, timeout=0.25)
     except Exception:
         log.debug("lead statuses not kept", exc_info=True)
-    # Look around where she arrived at once.
-    cur.last_outing = float("-inf")
