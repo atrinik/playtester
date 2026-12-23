@@ -29,7 +29,8 @@ stays small, and the big picture follows from the small ones.
   runs without the interpreter.
 - **Off the event loop.** One daemon thread (``sera-journals``) does every
   request and database call, one request at a time and at least
-  ``PACE_SECONDS`` apart; the small pages share the background readers' gate
+  ``PACE_SECONDS`` apart; the large ones wait
+  while the owner chats; the small pages share the background readers' gate
   (local_model.BackgroundGate).
 - **An opinion, never a rule.** The dashboard and the Sera chat show the
   pages; nothing that decides what she does reads them. They stay in her

@@ -281,7 +281,7 @@ BUSY_MAX_WAIT = 15.0
 # While one of her journal's large pages holds that slot, the chat waits
 # for it to end first, at most this long.
 PAGE_MAX_WAIT = 90.0
-# The owner is using the chat for this long after a request (in_use).
+# The owner is using the chat for this long after a turn (in_use).
 IN_USE_SECONDS = 300.0
 
 
@@ -1286,6 +1286,7 @@ class SeraChat:
             except Exception:   # the chat never ends itself
                 log.exception("chat turn failed")
             finally:
+                self._asked_at = time.monotonic()
                 self.busy = False
 
     def _on_loop(self, coroutine: Any, timeout: float = TOOL_TIMEOUT) -> Any:
@@ -1547,7 +1548,9 @@ class SeraChat:
         more without streaming. An HTTP 429 (the gateway's one slot still
         busy, as with a request given up on) is asked once more after
         min(Retry-After, BUSY_MAX_WAIT) seconds (BUSY_WAIT without one),
-        when the deadline leaves room; a second 429 is Refused."""
+        when the deadline leaves room; a second 429 is Refused. While one
+        of her journal's large pages runs, it waits for that one first
+        (PAGE_MAX_WAIT)."""
         self._asked_at = time.monotonic()
         try:
             return self._complete(messages, tools=tools, max_tokens=max_tokens,

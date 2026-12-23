@@ -293,6 +293,10 @@ class ProposalTests(unittest.TestCase):
         bad = argparse.Namespace(chat_url="ftp://x", chat_model="medium", chat_key_file=None)
         with self.assertLogs("atrinik_bot.cli", "ERROR"):
             self.assertFalse(build_chat(None, None, bad).active)
+        # A chat that is on is what her journal's large pages wait for.
+        client = SimpleNamespace()
+        on = argparse.Namespace(**{**vars(args), "chat_url": "http://large.invalid"})
+        self.assertIs(build_chat(client, None, on), client.owner_chat)
         with self.assertRaisesRegex(sera_chat.ChatConfigError, "chat URL"):
             sera_chat.build("ftp://x", client=None, graph=None)
 

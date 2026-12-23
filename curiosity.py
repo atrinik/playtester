@@ -43,7 +43,8 @@ residents not out of her league, no recent death or pack failure on the
 way) and only to a map whose difficulty is at most her level: of a place,
 the map she would enter it by. Being anywhere in a place is a visit, for
 every lead that names it. A lead is
-tried once (its status: errand, then visited or failed; unresolved when it
+tried once (its status: errand, then visited or failed; open again when no
+safe way leads there from where she is; unresolved when it
 names nothing she can walk to, looked at once more each time the bot
 starts). Her curiosity looks around when she
 arrives. Her rules overrule both: any unsafe state ends the walk as it
@@ -162,6 +163,7 @@ class Curiosity:
         self.last_errand = float("-inf")
         self.next_errand_look = float("-inf")
         self.errand_lead: int | None = None
+        self.errand_from = ""
         # The map names of the graph last looked at, and whether this
         # process has read the unresolved leads again.
         self.places: Places | None = None
@@ -169,6 +171,8 @@ class Curiosity:
         # Leads whose way a look checked, and when: skipped for
         # ERRAND_RECHECK_SECONDS so later leads get their turn.
         self.checked: dict[int, float] = {}
+        # When each lead's way was last checked, kept: the order of a look.
+        self.errand_tried: dict[int, float] = {}
         self.attacked: dict[str, int] = {}
         # How often she looked for an outing (outing), found nothing new
         # near, went, finished, and why outings ended early.
@@ -706,6 +710,9 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
                 resolve_lead(graph, lead, cur.places) is not None:
             updates.append((lead["id"], "open", ""))
             leads.append(lead)
+    # The ones never tried first, then the one tried longest ago: a lead
+    # that stays open must not come before the rest each time.
+    leads.sort(key=lambda lead: cur.errand_tried.get(int(lead["id"]), float("-inf")))
     here = client.state.map.path
     chosen = None
     routes = 0
@@ -726,7 +733,7 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
                 now - cur.checked.get(int(lead["id"]), float("-inf")) < ERRAND_RECHECK_SECONDS:
             continue
         routes += 1
-        cur.checked[int(lead["id"])] = now
+        cur.checked[int(lead["id"])] = cur.errand_tried[int(lead["id"])] = now
         # Of a place, the map she would enter it by: a farther one within her
         # level may lie behind those that are not.
         path = maps[0] if len(maps) == 1 else _nearest(client, graph, maps)
@@ -774,6 +781,7 @@ def errand_started(client: Any, lead: dict[str, Any], path: str) -> None:
     cur = state(client)
     cur.last_errand = cur.clock()
     cur.errand_lead = int(lead["id"])
+    cur.errand_from = client.state.map.path
     _set_status(client, lead["id"], "errand", f"walking to {path}")
     recorder = getattr(client, "record_action", None)
     if recorder is not None:
@@ -789,11 +797,13 @@ def errand_ended(client: Any, ok: bool, detail: str) -> None:
         # Live, on 2026-12-23: every lead that ever failed did so on a farm
         # among maps an optional trip avoids. It stays open, is looked at
         # again after ERRAND_RECHECK_SECONDS (next_errand's ``checked``),
-        # and no hour is spent on it: she never set out.
+        # and no hour is spent on it when she never left the map.
         _set_status(client, cur.errand_lead, "open", detail)
         if recorder is not None:
             recorder("lead-errand-later", f"{cur.errand_lead}: {detail}")
-        cur.errand_lead, cur.last_errand = None, float("-inf")
+        cur.errand_lead = None
+        if client.state.map.path == cur.errand_from:
+            cur.last_errand = float("-inf")
         return
     _set_status(client, cur.errand_lead, "visited" if ok else "failed", detail)
     if recorder is not None:
