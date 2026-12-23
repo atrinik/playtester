@@ -16121,7 +16121,7 @@ class FarmCircuitTask(BotTask):
                       0.0 <= now - at < FARM_QUARANTINE_MEMORY_SECONDS]
             steps = self.FARM_REPEAT_QUARANTINE_SECONDS
             seconds = steps[min(len(before), len(steps) - 1)]
-        self._note_quarantine(client, key, now)
+        self._note_quarantine(client, [key], now)
         # A longer quarantine already in place is never shortened.
         until = max(time.time() + seconds, float(
             client.state.farm_zone_quarantine.get(path, 0.0) or 0.0))
@@ -16138,16 +16138,16 @@ class FarmCircuitTask(BotTask):
                     seconds / 3600, path, reason)
 
     @staticmethod
-    def _note_quarantine(client: AtrinikClient, key: str, now: float) -> None:
-        """Remember that a farm map was quarantined, and why (``key``)."""
+    def _note_quarantine(client: AtrinikClient, keys: list[str], now: float) -> None:
+        """Remember that farm maps were quarantined, and why (``keys``)."""
         note = getattr(client, "note_farm_quarantine", None)
         if note is not None:
-            note(key, now)
+            note(keys, now)
             return
         history = getattr(client.state, "farm_quarantine_history", None)
         history = history if isinstance(history, dict) else {}
         client.state.farm_quarantine_history = {
-            **history, key: [*history.get(key, ()), now]}
+            **history, **{key: [*history.get(key, ()), now] for key in keys}}
 
     def _quarantine_farm_area(self, client: AtrinikClient, path: str,
                               reason: str, *, seconds: float) -> None:
@@ -16168,8 +16168,8 @@ class FarmCircuitTask(BotTask):
         quarantine = client.state.farm_zone_quarantine
         for each in maps:
             quarantine[each] = max(float(quarantine.get(each, 0.0) or 0.0), until)
-            self._note_quarantine(client, f"held|{each}", time.time())
-        # One persist for the whole area: the setter saves every entry.
+        # One persist each for the whole area's notes and its quarantine.
+        self._note_quarantine(client, [f"held|{each}" for each in maps], time.time())
         setter = getattr(client, "quarantine_farm_zone", None)
         if setter is not None:
             setter(maps[-1], quarantine[maps[-1]])
