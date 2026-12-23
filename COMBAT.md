@@ -2639,8 +2639,10 @@ shared by the farm map and the walk's recall):
     heal counted, would take her to the hard floor; or
   - **a threat not clearly weaker:** some threat near her is not
     outclassed (`FarmTask.weak_threat_count`: its authored level more
-    than `OUTCLASSED_LEVEL_GAP`, 10, below hers, judged one by one; an
-    unknown or rerolled level, or a caster of the map, is never weaker).
+    than `OUTCLASSED_LEVEL_GAP`, 10, below hers, judged one by one; a
+    rerolled level counts as the highest it can roll,
+    `WorldGraph.highest_level`; an unknown level, or a caster of the map,
+    is never weaker).
     The walk's pack rule (three outclassed count again) does not apply
     here: the damage they do judges them.
 
@@ -3603,11 +3605,14 @@ below it was never reached; 100 of the 102 attacks on her missed.
   (two within 6). One she is not there for is a passer-by she leaves
   alone unless it blocks her way (below, "Passers-by on the way"); it
   still counts as a threat for retreats and the critical escape. Never
-  outclassed: a creature of unknown level; an authored caster of the map
-  or of a map tiled to it (`area_caster_identities`); and a monster whose spawn rerolls its level
-  from the map's difficulty (`item_condition`, server `spawn_point.c`;
-  `WorldGraph.level_rerolled`), whose authored level says nothing (the
-  difficulty 60 world_2_67_-2 spawns ghouls authored at a low level).
+  outclassed: a creature of unknown level, and an authored caster of the map
+  or of a map tiled to it (`area_caster_identities`). A monster whose spawn
+  rerolls its level from the map's difficulty (`item_condition`, server
+  `spawn_point.c`; `WorldGraph.level_rerolled`) counts at the highest level
+  it can roll there (`WorldGraph.highest_level`: a quarter and 4 above the
+  difficulty): the difficulty 60 world_2_67_-2 spawns ghouls authored at a
+  low level, while the big rats of a difficulty 3 map stay under level 8
+  (live, on 2026-12-23, two of them held her at level 66).
   `OUTCLASSED_PACK` (3) or more outclassed creatures within 4 tiles are a
   pack again: then none is outclassed (unless her farm's cone can hurt
   none of them: below). The protections against dangerous
@@ -4285,7 +4290,7 @@ She waited for things to leave. Where she is in no other danger she now acts.
   patrol instead of backing away, while she is at or above her heal line and
   her heals keep up. A hostile in view that has the name of a recent attacker,
   or is within `RETREAT_HOLD_DISTANCE`, keeps the retreat; so does any hostile
-  in view while the hits name no creature (an arrow, a spell). The unseen-contact
+  in view while the hits name no authored creature (an arrow, a spell). The unseen-contact
   retreat takes another way when its remembered one is closed.
 - **A kind that out-healed her** is not fought; her patrol goes round its
   detection radius where a way does, and keeps out of it for `WARY_SECONDS`
@@ -4299,7 +4304,7 @@ She waited for things to leave. Where she is in no other danger she now acts.
 - **On a walk, one that stands in her way** (`_hostile_in_way`,
   `navigation-hostile-in-way`). No way goes round it: she fights it, hit or
   not, as she does a passer-by in her way. Only one in her league (its
-  authored level known, not rerolled by its spawn, and under `DANGEROUS_LEVEL_GAP` (4) above hers, not a
+  level known (`WorldGraph.highest_level`) and under `DANGEROUS_LEVEL_GAP` (4) above hers, not a
   kind that out-healed her), with nothing else but passers-by within
   `PASSER_CLEAR`, at or above her heal line, and on no care crossing or
   critical escape. It stays her fight while alone and in reach, down to her
@@ -4475,7 +4480,7 @@ without looting one.
   hits of the last 10 s took at most 5% of her maximum, every hostile
   within four squares is outclassed by the walks' rule
   (`NavigateThenTask.outclassed_in`: more than 10 levels below her, never
-  a caster, a rerolled level or three within four tiles), one is within
+  a caster or three within four tiles), one is within
   two, and whatever hit or missed her in those 10 s is one of them. Then
   only the corpse under or beside her: no farm detour, probe or ground
   walk; empty and searched

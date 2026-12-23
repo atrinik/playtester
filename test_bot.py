@@ -12665,11 +12665,31 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                      {"bystander": (20, -4, "ghoul")},
                      # Close by, whatever its name; and a shooter, whose
                      # hits name only the missile.
-                     {"bystander": (None, 4, "skeleton priest")},
+                     {"bystander": (None, -1, "skeleton priest")},
                      {"bystander": (20, -4, "skeleton priest"),
                       "hit": "arrow hit you for 9 damage."}):
             with self.subTest(case):
-                self.assertFalse(any(self._under_unseen_fire(**case)[1]))
+                asked = self._under_unseen_fire(**case)[1]
+                self.assertTrue(asked)
+                self.assertFalse(any(asked))
+
+    def test_a_creature_only_a_map_names_is_no_missile(self):
+        from .tasks import authored_monster_speeds
+        client = self._combat_client()
+        client.world_graph = built_graph()
+        self.assertNotIn("charred treant", authored_monster_speeds())
+        task = self._corridor_retreat(client)
+        m = client.state.map
+        m.tiles.clear()
+        m.tile(16, 8).objects[3] = MapObject(3, 1, 0, 0, name="ghoul",
+                                             target_id=300, target_hp=100)
+        start = time.monotonic()
+        for hit, farms in (("charred treant hit you for 9 damage.", True),
+                           ("arrow hit you for 9 damage.", False)):
+            with self.subTest(hit):
+                client.state.messages = [(time.time(), 2, "ff0000", hit)]
+                task._unseen_contact = (m.path, start - 20, start - 1)
+                self.assertEqual(task.unseen_farm_on(client, start), farms)
 
     def test_retreat_from_the_unseen_leaves_a_dead_end(self):
         client = self._combat_client()
@@ -15638,7 +15658,34 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             "lava golem")
         self.assertEqual(task._outclassed_ids(client, threats), set())
 
-    def test_a_spawn_rerolled_from_map_difficulty_is_never_outclassed(self):
+    def test_rats_rolled_from_an_easy_map_are_no_pack(self):
+        # Live, on 2026-12-23, at level 66: two big rats, their levels
+        # rolled from a map of difficulty 3, held her for twelve minutes.
+        graph = built_graph()
+        path = "/shattered_islands/world_0_68_-1"
+        self.assertTrue(graph.level_rerolled("big rat", map_path=path))
+        self.assertEqual(graph.highest_level("big rat", map_path=path), 7)
+        self.assertEqual(graph.highest_level(
+            "ghoul", map_path="/shattered_islands/world_2_67_-2"), 79)
+        client = self._combat_client()
+        m = client.state.map
+        m.tiles.clear()
+        m.path, m.world_x, m.world_y = path, 10, 19
+        task = NavigateThenTask(
+            graph, "/shattered_islands/world_1_67_-2",
+            BuyGroundItemsTask(r"^staple food$", 5), combat_approach=True)
+        threats = []
+        for target_id, x, y in ((950, 10, 13), (951, 8, 14)):
+            rat = MapObject(3, 1, 0, 0, name="big rat", target_id=target_id,
+                            target_hp=100)
+            view = 8 + x - 10, 8 + y - 19
+            m.tile(*view).objects[3] = rat
+            threats.append((6, *view, rat))
+        for level, outclassed in ((66, {950, 951}), (15, set())):
+            client.state.stats["level"] = level
+            self.assertEqual(task._outclassed_ids(client, threats), outclassed)
+
+    def test_a_spawn_rerolled_from_a_hard_map_is_not_outclassed(self):
         """world_2_67_-2 (difficulty 60) spawns ghouls authored at a low
         level with item_condition: the server rerolls their level from the
         map's difficulty, so at level 37 she does not discount them."""
@@ -15840,8 +15887,10 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             self._golem_at(client, 17, target_id=902)
 
         def rerolled(client, task):
-            task.navigation.graph.level_rerolled = (
-                lambda *names, **kwargs: True)
+            # From a map of difficulty 60: up to level 79 for all she knows.
+            graph, path = task.navigation.graph, client.state.map.path
+            graph.nodes[path].difficulty = 60
+            graph.map_rerolled_monsters[path] = {"lava golem"}
 
         for level, change in ((50, rerolled), (50, out_healed), (50, hurt), (50, company),
                               (58, None), (0, None)):

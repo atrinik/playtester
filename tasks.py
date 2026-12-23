@@ -12416,8 +12416,10 @@ class FarmTask(BotTask):
         attackers = recent_hostile_attackers(client)
         # A missile's or a spell's hit names it, not who sent it, and a
         # blocked blow names nobody here: then it may be anyone in view.
-        known = authored_monster_speeds()
-        nameless = not attackers or any(name not in known for name in attackers)
+        # The maps name creatures the archetypes do not (is_monster).
+        named = getattr(getattr(client, "world_graph", None), "is_monster",
+                        authored_monster_speeds().__contains__)
+        nameless = not attackers or not all(map(named, attackers))
         cx, cy = m.width // 2, m.height // 2
         return not any(
             nameless or

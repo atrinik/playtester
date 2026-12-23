@@ -1617,6 +1617,27 @@ class WorldGraph:
         return any(normalized & self.map_rerolled_monsters.get(path, set())
                    for path in paths)
 
+    def highest_level(self, *identities: str, map_path: str) -> int:
+        """The highest level this monster can have on this map or one tiled
+        to it, 0 when unknown: its authored level, or the most the server
+        rolls from the difficulty of a map that rerolls it (spawn_point.c:
+        one above the purple of exp.c's level_color, which is within a
+        quarter and 4 of the difficulty)."""
+        level = self.monster_level(*identities, map_path=map_path)
+        if not self.level_rerolled(*identities, map_path=map_path):
+            return level
+        normalized = {self._semantic_name(value) for value in identities if value}
+        node = self.nodes.get(map_path)
+        for path in (map_path, *(edge.destination for edge in getattr(node, "edges", ())
+                                 if edge.kind == "tile")):
+            if not normalized & self.map_rerolled_monsters.get(path, set()):
+                continue
+            difficulty = int(getattr(self.nodes.get(path), "difficulty", 0) or 0)
+            if difficulty <= 0:
+                return 0
+            level = max(level, difficulty * 5 // 4 + 4)
+        return level
+
     def is_monster(self, name: str) -> bool:
         """Whether a name (as in "<name> hit you") is an authored monster
         kind: a monster archetype, or a monster placed on a map, by name,
@@ -8189,10 +8210,11 @@ class NavigateThenTask(BotTask):
 
         One is outclassed when its authored level (the world graph's, for
         this map and the maps tiled to it) is known and more than
-        OUTCLASSED_LEVEL_GAP below hers. An unknown level always counts, as
-        does a monster whose spawn rerolls its level from the map's
-        difficulty (WorldGraph.level_rerolled) and an authored caster of
-        the map. OUTCLASSED_PACK or more of them within 4 tiles count
+        OUTCLASSED_LEVEL_GAP below hers; for a monster whose spawn rerolls
+        its level from the map's difficulty, the highest it can roll
+        (WorldGraph.highest_level; live, on 2026-12-23, two big rats of a
+        difficulty 3 map held her, at level 66, for twelve minutes). An
+        unknown level always counts, as does an authored caster of the map. OUTCLASSED_PACK or more of them within 4 tiles count
         again: none is outclassed then, unless ``futile`` (her spell cannot
         hurt it) holds for every one of them (owner decision, 2026-12-11:
         a pack her spell cannot hurt is passed as its members are).
@@ -8206,11 +8228,10 @@ class NavigateThenTask(BotTask):
         their 102 attacks missed.
         """
         player_level = int(client.state.stats.get("level", 0) or 0)
-        resolver = getattr(graph, "monster_level", None)
+        resolver = getattr(graph, "highest_level", None)
         if resolver is None or player_level <= cls.OUTCLASSED_LEVEL_GAP:
             return set()
         m = client.state.map
-        rerolled = getattr(graph, "level_rerolled", None)
         node = getattr(graph, "nodes", {}).get(m.path)
         # Casters of this map and of the maps tiled to it, as for levels.
         casters = area_caster_identities(node, tiled_neighbours(graph, node))
@@ -8219,9 +8240,7 @@ class NavigateThenTask(BotTask):
             obj = threat[3]
             visual = map_object_visual_name(client, obj)
             if ({WorldGraph._semantic_name(obj.name),
-                 WorldGraph._semantic_name(visual)} & casters or
-                    (rerolled is not None and
-                     rerolled(obj.name, visual, map_path=m.path))):
+                 WorldGraph._semantic_name(visual)} & casters):
                 continue
             level = resolver(obj.name, visual, map_path=m.path)
             if 0 < level < player_level - cls.OUTCLASSED_LEVEL_GAP:
@@ -8370,14 +8389,9 @@ class NavigateThenTask(BotTask):
                      else self.safety.heal_below):
             return None
         if held != obj.target_id:
-            resolver = getattr(self.navigation.graph, "monster_level", None)
+            resolver = getattr(self.navigation.graph, "highest_level", None)
             level = resolver(obj.name, map_object_visual_name(client, obj),
                              map_path=m.path) if resolver else 0
-            rerolled = getattr(self.navigation.graph, "level_rerolled", None)
-            if (rerolled is not None and rerolled(
-                    obj.name, map_object_visual_name(client, obj),
-                    map_path=m.path)):
-                return None  # its authored level says nothing
             if (not 0 < level < int(stats.get("level", 0) or 0) +
                     self.DANGEROUS_LEVEL_GAP or
                     FarmTask.out_of_league(client, obj) or
