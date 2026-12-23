@@ -2033,20 +2033,23 @@ class WebControlServer:
             # it and the names of the others (Sera's chat tool).
             params = parse_qs(query, keep_blank_values=True)
             character = getattr(self.client, "_memory_character", "")
-            pages, busy = [], False
-            if character:
+            memory = self.client._memory_store() if character else None
+
+            def read() -> bytes:
+                pages, busy = [], False
                 try:
-                    pages = await asyncio.to_thread(
-                        lambda: self.client._memory_store().journals(
-                            character, timeout=KNOWLEDGE_READ_TIMEOUT))
+                    if memory is not None:
+                        pages = memory.journals(character, timeout=KNOWLEDGE_READ_TIMEOUT)
                 except sqlite3.OperationalError:
                     busy = True
-            answer = (journals.select(pages, params["name"][0], _limit(params, "limit", 5))
-                      if "name" in params else
-                      {"pages": [{k: v for k, v in page.items() if k != "notes_hash"}
-                                 for page in pages]})
-            await self._reply(writer, 200, _json_bytes({
-                **answer, "busy": busy, "writer": _journal_status(self.client)}))
+                answer = (journals.select(pages, params["name"][0], _limit(params, "limit", 5))
+                          if "name" in params else
+                          {"pages": [{k: v for k, v in page.items() if k != "notes_hash"}
+                                     for page in pages]})
+                return _json_bytes({**answer, "busy": busy,
+                                    "writer": _journal_status(self.client)})
+
+            await self._reply(writer, 200, await asyncio.to_thread(read))
             return
         if method == "GET" and path == "/api/search":
             # Her embedding index (embeddings.py), read-only:

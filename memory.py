@@ -1184,13 +1184,12 @@ class BotMemory:
     JOURNAL_COLUMNS = ("key", "kind", "name", "parent", "view", "summary", "text",
                        "model", "notes_hash", "created_at", "updated_at", "revision")
 
-    def save_journal(self, character: str, page: dict[str, Any], *,
-                     timeout: float = 10.0) -> None:
-        """Write one journal page (journals.py), or write it again: its
+    def save_journals(self, character: str, pages: list[dict[str, Any]], *,
+                      timeout: float = 10.0) -> None:
+        """Write journal pages (journals.py), or write them again: a page's
         first date is kept and its revision goes up."""
-        at = float(page["at"])
         with self._connect(timeout) as db:
-            db.execute(
+            db.executemany(
                 """INSERT INTO journals
                        (server, account, character, key, kind, name, parent, view,
                         summary, text, model, notes_hash, created_at, updated_at)
@@ -1201,10 +1200,24 @@ class BotMemory:
                        summary = excluded.summary, text = excluded.text,
                        model = excluded.model, notes_hash = excluded.notes_hash,
                        updated_at = excluded.updated_at, revision = revision + 1""",
-                (self.server, self.account, character.casefold(),
-                 *(str(page[k]) for k in ("key", "kind", "name", "parent", "view",
-                                          "summary", "text", "model", "notes_hash")),
-                 at, at))
+                [(self.server, self.account, character.casefold(),
+                  *(str(page[k]) for k in ("key", "kind", "name", "parent", "view",
+                                           "summary", "text", "model", "notes_hash")),
+                  float(page["at"]), float(page["at"])) for page in pages])
+
+    def tidy_journals(self, character: str, drop: Iterable[str], parents: dict[str, str], *,
+                      timeout: float = 10.0) -> None:
+        """Delete these journal pages, and put others under another page."""
+        scope = self.server, self.account, character.casefold()
+        with self._connect(timeout) as db:
+            db.executemany(
+                """DELETE FROM journals
+                   WHERE server = ? AND account = ? AND character = ? AND key = ?""",
+                [(*scope, key) for key in drop])
+            db.executemany(
+                """UPDATE journals SET parent = ?
+                   WHERE server = ? AND account = ? AND character = ? AND key = ?""",
+                [(parent, *scope, key) for key, parent in parents.items()])
 
     def journals(self, character: str, *, timeout: float = 10.0) -> list[dict[str, Any]]:
         """Every journal page, by kind and name."""

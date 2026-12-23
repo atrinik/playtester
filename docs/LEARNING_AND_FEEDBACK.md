@@ -2205,14 +2205,18 @@ under it: the pages grow from the bottom up and each request stays small.
 | Island, world | the same | the chat's large model | 8 h | the same |
 
 A page is written again only when its notes changed (a hash of them is kept;
-fight counts are rounded, so one more fight changes nothing). The
+fight counts are rounded and texts are listed by when she first read them, so
+one more fight or hearing the same words again changes nothing). A page whose
+subject is gone for an hour is dropped. New pages come before rewrites. The
 `sera-journals` thread sends one request at a time, 60 s apart; the small
 model's go through the background readers' gate. It needs no flag, endpoint
 or key of its own and is off without the interpreter. Without a chat model
-the interpreter's writes every page.
+the interpreter's writes every page. A model that does not answer holds up
+only its own pages.
 
 **What keeps them true.** The prompt allows only the notes. A sentence that
-names something the notes do not (a capitalised word) is dropped, and an
+names something the notes do not (a capitalised word other than its first) is
+dropped, and an
 answer with too little left is no page. Where all she has is numbers (a
 creature, a place she only fought in) no model writes: in trials on her real
 memory both gave them moods, sounds and fights no note held. For the same

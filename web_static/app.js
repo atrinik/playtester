@@ -2787,7 +2787,7 @@ async function pollMind(now = false) {
       fetch("/api/journals", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
     ]);
     // A busy memory sends no pages: the last ones stay.
-    if (j && !(j.busy && mind.journals)) mind.journals = j;
+    if (j && !j.busy) mind.journals = j;
     if (k) mind.knowledge = keepAnswer(mind.knowledge, k, Date.now());
     if (f) mind.feedback = f;
     // Never answered yet: say so rather than leave "Loading…".

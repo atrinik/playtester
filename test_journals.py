@@ -94,6 +94,21 @@ class JournalPageTests(unittest.TestCase):
         self.assertEqual(digests(60), digests(61))
         self.assertNotEqual(digests(60), digests(600))
 
+    def test_hearing_a_text_again_changes_no_page(self):
+        rows = [{**one, "id": index, "first_at": float(index)} for index, one in enumerate(
+            memories().rows + [row("npc", "Odo", "/moss/town", "The bog is deep. " * 8)])]
+        def digests(order):
+            return {key: one.digest for key, one in self.found(rows=order).items()}
+        self.assertEqual(digests(rows), digests(rows[::-1]))
+
+    def test_a_region_of_one_short_talk_claims_no_fights(self):
+        found = self.found(rows=[row("npc", "Odo", "/moss/town", "Hello.")])
+        self.assertIsNone(found["region:fenton"].page)
+
+    def test_counts_are_never_rounded_up(self):
+        self.assertEqual([journals.roughly(n) for n in (0, 4, 5, 9, 45, 50, 199, 9000)],
+                         ["0", "4", "5", "over 5", "over 20", "50", "over 100", "over 5000"])
+
     def test_a_creature_is_judged_by_her_fights_and_leaves_out_the_peaceful(self):
         found = self.found()
         self.assertNotIn("creature:heron", found)
@@ -171,6 +186,7 @@ class JournalWriterTests(unittest.TestCase):
         self.now = 1000.0
         self.asked: list[tuple[str, str]] = []
         self.fail: set[str] = set()
+        self.useless = False
         self.found = memories()
 
     def transport(self, url, headers, body, timeout):
@@ -181,6 +197,8 @@ class JournalWriterTests(unittest.TestCase):
             return 503, b"{}"
         text = answer("I know this place and its people well enough by now. " * 4, "unsure",
                       "I know it well.")
+        if self.useless:
+            text = "{}"
         return 200, json.dumps({"choices": [{
             "finish_reason": "stop", "message": {"content": text}}]}).encode()
 
@@ -197,6 +215,9 @@ class JournalWriterTests(unittest.TestCase):
     def run_for(self, writer, turns: int = 30):
         for _ in range(turns):
             self.now += max(1.0, min(60.0, writer.step()))
+
+    def found_keys(self):
+        return [one.key for one in journals.subjects(graph(), self.found)]
 
     def pages(self) -> dict[str, dict]:
         return {p["key"]: p for p in self.memory.journals("Sera")}
@@ -249,8 +270,80 @@ class JournalWriterTests(unittest.TestCase):
         status = writer.status()
         self.assertGreater(status["errors"], 0)
         self.assertTrue(status["last_error"])
-        # Each once, then not before the retry time.
-        self.assertEqual(sum(host == LARGE for host, _ in self.asked), 5)
+        # Asked less and less often.
+        self.assertLess(sum(host == LARGE for host, _ in self.asked), 10)
+        self.fail.clear()
+        self.now += journals.BACKOFF_MAX
+        self.run_for(writer)
+        self.assertEqual(len(self.pages()), 7)
+
+    def test_the_large_pages_go_on_without_the_small_model(self):
+        self.fail.add(SMALL)
+        self.run_for(self.writer())
+        self.assertEqual(set(self.found_keys()) - set(self.pages()), {"person:odo"})
+
+    def test_a_page_of_no_use_is_asked_for_ever_less_often(self):
+        self.useless = True
+        writer = self.writer(big_url="", big_model="")
+        self.run_for(writer, 40)
+        asked = len(self.asked)
+        self.assertEqual(asked, 6)
+        self.now += journals.RETRY_SECONDS
+        self.run_for(writer, 40)
+        self.assertEqual(len(self.asked), 2 * asked)
+        self.now += journals.RETRY_SECONDS
+        self.run_for(writer, 10)
+        self.assertEqual(len(self.asked), 2 * asked)
+
+    def test_a_busy_gate_costs_no_second_look_at_her_memory(self):
+        gate = BackgroundGate(clock=lambda: 0.0)
+        writer = self.writer(gate=gate)
+        looks = []
+        look = writer.memories
+        writer.memories = lambda *args: looks.append(1) or look(*args)
+        writer.step()
+        gate.acquire()
+        for _ in range(5):
+            self.assertGreater(writer.step(), 0.0)
+        self.assertEqual((len(looks), self.asked), (2, []))
+        gate.release()
+        writer.step()
+        self.assertEqual(self.asked, [(SMALL, "small")])
+
+    def test_a_page_goes_with_its_subject_and_moves_with_its_place(self):
+        writer = self.writer()
+        self.run_for(writer)
+        self.assertEqual(self.pages()["person:odo"]["parent"], "region:fenton")
+        self.found.rows[0]["map"] = "/moss/bog"
+        self.found.fights.clear()
+        self.found.rows.append(row("sign", "", "/moss/bog", "Deep water."))
+        self.run_for(writer, 3)
+        self.assertEqual(self.pages()["person:odo"]["parent"], "place:fen|Black Bog")
+        self.assertIn("creature:bog toad", self.pages())
+        self.now += journals.GONE_SECONDS
+        self.run_for(writer, 3)
+        self.assertNotIn("creature:bog toad", self.pages())
+
+    def test_the_configured_writer_knows_her_level(self):
+        writer = journals.build(SMALL, model="small", key_file=None, graph=graph(),
+                                store=lambda: self.memory, character=lambda: "Sera",
+                                level=lambda: 66)
+        self.assertEqual(writer.memories(self.memory, "Sera").level, 66)
+
+    def test_the_bot_starts_it_with_the_interpreter_only(self):
+        from .cli import start_journals
+        args = SimpleNamespace(interpreter_url=SMALL, interpreter_model="small",
+                               interpreter_key_file=None, chat_url=LARGE,
+                               chat_model="large", chat_key_file=None)
+        for active in (False, True):
+            client = SimpleNamespace(
+                interpreter=SimpleNamespace(active=active), _memory_store=lambda: self.memory,
+                state=SimpleNamespace(stats={"level": 66}))
+            start_journals(client, args, SimpleNamespace(nodes={}))
+            self.assertEqual(hasattr(client, "journals"), active)
+        self.addCleanup(client.journals.stop)
+        self.assertEqual((client.journals.model, client.journals.big_model, client.journals.level()),
+                         ("small", "large", 66))
 
     def test_without_a_chat_model_the_interpreters_writes_every_page(self):
         self.run_for(self.writer(big_url="", big_model=""))

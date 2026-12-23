@@ -41535,10 +41535,10 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             self.client.load_character_memory("Sera")
             for key, kind, name in (("world:", "world", "Atrinik"), ("person:odo", "person", "Odo"),
                                     ("person:ada", "person", "Ada")):
-                self.client._memory_store().save_journal("Sera", {
+                self.client._memory_store().save_journals("Sera", [{
                     "key": key, "kind": kind, "name": name, "parent": "", "view": "kind",
                     "summary": name, "text": f"I met {name}.", "model": "m",
-                    "notes_hash": "h", "at": 1.0})
+                    "notes_hash": "h", "at": 1.0}])
             for query, names in (("", ["Ada", "Odo", "Atrinik"]), ("?name=odo", ["Odo"]),
                                  ("?name=", ["Atrinik"]), ("?name=nobody", [])):
                 with self.subTest(query):

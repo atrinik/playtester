@@ -101,6 +101,9 @@ REWRITE_SECONDS = 3 * 3600.0
 BIG_REWRITE_SECONDS = 8 * 3600.0
 # A page whose request failed or whose answer was no use waits this long.
 RETRY_SECONDS = 3600.0
+# A page whose subject has been gone this long is dropped (at a start the
+# content is read late, and a place may lack some of its texts until then).
+GONE_SECONDS = 3600.0
 BACKOFF_START = 15.0
 BACKOFF_MAX = 600.0
 ERROR_LIMIT = 160
@@ -185,9 +188,21 @@ def roughly(count: int) -> str:
     """A count in words that stay the same while it grows a little."""
     if count < 5:
         return str(count)
-    step = next(s for s in (5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10**9)
-                if count < s * 2 or s == 10**9)
+    step = max(s for s in (5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000) if s <= count)
     return f"over {step}" if count > step else str(step)
+
+
+def _most(item: tuple[str, int]) -> tuple:
+    """The order of counted names: by rounded count, so that one more fight
+    moves none."""
+    text = roughly(item[1])
+    return -int(re.sub(r"\D", "", text) or 0), item[0]
+
+
+def _learned(row: dict[str, Any]) -> tuple:
+    """The newest first, by when it was first stored."""
+    return (-float(row.get("first_at") or row.get("created_at") or 0.0),
+            -int(row.get("id") or 0))
 
 
 def _cut(text: Any, limit: int) -> str:
@@ -300,7 +315,8 @@ def subjects(graph: Any, mem: Memories) -> list[Subject]:
     people: dict[str, list[dict]] = defaultdict(list)
     lore: list[dict] = []
     region_of: dict[str, str] = {}
-    for row in mem.rows:
+    # By when she first learned them: hearing a text again changes no page.
+    for row in sorted(mem.rows, key=_learned):
         name, path = str(row.get("name") or ""), str(row.get("map") or "")
         if row.get("kind") == knowledge.NPC and name[:1].isupper():
             people[name.casefold()].append(row)
@@ -311,7 +327,7 @@ def subjects(graph: Any, mem: Memories) -> list[Subject]:
             lore.append(row)
     leads: dict[str, list[dict]] = defaultdict(list)
     loose_leads = []
-    for lead in mem.leads:
+    for lead in sorted(mem.leads, key=_learned):
         if lead.get("status") != "open":
             continue
         if lead.get("map"):
@@ -387,7 +403,7 @@ def subjects(graph: Any, mem: Memories) -> list[Subject]:
         one.lines.extend(f"- {_cut(row.get('text'), EXCERPT)}" for row in rows)
         out[one.key] = one
 
-    met = sorted(creatures.values(), key=lambda c: (-c["fights"]["fights"], c["name"]))
+    met = sorted(creatures.values(), key=lambda c: _most((c["name"], c["fights"]["fights"])))
     tactics = {str(t.get("kind") or "").casefold(): t for t in mem.tactics}
     for one in met[:CREATURE_CAP]:
         if one["fights"]["fights"] < MIN_FIGHTS:
@@ -396,7 +412,7 @@ def subjects(graph: Any, mem: Memories) -> list[Subject]:
         killed = sum(who in {str(a).casefold() for a in (d.get("attackers") or {})}
                      for d in mem.deaths)
         page = creature_page(one["name"], one["level"], [
-            _where(key, region_of, names) for key, _ in one["places"].most_common(6)],
+            _where(key, region_of, names) for key, _ in sorted(one["places"].items(), key=_most)[:6]],
             one["fights"], killed, tactics.get(who) or {}, mem.level)
         out[f"creature:{who}"] = Subject(
             f"creature:{who}", CREATURE, one["name"], WORLD_KEY,
@@ -414,7 +430,7 @@ def subjects(graph: Any, mem: Memories) -> list[Subject]:
             one.lines.append(f"You had {_fought(total)}")
         if kinds:
             one.lines.append("Creatures there: " + ", ".join(
-                name for name, _ in sorted(kinds.items(), key=lambda k: (-k[1], k[0]))[:15]))
+                name for name, _ in sorted(kinds.items(), key=_most)[:15]))
         for key in keys:
             for death in deaths[key][-3:]:
                 one.lines.append(f"You died at {names[key]}: {_cut(death.get('detail'), LINE)}")
@@ -481,14 +497,15 @@ def subjects(graph: Any, mem: Memories) -> list[Subject]:
             one.lines.extend(f"- to follow up: {lead['subject']}" for lead in loose_leads[:8])
         describe(one, loose[key] if one.kind != PLACE else {key})
         own = loose[key] if one.kind != PLACE else {key}
-        if one.kind != WORLD and own and not below[key] and not any(
-                texts[k] or leads[k] or deaths[k] for k in own):
+        if one.kind != WORLD and not below[key] and any(
+                fights[k]["fights"] for k in own) and not any(
+                texts[k] or leads[k] or deaths[k] or people_at[k] for k in own):
             total, kinds = Counter(), Counter()
             for k in sorted(own):
                 total.update(fights[k])
                 kinds.update(living[k])
             one.page = place_page(one.name, total, [
-                name for name, _ in sorted(kinds.items(), key=lambda k: (-k[1], k[0]))[:15]])
+                name for name, _ in sorted(kinds.items(), key=_most)[:15]])
     # A page with nothing to say is not written, and names no parent line.
     return sorted((one for one in out.values() if one.lines),
                   key=lambda one: (one.level, one.kind, one.key))
@@ -523,7 +540,8 @@ def build_request(model: str, one: Subject) -> dict[str, Any]:
 
 def grounded(text: str, known: str) -> tuple[str, int]:
     """The text without the sentences that name something ``known`` does not
-    (a capitalised word past a sentence's first), and how many went."""
+    (a capitalised word past a sentence's first, which may be any word), and
+    how many went."""
     known = known.casefold()
     kept, dropped = [], 0
     for sentence in _SENTENCE_END.split(text):
@@ -546,7 +564,7 @@ def validate(answer: str, one: Subject) -> tuple[dict[str, str] | None, int]:
         return None, 0
     if not isinstance(found, dict):
         return None, 0
-    known = f"{SYSTEM_PROMPT} {one.name} {one.notes}"
+    known = f"Sera Atrinik {one.name} {one.notes}"
     text, dropped = grounded(_SPACE.sub(" ", str(found.get("text") or "")).strip(), known)
     summary, _ = grounded(_SPACE.sub(" ", str(found.get("summary") or "")).strip(), known)
     if len(text) < MIN_CHARACTERS:
@@ -619,8 +637,9 @@ class JournalWriter:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self.next_at = 0.0
-        self._failures = 0
-        self._retry_at: dict[str, float] = {}
+        # Each endpoint's failures in a row and when it is asked again.
+        self._down: dict[str, tuple[int, float]] = {}
+        self._forget("")
         self.sent = self.written = self.rejected = self.dropped = 0
         self.no_answer = self.errors = 0
         self.waiting = 0
@@ -629,6 +648,16 @@ class JournalWriter:
             if target and public_host(target):
                 log.warning("journal endpoint is a public address: her knowledge would "
                             "leave the machine; point it at a local or lab host")
+
+    def _forget(self, character: str) -> None:
+        """Start afresh for this character."""
+        self._of = character
+        # Pages with no usable answer: how often, and when to ask again.
+        self._retry: dict[str, tuple[int, float]] = {}
+        # Pages whose subject is gone, and since when.
+        self._gone: dict[str, float] = {}
+        # The page chosen while the readers' gate was busy.
+        self._chosen: Subject | None = None
 
     def __repr__(self) -> str:
         return f"JournalWriter(model={self.model!r}, big={self.big_model!r})"
@@ -678,19 +707,36 @@ class JournalWriter:
             pages={p["key"]: p for p in memory.journals(character, timeout=5.0)})
 
     def due(self, found: list[Subject], pages: dict[str, dict], now: float) -> list[Subject]:
-        """The pages to write now, children first, a new page before a
-        rewrite of the same level."""
+        """The pages to write now: new ones first, then children before the
+        page above them."""
         out = []
         for one in found:
             page = pages.get(one.key)
-            if now < self._retry_at.get(one.key, 0.0):
+            if now < self._retry.get(one.key, (0, 0.0))[1]:
                 continue
             if page is not None:
                 wait = BIG_REWRITE_SECONDS if one.kind in BIG else REWRITE_SECONDS
                 if page["notes_hash"] == one.digest or now - page["updated_at"] < wait:
                     continue
             out.append(one)
-        return sorted(out, key=lambda one: (one.level, one.key in pages))
+        return sorted(out, key=lambda one: (one.key in pages, one.level))
+
+    def _tidy(self, memory: Any, character: str, found: list[Subject],
+              pages: dict[str, dict], now: float) -> None:
+        """Drop the pages whose subject has been gone GONE_SECONDS (its
+        texts or fights are no longer kept), and note a page that now
+        belongs to another; neither needs a model."""
+        parents = {one.key: one.parent for one in found}
+        self._gone = {key: self._gone.get(key, now) for key in pages if key not in parents}
+        gone = [key for key, since in self._gone.items() if now - since >= GONE_SECONDS]
+        moved = {key: parents[key] for key, page in pages.items()
+                 if key in parents and page["parent"] != parents[key]}
+        if gone or moved:
+            memory.tidy_journals(character, gone, moved, timeout=5.0)
+
+    def _target(self, one: Subject) -> str:
+        """The endpoint that writes a page."""
+        return self.big_url if one.kind in LARGE and self.big_url else self.url
 
     def step(self) -> float:
         """One paced turn: write the first page due. Returns the seconds
@@ -702,28 +748,36 @@ class JournalWriter:
         memory = self.store() if character else None
         if memory is None or not getattr(self.graph, "nodes", None):
             return IDLE_SECONDS
-        mem = self.memories(memory, character)
-        waiting = self.due(subjects(self.graph, mem), mem.pages, now)
-        with self._lock:
-            self.waiting = len(waiting)
-        if not waiting:
-            return IDLE_SECONDS
-        one = waiting[0]
-        ready = [page for page in waiting if page.page is not None]
-        if ready:
-            for page in ready:
-                self._save(memory, character, page, page.page, BY_RULE)
-            return 0.0
-        big = one.kind in LARGE and bool(self.big_url)
+        if character != self._of:
+            self._forget(character)
+        one, self._chosen = self._chosen, None
+        if one is None:
+            mem = self.memories(memory, character)
+            found = subjects(self.graph, mem)
+            self._tidy(memory, character, found, mem.pages, now)
+            waiting = self.due(found, mem.pages, now)
+            with self._lock:
+                self.waiting = len(waiting)
+            ready = [page for page in waiting if page.page is not None]
+            if ready:
+                self._save(memory, character, [(page, page.page) for page in ready], BY_RULE)
+                return 0.0
+            # An endpoint that does not answer holds up only its own pages.
+            until = {url: at for url, (_, at) in self._down.items()}
+            one = next((page for page in waiting
+                        if now >= until.get(self._target(page), 0.0)), None)
+            if one is None:
+                return min([IDLE_SECONDS] + [
+                    max(1.0, until[self._target(page)] - now) for page in waiting])
+        big = self._target(one) != self.url
         if not big:
             wait = self.gate.acquire()
             if wait:
+                self._chosen = one
                 return wait
         began = self.clock()
         self._write(memory, character, one, big)
-        # A failure's back-off may already reach further.
-        self.next_at = max(self.next_at, self.clock() + background_wait(
-            self.pace, self.clock() - began))
+        self.next_at = self.clock() + background_wait(self.pace, self.clock() - began)
         return self.next_at - self.clock()
 
     def _write(self, memory: Any, character: str, one: Subject, big: bool) -> None:
@@ -741,23 +795,19 @@ class JournalWriter:
         except NoAnswer:
             with self._lock:
                 self.no_answer += 1
-            self._retry_at[one.key] = self.clock() + RETRY_SECONDS
+            self._again_later(one)
             return
         except Refused as error:
             self._error(str(error))
-            self._retry_at[one.key] = self.clock() + RETRY_SECONDS
+            self._again_later(one)
             return
         except RetryableError as error:
             self._error(str(error))
-            if big:
-                # The large model may be away: the small pages go on.
-                self._retry_at[one.key] = self.clock() + RETRY_SECONDS
-            else:
-                self._failures += 1
-                self.next_at = self.clock() + min(
-                    BACKOFF_MAX, BACKOFF_START * 2 ** (self._failures - 1))
+            failures = self._down.get(self._target(one), (0, 0.0))[0]
+            self._down[self._target(one)] = failures + 1, self.clock() + min(
+                BACKOFF_MAX, BACKOFF_START * 2 ** min(failures, 10))
             return
-        self._failures = 0
+        self._down.pop(self._target(one), None)
         page, dropped = validate(answer, one)
         with self._lock:
             self.dropped += dropped
@@ -766,19 +816,25 @@ class JournalWriter:
             else:
                 self.written += 1
         if page is None:
-            self._retry_at[one.key] = self.clock() + RETRY_SECONDS
+            self._again_later(one)
             log.info("journals: no usable page for a %s", one.kind)
             return
-        self._retry_at.pop(one.key, None)
-        self._save(memory, character, one, page, f"journals/{model}/{PROMPT_VERSION}")
+        self._retry.pop(one.key, None)
+        self._save(memory, character, [(one, page)], f"journals/{model}/{PROMPT_VERSION}")
         log.info("journals: wrote the page of a %s (%d sentence(s) dropped)", one.kind, dropped)
 
-    def _save(self, memory: Any, character: str, one: Subject, page: dict[str, str],
-              by: str) -> None:
-        memory.save_journal(character, {
+    def _again_later(self, one: Subject) -> None:
+        """Ask for this page again after a wait that doubles each time."""
+        times = self._retry.get(one.key, (0, 0.0))[0]
+        self._retry[one.key] = times + 1, self.clock() + RETRY_SECONDS * 2 ** min(times, 5)
+
+    def _save(self, memory: Any, character: str,
+              pages: list[tuple[Subject, dict[str, str]]], by: str) -> None:
+        at = self.clock()
+        memory.save_journals(character, [{
             **page, "key": one.key, "kind": one.kind, "name": one.name,
             "parent": one.parent, "notes_hash": one.digest, "model": by,
-            "at": self.clock()}, timeout=5.0)
+            "at": at} for one, page in pages], timeout=5.0)
 
     def _error(self, message: str) -> None:
         with self._lock:
@@ -802,5 +858,5 @@ def build(url: str, *, model: str, key_file: Path | None, graph: Any,
     big_key = (read_key_file(big_key_file, label="journal")
                if big_url.strip() and big_key_file is not None else "")
     return JournalWriter(url, model=model, key=key, graph=graph, store=store,
-                         character=character, content=content, big_url=big_url,
+                         character=character, content=content, level=level, big_url=big_url,
                          big_model=big_model, big_key=big_key)
