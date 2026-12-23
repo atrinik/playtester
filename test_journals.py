@@ -298,6 +298,17 @@ class JournalWriterTests(unittest.TestCase):
         self.assertEqual(set(self.found_keys()) - set(self.pages()),
                          {"place:fen|Black Bog"})
 
+    def test_a_long_outage_leaves_no_long_waits(self):
+        self.down.update((SMALL, LARGE))
+        writer = self.writer()
+        end = self.now + 8 * 3600
+        while self.now < end:
+            self.run_for(writer, 1)
+        self.down.clear()
+        self.now += journals.RETRY_SECONDS
+        self.run_for(writer)
+        self.assertEqual(set(self.found_keys()) - set(self.pages()), set())
+
     def test_a_page_of_no_use_is_asked_for_ever_less_often(self):
         self.useless = True
         writer = self.writer(big_url="", big_model="")

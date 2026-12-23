@@ -804,8 +804,10 @@ class JournalWriter:
             return
         except RetryableError as error:
             self._error(str(error))
-            # The page waits too: one that always fails must not stay first.
-            self._again_later(one)
+            # The page waits too, one that always fails must not stay first,
+            # but no longer each time: that is the model's fault as a rule.
+            self._retry[one.key] = (self._retry.get(one.key, (0, 0.0))[0],
+                                    self.clock() + RETRY_SECONDS)
             failures = self._down.get(big, (0, 0.0))[0]
             self._down[big] = failures + 1, self.clock() + min(
                 BACKOFF_MAX, BACKOFF_START * 2 ** min(failures, 10))
