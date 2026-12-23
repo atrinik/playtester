@@ -3840,6 +3840,9 @@ class NavigateTask(BotTask):
         # them; None when it gave none.
         self._exclusion_verdict: tuple[frozenset, float | None] | None = None
         self._runtime_blocked: set[tuple[int, int]] = set()
+        # When each square last refused her step, by map and square; kept
+        # when the learned blocks above are lifted (_learn_refused).
+        self.refused_steps: dict[tuple[str, int, int], float] = {}
         # Maps whose aggressive spawns the walk pays to skirt on an optional
         # trip (_spawn_costs): a farm trip's destination and the maps tiled
         # to it (NavigateThenTask). The squares and their costs, by map.
@@ -5608,6 +5611,15 @@ class NavigateTask(BotTask):
         return is_player(obj, plain(getattr(state, "player_name", "") or ""),
                          content)
 
+    def _learn_refused(self, path: str, square: tuple[int, int],
+                       now: float) -> None:
+        """Route round a square that refused her step, and note when."""
+        self._runtime_blocked.add(square)
+        self.refused_steps = {
+            key: at for key, at in self.refused_steps.items()
+            if now - at < 60.0}
+        self.refused_steps[(path, *square)] = now
+
     def _movement_blockers(self, client: AtrinikClient) -> set[tuple[int, int]]:
         """Combine learned fixtures with currently visible living occupants.
 
@@ -5915,7 +5927,7 @@ class NavigateTask(BotTask):
             node = self.graph.nodes.get(m.path)
             if (len(stalled_path) > 1 and node is not None and
                     stalled_path[1] not in node.doors):
-                self._runtime_blocked.add(stalled_path[1])
+                self._learn_refused(m.path, stalled_path[1], now)
                 blocked = self._movement_blockers(client)
                 alternate = self.graph.local_path(
                     m.path, start, (world_x, world_y),
@@ -6627,7 +6639,7 @@ class NavigateTask(BotTask):
             # None, a step that did arrive, or a door still opening.
             if clicked in (None, start) or clicked in source.doors:
                 return False
-            self._runtime_blocked.add(clicked)
+            self._learn_refused(edge.source, clicked, now)
             if self.graph.local_path(
                     edge.source, start, (edge.x, edge.y),
                     allow_locked=self._allow_locked(client),
@@ -7248,6 +7260,8 @@ class NavigateThenTask(BotTask):
         self._trail: list[tuple[str, int, int]] = []
         # Where she last could not back out from an unseen attacker (logged once).
         self._unseen_hold_at: tuple[str, int, int] | None = None
+        # How often she backed away from each square (UNSEEN_BACKS).
+        self._unseen_backs: dict[tuple[str, int, int], int] = {}
         # The square her planned route leaves the current map by, kept for
         # this map while a pack avoidance or a failed plan clears the route
         # (_way_out): her retreat steps prefer making progress towards it.
@@ -7670,6 +7684,9 @@ class NavigateThenTask(BotTask):
             self._retreat_blocked.add((path, x, y))
             self._retreat_blocked_at[(path, x, y)] = now
             self._retreat_attempt = None
+            # She never left: no try of UNSEEN_BACKS is spent.
+            if self._unseen_backs.get(position):
+                self._unseen_backs[position] -= 1
             return False
         return True
 
@@ -7829,6 +7846,50 @@ class NavigateThenTask(BotTask):
             recent_hostile_contact(client, 3.0) or
             any(threat[0] <= 2 for threat in nearby))
 
+    # How long a square that refused her step shows where the attacker she
+    # cannot see stands, and how far she backs away from it with no trail.
+    UNSEEN_REFUSED_SECONDS = 30.0
+    UNSEEN_BACK_SQUARES = 6
+    # How often she backs away from one square on a walk. An attacker that
+    # does not follow her into view would have her pace there for ever.
+    UNSEEN_BACKS = 3
+
+    def _step_from_refused(self, client: AtrinikClient, node,
+                           blocked: set[tuple[int, int]],
+                           now: float) -> tuple[int, int] | None:
+        """A step away from the squares that refused her on the way on: the
+        way back from an attacker she cannot see when her trail has none.
+
+        Live, on 2026-12-23, a walk began one square inside a map, its trail
+        with it: she stood six minutes before two attackers the server did
+        not show, the corridor behind her free."""
+        m = client.state.map
+        here = m.world_x, m.world_y
+        refused = [
+            (x, y) for (path, x, y), at in self.navigation.refused_steps.items()
+            if path == m.path and now - at <= self.UNSEEN_REFUSED_SECONDS]
+        if not refused:
+            return None
+
+        def gap(square: tuple[int, int]) -> int:
+            return min(max(abs(square[0] - x), abs(square[1] - y))
+                       for x, y in refused)
+
+        if gap(here) >= self.UNSEEN_BACK_SQUARES:
+            return None
+        steps = [
+            square for dx, dy in c.DIRECTION_DELTAS.values() if dx or dy
+            for square in ((here[0] + dx, here[1] + dy),)
+            if gap(square) > gap(here) and square not in blocked and
+            square not in node.occupied and
+            square not in node.automatic_exits and
+            node.walkable(*square,
+                          allow_locked=self.navigation._allow_locked(client))]
+        # Straight back before aslant.
+        return max(steps, key=lambda square: (
+            gap(square), -abs(square[0] - here[0]) - abs(square[1] - here[1])),
+            default=None)
+
     async def _unseen_attacker_retreat(self, client: AtrinikClient) -> bool:
         """Back away along the trail from an attacker she cannot see.
 
@@ -7858,6 +7919,9 @@ class NavigateThenTask(BotTask):
                self._trail[-2][1:] in blocked):
             del self._trail[-2]
         direction, x, y = 0, *here
+        backs = self._unseen_backs.get((m.path, *here), 0)
+        if backs >= self.UNSEEN_BACKS:
+            node = None
         if len(self._trail) >= 2 and self._trail[-2][0] == m.path and node is not None:
             x, y = self._trail[-2][1:]
             if max(abs(x - here[0]), abs(y - here[1])) > 1:
@@ -7871,14 +7935,25 @@ class NavigateThenTask(BotTask):
             direction = next((
                 value for value, delta in c.DIRECTION_DELTAS.items()
                 if value and delta == (x - here[0], y - here[1])), 0)
-        if (not direction or (x, y) in node.occupied or
+        if (not direction or node is None or (x, y) in node.occupied or
                 not node.walkable(x, y, allow_locked=locked)):
+            direction = 0
+            step = (self._step_from_refused(client, node, blocked, now)
+                    if node is not None else None)
+            if step is not None:
+                x, y = step
+                direction = next(
+                    value for value, delta in c.DIRECTION_DELTAS.items()
+                    if value and delta == (x - here[0], y - here[1]))
+                self._trail.insert(-1, (m.path, x, y))
+        if not direction:
             if recorder is not None and self._unseen_hold_at != (m.path, *here):
                 self._unseen_hold_at = (m.path, *here)
                 recorder("navigation-unseen-attacker-hold",
                          f"trail={self._trail[-3:]} blocked={sorted(blocked)[:6]}")
             return False
         self._unseen_hold_at = None
+        self._unseen_backs[(m.path, *here)] = backs + 1
         if recorder is not None:
             recorder("navigation-unseen-attacker-retreat",
                      f"direction={direction} to={x},{y}")

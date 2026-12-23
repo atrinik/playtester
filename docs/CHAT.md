@@ -287,7 +287,10 @@ line for 3 to 20 s.
   error with code 429) is asked once more, the same way, after its
   Retry-After, 15 s at most, or 5 s without one, when the turn has the
   time (a summary's too, within the turn's deadline); a second 429 is
-  the error it was. A condense that still fails leaves the trimmed read,
+  the error it was. While one of her journal's large pages holds the slot
+  (`journals.py` uses the same key for them), the chat waits for that page
+  first, 90 s at most, and no new large page starts while the owner chats
+  or within 5 minutes after a turn. A condense that still fails leaves the trimmed read,
   as before. Streaming should also help here: a stream the client closes
   is likelier to stop the generation upstream than an abandoned whole
   request, though that has not been verified on the gateway.
