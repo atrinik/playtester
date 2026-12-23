@@ -341,13 +341,14 @@ the Old Outpost) taught most of it:
   with no castable spell, the step is as before, and the quest leg's
   safety margins are unchanged.
 - **A hunt ends with its part.** Live, on 2026-12-23, she handed in a
-  boss's letter and set out for another before her copy of the journal had
-  caught up. The boss drops it only while the part is open, so she killed
+  boss's letter and set out for another, most likely before her copy of the
+  journal had caught up. The boss drops it only while the part is open, so she killed
   him again and again for 83 minutes, until the trip's cap. While she walks
   to or hunts for a quest part (item or kill), she now asks for the journal
-  every 5 seconds, and once it says the part is done or failed the trip
-  ends, after any fight (`CatalogQuestTask._hunt_over`, decision
-  `quest-hunt-over`). Autoplay then chooses again.
+  every 5 seconds, and once it says the part or the quest is over the trip
+  ends (`CatalogQuestTask._hunt_over`, decision `quest-hunt-over`), after
+  any fight; a kill step she has arrived at ends by itself, at once.
+  Autoplay then chooses again.
 - **An idle kill step fails.** Live, on 2026-12-18, the kill step stood
   silent for 46 minutes (see "Patrol steps that do not land") until
   the errand's ~70-minute cap failed it. Every quest kill step

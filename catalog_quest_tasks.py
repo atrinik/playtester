@@ -1145,7 +1145,8 @@ class CatalogQuestTask(BotTask):
 
     async def _hunt_over(self, client: AtrinikClient) -> bool:
         """Whether the journal says the part she walks or hunts for (a farm
-        or kill trip, _action_task) is over, asked every HUNT_JOURNAL_SECONDS
+        or kill trip, _action_task) is over (a completed quest lists no
+        parts), asked every HUNT_JOURNAL_SECONDS
         and never answered yes in a fight. Loot does not count: a corpse she
         leaves things in would hold her until the next boss.
 
@@ -1160,8 +1161,10 @@ class CatalogQuestTask(BotTask):
             await client.request_quests()
             self.last_request = time.monotonic()
         quest = client.state.quests.get(self.policy.name)
-        return any(part.name == part_name and part.status in ("done", "completed", "failed")
-                   for part in (quest.parts if quest else ())) and (
+        over = quest is not None and (quest.status == "completed" or any(
+            part.name == part_name and part.status in ("done", "completed", "failed")
+            for part in quest.parts))
+        return over and (
             not FarmCircuitTask._busy_finishing_fight_or_loot(
                 client, self.child.task, held=True))
 
@@ -1363,7 +1366,8 @@ class CatalogQuestTask(BotTask):
                 self.last_request = time.monotonic()
             return
         quest = client.state.quests.get(self.policy.name)
-        if quest and quest.status == "completed":
+        if (quest and quest.status == "completed" and
+                not getattr(self.child, "quest_part", "")):
             self.complete()
             return
         if self.child is not None:

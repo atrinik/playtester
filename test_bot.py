@@ -2,6 +2,7 @@ import asyncio
 import collections
 import dataclasses
 import gc
+import itertools
 import json
 import math
 import os
@@ -17833,6 +17834,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         hunt = policy.parts[part].action
 
         def journal(status):
+            if status == "completed":  # listed by its title alone
+                return {policy.name: QuestProgress(policy.name, status="completed")}
             parts = [QuestPartProgress(part, status=status)]
             if status == "done":
                 parts.append(QuestPartProgress("Talthor Redeye"))
@@ -17851,9 +17854,9 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
         clock = [1000.0]
         fake_time = SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
-        for arrived in (False, True):
+        for arrived, closed in itertools.product((False, True), ("done", "completed")):
             for kind in (QuestStepTask, CatalogQuestTask):
-                with self.subTest(arrived=arrived, kind=kind.__name__), \
+                with self.subTest(arrived=arrived, closed=closed, kind=kind.__name__), \
                         patch.object(module, "time", fake_time), \
                         patch.object(NavigateThenTask, "tick", tick):
                     client = self._gandyld_client(level=65)
@@ -17866,7 +17869,6 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                     task = kind(built_graph(), policy)
                     asyncio.run(task.tick(client))
                     hunting = task.child
-                    self.assertEqual(hunting.quest_part, part)
                     self.assertEqual(hunting.navigation.destination, hunt.place.map_path)
                     if arrived:
                         hunting.navigation.status = TaskStatus.COMPLETE
@@ -17879,7 +17881,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                     self.assertGreaterEqual(len(asked), 2)
                     self.assertIs(task.child, hunting)
                     # It closed while she fights: she finishes the fight.
-                    client.state.quests = journal("done")
+                    client.state.quests = journal(closed)
                     hunting.task._engaged_target = 7
                     asyncio.run(task.tick(client))
                     self.assertIs(task.child, hunting)
@@ -17893,7 +17895,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                     self.assertEqual(len(ticks), 5)
                     clock[0] += 3.0
                     asyncio.run(task.tick(client))
-                    if kind is QuestStepTask:
+                    if kind is QuestStepTask or closed == "completed":
                         # Autoplay chooses again.
                         self.assertEqual(task.status, TaskStatus.COMPLETE)
                     else:
