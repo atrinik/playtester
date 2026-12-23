@@ -657,7 +657,7 @@ monologues, quest descriptions. It is **optional and off by default**:
   endpoint (on the same host or the lab) can be configured by the owner. No
   text leaves the machine unless she configures an endpoint that sends it
   elsewhere, and the dashboard says which interpreter is active. Only
-  `authored = 1` observations are ever sent to it.
+  `authored = 1` observations and her screened NPC talk are ever sent to it.
 - LLM facts are hypotheses only. They can rank which lock to try, never
   open an edge, file feedback or decide a fight on their own. A hint-clarity
   verdict (4.9) never counts an LLM fact as "the hint was clear".
@@ -706,7 +706,8 @@ monologues, quest descriptions. It is **optional and off by default**:
   producer sees it. Each row is answered at most once per model and prompt
   version (`knowledge.interpreted_by`). It is backlog only: the thread
   queues it from her memory in the room the readings leave, at the
-  backlog's pace, never from the game. Its hypotheses cite the row
+  backlog's pace and behind the background readers' shared gate (4.17),
+  never from the game. Its hypotheses cite the row
   (`facts.knowledge_id`).
 - **Off the event loop.** `_observe` only offers the stored row's id: a
   lock and a deque append. One daemon thread (`sera-interpreter`) re-checks
@@ -2101,10 +2102,12 @@ become one walk there, at most one an hour, under the owner hints' trip
 rules and only to a map whose difficulty is at most her level. A town or a
 region is many maps with one name: a proper name (written with a capital)
 names them together when the ways between them join them all, and she walks
-to the nearest (`WorldGraph.nearest_map`); maps apart that share a name
+to the one she would enter it by (`WorldGraph.nearest_map`, by the gates she
+can open; when that one is above her level the lead waits); maps apart that share a name
 ("Caverns") are different places, so the lead stays unresolved. "Greyton"
 also finds "The City of Greyton" (a leading "The", "City of", "Town of" or
-"Village of" may differ). A lead for a place she stands in is visited. Each lead
+"Village of" may differ). A lead for a place she stands in is visited, and
+so is every other open one that names it when an errand arrives. Each lead
 is tried once (status `errand`, then `visited` or `failed`; `unresolved`
 when it names nothing she can walk to; the first look after a start reads
 those again, since a newer version or content may know the place). Any of her safety rules ends the
@@ -3594,7 +3597,7 @@ than two hours of a mode says "not enough data"; at most one refresh a week.
 `Interpreter` interface, the no-op default, an out-of-process local-model
 adapter, queueing and the dashboard indicator.
 *Accept:* with no endpoint configured, nothing runs and no text leaves the
-process; only authored observations are sent; LLM facts are capped at 0.5
+process; only authored observations and screened NPC talk are sent; LLM facts are capped at 0.5
 confidence and never produce a clarity verdict, unlock or draft by
 themselves.
 *As built* (4.3.3, "F17 as built"): `interpreter.py`, off unless

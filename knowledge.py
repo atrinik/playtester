@@ -42,7 +42,8 @@ before it follow it too: ``map`` is where a row belongs, or "", and
 **What reads it.** Her embedding index (embeddings.py) embeds the rows as
 lore and NPC text, so the Sera chat's ``search_knowledge``, the
 interpreter's prompt and her model-made choices find them by meaning; the
-dashboard's knowledge view shows the newest rows. Writing a row is one
+dashboard's knowledge view shows the newest rows. The interpreter
+(interpreter.py) reads NPC rows for hypotheses. Writing a row is one
 SQLite write on the event loop with ``SAVE_TIMEOUT``, as observations are:
 a locked database drops the row, never stalls play.
 """

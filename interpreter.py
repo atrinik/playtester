@@ -7,7 +7,7 @@ until the owner configures an endpoint, and it starts no thread and sends
 nothing. ``LocalInterpreter`` talks to an OpenAI-compatible local endpoint
 the owner configures (``POST {base}/v1/chat/completions``):
 
-- **Input.** Only her stored readings that are ``authored = 1``, of the
+- **Input.** Her NPC talk (below), and only her stored readings that are ``authored = 1``, of the
   reading kinds (books, scrolls, NPC talk, quest descriptions), read by
   the current deterministic parser set (``facts.VERSION``) with no
   deterministic fact citing them. Each is answered at most once per model
@@ -16,7 +16,8 @@ the owner configures (``POST {base}/v1/chat/completions``):
   comes from her world knowledge (knowledge.py: the dialog pages the server
   sent her, screened with her private terms), marked in
   ``knowledge.interpreted_by``. It is only ever backlog: read after the
-  readings and at the backlog's pace.
+  readings and at the backlog's pace, and only when the background readers'
+  shared gate is free (``local_model.BackgroundGate``).
 - **Off the event loop.** One daemon thread sends one request at a time
   (``REQUEST_TIMEOUT`` each) from a bounded queue of reading ids
   (``QUEUE_LIMIT``, the oldest dropped). ``offer`` is the only call the
@@ -430,7 +431,8 @@ class LocalInterpreter:
                  clock: Callable[[], float] = time.time,
                  queue_limit: int = QUEUE_LIMIT, timeout: float = REQUEST_TIMEOUT,
                  backlog_seconds: float = BACKLOG_SECONDS,
-                 backlog_pace: float = BACKLOG_PACE_SECONDS):
+                 backlog_pace: float = BACKLOG_PACE_SECONDS,
+                 gate: local_model.BackgroundGate = local_model.BACKGROUND_GATE):
         self.url = endpoint_url(url)
         self.model = model.strip() or DEFAULT_MODEL
         self.tag = parser_tag(self.model)
@@ -439,6 +441,7 @@ class LocalInterpreter:
         self.transport, self.clock = transport, clock
         self.timeout, self.backlog_seconds = timeout, backlog_seconds
         self.backlog_pace = backlog_pace
+        self.gate = gate
         # Queued entries that came from _fill, and when the next of them
         # may go (BACKLOG_PACE_SECONDS).
         # An entry is (character, row id, talk): an observation's id, or with
@@ -596,11 +599,23 @@ class LocalInterpreter:
                        store.interpretation_input(character, row_id, self.tag, SOURCES))
         if observation is None:
             return 0.0
+        if talk:
+            # The leads and lessons readers share the node: one background
+            # request at a time.
+            wait = self.gate.acquire()
+            if wait:
+                with self._lock:   # back in its place, waking nobody
+                    self._queue.appendleft(entry)
+                    self._backlog.add(entry)
+                return wait
         try:
             found, discarded, parsed, reasons = self._interpret(entry, observation)
         except RetryableError as error:
             self._error(str(error))
             return 0.0
+        finally:
+            if talk:
+                self.gate.release()
         stored = self.store().record_interpretation(
             character, row_id, self.tag,
             [fact.row(at=self.clock()) for fact in found], talk=talk)
@@ -644,7 +659,7 @@ class LocalInterpreter:
         and how many discarded, and the outcome: kept, rejected (no fact
         validated), skipped (refused too often), no-answer (reasoning took the
         token budget) or none (an empty answer).
-        Authored readings only; never the text. Counts nothing."""
+        Authored readings and NPC talk only; never the text. Counts nothing."""
         name = normalize(MARKUP.sub("", str(observation.get("source_name") or "")))
         outcome = ("kept" if found else "skipped" if not parsed
                    else "rejected" if discarded else "no-answer" if no_answer

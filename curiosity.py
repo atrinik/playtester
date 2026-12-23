@@ -41,7 +41,8 @@ one walk there, at most one every
 trips, not funding a cure, a ready recall, the map not owner-blocked, its
 residents not out of her league, no recent death or pack failure on the
 way) and only to a map whose difficulty is at most her level: of a place,
-the nearest such map; being anywhere in it is a visit. A lead is
+the map she would enter it by. Being anywhere in a place is a visit, for
+every lead that names it. A lead is
 tried once (its status: errand, then visited or failed; unresolved when it
 names nothing she can walk to, looked at once more each time the bot
 starts). Her curiosity looks around when she
@@ -81,15 +82,12 @@ ERRAND_LOOK_SECONDS = 600.0
 ERRAND_KINDS = ("place", "quest", "npc_need")
 # Leads one look reads, and the walkable ones whose way it checks: a look
 # runs on the tick, so its work is bounded.
-ERRAND_LOOK_LEADS = 100
+ERRAND_LOOK_LEADS = 500     # all she keeps (leads.LEAD_CAP)
 ERRAND_RECHECK_SECONDS = 6 * 3600.0
 # Outings at one target that an attack may cut short in all (the first is
 # retried, the last is not).
 ATTACKS_PER_TARGET = 2
 ERRAND_LOOK_ROUTES = 5
-# Unresolved leads the first look of a process reads again: a newer version
-# or content may know the place.
-ERRAND_REVIEW_LEADS = 500
 # What map names put before a place's own name ("The City of Greyton").
 _PLACE_PREFIX = re.compile(r"^(?:the )?(?:(?:city|town|village) of )?")
 _PLAIN_TAGS = frozenset({"message", "response"})
@@ -683,7 +681,7 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
         leads = memory.leads(character, status="open", limit=ERRAND_LOOK_LEADS,
                              timeout=0.25)
         again = [] if cur.reviewed else memory.leads(
-            character, status="unresolved", limit=ERRAND_REVIEW_LEADS, timeout=0.25)
+            character, status="unresolved", limit=ERRAND_LOOK_LEADS, timeout=0.25)
     except Exception:
         return None
     if cur.places is None or cur.places.graph is not graph or \
@@ -696,7 +694,6 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
                 resolve_lead(graph, lead, cur.places) is not None:
             updates.append((lead["id"], "open", ""))
             leads.append(lead)
-    cur.reviewed = True
     here = client.state.map.path
     chosen = None
     routes = 0
@@ -711,17 +708,17 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
         if here in maps:
             updates.append((lead["id"], "visited", f"already on {here}"))
             continue
-        maps = [path for path in maps if (node := graph.nodes.get(path)) is not None
-                and not (node.difficulty and node.difficulty > level)]
-        if not maps:
+        if not any(_within(graph, path, level) for path in maps):
             continue
         if routes >= ERRAND_LOOK_ROUTES or \
                 now - cur.checked.get(int(lead["id"]), float("-inf")) < ERRAND_RECHECK_SECONDS:
             continue
         routes += 1
         cur.checked[int(lead["id"])] = now
-        path = maps[0] if len(maps) == 1 else graph.nearest_map(here, maps)
-        if path is not None and usable(path):
+        # Of a place, the map she would enter it by: a farther one within her
+        # level may lie behind those that are not.
+        path = maps[0] if len(maps) == 1 else _nearest(client, graph, maps)
+        if path is not None and _within(graph, path, level) and usable(path):
             chosen = (lead, path, xy)
             break
     if updates:
@@ -729,7 +726,25 @@ def next_errand(client: Any, graph: Any, usable) -> tuple[dict, str, tuple | Non
             memory.set_leads_status(character, updates, timeout=0.25)
         except Exception:
             log.debug("lead statuses not kept", exc_info=True)
+            return chosen
+    cur.reviewed = True
     return chosen
+
+
+def _within(graph: Any, path: str, level: int) -> bool:
+    node = graph.nodes.get(path)
+    return node is not None and not (node.difficulty and node.difficulty > level)
+
+
+def _nearest(client: Any, graph: Any, maps: tuple[str, ...]) -> str | None:
+    """The map of a place her way there reaches first, by the gates she can
+    open (as autoplay._owner_hint_maps judges that way)."""
+    from . import unlocks
+    try:
+        access = unlocks.unlock_state(client, graph).access
+    except Exception:
+        access = None
+    return graph.nearest_map(client.state.map.path, maps, access=access)
 
 
 def _set_status(client: Any, lead_id: int, status: str, note: str) -> None:
@@ -762,6 +777,29 @@ def errand_ended(client: Any, ok: bool, detail: str) -> None:
     if recorder is not None:
         recorder("lead-errand-done" if ok else "lead-errand-failed",
                  f"{cur.errand_lead}: {detail}")
+    if ok:
+        _visited_too(client, cur)
     cur.errand_lead = None
+
+
+def _visited_too(client: Any, cur: Curiosity) -> None:
+    """She arrived: the other open leads that name this place ("Greyton",
+    "City of Greyton") need no walk of their own."""
+    character, here = getattr(client, "_memory_character", ""), client.state.map.path
+    if not character or cur.places is None:
+        return
+    try:
+        memory = client._memory_store()
+        updates = []
+        for lead in memory.leads(character, status="open", limit=ERRAND_LOOK_LEADS,
+                                 timeout=0.25):
+            if lead.get("kind") not in ERRAND_KINDS:
+                continue
+            maps, xy = resolve_lead(cur.places.graph, lead, cur.places) or ((), None)
+            if xy is None and here in maps:
+                updates.append((lead["id"], "visited", f"already on {here}"))
+        memory.set_leads_status(character, updates, timeout=0.25)
+    except Exception:
+        log.debug("lead statuses not kept", exc_info=True)
     # Look around where she arrived at once.
     cur.last_outing = float("-inf")

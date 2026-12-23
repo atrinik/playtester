@@ -23750,6 +23750,8 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(graph.nearest_map(found, maps), found)
         self.assertIsNone(graph.nearest_map(source, ("/nowhere",)))
         self.assertIsNone(graph.nearest_map("/nowhere", maps))
+        # By the gates she can open, as route.
+        self.assertIsNotNone(graph.nearest_map(source, maps, access=False))
 
     def test_route_keeps_closed_gates_shut_under_an_access_set(self):
         graph = WorldGraph()
@@ -63559,7 +63561,9 @@ class InterpreterTests(unittest.TestCase):
 
     def interpreter(self, **kwargs):
         from .interpreter import LocalInterpreter
+        from .local_model import BackgroundGate
         kwargs.setdefault("key", self.KEY)
+        kwargs.setdefault("gate", BackgroundGate(self.clock))
         return LocalInterpreter("http://127.0.0.1:9/", store=lambda: self.store,
                                 names=lambda: self.NAMES, character=lambda: "Sera",
                                 transport=self.transport, clock=self.clock, **kwargs)
@@ -63859,6 +63863,29 @@ class InterpreterTests(unittest.TestCase):
         # The lead reader's own mark is untouched.
         self.assertEqual({row["read_by"] for row in self.store.knowledge("Sera")}, {""})
         self.assertTrue(reading)
+
+    def test_talk_waits_for_the_shared_gate_and_readings_do_not(self):
+        from . import local_model
+        page = self.talk("Mind the kobold in the cellar.")
+        interpreter = self.interpreter(backlog_pace=0.0)
+        self.assertEqual(interpreter.gate.acquire(), 0.0)      # the lead reader's
+        self.assertEqual(interpreter.step(), local_model.BACKGROUND_BUSY_SECONDS)
+        self.assertEqual(self.calls, [])
+        # Kept in the queue; a live reading passes it, and nobody is woken.
+        self.assertEqual(list(interpreter._queue), [("Sera", page, True)])
+        interpreter._wake.clear()
+        interpreter.step()
+        self.assertFalse(interpreter._wake.is_set())
+        interpreter.offer("Sera", self.reading())
+        interpreter.step()
+        self.assertEqual(len(self.calls), 1)
+        interpreter.gate.release()
+        # A failed request frees the gate too.
+        self.replies.append(OSError("refused"))
+        interpreter.step()
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(interpreter.gate.acquire(), 0.0)
+        interpreter.gate.release()
 
     def test_talk_takes_only_the_room_the_readings_leave(self):
         for index in range(3):
