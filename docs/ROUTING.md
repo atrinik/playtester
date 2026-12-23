@@ -521,6 +521,17 @@ Dungeon maps are never pack hazards, however dense: Underground City
   round it and back. Only a friendly occupant (a townsperson, a guard)
   within two squares of her counts, and never while something hits her
   or on an essential or critical trip: a hostile one is fled or fought.
+  Friendly occupants who close the way to her exit on her map for
+  `OCCUPANT_DETOUR_SECONDS` (3 s) are walked round over a map tiled to it
+  (`_friend_closes_exit`, `_way_round`, `navigation-occupant-detour`): the
+  seam crossings of a way of at most 24 steps go in front of her route.
+  It never enters a map her plan avoids or penalizes as a hazard, one the
+  owner blocked or a PvP map, and a plan with learned costs has none.
+  With no way round she waits, as before. The exit is not excluded, which
+  would send her through hazard maps instead.
+  Live, on 2026-12-23 on world_9_42, a dockworker in a passage at the
+  map's border held her for minutes on end beside an open way over
+  world_10_42.
 
 None of this persists, or reaches another trip or task.
 
