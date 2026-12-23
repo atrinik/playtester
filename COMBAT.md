@@ -3136,8 +3136,8 @@ unchanged.
   2026-12-05), then kills it (`_cancel_encounters`), so the two never
   share her host's cores, and a result that outlives its ranking is
   dropped. A failed encounter run is logged, shown on the Farming tab
-  and retried after `RETRY_SECONDS` (15 minutes). Each run takes about 15
-  to 30 seconds.
+  and retried after `RETRY_SECONDS` (15 minutes). Each run takes about one
+  to one and a half minutes.
 - **Warnings** (warn only until 2026-12-05; since then also the spot
   choice's verdict, below). The farm circuit
   (`FarmCircuitTask._note_encounter`) records a `farm-spot-encounter`
@@ -3173,7 +3173,7 @@ She keeps farming the circuits, now with the warning.
 
 Accepted limits:
 
-- The encounter run is a second `nice`d analyzer process (about 15 to 30
+- The encounter run is a second `nice`d analyzer process (about 60 to 90
   s) after each ranking and on healing or style changes.
 - The thresholds are calibrated on one character and one zone, as is the
   analyzer's model.
@@ -3409,15 +3409,16 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
 Since analyzer v4.3.0 (https://github.com/atrinik/tools/pull/49) the verdict
 sees casters and archers. v3.11.0 charged them a flat 20 or 12 health a pull,
 while one icestorm of an Underground City II sorcerer hits for about 100. On
-2026-12-23 it rated `underground_city_4_2_-1` 0.96 and
-`underground_city_3_4_-1` 0.95, and she recalled out of every fight there
-within minutes; with her kit of that day v4.3.0 rates them 0.62 and 0.72, so
-they no longer pass, while the Burnt Forest spots she farms (0.86 to 1.00)
-still do. The limits are unchanged.
+2026-12-23 it rated `underground_city_4_2_-1` 0.96 with a bad pull of 6, a
+pass, and she recalled out of every fight there within minutes; with her kit
+of that day v4.3.0 rates it 0.62. `underground_city_3_4_-1` (0.95, now 0.72)
+already failed on its bad pull of 7: she went there because nothing was rated
+yet after a restart. Her Burnt Forest farm `world_17_72` stays at 1.00. The
+limits are unchanged.
 
 Accepted limits: the thresholds are the warning's, calibrated on one
 character and one zone. Until the first encounter run since she started
-has rated a spot, unrated spots pass: for up to about a minute after a
+has rated a spot, unrated spots pass: for a minute or two after a
 restart's first ranking, until its encounter run is done, or while her
 memory holds no landed heal, she may start towards a spot the rating then
 rules out (until her heals were kept, 2026-12-23, every restart lasted until

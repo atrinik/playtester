@@ -1334,7 +1334,7 @@ are kept in her character memory, so a restart does not wait for a new one):
 with no healing every pull would rate as unhealed. A new ranking, another style or a 15%
 change in her healing re-runs only the encounter run; a failed one keeps the
 ranking, shows on the Farming tab and is retried after 15 minutes. Each run
-takes about 15 to 30 seconds. Her healing is the mean of her landed
+takes about one to one and a half minutes. Her healing is the mean of her landed
 heal-spell casts over a weapon swing plus a one-second cast (an upper bound:
 casts also wait out other actions), within what her SP regeneration pays at
 her cheapest heal spell's cost. A caster profile run by an analyzer with
