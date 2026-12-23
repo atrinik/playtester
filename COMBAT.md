@@ -2028,10 +2028,6 @@ Accepted limits:
   food is not part of this change;
 - the escape sees only creatures within 4 tiles: a ranged attacker
   farther off, or one she cannot see, does not start it.
-- **An opponent she cannot see.** The server hides some enclosed squares,
-  even beside her. When the one she fights goes out of view, still strikes and
-  she has held her square at good health for 10 seconds, she forgets it
-  (`unseen-opponent-released`): she fights what she sees, or patrols on.
 
 The farm map's own retreat (`FarmTask.low_health_retreat`, the cornered
 breakout and the pursued stand) is unchanged here; an earlier attempt to
@@ -2041,6 +2037,11 @@ edge cases and was reverted. Only the narrow
 [heals-losing disengage](#heals-losing-on-the-farm-2026-11-23) and the
 [caster and pocket rules](#casters-across-a-seam-2026-11-23) below touch
 it.
+
+The server hides some enclosed squares, even beside her. When the one she
+fights on a farm goes out of view and still strikes, and she has held her
+square at good health for 10 seconds, she forgets it
+(`unseen-opponent-released`): she fights what she sees, or patrols on.
 
 ## Heals losing on the farm (2026-11-23)
 
