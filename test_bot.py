@@ -14586,7 +14586,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         m.world_x = 10
         client.state.messages = [(time.time(), 2, "cc66ff", "spider misses you!")]
         task._trail = [("/test", 10 + gap, m.world_y) for gap in (*gaps, 0)]
-        task.navigation._runtime_blocked = set(ahead)
+        task.navigation.refused_steps = {
+            ("/test", *square): time.monotonic() for square in ahead}
         self._corner(task, client)
         stood = [(m.world_x, m.world_y)]
         start = time.monotonic()
@@ -14635,16 +14636,83 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         node.terrain = {(x, 12): 1 for x in range(25)}
         m = client.state.map
         m.world_x, m.world_y = 10, 12
-        task.navigation._runtime_blocked = {(9, 12)}
         step = task._step_from_refused
-        self.assertEqual(step(client, node, set(), 100.0), (11, 12))
-        # The refused square is remembered a while after it was forgotten.
-        task.navigation._runtime_blocked = set()
+        self.assertIsNone(step(client, node, set(), 100.0))
+        task.navigation._learn_refused("/test", (9, 12), 100.0)
         self.assertEqual(step(client, node, set(), 120.0), (11, 12))
         self.assertIsNone(step(client, node, set(), 131.0))
-        task.navigation._runtime_blocked = {(9, 12)}
+        # Not without end, onto an exit, or for another map's square.
+        task.navigation._learn_refused("/test", (9, 12), 140.0)
+        m.world_x = 15
+        self.assertIsNone(step(client, node, set(), 140.0))
+        m.world_x = 10
         node.automatic_exits = {(11, 12)}
         self.assertIsNone(step(client, node, set(), 140.0))
+        node.automatic_exits = set()
+        task.navigation.refused_steps = {("/other", 9, 12): 140.0}
+        self.assertIsNone(step(client, node, set(), 140.0))
+
+    def _walk_against_unseen(self, rows, seconds):
+        """The squares she stands on, and when, while her whole walk ticks:
+        attackers out of view fill her way on at x=9 and stay there."""
+        client, task = self._shore_corridor()
+        m = client.state.map
+        graph = task.navigation.graph
+        node = graph.nodes["/test"]
+        node.terrain = {(x, y): int(y in rows) for x in range(25) for y in range(25)}
+        node.occupied, node.automatic_exits = set(), set()
+        node.edges = [MapEdge("/test", "/farm", 0, 13, 5, 5)]
+        graph.nodes["/farm"].terrain = {
+            (x, y): 1 for x in range(24) for y in range(24)}
+        client.state.stats.update(hp=500, maxhp=500, sp=100, maxsp=100)
+        m.world_x, m.world_y = 10, 13
+        client.state.messages = []
+        task._trail = []
+        goal, steps = [None], []
+
+        async def click(x, y):
+            goal[0] = (m.world_x + x - 8, m.world_y + y - 8)
+
+        async def move(direction, run=False):
+            goal[0] = None
+            if direction:
+                steps.append(c.DIRECTION_DELTAS[direction])
+
+        async def clear():
+            goal[0] = None
+
+        client.move_to_view, client.move, client.clear_actions = click, move, clear
+        started, wall, stood = time.monotonic(), time.time(), []
+        for tick in range(seconds * 4):
+            at = tick / 4
+            with patch("time.monotonic", lambda: started + at), patch(
+                    "time.time", lambda: wall + at):
+                if tick % 8 == 0 and m.world_x == 10:
+                    client.state.messages.append(
+                        (wall + at, 2, "cc66ff", "spider misses you!"))
+                asyncio.run(task.tick(client))
+            here = m.world_x, m.world_y
+            dx, dy = 0, 0
+            if steps:
+                dx, dy = steps.pop(0)
+            elif goal[0]:
+                dx, dy = ((g > h) - (g < h) for g, h in zip(goal[0], here))
+            there = here[0] + dx, here[1] + dy
+            if there != here and there[0] > 9 and node.walkable(*there):
+                m.world_x, m.world_y = there
+                stood.append((at, *there))
+        return stood, client
+
+    def test_unseen_attacker_that_does_not_follow_has_her_back_out_three_times(self):
+        for rows in ((13,), (12, 13)):
+            with self.subTest(rows=rows):
+                stood, client = self._walk_against_unseen(rows, 400)
+                backs = [detail for action, detail in client.decisions
+                         if action == "navigation-unseen-attacker-retreat"]
+                self.assertTrue(backs)
+                self.assertGreaterEqual(max(x for _, x, _ in stood), 11)
+                # She never paces for ever: the last minutes are quiet.
+                self.assertLess(stood[-1][0], 200)
 
     def test_unseen_attacker_she_cannot_back_out_from_is_logged_once(self):
         stood, client = self._back_out(())
