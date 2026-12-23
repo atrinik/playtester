@@ -405,6 +405,24 @@ class KeyedFarmTests(unittest.TestCase):
         self.assertEqual(len(lifted), 1)
 
 
+    def test_a_new_key_counts_with_one_in_a_shut_ring(self):
+        """Two doors: the first one's key is in a ring that is shut."""
+        far, state = "/test/far", self.client.state
+        corridor(self.graph, far, 12, [resident(far, 6)])
+        for y in range(3):
+            self.graph.nodes[EAST].edges.append(MapEdge(EAST, far, 12, y, 0, y, kind="tile"))
+            self.graph.nodes[far].locks[(0, y)] = Requirement(
+                atoms=frozenset({LockItem(lock_id="ringed_gate")}))
+        self.graph.access_item_names["ringed_gate"] = ("ringed key",)
+        state.farm_locks_seen = frozenset({"ringed_gate"})
+        state.farm_zone_quarantine = {far: time.time() + 3600}
+        state.farm_quarantine_history = {f"unreachable|{far}": [2.0]}
+        lifted = []
+        self.client.lift_farm_quarantines = lifted.append
+        self.give_key()
+        navigation.lift_key_quarantines(self.client, self.graph)
+        self.assertEqual(lifted, [[far]])
+
     def test_a_key_got_before_a_restart_is_still_new_after_it(self):
         """Live, on 2026-12-23, she got the key minutes before the restart
         that brought the first release to look for new ones."""

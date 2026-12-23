@@ -13358,7 +13358,9 @@ def lift_key_quarantines(client: AtrinikClient, graph: "WorldGraph") -> None:
             if until > now and unreachable(path)]
     if held:
         before = _reachable_from(client, graph, origin, frozenset(), seen, True)
-        after = before and _reachable_from(client, graph, origin, frozenset(), access, True)
+        # With what she has seen too: another key it takes may be in a shut ring.
+        after = before and _reachable_from(
+            client, graph, origin, frozenset(), seen | access, True)
         if before is None or after is None:
             return
         opened = [path for path in held if path in after and path not in before]
