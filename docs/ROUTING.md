@@ -521,6 +521,13 @@ Dungeon maps are never pack hazards, however dense: Underground City
   round it and back. Only a friendly occupant (a townsperson, a guard)
   within two squares of her counts, and never while something hits her
   or on an essential or critical trip: a hostile one is fled or fought.
+  One that alone has closed the way to her exit for
+  `OCCUPANT_CLOSED_SECONDS` (20 s) counts as staying there
+  (`navigation-occupant-closed`, `_friend_closes_exit`): the exit is
+  excluded like one whose click failed, so she takes another way, waits
+  once for the exclusion to expire, or fails the trip. Live, on 2026-12-23
+  on world_9_42, a dockworker in a one-square passage to the stairs held
+  her until the 20-minute no-step limit.
 
 None of this persists, or reaches another trip or task.
 

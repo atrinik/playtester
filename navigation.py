@@ -3400,6 +3400,10 @@ class NavigateTask(BotTask):
     OCCUPANT_HOLD_SECONDS = 3.0
     # Only squares this close to her count towards a hold.
     OCCUPANT_HOLD_RADIUS = 2
+    # A friendly occupant (a townsperson, a guard) that alone has closed the
+    # way to her exit this long counts as staying there: the exit is excluded
+    # like any other that failed (_friend_closes_exit).
+    OCCUPANT_CLOSED_SECONDS = 20.0
     # A player's name in this colour marks a PvP area, where players block
     # one another (server request.c get_playername_color, map.c blocked()).
     PVP_PLAYER_COLOR = "ff3030"
@@ -3820,6 +3824,10 @@ class NavigateTask(BotTask):
         # (OCCUPANT_BLOCK_REPEATS).
         self._occupant_blocks: dict[tuple[str, int, int], list[float]] = {}
         self._occupant_hold_until = 0.0
+        # The friendly ones among _temporary_blocked, and since when they
+        # have closed the way to her exit: (map, since, last checked).
+        self._friendly_blocked: set[tuple[int, int]] = set()
+        self._friend_closed: tuple[str, float, float] | None = None
         self._route_threat_maps: set[str] = set()
         self._threat_fallback = False
         self.allow_ranged_hazard_fallback = False
@@ -5579,6 +5587,7 @@ class NavigateTask(BotTask):
                         friendly.add(point)
         newly_blocked = temporary - self._temporary_blocked
         self._temporary_blocked = temporary
+        self._friendly_blocked = friendly
         if newly_blocked:
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
@@ -5617,6 +5626,45 @@ class NavigateTask(BotTask):
             self._record(client, "navigation-occupant-hold",
                          f"{x},{y} blocked {self.OCCUPANT_BLOCK_REPEATS} times "
                          f"in {self.OCCUPANT_BLOCK_WINDOW_SECONDS:.0f}s")
+
+    def _friend_closes_exit(self, client: AtrinikClient, edge: MapEdge) -> bool:
+        """Whether friendly occupants alone have kept her from the way to
+        ``edge`` for OCCUPANT_CLOSED_SECONDS (asked after _click_path).
+
+        She never attacks them and cannot walk through them, and one that
+        stands at its authored place never leaves. Live on 2026-12-23 a
+        dockworker in a one-square passage to a flight of stairs held her
+        there until the trip's no-step limit, 20 minutes. Learned blocks are
+        guesses and do not count; a threat or any other occupant that closes
+        the way too keeps its own handling. The exits behind one closed
+        passage share its clock, so each does not cost her the wait again."""
+        m = client.state.map
+        now = time.monotonic()
+        kept, self._friend_closed = self._friend_closed, None
+        if not self._no_route_since or not self._friendly_blocked:
+            return False
+        since = (kept[1] if kept is not None and kept[0] == m.path and
+                 now - kept[2] <= 5.0 else now)
+        self._friend_closed = (m.path, since, now)
+        if now - since < self.OCCUPANT_CLOSED_SECONDS:
+            return False
+        start = (m.world_x, m.world_y)
+        others = (self._threat_blocked |
+                  (self._temporary_blocked - self._friendly_blocked) |
+                  self._rejected_departures_on(m.path, start))
+
+        def way(excluded):
+            return self.graph.local_path(
+                m.path, start, (edge.x, edge.y),
+                allow_locked=self._allow_locked(client), excluded=excluded)
+
+        if way(others | self._friendly_blocked) or not way(others):
+            return False
+        self._record(client, "navigation-occupant-closed",
+                     f"{edge.source} -> {edge.destination} at={edge.x},{edge.y}: "
+                     + ", ".join(f"{x},{y}" for x, y in sorted(self._friendly_blocked))
+                     + f" for {now - since:.0f}s")
+        return True
 
     def _reject_departure(self, key: tuple[str, int, int]) -> None:
         """Close one seam departure square that rejected her step.
@@ -6764,7 +6812,8 @@ class NavigateTask(BotTask):
                 await client.apply(0)
                 self._last_action = time.monotonic()
                 return
-        if not await self._click_path(client, edge.x, edge.y):
+        if (not await self._click_path(client, edge.x, edge.y) or
+                self._friend_closes_exit(client, edge)):
             route_events.note_edge(client, self, edge)
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
