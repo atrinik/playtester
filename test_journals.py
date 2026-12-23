@@ -185,7 +185,7 @@ class JournalWriterTests(unittest.TestCase):
         self.memory = BotMemory(Path(directory) / "memory.sqlite3", server="s", account="a")
         self.now = 1000.0
         self.asked: list[tuple[str, str]] = []
-        self.fail: set[str] = set()
+        self.down: set[str] = set()
         self.useless = False
         self.fail_on = ""
         self.found = memories()
@@ -195,7 +195,7 @@ class JournalWriterTests(unittest.TestCase):
         request = json.loads(body)
         self.asked.append((host, request["model"]))
         asked_for = request["messages"][-1]["content"].split("\n")[0]
-        if host in self.fail or self.fail_on and self.fail_on in asked_for:
+        if host in self.down or self.fail_on and self.fail_on in asked_for:
             return 503, b"{}"
         text = answer("I know this place and its people well enough by now. " * 4, "unsure",
                       "I know it well.")
@@ -265,7 +265,7 @@ class JournalWriterTests(unittest.TestCase):
         self.assertGreater(again["updated_at"], first["updated_at"])
 
     def test_the_small_pages_go_on_without_the_large_model(self):
-        self.fail.add(LARGE)
+        self.down.add(LARGE)
         writer = self.writer()
         self.run_for(writer)
         self.assertEqual(set(self.pages()), {"person:odo", "creature:bog toad"})
@@ -274,13 +274,13 @@ class JournalWriterTests(unittest.TestCase):
         self.assertTrue(status["last_error"])
         # Asked less and less often.
         self.assertLess(sum(host == LARGE for host, _ in self.asked), 10)
-        self.fail.clear()
+        self.down.clear()
         self.now += journals.BACKOFF_MAX
         self.run_for(writer)
         self.assertEqual(len(self.pages()), 7)
 
     def test_the_large_pages_go_on_without_the_small_model(self):
-        self.fail.add(SMALL)
+        self.down.add(SMALL)
         self.run_for(self.writer())
         self.assertEqual(set(self.found_keys()) - set(self.pages()), {"person:odo"})
 
