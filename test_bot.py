@@ -24640,8 +24640,8 @@ class NavigationTests(unittest.TestCase):
         client, task, edge = world((1, 4))
         task.graph.nodes["/goal"].occupied = {(0, 0)}
         for waited, kept in ((0.0, True), (task.SEAM_WAIT_SECONDS + 1.0, False)):
-            for key in task._seam_waits:
-                task._seam_waits[key] -= waited
+            for key, (since, last) in task._seam_waits.items():
+                task._seam_waits[key] = since - waited, last
             task._issued_goal = ("/start", 1, 5)
             task._issued_click = ("/start", 1, 5)
             task._last_progress = time.monotonic() - 10.0
@@ -24652,9 +24652,9 @@ class NavigationTests(unittest.TestCase):
 
     def test_a_step_held_short_of_the_crossing_does_not_fail_it(self):
         # Someone she cannot see holds (3,4) of a corridor on the border.
-        def held(at, goal_walls=()):
+        def held(at, goal_walls=(), walls=[(x, y) for x in range(5) for y in range(4)]):
             graph, client = self._diagonal_south_seam(set())
-            graph.nodes["/start"].blocked = {(x, y) for x in range(5) for y in range(4)}
+            graph.nodes["/start"].blocked = set(walls)
             graph.nodes["/goal"].blocked = set(goal_walls)
             client.state.map.world_x, client.state.map.world_y = at
             task = NavigateTask(graph, "/goal")
@@ -24672,10 +24672,16 @@ class NavigationTests(unittest.TestCase):
         handled, task = held((4, 4))
         self.assertTrue(handled)
         self.assertIn(task.route[0].x, (3, 4))
-        # ... and not where it is two: the ordinary stall handling goes on.
+        # ... and where it is two, waits for the planned one, a while.
         handled, task = held((4, 4), {(2, y) for y in range(5)})
-        self.assertFalse(handled)
+        self.assertTrue(handled)
         self.assertEqual(task.route[0].x, 1)
+        self.assertEqual(len(task._seam_waits), 1)
+        # With a way round inside the map she takes it, and keeps the crossing.
+        handled, task = held((4, 4), {(2, y) for y in range(5)}, walls=())
+        self.assertTrue(handled)
+        self.assertEqual((task.route[0].x, task._seam_waits), (1, {}))
+        self.assertIn((3, 4), task._runtime_blocked)
 
     def test_a_door_across_a_diagonal_crossing_is_bumped(self):
         # She stands on (1,4); the crossing (2,5) lands on /goal (2,0),

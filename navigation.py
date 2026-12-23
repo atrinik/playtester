@@ -3847,9 +3847,9 @@ class NavigateTask(BotTask):
         # is retried later), never a dangerous one.
         self.strict_safety = False
         self._failed_tile_crossings: set[tuple[str, str, int, int]] = set()
-        # When each crossing was first rejected with no other that leads on
-        # (SEAM_WAIT_SECONDS).
-        self._seam_waits: dict[tuple[str, str, int, int], float] = {}
+        # When each crossing was first and last rejected with no other that
+        # leads on (SEAM_WAIT_SECONDS).
+        self._seam_waits: dict[tuple[str, str, int, int], tuple[float, float]] = {}
         # The walk's own crossings of late, (goal, crossing, when), those
         # closed for the trip because they looped, and whether the route
         # must be planned again for one (_note_crossing).
@@ -6587,17 +6587,27 @@ class NavigateTask(BotTask):
             return False
         planned = (edge.source, edge.destination, edge.x, edge.y)
         # A walk along the border (a corridor on the seam) that stalls short
-        # of the crossing says nothing about the crossing: another may get
-        # her round what holds that step, and without one the stall is
-        # handled as any other.
+        # of the crossing says nothing about the crossing: the square that
+        # held the step is learned, and the plan made again round it.
         short = not onto_departure and max(
             abs(start[0] - edge.x), abs(start[1] - edge.y)) > 1
-        held = {clicked} if short and clicked is not None else set()
-        if not short:
+        held = {stalled_departure} if onto_departure else set()
+        if short:
+            if clicked is None or clicked in source.doors:
+                return False
+            self._runtime_blocked.add(clicked)
+            if self.graph.local_path(
+                    edge.source, start, (edge.x, edge.y),
+                    allow_locked=self._allow_locked(client),
+                    excluded=self._movement_blockers(client)):
+                self._issued_goal = None
+                self._issued_click = None
+                self._last_progress = now
+                await _walker_clear(client)
+                return True
+        else:
             self._failed_tile_crossings.add(planned)
-        if onto_departure:
-            self._departure_attempt = None
-            self._reject_departure((edge.source, *stalled_departure))
+        self._departure_attempt = None
         authored = next((
             candidate for candidate in source.edges
             if candidate.kind == "tile" and
@@ -6651,23 +6661,24 @@ class NavigateTask(BotTask):
                 candidates.append((
                     abs(orthogonal - authored_orthogonal),
                     len(path), crossing))
-        if not candidates and short:
-            return False
-        if not candidates and elsewhere:
-            # The rest of the border leads elsewhere: whoever stands on the
-            # landing may move, so she tries the planned one again a while.
-            since = self._seam_waits.setdefault(planned, now)
+        if not candidates and (short or elsewhere):
+            # The rest of the border leads elsewhere, or she cannot get to
+            # it: whoever is in the way may move, so she tries the planned
+            # crossing again a while.
+            since, last = self._seam_waits.get(planned, (now, now))
+            if now - last > self.SEAM_WAIT_SECONDS:
+                since = now  # an earlier wait, long over
             if now - since < self.SEAM_WAIT_SECONDS:
+                self._seam_waits[planned] = since, now
                 self._failed_tile_crossings.discard(planned)
-                if onto_departure:
-                    self._rejected_departures.pop(
-                        (edge.source, *stalled_departure), None)
                 self._issued_goal = None
                 self._issued_click = None
                 self._last_progress = now
                 await _walker_clear(client)
                 return True
             self._seam_waits.pop(planned)
+        if onto_departure:
+            self._reject_departure((edge.source, *stalled_departure))
         if not candidates:
             route_events.note_edge(client, self, edge)
             self._exclude_edge(edge)
