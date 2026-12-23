@@ -12511,35 +12511,76 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             [c.DIRECTION_DELTAS[move[0]][0] for move in client.direct_moves],
             [1])
 
-    def test_farm_hold_from_an_unseen_opponent_ends(self):
-        # The one she fights went out of view and still strikes; another of
-        # its name stands far off, and no step gains on that one.
+    def _unseen_opponent(self, others=(), walkable=None):
+        """She fights 999, which is out of view and strikes at every tick."""
         client = self._combat_client()
         task = self._corridor_retreat(client)
         task.patrol = [(23, 2)]
+        m = client.state.map
+        m.world_x = 12
+        m.tiles.clear()
+        task.map_node.terrain = {
+            square: 1 for square in walkable or
+            {(x, y) for x in range(12, 24) for y in (1, 2, 3)}}
+        for target_id, x in others:
+            m.tile(x, 8).objects[3] = MapObject(
+                3, 1, 0, 0, name="skeleton priest", target_id=target_id,
+                target_hp=100)
         task.remember_engagement(client, 9, 8, 999)
 
-        def tick():
+        def tick(seconds=0.0):
+            held, since, last = task._unseen_opponent
+            task._unseen_opponent = (held, since - seconds, last)
             client.state.messages = [
                 (time.time(), 2, "cc66ff", "skeleton priest misses you!")]
             task._last_action = task._last_retreat_step_at = 0.0
             asyncio.run(task.tick(client))
 
+        return client, task, tick
+
+    def _released(self, client):
+        return ("unseen-opponent-released", "target=999") in client.recorded
+
+    def test_farm_forgets_an_opponent_out_of_view_that_still_strikes(self):
+        # Another of its name far off (she held her square), one near (she
+        # paced), none (she paced), and no step to take (she stood).
+        for others, walkable in ((((300, 15),), None), (((300, 11),), None),
+                                 ((), None), ((), {(12, 2)})):
+            with self.subTest(others=others, walkable=walkable):
+                client, task, tick = self._unseen_opponent(others, walkable)
+                tick()
+                tick(task.UNSEEN_CONTACT_SECONDS / 2)
+                self.assertFalse(self._released(client))
+                self.assertEqual(task._engaged_target[0], 999)
+                tick(task.UNSEEN_CONTACT_SECONDS / 2)
+                self.assertTrue(self._released(client))
+                tick()
+                self.assertEqual((task._engaged_target or (0,))[0],
+                                 others[0][0] if others else 0)
+
+    def test_farm_keeps_an_opponent_out_of_view_for_a_moment(self):
+        # Back in view in between, the time starts over.
+        client, task, tick = self._unseen_opponent()
         tick()
+        tile = client.state.map.tile(9, 8)
+        tile.objects[3] = MapObject(3, 1, 0, 0, name="skeleton priest",
+                                    target_id=999, target_hp=100)
+        tick(task.UNSEEN_CONTACT_SECONDS)
+        tile.objects.clear()
+        tick(task.UNSEEN_CONTACT_SECONDS)
+        self.assertFalse(self._released(client))
+        # So it does after a while without its blows.
+        held, since, last = task._unseen_opponent
+        task._unseen_opponent = (held, since - 60, last - 60)
         tick()
-        self.assertEqual(task._engaged_target[0], 999)
-        self.assertEqual(client.direct_moves, [])
-        held_id, since = task._held_unseen
-        self.assertEqual(held_id, 999)
-        task._held_unseen = (held_id, since - task.UNSEEN_CONTACT_SECONDS)
+        self.assertFalse(self._released(client))
+
+    def test_farm_retreats_from_an_opponent_out_of_view_when_hurt(self):
+        client, task, tick = self._unseen_opponent()
+        client.state.stats["hp"] = int(598 * task.safety.heal_below) - 1
         tick()
-        self.assertIn(("unseen-opponent-released", "target=999"),
-                      client.recorded)
-        tick()
-        self.assertNotEqual((task._engaged_target or (0,))[0], 999)
-        for _ in range(3):
-            tick()
-        self.assertTrue(client.direct_moves or client.moves, client.recorded)
+        tick(task.UNSEEN_CONTACT_SECONDS)
+        self.assertFalse(self._released(client))
 
     def test_farm_patrol_from_a_far_attacker_never_paces(self):
         # Each step toward it made the step back a gain: she paced between

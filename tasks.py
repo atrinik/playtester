@@ -5054,8 +5054,9 @@ class FarmTask(BotTask):
         # The map an attacker out of view hits her on, since when, and when
         # it last did.
         self._unseen_contact = ("", float("-inf"), float("-inf"))
-        # The unseen opponent she holds her square from, and since when.
-        self._held_unseen = (0, 0.0)
+        # The opponent that strikes her from out of view (map, id), since
+        # when, and when last.
+        self._unseen_opponent = (None, 0.0, 0.0)
         self._invisible_finish_target = 0
         self._invisible_finish_started_at = 0.0
         self._invisible_finish_cooldown_until = 0.0
@@ -12430,30 +12431,31 @@ class FarmTask(BotTask):
                 for name in attackers)
             for x, y, obj in m.targets(friendly=False))
 
-    def release_unseen_held(self, client: AtrinikClient,
-                            engaged_id: int) -> None:
-        """Forget the opponent she cannot see once she has held her square
-        from it (_retreat_held: healthy, nothing near, no step gaining) for
-        UNSEEN_CONTACT_SECONDS: she fights what she sees, or farms on.
+    def release_unseen_opponent(self, client: AtrinikClient,
+                                engaged_id: int, ratio: float) -> bool:
+        """Forget the opponent that has struck her from out of view for
+        UNSEEN_CONTACT_SECONDS while she is at or above her heal line and
+        heals keep up: she fights what she sees, or farms on.
 
         Live, on 2026-12-23, one hit her from a square the server's camera
         cover hides, with another of its name in view seven squares off: she
         stood still at full health for ten minutes, until restarted."""
         now = time.monotonic()
-        if not self._retreat_held:
-            self._held_unseen = (0, now)
-            return
-        held_id, since = self._held_unseen
-        if held_id != engaged_id:
-            self._held_unseen = (engaged_id, now)
-            return
-        if now - since < self.UNSEEN_CONTACT_SECONDS:
-            return
-        self._held_unseen = (0, now)
+        key = (client.state.map.path, engaged_id)
+        held, since, last = self._unseen_opponent
+        if held != key or now - last > self.UNSEEN_CONTACT_SECONDS:
+            since = now
+        self._unseen_opponent = (key, since, now)
+        if (now - since < self.UNSEEN_CONTACT_SECONDS or
+                ratio < self.safety.heal_below or
+                self._outpaced_until > now or healing_outpaced(client)):
+            return False
+        self._unseen_opponent = (None, now, now)
         self.release_engagement(engaged_id)
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("unseen-opponent-released", f"target={engaged_id}")
+        return True
 
     async def invisible_contact_retreat(self, client: AtrinikClient) -> bool:
         """Backtrack toward recent safe ground when an attacker is off-screen."""
@@ -13417,6 +13419,7 @@ class FarmTask(BotTask):
         if engaged is not None:
             # A fight is progress: the patrol's stall clock starts over.
             self._patrol_stall_since = None
+            self._unseen_opponent = (None, 0.0, 0.0)
         # A fielded cone caster gathers a fresh group of chasers into one
         # cone before the pack rules fight it (storm_pull_tick).
         if await self.storm_pull_tick(client, threats):
@@ -13470,9 +13473,8 @@ class FarmTask(BotTask):
             if await self.invisible_finisher_hold(
                     client, engaged_id, ratio):
                 return
-            self._retreat_held = False
-            await self.low_health_retreat(client)
-            self.release_unseen_held(client, engaged_id)
+            if not self.release_unseen_opponent(client, engaged_id, ratio):
+                await self.low_health_retreat(client)
             return
         # Finish loot when safe, but never probe a corpse through an attacker
         # already in melee range.

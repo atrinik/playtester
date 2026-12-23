@@ -2039,8 +2039,8 @@ edge cases and was reverted. Only the narrow
 it.
 
 The server hides some enclosed squares, even beside her. When the one she
-fights on a farm goes out of view and still strikes, and she has held her
-square at good health for 10 seconds, she forgets it
+fights on a farm has struck her from out of view for 10 seconds, and she is at
+or above her heal line with heals keeping up, she forgets it
 (`unseen-opponent-released`): she fights what she sees, or patrols on.
 
 ## Heals losing on the farm (2026-11-23)
