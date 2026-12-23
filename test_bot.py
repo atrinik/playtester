@@ -15012,6 +15012,80 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task._last_moved_at = time.monotonic()
         return client, task
 
+    def _pack_on_the_corridor(self, *, members=2, change=None, seconds=60):
+        """A pack stands five and more squares ahead on the dry row; one
+        tick every two seconds. Whether she went for it, her task and
+        client after ``seconds`` (she never moves: the walk is not run)."""
+        client, task = self._shore_corridor()
+        m = client.state.map
+        for index, spot in enumerate(((3, 8), (3, 7), (3, 9), (2, 8))[:members]):
+            m.tile(*spot).objects[3] = MapObject(
+                3, 1 + index, 0, 0, name="ghoul", target_id=900 + index, target_hp=100)
+        if change is not None:
+            change(client, task)
+        start = time.monotonic()
+        for tick in range(seconds // 2):
+            with patch("time.monotonic", lambda: start + tick * 2.0):
+                task.navigation.route = [MapEdge("/test", "/farm", 0, 13)]
+                asyncio.run(task._defend_while_navigating(client))
+        actions = [action for action, _ in client.decisions]
+        return "navigation-pack-in-way" in actions, task, client
+
+    def test_a_pack_that_closes_her_way_is_fought_in_the_end(self):
+        # Live, on 2026-12-23: two ghouls on the corridor between two maps of
+        # her own farm; she avoided them for six minutes, till sent at them.
+        went, task, client = self._pack_on_the_corridor(seconds=20)
+        self.assertFalse(went)
+        self.assertTrue(task.navigation._threat_blocked)
+        went, task, client = self._pack_on_the_corridor()
+        self.assertTrue(went)
+        # Her way is open again, and in reach they are fought.
+        self.assertFalse(task.navigation._threat_blocked)
+        self.assertFalse(client.targets)
+        m = client.state.map
+        m.world_x -= 2
+        m.tiles.clear()
+        for x in (5, 6, 7):
+            m.tiles.clear()
+            m.tile(x, 8).objects[3] = MapObject(
+                3, 1, 0, 0, name="ghoul", target_id=900, target_hp=100)
+            task._last_defense_action = 0.0
+            asyncio.run(task._defend_while_navigating(client))
+        self.assertEqual(client.targets[-1][2], 900)
+        self.assertTrue(client.combat[-1])
+        # Once none of them is in reach, a pack is avoided again.
+        m.tiles.clear()
+        asyncio.run(task._defend_while_navigating(client))
+        self.assertFalse(task._pack_way)
+
+    def test_a_pack_she_should_not_fight_is_avoided_however_long(self):
+        def hurt(client, task):
+            stats = client.state.stats
+            stats["hp"] = int(stats["maxhp"] * task.safety.heal_below) - 1
+
+        def casters(client, task):
+            task.navigation.graph.nodes["/test"].caster_identities.add("ghoul")
+
+        def out_healed(client, task):
+            client.out_of_league_kinds = {"ghoul": time.monotonic() + 600}
+
+        def strong(client, task):
+            task.navigation.graph.monster_levels["ghoul"] = 99
+
+        def careful(client, task):
+            task.navigation.care_holds_fire = lambda path: True
+
+        def way_round(client, task):
+            node = task.navigation.graph.nodes["/test"]
+            node.terrain = {(x, y): 1 for x in range(25) for y in range(25)}
+
+        for members, change in ((4, None), (2, hurt), (2, casters), (2, out_healed),
+                                (2, strong), (2, careful), (2, way_round)):
+            with self.subTest(members=members, change=change):
+                went, _, client = self._pack_on_the_corridor(members=members, change=change)
+                self.assertFalse(went)
+                self.assertFalse(client.targets)
+
     def test_held_fire_halo_yields_once_it_alone_closes_the_route(self):
         client, task = self._shore_corridor()
         # Live: a brown bat over the water beside the dry row never hits her,

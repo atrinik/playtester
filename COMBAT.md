@@ -3618,6 +3618,16 @@ below it was never reached; 100 of the 102 attacks on her missed.
   none of them: below). The protections against dangerous
   packs stand: creatures 4 or more levels above her are avoided as before,
   and two within the gap still split.
+- **A pack that closes her only way is fought in the end.** The avoidance
+  of a pack at range (two or more within 6, two squares round each) had no
+  end: live, on 2026-12-23, two ghouls on the corridor between two maps of
+  her own farm held her for six minutes. Once it alone has closed her way
+  for `PACK_WAY_SECONDS` (20), she goes on as on her destination map and
+  fights them in reach (`navigation-pack-in-way`), until none is in reach
+  or she is at her flee line. Only a pack of at most `PACK_WAY_MOST` (3),
+  with no caster of the map, none `DANGEROUS_LEVEL_GAP` above her by its
+  authored level and none of a kind that out-healed her, and only above her
+  heal line, off care crossings and critical escapes.
 - **Cornered, she fights.** Cornered is a pack split with no retreat step
   that gains distance from the nearest attacker (`_retreat_step` with
   `probe` and `gain_only`, which sends nothing): an equal-distance step
