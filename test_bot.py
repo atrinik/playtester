@@ -1,5 +1,6 @@
 import asyncio
 import collections
+import contextlib
 import dataclasses
 import gc
 import itertools
@@ -23344,27 +23345,44 @@ class NavigationTests(unittest.TestCase):
         asyncio.run(task.tick(client))
         self.assertEqual(client.steps, [])
 
-    def _stairs_behind_occupant(self, occupant, *, room_beside=False):
-        """She stands at 1,1; the stairs down at 1,3 lie behind 1,2. With
-        ``room_beside`` the passage is one side of a room that goes on
-        across the map's east border."""
+    def _stairs_behind_occupant(self, occupant, *, room=None, strict=False,
+                                hazard=""):
+        """She stands at 1,1; the stairs down at 1,3 lie behind 1,2, planned
+        by herself. ``room``: the passage is one side of a room that goes
+        on across the map's border there (east or west). ``hazard``: the
+        planner's method that names that room as one."""
         graph, node, client = self._corridor_with_occupant(occupant)
         node.width, node.height = 2, 4
         node.terrain[1, 3] = 1
+        if room == "west":
+            # The same passage in the map's first column.
+            node.terrain = {(0, y): 1 for y in range(4)}
+            client.state.map.world_x = 0
+        column = 0 if room == "west" else 1
         down = MapNode("/test/down", width=3, height=3)
         down.terrain = {(1, 1): 1}
         graph.nodes[down.path] = down
-        node.edges.append(MapEdge(node.path, down.path, 1, 3, 1, 1))
-        if room_beside:
-            room = MapNode("/test/room", width=2, height=4)
-            room.terrain = {(0, y): 1 for y in range(4)}
-            graph.nodes[room.path] = room
-            node.edges.append(MapEdge(node.path, room.path, 2, 2, kind="tile"))
-            room.edges.append(MapEdge(room.path, node.path, -1, 2, kind="tile"))
+        node.edges.append(MapEdge(node.path, down.path, column, 3, 1, 1))
+        if room:
+            # Not as wide as her map.
+            beside = MapNode("/test/room", width=3, height=4)
+            inner = 2 if room == "west" else 0
+            beside.terrain = {(inner, y): 1 for y in range(4)}
+            graph.nodes[beside.path] = beside
+            node.edges.append(MapEdge(
+                node.path, beside.path, -1 if room == "west" else 2, 2, kind="tile"))
+            beside.edges.append(MapEdge(
+                beside.path, node.path, 3 if room == "west" else -1, 2, kind="tile"))
         client.state.stats["level"] = 66
         task = NavigateTask(graph, down.path)
+        task.strict_safety = strict
         task.status = TaskStatus.RUNNING
-        task.route = [node.edges[0]]
+        with contextlib.ExitStack() as stack:
+            if hazard:
+                stack.enter_context(patch.object(
+                    task, hazard, return_value={"/test/room"}))
+            task.route = task._plan(client)
+        self.assertEqual(task.route, [node.edges[0]])
         return task, client
 
     @staticmethod
@@ -23385,53 +23403,60 @@ class NavigationTests(unittest.TestCase):
     def test_she_goes_round_a_townsperson_over_the_neighbouring_map(self):
         # Live, 2026-12-23 on world_9_42: a dockworker stands at his
         # authored place in a passage at the map's border. She stood before
-        # him for 20 minutes, though the room went on across the border.
-        clock = [1000.0]
-        task, client = self._stairs_behind_occupant(
-            self._townsperson(), room_beside=True)
-        stairs = task.route[0]
-        self._walk_seconds(task, client, clock, 30)
-        self.assertLess(clock[0] - 1000, task.OCCUPANT_DETOUR_SECONDS + 2)
-        self.assertEqual([(edge.source, edge.destination, edge.x, edge.y)
-                          for edge in task.route],
-                         [("/test/corridor", "/test/room", 2, 2),
-                          ("/test/room", "/test/corridor", -1, 3),
-                          ("/test/corridor", "/test/down", 1, 3)])
-        self.assertIs(task.route[-1], stairs)
-        self.assertEqual(task._excluded_edges, set())
-        self.assertIn("navigation-occupant-detour",
-                      [action for action, _ in client.actions])
-        # Over the border she walks on by herself: east, then back west.
-        walked = []
-        for path, x, y in (("/test/room", 0, 2), ("/test/room", 0, 3),
-                           ("/test/corridor", 1, 3)):
-            walked += client.steps
-            client.steps.clear()
-            client.state.map = MapState(path=path, width=17, height=17,
-                                        world_x=x, world_y=y)
-            self._walk_seconds(task, client, clock, 1)
-        self.assertEqual(walked[-1], 7)
-        self.assertEqual(task.route, [stairs])
+        # him for minutes, though the room went on across the border.
+        for side, out, back, column, inner, west in (
+                ("east", 2, -1, 1, 0, 7), ("west", -1, 3, 0, 2, 3)):
+            clock = [1000.0]
+            task, client = self._stairs_behind_occupant(
+                self._townsperson(), room=side)
+            stairs = task.route[0]
+            self._walk_seconds(task, client, clock, 30)
+            self.assertLess(clock[0] - 1000, task.OCCUPANT_DETOUR_SECONDS + 2)
+            self.assertEqual([(edge.source, edge.destination, edge.x, edge.y)
+                              for edge in task.route],
+                             [("/test/corridor", "/test/room", out, 2),
+                              ("/test/room", "/test/corridor", back, 3),
+                              ("/test/corridor", "/test/down", column, 3)])
+            self.assertIs(task.route[-1], stairs)
+            self.assertEqual(task._excluded_edges, set())
+            self.assertIn("navigation-occupant-detour",
+                          [action for action, _ in client.actions])
+            # Over the border she walks on by herself, then back.
+            walked = []
+            for path, x, y in (("/test/room", inner, 2), ("/test/room", inner, 3),
+                               ("/test/corridor", column, 3)):
+                walked += client.steps
+                client.steps.clear()
+                client.state.map = MapState(path=path, width=17, height=17,
+                                            world_x=x, world_y=y)
+                self._walk_seconds(task, client, clock, 1)
+            self.assertEqual(walked[-1], west)
+            self.assertEqual(task.route, [stairs])
 
     def test_no_way_round_leads_over_a_map_she_avoids(self):
         from .route_blocks import OwnerWalls
-        for keep_out in ("hazard", "pvp", "owner", "excluded", "beside him"):
+        cases = [("hazard", dict(strict=strict, hazard=hazard))
+                 for strict in (False, True) for hazard in (
+                     "_known_overlevel_hazard_maps", "_known_pack_hazard_maps",
+                     "_learned_route_hazards")]
+        for keep_out, plan in [*cases, *((name, {}) for name in (
+                "pvp", "owner", "excluded", "beside him", "no plan"))]:
             clock = [1000.0]
             task, client = self._stairs_behind_occupant(
-                self._townsperson(), room_beside=True)
+                self._townsperson(), room="east", **plan)
             room = task.graph.nodes["/test/room"]
             walls = OwnerWalls()
-            if keep_out == "hazard":
-                task._avoided_maps = frozenset({room.path})
-            elif keep_out == "pvp":
+            if keep_out == "pvp":
                 room.pvp = True
             elif keep_out == "owner":
                 walls = OwnerWalls(maps=frozenset({room.path}))
+            elif keep_out == "no plan":
+                task._avoided_maps = None
             elif keep_out == "excluded":
                 task._exclude_edge(room.edges[0])
                 task._edge_exclusions = {
                     key: clock[0] + 999 for key in task._edge_exclusions}
-            else:
+            elif keep_out == "beside him":
                 for y in (0, 1, 2, 3):
                     client.state.map.tile(9, 7 + y).objects[5] = MapObject(
                         5, 0, 0, 0, name="rat", name_color="ffff00",
@@ -23439,53 +23464,33 @@ class NavigationTests(unittest.TestCase):
             with patch("atrinik_bot.navigation.route_blocks.owner_walls",
                        return_value=walls):
                 self._walk_seconds(task, client, clock, 20)
-            self.assertEqual(client.steps, [], keep_out)
-            self.assertEqual(len(task.route), 1, keep_out)
-            self.assertEqual(task.status, TaskStatus.RUNNING, keep_out)
-
-    def test_a_townsperson_who_never_leaves_ends_an_optional_trip(self):
-        # No way round: she waits, then fails without a word of a missing
-        # route, which would send a farm trip through hazard maps
-        # (_retry_unavoidable_return_route); nor is the exit excluded.
-        clock = [1000.0]
-        task, client = self._stairs_behind_occupant(self._townsperson())
-        # A halo on his square is no other way of closing it.
-        task._threat_blocked = {(1, 2)}
-        self._walk_seconds(task, client, clock, 600)
-        self.assertEqual(client.steps, [])
-        self.assertEqual(task.status, TaskStatus.FAILED)
-        self.assertAlmostEqual(clock[0] - 1000, task.OCCUPANT_CLOSED_SECONDS, delta=3)
-        self.assertTrue(task.error.startswith("a townsperson at 1,2"), task.error)
-        self.assertEqual(task._excluded_edges, set())
-        # An essential trip waits on, as before.
-        clock = [1000.0]
-        task, client = self._stairs_behind_occupant(self._townsperson())
-        task.essential = "home"
-        self._walk_seconds(task, client, clock, 330)
-        self.assertEqual(task.status, TaskStatus.RUNNING)
+            self.assertEqual(client.steps, [], (keep_out, plan))
+            self.assertEqual(len(task.route), 1, (keep_out, plan))
+            self.assertEqual(task.status, TaskStatus.RUNNING, (keep_out, plan))
 
     def test_only_the_time_a_townsperson_closes_the_way_counts(self):
-        # He leaves: she walks on.
+        # No way round: she waits, the exit is not excluded, and once he
+        # leaves she walks on.
         clock = [1000.0]
         task, client = self._stairs_behind_occupant(self._townsperson())
-        objects = client.state.map.tile(8, 9).objects
-        self._walk_seconds(task, client, clock, 200)
-        objects.clear()
+        self._walk_seconds(task, client, clock, 100)
+        self.assertEqual((client.steps, task._excluded_edges), ([], set()))
+        client.state.map.tile(8, 9).objects.clear()
         self._walk_seconds(task, client, clock, 5)
         self.assertEqual(client.steps, [5])
         self.assertIsNone(task._friend_closed)
         # A rat closes it, a townsperson in view elsewhere: no time counts
-        # until he takes the rat's place.
+        # until he takes the rat's place, and a halo there changes nothing.
         clock = [1000.0]
         task, client = self._stairs_behind_occupant(
             MapObject(5, 0, 0, 0, name="rat", name_color="ffff00", target_id=98))
         client.state.map.tile(12, 12).objects[5] = self._townsperson()
-        self._walk_seconds(task, client, clock, 400)
-        self.assertEqual(task.status, TaskStatus.RUNNING)
+        self._walk_seconds(task, client, clock, 60)
         self.assertIsNone(task._friend_closed)
         client.state.map.tile(8, 9).objects[5] = self._townsperson()
-        self._walk_seconds(task, client, clock, 200)
-        self.assertEqual(task.status, TaskStatus.RUNNING)
+        task._threat_blocked = {(1, 2)}
+        self._walk_seconds(task, client, clock, 10)
+        self.assertAlmostEqual(task._friend_closed[1], 1060, delta=2)
 
     def test_an_occupant_that_comes_and_goes_makes_her_hold_still(self):
         # Blocked again and again on one square by a townsperson, she waits

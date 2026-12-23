@@ -3401,11 +3401,9 @@ class NavigateTask(BotTask):
     # Only squares this close to her count towards a hold.
     OCCUPANT_HOLD_RADIUS = 2
     # Friendly occupants (a townsperson, a guard) have closed the way to her
-    # exit on her map: after the first she looks for a way round them over a
-    # neighbouring map, after the second an optional trip fails
-    # (_friend_closes_exit).
+    # exit on her map this long: she looks for a way round them over a
+    # neighbouring map (_friend_closes_exit).
     OCCUPANT_DETOUR_SECONDS = 3.0
-    OCCUPANT_CLOSED_SECONDS = 300.0
     # The longest way round, in steps.
     OCCUPANT_DETOUR_STEPS = 24
     # A player's name in this colour marks a PvP area, where players block
@@ -3832,8 +3830,10 @@ class NavigateTask(BotTask):
         # have closed the way to her exit: (map, since, last checked).
         self._friendly_blocked: set[tuple[int, int]] = set()
         self._friend_closed: tuple[str, float, float] | None = None
-        # The maps her last plan avoided as hazards: no way round enters one.
-        self._avoided_maps: frozenset[str] = frozenset()
+        # The maps her last plan avoided or penalized as hazards: no way
+        # round enters one. None when it named none (no plan yet, or one
+        # with learned costs): then there is no way round.
+        self._avoided_maps: frozenset[str] | None = None
         self._route_threat_maps: set[str] = set()
         self._threat_fallback = False
         self.allow_ranged_hazard_fallback = False
@@ -4422,6 +4422,7 @@ class NavigateTask(BotTask):
             self._walls = route_blocks.owner_walls(client)
             self._offer = dialogue_edges.dialogue_offer(client, self.graph)
         self._plan_client, self._crossed, self._bounded = client, (), ()
+        self._avoided_maps = None
         learned = learned_route_costs(client)
         try:
             route = self._plan_tiers(client, origin=origin)
@@ -5248,6 +5249,7 @@ class NavigateTask(BotTask):
             self._known_pack_hazard_maps(source, client) |
             set(self.KNOWN_LETHAL_TRANSIT) | learned
         )
+        self._avoided_maps = frozenset(avoided)
         if self.destination != source and self.destination in avoided:
             raise ValueError(
                 f"{self.destination} is itself a known hazard")
@@ -5296,7 +5298,7 @@ class NavigateTask(BotTask):
             "avoided_maps": protected_hazards | overlevel_hazards,
             "penalized_maps": set(penalized),
         }
-        self._avoided_maps = frozenset(kwargs["avoided_maps"])
+        self._avoided_maps = frozenset(kwargs["avoided_maps"] | kwargs["penalized_maps"])
         previous_fallback = self._threat_fallback
         self._threat_fallback = False
         self.hazard_fallback_taken = False
@@ -5636,22 +5638,20 @@ class NavigateTask(BotTask):
                          f"in {self.OCCUPANT_BLOCK_WINDOW_SECONDS:.0f}s")
 
     def _friend_closes_exit(self, client: AtrinikClient, edge: MapEdge) -> bool:
-        """Friendly occupants close the way to ``edge`` on her map: go round
-        them (True: the route has changed) or, in the end, fail the trip
-        (True). Asked after _click_path.
+        """Friendly occupants close the way to ``edge`` on her map, and a
+        way round them now goes in front of the route. Asked after
+        _click_path.
 
         She never attacks them and cannot walk through them, and one that
         stands at its authored place never leaves. Live on 2026-12-23 a
         dockworker held her at a passage until the walk's own no-step limit
         (NavigateThenTask._no_step_stall, 20 minutes), though the room went
         on across the map's border beside him: _click_path plans on one
-        map. After OCCUPANT_DETOUR_SECONDS the way over that map
-        (_way_round) goes in front of the route. With none she waits for
-        them to leave, and after OCCUPANT_CLOSED_SECONDS an optional trip
-        fails. The exit is never excluded: that would send her through
-        hazard maps instead of waiting. The time counts only while they
-        close the way, whatever halos and learned blocks (guesses) add, and
-        not while she steps."""
+        map. With no way over that map (_way_round) she waits for them to
+        leave, as before. The exit is never excluded: that would send her
+        through hazard maps instead of waiting. The time counts only while
+        they close the way, whatever halos and learned blocks (guesses)
+        add, and not while she steps."""
         m = client.state.map
         now = time.monotonic()
         kept = self._friend_closed
@@ -5675,26 +5675,18 @@ class NavigateTask(BotTask):
         since = (kept[1] if kept is not None and kept[0] == m.path and
                  now - kept[2] <= 5.0 else now)
         self._friend_closed = (m.path, since, now)
-        waited = now - since
-        if waited < self.OCCUPANT_DETOUR_SECONDS:
+        if now - since < self.OCCUPANT_DETOUR_SECONDS:
             return False
-        squares = ", ".join(f"{x},{y}" for x, y in sorted(self._friendly_blocked))
         crossings = self._way_round(client, edge)
-        if crossings:
-            self.route = [*crossings, *self.route]
-            self._issued_goal = self._issued_click = None
-            self._friend_closed = None
-            self._record(client, "navigation-occupant-detour",
-                         f"{squares} closes {m.path} at={edge.x},{edge.y}: "
-                         f"round over {crossings[0].destination}")
-            return True
-        if waited < self.OCCUPANT_CLOSED_SECONDS or self._urgent():
+        if not crossings:
             return False
-        self._record(client, "navigation-occupant-closed",
-                     f"{edge.source} -> {edge.destination} at={edge.x},{edge.y}: "
-                     f"{squares} for {waited:.0f}s")
-        self.fail(f"a townsperson at {squares} keeps the way to {edge.x},{edge.y} "
-                  f"on {m.path} closed")
+        self.route = [*crossings, *self.route]
+        self._issued_goal = self._issued_click = None
+        self._friend_closed = None
+        squares = ", ".join(f"{x},{y}" for x, y in sorted(self._friendly_blocked))
+        self._record(client, "navigation-occupant-detour",
+                     f"{squares} closes {m.path} at={edge.x},{edge.y}: "
+                     f"round over {crossings[0].destination}")
         return True
 
     def _way_round(self, client: AtrinikClient, edge: MapEdge) -> list[MapEdge]:
@@ -5706,7 +5698,8 @@ class NavigateTask(BotTask):
         m = client.state.map
         node = self.graph.nodes.get(m.path)
         goal = (edge.x, edge.y)
-        if node is None or self._off_map(m.path, *goal):
+        if (node is None or self._off_map(m.path, *goal) or
+                self._avoided_maps is None):
             return []
         start = (m.world_x, m.world_y)
         access = self._allow_locked(client)
