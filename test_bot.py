@@ -14576,7 +14576,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
         self.assertEqual(client.targets[-1][2], 500)
 
-    def _back_out(self, gaps, *, refused=(), steps=4):
+    def _back_out(self, gaps, *, refused=(), steps=4, ahead=()):
         """The squares she stands on while an unseen attacker keeps hitting
         her on a two-wide way, her trail's squares ``gaps`` before her."""
         client, task = self._shore_corridor()
@@ -14586,6 +14586,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         m.world_x = 10
         client.state.messages = [(time.time(), 2, "cc66ff", "spider misses you!")]
         task._trail = [("/test", 10 + gap, m.world_y) for gap in (*gaps, 0)]
+        task.navigation._runtime_blocked = set(ahead)
         self._corner(task, client)
         stood = [(m.world_x, m.world_y)]
         start = time.monotonic()
@@ -14615,6 +14616,35 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         stood, _ = self._back_out((6, 4, 2), refused={(11, 13)}, steps=6)
         self.assertGreaterEqual(stood[-1][0], 13)
         self.assertEqual(sorted(x for x, _ in stood), [x for x, _ in stood])
+
+    def test_unseen_attacker_with_no_trail_backs_her_out_from_the_refused_square(self):
+        # Her walk began right there, or over the border before her.
+        stood, client = self._back_out((), ahead={(9, 12), (9, 13)})
+        self.assertEqual([x for x, _ in stood], [10, 11, 12, 13, 14])
+        self.assertNotIn("navigation-unseen-attacker-hold",
+                         [action for action, _ in client.decisions])
+        # Never past a square that refuses her step, nor to and fro.
+        stood, _ = self._back_out((), ahead={(9, 12), (9, 13)},
+                                  refused={(11, 13)}, steps=6)
+        self.assertGreaterEqual(stood[-1][0], 13)
+        self.assertEqual(sorted(x for x, _ in stood), [x for x, _ in stood])
+
+    def test_unseen_attacker_step_back_takes_no_exit(self):
+        client, task = self._shore_corridor()
+        node = task.navigation.graph.nodes["/test"]
+        node.terrain = {(x, 12): 1 for x in range(25)}
+        m = client.state.map
+        m.world_x, m.world_y = 10, 12
+        task.navigation._runtime_blocked = {(9, 12)}
+        step = task._step_from_refused
+        self.assertEqual(step(client, node, set(), 100.0), (11, 12))
+        # The refused square is remembered a while after it was forgotten.
+        task.navigation._runtime_blocked = set()
+        self.assertEqual(step(client, node, set(), 120.0), (11, 12))
+        self.assertIsNone(step(client, node, set(), 131.0))
+        task.navigation._runtime_blocked = {(9, 12)}
+        node.automatic_exits = {(11, 12)}
+        self.assertIsNone(step(client, node, set(), 140.0))
 
     def test_unseen_attacker_she_cannot_back_out_from_is_logged_once(self):
         stood, client = self._back_out(())

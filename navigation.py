@@ -7248,6 +7248,8 @@ class NavigateThenTask(BotTask):
         self._trail: list[tuple[str, int, int]] = []
         # Where she last could not back out from an unseen attacker (logged once).
         self._unseen_hold_at: tuple[str, int, int] | None = None
+        # The squares that refused her on the way on, their map and when.
+        self._unseen_refused: tuple[str, frozenset, float] = ("", frozenset(), 0.0)
         # The square her planned route leaves the current map by, kept for
         # this map while a pack avoidance or a failed plan clears the route
         # (_way_out): her retreat steps prefer making progress towards it.
@@ -7829,6 +7831,47 @@ class NavigateThenTask(BotTask):
             recent_hostile_contact(client, 3.0) or
             any(threat[0] <= 2 for threat in nearby))
 
+    # How long the squares that refused her on the way on show where the
+    # attacker she cannot see stands.
+    UNSEEN_REFUSED_SECONDS = 30.0
+
+    def _step_from_refused(self, client: AtrinikClient, node,
+                           blocked: set[tuple[int, int]],
+                           now: float) -> tuple[int, int] | None:
+        """A step away from the squares that refused her on the way on: the
+        way back from an attacker she cannot see when her trail has none.
+
+        Live, on 2026-12-23, a walk began one square inside a map, its trail
+        with it: she stood six minutes before two attackers the server did
+        not show, the corridor behind her free."""
+        m = client.state.map
+        here = m.world_x, m.world_y
+        near = frozenset(
+            square for square in self.navigation._runtime_blocked
+            if max(abs(square[0] - here[0]), abs(square[1] - here[1])) == 1)
+        if near:
+            self._unseen_refused = (m.path, near, now)
+        path, refused, seen_at = self._unseen_refused
+        if path != m.path or not refused or now - seen_at > self.UNSEEN_REFUSED_SECONDS:
+            return None
+
+        def gap(square: tuple[int, int]) -> int:
+            return min(max(abs(square[0] - x), abs(square[1] - y))
+                       for x, y in refused)
+
+        steps = [
+            square for dx, dy in c.DIRECTION_DELTAS.values() if dx or dy
+            for square in ((here[0] + dx, here[1] + dy),)
+            if gap(square) > gap(here) and square not in blocked and
+            square not in node.occupied and
+            square not in node.automatic_exits and
+            node.walkable(*square,
+                          allow_locked=self.navigation._allow_locked(client))]
+        # Straight back before aslant.
+        return max(steps, key=lambda square: (
+            gap(square), -abs(square[0] - here[0]) - abs(square[1] - here[1])),
+            default=None)
+
     async def _unseen_attacker_retreat(self, client: AtrinikClient) -> bool:
         """Back away along the trail from an attacker she cannot see.
 
@@ -7873,6 +7916,16 @@ class NavigateThenTask(BotTask):
                 if value and delta == (x - here[0], y - here[1])), 0)
         if (not direction or (x, y) in node.occupied or
                 not node.walkable(x, y, allow_locked=locked)):
+            direction = 0
+            step = (self._step_from_refused(client, node, blocked, now)
+                    if node is not None else None)
+            if step is not None:
+                x, y = step
+                direction = next(
+                    value for value, delta in c.DIRECTION_DELTAS.items()
+                    if value and delta == (x - here[0], y - here[1]))
+                self._trail.insert(-1, (m.path, x, y))
+        if not direction:
             if recorder is not None and self._unseen_hold_at != (m.path, *here):
                 self._unseen_hold_at = (m.path, *here)
                 recorder("navigation-unseen-attacker-hold",
