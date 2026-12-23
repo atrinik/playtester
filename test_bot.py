@@ -65660,6 +65660,7 @@ from .test_crossings import CrossingGraphTests, CrossingLoopTests  # noqa: E402,
 # A farm row pulled in turn, visits next door while a farm map respawns, and
 # the waiting state (test_farm_visits.py).
 from .test_farm_visits import (FarmedSpotTests, FarmVisitTests,  # noqa: E402,F401
+                               KeyedFarmTests,
                                RespawnMathTests, RowInTurnTests,
                                WaitingStateTests)
 

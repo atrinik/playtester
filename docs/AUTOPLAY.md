@@ -156,6 +156,8 @@ replaces the mana-crystal timers and the flat seven-day block.
 | Any other failure | 1 hour | doubles | 1 day |
 
 - A wait ends early once her combat level has risen by `STRONGER_LEVELS` (2).
+- A quest's wait is for the part that failed: once the quest has moved on, the
+  next part may go at once, and counts its own failures.
 - The map she died on becomes a route hazard for the wait, so the next try
   takes another way when there is one. The trip's own goal is never one.
 - After a death she starts again only with full health and mana.

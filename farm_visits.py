@@ -23,6 +23,13 @@ MIN_READY = 0.5
 # The most time on the neighbour, and for the whole visit, walks included.
 MAX_STAY_SECONDS = 240.0
 MAX_VISIT_SECONDS = 600.0
+# While she farms for XP, a neighbour whose kill pays under this share of one
+# on her own farm is no visit.
+MIN_KILL_SHARE = 0.5
+# A visit is over once she has been there POOR_SECONDS and gained under
+# POOR_SHARE of what her own farm's rating pays in that time.
+POOR_SECONDS = 90.0
+POOR_SHARE = 0.25
 # On the neighbour with nothing to fight and no experience for this long,
 # she goes back.
 QUIET_SECONDS = 45.0
@@ -45,6 +52,8 @@ class FarmVisit:
     arrived_at: float = 0.0
     active_at: float = 0.0
     exp: int = 0
+    # Her experience when she arrived.
+    arrived_exp: int = 0
 
 
 def respawn_means(spawns) -> list[float]:
@@ -56,6 +65,15 @@ def respawn_means(spawns) -> list[float]:
             squares.get((spawn.x, spawn.y), 0.0),
             float(spawn.respawn_seconds or 0.0) or DEFAULT_RESPAWN_SECONDS)
     return list(squares.values())
+
+
+def kill_pay(spot: dict | None) -> float | None:
+    """What one kill of a rated spot pays by the analyzer, or None."""
+    rate, kills = ((spot or {}).get(key) for key in ("xp_hour", "kills_hour"))
+    if not all(isinstance(value, (int, float)) and math.isfinite(value)
+               for value in (rate, kills)) or kills <= 0:
+        return None
+    return rate / kills
 
 
 def expected_ready(spawns, seconds: float | None) -> float:

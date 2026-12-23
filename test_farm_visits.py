@@ -12,12 +12,14 @@ import unittest
 from unittest.mock import patch
 
 from . import constants as c
-from . import farm_visits
-from .farm_analyzer import CombatProfile
+from . import farm_visits, navigation
+from .farm_analyzer import CombatProfile, risky_approach
 from .metrics import BotMetrics
 from .model import GameState, Item, MapObject
 from .navigation import (FarmCircuitTask, MapEdge, MapNode, NamedSpawn,
                          WorldGraph, farm_spawn_plan, spawn_point_seconds)
+from .requirements import Item as LockItem
+from .requirements import Requirement
 from .tasks import FarmTask, TaskStatus
 
 HOME, EAST = "/test/home", "/test/east"
@@ -57,7 +59,7 @@ def rated(path=EAST, **changes):
     return {"path": "maps" + path, "name": path, "map_paths": ["maps" + path],
             "monsters": [f"{KIND} L40×1"], "danger": 10.0, "xp_hour": 1e6,
             "aggressive_spawns": 1.0, "max_aggro_pack": 1.0,
-            "avg_kill_seconds": 10.0, "encounter_applied": True,
+            "avg_kill_seconds": 10.0, "kills_hour": 200.0, "encounter_applied": True,
             "encounter_safety": 0.95, "worst_pack": 1.0,
             "analyzer_schema_version": 2, **changes}
 
@@ -266,6 +268,91 @@ class RowInTurnTests(unittest.TestCase):
         self.assertEqual(order, [17, 12, 8, 4, 0])
 
 
+class KeyedFarmTests(unittest.TestCase):
+    """Live, on 2026-12-23, the best farms she can fight lay behind a door,
+    and the analyzer, which knows no keys, calls every such one unreachable."""
+
+    LOCK, KEY = "test_gate", "test gate key"
+
+    def setUp(self):
+        self.graph = two_maps()
+        self.graph.access_item_names = {self.LOCK: (self.KEY,)}
+        for y in range(3):
+            self.graph.nodes[EAST].locks[(0, y)] = Requirement(
+                atoms=frozenset({LockItem(lock_id=self.LOCK)}))
+        self.client = Client()
+        self.client.state.savebed_map, self.client.state.savebed_xy = HOME, (5, 1)
+        for target, value in (("ROUTE_DEATH_SEARCH_INTERVAL_SECONDS", 0.0),
+                              ("_reach_cache", {}), ("_reach_search_after", [0.0])):
+            patcher = patch.object(navigation, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # Searched there and then.
+        patcher = patch.object(navigation.planner, "on_worker", lambda: True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def give_key(self):
+        self.client.state.place_item(
+            Item(991, name=self.KEY, item_type=c.TYPE_KEY), self.client.state.player_tag)
+
+    def risky(self, status="unreachable"):
+        spot = rated(approach_status=status, approach_unknown=status == "unreachable")
+        return risky_approach(navigation.with_own_approach(
+            self.client, self.graph, spot, (EAST,), search=True))
+
+    def test_a_farm_behind_a_door_her_key_opens_has_an_approach(self):
+        self.assertTrue(self.risky())
+        self.give_key()
+        self.assertFalse(self.risky())
+
+    def test_a_way_past_her_betters_or_a_death_is_no_safe_one(self):
+        self.give_key()
+        far = "/test/far"
+        corridor(self.graph, far, 12, [resident(far, 6)])
+        for y in range(3):
+            self.graph.nodes[EAST].edges.append(MapEdge(EAST, far, 12, y, 0, y, kind="tile"))
+            self.graph.nodes[far].edges.append(MapEdge(far, EAST, -1, y, 11, y, kind="tile"))
+
+        def risky():
+            return risky_approach(navigation.with_own_approach(
+                self.client, self.graph,
+                rated(far, approach_status="unreachable", approach_unknown=True),
+                (far,), search=True))
+
+        self.graph.map_monster_levels[EAST] = {KIND: 59}
+        self.assertFalse(risky())
+        self.graph.map_monster_levels[EAST] = {KIND: 60}
+        self.assertTrue(risky())
+        self.graph.map_monster_levels.clear()
+        self.client.state.route_hazards = {EAST: time.time() + 60}
+        self.assertTrue(risky())
+        # The farm's own residents are the encounter model's business.
+        self.graph.map_monster_levels[EAST] = {KIND: 70}
+        self.assertFalse(self.risky())
+
+    def test_a_new_key_ends_the_quarantines_it_opens(self):
+        state, later = self.client.state, time.time() + 3600
+        state.farm_zone_quarantine = {EAST: later, "/test/off": later}
+        state.farm_quarantine_history = {
+            f"unreachable|{EAST}": [2.0], "unreachable|/test/off": [2.0],
+            f"no character XP for #s|{EAST}": [1.0]}
+        lifted = []
+        self.client.lift_farm_quarantines = lifted.append
+        navigation.lift_key_quarantines(self.client, self.graph)
+        self.assertEqual(lifted, [])
+        self.give_key()
+        navigation.lift_key_quarantines(self.client, self.graph)
+        self.assertEqual(lifted, [[EAST]])
+        # Once per key; and only where being shut out was the reason.
+        navigation.lift_key_quarantines(self.client, self.graph)
+        self.assertEqual(len(lifted), 1)
+        state.farm_quarantine_history[f"no character XP for #s|{EAST}"] = [3.0]
+        self.client.farm_locks_seen = frozenset()
+        navigation.lift_key_quarantines(self.client, self.graph)
+        self.assertEqual(len(lifted), 1)
+
+
 class RespawnMathTests(unittest.TestCase):
     def test_a_spawn_points_mean_respawn(self):
         # The content's own archetype: once in 1/speed ticks of 125 ms, one
@@ -382,6 +469,46 @@ class FarmVisitTests(VisitCase):
         self.assertTrue(circuit._start_visit(client))
         self.assertIs(circuit.child, away)
 
+    def test_a_poorer_neighbour_must_have_more_up(self):
+        """Live, on 2026-12-23, she spent a third of her farm's time next
+        door for a thousandth of its experience."""
+        client = Client(rated(xp_hour=6e5))
+        circuit = self.circuit(client)
+        with patch.object(farm_visits, "expected_ready",
+                          lambda spawns, seconds: 1.0 if seconds is None else 0.7):
+            self.assertFalse(circuit._start_visit(client))
+            self.assertEqual(client.details("farm-visit-none"), ["east=not-worth-it"])
+            self.now += 60.0
+            client.farm_analyzer = Analyzer(rated(xp_hour=8e5))
+            self.assertTrue(circuit._start_visit(client))
+        # Farming for money, what a kill pays in experience is no matter.
+        client = Client(rated(xp_hour=1e5))
+        client.state.farm_objective = "money"
+        self.assertTrue(self.circuit(client)._start_visit(client))
+
+    def test_a_visit_that_pays_next_to_nothing_ends(self):
+        for gained, over in ((0, True), (20_000, False)):
+            with self.subTest(gained=gained):
+                client = Client(rated())
+                circuit = self.circuit(client)
+                self.assertTrue(circuit._start_visit(client))
+                client.state.map.path, client.state.map.world_x = EAST, 3
+                client.show((6, 1))
+                circuit._watch_visit(client)
+                self.now += farm_visits.POOR_SECONDS - 1
+                circuit._watch_visit(client)
+                self.assertIsNotNone(circuit._visit)
+                circuit._current_exp += gained
+                self.now += 2.0
+                circuit._watch_visit(client)
+                self.assertEqual(circuit._visit is None, over)
+                if over:
+                    self.assertIn("reason=pays-little", client.details("farm-visit-end")[0])
+                    client.state.map.path, client.state.map.world_x = HOME, 5
+                    self.now += 60.0
+                    self.assertFalse(circuit._start_visit(client))
+                    self.assertEqual(client.details("farm-visit-none"), ["east=backoff"])
+
     def test_a_neighbour_her_rating_refuses_is_never_visited(self):
         def refusal(client, graph=None, prepare=lambda circuit: None):
             circuit = self.circuit(client, graph)
@@ -397,6 +524,7 @@ class FarmVisitTests(VisitCase):
         self.assertEqual(refusal(Client(rated(encounter_safety=0.2))),
                          "east=danger")
         self.assertEqual(refusal(Client(rated(xp_hour=0.0))), "east=no-xp")
+        self.assertEqual(refusal(Client(rated(xp_hour=4e5))), "east=pays-little")
         walled = two_maps()
         walled.nodes[EAST].blocked.update((1, y) for y in range(3))
         self.assertEqual(refusal(Client(rated()), walled), "east=no-way")

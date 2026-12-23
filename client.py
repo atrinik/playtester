@@ -6,6 +6,7 @@ import asyncio
 import bisect
 import calendar
 from collections import deque
+from collections.abc import Iterable
 import contextlib
 import copy
 import json
@@ -1755,6 +1756,19 @@ class AtrinikClient:
         record["apartment_returns"] = {
             name: [where, point[0], point[1]]
             for name, (where, point) in self.state.apartment_returns.items()}
+        self._persist_character_memory()
+
+    def lift_farm_quarantines(self, paths: Iterable[str]) -> None:
+        """End the quarantine of ``paths`` early, and keep that."""
+        gone = set(paths)
+        self.state.farm_zone_quarantine = {
+            zone: until for zone, until in self.state.farm_zone_quarantine.items()
+            if zone not in gone}
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})[
+            "farm_zone_quarantine"] = dict(self.state.farm_zone_quarantine)
         self._persist_character_memory()
 
     def quarantine_farm_zone(self, path: str, until: float) -> None:
