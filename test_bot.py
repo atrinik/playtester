@@ -22833,6 +22833,25 @@ class NavigationTests(unittest.TestCase):
         crossings = [(e.x, e.y) for e, _ in graph._tile_transitions(edge, (2, 2))]
         self.assertIn((3, 2), crossings)
 
+    def test_she_leaves_an_unwalkable_square_over_the_border_beside_it(self):
+        # Live, on 2026-12-23: she stood in water at a border, with land only
+        # on the next map; no route led anywhere, and the farm was blamed.
+        graph = WorldGraph()
+        for path in ("/a", "/b"):
+            graph.nodes[path] = MapNode(path, width=3, height=5)
+        water = {(x, y): 2 for x in range(3) for y in range(5)}
+        graph.nodes["/a"].terrain = {**water, (0, 0): 1}
+        graph.nodes["/b"].terrain = {**water, (0, 2): 1, (1, 2): 1}
+        graph.nodes["/a"].edges.append(MapEdge("/a", "/b", 3, 2, kind="tile"))
+        route = graph.route_points("/a", (2, 2), "/b", [])
+        self.assertEqual([(edge.x, edge.y) for edge in route], [(3, 2)])
+        self.assertTrue(graph.local_path("/a", (2, 2), (3, 2)))
+        # Nobody else departs from water: with land to walk to on her own
+        # map she walks there first.
+        graph.nodes["/a"].terrain[(1, 2)] = 1
+        graph._component_cache.clear()
+        self.assertEqual(graph._tile_transitions(route[0], (1, 2)), [])
+
     def test_a_walk_on_exit_is_never_a_seam_departure(self):
         from . import route_events
         graph = self._diagonal_seam_graph()

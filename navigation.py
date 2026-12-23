@@ -2059,8 +2059,13 @@ class WorldGraph:
                                    point))
         else:
             beside = []
+        # Nothing walkable leads to the crossing, but she stands beside it on
+        # a square of no authored way (water, say): one step takes her over.
+        no_way = [start] if (
+            exceptional_start and (outside_x or outside_y) and
+            max(abs(start[0] - goal[0]), abs(start[1] - goal[1])) == 1) else []
         if not candidates and not beside:
-            return []
+            return no_way
         if start in candidates or (not candidates and start in beside):
             return [start]
         walkability = bytes(
@@ -2095,7 +2100,7 @@ class WorldGraph:
             if result.status == "found":
                 break
         if result is None or result.status != "found":
-            return []
+            return no_way
         return [(state % node.width, state // node.width)
                 for state in result.path]
 
@@ -2194,6 +2199,16 @@ class WorldGraph:
             edge.source, start, allow_locked=allow_locked)
         crossings: list[tuple[tuple[int, int], tuple[int, int],
                               tuple[int, int]]] = []
+
+        def departs(point: tuple[int, int]) -> bool:
+            # Her component can hold her own statically blocked live square,
+            # which is no departure, unless it is all she can reach here.
+            # Live, on 2026-12-23, she stood in shallow water at a border,
+            # found no way anywhere, and left her best farm for a week.
+            return point in component and (
+                len(component) == 1 or
+                source.walkable(*point, allow_locked=allow_locked))
+
         west, east = edge.x < 0, edge.x >= source.width
         north, south = edge.y < 0, edge.y >= source.height
         if (west or east) and (north or south):
@@ -2209,10 +2224,7 @@ class WorldGraph:
             outside_x = -1 if west else source.width
             arrival_x = destination.width - 1 if west else 0
             for y in range(min(source.height, destination.height)):
-                # Her component can hold her own statically blocked live
-                # square, which is no departure (``viable``).
-                if (column, y) in component and source.walkable(
-                        column, y, allow_locked=allow_locked):
+                if departs((column, y)):
                     crossings.append(((outside_x, y), (column, y), (arrival_x, y)))
                     continue
                 for row in (y - 1, y + 1):
@@ -2224,8 +2236,7 @@ class WorldGraph:
             outside_y = -1 if north else source.height
             arrival_y = destination.height - 1 if north else 0
             for x in range(min(source.width, destination.width)):
-                if (x, row) in component and source.walkable(
-                        x, row, allow_locked=allow_locked):
+                if departs((x, row)):
                     crossings.append(((x, outside_y), (x, row), (x, arrival_y)))
                     continue
                 for column in (x - 1, x + 1):
@@ -2235,8 +2246,7 @@ class WorldGraph:
         if not crossings:
             return []
         viable = [item for item in crossings
-                  if item[1] in component and source.walkable(
-                      *item[1], allow_locked=allow_locked) and
+                  if departs(item[1]) and
                   destination.walkable(
                       *item[2], allow_locked=allow_locked) and
                   item[2] not in destination.occupied and
