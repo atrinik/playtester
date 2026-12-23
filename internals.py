@@ -470,7 +470,7 @@ def _threats(client: Any, graph: Any, farm: FarmTask | None,
     every, players = _hostiles(client, graph, walk)
     seen = every[:THREATS]
     level = int(state.stats.get("level", 0) or 0)
-    resolver = getattr(graph, "monster_level", None)
+    resolver = getattr(graph, "highest_level", None)
     outclassed = (NavigateThenTask.outclassed_in(
         client, every, graph=graph, futile=_futile(client, getattr(walk, "task", None)))
                   if graph is not None else set())

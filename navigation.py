@@ -8365,7 +8365,7 @@ class NavigateThenTask(BotTask):
         and only while nothing else is about: she is committed to no other,
         none but passers-by is within PASSER_CLEAR, she is at or above her
         heal line, on no care crossing or critical escape, and it is in her
-        league (an authored level under DANGEROUS_LEVEL_GAP above hers, not
+        league (a highest level under DANGEROUS_LEVEL_GAP above hers, not
         a kind that out-healed her). It stays her fight while it is in
         reach and alone, down to her flee line."""
         held, self._way_blocker_id = self._way_blocker_id, 0

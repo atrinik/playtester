@@ -3303,9 +3303,9 @@ def corpse_looter(client: AtrinikClient) -> CorpseLooter:
 # this share of her health, the hits of the last HARMLESS_LOOT_SECONDS did
 # at most HARMLESS_LOOT_DAMAGE_SHARE of her maximum, every hostile within
 # HARMLESS_LOOT_RADIUS is outclassed (the walk's outclassed_in over every
-# hostile in view: its authored level more than OUTCLASSED_LEVEL_GAP below
-# hers, never a caster or a rerolled level, and never three or more within
-# four tiles), at least one is within LOOT_CONTACT_RADIUS, and every
+# hostile in view: the highest level it can have more than
+# OUTCLASSED_LEVEL_GAP below hers, never a caster, and never three or more
+# within four tiles), at least one is within LOOT_CONTACT_RADIUS, and every
 # creature whose hits or misses name it in those seconds is one of them.
 HARMLESS_LOOT_HEALTH = 0.75
 HARMLESS_LOOT_DAMAGE_SHARE = 0.05
@@ -11691,10 +11691,10 @@ class FarmTask(BotTask):
     def weak_threat_count(self, client: AtrinikClient, threats) -> int:
         """How many of ``threats`` (distance, view x, view y, object; the
         ones a recall counts) are clearly weaker than her: outclassed by
-        their authored level (NavigateThenTask.outclassed_in) one by one,
-        with no pack rule, since the damage she takes judges a weak pack
-        (emergency_recall). An unknown or rerolled level, or a caster of
-        the map, is never weaker; without the world graph's levels
+        the highest level they can have (NavigateThenTask.outclassed_in) one
+        by one, with no pack rule, since the damage she takes judges a weak
+        pack (emergency_recall). One of unknown level, or a caster of the
+        map, is never weaker; without the world graph's levels
         (outclassed_ids unset) none is."""
         threats = list(threats)
         if self.outclassed_ids is None or not threats:
