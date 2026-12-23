@@ -12600,6 +12600,52 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn("invisible-retreat",
                       [action for action, _ in client.recorded])
 
+    def test_farm_goes_on_under_an_attacker_that_stays_out_of_view(self):
+        # Live, on 2026-12-23: a ghoul hit her over a map border, unseen. Her
+        # last step back led into a wall, and she stood there ten minutes.
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        node = MapNode(path="/test", width=60, height=24)
+        node.terrain = {(x, y): 1 for x in range(60) for y in (1, 2, 3)}
+        task.map_node = node
+        task.map_bounds = (60, 24)
+        task.patrol = [(16, 2), (24, 2)]
+        m = client.state.map
+        m.world_y = 1
+        start = time.monotonic()
+        # North of her is wall; the square she stood on before is known, but
+        # too old to go back to.
+        task._invisible_escape_direction = 1
+        task._last_threat_origin = ("/test", 20, 1, start - 60)
+        task._safe_position_history.append(("/test", 21, 1, start - 30))
+        visited = []
+        for tick in range(60):
+            now = start + tick * 2.1
+            with patch("time.monotonic", lambda: now), patch(
+                    "time.time", lambda: 1_800_000_000.0 + now):
+                client.state.messages = [
+                    (time.time(), 2, "ff0000", "ghoul misses you!")]
+                m.tiles.clear()
+                count = len(client.direct_moves)
+                asyncio.run(task.tick(client))
+            for direction, _ in client.direct_moves[count:]:
+                dx, dy = c.DIRECTION_DELTAS[direction]
+                if (m.world_x + dx, m.world_y + dy) in task.map_node.terrain:
+                    m.world_x += dx
+                    m.world_y += dy
+            visited.append(m.world_x)
+        for late in (visited[20:40], visited[40:]):
+            self.assertGreater(len(set(late)), 3, late)
+
+    def test_retreat_from_the_unseen_leaves_a_dead_end(self):
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        client.state.map.world_y = 1
+        task._invisible_escape_direction = 1
+        self.assertFalse(task._invisible_step_open(client, 1))
+        self.assertTrue(asyncio.run(task.invisible_contact_retreat(client)))
+        self.assertTrue(client.direct_moves)
+
     def test_farm_tick_takes_no_retreat_for_an_ailment_tick(self):
         client = self._combat_client()
         task = self._corridor_retreat(client)
@@ -17059,7 +17105,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state = GameState(phase="playing", player_tag=7)
         client.state.map = MapState(
             path=(IncunaApartmentTutorialTask.APARTMENT_MAP + "/Sera"),
-            world_x=11, world_y=12, player_x=8, player_y=8,
+            world_x=11, world_y=11, player_x=8, player_y=8,
         )
         client.moves, client.applied = [], []
 
@@ -17071,7 +17117,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
         client.move_to_view, client.apply = move_to_view, apply
         asyncio.run(task.tick(client))
-        self.assertEqual(client.moves, [(8, 7)])
+        self.assertEqual(client.moves, [(7, 8)])
         client.state.place_item(Item(90, name="hammock to reality"), 0)
         asyncio.run(task.tick(client))
         self.assertEqual(client.applied, [90])
@@ -21580,6 +21626,53 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             for place in destinations:
                 if place is not None:
                     self.assertIn(place.map_path, graph.nodes)
+
+    def _authored_at(self, path, name):
+        """The squares of ``path`` with an object, or a spawn of one, called
+        ``name``."""
+        squares, stack, message = set(), [], False
+        for line in (CONTENT_ROOT / f"maps{path}").read_text(
+                encoding="latin-1").splitlines():
+            if message:
+                message = line != "endmsg"
+            elif line == "msg":
+                message = True
+            elif line.startswith("arch "):
+                stack.append({})
+            elif line == "end":
+                obj = stack.pop()
+                if obj.get("name") == name:
+                    root = stack[0] if stack else obj
+                    # A spawn's own square may follow what it spawns.
+                    root.setdefault("found", True)
+                if not stack and obj.get("found"):
+                    squares.add((int(obj.get("x", 0)), int(obj.get("y", 0))))
+            elif stack and " " in line:
+                key, value = line.split(" ", 1)
+                stack[-1][key] = value
+        return squares
+
+    def test_every_quest_npc_stands_where_she_looks_for_it(self):
+        # Live, on 2026-12-23, the apartment steward had moved to the next
+        # map, and she said hello to a sign.
+        for name, place in NPC.items():
+            with self.subTest(name):
+                squares = self._authored_at(
+                    place.map_path, name.partition(" (")[0])
+                self.assertTrue(any(
+                    max(abs(x - place.x), abs(y - place.y)) <= 3
+                    for x, y in squares), squares)
+
+    def test_the_apartment_lesson_uses_its_portal_and_hammock(self):
+        lesson = IncunaApartmentTutorialTask
+        self.assertIn(lesson.PORTAL_XY, self._authored_at(
+            lesson.INCUNA_MAP, "Incuna beach nook portal"))
+        self.assertIn(lesson.HAMMOCK_XY, self._authored_at(
+            lesson.APARTMENT_MAP, "hammock to reality"))
+        self.assertEqual(NPC["Elara Harth"].map_path, lesson.INCUNA_MAP)
+        self.assertTrue(built_graph().route_points(
+            "/shattered_islands/world_4_85", (5, 12),
+            lesson.INCUNA_MAP, [lesson.PORTAL_XY]))
 
     def test_lost_memories_uses_quest_sam_not_departure_sam(self):
         dockside = (CONTENT_ROOT /

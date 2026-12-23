@@ -5051,6 +5051,9 @@ class FarmTask(BotTask):
         self._no_shot_melee_id = 0
         self._safe_position_history: list[tuple[str, int, int, float]] = []
         self._invisible_escape_direction = 0
+        # When an attacker out of view last hit her, and since when it has.
+        self._unseen_contact_at = float("-inf")
+        self._unseen_contact_since = float("-inf")
         self._invisible_finish_target = 0
         self._invisible_finish_started_at = 0.0
         self._invisible_finish_cooldown_until = 0.0
@@ -12368,6 +12371,45 @@ class FarmTask(BotTask):
                 all(any(name in kind for _, kind in seen)
                     for name in attackers))
 
+    def _invisible_step_open(self, client: AtrinikClient,
+                             direction: int) -> bool:
+        """Whether the retreat from an unseen attacker may step that way."""
+        delta = c.DIRECTION_DELTAS.get(direction)
+        if not direction or delta is None:
+            return False
+        m = client.state.map
+        view_x, view_y = m.width // 2 + delta[0], m.height // 2 + delta[1]
+        square = (m.world_x + delta[0], m.world_y + delta[1])
+        if (not self.within_farm_map(client, view_x, view_y) or
+                (m.path, *square) in self._retreat_blocked or
+                not self.retreat_tile_walkable(m.path, *square)):
+            return False
+        tile = m.tiles.get((view_x, view_y))
+        return tile is None or not any(
+            obj.target_id for obj in tile.objects.values())
+
+    # How long she backs away from an attacker she cannot see. Longer, and a
+    # healthy her farms on: backing away has not shaken it off, and her
+    # patrol brings it into view, where she can fight it.
+    UNSEEN_CONTACT_SECONDS = 10.0
+
+    def unseen_farm_on(self, client: AtrinikClient, now: float) -> bool:
+        """Whether she farms on under an attacker that stays out of view.
+
+        Live, on 2026-12-23, a ghoul hit her over a map border whose far side
+        her client was sent nothing of: she stepped to and fro, then stood
+        still for ten minutes."""
+        if now - self._unseen_contact_at > self.UNSEEN_CONTACT_SECONDS:
+            self._unseen_contact_since = now
+        self._unseen_contact_at = now
+        stats = client.state.stats
+        ratio = (int(stats.get("hp", 0) or 0) /
+                 max(1, int(stats.get("maxhp", 1) or 1)))
+        return (now - self._unseen_contact_since >= self.UNSEEN_CONTACT_SECONDS and
+                ratio >= self.safety.heal_below and
+                self._outpaced_until <= now and
+                next(iter(client.state.map.targets(friendly=False)), None) is None)
+
     async def invisible_contact_retreat(self, client: AtrinikClient) -> bool:
         """Backtrack toward recent safe ground when an attacker is off-screen."""
         m = client.state.map
@@ -12386,7 +12428,8 @@ class FarmTask(BotTask):
         if anchors:
             direction = self.patrol_step_direction(
                 current, (anchors[0][1], anchors[0][2]))
-        if not direction:
+        if not direction and self._invisible_step_open(
+                client, self._invisible_escape_direction):
             direction = self._invisible_escape_direction
         if not direction:
             # Login/restart may resume inside an attack before a breadcrumb
@@ -12395,39 +12438,19 @@ class FarmTask(BotTask):
             # an unseen melee attack indefinitely.
             choices = []
             for candidate, (dx, dy) in c.DIRECTION_DELTAS.items():
-                if not candidate:
+                if not self._invisible_step_open(client, candidate):
                     continue
-                view_x, view_y = m.width // 2 + dx, m.height // 2 + dy
                 world_x, world_y = m.world_x + dx, m.world_y + dy
-                if (not self.within_farm_map(client, view_x, view_y) or
-                        (m.path, world_x, world_y) in self._retreat_blocked or
-                        not self.retreat_tile_walkable(
-                            m.path, world_x, world_y)):
-                    continue
-                tile = m.tiles.get((view_x, view_y))
-                if tile is not None and any(
-                        obj.target_id for obj in tile.objects.values()):
-                    continue
                 separation = (min(max(abs(world_x - x), abs(world_y - y))
                                   for x, y in self.patrol)
                               if self.patrol else 0)
                 choices.append((separation, random.random(), candidate))
             if choices:
                 direction = max(choices)[2]
-        delta = c.DIRECTION_DELTAS.get(direction)
-        if not direction or delta is None:
+        if not self._invisible_step_open(client, direction):
             return False
-        dx, dy = delta
-        view_x, view_y = m.width // 2 + dx, m.height // 2 + dy
+        dx, dy = c.DIRECTION_DELTAS[direction]
         world_x, world_y = m.world_x + dx, m.world_y + dy
-        if (not self.within_farm_map(client, view_x, view_y) or
-                (m.path, world_x, world_y) in self._retreat_blocked or
-                not self.retreat_tile_walkable(m.path, world_x, world_y)):
-            return False
-        tile = m.tiles.get((view_x, view_y))
-        if tile is not None and any(
-                obj.target_id for obj in tile.objects.values()):
-            return False
         await client.clear_actions()
         await client.set_combat(False)
         await client.move(direction, run=False)
@@ -13120,14 +13143,16 @@ class FarmTask(BotTask):
                 entry for entry in self._safe_position_history
                 if entry[0] == m.path and entry[1:3] != current]
             far_contact = self.far_contact(client)
+            unseen_on = self.unseen_farm_on(client, now)
             if origin is None or now - origin[3] > 20.0:
                 # That retreat is from what she cannot see.
-                if older_anchors and not far_contact:
+                if older_anchors and not far_contact and not unseen_on:
                     await self.invisible_contact_retreat(client)
                     return
                 self._last_threat_origin = (
                     m.path, m.world_x, m.world_y, now)
-            if not (far_contact and now < self._farm_on_until):
+            if not unseen_on and not (
+                    far_contact and now < self._farm_on_until):
                 self._farm_on_until = float("-inf")
                 self._retreat_held = False
                 if (await self.low_health_retreat(client) and
