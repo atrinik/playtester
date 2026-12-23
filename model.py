@@ -456,6 +456,8 @@ class GameState:
     # each repeat quarantines it longer
     # (FarmCircuitTask._quarantine_farm_path).
     farm_quarantine_history: dict[str, list[float]] = field(default_factory=dict)
+    # Every lock she has been able to open (navigation.lift_key_quarantines).
+    farm_locks_seen: frozenset[str] = frozenset()
     # Which farming-analyzer ranking autoplay follows (see farm_analyzer.OBJECTIVES).
     farm_objective: str = "xp"
     # The farming objective an active owner goal asks for (guidance.py);

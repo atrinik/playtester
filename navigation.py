@@ -13328,8 +13328,13 @@ def with_own_approach(client: AtrinikClient, graph: "WorldGraph", spot: dict,
 
 def lift_key_quarantines(client: AtrinikClient, graph: "WorldGraph") -> None:
     """End the quarantine of every farm map left as unreachable that a lock
-    she has come to open since leads to. Kept per client: the locks seen
-    open so far, so a key in a ring she shuts and opens is new only once."""
+    she has come to open since leads to.
+
+    The locks seen open so far are kept in her memory
+    (GameState.farm_locks_seen), so a key in a ring she shuts and opens is
+    new only once, and one she got just before a restart is still new after
+    it. Live, on 2026-12-23, she got a key minutes before the release that
+    first looked for new ones."""
     origin = route_death_origin(client, graph)
     quarantine = getattr(client.state, "farm_zone_quarantine", None) or {}
     if origin is None or not getattr(client.state, "inventory_replay_complete", True):
@@ -13338,10 +13343,8 @@ def lift_key_quarantines(client: AtrinikClient, graph: "WorldGraph") -> None:
     if access is True:
         return
     access = frozenset(access or ())
-    seen = getattr(client, "farm_locks_seen", None)
-    if seen is None or access <= seen:
-        if seen is None:
-            client.farm_locks_seen = access
+    seen = client.state.farm_locks_seen
+    if access <= seen:
         return
     now, history = time.time(), getattr(client.state, "farm_quarantine_history", None) or {}
 
@@ -13355,7 +13358,9 @@ def lift_key_quarantines(client: AtrinikClient, graph: "WorldGraph") -> None:
             if until > now and unreachable(path)]
     if held:
         before = _reachable_from(client, graph, origin, frozenset(), seen, True)
-        after = before and _reachable_from(client, graph, origin, frozenset(), access, True)
+        # With what she has seen too: another key it takes may be in a shut ring.
+        after = before and _reachable_from(
+            client, graph, origin, frozenset(), seen | access, True)
         if before is None or after is None:
             return
         opened = [path for path in held if path in after and path not in before]
@@ -13363,7 +13368,7 @@ def lift_key_quarantines(client: AtrinikClient, graph: "WorldGraph") -> None:
             client.lift_farm_quarantines(opened)
             client.record_action("farm-quarantine-lifted",
                                  f"a new key opens the way to {', '.join(sorted(opened))}")
-    client.farm_locks_seen = seen | access
+    client.note_farm_locks(access)
 
 
 def _analyzer_farm_choice(

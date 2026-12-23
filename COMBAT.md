@@ -4132,7 +4132,8 @@ carries, through no other map with a resident at or above the level she fights
 at or with a recent route death. Pack sizes do not count, and neither does a
 door inside a map. When she comes to open a new lock, a farm map it leads to
 that is quarantined as unreachable, and for nothing else on record, is let go
-at once (`farm-quarantine-lifted`).
+at once (`farm-quarantine-lifted`). The locks she has had a key to are kept in her
+memory, so a key got before a restart still counts.
 
 ## Visits while a farm map respawns (owner decision, 2026-12-22)
 

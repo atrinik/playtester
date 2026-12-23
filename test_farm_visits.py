@@ -6,13 +6,16 @@ from __future__ import annotations
 
 import asyncio
 import math
+import tempfile
 import time
 import types
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from . import constants as c
 from . import farm_visits, navigation
+from .client import AtrinikClient, ClientConfig
 from .farm_analyzer import CombatProfile, risky_approach
 from .metrics import BotMetrics
 from .model import GameState, Item, MapObject
@@ -98,6 +101,9 @@ class Client:
 
     def set_farm_adaptation(self, key, record):
         self.state.farm_adaptations[key] = record
+
+    def note_farm_locks(self, locks):
+        self.state.farm_locks_seen |= frozenset(locks)
 
     def details(self, action):
         return [detail for name, detail in self.recorded if name == action]
@@ -394,9 +400,58 @@ class KeyedFarmTests(unittest.TestCase):
         navigation.lift_key_quarantines(self.client, self.graph)
         self.assertEqual(len(lifted), 1)
         state.farm_quarantine_history[f"no character XP for #s|{EAST}"] = [3.0]
-        self.client.farm_locks_seen = frozenset()
+        self.client.state.farm_locks_seen = frozenset()
         navigation.lift_key_quarantines(self.client, self.graph)
         self.assertEqual(len(lifted), 1)
+
+
+    def test_a_new_key_counts_with_one_in_a_shut_ring(self):
+        """Two doors: the first one's key is in a ring that is shut."""
+        far, state = "/test/far", self.client.state
+        corridor(self.graph, far, 12, [resident(far, 6)])
+        for y in range(3):
+            self.graph.nodes[EAST].edges.append(MapEdge(EAST, far, 12, y, 0, y, kind="tile"))
+            self.graph.nodes[far].locks[(0, y)] = Requirement(
+                atoms=frozenset({LockItem(lock_id="ringed_gate")}))
+        self.graph.access_item_names["ringed_gate"] = ("ringed key",)
+        state.farm_locks_seen = frozenset({"ringed_gate"})
+        state.farm_zone_quarantine = {far: time.time() + 3600}
+        state.farm_quarantine_history = {f"unreachable|{far}": [2.0]}
+        lifted = []
+        self.client.lift_farm_quarantines = lifted.append
+        self.give_key()
+        navigation.lift_key_quarantines(self.client, self.graph)
+        self.assertEqual(lifted, [[far]])
+
+    def test_a_key_got_before_a_restart_is_still_new_after_it(self):
+        """Live, on 2026-12-23, she got the key minutes before the restart
+        that brought the first release to look for new ones."""
+        with tempfile.TemporaryDirectory() as folder:
+            def restarted():
+                client = AtrinikClient(ClientConfig(
+                    character="Sera", runtime_state_path=Path(folder) / "memory.sqlite3"))
+                client.state.player_name = "Sera"
+                client.load_character_memory("Sera")
+                client.state.player_tag = 7
+                client.state.inventory_replay_complete = True
+                client.state.savebed_map, client.state.savebed_xy = HOME, (5, 1)
+                return client
+
+            self.client = restarted()
+            self.client.quarantine_farm_zone(EAST, time.time() + 3600)
+            self.client.note_farm_quarantine([f"unreachable|{EAST}"], time.time())
+            self.client = restarted()
+            self.give_key()
+            navigation.lift_key_quarantines(self.client, self.graph)
+            self.assertNotIn(EAST, self.client.state.farm_zone_quarantine)
+            # The lift and the lock are both kept: held again, it stays held.
+            self.client = restarted()
+            self.assertNotIn(EAST, self.client.state.farm_zone_quarantine)
+            self.assertIn(self.LOCK, self.client.state.farm_locks_seen)
+            self.client.quarantine_farm_zone(EAST, time.time() + 3600)
+            self.give_key()
+            navigation.lift_key_quarantines(self.client, self.graph)
+            self.assertIn(EAST, self.client.state.farm_zone_quarantine)
 
 
 class RespawnMathTests(unittest.TestCase):
