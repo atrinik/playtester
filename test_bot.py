@@ -2,6 +2,7 @@ import asyncio
 import collections
 import dataclasses
 import gc
+import itertools
 import json
 import math
 import os
@@ -17820,6 +17821,85 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             client.state.inventory[-2].extra["level"] = 1
             farm = quest_kill("aoe")
             self.assertEqual({key: getattr(farm, key) for key in bare}, bare)
+
+    def test_a_hunt_ends_once_the_journal_closes_its_part(self):
+        # Live on 2026-12-23: the letter was handed in, the journal still
+        # said the part was open, and she hunted its boss for 83 minutes.
+        import sys
+        from types import SimpleNamespace
+        from .catalog_quest_tasks import CatalogQuestTask, QuestStepTask
+        module = sys.modules[QuestStepTask.__module__]
+        policy = POLICIES["Portal of Llwyfen"]
+        part = "Investigation of the Portal"
+        hunt = policy.parts[part].action
+
+        def journal(status):
+            if status == "completed":  # listed by its title alone
+                return {policy.name: QuestProgress(policy.name, status="completed")}
+            parts = [QuestPartProgress(part, status=status)]
+            if status == "done":
+                parts.append(QuestPartProgress("Talthor Redeye"))
+            return {policy.name: QuestProgress(policy.name, status="active", parts=parts)}
+
+        ticks, asked, orders = [], [], []
+
+        async def tick(self, client):
+            ticks.append(self)
+
+        async def noop(*args, **kwargs):
+            return None
+
+        async def ask():
+            asked.append(clock[0])
+
+        clock = [1000.0]
+        fake_time = SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+        for arrived, closed in itertools.product((False, True), ("done", "completed")):
+            for kind in (QuestStepTask, CatalogQuestTask):
+                with self.subTest(arrived=arrived, closed=closed, kind=kind.__name__), \
+                        patch.object(module, "time", fake_time), \
+                        patch.object(NavigateThenTask, "tick", tick):
+                    client = self._gandyld_client(level=65)
+                    client.request_quests = ask
+                    client.clear_actions = client.set_combat = client.clear_target = noop
+                    client.record_action = lambda action, detail="": orders.append(action)
+                    client.state.map.tiles.clear()
+                    client.state.combat, client.state.target_id = False, 0
+                    client.state.quests = journal("active")
+                    task = kind(built_graph(), policy)
+                    asyncio.run(task.tick(client))
+                    hunting = task.child
+                    self.assertEqual(hunting.navigation.destination, hunt.place.map_path)
+                    if arrived:
+                        hunting.navigation.status = TaskStatus.COMPLETE
+                    ticks.clear(), asked.clear(), orders.clear()
+                    # The part is open: she hunts, and keeps the journal fresh.
+                    for _ in range(4):
+                        clock[0] += 3.0
+                        asyncio.run(task.tick(client))
+                    self.assertEqual(len(ticks), 4)
+                    self.assertGreaterEqual(len(asked), 2)
+                    self.assertIs(task.child, hunting)
+                    # It closed while she fights: she finishes the fight.
+                    client.state.quests = journal(closed)
+                    hunting.task._engaged_target = 7
+                    asyncio.run(task.tick(client))
+                    self.assertIs(task.child, hunting)
+                    hunting.task._engaged_target = None
+                    # Loot she leaves on the ground never holds her there.
+                    client.state.ground = [Item(77, name="boss's corpse")]
+                    client.state.inventories = {77: [Item(78, name="junk")]}
+                    asyncio.run(task.tick(client))
+                    self.assertIsNone(task.child)
+                    self.assertEqual(orders, ["quest-hunt-over"])
+                    self.assertEqual(len(ticks), 5)
+                    clock[0] += 3.0
+                    asyncio.run(task.tick(client))
+                    if kind is QuestStepTask or closed == "completed":
+                        # Autoplay chooses again.
+                        self.assertEqual(task.status, TaskStatus.COMPLETE)
+                    else:
+                        self.assertEqual(task.child.dialog.npc, "Talthor Redeye")
 
     def test_an_idle_quest_kill_fails_its_step_within_minutes(self):
         # Live on 2026-12-18 (v1.165.0) the kill step stood silent at

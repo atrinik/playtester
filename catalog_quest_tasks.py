@@ -1140,6 +1140,34 @@ class CatalogQuestTask(BotTask):
         self.last_request = 0.0
         self._examined = False
 
+    # How often the journal is asked for while she hunts for a part.
+    HUNT_JOURNAL_SECONDS = 5.0
+
+    async def _hunt_over(self, client: AtrinikClient) -> bool:
+        """Whether the journal says the part she walks or hunts for (a farm
+        or kill trip, _action_task) is over (a completed quest lists no
+        parts), asked every HUNT_JOURNAL_SECONDS
+        and never answered yes in a fight. Loot does not count: a corpse she
+        leaves things in would hold her until the next boss.
+
+        Live on 2026-12-23 she handed a boss's letter in and set out for the
+        next one before the journal had caught up. The boss drops it only
+        for the open part, so she killed him again and again until the
+        trip's 90-minute cap."""
+        part_name = getattr(self.child, "quest_part", "")
+        if not part_name:
+            return False
+        if time.monotonic() - self.last_request > self.HUNT_JOURNAL_SECONDS:
+            await client.request_quests()
+            self.last_request = time.monotonic()
+        quest = client.state.quests.get(self.policy.name)
+        over = quest is not None and (quest.status == "completed" or any(
+            part.name == part_name and part.status in ("done", "completed", "failed")
+            for part in quest.parts))
+        return over and (
+            not FarmCircuitTask._busy_finishing_fight_or_loot(
+                client, self.child.task, held=True))
+
     @staticmethod
     def _has_objective(client: AtrinikClient, objective: QuestObjective,
                        pattern_override: str = "", face: str = "") -> bool:
@@ -1194,6 +1222,7 @@ class CatalogQuestTask(BotTask):
         task = self._new_action_task(action, part_name, client=client)
         if (client is not None and isinstance(task, NavigateThenTask) and
                 action.kind in ("farm", "kill")):
+            task.quest_part = part_name
             allow_quest_transit(task.navigation, client)
             if task.navigation.allow_ranged_hazard_fallback:
                 heal, flee = DialogAtTask.HAZARD_SAFETY
@@ -1337,15 +1366,21 @@ class CatalogQuestTask(BotTask):
                 self.last_request = time.monotonic()
             return
         quest = client.state.quests.get(self.policy.name)
-        if quest and quest.status == "completed":
+        if (quest and quest.status == "completed" and
+                not getattr(self.child, "quest_part", "")):
             self.complete()
             return
         if self.child is not None:
-            await self.child.tick(client)
+            over = await self._hunt_over(client)
+            if over:
+                client.record_action("quest-hunt-over", f"{self.policy.name}: "
+                                     f"{self.child.quest_part} is no longer open")
+            else:
+                await self.child.tick(client)
             if self.child.status == TaskStatus.FAILED:
                 self.fail(f"{self.child.name}: {self.child.error}")
                 return
-            if self.child.status != TaskStatus.COMPLETE:
+            if not over and self.child.status != TaskStatus.COMPLETE:
                 farm = getattr(self.child, "task", None)
                 if (isinstance(farm, FarmTask) and farm.patrol_stalled and
                         (client.state.map.world_x, client.state.map.world_y)
