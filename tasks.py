@@ -4571,6 +4571,9 @@ class FarmTask(BotTask):
     # many spawns would wake at once.
     PATROL_PASS_OVERS = 1
     PATROL_CROWD = 3
+    # Her patrol keeps out of the reach of a creature she will not fight
+    # (out_of_league) this long after she last saw it (wary_squares).
+    WARY_SECONDS = 60.0
     # Patrol ticks farther apart than this (seconds: a fight, a rest, loot,
     # a detour in between) are no one stall.
     PATROL_STALL_GAP_SECONDS = 15.0
@@ -4833,6 +4836,9 @@ class FarmTask(BotTask):
         # Patrol squares she stood on (or held beside) since something was
         # last up: with all of them, the map is swept (patrol_swept).
         self.patrol_seen: set[tuple[int, int]] = set()
+        # Creatures she will not fight, as last seen (wary_squares): target
+        # ID -> (map path, world x, world y, reach, when, object).
+        self._wary_seen: dict[int, tuple[str, int, int, int, float, Any]] = {}
         # The patrol index then (restart_sweep), and the in-turn square whose
         # turn she found it to be (turn_patrol_skip).
         self._sweep_from = 0
@@ -7657,7 +7663,7 @@ class FarmTask(BotTask):
                 time.monotonic() < abort[1]):
             return f"storm-{abort[0]}"
         tactics = self.pack_tactics(client, pack)
-        if "split" in tactics:
+        if self.lesson_splits(client, pack, tactics):
             return "lesson-split"
         cost = max(1, int(spell.extra.get("cost", 0) or 0))
         spare = (self._sync_offensive_spell_budget(client) -
@@ -7767,6 +7773,22 @@ class FarmTask(BotTask):
             return set()
         return {tactic for name in self.danger_names(client, entries)
                 if (tactic := lessons.tactic(name))}
+
+    def lesson_splits(self, client: AtrinikClient, pack: list,
+                      tactics: set[str] | None = None) -> bool:
+        """Whether a "split" lesson has her split ``pack``: not one whose
+        every member is clearly weaker than her (weak_threat_count) while
+        her outlook holds (pack_outlook_holds).
+
+        Live on 2026-12-23, at level 66 and full health, lessons on two
+        level 40 kinds that hit for 22 and 51 of her 614 health had her
+        back away from every pair of them, several steps a second; each
+        batch of fights renewed them."""
+        if tactics is None:
+            tactics = self.pack_tactics(client, pack)
+        return "split" in tactics and not (
+            self.weak_threat_count(client, pack) == len(pack) and
+            self.pack_outlook_holds(client, pack))
 
     def pack_outlook_holds(self, client: AtrinikClient, pack: list) -> bool:
         """Whether her outlook (danger_outlook, the pack's learned kinds
@@ -7951,7 +7973,8 @@ class FarmTask(BotTask):
         beyond the healing reserve pays it, and the shot covering the most
         adds (best_cone_shot ``adds_first``) covers two of the fight and
         outpaces her weapon; else her weapon, when it wins (_weapon_plan).
-        A "split" lesson or an out-of-league kind splits a pack first."""
+        A "split" lesson (lesson_splits) or an out-of-league kind splits a
+        pack first."""
         self._pack_split_reason = ""
         spell = self.pack_cone_spell(client)
         if len(fighters) == 1:
@@ -7968,7 +7991,7 @@ class FarmTask(BotTask):
                 fight_ids, min_covered=2) if not reason else None)
             self._pack_split_reason = reason or ("" if shot else "no-shot")
             return ("cone" if shot else ""), spell, shot
-        if "split" in self.pack_tactics(client, fighters):
+        if self.lesson_splits(client, fighters):
             self._pack_split_reason = "lesson-split"
             return "", None, None
         if any(self.out_of_league(client, entry[3]) for entry in fighters):
@@ -12272,6 +12295,38 @@ class FarmTask(BotTask):
             self._safe_position_history.append((*position, now))
             self._safe_position_history = self._safe_position_history[-12:]
 
+    def wary_squares(self, client: AtrinikClient, threats,
+                     now: float) -> tuple[set[tuple[int, int]],
+                                          set[tuple[int, int]]]:
+        """The squares in reach of a creature that out-healed her
+        (out_of_league), in view or last seen within WARY_SECONDS on this
+        map: her patrol goes round them. Then those of the ones in view
+        alone: only these mark a spawn square as a wall, a mark that lasts
+        past the memory.
+
+        Live on 2026-12-23 one stood behind trees, in view from one square
+        of her way and hidden from the next. Forgotten as soon as it was
+        out of sight, it had her step to and fro between the two."""
+        m = client.state.map
+        for _, x, y, obj in threats:
+            if self.out_of_league(client, obj):
+                self._wary_seen[obj.target_id] = (
+                    m.path, m.world_x + x - m.width // 2,
+                    m.world_y + y - m.height // 2,
+                    self.detection_radius(client, obj), now, obj)
+        self._wary_seen = {
+            target_id: seen for target_id, seen in self._wary_seen.items()
+            if seen[0] == m.path and now - seen[4] <= self.WARY_SECONDS and
+            self.out_of_league(client, seen[5])}
+        wary, in_view = set(), set()
+        for _, wx, wy, reach, seen_at, _ in self._wary_seen.values():
+            squares = {(px, py) for px in range(wx - reach, wx + reach + 1)
+                       for py in range(wy - reach, wy + reach + 1)}
+            wary |= squares
+            if seen_at == now:
+                in_view |= squares
+        return wary, in_view
+
     def far_attackers(self, client: AtrinikClient) -> set[tuple[int, int]]:
         """The squares within RETREAT_HOLD_DISTANCE of a creature that hit
         her from farther off, while she farms on (_farm_on_until); else none.
@@ -13766,16 +13821,9 @@ class FarmTask(BotTask):
                 avoid = avoid | far
                 # Round one that out-healed her, where a way goes round it:
                 # it is not fought, so its reach is no place to walk.
-                wary = {
-                    (px, py) for distance, x, y, obj in threats
-                    if self.out_of_league(client, obj)
-                    for reach in (self.detection_radius(client, obj),)
-                    for px in range(m.world_x + x - cx - reach,
-                                    m.world_x + x - cx + reach + 1)
-                    for py in range(m.world_y + y - cy - reach,
-                                    m.world_y + y - cy + reach + 1)}
+                wary, wary_in_view = self.wary_squares(client, threats, now)
                 # Never over a spawn square in its reach.
-                for px, py in wary & self.map_node.occupied:
+                for px, py in wary_in_view & self.map_node.occupied:
                     self._spawn_bump_exp = exp
                     self._spawn_bumps[(client.state.map.path, px, py)] = (
                         self.SPAWN_WALL_BUMPS)

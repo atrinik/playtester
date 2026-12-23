@@ -7825,6 +7825,72 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 3, 1, 0, 0, name="cave troll", target_id=300, target_hp=100)
             self.assertGreater(max(abs(m.world_x - 6), abs(m.world_y - 5)), 3)
 
+    def test_farm_patrol_remembers_a_creature_it_goes_round(self):
+        """Live on 2026-12-23: seen from one square and hidden from the
+        next, a creature she will not fight had her step to and fro."""
+        client = self._combat_client()
+        client.state.stats.update(hp=100, maxhp=100)
+        client.out_of_league_kinds = {"cave troll": time.monotonic() + 600}
+        task = self._patrol_farm(client, at=(1, 5), goal=(11, 5))
+        # A wall with two gaps, the near one in the troll's reach.
+        for y in range(14):
+            if y not in (5, 13):
+                del task.map_node.terrain[(5, y)]
+        task.aggressive_detection_ranges = {"cave troll": 3}
+        m, walked = client.state.map, []
+        for _ in range(24):
+            m.tiles.clear()
+            if m.world_x == 2 and m.world_y == 5:
+                # In view from this square of her row alone.
+                m.tile(8 + 7 - m.world_x, 8 + 5 - m.world_y).objects[3] = (
+                    MapObject(3, 1, 0, 0, name="cave troll", target_id=300,
+                              target_hp=100))
+            task._last_action = 0
+            moves = len(client.direct_moves)
+            asyncio.run(task.tick(client))
+            if len(client.direct_moves) > moves:
+                dx, dy = c.DIRECTION_DELTAS[client.direct_moves[-1][0]]
+                m.world_x, m.world_y = m.world_x + dx, m.world_y + dy
+            walked.append((m.world_x, m.world_y))
+        self.assertEqual(walked.count((2, 5)), 1, walked)
+        self.assertIn((5, 13), walked)
+        # Forgotten once she has not seen it for a while, on another map, or
+        # when she would fight it again.
+        now = time.monotonic()
+        self.assertTrue(task.wary_squares(client, [], now)[0])
+        kept = dict(task._wary_seen)
+        self.assertFalse(task.wary_squares(
+            client, [], now + task.WARY_SECONDS + 60)[0])
+        task._wary_seen, m.path = dict(kept), "/elsewhere"
+        self.assertFalse(task.wary_squares(client, [], now)[0])
+        task._wary_seen, m.path = dict(kept), "/test"
+        client.out_of_league_kinds = {}
+        self.assertFalse(task.wary_squares(client, [], now)[0])
+
+    def test_farm_patrol_remembered_creature_leaves_no_wall_behind(self):
+        # The one way is over a spawn square in the reach of a creature seen
+        # a moment ago. A kill clears the walls; the memory puts none back,
+        # so the way is open once it ends.
+        client = self._combat_client()
+        client.state.stats.update(hp=100, maxhp=100, exp=10)
+        client.out_of_league_kinds = {"cave troll": time.monotonic() + 600}
+        task = self._patrol_farm(client, at=(1, 5), goal=(11, 5))
+        task.map_node.terrain = {(x, 5): 1 for x in range(12)}
+        task.map_node.occupied = {(5, 5)}
+        troll = MapObject(3, 1, 0, 0, name="cave troll", target_id=300,
+                          target_hp=100)
+        task._wary_seen = {300: ("/test", 7, 5, 4, time.monotonic(), troll)}
+        asyncio.run(task.tick(client))
+        self.assertTrue(task._wary_seen)
+        self.assertEqual(task._spawn_bumps, {})
+        # In view it does mark it.
+        client.state.map.tile(8 + 6, 8).objects[3] = troll
+        task.aggressive_detection_ranges = {"cave troll": 4}
+        task._last_action, task._patrol_step_attempt = 0, None
+        asyncio.run(task.tick(client))
+        self.assertEqual(task._spawn_bumps,
+                         {("/test", 5, 5): task.SPAWN_WALL_BUMPS})
+
     def test_farm_patrol_stall_with_no_way_at_all_gives_the_patrol_up(self):
         client = self._combat_client()
         task = self._patrol_farm(client)
@@ -61931,6 +61997,39 @@ class MeleePackClearTests(unittest.TestCase):
         self.assertEqual(self.splits(client), [])
         self.assertEqual(client.targets[-1][2], 100)
         self.assertTrue(client.combat[-1])
+
+    def test_a_split_lesson_yields_to_a_pack_she_clearly_beats(self):
+        """Live on 2026-12-23: a "split" lesson on two kinds far below her
+        had her back away from every pair of them at full health."""
+        class Lessons:
+            active = True
+
+            @staticmethod
+            def tactic(name):
+                return "split" if name == "kobold" else ""
+
+        def tick(weaker, burst=0, cone=False):
+            base, client, task = self.melee((9, 8), (10, 9), cone=cone,
+                                            caster=None)
+            client.combat_lessons = Lessons()
+            task.outclassed_ids = self.weaker(weaker)
+            if burst:
+                client.state.combat_kinds = {
+                    "kobold": {"burst": burst, "at": time.time()}}
+            base.tick(client, task)
+            return self.splits(client), client, base
+
+        splits, client, _ = tick({100, 101})
+        self.assertEqual(splits, [])
+        self.assertTrue(client.combat[-1])
+        splits, client, base = tick({100, 101}, cone=True)
+        self.assertEqual(splits, [])
+        self.assertEqual(len(base.casts(client)), 1)
+        # One not clearly weaker, or an outlook that fails: the lesson holds.
+        for weaker, burst in (({100}, 0), ({100, 101}, 360)):
+            with self.subTest(weaker=weaker, burst=burst):
+                self.assertTrue(tick(weaker, burst)[0][0].endswith(
+                    " reason=lesson-split"))
 
     def test_a_pack_her_outlook_fails_is_still_split(self):
         base, client, task = self.melee((9, 8), (10, 9), cone=False, caster=None)
