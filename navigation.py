@@ -353,6 +353,51 @@ class MapEdge:
     trigger: tuple[int, int] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class PullReach:
+    """What can get at a fight at ``square`` (WorldGraph._pull_reach), in
+    the coordinates of its map: ``walked`` holds the squares within
+    farm_analyzer.SEAM_WALK_STEPS steps of it, doors and gates open, and
+    ``clear`` those that can be seen through.
+
+    The server's monsters notice, shoot and cast only in clear sight, but
+    once roused (by sight, or an ally's call) they path to her out of sight.
+    """
+
+    square: tuple[int, int]
+    walked: frozenset[tuple[int, int]]
+    clear: frozenset[tuple[int, int]]
+
+    def joins(self, x: int, y: int, ring: int, sight: int) -> bool:
+        """Whether a spawn at (x, y) can walk to the fight (to a square
+        beside it is enough, as some stand where nothing walks), or has a
+        clear line within ``sight`` tiles to a square within ``ring`` of it
+        where she can stand."""
+        if any((x + dx, y + dy) in self.walked
+               for dx in (-1, 0, 1) for dy in (-1, 0, 1)):
+            return True
+        left, top = self.square
+        return any(
+            max(abs(px - x), abs(py - y)) <= sight and self._clear(x, y, px, py)
+            for px in range(left - ring, left + ring + 1)
+            for py in range(top - ring, top + ring + 1)
+            if (px, py) in self.walked)
+
+    def _clear(self, x: int, y: int, px: int, py: int) -> bool:
+        """Whether either way of drawing the line between two squares is
+        clear: a line that only grazes a corner counts as clear."""
+        return any(not any(point not in self.clear for point in _line(*ends))
+                   for ends in ((x, y, px, py), (px, py, x, y)))
+
+
+def _line(x: int, y: int, px: int, py: int) -> list[tuple[int, int]]:
+    """The squares between two squares, both ends left out."""
+    length = max(abs(px - x), abs(py - y))
+    return [(x + math.floor((px - x) * step / length + 0.5),
+             y + math.floor((py - y) * step / length + 0.5))
+            for step in range(1, length)]
+
+
 @dataclass(slots=True)
 class MapNode:
     path: str
@@ -366,6 +411,11 @@ class MapNode:
     edges: list[MapEdge] = field(default_factory=list)
     terrain: dict[tuple[int, int], int] = field(default_factory=dict)
     blocked: set[tuple[int, int]] = field(default_factory=set)
+    # Squares nothing is seen through (blocksview), doors and gates left out.
+    opaque: set[tuple[int, int]] = field(default_factory=set)
+    # Gates, also in ``blocked`` while authored closed: a lever or a timer
+    # opens them.
+    gates: set[tuple[int, int]] = field(default_factory=set)
     # Gated tiles: locked doors and blocking inventory checkers, each with
     # what passing requires (requirements.py).
     locks: dict[tuple[int, int], Requirement] = field(default_factory=dict)
@@ -792,6 +842,10 @@ class WorldGraph:
         self._route_open_cache: dict[tuple, bool] = {}
         self._seam_exposure_cache: dict[
             frozenset[str], farm_analyzer_plan.SeamExposure] = {}
+        # What reaches a farm map's spawns (_pull_reach), by map and square.
+        self._pull_reach_cache: dict[tuple[str, int, int], PullReach] = {}
+        self._seam_window_cache: dict[str, tuple[
+            frozenset[tuple[int, int]], frozenset[tuple[int, int]]]] = {}
         self._world_search_snapshot: tuple[
             tuple[str, ...], dict[str, int], tuple[int, ...],
             tuple[int, ...], tuple[MapEdge, ...]
@@ -810,7 +864,8 @@ class WorldGraph:
     # The derived caches the planners fill as they search; a planner view
     # (planner_view) has its own.
     _PLANNER_CACHES = ("_component_cache", "_aggro_pack_cache", "_route_open_cache",
-                       "_seam_exposure_cache", "_gated_route_snapshots")
+                       "_seam_exposure_cache", "_pull_reach_cache",
+                       "_seam_window_cache", "_gated_route_snapshots")
 
     def planner_view(self, generation: int | None = None) -> "WorldGraph":
         """This graph for a planner worker (planner.py): the same map data,
@@ -1004,6 +1059,11 @@ class WorldGraph:
                 no_pass = one(attrs, "no_pass", base.get("no_pass"))
                 if no_pass == "1" and obj_type not in ("20", "64", "66"):
                     node.blocked.add((x, y))
+                if (one(attrs, "blocksview", base.get("blocksview")) == "1" and
+                        obj_type not in ("20", "64", "66", "91")):
+                    node.opaque.add((x, y))
+                if obj_type == "91":
+                    node.gates.add((x, y))
                 if obj_type == "20":
                     node.doors.add((x, y))
                 root_is_monster = (
@@ -1631,6 +1691,55 @@ class WorldGraph:
                 neighbours.setdefault(edge.destination, (dx, dy))
         return [(path, dx, dy) for path, (dx, dy) in sorted(neighbours.items())]
 
+    def _seam_window(self, map_path: str
+                     ) -> tuple[frozenset[tuple[int, int]], frozenset[tuple[int, int]]]:
+        """The squares that can be walked on, and those that can be seen
+        through, on ``map_path`` and the maps tiled to it, in its
+        coordinates. Doors and gates count as open: she opens them, and so
+        do monsters, levers and timers."""
+        cached = self._seam_window_cache.get(map_path)
+        if cached is not None:
+            return cached
+        floor: set[tuple[int, int]] = set()
+        clear: set[tuple[int, int]] = set()
+        for other, dx, dy in ((map_path, 0, 0), *self._seam_neighbours(map_path)):
+            node = self.nodes[other]
+            for x in range(node.width):
+                for y in range(node.height):
+                    point = x, y
+                    if (node.walkable(x, y, allow_locked=True) or
+                            point in node.gates and node.terrain.get(point, 0) & 1):
+                        floor.add((x + dx, y + dy))
+                    if point not in node.opaque:
+                        clear.add((x + dx, y + dy))
+        window = frozenset(floor), frozenset(clear)
+        self._seam_window_cache[map_path] = window
+        return window
+
+    def _pull_reach(self, map_path: str, x: int, y: int) -> "PullReach":
+        """What can get at a fight at (x, y) of ``map_path``, on it and the
+        maps tiled around it (PullReach)."""
+        key = map_path, x, y
+        cached = self._pull_reach_cache.get(key)
+        if cached is not None:
+            return cached
+        floor, clear = self._seam_window(map_path)
+        walked = {(x, y)}
+        frontier = [(x, y)]
+        for _ in range(farm_analyzer_plan.SEAM_WALK_STEPS):
+            reached = []
+            for px, py in frontier:
+                for point in ((px - 1, py - 1), (px, py - 1), (px + 1, py - 1),
+                              (px - 1, py), (px + 1, py),
+                              (px - 1, py + 1), (px, py + 1), (px + 1, py + 1)):
+                    if point in floor and point not in walked:
+                        walked.add(point)
+                        reached.append(point)
+            frontier = reached
+        reach = PullReach((x, y), frozenset(walked), clear)
+        self._pull_reach_cache[key] = reach
+        return reach
+
     def seam_exposure(self, map_paths: Iterable[str]
                       ) -> "farm_analyzer_plan.SeamExposure":
         """What maps tiled to a farm spot's maps add to its fights.
@@ -1651,7 +1760,11 @@ class WorldGraph:
         spot's other maps' within detection radius across its own seams,
         which the analyzer, judging each map alone, misses too. ``aggressive`` counts every
         neighbour spawn within SEAM_REACH_TILES. Distances are Chebyshev,
-        ignoring walls, as in the analyzer's own estimate.
+        as in the analyzer's own estimate, but a spawn behind walls is left
+        out: one that can neither walk to the fight nor see it
+        (PullReach.joins). Ignoring walls, dungeon maps whose rooms share
+        only a wall read as packs of three to five (live, 2026-12-23: every
+        Underground City II map worth more than the Burnt Forest).
         """
         spot = frozenset(path for path in map_paths if path in self.nodes)
         cached = self._seam_exposure_cache.get(spot)
@@ -1678,14 +1791,19 @@ class WorldGraph:
             own = [spawn for spawn in farm if not spawn.peaceful]
             for target in farm:
                 ring = max(1, target.aggro_radius)
-                local = int(target.peaceful) + sum(
-                    max(abs(target.x - spawn.x), abs(target.y - spawn.y)) <=
-                    spawn.aggro_radius for spawn in own)
+                fight = None
                 seam = 0
                 for spawn, dx, dy, inside, caster in around:
                     distance = max(abs(target.x - spawn.x - dx),
                                    abs(target.y - spawn.y - dy))
                     detects = distance <= spawn.aggro_radius
+                    if not detects and (inside or distance - ring > reach):
+                        continue
+                    if fight is None:
+                        fight = self._pull_reach(path, target.x, target.y)
+                    if not fight.joins(spawn.x + dx, spawn.y + dy, ring,
+                                       spawn.aggro_radius if inside else reach):
+                        continue
                     if inside:
                         # The spot's other map, across its own seam: the
                         # analyzer, judging each map alone, misses it too.
@@ -1700,7 +1818,11 @@ class WorldGraph:
                     if detects or (caster and distance - ring <= reach):
                         seam += 1
                 if seam:
-                    pack = max(pack, local + seam)
+                    pack = max(pack, seam + int(target.peaceful) + sum(
+                        max(abs(target.x - spawn.x), abs(target.y - spawn.y)) <=
+                        spawn.aggro_radius and
+                        fight.joins(spawn.x, spawn.y, ring, spawn.aggro_radius)
+                        for spawn in own))
         exposure = farm_analyzer_plan.SeamExposure(
             pack, len(near), len(casters), tuple(sorted(maps)))
         self._seam_exposure_cache[spot] = exposure

@@ -187,6 +187,11 @@ SINGLE_TARGET_MAX_AGGRO_PACK = 2
 # analyzer models only the spot's own maps, each alone. An orc sorcerer's
 # magic bullet flies until something blocks its line of sight.
 SEAM_REACH_TILES = 10
+# A spawn near a pull joins the seam pack only when it can walk to it in
+# this many steps, doors and gates open, or has a clear line to it
+# (navigation.PullReach): twice the reach, so the way round a wall counts
+# and a monster in the room behind it does not.
+SEAM_WALK_STEPS = 20
 # Danger added per seam caster, the analyzer's own caster bonus.
 SEAM_CASTER_DANGER = 20.0
 # The analyzer report schema that carries the encounter model's fields.
@@ -406,6 +411,8 @@ class SeamExposure:
     SEAM_REACH_TILES of her pull square. ``aggressive`` and ``casters``:
     the neighbours' aggressive spawns, and casters among them, within
     SEAM_REACH_TILES of a pull square; ``maps``: those neighbours' maps.
+    Spawns that can neither walk to the fight nor see it are left out
+    (navigation.PullReach).
     """
 
     pack: int = 0

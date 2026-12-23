@@ -2970,7 +2970,13 @@ counted toward the spot's kit hazard. Three changes:
   rule now across every seam, the circuit's own interior seams included
   (the analyzer judges each map alone), plus each neighbour caster within
   `SEAM_REACH_TILES` (10) of her pull square (the spawn's detection
-  radius from it). Distances ignore walls, as the analyzer's do. Counting
+  radius from it). A spawn behind walls is left out, since 2026-12-23: it
+  counts only when it can walk to the fight within `SEAM_WALK_STEPS` (20)
+  steps, every door and gate counted as open, or has a clear line to a
+  square where she can stand within the pull's radius (`PullReach`;
+  `MapNode.opaque` holds the squares that block sight). The server's
+  monsters notice, shoot and cast only in clear sight, and once roused
+  they path to her. Counting
   every melee spawn that near too would put the open Burnt Forest at a
   pack of three to eight and leave almost no overworld spot under the cap
   below. Every ranked spot (each objective, the cure-funding farm's
@@ -3050,10 +3056,11 @@ every one is hazardous, so she farms the least dangerous of them,
 pack 1, no casters). Without those failures she would farm the XP view's
 first, `world_17_72 + world_17_73 + world_18_73 + world_19_73` (pack 2).
 
-Accepted limits: distances ignore walls and line of sight, so a seam
-caster behind rock counts; neighbour melee spawns farther than their
-detection radius do not join the pack, although orcs pursue about nine
-tiles; vertical links are not neighbours.
+Accepted limits: a spot's own pack, as the analyzer reports it, still
+ignores walls; a monster of several squares is judged by its anchor, and a
+diagonal map its map does not link to is no way round; neighbour melee
+spawns farther than their detection radius do not join the pack, although
+orcs pursue about nine tiles; vertical links are not neighbours.
 
 The fix belongs in the analyzer (atrinik/tools `farming_analyzer`):
 judge a map's and a circuit's pack, and its casters, in one coordinate

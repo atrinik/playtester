@@ -1387,9 +1387,10 @@ The analyzer scores a spot's pack from its own maps alone, so the bot folds
 tiled neighbours in itself (`seam_ranking`, COMBAT.md "Safer
 spot choice"): from its world graph, a neighbour map's aggressive spawns
 within their detection radius, and its casters within 10 tiles, of where
-she pulls raise the spot's pack, as do the circuit's own maps' spawns
-across their shared seams; it flags `seam caster×N` and lowers the spot's
-own safety, and a spot whose pack then exceeds the cap is left out. The
+she pulls raise the spot's pack unless walls keep them out of the fight, as
+do the circuit's own maps' spawns across their shared seams; it flags
+`seam caster×N` and lowers the spot's own safety, and a spot whose pack then
+exceeds the cap is left out. The
 Farming tab and manual farm tasks use that same ranking:
 a spot seam exposure leaves out is not offered (an explicit
 `farm_circuit` task with its own legs still works), and the Farming tab

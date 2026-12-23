@@ -673,7 +673,8 @@ starvations.
 - **The worker never touches the loop's graph caches.** The map data never
   changes after `WorldGraph.build`, but searches fill and clear derived
   caches (`_component_cache`, `_route_open_cache`, `_aggro_pack_cache`,
-  `_seam_exposure_cache`, `_gated_route_snapshots`,
+  `_seam_exposure_cache`, `_pull_reach_cache`, `_seam_window_cache`,
+  `_gated_route_snapshots`,
   `_world_search_snapshot`, `_component_access_order`). On the worker,
   `NavigateTask.graph` is `WorldGraph.planner_view()`: the same map data
   with caches of its own, and its own copies of the graph's defaultdicts
