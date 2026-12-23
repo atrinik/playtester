@@ -2804,12 +2804,15 @@ The rules (`danger.py`, `tasks.FarmTask`):
   "Tactics auto, lines suggest"). With the interpreter configured, a
   daemon thread (`sera-lessons`) sends her last 40 fight notes (place,
   outcome, seconds, peak attackers, damage, and per authored kind its
-  hits, damage and worst burst; her mana) to the interpreter's endpoint
+  hits, damage and worst burst, also as a share of her full health; her
+  mana) to the interpreter's endpoint
   and model at most every 5 minutes, only after a new fight. The strict
   JSON answer may name per-kind tactics, `split`, `engage` or
   `heal_first`, for kinds in the notes (a creature or a spell name; a
   spell's tactic applies while that spell hits her); each applies at once and expires
-  after 6 hours (`combat-lesson`). A flee or heal line change within
+  after 6 hours (`combat-lesson`). `split` and `heal_first` are refused for
+  a kind whose bursts all took under 10% of her health, and under 25% times
+  all who attacked at once, with no recall or death (`harmless`). A flee or heal line change within
   ±0.05 is only a suggestion (`combat-lesson-suggestion`, "owner to
   confirm"), stored and shown in her decisions; it applies only as an
   owner override from the Sera chat. No answer, an invalid one or a down
@@ -4133,7 +4136,15 @@ at or with a recent route death. Pack sizes do not count, and neither does a
 door inside a map. When she comes to open a new lock, a farm map it leads to
 that is quarantined as unreachable, and for nothing else on record, is let go
 at once (`farm-quarantine-lifted`). The locks she has had a key to are kept in her
-memory, so a key got before a restart still counts.
+memory, so a key got before a restart still counts. The first farm choice on a new
+release lets such maps go too, once (`lift_release_quarantines`): the fault may
+have been in her own walking.
+
+With someone in the way at a border she may cross at another square, or after a
+rejected step try one, but only where the next map leads on as from the planned
+square (`NavigateTask._goes_on`). With no such square she tries the planned one
+again for `SEAM_WAIT_SECONDS` before the border is left out. A corridor along the
+border that holds her up short of the crossing is no rejection of it.
 
 ## Visits while a farm map respawns (owner decision, 2026-12-22)
 

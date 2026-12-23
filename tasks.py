@@ -16487,7 +16487,8 @@ def learn_from_fight(client: AtrinikClient, row: dict) -> None:
     note = danger.fight_note(
         row, messages,
         area=str(row.get("map", "")).rsplit("/", 1)[-1],
-        sp_ratio=(int(state.stats.get("sp", 0) or 0) / sp_max) if sp_max else None)
+        sp_ratio=(int(state.stats.get("sp", 0) or 0) / sp_max) if sp_max else None,
+        maxhp=maxhp)
     note["kinds"] = {name: value for name, value in note["kinds"].items()
                      if authored(name)}
     lessons.offer(note)

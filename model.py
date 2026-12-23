@@ -458,6 +458,9 @@ class GameState:
     farm_quarantine_history: dict[str, list[float]] = field(default_factory=dict)
     # Every lock she has been able to open (navigation.lift_key_quarantines).
     farm_locks_seen: frozenset[str] = frozenset()
+    # The release whose first farm choice last ended the holds of maps she
+    # could not reach (navigation.lift_release_quarantines).
+    farm_holds_release: str = ""
     # Which farming-analyzer ranking autoplay follows (see farm_analyzer.OBJECTIVES).
     farm_objective: str = "xp"
     # The farming objective an active owner goal asks for (guidance.py);

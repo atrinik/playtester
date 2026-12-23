@@ -50,6 +50,7 @@ from . import route_events
 from . import planner
 from . import route_shadow
 from . import route_variety
+from .build_info import build_info
 from . import storage
 from . import unlocks
 from .equipment import (ENCUMBRANCE_START, WEIGHT_UNWORN, abandon_gear_examine,
@@ -3846,6 +3847,9 @@ class NavigateTask(BotTask):
         # is retried later), never a dangerous one.
         self.strict_safety = False
         self._failed_tile_crossings: set[tuple[str, str, int, int]] = set()
+        # When each crossing was first and last rejected with no other that
+        # leads on (SEAM_WAIT_SECONDS).
+        self._seam_waits: dict[tuple[str, str, int, int], tuple[float, float]] = {}
         # The walk's own crossings of late, (goal, crossing, when), those
         # closed for the trip because they looped, and whether the route
         # must be planned again for one (_note_crossing).
@@ -6273,6 +6277,34 @@ class NavigateTask(BotTask):
         self._last_action = now
         return True
 
+    def _landing(self, edge: MapEdge, crossing: tuple[int, int]
+                 ) -> tuple[int, int] | None:
+        """The square of ``edge``'s destination that ``crossing``, a square
+        past the border of its source, is; None when a map is unknown."""
+        source = self.graph.nodes.get(edge.source)
+        destination = self.graph.nodes.get(edge.destination)
+        if source is None or destination is None:
+            return None
+        x, y = crossing
+        return (destination.width - 1 if x < 0 else 0 if x >= source.width else x,
+                destination.height - 1 if y < 0 else 0 if y >= source.height else y)
+
+    def _goes_on(self, edge: MapEdge, crossing: tuple[int, int], access) -> bool:
+        """Whether crossing the seam ``edge`` at ``crossing`` leads on as at
+        its own square: on the next map both landing squares are joined.
+        True when its own is no walkable square (it says nothing then).
+
+        Live, on 2026-12-23, a locked gate led to a stair whose room is on
+        the next map. With guards on the way she crossed the same border
+        five squares off, before the room's wall, found no path to the
+        stair and set the farm behind it aside for a week."""
+        planned = self._landing(edge, (edge.x, edge.y))
+        if planned is None or not self.graph.nodes[edge.destination].walkable(
+                *planned, allow_locked=access):
+            return True
+        return self._landing(edge, crossing) in self.graph._component(
+            edge.destination, planned, allow_locked=access)
+
     async def _step_to_open_boundary(
             self, client: AtrinikClient, world_x: int, world_y: int,
             now: float, blocked: set[tuple[int, int]]) -> bool:
@@ -6295,12 +6327,21 @@ class NavigateTask(BotTask):
             outward = (0, -1 if world_y < 0 else 1)
         start = (m.world_x, m.world_y)
         access = self._allow_locked(client)
+        planned = next((edge for edge in self.route[:1]
+                        if (edge.source, edge.x, edge.y) ==
+                        (m.path, world_x, world_y)), None)
+
+        def goes_on(point: tuple[int, int]) -> bool:
+            step = self._seam_step(m.path, point, outward, access)
+            return step is not None and (planned is None or self._goes_on(
+                planned, (point[0] + step[0], point[1] + step[1]), access))
+
         paths = [
             path for point in candidates
             if point not in blocked and node.walkable(
                 *point, allow_locked=access) and
             (point == start or point not in node.automatic_exits) and
-            self._seam_step(m.path, point, outward, access) is not None
+            goes_on(point)
             if (path := self.graph.local_path(
                 m.path, start, point,
                 allow_locked=access, excluded=blocked))
@@ -6544,11 +6585,30 @@ class NavigateTask(BotTask):
         if (not (at_border or onto_departure) or
                 stalled_for < acknowledgement):
             return False
-        self._failed_tile_crossings.add(
-            (edge.source, edge.destination, edge.x, edge.y))
-        if onto_departure:
-            self._departure_attempt = None
-            self._reject_departure((edge.source, *stalled_departure))
+        planned = (edge.source, edge.destination, edge.x, edge.y)
+        # A walk along the border (a corridor on the seam) that stalls short
+        # of the crossing says nothing about the crossing: the square that
+        # held the step is learned, and the plan made again round it.
+        short = not onto_departure and max(
+            abs(start[0] - edge.x), abs(start[1] - edge.y)) > 1
+        held = {stalled_departure} if onto_departure else set()
+        if short:
+            # None, a step that did arrive, or a door still opening.
+            if clicked in (None, start) or clicked in source.doors:
+                return False
+            self._runtime_blocked.add(clicked)
+            if self.graph.local_path(
+                    edge.source, start, (edge.x, edge.y),
+                    allow_locked=self._allow_locked(client),
+                    excluded=self._movement_blockers(client)):
+                self._issued_goal = None
+                self._issued_click = None
+                self._last_progress = now
+                await _walker_clear(client)
+                return True
+        else:
+            self._failed_tile_crossings.add(planned)
+        self._departure_attempt = None
         authored = next((
             candidate for candidate in source.edges
             if candidate.kind == "tile" and
@@ -6576,11 +6636,11 @@ class NavigateTask(BotTask):
                 ((x, source.height), (x, source.height - 1), (x, 0), x)
                 for x in range(min(source.width, destination.width))]
 
-        candidates = []
+        candidates, elsewhere = [], False
         access = self._allow_locked(client)
         for crossing, departure, arrival, orthogonal in crossings:
             key = (edge.source, edge.destination, *crossing)
-            if (key in self._failed_tile_crossings or
+            if (key == planned or key in self._failed_tile_crossings or
                     key in self._looped_edges or
                     not self.graph.crossing_departures(
                         edge.source, crossing, allow_locked=access) or
@@ -6588,17 +6648,38 @@ class NavigateTask(BotTask):
                     arrival in destination.automatic_exits or
                     arrival in destination.occupied):
                 continue
+            if not self._goes_on(edge, crossing, access):
+                elsewhere = True
+                continue
             # To the crossing square itself: local_path ends on the straight
             # departure or, when that is a wall or rejected, beside it.
             path = self.graph.local_path(
                 edge.source, start, crossing,
                 allow_locked=access,
-                excluded=(self._runtime_blocked | self._threat_blocked |
+                excluded=(self._runtime_blocked | self._threat_blocked | held |
                           self._rejected_departures_on(edge.source, start)))
             if path:
                 candidates.append((
                     abs(orthogonal - authored_orthogonal),
                     len(path), crossing))
+        if not candidates and (short or elsewhere):
+            # The rest of the border leads elsewhere, or she cannot get to
+            # it: whoever is in the way may move, so she tries the planned
+            # crossing again a while.
+            since, last = self._seam_waits.get(planned, (now, now))
+            if now - last > self.SEAM_WAIT_SECONDS:
+                since = now  # an earlier wait, long over
+            if now - since < self.SEAM_WAIT_SECONDS:
+                self._seam_waits[planned] = since, now
+                self._failed_tile_crossings.discard(planned)
+                self._issued_goal = None
+                self._issued_click = None
+                self._last_progress = now
+                await _walker_clear(client)
+                return True
+            self._seam_waits.pop(planned)
+        if onto_departure:
+            self._reject_departure((edge.source, *stalled_departure))
         if not candidates:
             route_events.note_edge(client, self, edge)
             self._exclude_edge(edge)
@@ -6627,6 +6708,9 @@ class NavigateTask(BotTask):
                 f"{failed} rejected; trying {crossing}")
         return True
 
+    # How long she tries a rejected crossing again when no other square of
+    # the border leads on (_retry_stalled_tile_crossing).
+    SEAM_WAIT_SECONDS = 60.0
     # A voyage whose last link was chosen must leave within this long.
     VOYAGE_LEAVE_SECONDS = 8.0
     # The walk to a square beside a voyage's NPC gives up after this long
@@ -13326,6 +13410,34 @@ def with_own_approach(client: AtrinikClient, graph: "WorldGraph", spot: dict,
             "approach_safety_score": 1.0}
 
 
+def _shut_out_holds(client: AtrinikClient) -> list[str]:
+    """The farm maps held now for being unreachable and for nothing else on
+    record: a pause after a death there is never cut short."""
+    now, reasons = time.time(), {}
+    for key in getattr(client.state, "farm_quarantine_history", None) or {}:
+        reason, _, where = key.partition("|")
+        reasons.setdefault(where, set()).add(reason)
+    held = getattr(client.state, "farm_zone_quarantine", None) or {}
+    return [path for path, until in held.items()
+            if until > now and reasons.get(path) == {"unreachable"}]
+
+
+def lift_release_quarantines(client: AtrinikClient) -> None:
+    """End, once per release, the hold of every farm map left as
+    unreachable: a release may walk there where the last one could not.
+
+    Live, on 2026-12-23, three failed trips had the best farm she could
+    fight set aside for a week, all for a fault in her own walking."""
+    release, note = build_info()["version"], getattr(client, "note_farm_holds_release", None)
+    if note is None or release in ("", client.state.farm_holds_release):
+        return
+    if held := _shut_out_holds(client):
+        client.lift_farm_quarantines(held)
+        client.record_action("farm-quarantine-lifted",
+                             f"{release} tries again: {', '.join(sorted(held))}")
+    note(release)
+
+
 def lift_key_quarantines(client: AtrinikClient, graph: "WorldGraph") -> None:
     """End the quarantine of every farm map left as unreachable that a lock
     she has come to open since leads to.
@@ -13336,7 +13448,6 @@ def lift_key_quarantines(client: AtrinikClient, graph: "WorldGraph") -> None:
     it. Live, on 2026-12-23, she got a key minutes before the release that
     first looked for new ones."""
     origin = route_death_origin(client, graph)
-    quarantine = getattr(client.state, "farm_zone_quarantine", None) or {}
     if origin is None or not getattr(client.state, "inventory_replay_complete", True):
         return
     access = NavigateTask(graph, origin[0])._allow_locked(client)
@@ -13346,17 +13457,7 @@ def lift_key_quarantines(client: AtrinikClient, graph: "WorldGraph") -> None:
     seen = client.state.farm_locks_seen
     if access <= seen:
         return
-    now, history = time.time(), getattr(client.state, "farm_quarantine_history", None) or {}
-
-    def unreachable(path: str) -> bool:
-        """Being shut out is the only reason on record: a pause after a
-        death there is never cut short."""
-        return {reason for reason, _, where in (key.partition("|") for key in history)
-                if where == path} == {"unreachable"}
-
-    held = [path for path, until in quarantine.items()
-            if until > now and unreachable(path)]
-    if held:
+    if held := _shut_out_holds(client):
         before = _reachable_from(client, graph, origin, frozenset(), seen, True)
         # With what she has seen too: another key it takes may be in a shut ring.
         after = before and _reachable_from(
@@ -13448,6 +13549,7 @@ def _analyzer_farm_choice(
     if analyzer is None:
         return None
     if search:
+        lift_release_quarantines(client)
         lift_key_quarantines(client, graph)
     chosen = getattr(client.state, "farm_objective", DEFAULT_OBJECTIVE)
     quarantine = getattr(client.state, "farm_zone_quarantine", {}) or {}

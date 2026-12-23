@@ -102,6 +102,9 @@ class Client:
     def set_farm_adaptation(self, key, record):
         self.state.farm_adaptations[key] = record
 
+    def note_farm_holds_release(self, release):
+        self.state.farm_holds_release = release
+
     def note_farm_locks(self, locks):
         self.state.farm_locks_seen |= frozenset(locks)
 
@@ -422,6 +425,34 @@ class KeyedFarmTests(unittest.TestCase):
         self.give_key()
         navigation.lift_key_quarantines(self.client, self.graph)
         self.assertEqual(lifted, [[far]])
+
+    def test_a_new_release_tries_the_unreachable_farms_again_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def started(release):
+                client = AtrinikClient(ClientConfig(
+                    character="Sera", runtime_state_path=Path(folder) / "memory.sqlite3"))
+                client.state.player_name = "Sera"
+                client.load_character_memory("Sera")
+                with patch.object(navigation, "build_info", lambda: {"version": release}):
+                    navigation.lift_release_quarantines(client)
+                return client
+
+            def hold(client):
+                for path in (EAST, "/test/deadly"):
+                    client.quarantine_farm_zone(path, time.time() + 3600)
+
+            client = started("v1")
+            hold(client)
+            client.note_farm_quarantine([
+                f"unreachable|{EAST}", "unreachable|/test/deadly",
+                "held|/test/deadly"], time.time())
+            self.assertIn(EAST, started("v1").state.farm_zone_quarantine)
+            # A build without a release says nothing new.
+            self.assertIn(EAST, started("").state.farm_zone_quarantine)
+            client = started("v2")
+            self.assertEqual(set(client.state.farm_zone_quarantine), {"/test/deadly"})
+            hold(client)
+            self.assertIn(EAST, started("v2").state.farm_zone_quarantine)
 
     def test_a_key_got_before_a_restart_is_still_new_after_it(self):
         """Live, on 2026-12-23, she got the key minutes before the restart
