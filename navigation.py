@@ -7236,6 +7236,8 @@ class NavigateThenTask(BotTask):
         self._retreat_blocked: set[tuple[str, int, int]] = set()
         self._retreat_blocked_at: dict[tuple[str, int, int], float] = {}
         self._trail: list[tuple[str, int, int]] = []
+        # Where she last could not back out from an unseen attacker (logged once).
+        self._unseen_hold_at: tuple[str, int, int] | None = None
         # The square her planned route leaves the current map by, kept for
         # this map while a pack avoidance or a failed plan clears the route
         # (_way_out): her retreat steps prefer making progress towards it.
@@ -7836,27 +7838,37 @@ class NavigateThenTask(BotTask):
         now = time.monotonic()
         if self._retreat_step_pending(client, now):
             return True
-        node = getattr(self.navigation.graph, "nodes", {}).get(m.path)
-        if node is None or len(self._trail) < 2:
-            return False
-        path, x, y = self._trail[-2]
-        if path == m.path and max(abs(x - m.world_x), abs(y - m.world_y)) > 1:
-            way = self.navigation.graph.local_path(
-                path, (m.world_x, m.world_y), (x, y),
-                allow_locked=self.navigation._allow_locked(client))
-            if way and len(way) > 1:
-                x, y = way[1][:2]
-        dx, dy = x - m.world_x, y - m.world_y
-        direction = next((
-            value for value, delta in c.DIRECTION_DELTAS.items()
-            if value and delta == (dx, dy)), 0)
-        if (path != m.path or not direction or
-                (path, x, y) in self._retreat_blocked or
-                (x, y) in node.occupied or
-                not node.walkable(
-                    x, y, allow_locked=self.navigation._allow_locked(client))):
-            return False
         recorder = getattr(client, "record_action", None)
+        node = getattr(self.navigation.graph, "nodes", {}).get(m.path)
+        here = m.world_x, m.world_y
+        locked = self.navigation._allow_locked(client)
+        blocked = {(x, y) for path, x, y in self._retreat_blocked if path == m.path}
+        # A square that refused her step is no way back; the one before may be.
+        while (len(self._trail) >= 2 and self._trail[-2][0] == m.path and
+               self._trail[-2][1:] in blocked):
+            del self._trail[-2]
+        direction, x, y = 0, *here
+        if len(self._trail) >= 2 and self._trail[-2][0] == m.path and node is not None:
+            x, y = self._trail[-2][1:]
+            if max(abs(x - here[0]), abs(y - here[1])) > 1:
+                way = self.navigation.graph.local_path(
+                    m.path, here, (x, y), allow_locked=locked, excluded=blocked)
+                if way and len(way) > 1:
+                    x, y = way[1][:2]
+                    # Part of her trail from now on: arriving there takes her
+                    # back along it, not forward again.
+                    self._trail.insert(-1, (m.path, x, y))
+            direction = next((
+                value for value, delta in c.DIRECTION_DELTAS.items()
+                if value and delta == (x - here[0], y - here[1])), 0)
+        if (not direction or (x, y) in node.occupied or
+                not node.walkable(x, y, allow_locked=locked)):
+            if recorder is not None and self._unseen_hold_at != (m.path, *here):
+                self._unseen_hold_at = (m.path, *here)
+                recorder("navigation-unseen-attacker-hold",
+                         f"trail={self._trail[-3:]} blocked={sorted(blocked)[:6]}")
+            return False
+        self._unseen_hold_at = None
         if recorder is not None:
             recorder("navigation-unseen-attacker-retreat",
                      f"direction={direction} to={x},{y}")

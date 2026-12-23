@@ -14489,17 +14489,51 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
         self.assertEqual(client.targets[-1][2], 500)
 
-    def test_unseen_attacker_backs_her_out_over_a_gap_in_her_trail(self):
-        # Queued steps took her two squares between two looks.
+    def _back_out(self, gaps, *, refused=(), steps=4):
+        """The squares she stands on while an unseen attacker keeps hitting
+        her on a two-wide way, her trail's squares ``gaps`` before her."""
         client, task = self._shore_corridor()
         m = client.state.map
+        node = task.navigation.graph.nodes["/test"]
+        node.terrain = {(x, y): int(y in (12, 13)) for x in range(25) for y in range(25)}
+        m.world_x = 10
         client.state.messages = [(time.time(), 2, "cc66ff", "spider misses you!")]
-        task._trail = [("/test", m.world_x + 3, m.world_y),
-                       ("/test", m.world_x + 2, m.world_y),
-                       ("/test", m.world_x, m.world_y)]
+        task._trail = [("/test", 10 + gap, m.world_y) for gap in (*gaps, 0)]
         self._corner(task, client)
-        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
-        self.assertEqual(client.direct_moves, [(3, False)])
+        stood = [(m.world_x, m.world_y)]
+        start = time.monotonic()
+        for tick in range(steps):
+            sent = len(client.direct_moves)
+            with patch("time.monotonic", lambda: start + tick * 3.0):
+                asyncio.run(task._defend_while_navigating(client))
+            if len(client.direct_moves) == sent or not client.direct_moves[-1][0]:
+                continue
+            dx, dy = c.DIRECTION_DELTAS[client.direct_moves[-1][0]]
+            if (m.world_x + dx, m.world_y + dy) not in refused:
+                m.world_x += dx
+                m.world_y += dy
+                task._record_trail(client)
+                stood.append((m.world_x, m.world_y))
+        return stood, client
+
+    def test_unseen_attacker_backs_her_out_over_a_gap_in_her_trail(self):
+        # Queued steps took her two or three squares between two looks. Each
+        # step goes farther back: she never paces.
+        for gaps in ((6, 4, 2), (6, 3), (5, 4, 2), (6, 5, 4, 3, 2, 1)):
+            with self.subTest(gaps=gaps):
+                stood, _ = self._back_out(gaps)
+                self.assertEqual([x for x, _ in stood], [10, 11, 12, 13, 14])
+
+    def test_unseen_attacker_retreat_goes_round_a_square_that_refuses_her(self):
+        stood, _ = self._back_out((6, 4, 2), refused={(11, 13)}, steps=6)
+        self.assertGreaterEqual(stood[-1][0], 13)
+        self.assertEqual(sorted(x for x, _ in stood), [x for x, _ in stood])
+
+    def test_unseen_attacker_she_cannot_back_out_from_is_logged_once(self):
+        stood, client = self._back_out(())
+        self.assertEqual(len(stood), 1)
+        self.assertEqual([action for action, _ in client.decisions].count(
+            "navigation-unseen-attacker-hold"), 1)
 
     def test_unseen_attacker_ends_the_defence_once_the_hits_stop(self):
         client = self._combat_client()
