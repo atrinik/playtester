@@ -12558,6 +12558,17 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 self.assertEqual((task._engaged_target or (0,))[0],
                                  others[0][0] if others else 0)
 
+    def test_farm_goes_on_beside_a_creature_she_cannot_target(self):
+        client, task, tick = self._unseen_opponent(((300, 11),))
+        task.release_engagement(999)
+        client.state.messages = [
+            (time.time(), 2, "cc66ff", "skeleton priest misses you!")]
+        now = time.monotonic()
+        task._unseen_contact = (client.state.map.path, now - 60, now)
+        self.assertFalse(task.unseen_farm_on(client, now))
+        task._unreachable_targets[300] = now + 60
+        self.assertTrue(task.unseen_farm_on(client, now))
+
     def test_farm_keeps_an_opponent_out_of_view_for_a_moment(self):
         # Back in view in between, the time starts over.
         client, task, tick = self._unseen_opponent()

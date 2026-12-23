@@ -12424,12 +12424,15 @@ class FarmTask(BotTask):
                         authored_monster_speeds().__contains__)
         nameless = not attackers or not all(map(named, attackers))
         cx, cy = m.width // 2, m.height // 2
+        # One the server would not let her target she cannot fight either:
+        # waiting for it only paces her until it may be tried again.
         return not any(
             nameless or
             max(abs(x - cx), abs(y - cy)) <= self.RETREAT_HOLD_DISTANCE or
             any(name in map_object_semantic(client, obj).casefold()
                 for name in attackers)
-            for x, y, obj in m.targets(friendly=False))
+            for x, y, obj in m.targets(friendly=False)
+            if not self.target_temporarily_unreachable(obj.target_id))
 
     def release_unseen_opponent(self, client: AtrinikClient,
                                 engaged_id: int, ratio: float) -> bool:
