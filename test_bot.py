@@ -14630,6 +14630,15 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertGreaterEqual(stood[-1][0], 13)
         self.assertEqual(sorted(x for x, _ in stood), [x for x, _ in stood])
 
+    def test_unseen_attacker_steps_that_never_land_spend_no_try(self):
+        # Everything about her refuses her for a while: once the way back is
+        # free she backs out along her trail after all.
+        stood, _ = self._walk_against_unseen(
+            (12, 13, 14), 300, trail=range(18, 9, -1), stuck=(4, 16))
+        self.assertTrue(stood)
+        self.assertGreaterEqual(max(x for _, x, _ in stood), 12)
+        self.assertLess(stood[-1][0], 200)
+
     def test_unseen_attacker_step_back_takes_no_exit(self):
         client, task = self._shore_corridor()
         node = task.navigation.graph.nodes["/test"]
@@ -14652,9 +14661,10 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task.navigation.refused_steps = {("/other", 9, 12): 140.0}
         self.assertIsNone(step(client, node, set(), 140.0))
 
-    def _walk_against_unseen(self, rows, seconds):
+    def _walk_against_unseen(self, rows, seconds, trail=(), stuck=(0, 0)):
         """The squares she stands on, and when, while her whole walk ticks:
-        attackers out of view fill her way on at x=9 and stay there."""
+        attackers out of view fill her way on at x=9 and stay there. No step
+        of hers lands in the seconds between ``stuck``."""
         client, task = self._shore_corridor()
         m = client.state.map
         graph = task.navigation.graph
@@ -14667,7 +14677,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state.stats.update(hp=500, maxhp=500, sp=100, maxsp=100)
         m.world_x, m.world_y = 10, 13
         client.state.messages = []
-        task._trail = []
+        task._trail = [("/test", x, 13) for x in trail]
         goal, steps = [None], []
 
         async def click(x, y):
@@ -14698,7 +14708,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             elif goal[0]:
                 dx, dy = ((g > h) - (g < h) for g, h in zip(goal[0], here))
             there = here[0] + dx, here[1] + dy
-            if there != here and there[0] > 9 and node.walkable(*there):
+            if (there != here and there[0] > 9 and node.walkable(*there) and
+                    not stuck[0] <= at < stuck[1]):
                 m.world_x, m.world_y = there
                 stood.append((at, *there))
         return stood, client

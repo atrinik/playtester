@@ -7684,6 +7684,9 @@ class NavigateThenTask(BotTask):
             self._retreat_blocked.add((path, x, y))
             self._retreat_blocked_at[(path, x, y)] = now
             self._retreat_attempt = None
+            # She never left: no try of UNSEEN_BACKS is spent.
+            if self._unseen_backs.get(position):
+                self._unseen_backs[position] -= 1
             return False
         return True
 
