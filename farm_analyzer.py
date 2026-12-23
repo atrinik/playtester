@@ -188,7 +188,7 @@ SINGLE_TARGET_MAX_AGGRO_PACK = 2
 # magic bullet flies until something blocks its line of sight.
 SEAM_REACH_TILES = 10
 # A spawn near a pull joins the seam pack only when it can walk to it in
-# this many steps, doors open, or has a clear line to it
+# this many steps, doors and gates open, or has a clear line to it
 # (navigation.PullReach): twice the reach, so the way round a wall counts
 # and a monster in the room behind it does not.
 SEAM_WALK_STEPS = 20
