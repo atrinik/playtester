@@ -892,6 +892,33 @@ def start_leads(client: Any, args: argparse.Namespace) -> None:
     logging.getLogger(__name__).info("leads on: %r", client.leads)
 
 
+def start_journals(client: Any, args: argparse.Namespace, graph: Any) -> None:
+    """Start the journal writer (journals.py) with the interpreter's
+    endpoint, model and key, and the chat's for places and all above; off
+    without the interpreter. A bad key file leaves it off with an error."""
+    from . import interpreter, journals, local_model, sera_chat
+
+    url = str(getattr(args, "interpreter_url", "") or "")
+    if not url.strip() or not getattr(getattr(client, "interpreter", None), "active", False):
+        return
+    try:
+        client.journals = journals.build(
+            url, model=str(getattr(args, "interpreter_model", "") or interpreter.DEFAULT_MODEL),
+            key_file=getattr(args, "interpreter_key_file", None), graph=graph,
+            store=client._memory_store,
+            character=lambda: getattr(client, "_memory_character", "") or "",
+            content=lambda: getattr(client, "authored_content", None),
+            level=lambda: int(client.state.stats.get("level", 0) or 0),
+            big_url=str(getattr(args, "chat_url", "") or ""),
+            big_model=str(getattr(args, "chat_model", "") or sera_chat.DEFAULT_MODEL),
+            big_key_file=getattr(args, "chat_key_file", None))
+    except (local_model.ConfigError, ValueError) as error:
+        logging.getLogger(__name__).error("journals off: %s", error)
+        return
+    client.journals.start()
+    logging.getLogger(__name__).info("journals on: %r", client.journals)
+
+
 def start_lessons(client: Any, args: argparse.Namespace) -> None:
     """Start her lessons between fights (danger.LessonReader) with the
     interpreter's endpoint, model and key; off without the interpreter. A
@@ -1171,6 +1198,7 @@ async def main_async(args: argparse.Namespace) -> None:
                     "operator assist unavailable: %s", error)
         start_interpreter(client, args)
         start_leads(client, args)
+        start_journals(client, args, graph)
         start_lessons(client, args)
         start_choices(client, args, engine)
         start_embeddings(client, args, asyncio.get_running_loop())
@@ -1236,6 +1264,8 @@ async def main_async(args: argparse.Namespace) -> None:
             client.interpreter.stop()
         if hasattr(getattr(client, "leads", None), "stop"):
             client.leads.stop()
+        if hasattr(getattr(client, "journals", None), "stop"):
+            client.journals.stop()
         if hasattr(getattr(client, "combat_lessons", None), "stop"):
             client.combat_lessons.stop()
         if hasattr(getattr(client, "choices", None), "stop"):

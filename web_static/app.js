@@ -1739,13 +1739,14 @@ function renderMindCombat() {
 
 // ----- Model calls -----
 function renderMindModels() {
-  const k = mind.knowledge || {}, i = slow.interpreter, c = slow.choices, lead = k.lead_reader, lessons = ((slow.internals || {}).combat || {}).lessons, chat = mind.sera && mind.sera.status, emb = slow.embeddings;
+  const k = mind.knowledge || {}, i = slow.interpreter, c = slow.choices, lead = k.lead_reader, lessons = ((slow.internals || {}).combat || {}).lessons, pages = (mind.journals || {}).writer, chat = mind.sera && mind.sera.status, emb = slow.embeddings;
   // [who, what it does, its counters]: sent, answered, no answer, errors.
   const users = [
     ["Interpreter", "reads books and signs for facts", i && { active: i.active, model: i.model, sent: i.sent, answered: i.answered, none: i.no_answer, errors: i.errors, errorAt: i.last_error_at, last: i.last_error, extra: i.rejected ? `${i.rejected} turned down` : "" }],
     ["Choices", "picks within her safe bounds", c && { active: c.active, model: c.model, sent: c.sent, answered: c.answered, none: c.dropped, errors: c.errors, errorAt: c.last_error_at, last: c.last_error }],
     ["Leads", "reads NPC talk and lore for leads", lead && { active: lead.active, model: lead.model, sent: lead.sent, answered: lead.read, none: lead.no_answer, errors: lead.errors, errorAt: lead.last_error_at, last: lead.last_error, extra: `${lead.leads || 0} leads · ${lead.digests || 0} journal entries` }],
     ["Lessons", "learns from her fights", lessons && { active: lessons.active, model: lessons.model, sent: lessons.sent, answered: Math.max(0, (lessons.sent || 0) - (lessons.no_answer || 0) - (lessons.errors || 0)), none: lessons.no_answer, errors: lessons.errors, errorAt: lessons.last_error_at, last: lessons.last_error, extra: `${lessons.applied || 0} applied` }],
+    ["Journal", "writes her own pages", pages && { active: pages.active, model: pages.big_model, sent: pages.sent, answered: pages.written + pages.rejected, none: pages.no_answer, errors: pages.errors, errorAt: pages.last_error_at, last: pages.last_error, extra: `${pages.written || 0} pages written` }],
     ["Chat", "answers you in the Sera tab", chat && { active: chat.active, model: chat.model, sent: chat.sent, answered: chat.answered, none: 0, errors: chat.errors, last: chat.last_error }],
     ["Embeddings", "files texts by meaning", emb && { active: emb.active, model: emb.model, sent: emb.sent, answered: emb.embedded, none: emb.dropped, errors: emb.errors, errorAt: emb.last_error_at, last: emb.last_error }],
   ];
@@ -2633,6 +2634,13 @@ function renderGraphDetail() {
   }
   const up = tree.above(v.id).map(id => tree.nodes.get(id).label).reverse();
   if (up.length) parts.push(node("small", "muted", up.join(" · ")));
+  const page = journalFor(v);
+  if (page) {
+    const open = node("button", "secondary small", "Open in her journal");
+    open.type = "button"; open.onclick = () => openJournal(page.key);
+    parts.push(node("p", "", page.summary), open);
+    sig.push(page.key, page.updated_at);
+  }
   for (const m of v.meta.slice(0, 6)) parts.push(node("small", "", m));
   for (const t of v.texts.slice(0, 6)) if (t.text) parts.push(node("p", "", wholeText(t)));
   const more = Math.max(0, v.texts.length - 6) + (v.more || 0);
@@ -2704,6 +2712,67 @@ function renderLore() {
 mind.graphable = v => !!mind.cy && !!mind.model && mind.model.nodes.has(v.id);
 $("#m-lore-search").oninput = renderLore;
 
+// ----- Her journal: her own pages (journals.py), one open at a time -----
+const JOURNAL_KINDS = { island: "Islands and lands", region: "Regions", place: "Places", person: "People", creature: "Creatures" };
+const JOURNAL_VIEWS = { deadly: "bad", evil: "bad", shady: "warn", risky: "warn", tough: "warn", safe: "good", kind: "good", helpful: "good", easy: "good" };
+function journalPages() { return ((mind.journals || {}).pages) || []; }
+// The page on a node of the graph: places and regions share its ids, a
+// person goes by name.
+function journalFor(v) {
+  return journalPages().find(p => p.key === v.id || (v.kind === "npc" && p.kind === "person" && p.name.toLowerCase() === v.label.toLowerCase()));
+}
+function journalHead(p) {
+  const head = node("div", "reading-head");
+  head.append(node("b", "", p.kind === "world" ? "The world" : JOURNAL_KINDS[p.kind].replace(/^People$/, "Person").replace(/^Islands and lands$/, "Island").replace(/s$/, "")), node("strong", "", p.name));
+  if (p.view && p.view !== "unsure") head.append(node("span", `flag ${JOURNAL_VIEWS[p.view] || ""}`.trim(), p.view));
+  head.append(node("time", "", `${p.revision > 1 ? "rewritten" : "written"} ${when(p.updated_at)}`));
+  return head;
+}
+function openJournal(key, focus = true) {
+  mind.journalKey = key;
+  renderJournal();
+  if (focus) $("#m-journal").focus({ preventScroll: true });
+}
+function renderJournal() {
+  if (!mind.journals) return;
+  const pages = journalPages(), by = new Map(pages.map(p => [p.key, p])), w = mind.journals.writer || {}, box = $("#m-journal");
+  $("#m-journal-summary").textContent = `${pages.length} page${pages.length === 1 ? "" : "s"}${w.active ? w.waiting ? ` · ${w.waiting} still to write or rewrite` : "" : " · the writer is off"}`;
+  const names = JSON.stringify(pages.map(p => p.name));
+  if (mind.journalNames !== names) {
+    mind.journalNames = names;
+    $("#m-journal-names").replaceChildren(...[...new Set(pages.map(p => p.name))].sort().map(n => { const o = document.createElement("option"); o.value = n; return o; }));
+  }
+  // The world, until it is written: what no written page holds.
+  const page = by.get(mind.journalKey) || by.get("world:");
+  const below = pages.filter(p => p !== page && (page ? p.parent === page.key || (page.kind === "world" && !by.has(p.parent)) : !by.has(p.parent)));
+  const sig = JSON.stringify([page && [page.key, page.updated_at], below.map(p => [p.key, p.view])]);
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  const parts = [], chip = p => {
+    const b = node("button", `chip${JOURNAL_VIEWS[p.view] ? ` ${JOURNAL_VIEWS[p.view]}` : ""}`, p.name);
+    b.type = "button"; b.title = p.summary; b.onclick = () => openJournal(p.key);
+    return b;
+  };
+  const row = (label, list) => { const r = node("div", "chips"); r.append(node("small", "muted", label), ...list.map(chip)); return r; };
+  if (page) {
+    const up = [], seen = new Set([page.key]);
+    for (let p = by.get(page.parent) || (page.kind !== "world" && by.get("world:")); p && !seen.has(p.key); p = by.get(p.parent) || (p.kind !== "world" && by.get("world:"))) { seen.add(p.key); up.unshift(p); }
+    if (up.length) parts.push(row("Part of", up));
+    parts.push(journalHead(page), node("p", "m-journal-text", page.text));
+  } else parts.push(node("span", "muted", pages.length ? "Her page on the whole world comes last, once the others are written." : "She has not written anything yet."));
+  for (const [kind, label] of Object.entries(JOURNAL_KINDS)) {
+    const list = below.filter(p => p.kind === kind).sort((a, b) => a.name.localeCompare(b.name));
+    if (list.length) parts.push(row(label, list));
+  }
+  box.replaceChildren(...parts);
+}
+$("#m-journal-find").onchange = () => {
+  const q = $("#m-journal-find").value.trim().toLowerCase();
+  if (!q) return;
+  const hits = journalPages().filter(p => p.name.toLowerCase().includes(q)).sort((a, b) => a.name.length - b.name.length);
+  if (hits.length) { openJournal(hits[0].key, false); $("#m-journal-find").value = ""; }
+};
+
 // ----- polling and redraws -----
 async function pollMind(now = false) {
   if (!mindShown() || mind.busy) return;
@@ -2712,15 +2781,20 @@ async function pollMind(now = false) {
   mind.at = Date.now();
   mind.since = mind.since || mind.at;
   try {
-    const [k, f] = await Promise.all([
+    const [k, f, j] = await Promise.all([
       fetch("/api/knowledge?per_source=3&fact_limit=10000&world_limit=10000&lead_limit=10000&links=1", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
       fetch("/api/feedback?limit=30", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
+      fetch("/api/journals", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
     ]);
+    // A busy memory sends no pages: the last ones stay.
+    if (j && !(j.busy && mind.journals)) mind.journals = j;
     if (k) mind.knowledge = keepAnswer(mind.knowledge, k, Date.now());
     if (f) mind.feedback = f;
     // Never answered yet: say so rather than leave "Loading…".
     if (!mind.knowledge) fill($("#m-lore"), [], "Her knowledge is unavailable; trying again shortly.");
     if (!mind.feedback) fill($("#m-feedback"), [], "Her feedback is unavailable; trying again shortly.");
+    if (!mind.journals) fill($("#m-journal"), [], "Her journal is unavailable; trying again shortly.");
+    renderJournal();
     renderMindKnowledge();
     renderMindFeedback();
     renderMindModels();

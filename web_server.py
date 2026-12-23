@@ -47,7 +47,7 @@ from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_far
                          ShopUpgradeSweepTask, WorldGraph, key_hunt_retry_at)
 from . import route_blocks
 from . import terrain
-from . import embeddings, internals, knowledge, knowledge_links, route_events, route_shadow, sera_chat, storage
+from . import embeddings, internals, journals, knowledge, knowledge_links, route_events, route_shadow, sera_chat, storage
 from .choices import ChoiceBroker
 from .interpreter import NullInterpreter
 from .memory import KNOWLEDGE_READ_LIMIT, BotMemory
@@ -209,6 +209,15 @@ def _lead_status(client: Any) -> dict[str, Any]:
     reader = getattr(client, "leads", None)
     try:
         return reader.status() if reader is not None else {"active": False}
+    except Exception:
+        return {"active": False}
+
+
+def _journal_status(client: Any) -> dict[str, Any]:
+    """The journal writer's counters (journals.py), or off."""
+    writer = getattr(client, "journals", None)
+    try:
+        return writer.status() if writer is not None else {"active": False}
     except Exception:
         return {"active": False}
 
@@ -2017,6 +2026,27 @@ class WebControlServer:
                 "authored_index": getattr(self.client, "authored_content", None) is not None}
             await self._reply(writer, 200, await asyncio.to_thread(
                 lambda: _json_bytes({**answer, "world": [_excerpt(row) for row in world]})))
+            return
+        if method == "GET" and path == "/api/journals":
+            # Her journal (journals.py), read-only: every page, or, with
+            # ?name=TEXT (which may be empty)&limit=N, the few pages about
+            # it and the names of the others (Sera's chat tool).
+            params = parse_qs(query, keep_blank_values=True)
+            character = getattr(self.client, "_memory_character", "")
+            pages, busy = [], False
+            if character:
+                try:
+                    pages = await asyncio.to_thread(
+                        lambda: self.client._memory_store().journals(
+                            character, timeout=KNOWLEDGE_READ_TIMEOUT))
+                except sqlite3.OperationalError:
+                    busy = True
+            answer = (journals.select(pages, params["name"][0], _limit(params, "limit", 5))
+                      if "name" in params else
+                      {"pages": [{k: v for k, v in page.items() if k != "notes_hash"}
+                                 for page in pages]})
+            await self._reply(writer, 200, _json_bytes({
+                **answer, "busy": busy, "writer": _journal_status(self.client)}))
             return
         if method == "GET" and path == "/api/search":
             # Her embedding index (embeddings.py), read-only:

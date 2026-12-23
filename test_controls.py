@@ -156,7 +156,7 @@ class ControlsRegistryTests(unittest.TestCase):
             "set_farm_objective", "set_build_choice", "retry_learn"})
         self.assertEqual(by_risk[controls.READ], {
             "get_state", "get_view", "get_inventory", "get_equipment", "get_quests",
-            "get_knowledge", "get_metrics", "get_recent_activity", "get_farming",
+            "get_knowledge", "get_journal", "get_metrics", "get_recent_activity", "get_farming",
             "get_routes", "search_knowledge", "find_similar_situations"})
         self.assertTrue(all(name.startswith("act_") for name in by_risk[controls.RAW]))
         # The chat agent's filter (PR C): reads alone, or the proposals.
@@ -255,7 +255,8 @@ class ControlsRegistryTests(unittest.TestCase):
         # Only the dashboard's reads and its two control routes; every other
         # route is refused before a connection is made.
         self.assertEqual(controls.LoopbackDashboard.ROUTES, {
-            ("GET", "/api/state"), ("GET", "/api/knowledge"), ("GET", "/metrics"),
+            ("GET", "/api/state"), ("GET", "/api/knowledge"), ("GET", "/api/journals"),
+            ("GET", "/metrics"),
             ("GET", "/api/private-terms"), ("GET", "/api/search"), ("POST", "/api/task"),
             ("POST", "/api/action")})
         dashboard = controls.LoopbackDashboard(socket_path="/nonexistent/controls.sock")
@@ -364,6 +365,10 @@ class FakeDashboard:
             payload = state_payload()
         elif path == "/api/private-terms":
             status, payload = self.terms_status, {"terms": TERMS, "map_paths": ["/m"]}
+        elif path == "/api/journals":
+            payload = {"pages": [{"kind": "person", "name": "Mallory", "view": "shady",
+                                  "summary": "Mallory keeps the brass key.", "text": "",
+                                  "updated_at": 1.0}], "other_pages": {}}
         elif path == "/api/knowledge":
             payload = {"observations": [], "facts": [
                 {"kind": "key-name", "subject": "door:/m:2,2", "value": "brass key",

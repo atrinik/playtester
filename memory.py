@@ -755,6 +755,27 @@ class BotMemory:
                        note TEXT NOT NULL DEFAULT '',
                        UNIQUE (server, account, character, kind, subject)
                    )""")
+            # Her journal (journals.py): one page a subject, rewritten in
+            # place. Private, like the knowledge it is written from.
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS journals (
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       key TEXT NOT NULL,
+                       kind TEXT NOT NULL,
+                       name TEXT NOT NULL,
+                       parent TEXT NOT NULL DEFAULT '',
+                       view TEXT NOT NULL DEFAULT '',
+                       summary TEXT NOT NULL,
+                       text TEXT NOT NULL,
+                       model TEXT NOT NULL,
+                       notes_hash TEXT NOT NULL,
+                       created_at REAL NOT NULL,
+                       updated_at REAL NOT NULL,
+                       revision INTEGER NOT NULL DEFAULT 1,
+                       PRIMARY KEY (server, account, character, key)
+                   )""")
         self._chat_appends = 0
         self._observation_inserts = 0
         self._knowledge_inserts = 0
@@ -1159,6 +1180,41 @@ class BotMemory:
                     """UPDATE knowledge SET read_by = ?, summary = ?
                        WHERE server = ? AND account = ? AND character = ? AND id = ?""",
                     [(reader, str(summary)[:600], *scope, i) for i in marked])
+
+    JOURNAL_COLUMNS = ("key", "kind", "name", "parent", "view", "summary", "text",
+                       "model", "notes_hash", "created_at", "updated_at", "revision")
+
+    def save_journal(self, character: str, page: dict[str, Any], *,
+                     timeout: float = 10.0) -> None:
+        """Write one journal page (journals.py), or write it again: its
+        first date is kept and its revision goes up."""
+        at = float(page["at"])
+        with self._connect(timeout) as db:
+            db.execute(
+                """INSERT INTO journals
+                       (server, account, character, key, kind, name, parent, view,
+                        summary, text, model, notes_hash, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(server, account, character, key) DO UPDATE SET
+                       kind = excluded.kind, name = excluded.name,
+                       parent = excluded.parent, view = excluded.view,
+                       summary = excluded.summary, text = excluded.text,
+                       model = excluded.model, notes_hash = excluded.notes_hash,
+                       updated_at = excluded.updated_at, revision = revision + 1""",
+                (self.server, self.account, character.casefold(),
+                 *(str(page[k]) for k in ("key", "kind", "name", "parent", "view",
+                                          "summary", "text", "model", "notes_hash")),
+                 at, at))
+
+    def journals(self, character: str, *, timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Every journal page, by kind and name."""
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                f"""SELECT {", ".join(self.JOURNAL_COLUMNS)} FROM journals
+                    WHERE server = ? AND account = ? AND character = ?
+                    ORDER BY kind, name, key""",
+                (self.server, self.account, character.casefold())).fetchall()
+        return [dict(zip(self.JOURNAL_COLUMNS, row)) for row in rows]
 
     LEAD_COLUMNS = ("id", "kind", "subject", "detail", "map", "knowledge_id", "model",
                     "created_at", "updated_at", "status", "note")
@@ -1695,6 +1751,22 @@ class BotMemory:
                  "seconds": float(seconds or 0.0), "damage": float(damage or 0.0),
                  "deaths": int(deaths or 0)}
                 for feature, attackers, ranged, age, count, seconds, damage, deaths in rows]
+
+    def fights_by_map(self, character: str, *,
+                      timeout: float = 10.0) -> dict[str, dict[str, int]]:
+        """Her kept fights on each map: "fights", and one count an outcome."""
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                """SELECT map, outcome, count(*) FROM fight_positions
+                   WHERE server = ? AND account = ? AND character = ?
+                   GROUP BY 1, 2""",
+                (self.server, self.account, character.casefold())).fetchall()
+        found: dict[str, dict[str, int]] = {}
+        for path, outcome, count in rows:
+            one = found.setdefault(path, {"fights": 0})
+            one["fights"] += int(count)
+            one[outcome] = one.get(outcome, 0) + int(count)
+        return found
 
     def fight_count(self, character: str, *, timeout: float = 10.0) -> int:
         """Stored fights."""

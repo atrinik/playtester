@@ -2182,6 +2182,49 @@ she looted none (her lore reading counts grew by 8 in two days), talked
 to no NPC and read one sign: the farm-only curiosity checks found only a
 painting, hence the outing after town trips.
 
+### 4.18 Her journal
+
+Owner request, 2026-12-23: summaries of all she knows, "a journal of a
+specific city/dungeon", "a big picture of each whole island and how she sees
+it, how she sees NPCs (good or bad or evil etc) and monsters", and one of the
+whole world, kept up to date by the local models.
+
+**The pages (`journals.py`, memory table `journals`).** One for each person
+whose words fill a page, each creature on maps she fought on, each place with
+enough texts or fights, each region, each island and the world. A town whose
+region has its name is one page. Each belongs to the one around it, and a
+page is written from her own notes on it plus the summaries of the pages
+under it: the pages grow from the bottom up and each request stays small.
+
+| Page | Written from | Written by | At most every | How she sees it |
+| --- | --- | --- | --- | --- |
+| Person | what they said to her | the interpreter's model | 3 h | kind, helpful, neutral, shady, evil, unsure |
+| Creature | her fights where it lives, her deaths and lessons | a rule, no model | 3 h | easy, tough, deadly |
+| Place or region she only fought in | her fights there | a rule, no model | 3 h | safe, mixed, risky |
+| Other place, region | texts, leads, fights, deaths, the pages under it | the chat's large model | 3 h | safe, mixed, risky, deadly, unsure |
+| Island, world | the same | the chat's large model | 8 h | the same |
+
+A page is written again only when its notes changed (a hash of them is kept;
+fight counts are rounded, so one more fight changes nothing). The
+`sera-journals` thread sends one request at a time, 60 s apart; the small
+model's go through the background readers' gate. It needs no flag, endpoint
+or key of its own and is off without the interpreter. Without a chat model
+the interpreter's writes every page.
+
+**What keeps them true.** The prompt allows only the notes. A sentence that
+names something the notes do not (a capitalised word) is dropped, and an
+answer with too little left is no page. Where all she has is numbers (a
+creature, a place she only fought in) no model writes: in trials on her real
+memory both gave them moods, sounds and fights no note held. For the same
+reason no page may have more words than its notes. The small one also drew wrong sums from many notes ("no victory is possible" of a forest
+where she wins most fights), so the large model writes places and all above,
+and the notes say in words how her fights went. A wrong claim made of known
+names can still pass: the pages are her opinion, shown as such.
+
+**Who reads them.** The dashboard's Mind page ("Her journal",
+docs/DASHBOARD.md), `/api/journals`, and Sera's chat and MCP `get_journal`.
+Nothing that decides what she does, and nothing on the feedback path.
+
 ## 5. Concrete examples from the content
 
 All from the content maps (see "How the evidence was gathered").
