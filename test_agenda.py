@@ -486,6 +486,36 @@ class TriesTests(AgendaFixture):
         self.agenda.finish(again, choice, agenda.DONE)
         self.assertNotIn(choice.key, again.state.outing_tries)
 
+    def test_a_finished_part_ends_the_wait_of_the_one_before(self):
+        """Live, on 2026-12-23, she handed in the letter on a trip that ran
+        out of time, and the talk that came next waited 16 hours."""
+        key = f"quest:{MUSHROOM}"
+        choice = agenda.Choice(agenda.QUEST, key, "", "", quest=MUSHROOM, part="The Search")
+        self.begin(MUSHROOM, "The Search")
+        for _ in range(3):
+            self.agenda.finish(self.client, choice, agenda.FAILED, "it took over 90 minutes")
+        self.assertTrue(self.agenda.waits(self.client, key, time.time()))
+        self.begin(MUSHROOM, "The Demon")
+        self.assertIn("at once", self.agenda.finish(
+            self.client, choice, agenda.FAILED, "it took over 90 minutes"))
+        self.assertEqual(self.agenda.waits(self.client, key, time.time()), "")
+        # The new part counts its own failures.
+        choice = agenda.Choice(agenda.QUEST, key, "", "", quest=MUSHROOM, part="The Demon")
+        self.agenda.finish(self.client, choice, agenda.FAILED, "no way")
+        self.assertEqual(self.client.state.outing_tries[key]["fails"], 1)
+        self.assertTrue(self.agenda.waits(self.client, key, time.time()))
+        # It is kept across a restart.
+        self.assertEqual(self.new_client().state.outing_tries[key]["part"], "The Demon")
+        # A death counts for the part she had come to, not the one she set out for.
+        self.agenda.finish(self.client, agenda.Choice(
+            agenda.QUEST, key, "", "", quest=MUSHROOM, part="The Search"),
+            agenda.DANGER, "death")
+        self.assertTrue(self.agenda.waits(self.client, key, time.time()))
+        # And she still rests first.
+        self.begin(MUSHROOM, "The Search")
+        self.client.state.stats["hp"] = 60
+        self.assertIn("rests", self.agenda.waits(self.client, key, time.time()))
+
     def test_growing_stronger_ends_a_wait_early(self):
         choice = self.choice()
         self.agenda.finish(self.client, choice, agenda.FAILED, "too strong")

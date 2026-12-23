@@ -58942,6 +58942,19 @@ class SafeRetreatTests(unittest.TestCase):
             self.assertAlmostEqual(held("/paused"), hour, delta=10)
             self.assertNotIn("repeated failures|/paused",
                              client.state.farm_quarantine_history)
+            self.assertIn("held|/paused", client.state.farm_quarantine_history)
+            # A whole area is on record too, saved once.
+            with (patch("atrinik_bot.navigation.map_areas", return_value={"a"}),
+                  patch("atrinik_bot.navigation.area_maps",
+                        return_value={"a": {"/a1", "/a2", "/a3"}}),
+                  patch.object(client, "_persist_character_memory",
+                               wraps=client._persist_character_memory) as saved):
+                circuit._quarantine_farm_area(client, "/a1", "repeated failures",
+                                              seconds=hour)
+            self.assertEqual(saved.call_count, 2)
+            for each in ("/a1", "/a2", "/a3"):
+                self.assertAlmostEqual(held(each), hour, delta=10)
+                self.assertIn(f"held|{each}", client.state.farm_quarantine_history)
             # Her memory keeps the history across restarts.
             restored = AtrinikClient(ClientConfig(
                 character="Sera", runtime_state_path=path))
@@ -65660,6 +65673,7 @@ from .test_crossings import CrossingGraphTests, CrossingLoopTests  # noqa: E402,
 # A farm row pulled in turn, visits next door while a farm map respawns, and
 # the waiting state (test_farm_visits.py).
 from .test_farm_visits import (FarmedSpotTests, FarmVisitTests,  # noqa: E402,F401
+                               KeyedFarmTests,
                                RespawnMathTests, RowInTurnTests,
                                WaitingStateTests)
 

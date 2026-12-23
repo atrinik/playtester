@@ -1966,7 +1966,8 @@ class FarmAnalyzer:
             return {}
         return {key: {**fields, "analyzer_schema_version": version}
                 for key, fields in FarmAnalyzer._found(
-                    styled, (*ENCOUNTER_FIELDS, "name", "xp_hour", "avg_kill_seconds",
+                    styled, (*ENCOUNTER_FIELDS, "name", "xp_hour", "kills_hour",
+                             "avg_kill_seconds",
                              "avg_player_attacks_second",
                              # What a visit to a map no view ranks reads
                              # (navigation.FarmCircuitTask._visit_rating).

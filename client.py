@@ -6,6 +6,7 @@ import asyncio
 import bisect
 import calendar
 from collections import deque
+from collections.abc import Iterable
 import contextlib
 import copy
 import json
@@ -1757,6 +1758,19 @@ class AtrinikClient:
             for name, (where, point) in self.state.apartment_returns.items()}
         self._persist_character_memory()
 
+    def lift_farm_quarantines(self, paths: Iterable[str]) -> None:
+        """End the quarantine of ``paths`` early, and keep that."""
+        gone = set(paths)
+        self.state.farm_zone_quarantine = {
+            zone: until for zone, until in self.state.farm_zone_quarantine.items()
+            if zone not in gone}
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})[
+            "farm_zone_quarantine"] = dict(self.state.farm_zone_quarantine)
+        self._persist_character_memory()
+
     def quarantine_farm_zone(self, path: str, until: float) -> None:
         """Persist a dangerous autoplay tier across reconnects/restarts."""
         if not path:
@@ -1820,17 +1834,18 @@ class AtrinikClient:
                 for key, value in self.state.farm_train_holds.items()}
         self._persist_character_memory()
 
-    def note_farm_quarantine(self, key: str, at: float) -> None:
-        """Persist that a farm map was quarantined for one reason at ``at``
-        (``key`` is "reason|map"), keeping the last
+    def note_farm_quarantine(self, keys: list[str], at: float) -> None:
+        """Persist, once, that farm maps were quarantined at ``at`` (each
+        key is "reason|map"), keeping the last
         FARM_QUARANTINE_MEMORY_SECONDS' (FarmCircuitTask._quarantine_farm_path)."""
         at = float(at)
-        if not key or not math.isfinite(at) or at > time.time() + 1.0:
+        if not keys or not math.isfinite(at) or at > time.time() + 1.0:
             # A non-finite or future time would hold the count up for ever.
             return
         history = load_quarantine_history(
             {**self.state.farm_quarantine_history,
-             key: [*self.state.farm_quarantine_history.get(key, []), at]}, at)
+             **{key: [*self.state.farm_quarantine_history.get(key, []), at]
+                for key in keys}}, at)
         self.state.farm_quarantine_history = history
         character = self.state.player_name or self.config.character
         if not character:

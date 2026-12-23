@@ -65,6 +65,8 @@ class Choice:
     label: str
     why: str
     quest: str = ""
+    # The quest's part she set out for: a wait holds for that part only.
+    part: str = ""
     maps: tuple[str, ...] = ()
     # For a key: the monster that carries it, and the lock it opens.
     carrier: Any = None
@@ -146,11 +148,22 @@ class Agenda:
         level = row.get("level")
         stronger = (level is not None and
                     quest_transit_level(client) >= int(level) + STRONGER_LEVELS)
-        if now < until and not stronger:
+        if now < until and not stronger and not self._past_part(client, key, row):
             return f"tries again after {clock_text(until)}: {why}"
         if row.get("deaths") and not rested(client):
             return f"rests to full health and mana before another try: {why}"
         return ""
+
+    @staticmethod
+    def _past_part(client: Any, key: str, row: dict[str, Any]) -> bool:
+        """Whether the quest has moved on from the part ``row`` failed at.
+        Live, on 2026-12-23, she handed in a letter on a trip that then ran
+        out of time, and the next part, a talk one map from home, waited 16
+        hours for it."""
+        kind, _, name = key.partition(":")
+        return (kind == QUEST and name in POLICIES and
+                isinstance(row.get("part"), str) and
+                row["part"] != active_part(client, POLICIES[name]))
 
     def _keep(self, client: Any, key: str, row: dict[str, Any] | None,
               now: float) -> None:
@@ -180,6 +193,13 @@ class Agenda:
                     "until": now + SEEN_SECONDS, "level": None, "why": "seen"}, now)
             return ""
         row = dict(self.tries(client).get(choice.key) or {})
+        if choice.kind == QUEST:
+            # A time-out is the trip's; a death is the part's she had come to.
+            part = (active_part(client, POLICIES[choice.quest])
+                    if ended == DANGER and choice.quest in POLICIES else choice.part)
+            if row.get("part", part) != part:
+                row = {}
+            row["part"] = part
         count = "deaths" if ended == DANGER else "fails"
         row[count] = int(row.get(count) or 0) + 1
         first, most = DANGER_WAIT_SECONDS if ended == DANGER else FAILURE_WAIT_SECONDS
@@ -188,6 +208,8 @@ class Agenda:
         self._keep(client, choice.key, row, now)
         if ended == DANGER:
             self._avoid_danger_map(client, choice, since, until)
+        if self._past_part(client, choice.key, row):
+            return "she got a step further, so it may go on at once"
         return f"tries again after {clock_text(until)}"
 
     @staticmethod
@@ -273,7 +295,7 @@ class Agenda:
         why = ("she has started it" if name in quests else
                "the next open quest within her strength")
         return Choice(QUEST, f"quest:{name}", f"Quest: {name}" + (f" ({part})" if part else ""),
-                      why, quest=name, one_way=name in stranded)
+                      why, quest=name, part=part, one_way=name in stranded)
 
     def quest_refusal(self, client: Any, name: str, reach: Iterable[str],
                       now: float) -> str:

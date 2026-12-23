@@ -4121,6 +4121,19 @@ with in-turn squares counts as swept once she has stood on every patrol
 square since she last saw something to fight, or gone round them all twice:
 a square she cannot get to holds up no sweep (`FarmTask.patrol_swept`).
 
+## Farms behind a door she has the key to
+
+The analyzer follows exits and seams only and knows no keys, so it calls
+every farm behind a locked door "unreachable", and the spot choice took such
+a one only with nothing else left. For a spot that passes the encounter
+verdict, her own route search now decides (`with_own_approach`): its approach
+is safe when she can get to all of its maps from her savebed with what she
+carries, through no other map with a resident at or above the level she fights
+at or with a recent route death. Pack sizes do not count, and neither does a
+door inside a map. When she comes to open a new lock, a farm map it leads to
+that is quarantined as unreachable, and for nothing else on record, is let go
+at once (`farm-quarantine-lifted`).
+
 ## Visits while a farm map respawns (owner decision, 2026-12-22)
 
 With every resident down, a small map gives her nothing for minutes: a spawn
@@ -4143,7 +4156,9 @@ per change.
 
 **When.** The first pull square is at most 60 s away over the two maps, at
 least half a creature is expected up there, and at least as many as her own
-map will bring back in the meantime. A map she has just cleared is expected
+map will bring back in the meantime. While she farms for XP, a creature there
+counts for the share its kill pays of one on her farm (`kill_pay`), and under
+half (`MIN_KILL_SHARE`) the map is refused (`pays-little`). A map she has just cleared is expected
 empty, so she does not pace between two empty maps.
 
 **How.** The visit is an ordinary farm trip with her farm's lessons and
@@ -4151,7 +4166,9 @@ margins (`farm-visit-start`). Her own farm child is set aside and resumed as
 it was, and the neighbour's is kept for the next visit, so both remember
 corpses and blocked tiles. The leg, the spot and its measured yield do not
 change, and time next door does not count for them. She goes back once the
-neighbour is swept, quiet for 45 s, after 240 s there or 600 s in all, or
+neighbour is swept, quiet for 45 s, after 240 s there or 600 s in all, once
+three kills there paid under a quarter of three on her farm (`pays-little`,
+then left alone for 30 minutes), or
 when anything takes her off the two maps (`farm-visit-end reason=...`),
 never mid-fight, mid-loot or mid-rest: a fight she takes over the
 neighbour's other seam, or hits she takes further off, are finished first. A neighbour she cannot reach or
