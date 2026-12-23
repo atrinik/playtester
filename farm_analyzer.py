@@ -107,7 +107,8 @@ CADENCE_SAMPLES = 60
 CADENCE_MIN_SECONDS = 0.5
 CADENCE_MAX_SECONDS = 2 * CAST_DELAY_FALLBACK
 CADENCE_TOLERANCE = 0.15
-# The locked analyzer's server spell model (atrinik/tools, after v3.11.0):
+# The analyzer's server spell model (atrinik/tools, after v3.11.0; the locked
+# v4.3.0 has it):
 # a cast's hits by ring (--spell, --damage-per-hit), the mana kept for heals
 # (--mana-reserve), health regeneration (--health-regen) and her heal spell
 # (--heal-amount, --heal-cost, --heal-delay). Older analyzers reject these

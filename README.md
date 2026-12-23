@@ -86,7 +86,7 @@ from already downloaded files without network access:
 atrinik-playtester dependencies \
   --source-archive /media/atrinik-content-1.14.0.tar.gz \
   --runtime-archive /media/atrinik-content-1.14.0-classic-runtime.tar.gz \
-  --analyzer-archive /media/atrinik-tools-farming-analyzer-3.11.0.tar.gz \
+  --analyzer-archive /media/atrinik-tools-farming-analyzer-4.3.0.tar.gz \
   --server-archive /media/atrinik-classic-server-5.99.0.tar.gz \
   --offline
 ```
@@ -1312,6 +1312,8 @@ COMBAT.md, "The encounter verdict"). Otherwise a fielded build's own
 profile is used only for its encounter runs ("Combat builds per spot").
 
 Since analyzer v3.11.0 the bot also runs the analyzer's encounter model.
+Since v4.3.0 it charges casters and archers their real spell and arrow damage
+(https://github.com/atrinik/tools/pull/49) instead of a flat 20 or 12 health.
 It warned only (owner decision, 2026-11-25; COMBAT.md, "Encounter
 warnings"); since the owner decision of 2026-12-05 its verdict also gates
 the spot choice (below). The ranking run above passes no
@@ -1350,15 +1352,15 @@ between them; 1.125 s, the server's action timer, until one is measured), her wh
 reserve, her mana crystal's capacity once examined (she banks it full
 before every pull; only its charge while she has no food to bank it with),
 her `regen_sp` and `regen_hp`, Meditation, and her
-heal spell. The analyzer after v3.11.0 counts the hits a cast lands from
+heal spell. The analyzer counts the hits a cast lands from
 the spell's server data (a Firestorm cone hits three times at one or two
 tiles), so the bot passes the spell (`--spell`, `--damage-per-hit`),
 `--mana-reserve`, `--health-regen` with her between-pull rest line
 (`--rest-health`, `FarmTask.PULL_REST_HEALTH`) and the heal flags only when
 the locked analyzer's parser takes them (logged once at start and shown on the
 Farming tab; a spell the analyzer refuses is dropped and the run retried with
-its mean hit); the locked v3.11.0 gets the mean hit as
-`--damage-per-attack`, the bar beyond the reserve as `--max-mana` and the
+its mean hit). The locked v4.3.0 takes them; an analyzer up to v3.11.0 gets
+the mean hit as `--damage-per-attack`, the bar beyond the reserve as `--max-mana` and the
 crystal as `--mana-crystal`. The Farming tab's profile shows these numbers,
 and the crystal's current charge.
 

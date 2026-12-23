@@ -179,9 +179,9 @@ nearly unchanged. Live, Wizardry XP did not move for hours.
   the spell's mana cost; `regen_sp` (the client shows it per second); her
   max mana and the three-heal reserve; her mana crystal's capacity;
   `regen_hp`; her heal spell; and `--meditation` when she has that skill.
-  An analyzer with the server spell model (after v3.11.0) gets the spell
-  itself and counts the hits a cast lands by ring; the locked v3.11.0 gets
-  the mean hit per cast and the bar beyond the reserve (README, "Farming
+  An analyzer with the server spell model (after v3.11.0; the
+  locked v4.3.0 has it) gets the spell itself and counts the hits a cast
+  lands by ring; an older one gets the mean hit per cast and the bar beyond the reserve (README, "Farming
   analyzer"). Magic bullet deals weapon magic, which the locked
   analyzer cannot model, so it is passed as magic: understated only against
   the few monsters that resist magic. No monster archetype resists weapon
@@ -3079,7 +3079,7 @@ On 2026-11-25 she died four times in the Burnt Forest (level 37, 333
 health, a slash weapon, minor healing). Every Burnt Forest spot rated
 safety 1.0 and direct pack 1: authored spawns there stand more than three
 tiles apart, while packs of three to eight formed from wanderers, engaged
-radii, chases and her own retreats. The locked analyzer is now
+radii, chases and her own retreats. The analyzer locked then was
 atrinik/tools v3.11.0 (https://github.com/atrinik/tools/pull/35), whose
 encounter model rates a map by the packs a pull really brings, for a
 combat style, against her health and healing.
@@ -3405,6 +3405,15 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
   circuits 0.045 in a replay. Ranked for that build, the spots it handles
   (monster level 11 to 25: Slime Tunnels, the Strakewood and Eld Woods
   islands) rate 0.84 to 1.
+
+Since analyzer v4.3.0 (https://github.com/atrinik/tools/pull/49) the verdict
+sees casters and archers. v3.11.0 charged them a flat 20 or 12 health a pull,
+while one icestorm of an Underground City II sorcerer hits for about 100. On
+2026-12-23 it rated `underground_city_4_2_-1` 0.96 and
+`underground_city_3_4_-1` 0.95, and she recalled out of every fight there
+within minutes; with her kit of that day v4.3.0 rates them 0.62 and 0.72, so
+they no longer pass, while the Burnt Forest spots she farms (0.86 to 1.00)
+still do. The limits are unchanged.
 
 Accepted limits: the thresholds are the warning's, calibrated on one
 character and one zone. Until the first encounter run since she started

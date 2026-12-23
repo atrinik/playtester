@@ -25852,7 +25852,7 @@ class FarmAnalyzerTests(unittest.TestCase):
                                     analyzer_has_spell_model)
 
         analyzer = self.analyzer()
-        # The locked v3.11.0 parser has none of the flags.
+        # A v3.11.0 parser has none of the flags.
         self.assertFalse(analyzer.spell_model)
         cli = analyzer.analyzer_root / "farming_analyzer" / "cli.py"
         cli.write_text("\n".join(f'parser.add_argument("{flag}")'
@@ -57574,7 +57574,7 @@ class BuildPerSpotTests(unittest.TestCase):
         ranking = aoe.arguments(spell_model=True)
         self.assertIn("--heal-amount", ranking)
         self.assertNotIn("--combat-style", ranking)
-        # The locked v3.11.0 analyzer: the mean hit per cast, the bar beyond
+        # An analyzer without the spell model (v3.11.0): the mean hit per cast, the bar beyond
         # the reserve, the crystal and the healing estimate.
         legacy = aoe.arguments(styled=True)
         for flag, expected in (("--damage-per-attack", "12.5"), ("--attack-delay", "1.38"),

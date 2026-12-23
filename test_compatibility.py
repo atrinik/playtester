@@ -127,7 +127,7 @@ class CompatibilityTests(unittest.TestCase):
                 },
                 "farming_analyzer": {
                     "repository": "atrinik/tools",
-                    "release": "v3.11.0",
+                    "release": "v4.3.0",
                     "revision": "d" * 40,
                     "license": "MIT",
                     "disposition": "external",
@@ -204,9 +204,9 @@ class CompatibilityTests(unittest.TestCase):
                          "d6567006ce0f815c6b1816fe19b5f3cc1739db755a6e77b899513359ad418368")
         analyzer = lock["inputs"]["farming_analyzer"]
         self.assertEqual((analyzer["repository"], analyzer["release"], analyzer["revision"]),
-                         ("atrinik/tools", "v3.11.0", "594c7591646ab4177824637fbe0c3219ed11c750"))
+                         ("atrinik/tools", "v4.3.0", "e7c035cf3418be35498a4e347b64f6d99485e172"))
         self.assertEqual(analyzer["sha256"],
-                         "650ad63727aee97cd3b4376e624241211f292c631f10591762ea6d25138e1afd")
+                         "794c19fba6660cb3823390f0757155a2fcaea1c6cb2d6ab4e8d5330c003397fc")
         server = lock["inputs"]["classic_server"]
         self.assertEqual((server["repository"], server["release"], server["revision"]),
                          ("atrinik/classic", "v5.99.0", "adcab31088a7ce02555d7a6f4f862034a982abbb"))
@@ -298,7 +298,7 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(
             [check["artifact"] for check in result["checks"]][-3:],
             ["atrinik_classic_protocol-5.106.0-py3-none-any.whl",
-             "atrinik-tools-farming-analyzer-3.11.0.tar.gz",
+             "atrinik-tools-farming-analyzer-4.3.0.tar.gz",
              "atrinik-classic-server-5.99.0.tar.gz"],
         )
 
@@ -357,7 +357,7 @@ class CompatibilityTests(unittest.TestCase):
             (lambda value: value["inputs"].pop("farming_analyzer"),
              "inputs are incomplete"),
             (lambda value: value["inputs"]["farming_analyzer"].__setitem__(
-                "revision", "v3.11.0"), "farming_analyzer revision is invalid"),
+                "revision", "v4.3.0"), "farming_analyzer revision is invalid"),
             (lambda value: value["inputs"]["classic_server"].__setitem__(
                 "url", "http://example.invalid/server.tar.gz"),
              "classic_server URL must use HTTPS"),
@@ -416,7 +416,7 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(reused["root"], installed["root"])
         marker = json.loads((installed["root"] / compatibility.MARKER_NAME).read_text())
         self.assertEqual(marker["content_revision"], "7" * 40)
-        self.assertEqual(marker["inputs"]["farming_analyzer"]["release"], "v3.11.0")
+        self.assertEqual(marker["inputs"]["farming_analyzer"]["release"], "v4.3.0")
         self.assertEqual(marker["inputs"]["classic_server"]["release"], "v5.99.0")
         self.assertEqual(
             sorted(path.name for path in (cache / "bundles").iterdir()),

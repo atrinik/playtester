@@ -46,10 +46,10 @@ they are cached external inputs and are not covered by this repository's MIT
 License.
 
 Farm spots are ranked by the separately distributed `farming_analyzer` from the
-`atrinik/tools` `v3.11.0` release at commit
-`594c7591646ab4177824637fbe0c3219ed11c750`. Its MIT release asset
-`atrinik-tools-farming-analyzer-3.11.0.tar.gz`
-(`sha256:650ad63727aee97cd3b4376e624241211f292c631f10591762ea6d25138e1afd`)
+`atrinik/tools` `v4.3.0` release at commit
+`e7c035cf3418be35498a4e347b64f6d99485e172`. Its MIT release asset
+`atrinik-tools-farming-analyzer-4.3.0.tar.gz`
+(`sha256:794c19fba6660cb3823390f0757155a2fcaea1c6cb2d6ab4e8d5330c003397fc`)
 is cached and run as a separate process; it is not vendored or imported into
 the playtester process. The analyzer reads the Classic server's experience,
 skill, ally-call and spell tables and its server constants as text from the
