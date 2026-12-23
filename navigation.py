@@ -357,8 +357,8 @@ class MapEdge:
 class PullReach:
     """What can get at a fight at ``square`` (WorldGraph._pull_reach), in
     the coordinates of its map: ``walked`` holds the squares within
-    farm_analyzer.SEAM_WALK_STEPS steps of it, doors open, and ``opaque``
-    says whether a square blocks sight.
+    farm_analyzer.SEAM_WALK_STEPS steps of it, doors and gates open, and
+    ``clear`` those that can be seen through.
 
     The server's monsters notice, shoot and cast only in clear sight, but
     once roused (by sight, or an ally's call) they path to her out of sight.
@@ -366,13 +366,13 @@ class PullReach:
 
     square: tuple[int, int]
     walked: frozenset[tuple[int, int]]
-    opaque: Callable[[tuple[int, int]], bool]
+    clear: frozenset[tuple[int, int]]
 
     def joins(self, x: int, y: int, ring: int, sight: int) -> bool:
-        """Whether a spawn at (x, y) can walk to the fight, or has a clear
-        line within ``sight`` tiles to a square within ``ring`` of it where
-        she can stand. A spawn authored on a square nothing walks on counts
-        by the squares beside it."""
+        """Whether a spawn at (x, y) can walk to the fight (to a square
+        beside it is enough, as some stand where nothing walks), or has a
+        clear line within ``sight`` tiles to a square within ``ring`` of it
+        where she can stand."""
         if any((x + dx, y + dy) in self.walked
                for dx in (-1, 0, 1) for dy in (-1, 0, 1)):
             return True
@@ -386,7 +386,7 @@ class PullReach:
     def _clear(self, x: int, y: int, px: int, py: int) -> bool:
         """Whether either way of drawing the line between two squares is
         clear: a line that only grazes a corner counts as clear."""
-        return any(not any(self.opaque(point) for point in _line(*ends))
+        return any(not any(point not in self.clear for point in _line(*ends))
                    for ends in ((x, y, px, py), (px, py, x, y)))
 
 
@@ -411,8 +411,11 @@ class MapNode:
     edges: list[MapEdge] = field(default_factory=list)
     terrain: dict[tuple[int, int], int] = field(default_factory=dict)
     blocked: set[tuple[int, int]] = field(default_factory=set)
-    # Squares nothing is seen through (blocksview), closed doors left out.
+    # Squares nothing is seen through (blocksview), doors and gates left out.
     opaque: set[tuple[int, int]] = field(default_factory=set)
+    # Gates, also in ``blocked`` while authored closed: a lever or a timer
+    # opens them.
+    gates: set[tuple[int, int]] = field(default_factory=set)
     # Gated tiles: locked doors and blocking inventory checkers, each with
     # what passing requires (requirements.py).
     locks: dict[tuple[int, int], Requirement] = field(default_factory=dict)
@@ -841,6 +844,8 @@ class WorldGraph:
             frozenset[str], farm_analyzer_plan.SeamExposure] = {}
         # What reaches a farm map's spawns (_pull_reach), by map and square.
         self._pull_reach_cache: dict[tuple[str, int, int], PullReach] = {}
+        self._seam_window_cache: dict[str, tuple[
+            frozenset[tuple[int, int]], frozenset[tuple[int, int]]]] = {}
         self._world_search_snapshot: tuple[
             tuple[str, ...], dict[str, int], tuple[int, ...],
             tuple[int, ...], tuple[MapEdge, ...]
@@ -860,7 +865,7 @@ class WorldGraph:
     # (planner_view) has its own.
     _PLANNER_CACHES = ("_component_cache", "_aggro_pack_cache", "_route_open_cache",
                        "_seam_exposure_cache", "_pull_reach_cache",
-                       "_gated_route_snapshots")
+                       "_seam_window_cache", "_gated_route_snapshots")
 
     def planner_view(self, generation: int | None = None) -> "WorldGraph":
         """This graph for a planner worker (planner.py): the same map data,
@@ -1055,8 +1060,10 @@ class WorldGraph:
                 if no_pass == "1" and obj_type not in ("20", "64", "66"):
                     node.blocked.add((x, y))
                 if (one(attrs, "blocksview", base.get("blocksview")) == "1" and
-                        obj_type not in ("20", "64", "66")):
+                        obj_type not in ("20", "64", "66", "91")):
                     node.opaque.add((x, y))
+                if obj_type == "91":
+                    node.gates.add((x, y))
                 if obj_type == "20":
                     node.doors.add((x, y))
                 root_is_monster = (
@@ -1684,6 +1691,31 @@ class WorldGraph:
                 neighbours.setdefault(edge.destination, (dx, dy))
         return [(path, dx, dy) for path, (dx, dy) in sorted(neighbours.items())]
 
+    def _seam_window(self, map_path: str
+                     ) -> tuple[frozenset[tuple[int, int]], frozenset[tuple[int, int]]]:
+        """The squares that can be walked on, and those that can be seen
+        through, on ``map_path`` and the maps tiled to it, in its
+        coordinates. Doors and gates count as open: she opens them, and so
+        do monsters, levers and timers."""
+        cached = self._seam_window_cache.get(map_path)
+        if cached is not None:
+            return cached
+        floor: set[tuple[int, int]] = set()
+        clear: set[tuple[int, int]] = set()
+        for other, dx, dy in ((map_path, 0, 0), *self._seam_neighbours(map_path)):
+            node = self.nodes[other]
+            for x in range(node.width):
+                for y in range(node.height):
+                    point = x, y
+                    if (node.walkable(x, y, allow_locked=True) or
+                            point in node.gates and node.terrain.get(point, 0) & 1):
+                        floor.add((x + dx, y + dy))
+                    if point not in node.opaque:
+                        clear.add((x + dx, y + dy))
+        window = frozenset(floor), frozenset(clear)
+        self._seam_window_cache[map_path] = window
+        return window
+
     def _pull_reach(self, map_path: str, x: int, y: int) -> "PullReach":
         """What can get at a fight at (x, y) of ``map_path``, on it and the
         maps tiled around it (PullReach)."""
@@ -1691,40 +1723,20 @@ class WorldGraph:
         cached = self._pull_reach_cache.get(key)
         if cached is not None:
             return cached
-        steps = farm_analyzer_plan.SEAM_WALK_STEPS
-        around = [(self.nodes[map_path], 0, 0),
-                  *((self.nodes[other], dx, dy)
-                    for other, dx, dy in self._seam_neighbours(map_path))]
-
-        def place(px: int, py: int) -> tuple[MapNode, tuple[int, int]] | None:
-            for node, dx, dy in around:
-                if 0 <= px - dx < node.width and 0 <= py - dy < node.height:
-                    return node, (px - dx, py - dy)
-            return None
-
-        # Every door counts as open: she opens them, and so do monsters.
+        floor, clear = self._seam_window(map_path)
         walked = {(x, y)}
         frontier = [(x, y)]
-        for _ in range(steps):
+        for _ in range(farm_analyzer_plan.SEAM_WALK_STEPS):
             reached = []
             for px, py in frontier:
-                for sx in (-1, 0, 1):
-                    for sy in (-1, 0, 1):
-                        point = px + sx, py + sy
-                        if point in walked:
-                            continue
-                        found = place(*point)
-                        if found is not None and found[0].walkable(
-                                *found[1], allow_locked=True):
-                            walked.add(point)
-                            reached.append(point)
+                for point in ((px - 1, py - 1), (px, py - 1), (px + 1, py - 1),
+                              (px - 1, py), (px + 1, py),
+                              (px - 1, py + 1), (px, py + 1), (px + 1, py + 1)):
+                    if point in floor and point not in walked:
+                        walked.add(point)
+                        reached.append(point)
             frontier = reached
-
-        def opaque(point: tuple[int, int]) -> bool:
-            found = place(*point)
-            return found is None or found[1] in found[0].opaque
-
-        reach = PullReach((x, y), frozenset(walked), opaque)
+        reach = PullReach((x, y), frozenset(walked), clear)
         self._pull_reach_cache[key] = reach
         return reach
 
@@ -1779,12 +1791,7 @@ class WorldGraph:
             own = [spawn for spawn in farm if not spawn.peaceful]
             for target in farm:
                 ring = max(1, target.aggro_radius)
-                fight = self._pull_reach(path, target.x, target.y)
-                local = int(target.peaceful) + sum(
-                    max(abs(target.x - spawn.x), abs(target.y - spawn.y)) <=
-                    spawn.aggro_radius and
-                    fight.joins(spawn.x, spawn.y, ring, spawn.aggro_radius)
-                    for spawn in own)
+                fight = None
                 seam = 0
                 for spawn, dx, dy, inside, caster in around:
                     distance = max(abs(target.x - spawn.x - dx),
@@ -1792,6 +1799,8 @@ class WorldGraph:
                     detects = distance <= spawn.aggro_radius
                     if not detects and (inside or distance - ring > reach):
                         continue
+                    if fight is None:
+                        fight = self._pull_reach(path, target.x, target.y)
                     if not fight.joins(spawn.x + dx, spawn.y + dy, ring,
                                        spawn.aggro_radius if inside else reach):
                         continue
@@ -1809,7 +1818,11 @@ class WorldGraph:
                     if detects or (caster and distance - ring <= reach):
                         seam += 1
                 if seam:
-                    pack = max(pack, local + seam)
+                    pack = max(pack, seam + int(target.peaceful) + sum(
+                        max(abs(target.x - spawn.x), abs(target.y - spawn.y)) <=
+                        spawn.aggro_radius and
+                        fight.joins(spawn.x, spawn.y, ring, spawn.aggro_radius)
+                        for spawn in own))
         exposure = farm_analyzer_plan.SeamExposure(
             pack, len(near), len(casters), tuple(sorted(maps)))
         self._seam_exposure_cache[spot] = exposure
@@ -13302,7 +13315,7 @@ def _analyzer_farm_choice(
         # least dangerous hazardous one that is not deadly (one that passes
         # the verdict first) rather than idle
         # until the hazard ages out, the one with the safer approach on a
-        # tie; a spot whose own encounters stay under her health (not
+        # tie; a spot whose own encounters are safe enough (not
         # risky_spot, seam exposure included) before any that do not.
         # Never on the cure-funding farm: depleted, she waits for a spot
         # that is not (the 2026-11-17 death spiral farmed exactly that
@@ -13356,7 +13369,7 @@ def _analyzer_farm_choice(
     def preference(entry) -> tuple:
         # Within each objective's ranking (the effective one first, so the
         # depletion safety rule holds): spots with a known, safe approach
-        # from her savebed whose own encounters stay under her health
+        # from her savebed whose own encounters are safe enough
         # (neither risky_approach nor risky_spot, seam exposure included)
         # in rank order, then the risky ones from the
         # safest down by the analyzer's safety_score (the lower of spot and
@@ -13394,7 +13407,7 @@ def _analyzer_farm_choice(
     if alternatives is not None and usable and not funding and not gate_fallback and \
             not depleted_for_temple(client.state):
         # The spots a model may pick among (choices.py, farm_choice_options):
-        # the pick's equals by every safety rule here, of its objective,
+        # those every safety rule here allows as it does, of its objective,
         # with a safe approach and spot, no recent failure, that pass the
         # encounter verdict, and comparable by its measure (travel).
         first = usable[0]
@@ -13640,7 +13653,7 @@ def routed_farm_choice(
         settled: bool = False
 ) -> tuple[str, tuple[tuple[str, str], ...], dict] | None:
     """Her farm choice (choices.py): the rules' ``choice``, the model's
-    pick among ``alternatives`` (_analyzer_farm_choice's equals of it by
+    pick among ``alternatives`` (_analyzer_farm_choice's, allowed as it is by
     every safety rule), or an owner override's pick of any ranked spot
     with legs she can walk, even one her rules refuse (bound
     "refused-farm"). The model's answer is never waited for: asked when

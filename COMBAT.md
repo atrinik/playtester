@@ -2972,7 +2972,7 @@ counted toward the spot's kit hazard. Three changes:
   `SEAM_REACH_TILES` (10) of her pull square (the spawn's detection
   radius from it). A spawn behind walls is left out, since 2026-12-23: it
   counts only when it can walk to the fight within `SEAM_WALK_STEPS` (20)
-  steps, every door counted as open, or has a clear line to a square where
+  steps, every door and gate counted as open, or has a clear line to a square where
   she can stand within the pull's radius (`PullReach`; `MapNode.opaque`
   holds the squares that block sight). The server's monsters notice, shoot
   and cast only in clear sight, and once roused they path to her. Counting
@@ -2996,8 +2996,10 @@ counted toward the spot's kit hazard. Three changes:
   Once the encounter model rated the spot, the line is that model's own
   warning, `ENCOUNTER_WARN_SAFETY` (0.8; owner decision, 2026-12-23): its
   safety blends an ordinary and a bad pull, and asking for 1 kept her on
-  the Burnt Forest while an Underground City II map rated 0.96 paid over
-  three times the XP.
+  the Burnt Forest while an Underground City II map rated 0.96 was ranked
+  at over three times the XP. A spot whose own safety is under the model's
+  stays risky: there the older estimate or the seams expect one encounter
+  to cost more than her health bar.
   Autoplay farms spots that are neither that nor a risky approach first,
   in rank order, as for approaches; the risky ones after them, the safest
   first, and on a safety tie (one approach capping them all) by their own
@@ -3062,7 +3064,8 @@ pack 1, no casters). Without those failures she would farm the XP view's
 first, `world_17_72 + world_17_73 + world_18_73 + world_19_73` (pack 2).
 
 Accepted limits: a spot's own pack, as the analyzer reports it, still
-ignores walls; neighbour melee spawns farther than their
+ignores walls; a monster of several squares is judged by its anchor, and a
+diagonal map its map does not link to is no way round; neighbour melee spawns farther than their
 detection radius do not join the pack, although orcs pursue about nine
 tiles; vertical links are not neighbours.
 

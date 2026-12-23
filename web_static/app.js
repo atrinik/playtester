@@ -174,7 +174,7 @@ function spotLine(r) {
   const seam = +r.seam_casters || +r.seam_aggressive_spawns
     ? ` · seam ${+r.seam_aggressive_spawns || 0} aggressive, ${+r.seam_casters || 0} casters` : "";
   if (!r.spot_risky && !seam) return "";
-  return `<small class="${r.spot_risky ? "warn-text" : "muted"}" title="${r.spot_risky ? "One encounter is expected to cost more than her health bar: farmed only when no safe spot is usable" : "Neighbouring maps across a seam"}">Spot ${pct(r.spot_safety_score)} safe · pack ${Math.round(+r.max_aggro_pack || 0)}${seam}</small>`;
+  return `<small class="${r.spot_risky ? "warn-text" : "muted"}" title="${r.spot_risky ? "Its fights are rated too dangerous for her: farmed only when no safer spot is usable" : "Neighbouring maps across a seam"}">Spot ${pct(r.spot_safety_score)} safe · pack ${Math.round(+r.max_aggro_pack || 0)}${seam}</small>`;
 }
 // Warn only: the analyzer's encounter model (schema 2) for her combat style,
 // flagged when farm_analyzer.encounter_warning (below 0.8 encounter safety

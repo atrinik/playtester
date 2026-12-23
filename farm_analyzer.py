@@ -333,14 +333,18 @@ def risky_spot(spot: dict) -> bool:
     is below the model's warning line, ENCOUNTER_WARN_SAFETY (owner
     decision, 2026-12-23). That safety blends an ordinary and a bad pull, so
     0.96 is a pull that costs 20 of her 606 health, a bad one 50; asking for
-    1 kept her on the Burnt Forest (1.2M XP/h) while such a spot paid 4.3M.
+    1 kept her on the Burnt Forest (1.2M XP/h) while such a spot was rated
+    at 4.3M. An own safety under the model's comes from the older estimate
+    or the seams (seam_adjusted): one encounter costs more than her health
+    bar, which stays risky.
 
     Unrated: below full safety. Live, on 2026-11-23, before that model, she
     farmed the XP view's first spot, an Underground City circuit of spot
     safety 0.95, and died there to three attackers at once.
     """
+    own = spot_safety(spot)
     if encounter_rated(spot):
-        return spot_safety(spot) < ENCOUNTER_WARN_SAFETY
+        return own < ENCOUNTER_WARN_SAFETY or own < min(1.0, encounter_safety(spot))
     return below_full_safety(spot)
 
 

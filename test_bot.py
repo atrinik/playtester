@@ -27167,6 +27167,48 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         exposure = graph.seam_exposure([west])
         self.assertEqual((exposure.pack, exposure.casters), (2, 1))
 
+    def test_a_gate_counts_as_open(self):
+        graph, west, east = self.seam_rooms()
+        graph.nodes[east].opaque.discard((0, 9))
+        graph.nodes[east].gates.add((0, 9))
+        self.assertEqual(graph.seam_exposure([west]).pack, 2)
+
+    def test_a_wall_between_the_spots_own_spawns_splits_its_pack(self):
+        from .navigation import NamedSpawn
+
+        graph, west, east = self.seam_rooms()
+        graph.nodes[east].blocked.clear()
+        graph.nodes[east].opaque.clear()
+        graph.named_spawns[west].append(
+            NamedSpawn(west, 4, 5, "orc", ("orc",), aggro_radius=4))
+        self.assertEqual(graph.seam_exposure([west]).pack, 3)
+        wall = {(6, y) for y in range(10)}
+        graph.nodes[west].blocked |= wall
+        graph.nodes[west].opaque |= wall
+        for cache in (graph._seam_exposure_cache, graph._pull_reach_cache,
+                      graph._seam_window_cache):
+            cache.clear()
+        self.assertEqual(graph.seam_exposure([west]).pack, 2)
+
+    def test_walls_never_add_to_a_seam_pack(self):
+        from .navigation import PullReach
+
+        graph = built_graph()
+        paths = [path for path in sorted(graph.named_spawns)
+                 if "/underground_city/" in path or "/world_17_7" in path]
+        self.assertGreater(len(paths), 40)
+        walled = [graph.seam_exposure([path]) for path in paths]
+        graph._seam_exposure_cache.clear()
+        try:
+            with patch.object(PullReach, "joins", return_value=True):
+                straight = [graph.seam_exposure([path]) for path in paths]
+        finally:
+            graph._seam_exposure_cache.clear()
+        for path, now, before in zip(paths, walled, straight):
+            self.assertTrue(now.pack <= before.pack and now.casters <= before.casters and
+                            now.aggressive <= before.aggressive and
+                            set(now.maps) <= set(before.maps), path)
+
     def test_underground_city_rooms_sharing_only_a_wall_are_no_pack(self):
         graph = built_graph()
         # Live, 2026-12-23: read as a pack of 3 with 3 casters, the map was
@@ -27188,6 +27230,9 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertFalse(risky_spot(rich))
         self.assertTrue(below_full_safety(rich))
         self.assertTrue(risky_spot(dict(rich, spot_safety_score=0.79)))
+        # Lowered by the seams or the older estimate, one encounter costs
+        # more than her health bar: risky, though the model rates it well.
+        self.assertTrue(risky_spot(dict(rich, encounter_safety=0.97, spot_safety_score=0.87)))
         # Without the model's rating, anything short of full safety is.
         self.assertTrue(risky_spot({"spot_safety_score": 0.95}))
         rich["spot_safety_score"] = 0.79
@@ -37681,7 +37726,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=65", page)
+        self.assertIn(b"/app.js?v=66", page)
         self.assertIn(b"/style.css?v=30", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
@@ -41025,7 +41070,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=65", html)
+        self.assertIn("/app.js?v=66", html)
         self.assertIn("/style.css?v=30", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
