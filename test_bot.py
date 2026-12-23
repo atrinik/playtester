@@ -56708,6 +56708,24 @@ class BuildPerSpotTests(unittest.TestCase):
             started = helper.analyzer()
             started._load_samples(again, save=False)
             self.assertEqual(started.heal_samples, [17])
+
+            async def rated_after_a_restart():
+                # The world of the farm tests, with her restored memory.
+                state = helper.client().state
+                state.player_name, again.state = "Sera", state
+                again.load_character_memory("Sera")
+                fresh = helper.analyzer()
+                try:
+                    self.assertTrue(fresh.poll(again))
+                    await fresh._task
+                    # No heal in this process: her saved ones start the run.
+                    self.assertTrue(fresh.poll(again))
+                    await fresh._encounter_task
+                    self.assertTrue(fresh.ratings_known, fresh.encounter_error)
+                finally:
+                    await fresh.close()
+
+            asyncio.run(rated_after_a_restart())
             self.assertEqual(builds.load_heal_samples([5, True, -1, "9", 0, 8]), [5, 8])
             self.assertEqual(builds.load_heal_samples({"a": 1}), [])
             for cleanup, args, kwargs in reversed(helper._cleanups):

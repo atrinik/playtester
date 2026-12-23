@@ -3408,11 +3408,13 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
 
 Accepted limits: the thresholds are the warning's, calibrated on one
 character and one zone. Until the first encounter run since she started
-has rated a spot, unrated spots pass: in the seconds between a restart's
-first ranking and its encounter run, or for a character who has never
-landed a heal spell, she may start towards a spot the rating then rules
-out (until her heals were kept, 2026-12-23, that lasted until she landed one
-in a fight); the next farm tick re-chooses, and a deadly one is left. While
+has rated a spot, unrated spots pass: for up to about a minute after a
+restart's first ranking, until its encounter run is done, or while her
+memory holds no landed heal, she may start towards a spot the rating then
+rules out (until her heals were kept, 2026-12-23, every restart lasted until
+she landed one; the first restart onto that version still does). The kept
+heals are of every heal spell she casts, so a much better one is underrated
+until about 30 new heals have landed; the next farm tick re-chooses, and a deadly one is left. While
 merged runs keep failing, carried ratings may be stale, from another build
 too. A caster ranking
 profile is judged from her own state and the world graph's spell levels,
