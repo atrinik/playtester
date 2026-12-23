@@ -467,6 +467,8 @@ class GameState:
     # Her observed hits per damage spell (farm_analyzer.build_profile):
     # spell -> {"hits": [...], "attack": "..."}.
     spell_samples: dict[str, dict] = field(default_factory=dict)
+    # HP of her recent landed heal-spell casts (farm_analyzer.healing_rate).
+    heal_samples: list[int] = field(default_factory=list)
     # The build the farm circuit fields, since when (wall clock) and a
     # swap not yet made (navigation.FarmCircuitTask._field_build).
     build_state: dict = field(default_factory=dict)

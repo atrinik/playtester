@@ -1327,8 +1327,9 @@ speed (`--character-speed`), and its encounter fields (`encounter_safety`,
 `expected_pack`, `worst_pack`, `encounter_reasons` and the rest) are copied
 onto the ranked spots with the same path and map paths. Her ranking never
 waits for it, and a ranking that falls due waits up to ten minutes for it,
-then stops it. It does not run until one heal has landed: with no healing
-every pull would rate as unhealed. A new ranking, another style or a 15%
+then stops it. It does not run until she has ever landed a heal (her last 30
+are kept in her character memory, so a restart does not wait for a new one):
+with no healing every pull would rate as unhealed. A new ranking, another style or a 15%
 change in her healing re-runs only the encounter run; a failed one keeps the
 ranking, shows on the Farming tab and is retried after 15 minutes. Each run
 takes about 15 to 30 seconds. Her healing is the mean of her landed

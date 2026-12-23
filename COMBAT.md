@@ -3122,8 +3122,9 @@ unchanged.
   - `--top` `ENCOUNTER_TOP` (5000), so its `results` hold every scored
     candidate and every ranked spot finds its rating.
 
-  It runs only once a heal has landed (with 0 HP/s every pull would rate
-  as unhealed and nearly every spot would warn), then for each new ranking,
+  It runs only once a heal has landed (her last 30 are kept in her
+  character memory, so right after a restart too; with 0 HP/s every pull
+  would rate as unhealed and nearly every spot would warn), then for each new ranking,
   and for another style or a 15% change in her healing at most every ten
   minutes (`encounter_due`, `encounters_differ`): none of these re-runs the
   ranking. Her ranking never waits for it. Its `ENCOUNTER_FIELDS` are copied
@@ -3407,13 +3408,13 @@ sell; the cure-funding farm started at 20:01 and she then waited 13 hours
 
 Accepted limits: the thresholds are the warning's, calibrated on one
 character and one zone. Until the first encounter run since she started
-has rated a spot, unrated spots pass: after a restart (her heal samples
-are not persisted) or for a character without a landed heal spell no
-encounter run starts, so she may start towards a spot the rating then
-rules out; the next farm tick re-chooses, and a deadly one is left. While
-merged runs keep failing, or stop starting (no heal landed since a
-restart is not this case: then nothing was rated), carried ratings may be
-stale, from another build too. A caster ranking
+has rated a spot, unrated spots pass: in the seconds between a restart's
+first ranking and its encounter run, or for a character who has never
+landed a heal spell, she may start towards a spot the rating then rules
+out (until her heals were kept, 2026-12-23, that lasted until she landed one
+in a fight); the next farm tick re-chooses, and a deadly one is left. While
+merged runs keep failing, carried ratings may be stale, from another build
+too. A caster ranking
 profile is judged from her own state and the world graph's spell levels,
 so it applies from the first ranking after a restart. A caster ranking profile that her
 bar stops paying (depletion lowers her SP) switches the ranking back to her

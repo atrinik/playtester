@@ -1485,6 +1485,7 @@ class FarmAnalyzer:
                             for name in heal_spells) and int(healed.group(1)) > 0):
                     self.heal_samples = (
                         self.heal_samples + [int(healed.group(1))])[-HEAL_SAMPLES:]
+                    self._sample_count += 1
                 continue
             spell = next((
                 name for cast_at, name in reversed(casts)
@@ -1614,7 +1615,8 @@ class FarmAnalyzer:
     def encounter_due(self, profile: CombatProfile | None) -> bool:
         """Whether the merged encounter run should rate the current
         ranking: never while either run is running, for a profile without a
-        style, or before one heal has landed (healing_per_second 0 would
+        style, or before one heal has ever landed (her memory keeps them,
+        _load_samples; healing_per_second 0 would
         rate every pull as unhealed and warn about nearly every spot). Then
         a new ranking, another style or healing 15% off (at most every
         MIN_INTERVAL_SECONDS) calls for one; a failed one is retried after
@@ -1655,10 +1657,12 @@ class FarmAnalyzer:
     SAMPLE_SAVE_SECONDS = 60.0
 
     def _load_samples(self, client, *, save: bool = True) -> None:
-        """Her saved per-spell samples, loaded once her character memory
-        is (her name known), before this poll's hits are added; a new
-        character starts from her own. Then saved at most every
-        SAMPLE_SAVE_SECONDS."""
+        """Her saved per-spell samples and landed heals, loaded once her
+        character memory is (her name known), before this poll's hits are
+        added; a new character starts from her own. Then saved at most every
+        SAMPLE_SAVE_SECONDS. Without the heals no farm could be rated after
+        a restart until one landed (encounter_due), and she chose her first
+        farms unrated (live, 2026-12-23)."""
         state = getattr(client, "state", None)
         character = str(getattr(state, "player_name", "") or "")
         if not character:
@@ -1667,6 +1671,7 @@ class FarmAnalyzer:
             self._samples_loaded = character
             self.samples_by_spell, self.attack_by_spell = {}, {}
             self.gaps_by_spell = {}
+            self.heal_samples = list(getattr(state, "heal_samples", None) or ())
             self._samples_saved = -1
             saved = getattr(state, "spell_samples", None) or {}
             for spell, entry in saved.items():
@@ -1684,6 +1689,8 @@ class FarmAnalyzer:
             saver({spell: {"hits": list(hits), "attack": self.attack_by_spell.get(spell, ""),
                            "gaps": list(self.gaps_by_spell.get(spell, ()))}
                    for spell, hits in self.samples_by_spell.items() if hits})
+            if self.heal_samples and self.heal_samples != getattr(state, "heal_samples", None):
+                client.set_heal_samples(self.heal_samples)
 
     def build_due(self, profile: CombatProfile | None, build: str) -> bool:
         """Whether another build (not the one she fields) should rate the

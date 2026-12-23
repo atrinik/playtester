@@ -56653,6 +56653,8 @@ class BuildPerSpotTests(unittest.TestCase):
         self.assertEqual(circuit._choose_build(client).build, "single")
 
     def test_build_state_and_spell_samples_survive_a_restart(self):
+        from . import builds
+
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "state.json")
             client = AtrinikClient(ClientConfig(character="Sera", runtime_state_path=path))
@@ -56687,6 +56689,27 @@ class BuildPerSpotTests(unittest.TestCase):
             analyzer._load_samples(restored)
             self.assertEqual(restored.state.spell_samples["firestorm"],
                              {"hits": [12], "attack": "fire"})
+            # Her landed heals too: right after a restart her healing is
+            # known, so her farms are rated before she picks one.
+            now = time.time()
+            restored.state.player_tag = 7
+            restored.state.place_item(Item(tag=14, name="minor healing",
+                                           item_type=c.TYPE_SPELL, extra={"cost": 4}), 7)
+            restored.action_history = [
+                {"time": now - 1, "action": "fire", "detail": "minor healing direction=0"}]
+            restored.state.messages = [(now - 0.5, 0, "", "The spell heals you for 17 hp!")]
+            analyzer.observe_spells(restored)
+            analyzer._samples_saved_at -= analyzer.SAMPLE_SAVE_SECONDS
+            analyzer._load_samples(restored)
+            again = AtrinikClient(ClientConfig(character="Sera", runtime_state_path=path))
+            again.state.player_name = "Sera"
+            again.load_character_memory("Sera")
+            self.assertEqual(again.state.heal_samples, [17])
+            started = helper.analyzer()
+            started._load_samples(again, save=False)
+            self.assertEqual(started.heal_samples, [17])
+            self.assertEqual(builds.load_heal_samples([5, True, -1, "9", 0, 8]), [5, 8])
+            self.assertEqual(builds.load_heal_samples({"a": 1}), [])
             for cleanup, args, kwargs in reversed(helper._cleanups):
                 cleanup(*args, **kwargs)
 

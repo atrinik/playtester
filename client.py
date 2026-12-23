@@ -970,6 +970,8 @@ class AtrinikClient:
             } if isinstance(choices, dict) else {}
             self.state.spell_samples = builds.load_spell_samples(
                 record.get("spell_samples", {}))
+            self.state.heal_samples = builds.load_heal_samples(
+                record.get("heal_samples", []))
             self.state.build_state = builds.load_build_state(record.get("build_state", {}))
             for name, empty in (("active_build", ""), ("active_build_since", 0.0),
                                 ("pending_swap_build", "")):
@@ -1046,6 +1048,7 @@ class AtrinikClient:
             self.state.farm_objective = DEFAULT_OBJECTIVE
             self.state.build_choices = {}
             self.state.spell_samples = {}
+            self.state.heal_samples = []
             self.state.build_state = {}
             for name in ("active_build", "pending_swap_build"):
                 setattr(self, name, "")
@@ -1581,6 +1584,17 @@ class AtrinikClient:
             return
         self._runtime_memory.setdefault(character, {})["spell_samples"] = dict(
             self.state.spell_samples)
+        self._persist_character_memory()
+
+    def set_heal_samples(self, samples: list) -> None:
+        """Persist her landed heals (bounded), so the encounter model can
+        rate her farms right after a restart."""
+        self.state.heal_samples = builds.load_heal_samples(list(samples))
+        character = self.state.player_name or self.config.character
+        if not character:
+            return
+        self._runtime_memory.setdefault(character, {})["heal_samples"] = list(
+            self.state.heal_samples)
         self._persist_character_memory()
 
     def set_build_state(self, **changes) -> None:
