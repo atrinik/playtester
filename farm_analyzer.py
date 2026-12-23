@@ -317,35 +317,15 @@ def spot_safety(spot: dict) -> float:
     return 1.0
 
 
-def below_full_safety(spot: dict) -> bool:
-    """Whether a ranked spot's own safety is short of full (below
-    APPROACH_SAFETY_FLOOR). The cure-funding farm and the farm's visits to
-    neighbouring maps take no such spot."""
-    return spot_safety(spot) < APPROACH_SAFETY_FLOOR
-
-
 def risky_spot(spot: dict) -> bool:
-    """Whether a ranked spot's own encounters are too dangerous to farm
-    while a safer spot is left: autoplay prefers spots that are neither this
-    nor risky_approach.
+    """Whether one encounter at a ranked spot is expected to cost more than
+    her whole health bar (its own safety below APPROACH_SAFETY_FLOOR).
 
-    Rated by the encounter model: its own safety, seam exposure included,
-    is below the model's warning line, ENCOUNTER_WARN_SAFETY (owner
-    decision, 2026-12-23). That safety blends an ordinary and a bad pull, so
-    0.96 is a pull that costs 20 of her 606 health, a bad one 50; asking for
-    1 kept her on the Burnt Forest (1.2M XP/h) while such a spot was rated
-    at 4.3M. An own safety under the model's comes from the older estimate
-    or the seams (seam_adjusted): one encounter costs more than her health
-    bar, which stays risky.
-
-    Unrated: below full safety. Live, on 2026-11-23, before that model, she
-    farmed the XP view's first spot, an Underground City circuit of spot
-    safety 0.95, and died there to three attackers at once.
+    Autoplay prefers spots that are neither this nor risky_approach. Live,
+    on 2026-11-23, she farmed the XP view's first spot, an Underground City
+    circuit of spot safety 0.95, and died there to three attackers at once.
     """
-    own = spot_safety(spot)
-    if encounter_rated(spot):
-        return own < ENCOUNTER_WARN_SAFETY or own < min(1.0, encounter_safety(spot))
-    return below_full_safety(spot)
+    return spot_safety(spot) < APPROACH_SAFETY_FLOOR
 
 
 def encounter_summary(spot: dict, reasons: int = 3) -> str:

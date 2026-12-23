@@ -27216,28 +27216,6 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         exposure = graph.seam_exposure([self.UC + "4_2_-1"])
         self.assertEqual((exposure.pack, exposure.casters), (2, 1))
 
-    def test_a_rated_spot_above_the_warning_line_is_not_risky(self):
-        from .farm_analyzer import below_full_safety, risky_spot
-        from .navigation import analyzer_farm_selection
-
-        # Owner decision, 2026-12-23: XP decides among the spots the
-        # encounter model does not warn about.
-        rich = self.encounter_spot("Rich", self.TREES, worst=6.0, safety=0.84, xp=4.3e6)
-        rich["spot_safety_score"] = rich["safety_score"] = 0.84
-        calm = self.encounter_spot("Calm", self.POCKET, worst=1.0, safety=1.0, xp=1.2e6)
-        client = self.client({"xp": [rich, calm]})
-        self.assertEqual(analyzer_farm_selection(client, built_graph())[1]["name"], "Rich")
-        self.assertFalse(risky_spot(rich))
-        self.assertTrue(below_full_safety(rich))
-        self.assertTrue(risky_spot(dict(rich, spot_safety_score=0.79)))
-        # Lowered by the seams or the older estimate, one encounter costs
-        # more than her health bar: risky, though the model rates it well.
-        self.assertTrue(risky_spot(dict(rich, encounter_safety=0.97, spot_safety_score=0.87)))
-        # Without the model's rating, anything short of full safety is.
-        self.assertTrue(risky_spot({"spot_safety_score": 0.95}))
-        rich["spot_safety_score"] = 0.79
-        self.assertEqual(analyzer_farm_selection(client, built_graph())[1]["name"], "Calm")
-
     def test_hazardous_fallback_prefers_a_spot_that_is_not_risky(self):
         from . import self_improvement as si
         from .navigation import analyzer_farm_selection
@@ -37726,7 +37704,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=66", page)
+        self.assertIn(b"/app.js?v=65", page)
         self.assertIn(b"/style.css?v=30", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
@@ -41070,7 +41048,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=66", html)
+        self.assertIn("/app.js?v=65", html)
         self.assertIn("/style.css?v=30", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):

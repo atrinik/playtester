@@ -13221,8 +13221,8 @@ def _analyzer_farm_choice(
                     (spare if extra else usable).append(entry)
     if funding:
         # The cure-funding farm takes only a spot with a safe approach and
-        # a safe spot (neither risky_approach nor below_full_safety, seam
-        # exposure included) whose danger is under half her health and under every
+        # a safe spot (neither risky_approach nor risky_spot, seam exposure
+        # included) whose danger is under half her health and under every
         # spot rated hazardous for her kit, and waits when none is left. Live, on
         # 2026-11-23, with the safety view 250 deep, a replay walked down
         # to a 118.3 spot with a risky approach; the circuits that killed
@@ -13247,7 +13247,7 @@ def _analyzer_farm_choice(
                 cap = _spot_danger(spot)
         usable = [entry for entry in usable
                   if not plan.risky_approach(entry[2]) and
-                  not plan.below_full_safety(entry[2]) and
+                  not plan.risky_spot(entry[2]) and
                   _spot_danger(entry[2]) < cap]
     # The encounter verdict (owner decision, 2026-12-05): live, from 2 to 5
     # December, the Burnt Forest circuits, rated 0.003 with a bad pull of
@@ -13315,7 +13315,7 @@ def _analyzer_farm_choice(
         # least dangerous hazardous one that is not deadly (one that passes
         # the verdict first) rather than idle
         # until the hazard ages out, the one with the safer approach on a
-        # tie; a spot whose own encounters are safe enough (not
+        # tie; a spot whose own encounters stay under her health (not
         # risky_spot, seam exposure included) before any that do not.
         # Never on the cure-funding farm: depleted, she waits for a spot
         # that is not (the 2026-11-17 death spiral farmed exactly that
@@ -13369,7 +13369,7 @@ def _analyzer_farm_choice(
     def preference(entry) -> tuple:
         # Within each objective's ranking (the effective one first, so the
         # depletion safety rule holds): spots with a known, safe approach
-        # from her savebed whose own encounters are safe enough
+        # from her savebed whose own encounters stay under her health
         # (neither risky_approach nor risky_spot, seam exposure included)
         # in rank order, then the risky ones from the
         # safest down by the analyzer's safety_score (the lower of spot and
@@ -13407,7 +13407,7 @@ def _analyzer_farm_choice(
     if alternatives is not None and usable and not funding and not gate_fallback and \
             not depleted_for_temple(client.state):
         # The spots a model may pick among (choices.py, farm_choice_options):
-        # those every safety rule here allows as it does, of its objective,
+        # the pick's equals by every safety rule here, of its objective,
         # with a safe approach and spot, no recent failure, that pass the
         # encounter verdict, and comparable by its measure (travel).
         first = usable[0]
@@ -13653,7 +13653,7 @@ def routed_farm_choice(
         settled: bool = False
 ) -> tuple[str, tuple[tuple[str, str], ...], dict] | None:
     """Her farm choice (choices.py): the rules' ``choice``, the model's
-    pick among ``alternatives`` (_analyzer_farm_choice's, allowed as it is by
+    pick among ``alternatives`` (_analyzer_farm_choice's equals of it by
     every safety rule), or an owner override's pick of any ranked spot
     with legs she can walk, even one her rules refuse (bound
     "refused-farm"). The model's answer is never waited for: asked when
@@ -17200,7 +17200,7 @@ class FarmCircuitTask(BotTask):
             return None, "casters"
         if (not farm_analyzer_plan.encounter_passes(adjusted) or
                 farm_analyzer_plan.encounter_deadly(adjusted) or
-                farm_analyzer_plan.below_full_safety(adjusted)):
+                farm_analyzer_plan.risky_spot(adjusted)):
             return None, "danger"
         if farm_analyzer_plan.pays_no_xp(adjusted):
             return None, "no-xp"

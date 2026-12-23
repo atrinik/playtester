@@ -2972,10 +2972,11 @@ counted toward the spot's kit hazard. Three changes:
   `SEAM_REACH_TILES` (10) of her pull square (the spawn's detection
   radius from it). A spawn behind walls is left out, since 2026-12-23: it
   counts only when it can walk to the fight within `SEAM_WALK_STEPS` (20)
-  steps, every door and gate counted as open, or has a clear line to a square where
-  she can stand within the pull's radius (`PullReach`; `MapNode.opaque`
-  holds the squares that block sight). The server's monsters notice, shoot
-  and cast only in clear sight, and once roused they path to her. Counting
+  steps, every door and gate counted as open, or has a clear line to a
+  square where she can stand within the pull's radius (`PullReach`;
+  `MapNode.opaque` holds the squares that block sight). The server's
+  monsters notice, shoot and cast only in clear sight, and once roused
+  they path to her. Counting
   every melee spawn that near too would put the open Burnt Forest at a
   pack of three to eight and leave almost no overworld spot under the cap
   below. Every ranked spot (each objective, the cure-funding farm's
@@ -2993,18 +2994,10 @@ counted toward the spot's kit hazard. Three changes:
 - **A risky spot comes after a safe one.** `farm_analyzer.risky_spot`: a
   spot whose own safety (`spot_safety_score`, seam exposure included) is
   under 1 expects one encounter to cost more than her whole health bar.
-  Once the encounter model rated the spot, the line is that model's own
-  warning, `ENCOUNTER_WARN_SAFETY` (0.8; owner decision, 2026-12-23): its
-  safety blends an ordinary and a bad pull, and asking for 1 kept her on
-  the Burnt Forest while an Underground City II map rated 0.96 was ranked
-  at over three times the XP. A spot whose own safety is under the model's
-  stays risky: there the older estimate or the seams expect one encounter
-  to cost more than her health bar.
   Autoplay farms spots that are neither that nor a risky approach first,
   in rank order, as for approaches; the risky ones after them, the safest
   first, and on a safety tie (one approach capping them all) by their own
-  safety. The cure-funding farm, and a visit to a neighbouring map while hers
-  respawns, still take no spot under 1 (`below_full_safety`), and the
+  safety. The cure-funding farm never takes a risky spot, and the
   every-spot-hazardous fallback takes the least dangerous spot that is
   not risky before any that is. The funding farm's danger cap still reads
   every hazardous spot of the raw ranking, those seam exposure leaves out
@@ -3065,9 +3058,9 @@ first, `world_17_72 + world_17_73 + world_18_73 + world_19_73` (pack 2).
 
 Accepted limits: a spot's own pack, as the analyzer reports it, still
 ignores walls; a monster of several squares is judged by its anchor, and a
-diagonal map its map does not link to is no way round; neighbour melee spawns farther than their
-detection radius do not join the pack, although orcs pursue about nine
-tiles; vertical links are not neighbours.
+diagonal map its map does not link to is no way round; neighbour melee
+spawns farther than their detection radius do not join the pack, although
+orcs pursue about nine tiles; vertical links are not neighbours.
 
 The fix belongs in the analyzer (atrinik/tools `farming_analyzer`):
 judge a map's and a circuit's pack, and its casters, in one coordinate
@@ -4110,8 +4103,7 @@ quarantined, held for low measured XP, a route hazard or behind a route
 death; no resident out of her
 league; rated by the encounter model for the build she fields, without a
 warning; within her pack size with the seams counted, no caster across a
-seam, of full safety (`below_full_safety`), not hazardous for her kit, and
-worth XP. The analyzer rates only maps
+seam, not hazardous for her kit, and worth XP. The analyzer rates only maps
 of three spawns or more, so a smaller neighbour is unrated and refused. With
 no such map she waits; `farm-visit-none` says why for each neighbour, once
 per change.

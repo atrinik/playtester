@@ -1388,8 +1388,8 @@ tiled neighbours in itself (`seam_ranking`, COMBAT.md "Safer
 spot choice"): from its world graph, a neighbour map's aggressive spawns
 within their detection radius, and its casters within 10 tiles, of where
 she pulls raise the spot's pack unless walls keep them out of the fight, as
-do the circuit's own maps' spawns across their shared seams; it flags `seam caster×N` and lowers the spot's
-own safety, and a spot whose pack then exceeds the cap is left out. The
+do the circuit's own maps' spawns across their shared seams; it flags
+`seam caster×N` and lowers the spot's own safety, and a spot whose pack then exceeds the cap is left out. The
 Farming tab and manual farm tasks use that same ranking:
 a spot seam exposure leaves out is not offered (an explicit
 `farm_circuit` task with its own legs still works), and the Farming tab
@@ -1405,9 +1405,10 @@ Otherwise the analyzer's default origins apply. A spot the analyzer finds no
 path to is capped at an approach safety of 0.5
 (`--unreachable-approach-safety`), because its walk does not model ships,
 scripts or keys. Autoplay farms spots with a known approach safety of 100%
-and a spot safety of at least 80% (100% for a spot the encounter model has
-not rated; seam exposure included) before any other spot, keeping the
-analyzer's order within each objective's ranking. A risky approach is taken only when nothing else is usable, and then the safest one
+and a spot safety of 100% (seam exposure included) before any spot whose
+approach is unknown or either is expected to cost more than her whole
+health bar, keeping the analyzer's order within each objective's ranking. A risky
+approach is taken only when nothing else is usable, and then the safest one
 first (unreachable counts as 0.5). An apartment savebed is judged from its
 recorded return, since the apartment is left only through a script the
 analyzer does not follow, and an origin the analyzer rejects is retried once
