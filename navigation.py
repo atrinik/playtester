@@ -7253,10 +7253,10 @@ class NavigateThenTask(BotTask):
         self._hold_fire_signature: tuple[tuple[int, int, int], ...] = ()
         # Held-fire creatures whose halo has yielded to a closed route.
         self._halo_yield: set[int] = set()
-        # The pack she fights because it closed her way, and since when the
-        # avoidance of which pack has closed it (_pack_in_way).
+        # The pack she fights because it closed her way (_pack_in_way), and
+        # since when avoiding packs has closed it and when that was last so.
         self._pack_way: frozenset[int] = frozenset()
-        self._pack_way_closed: tuple[frozenset[int], float] = (frozenset(), 0.0)
+        self._pack_way_closed = 0.0, 0.0
         # Since when held-fire halos alone have closed the local route.
         self._halo_closed_since = 0.0
         self._halo_closed_for: frozenset[int] = frozenset()
@@ -7826,6 +7826,11 @@ class NavigateThenTask(BotTask):
         learned and reset the same two blocks. Backing out draws an aggressive
         attacker into view, where the cornered rule fights it; defending keeps
         these steps from restarting the cornered clock.
+
+        Queued steps can take her two squares or more between two looks, so
+        the trail has gaps: she takes the first step towards its last square.
+        Live, on 2026-12-23, she stood seven minutes on a dark crossing with
+        two attackers unseen in front of her.
         """
         m = client.state.map
         now = time.monotonic()
@@ -7835,6 +7840,12 @@ class NavigateThenTask(BotTask):
         if node is None or len(self._trail) < 2:
             return False
         path, x, y = self._trail[-2]
+        if path == m.path and max(abs(x - m.world_x), abs(y - m.world_y)) > 1:
+            way = self.navigation.graph.local_path(
+                path, (m.world_x, m.world_y), (x, y),
+                allow_locked=self.navigation._allow_locked(client))
+            if way and len(way) > 1:
+                x, y = way[1][:2]
         dx, dy = x - m.world_x, y - m.world_y
         direction = next((
             value for value, delta in c.DIRECTION_DELTAS.items()
@@ -8412,59 +8423,71 @@ class NavigateThenTask(BotTask):
         self._way_blocker_id = obj.target_id
         return entry
 
-    def _pack_in_way(self, client: AtrinikClient, pack, ratio: float) -> bool:
+    def _pack_in_way(self, client: AtrinikClient, threats, pack, ratio: float) -> bool:
         """Whether she fights the pack that closed her way (_pack_closes_way
-        started it) rather than avoid it: while one of it is in reach, down
-        to her flee line."""
+        started it) rather than avoid or split it: while one of it is in
+        reach and all about are fit to fight, down to her flee line."""
         if self._pack_way and (
-                self._escaping or ratio <= self.safety.flee_below or
-                len(pack) > self.PACK_WAY_MOST or
-                self.navigation.care_holds_fire(client.state.map.path) or
-                not any(threat[3].target_id in self._pack_way for threat in pack)):
+                ratio <= self.safety.flee_below or
+                not any(threat[3].target_id in self._pack_way for threat in pack) or
+                not self._pack_fit_to_fight(client, threats, pack)):
             self._pack_way = frozenset()
         return bool(self._pack_way)
 
-    def _pack_closes_way(self, client: AtrinikClient, pack, ratio: float,
-                         hard: set[tuple[int, int]]) -> bool:
-        """Whether she fights this pack from now on, as its avoidance (the
-        halo beyond ``hard``) has closed her way for PACK_WAY_SECONDS.
+    def _pack_fit_to_fight(self, client: AtrinikClient, threats, pack) -> bool:
+        """At most PACK_WAY_MOST of them, and of all within PASSER_CLEAR none
+        of unknown level, far above hers, of a kind that out-healed her or a
+        caster of the map; her heals keep up, and it is no care crossing or
+        critical escape."""
+        m = client.state.map
+        terrain = self._walk_terrain(client)
+        casters = terrain[2] if terrain is not None else frozenset()
+        resolver = getattr(self.navigation.graph, "highest_level", None)
+        if (resolver is None or self._escaping or len(pack) > self.PACK_WAY_MOST or
+                healing_outpaced(client) or self.navigation.care_holds_fire(m.path)):
+            return False
+        for distance, _, _, obj in threats:
+            visual = map_object_visual_name(client, obj)
+            if distance <= self.PASSER_CLEAR and (
+                    not resolver(obj.name, visual, map_path=m.path) or
+                    self._dangerous(client, obj) or
+                    FarmTask.out_of_league(client, obj) or
+                    {WorldGraph._semantic_name(obj.name),
+                     WorldGraph._semantic_name(visual)} & casters):
+                return False
+        return True
 
-        Only a pack of at most PACK_WAY_MOST, none far above her level, out
-        of her league or a caster, at or above her heal line, on no care
-        crossing or critical escape. Live, on 2026-12-23: two ghouls stood
-        on the corridor between two maps of her own farm, and she stood in
-        front of them until she was sent at them by hand."""
-        ids = frozenset(threat[3].target_id for threat in pack)
-        known, since = self._pack_way_closed
-        if known != ids:
-            known, since = self._pack_way_closed = ids, 0.0
+    def _pack_closes_way(self, client: AtrinikClient, threats, pack, ratio: float,
+                         hard: set[tuple[int, int]]) -> bool:
+        """Whether she fights this pack from now on: at or above her heal
+        line, with the pack fit to fight, once avoiding packs here (the halo
+        beyond ``hard``) has closed her way for PACK_WAY_SECONDS, whoever of
+        them came and went.
+
+        Live, on 2026-12-23: two ghouls stood on the corridor between two
+        maps of her own farm, and she stood in front of them until she was
+        sent at them by hand."""
+        now = time.monotonic()
+        since, last = self._pack_way_closed
+        if now - last > self.PACK_AVOID_MEMORY_SECONDS:
+            since = 0.0  # no pack was avoided in between
         if self.navigation.route:
             # Without a route (one is being planned) nothing new is known.
             if not self._halo_alone_closes_route(client, hard):
                 since = 0.0
             elif not since:
-                since = time.monotonic()
-            self._pack_way_closed = ids, since
-        if not since or time.monotonic() - since < self.PACK_WAY_SECONDS:
+                since = now
+        self._pack_way_closed = since, now
+        if (not since or now - since < self.PACK_WAY_SECONDS or
+                ratio <= self.safety.heal_below or
+                not self._pack_fit_to_fight(client, threats, pack)):
             return False
-        path = client.state.map.path
-        terrain = self._walk_terrain(client)
-        casters = terrain[2] if terrain is not None else frozenset()
-        if (self._escaping or ratio <= self.safety.heal_below or
-                len(pack) > self.PACK_WAY_MOST or healing_outpaced(client) or
-                self.navigation.care_holds_fire(path) or
-                any(self._dangerous(client, threat[3]) or
-                    FarmTask.out_of_league(client, threat[3]) or
-                    {WorldGraph._semantic_name(threat[3].name),
-                     WorldGraph._semantic_name(
-                         map_object_visual_name(client, threat[3]))} & casters
-                    for threat in pack)):
-            return False
-        self._pack_way, self._pack_way_closed = ids, (frozenset(), 0.0)
+        self._pack_way = frozenset(threat[3].target_id for threat in pack)
+        self._pack_way_closed = 0.0, 0.0
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("navigation-pack-in-way",
-                     f"targets={','.join(map(str, sorted(ids)))}")
+                     f"targets={','.join(map(str, sorted(self._pack_way)))}")
         return True
 
     def _blocking_passer(self, client: AtrinikClient, near) -> tuple | None:
@@ -9259,7 +9282,7 @@ class NavigateThenTask(BotTask):
         contact = (recent_hostile_contact(client, 3.0) and
                    (self._escaping or
                     not passer_contact(client, threats, passers, 3.0)))
-        pack_way = self._pack_in_way(client, pull_pack, (
+        pack_way = self._pack_in_way(client, threats, pull_pack, (
             client.state.stats.get("hp", 0) /
             max(1, client.state.stats.get("maxhp", 1))))
         hold_fire = (
@@ -9643,7 +9666,7 @@ class NavigateThenTask(BotTask):
                                 halo.add(point)
                 hard = set(self.navigation._threat_blocked)
                 self.navigation._threat_blocked.update(halo)
-                if self._pack_closes_way(client, pull_pack, ratio, hard):
+                if self._pack_closes_way(client, threats, pull_pack, ratio, hard):
                     self.navigation._threat_blocked.clear()
                     self.navigation._threat_blocked.update(hard)
                     self._pack_avoided = None
@@ -9753,7 +9776,8 @@ class NavigateThenTask(BotTask):
                     int(getattr(threat[3], "target_hp", 0) or 100),
                     threat[3].target_id))
         split = (overwhelmed and not hold_fire and not safety_hold and
-                 not seam_beside and not holding and not weapon_pack)
+                 not seam_beside and not holding and not weapon_pack and
+                 not pack_way)
         cornered = None
         if split and not escape_due:
             cornered = await self._cornered_split(

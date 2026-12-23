@@ -14489,6 +14489,18 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
         self.assertEqual(client.targets[-1][2], 500)
 
+    def test_unseen_attacker_backs_her_out_over_a_gap_in_her_trail(self):
+        # Queued steps took her two squares between two looks.
+        client, task = self._shore_corridor()
+        m = client.state.map
+        client.state.messages = [(time.time(), 2, "cc66ff", "spider misses you!")]
+        task._trail = [("/test", m.world_x + 3, m.world_y),
+                       ("/test", m.world_x + 2, m.world_y),
+                       ("/test", m.world_x, m.world_y)]
+        self._corner(task, client)
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.direct_moves, [(3, False)])
+
     def test_unseen_attacker_ends_the_defence_once_the_hits_stop(self):
         client = self._combat_client()
         client.state.map.tiles.clear()
@@ -15012,24 +15024,33 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task._last_moved_at = time.monotonic()
         return client, task
 
-    def _pack_on_the_corridor(self, *, members=2, change=None, seconds=60):
+    def _pack_on_the_corridor(self, *, members=2, change=None, during=None, seconds=60):
         """A pack stands five and more squares ahead on the dry row; one
-        tick every two seconds. Whether she went for it, her task and
-        client after ``seconds`` (she never moves: the walk is not run)."""
+        tick every two seconds, ``during`` called before each. Whether she
+        went for it, her task and client after ``seconds`` (she never moves:
+        the walk is not run)."""
         client, task = self._shore_corridor()
         m = client.state.map
         for index, spot in enumerate(((3, 8), (3, 7), (3, 9), (2, 8))[:members]):
             m.tile(*spot).objects[3] = MapObject(
                 3, 1 + index, 0, 0, name="ghoul", target_id=900 + index, target_hp=100)
+        task.navigation.graph.monster_levels.setdefault("ghoul", 1)
         if change is not None:
             change(client, task)
         start = time.monotonic()
         for tick in range(seconds // 2):
             with patch("time.monotonic", lambda: start + tick * 2.0):
                 task.navigation.route = [MapEdge("/test", "/farm", 0, 13)]
+                if during is not None:
+                    during(client, task, tick * 2)
                 asyncio.run(task._defend_while_navigating(client))
         actions = [action for action, _ in client.decisions]
         return "navigation-pack-in-way" in actions, task, client
+
+    @staticmethod
+    def _ogre(client):
+        client.state.map.tile(8, 4).objects[3] = MapObject(
+            3, 9, 0, 0, name="ogre", target_id=990, target_hp=100)
 
     def test_a_pack_that_closes_her_way_is_fought_in_the_end(self):
         # Live, on 2026-12-23: two ghouls on the corridor between two maps of
@@ -15058,6 +15079,53 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         asyncio.run(task._defend_while_navigating(client))
         self.assertFalse(task._pack_way)
 
+    def test_a_pack_in_her_way_is_not_split_side_by_side(self):
+        # Two in reach at once made her step back and forth without end.
+        _, task, client = self._pack_on_the_corridor()
+        m = client.state.map
+        m.world_x -= 2
+        m.tiles.clear()
+        for index, spot in enumerate(((7, 8), (7, 9))):
+            m.tile(*spot).objects[3] = MapObject(
+                3, 1 + index, 0, 0, name="ghoul", target_id=900 + index, target_hp=100)
+        client.decisions.clear()
+        with patch.object(task, "_retreat_step", side_effect=AssertionError("stepped back")):
+            for _ in range(3):
+                task._last_defense_action = 0.0
+                asyncio.run(task._defend_while_navigating(client))
+        self.assertTrue(client.combat[-1])
+        self.assertIn(client.targets[-1][2], (900, 901))
+
+    def test_the_pack_fight_ends_when_one_she_should_not_fight_comes(self):
+        def newcomer(client, task, second):
+            if second == 40:
+                self.assertTrue(task._pack_way)
+                task.navigation.graph.monster_levels["ogre"] = 99
+                self._ogre(client)
+        went, task, _ = self._pack_on_the_corridor(during=newcomer)
+        self.assertTrue(went)
+        self.assertFalse(task._pack_way)
+
+    def test_the_wait_for_a_pack_counts_only_while_it_closes_her_way(self):
+        def wanderer(client, task, second):
+            tiles = client.state.map.tiles
+            tiles.pop((2, 8), None)
+            if second // 10 % 2:
+                client.state.map.tile(2, 8).objects[3] = MapObject(
+                    3, 5, 0, 0, name="ghoul", target_id=905, target_hp=100)
+
+        def away(client, task, second):
+            if second == 6:
+                self.kept = dict(client.state.map.tiles)
+                client.state.map.tiles.clear()
+            elif second == 50:
+                client.state.map.tiles.update(self.kept)
+
+        # Who comes and goes does not restart it; time without them does not count.
+        self.assertTrue(self._pack_on_the_corridor(during=wanderer)[0])
+        self.assertFalse(self._pack_on_the_corridor(during=away)[0])
+        self.assertTrue(self._pack_on_the_corridor(during=away, seconds=80)[0])
+
     def test_a_pack_she_should_not_fight_is_avoided_however_long(self):
         def hurt(client, task):
             stats = client.state.stats
@@ -15070,7 +15138,11 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             client.out_of_league_kinds = {"ghoul": time.monotonic() + 600}
 
         def strong(client, task):
-            task.navigation.graph.monster_levels["ghoul"] = 99
+            task.navigation.graph.monster_levels["ogre"] = 99
+            self._ogre(client)
+
+        def unknown(client, task):
+            del task.navigation.graph.monster_levels["ghoul"]
 
         def careful(client, task):
             task.navigation.care_holds_fire = lambda path: True
@@ -15080,7 +15152,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             node.terrain = {(x, y): 1 for x in range(25) for y in range(25)}
 
         for members, change in ((4, None), (2, hurt), (2, casters), (2, out_healed),
-                                (2, strong), (2, careful), (2, way_round)):
+                                (2, strong), (2, unknown), (2, careful),
+                                (2, way_round)):
             with self.subTest(members=members, change=change):
                 went, _, client = self._pack_on_the_corridor(members=members, change=change)
                 self.assertFalse(went)
