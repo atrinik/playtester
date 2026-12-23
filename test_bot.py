@@ -12600,6 +12600,106 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn("invisible-retreat",
                       [action for action, _ in client.recorded])
 
+    def _under_unseen_fire(self, *, hp=598, bystander=None, outpaced=False,
+                           hit="ghoul misses you!"):
+        """Where she stands over two minutes of hits from nothing in view."""
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        node = MapNode(path="/test", width=60, height=24)
+        node.terrain = {(x, y): 1 for x in range(60) for y in (1, 2, 3)}
+        task.map_node = node
+        task.map_bounds = (60, 24)
+        task.patrol = [(16, 2), (24, 2)]
+        m = client.state.map
+        m.world_y = 1
+        start = time.monotonic()
+        # North of her is wall; the square she stood on before is known, but
+        # too old to go back to.
+        task._invisible_escape_direction = 1
+        task._last_threat_origin = ("/test", 20, 1, start - 60)
+        task._safe_position_history.append(("/test", 21, 1, start - 30))
+        visited, farmed_on = [], []
+        ask = task.unseen_farm_on
+        task.unseen_farm_on = lambda *args: (
+            farmed_on.append(ask(*args)) or farmed_on[-1])
+        for tick in range(60):
+            now = start + tick * 2.1
+            with patch("time.monotonic", lambda: now), patch(
+                    "time.time", lambda: 1_800_000_000.0 + now), patch(
+                    f"{FarmTask.__module__}.healing_outpaced",
+                    lambda client: outpaced):
+                client.state.stats["hp"] = hp
+                client.state.messages = [
+                    (time.time(), 2, "ff0000", hit)]
+                m.tiles.clear()
+                if bystander is not None:
+                    # With no x of its own, it keeps beside her.
+                    x, y, name = bystander
+                    x = m.world_x if x is None else x
+                    m.tile(8 + x - m.world_x, 8 + y - m.world_y).objects[3] = (
+                        MapObject(3, 1, 0, 0, name=name, target_id=300,
+                                  target_hp=100))
+                count = len(client.direct_moves)
+                asyncio.run(task.tick(client))
+            for direction, _ in client.direct_moves[count:]:
+                dx, dy = c.DIRECTION_DELTAS[direction]
+                if (m.world_x + dx, m.world_y + dy) in node.terrain:
+                    m.world_x += dx
+                    m.world_y += dy
+            visited.append(m.world_x)
+        return visited, farmed_on
+
+    def test_farm_goes_on_under_an_attacker_that_stays_out_of_view(self):
+        # Live, on 2026-12-23: a ghoul hit her over a map border, unseen. Her
+        # last step back led into a wall, and she stood there ten minutes. A
+        # creature far off that did not hit her changes nothing.
+        for bystander in (None, (20, -4, "skeleton priest")):
+            with self.subTest(bystander=bystander):
+                visited, farmed_on = self._under_unseen_fire(bystander=bystander)
+                self.assertFalse(any(farmed_on[:4]))
+                for late in (visited[20:40], visited[40:]):
+                    self.assertGreater(len(set(late)), 3, late)
+
+    def test_farm_does_not_go_on_unseen_when_hurt_or_out_healed(self):
+        for case in ({"hp": 300}, {"outpaced": True},
+                     {"bystander": (20, -4, "ghoul")},
+                     # Close by, whatever its name; and a shooter, whose
+                     # hits name only the missile.
+                     {"bystander": (None, -1, "skeleton priest")},
+                     {"bystander": (20, -4, "skeleton priest"),
+                      "hit": "arrow hit you for 9 damage."}):
+            with self.subTest(case):
+                asked = self._under_unseen_fire(**case)[1]
+                self.assertTrue(asked)
+                self.assertFalse(any(asked))
+
+    def test_a_creature_only_a_map_names_is_no_missile(self):
+        from .tasks import authored_monster_speeds
+        client = self._combat_client()
+        client.world_graph = built_graph()
+        self.assertNotIn("charred treant", authored_monster_speeds())
+        task = self._corridor_retreat(client)
+        m = client.state.map
+        m.tiles.clear()
+        m.tile(16, 8).objects[3] = MapObject(3, 1, 0, 0, name="ghoul",
+                                             target_id=300, target_hp=100)
+        start = time.monotonic()
+        for hit, farms in (("charred treant hit you for 9 damage.", True),
+                           ("arrow hit you for 9 damage.", False)):
+            with self.subTest(hit):
+                client.state.messages = [(time.time(), 2, "ff0000", hit)]
+                task._unseen_contact = (m.path, start - 20, start - 1)
+                self.assertEqual(task.unseen_farm_on(client, start), farms)
+
+    def test_retreat_from_the_unseen_leaves_a_dead_end(self):
+        client = self._combat_client()
+        task = self._corridor_retreat(client)
+        client.state.map.world_y = 1
+        task._invisible_escape_direction = 1
+        self.assertFalse(task._invisible_step_open(client, 1))
+        self.assertTrue(asyncio.run(task.invisible_contact_retreat(client)))
+        self.assertTrue(client.direct_moves)
+
     def test_farm_tick_takes_no_retreat_for_an_ailment_tick(self):
         client = self._combat_client()
         task = self._corridor_retreat(client)
@@ -14389,6 +14489,52 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
         self.assertEqual(client.targets[-1][2], 500)
 
+    def _back_out(self, gaps, *, refused=(), steps=4):
+        """The squares she stands on while an unseen attacker keeps hitting
+        her on a two-wide way, her trail's squares ``gaps`` before her."""
+        client, task = self._shore_corridor()
+        m = client.state.map
+        node = task.navigation.graph.nodes["/test"]
+        node.terrain = {(x, y): int(y in (12, 13)) for x in range(25) for y in range(25)}
+        m.world_x = 10
+        client.state.messages = [(time.time(), 2, "cc66ff", "spider misses you!")]
+        task._trail = [("/test", 10 + gap, m.world_y) for gap in (*gaps, 0)]
+        self._corner(task, client)
+        stood = [(m.world_x, m.world_y)]
+        start = time.monotonic()
+        for tick in range(steps):
+            sent = len(client.direct_moves)
+            with patch("time.monotonic", lambda: start + tick * 3.0):
+                asyncio.run(task._defend_while_navigating(client))
+            if len(client.direct_moves) == sent or not client.direct_moves[-1][0]:
+                continue
+            dx, dy = c.DIRECTION_DELTAS[client.direct_moves[-1][0]]
+            if (m.world_x + dx, m.world_y + dy) not in refused:
+                m.world_x += dx
+                m.world_y += dy
+                task._record_trail(client)
+                stood.append((m.world_x, m.world_y))
+        return stood, client
+
+    def test_unseen_attacker_backs_her_out_over_a_gap_in_her_trail(self):
+        # Queued steps took her two or three squares between two looks. Each
+        # step goes farther back: she never paces.
+        for gaps in ((6, 4, 2), (6, 3), (5, 4, 2), (6, 5, 4, 3, 2, 1)):
+            with self.subTest(gaps=gaps):
+                stood, _ = self._back_out(gaps)
+                self.assertEqual([x for x, _ in stood], [10, 11, 12, 13, 14])
+
+    def test_unseen_attacker_retreat_goes_round_a_square_that_refuses_her(self):
+        stood, _ = self._back_out((6, 4, 2), refused={(11, 13)}, steps=6)
+        self.assertGreaterEqual(stood[-1][0], 13)
+        self.assertEqual(sorted(x for x, _ in stood), [x for x, _ in stood])
+
+    def test_unseen_attacker_she_cannot_back_out_from_is_logged_once(self):
+        stood, client = self._back_out(())
+        self.assertEqual(len(stood), 1)
+        self.assertEqual([action for action, _ in client.decisions].count(
+            "navigation-unseen-attacker-hold"), 1)
+
     def test_unseen_attacker_ends_the_defence_once_the_hits_stop(self):
         client = self._combat_client()
         client.state.map.tiles.clear()
@@ -14911,6 +15057,141 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task._last_position = (m.path, m.world_x, m.world_y)
         task._last_moved_at = time.monotonic()
         return client, task
+
+    def _pack_on_the_corridor(self, *, members=2, change=None, during=None, seconds=60):
+        """A pack stands five and more squares ahead on the dry row; one
+        tick every two seconds, ``during`` called before each. Whether she
+        went for it, her task and client after ``seconds`` (she never moves:
+        the walk is not run)."""
+        client, task = self._shore_corridor()
+        m = client.state.map
+        for index, spot in enumerate(((3, 8), (3, 7), (3, 9), (2, 8))[:members]):
+            m.tile(*spot).objects[3] = MapObject(
+                3, 1 + index, 0, 0, name="ghoul", target_id=900 + index, target_hp=100)
+        task.navigation.graph.monster_levels.setdefault("ghoul", 1)
+        if change is not None:
+            change(client, task)
+        start = time.monotonic()
+        for tick in range(seconds // 2):
+            with patch("time.monotonic", lambda: start + tick * 2.0):
+                task.navigation.route = [MapEdge("/test", "/farm", 0, 13)]
+                if during is not None:
+                    during(client, task, tick * 2)
+                asyncio.run(task._defend_while_navigating(client))
+        actions = [action for action, _ in client.decisions]
+        return "navigation-pack-in-way" in actions, task, client
+
+    @staticmethod
+    def _ogre(client):
+        client.state.map.tile(8, 4).objects[3] = MapObject(
+            3, 9, 0, 0, name="ogre", target_id=990, target_hp=100)
+
+    def test_a_pack_that_closes_her_way_is_fought_in_the_end(self):
+        # Live, on 2026-12-23: two ghouls on the corridor between two maps of
+        # her own farm; she avoided them for six minutes, till sent at them.
+        went, task, client = self._pack_on_the_corridor(seconds=20)
+        self.assertFalse(went)
+        self.assertTrue(task.navigation._threat_blocked)
+        went, task, client = self._pack_on_the_corridor()
+        self.assertTrue(went)
+        # Her way is open again, and in reach they are fought.
+        self.assertFalse(task.navigation._threat_blocked)
+        self.assertFalse(client.targets)
+        m = client.state.map
+        m.world_x -= 2
+        m.tiles.clear()
+        for x in (5, 6, 7):
+            m.tiles.clear()
+            m.tile(x, 8).objects[3] = MapObject(
+                3, 1, 0, 0, name="ghoul", target_id=900, target_hp=100)
+            task._last_defense_action = 0.0
+            asyncio.run(task._defend_while_navigating(client))
+        self.assertEqual(client.targets[-1][2], 900)
+        self.assertTrue(client.combat[-1])
+        # Once none of them is in reach, a pack is avoided again.
+        m.tiles.clear()
+        asyncio.run(task._defend_while_navigating(client))
+        self.assertFalse(task._pack_way)
+
+    def test_a_pack_in_her_way_is_not_split_side_by_side(self):
+        # Two in reach at once made her step back and forth without end.
+        _, task, client = self._pack_on_the_corridor()
+        m = client.state.map
+        m.world_x -= 2
+        m.tiles.clear()
+        for index, spot in enumerate(((7, 8), (7, 9))):
+            m.tile(*spot).objects[3] = MapObject(
+                3, 1 + index, 0, 0, name="ghoul", target_id=900 + index, target_hp=100)
+        client.decisions.clear()
+        with patch.object(task, "_retreat_step", side_effect=AssertionError("stepped back")):
+            for _ in range(3):
+                task._last_defense_action = 0.0
+                asyncio.run(task._defend_while_navigating(client))
+        self.assertTrue(client.combat[-1])
+        self.assertIn(client.targets[-1][2], (900, 901))
+
+    def test_the_pack_fight_ends_when_one_she_should_not_fight_comes(self):
+        def newcomer(client, task, second):
+            if second == 40:
+                self.assertTrue(task._pack_way)
+                task.navigation.graph.monster_levels["ogre"] = 99
+                self._ogre(client)
+        went, task, _ = self._pack_on_the_corridor(during=newcomer)
+        self.assertTrue(went)
+        self.assertFalse(task._pack_way)
+
+    def test_the_wait_for_a_pack_counts_only_while_it_closes_her_way(self):
+        def wanderer(client, task, second):
+            tiles = client.state.map.tiles
+            tiles.pop((2, 8), None)
+            if second // 10 % 2:
+                client.state.map.tile(2, 8).objects[3] = MapObject(
+                    3, 5, 0, 0, name="ghoul", target_id=905, target_hp=100)
+
+        def away(client, task, second):
+            if second == 6:
+                self.kept = dict(client.state.map.tiles)
+                client.state.map.tiles.clear()
+            elif second == 50:
+                client.state.map.tiles.update(self.kept)
+
+        # Who comes and goes does not restart it; time without them does not count.
+        self.assertTrue(self._pack_on_the_corridor(during=wanderer)[0])
+        self.assertFalse(self._pack_on_the_corridor(during=away)[0])
+        self.assertTrue(self._pack_on_the_corridor(during=away, seconds=80)[0])
+
+    def test_a_pack_she_should_not_fight_is_avoided_however_long(self):
+        def hurt(client, task):
+            stats = client.state.stats
+            stats["hp"] = int(stats["maxhp"] * task.safety.heal_below) - 1
+
+        def casters(client, task):
+            task.navigation.graph.nodes["/test"].caster_identities.add("ghoul")
+
+        def out_healed(client, task):
+            client.out_of_league_kinds = {"ghoul": time.monotonic() + 600}
+
+        def strong(client, task):
+            task.navigation.graph.monster_levels["ogre"] = 99
+            self._ogre(client)
+
+        def unknown(client, task):
+            del task.navigation.graph.monster_levels["ghoul"]
+
+        def careful(client, task):
+            task.navigation.care_holds_fire = lambda path: True
+
+        def way_round(client, task):
+            node = task.navigation.graph.nodes["/test"]
+            node.terrain = {(x, y): 1 for x in range(25) for y in range(25)}
+
+        for members, change in ((4, None), (2, hurt), (2, casters), (2, out_healed),
+                                (2, strong), (2, unknown), (2, careful),
+                                (2, way_round)):
+            with self.subTest(members=members, change=change):
+                went, _, client = self._pack_on_the_corridor(members=members, change=change)
+                self.assertFalse(went)
+                self.assertFalse(client.targets)
 
     def test_held_fire_halo_yields_once_it_alone_closes_the_route(self):
         client, task = self._shore_corridor()
@@ -15558,7 +15839,34 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             "lava golem")
         self.assertEqual(task._outclassed_ids(client, threats), set())
 
-    def test_a_spawn_rerolled_from_map_difficulty_is_never_outclassed(self):
+    def test_rats_rolled_from_an_easy_map_are_no_pack(self):
+        # Live, on 2026-12-23, at level 66: two big rats, their levels
+        # rolled from a map of difficulty 3, held her for twelve minutes.
+        graph = built_graph()
+        path = "/shattered_islands/world_0_68_-1"
+        self.assertTrue(graph.level_rerolled("big rat", map_path=path))
+        self.assertEqual(graph.highest_level("big rat", map_path=path), 7)
+        self.assertEqual(graph.highest_level(
+            "ghoul", map_path="/shattered_islands/world_2_67_-2"), 79)
+        client = self._combat_client()
+        m = client.state.map
+        m.tiles.clear()
+        m.path, m.world_x, m.world_y = path, 10, 19
+        task = NavigateThenTask(
+            graph, "/shattered_islands/world_1_67_-2",
+            BuyGroundItemsTask(r"^staple food$", 5), combat_approach=True)
+        threats = []
+        for target_id, x, y in ((950, 10, 13), (951, 8, 14)):
+            rat = MapObject(3, 1, 0, 0, name="big rat", target_id=target_id,
+                            target_hp=100)
+            view = 8 + x - 10, 8 + y - 19
+            m.tile(*view).objects[3] = rat
+            threats.append((6, *view, rat))
+        for level, outclassed in ((66, {950, 951}), (15, set())):
+            client.state.stats["level"] = level
+            self.assertEqual(task._outclassed_ids(client, threats), outclassed)
+
+    def test_a_spawn_rerolled_from_a_hard_map_is_not_outclassed(self):
         """world_2_67_-2 (difficulty 60) spawns ghouls authored at a low
         level with item_condition: the server rerolls their level from the
         map's difficulty, so at level 37 she does not discount them."""
@@ -15760,8 +16068,10 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             self._golem_at(client, 17, target_id=902)
 
         def rerolled(client, task):
-            task.navigation.graph.level_rerolled = (
-                lambda *names, **kwargs: True)
+            # From a map of difficulty 60: up to level 79 for all she knows.
+            graph, path = task.navigation.graph, client.state.map.path
+            graph.nodes[path].difficulty = 60
+            graph.map_rerolled_monsters[path] = {"lava golem"}
 
         for level, change in ((50, rerolled), (50, out_healed), (50, hurt), (50, company),
                               (58, None), (0, None)):
@@ -17059,7 +17369,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         client.state = GameState(phase="playing", player_tag=7)
         client.state.map = MapState(
             path=(IncunaApartmentTutorialTask.APARTMENT_MAP + "/Sera"),
-            world_x=11, world_y=12, player_x=8, player_y=8,
+            world_x=11, world_y=11, player_x=8, player_y=8,
         )
         client.moves, client.applied = [], []
 
@@ -17071,7 +17381,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
         client.move_to_view, client.apply = move_to_view, apply
         asyncio.run(task.tick(client))
-        self.assertEqual(client.moves, [(8, 7)])
+        self.assertEqual(client.moves, [(7, 8)])
         client.state.place_item(Item(90, name="hammock to reality"), 0)
         asyncio.run(task.tick(client))
         self.assertEqual(client.applied, [90])
@@ -21581,6 +21891,69 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 if place is not None:
                     self.assertIn(place.map_path, graph.nodes)
 
+    def _authored_at(self, path, name):
+        """The squares of ``path`` with an object, or a spawn of one, called
+        ``name``."""
+        squares, stack, message = set(), [], False
+        for line in (CONTENT_ROOT / f"maps{path}").read_text(
+                encoding="latin-1").splitlines():
+            if message:
+                message = line != "endmsg"
+            elif line == "msg":
+                message = True
+            elif line.startswith("arch "):
+                stack.append({})
+            elif line == "end":
+                obj = stack.pop()
+                if obj.get("name") == name:
+                    root = stack[0] if stack else obj
+                    # A spawn's own square may follow what it spawns.
+                    root.setdefault("found", True)
+                if not stack and obj.get("found"):
+                    squares.add((int(obj.get("x", 0)), int(obj.get("y", 0))))
+            elif stack and " " in line:
+                key, value = line.split(" ", 1)
+                stack[-1][key] = value
+        return squares
+
+    def test_every_quest_npc_stands_where_she_looks_for_it(self):
+        # Live, on 2026-12-23, the apartment steward had moved to the next
+        # map, and she said hello to a sign.
+        for name, place in NPC.items():
+            with self.subTest(name):
+                squares = self._authored_at(
+                    place.map_path, name.partition(" (")[0])
+                self.assertTrue(any(
+                    max(abs(x - place.x), abs(y - place.y)) <= 1
+                    for x, y in squares), squares)
+
+    def test_a_hand_in_to_another_npc_has_replies_of_its_own(self):
+        # Live, on 2026-12-23, she met the priest with the guard's replies.
+        catalog = load_catalog()
+        for quest, policy in POLICIES.items():
+            for name, part in policy.parts.items():
+                if (not part.turnin_npc or not part.action.choices or
+                        part.turnin_npc == part.action.npc):
+                    continue
+                with self.subTest(f"{quest}: {name}"):
+                    self.assertTrue(part.turnin_choices)
+                    needed = dialogue_choices(
+                        catalog[quest], part.turnin_npc, action="complete",
+                        uid=part.turnin_uid)
+                    self.assertTrue(needed)
+                    self.assertLessEqual(set(needed), set(part.turnin_choices))
+
+    def test_the_apartment_lesson_uses_its_portal_and_hammock(self):
+        lesson = IncunaApartmentTutorialTask
+        self.assertIn(lesson.PORTAL_XY, self._authored_at(
+            lesson.INCUNA_MAP, "Incuna beach nook portal"))
+        self.assertIn(lesson.HAMMOCK_XY, self._authored_at(
+            lesson.APARTMENT_MAP, "hammock to reality"))
+        self.assertEqual(NPC["Elara Harth"].map_path, lesson.INCUNA_MAP)
+        self.assertTrue(built_graph().route_points(
+            "/shattered_islands/world_4_85", (5, 12),
+            lesson.INCUNA_MAP, [lesson.PORTAL_XY]))
+
     def test_lost_memories_uses_quest_sam_not_departure_sam(self):
         dockside = (CONTENT_ROOT /
                     "maps/shattered_islands/world_4_85").read_text()
@@ -22459,6 +22832,25 @@ class NavigationTests(unittest.TestCase):
         graph.nodes["/a"].edges.append(edge)
         crossings = [(e.x, e.y) for e, _ in graph._tile_transitions(edge, (2, 2))]
         self.assertIn((3, 2), crossings)
+
+    def test_she_leaves_an_unwalkable_square_over_the_border_beside_it(self):
+        # Live, on 2026-12-23: she stood in water at a border, with land only
+        # on the next map; no route led anywhere, and the farm was blamed.
+        graph = WorldGraph()
+        for path in ("/a", "/b"):
+            graph.nodes[path] = MapNode(path, width=3, height=5)
+        water = {(x, y): 2 for x in range(3) for y in range(5)}
+        graph.nodes["/a"].terrain = {**water, (0, 0): 1}
+        graph.nodes["/b"].terrain = {**water, (0, 2): 1, (1, 2): 1}
+        graph.nodes["/a"].edges.append(MapEdge("/a", "/b", 3, 2, kind="tile"))
+        route = graph.route_points("/a", (2, 2), "/b", [])
+        self.assertEqual([(edge.x, edge.y) for edge in route], [(3, 2)])
+        self.assertTrue(graph.local_path("/a", (2, 2), (3, 2)))
+        # Nobody else departs from water: with land to walk to on her own
+        # map she walks there first.
+        graph.nodes["/a"].terrain[(1, 2)] = 1
+        graph._component_cache.clear()
+        self.assertEqual(graph._tile_transitions(route[0], (1, 2)), [])
 
     def test_a_walk_on_exit_is_never_a_seam_departure(self):
         from . import route_events

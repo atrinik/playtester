@@ -1617,6 +1617,27 @@ class WorldGraph:
         return any(normalized & self.map_rerolled_monsters.get(path, set())
                    for path in paths)
 
+    def highest_level(self, *identities: str, map_path: str) -> int:
+        """The highest level this monster can have on this map or one tiled
+        to it, 0 when unknown: its authored level, or the most the server
+        rolls from the difficulty of a map that rerolls it (spawn_point.c:
+        one above the purple of exp.c's level_color, which is within a
+        quarter and 4 of the difficulty)."""
+        level = self.monster_level(*identities, map_path=map_path)
+        if not self.level_rerolled(*identities, map_path=map_path):
+            return level
+        normalized = {self._semantic_name(value) for value in identities if value}
+        node = self.nodes.get(map_path)
+        for path in (map_path, *(edge.destination for edge in getattr(node, "edges", ())
+                                 if edge.kind == "tile")):
+            if not normalized & self.map_rerolled_monsters.get(path, set()):
+                continue
+            difficulty = int(getattr(self.nodes.get(path), "difficulty", 0) or 0)
+            if difficulty <= 0:
+                return 0
+            level = max(level, difficulty * 5 // 4 + 4)
+        return level
+
     def is_monster(self, name: str) -> bool:
         """Whether a name (as in "<name> hit you") is an authored monster
         kind: a monster archetype, or a monster placed on a map, by name,
@@ -2038,8 +2059,13 @@ class WorldGraph:
                                    point))
         else:
             beside = []
+        # Nothing walkable leads to the crossing, but she stands beside it on
+        # a square of no authored way (water, say): one step takes her over.
+        no_way = [start] if (
+            exceptional_start and (outside_x or outside_y) and
+            max(abs(start[0] - goal[0]), abs(start[1] - goal[1])) == 1) else []
         if not candidates and not beside:
-            return []
+            return no_way
         if start in candidates or (not candidates and start in beside):
             return [start]
         walkability = bytes(
@@ -2074,7 +2100,7 @@ class WorldGraph:
             if result.status == "found":
                 break
         if result is None or result.status != "found":
-            return []
+            return no_way
         return [(state % node.width, state // node.width)
                 for state in result.path]
 
@@ -2173,6 +2199,16 @@ class WorldGraph:
             edge.source, start, allow_locked=allow_locked)
         crossings: list[tuple[tuple[int, int], tuple[int, int],
                               tuple[int, int]]] = []
+
+        def departs(point: tuple[int, int]) -> bool:
+            # Her component can hold her own statically blocked live square,
+            # which is no departure, unless it is all she can reach here.
+            # Live, on 2026-12-23, she stood in shallow water at a border,
+            # found no way anywhere, and left her best farm for a week.
+            return point in component and (
+                len(component) == 1 or
+                source.walkable(*point, allow_locked=allow_locked))
+
         west, east = edge.x < 0, edge.x >= source.width
         north, south = edge.y < 0, edge.y >= source.height
         if (west or east) and (north or south):
@@ -2188,10 +2224,7 @@ class WorldGraph:
             outside_x = -1 if west else source.width
             arrival_x = destination.width - 1 if west else 0
             for y in range(min(source.height, destination.height)):
-                # Her component can hold her own statically blocked live
-                # square, which is no departure (``viable``).
-                if (column, y) in component and source.walkable(
-                        column, y, allow_locked=allow_locked):
+                if departs((column, y)):
                     crossings.append(((outside_x, y), (column, y), (arrival_x, y)))
                     continue
                 for row in (y - 1, y + 1):
@@ -2203,8 +2236,7 @@ class WorldGraph:
             outside_y = -1 if north else source.height
             arrival_y = destination.height - 1 if north else 0
             for x in range(min(source.width, destination.width)):
-                if (x, row) in component and source.walkable(
-                        x, row, allow_locked=allow_locked):
+                if departs((x, row)):
                     crossings.append(((x, outside_y), (x, row), (x, arrival_y)))
                     continue
                 for column in (x - 1, x + 1):
@@ -2214,8 +2246,7 @@ class WorldGraph:
         if not crossings:
             return []
         viable = [item for item in crossings
-                  if item[1] in component and source.walkable(
-                      *item[1], allow_locked=allow_locked) and
+                  if departs(item[1]) and
                   destination.walkable(
                       *item[2], allow_locked=allow_locked) and
                   item[2] not in destination.occupied and
@@ -7057,6 +7088,10 @@ class NavigateThenTask(BotTask):
     RESUME_SP_SHARE = 0.5
     # A held-fire halo that alone leaves no route yields after this long.
     HALO_YIELD_SECONDS = 5.0
+    # A pack whose avoidance alone has closed her way this long is fought
+    # through, if it is at most PACK_WAY_MOST strong (_pack_in_way).
+    PACK_WAY_SECONDS = 20.0
+    PACK_WAY_MOST = 3
     # A pack avoidance replans once for a halo; its ticks this close
     # together are one avoidance, which replans only for new halo squares.
     PACK_AVOID_MEMORY_SECONDS = 2.0
@@ -7211,6 +7246,8 @@ class NavigateThenTask(BotTask):
         self._retreat_blocked: set[tuple[str, int, int]] = set()
         self._retreat_blocked_at: dict[tuple[str, int, int], float] = {}
         self._trail: list[tuple[str, int, int]] = []
+        # Where she last could not back out from an unseen attacker (logged once).
+        self._unseen_hold_at: tuple[str, int, int] | None = None
         # The square her planned route leaves the current map by, kept for
         # this map while a pack avoidance or a failed plan clears the route
         # (_way_out): her retreat steps prefer making progress towards it.
@@ -7228,6 +7265,10 @@ class NavigateThenTask(BotTask):
         self._hold_fire_signature: tuple[tuple[int, int, int], ...] = ()
         # Held-fire creatures whose halo has yielded to a closed route.
         self._halo_yield: set[int] = set()
+        # The pack she fights because it closed her way (_pack_in_way), and
+        # since when avoiding packs has closed it and when that was last so.
+        self._pack_way: frozenset[int] = frozenset()
+        self._pack_way_closed = 0.0, 0.0
         # Since when held-fire halos alone have closed the local route.
         self._halo_closed_since = 0.0
         self._halo_closed_for: frozenset[int] = frozenset()
@@ -7797,26 +7838,47 @@ class NavigateThenTask(BotTask):
         learned and reset the same two blocks. Backing out draws an aggressive
         attacker into view, where the cornered rule fights it; defending keeps
         these steps from restarting the cornered clock.
+
+        Queued steps can take her two squares or more between two looks, so
+        the trail has gaps: she takes the first step towards its last square.
+        Live, on 2026-12-23, she stood seven minutes on a dark crossing with
+        two attackers unseen in front of her.
         """
         m = client.state.map
         now = time.monotonic()
         if self._retreat_step_pending(client, now):
             return True
-        node = getattr(self.navigation.graph, "nodes", {}).get(m.path)
-        if node is None or len(self._trail) < 2:
-            return False
-        path, x, y = self._trail[-2]
-        dx, dy = x - m.world_x, y - m.world_y
-        direction = next((
-            value for value, delta in c.DIRECTION_DELTAS.items()
-            if value and delta == (dx, dy)), 0)
-        if (path != m.path or not direction or
-                (path, x, y) in self._retreat_blocked or
-                (x, y) in node.occupied or
-                not node.walkable(
-                    x, y, allow_locked=self.navigation._allow_locked(client))):
-            return False
         recorder = getattr(client, "record_action", None)
+        node = getattr(self.navigation.graph, "nodes", {}).get(m.path)
+        here = m.world_x, m.world_y
+        locked = self.navigation._allow_locked(client)
+        blocked = {(x, y) for path, x, y in self._retreat_blocked if path == m.path}
+        # A square that refused her step is no way back; the one before may be.
+        while (len(self._trail) >= 2 and self._trail[-2][0] == m.path and
+               self._trail[-2][1:] in blocked):
+            del self._trail[-2]
+        direction, x, y = 0, *here
+        if len(self._trail) >= 2 and self._trail[-2][0] == m.path and node is not None:
+            x, y = self._trail[-2][1:]
+            if max(abs(x - here[0]), abs(y - here[1])) > 1:
+                way = self.navigation.graph.local_path(
+                    m.path, here, (x, y), allow_locked=locked, excluded=blocked)
+                if way and len(way) > 1:
+                    x, y = way[1][:2]
+                    # Part of her trail from now on: arriving there takes her
+                    # back along it, not forward again.
+                    self._trail.insert(-1, (m.path, x, y))
+            direction = next((
+                value for value, delta in c.DIRECTION_DELTAS.items()
+                if value and delta == (x - here[0], y - here[1])), 0)
+        if (not direction or (x, y) in node.occupied or
+                not node.walkable(x, y, allow_locked=locked)):
+            if recorder is not None and self._unseen_hold_at != (m.path, *here):
+                self._unseen_hold_at = (m.path, *here)
+                recorder("navigation-unseen-attacker-hold",
+                         f"trail={self._trail[-3:]} blocked={sorted(blocked)[:6]}")
+            return False
+        self._unseen_hold_at = None
         if recorder is not None:
             recorder("navigation-unseen-attacker-retreat",
                      f"direction={direction} to={x},{y}")
@@ -8189,10 +8251,11 @@ class NavigateThenTask(BotTask):
 
         One is outclassed when its authored level (the world graph's, for
         this map and the maps tiled to it) is known and more than
-        OUTCLASSED_LEVEL_GAP below hers. An unknown level always counts, as
-        does a monster whose spawn rerolls its level from the map's
-        difficulty (WorldGraph.level_rerolled) and an authored caster of
-        the map. OUTCLASSED_PACK or more of them within 4 tiles count
+        OUTCLASSED_LEVEL_GAP below hers; for a monster whose spawn rerolls
+        its level from the map's difficulty, the highest it can roll
+        (WorldGraph.highest_level; live, on 2026-12-23, two big rats of a
+        difficulty 3 map held her, at level 66, for twelve minutes). An
+        unknown level always counts, as does an authored caster of the map. OUTCLASSED_PACK or more of them within 4 tiles count
         again: none is outclassed then, unless ``futile`` (her spell cannot
         hurt it) holds for every one of them (owner decision, 2026-12-11:
         a pack her spell cannot hurt is passed as its members are).
@@ -8206,11 +8269,10 @@ class NavigateThenTask(BotTask):
         their 102 attacks missed.
         """
         player_level = int(client.state.stats.get("level", 0) or 0)
-        resolver = getattr(graph, "monster_level", None)
+        resolver = getattr(graph, "highest_level", None)
         if resolver is None or player_level <= cls.OUTCLASSED_LEVEL_GAP:
             return set()
         m = client.state.map
-        rerolled = getattr(graph, "level_rerolled", None)
         node = getattr(graph, "nodes", {}).get(m.path)
         # Casters of this map and of the maps tiled to it, as for levels.
         casters = area_caster_identities(node, tiled_neighbours(graph, node))
@@ -8219,9 +8281,7 @@ class NavigateThenTask(BotTask):
             obj = threat[3]
             visual = map_object_visual_name(client, obj)
             if ({WorldGraph._semantic_name(obj.name),
-                 WorldGraph._semantic_name(visual)} & casters or
-                    (rerolled is not None and
-                     rerolled(obj.name, visual, map_path=m.path))):
+                 WorldGraph._semantic_name(visual)} & casters):
                 continue
             level = resolver(obj.name, visual, map_path=m.path)
             if 0 < level < player_level - cls.OUTCLASSED_LEVEL_GAP:
@@ -8346,7 +8406,7 @@ class NavigateThenTask(BotTask):
         and only while nothing else is about: she is committed to no other,
         none but passers-by is within PASSER_CLEAR, she is at or above her
         heal line, on no care crossing or critical escape, and it is in her
-        league (an authored level under DANGEROUS_LEVEL_GAP above hers, not
+        league (a highest level under DANGEROUS_LEVEL_GAP above hers, not
         a kind that out-healed her). It stays her fight while it is in
         reach and alone, down to her flee line."""
         held, self._way_blocker_id = self._way_blocker_id, 0
@@ -8370,14 +8430,9 @@ class NavigateThenTask(BotTask):
                      else self.safety.heal_below):
             return None
         if held != obj.target_id:
-            resolver = getattr(self.navigation.graph, "monster_level", None)
+            resolver = getattr(self.navigation.graph, "highest_level", None)
             level = resolver(obj.name, map_object_visual_name(client, obj),
                              map_path=m.path) if resolver else 0
-            rerolled = getattr(self.navigation.graph, "level_rerolled", None)
-            if (rerolled is not None and rerolled(
-                    obj.name, map_object_visual_name(client, obj),
-                    map_path=m.path)):
-                return None  # its authored level says nothing
             if (not 0 < level < int(stats.get("level", 0) or 0) +
                     self.DANGEROUS_LEVEL_GAP or
                     FarmTask.out_of_league(client, obj) or
@@ -8389,6 +8444,73 @@ class NavigateThenTask(BotTask):
                          f"target={obj.target_id} level={level}")
         self._way_blocker_id = obj.target_id
         return entry
+
+    def _pack_in_way(self, client: AtrinikClient, threats, pack, ratio: float) -> bool:
+        """Whether she fights the pack that closed her way (_pack_closes_way
+        started it) rather than avoid or split it: while one of it is in
+        reach and all about are fit to fight, down to her flee line."""
+        if self._pack_way and (
+                ratio <= self.safety.flee_below or
+                not any(threat[3].target_id in self._pack_way for threat in pack) or
+                not self._pack_fit_to_fight(client, threats, pack)):
+            self._pack_way = frozenset()
+        return bool(self._pack_way)
+
+    def _pack_fit_to_fight(self, client: AtrinikClient, threats, pack) -> bool:
+        """At most PACK_WAY_MOST of them, and of all within PASSER_CLEAR none
+        of unknown level, far above hers, of a kind that out-healed her or a
+        caster of the map; her heals keep up, and it is no care crossing or
+        critical escape."""
+        m = client.state.map
+        terrain = self._walk_terrain(client)
+        casters = terrain[2] if terrain is not None else frozenset()
+        resolver = getattr(self.navigation.graph, "highest_level", None)
+        if (resolver is None or self._escaping or len(pack) > self.PACK_WAY_MOST or
+                healing_outpaced(client) or self.navigation.care_holds_fire(m.path)):
+            return False
+        for distance, _, _, obj in threats:
+            visual = map_object_visual_name(client, obj)
+            if distance <= self.PASSER_CLEAR and (
+                    not resolver(obj.name, visual, map_path=m.path) or
+                    self._dangerous(client, obj) or
+                    FarmTask.out_of_league(client, obj) or
+                    {WorldGraph._semantic_name(obj.name),
+                     WorldGraph._semantic_name(visual)} & casters):
+                return False
+        return True
+
+    def _pack_closes_way(self, client: AtrinikClient, threats, pack, ratio: float,
+                         hard: set[tuple[int, int]]) -> bool:
+        """Whether she fights this pack from now on: at or above her heal
+        line, with the pack fit to fight, once avoiding packs here (the halo
+        beyond ``hard``) has closed her way for PACK_WAY_SECONDS, whoever of
+        them came and went.
+
+        Live, on 2026-12-23: two ghouls stood on the corridor between two
+        maps of her own farm, and she stood in front of them until she was
+        sent at them by hand."""
+        now = time.monotonic()
+        since, last = self._pack_way_closed
+        if now - last > self.PACK_AVOID_MEMORY_SECONDS:
+            since = 0.0  # no pack was avoided in between
+        if self.navigation.route:
+            # Without a route (one is being planned) nothing new is known.
+            if not self._halo_alone_closes_route(client, hard):
+                since = 0.0
+            elif not since:
+                since = now
+        self._pack_way_closed = since, now
+        if (not since or now - since < self.PACK_WAY_SECONDS or
+                ratio <= self.safety.heal_below or
+                not self._pack_fit_to_fight(client, threats, pack)):
+            return False
+        self._pack_way = frozenset(threat[3].target_id for threat in pack)
+        self._pack_way_closed = 0.0, 0.0
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("navigation-pack-in-way",
+                     f"targets={','.join(map(str, sorted(self._pack_way)))}")
+        return True
 
     def _blocking_passer(self, client: AtrinikClient, near) -> tuple | None:
         """The passer-by among ``near`` that blocks her way, or None.
@@ -9182,9 +9304,12 @@ class NavigateThenTask(BotTask):
         contact = (recent_hostile_contact(client, 3.0) and
                    (self._escaping or
                     not passer_contact(client, threats, passers, 3.0)))
+        pack_way = self._pack_in_way(client, threats, pull_pack, (
+            client.state.stats.get("hp", 0) /
+            max(1, client.state.stats.get("maxhp", 1))))
         hold_fire = (
             ((m.path != self.navigation.destination and not seam_contact) or
-             self.navigation.care_holds_fire(m.path)) and
+             self.navigation.care_holds_fire(m.path)) and not pack_way and
             not (contact and
                  (self.navigation.status == TaskStatus.FAILED or
                   time.monotonic() - self._last_moved_at >=
@@ -9535,7 +9660,7 @@ class NavigateThenTask(BotTask):
                 len(pull_pack) >= 2 and
                 (pack_offensive is None or hold_fire) and
                 not self._cornered_target and not seam_beside and
-                not approach_stand and not weapon_pack):
+                not approach_stand and not weapon_pack and not pack_way):
             # A cornered fight at range is not turned into a pack avoidance
             # (combat off, replan) between its own ticks.
             if await self._bypass_pack_blocked_exit(client):
@@ -9561,7 +9686,14 @@ class NavigateThenTask(BotTask):
                                         *point, allow_locked=
                                         self.navigation._allow_locked(client))):
                                 halo.add(point)
+                hard = set(self.navigation._threat_blocked)
                 self.navigation._threat_blocked.update(halo)
+                if self._pack_closes_way(client, threats, pull_pack, ratio, hard):
+                    self.navigation._threat_blocked.clear()
+                    self.navigation._threat_blocked.update(hard)
+                    self._pack_avoided = None
+                    self._defending = False
+                    return False
                 if signature != self._last_pack_signature:
                     recorder = getattr(client, "record_action", None)
                     if recorder is not None:
@@ -9666,7 +9798,8 @@ class NavigateThenTask(BotTask):
                     int(getattr(threat[3], "target_hp", 0) or 100),
                     threat[3].target_id))
         split = (overwhelmed and not hold_fire and not safety_hold and
-                 not seam_beside and not holding and not weapon_pack)
+                 not seam_beside and not holding and not weapon_pack and
+                 not pack_way)
         cornered = None
         if split and not escape_due:
             cornered = await self._cornered_split(
@@ -9725,7 +9858,7 @@ class NavigateThenTask(BotTask):
             # a brown bat hovering over water beside a one-tile shore path
             # below Fort Sether held Sera for half an hour; it never hit her,
             # so the cornered rule never let her fight it either.
-            # A group never yields.
+            # A group never yields; a small one she may fight (_pack_closes_way).
             hard = set(self.navigation._threat_blocked)
             # Passers-by get no halo: her plan goes round them only as the
             # occupants they are, so one that closes her way shows

@@ -100,7 +100,7 @@ NPC: dict[str, Place] = {
     # Dockside Sam owns the Lost Memories quest interface. The other Incuna
     # Sam on world_0_83 is the later voyage NPC for sailing to Strakewood.
     "Sam Goodberry (Incuna)": _p("/shattered_islands/world_4_85", 4, 13),
-    "Elara Harth": _p("/shattered_islands/world_4_85", 9, 4),
+    "Elara Harth": _p("/shattered_islands/world_4_84", 16, 19),
     "Brelend Lee": _p("/shattered_islands/world_4_84", 7, 7),
     "Ken Berger": _p("/shattered_islands/world_4_84", 20, 9),
     "John Aldman": _p("/shattered_islands/world_4_83_-1", 6, 17),
@@ -321,6 +321,10 @@ POLICIES["Lost Memories"] = QuestPolicy(
             npc="Rick Grizley", item="Blue Crystal Talisman",
             choices=(r"=:out\]", r"=:brelend\]")),
             "Brelend Lee", "the_kobolds",
+            # The guard's replies are not the priest's. The talk goes on
+            # through "The Presence" without closing.
+            turnin_choices=(r"=:crystal\]", r"=:goes\]", r"=:whatwas\]",
+                            r"=:trouble\]", r"=:clicked\]", r"=:talk\]"),
             objective_pattern="Blue Crystal Talisman"),
         "The Presence": _part(_dialog("Brelend Lee"), "Brelend Lee", "the_presence"),
         "The Journey": _part(_dialog("Sam Goodberry", place=NPC["Sam Goodberry (Incuna)"]), "Sam Goodberry", "the_journey"),
@@ -700,10 +704,11 @@ def trip_failure(client: AtrinikClient, since: float) -> str:
 class IncunaApartmentTutorialTask(BotTask):
     """Claim the main-line Incuna apartment and use its tutorial hammock."""
 
-    INCUNA_MAP = "/shattered_islands/world_4_85"
+    INCUNA_MAP = "/shattered_islands/world_4_84"
     APARTMENT_MAP = "/shattered_islands/incuna/apartments/beach_nook"
-    PORTAL_XY = (10, 4)
-    HAMMOCK_XY = (11, 11)
+    PORTAL_XY = (17, 18)
+    # She arrives one square east of it.
+    HAMMOCK_XY = (10, 11)
 
     def __init__(self, graph: WorldGraph, action: Action):
         super().__init__("lost-memories:incuna-apartment")
