@@ -362,6 +362,8 @@ TACTICS = ("split", "engage", "heal_first")
 CAUTIOUS = ("split", "heal_first")
 CAUTIOUS_BURST_SHARE = 0.10
 CLOSE_CALLS = ("recalled", "died")
+# ... or whose pack, each landing that burst, took this share at once.
+CAUTIOUS_PACK_SHARE = 0.25
 MAX_TACTICS = 40
 TACTIC_SECONDS = 6 * 3600.0
 LINE_DELTA_MAX = 0.05
@@ -387,7 +389,8 @@ SYSTEM_PROMPT = (
     "their hits, their worst burst and the share of her full health it took "
     "(burst_share), her full health, the outcome (won, retreated, recalled, held, "
     "died), her lowest health, her mana and the tactic she used. Judge damage by "
-    "burst_share, never by the number alone: under 0.10 is harmless, and a kind she "
+    "burst_share, never by the number alone: under 0.10 is harmless unless many "
+    "attack at once (peak_attackers), and a kind she "
     "beats safely needs no tactic or \"engage\". A retreat alone is no danger. "
     "Suggest at most 8 adjustments, or none. Each tactic is for one creature kind copied exactly from the "
     "fights: \"split\" (avoid fighting packs with it), \"engage\" (fight its packs "
@@ -482,7 +485,8 @@ def build_request(model: str, notes: Sequence[dict[str, Any]]) -> dict[str, Any]
 
 def harmless(kind: str, notes: Iterable[dict[str, Any]]) -> bool:
     """Whether every fight with ``kind`` shows it cannot hurt her: known
-    bursts under CAUTIOUS_BURST_SHARE of her health and no close call.
+    bursts under CAUTIOUS_BURST_SHARE of her health, under
+    CAUTIOUS_PACK_SHARE times all who attacked at once, and no close call.
 
     Live, on 2026-12-23, the model told her every few minutes to avoid or
     heal before two kinds whose worst burst was 29 of her 614 health: it
@@ -492,6 +496,8 @@ def harmless(kind: str, notes: Iterable[dict[str, Any]]) -> bool:
     return bool(fights) and all(
         "burst_share" in entry and
         _number(entry["burst_share"]) < CAUTIOUS_BURST_SHARE and
+        _number(entry["burst_share"]) * _number(note.get("peak_attackers")) <
+        CAUTIOUS_PACK_SHARE and
         note.get("outcome") not in CLOSE_CALLS for note, entry in fights)
 
 

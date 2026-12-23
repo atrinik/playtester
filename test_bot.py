@@ -24635,12 +24635,47 @@ class NavigationTests(unittest.TestCase):
         self.assertTrue(asyncio.run(
             task._retry_stalled_tile_crossing(client, edge)))
         self.assertEqual((task.route[0].x, task.route[0].y), (0, 5))
-        # Stalled on her way along the border: the crossing was not tried.
-        client, task, edge = world((4, 4))
-        task._issued_click = ("/start", 3, 4)
-        self.assertFalse(asyncio.run(
-            task._retry_stalled_tile_crossing(client, edge)))
-        self.assertEqual(task._failed_tile_crossings, set())
+        # Nobody lets her across, and the rest leads elsewhere: she tries
+        # the planned crossing again for a while, then drops the seam.
+        client, task, edge = world((1, 4))
+        task.graph.nodes["/goal"].occupied = {(0, 0)}
+        for waited, kept in ((0.0, True), (task.SEAM_WAIT_SECONDS + 1.0, False)):
+            for key in task._seam_waits:
+                task._seam_waits[key] -= waited
+            task._issued_goal = ("/start", 1, 5)
+            task._issued_click = ("/start", 1, 5)
+            task._last_progress = time.monotonic() - 10.0
+            self.assertTrue(asyncio.run(
+                task._retry_stalled_tile_crossing(client, edge)))
+            self.assertEqual(task.route, [edge] if kept else [])
+            self.assertEqual(bool(task._failed_tile_crossings), not kept)
+
+    def test_a_step_held_short_of_the_crossing_does_not_fail_it(self):
+        # Someone she cannot see holds (3,4) of a corridor on the border.
+        def held(at, goal_walls=()):
+            graph, client = self._diagonal_south_seam(set())
+            graph.nodes["/start"].blocked = {(x, y) for x in range(5) for y in range(4)}
+            graph.nodes["/goal"].blocked = set(goal_walls)
+            client.state.map.world_x, client.state.map.world_y = at
+            task = NavigateTask(graph, "/goal")
+            edge = MapEdge("/start", "/goal", 1, 5, kind="tile",
+                           label="coordinate 0,1,0")
+            task.route = [edge]
+            task._issued_goal = ("/start", 1, 5)
+            task._issued_click = ("/start", at[0] - 1, 4)
+            task._last_progress = time.monotonic() - 10.0
+            handled = asyncio.run(task._retry_stalled_tile_crossing(client, edge))
+            self.assertEqual(task._failed_tile_crossings, set())
+            return handled, task
+
+        # She crosses round it where the next map is one room...
+        handled, task = held((4, 4))
+        self.assertTrue(handled)
+        self.assertIn(task.route[0].x, (3, 4))
+        # ... and not where it is two: the ordinary stall handling goes on.
+        handled, task = held((4, 4), {(2, y) for y in range(5)})
+        self.assertFalse(handled)
+        self.assertEqual(task.route[0].x, 1)
 
     def test_a_door_across_a_diagonal_crossing_is_bumped(self):
         # She stands on (1,4); the crossing (2,5) lands on /goal (2,0),

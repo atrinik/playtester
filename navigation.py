@@ -3847,6 +3847,9 @@ class NavigateTask(BotTask):
         # is retried later), never a dangerous one.
         self.strict_safety = False
         self._failed_tile_crossings: set[tuple[str, str, int, int]] = set()
+        # When each crossing was first rejected with no other that leads on
+        # (SEAM_WAIT_SECONDS).
+        self._seam_waits: dict[tuple[str, str, int, int], float] = {}
         # The walk's own crossings of late, (goal, crossing, when), those
         # closed for the trip because they looped, and whether the route
         # must be planned again for one (_note_crossing).
@@ -6543,10 +6546,6 @@ class NavigateTask(BotTask):
         departures = self.graph.crossing_departures(
             edge.source, (edge.x, edge.y),
             allow_locked=self._allow_locked(client))
-        # A walk along the border (a corridor on the seam) that stalls short
-        # of the crossing says nothing about the crossing.
-        if departures and start not in departures:
-            at_border = False
         clicked = (self._issued_click[1:]
                    if self._issued_click is not None and
                    self._issued_click[0] == edge.source else None)
@@ -6586,8 +6585,16 @@ class NavigateTask(BotTask):
         if (not (at_border or onto_departure) or
                 stalled_for < acknowledgement):
             return False
-        self._failed_tile_crossings.add(
-            (edge.source, edge.destination, edge.x, edge.y))
+        planned = (edge.source, edge.destination, edge.x, edge.y)
+        # A walk along the border (a corridor on the seam) that stalls short
+        # of the crossing says nothing about the crossing: another may get
+        # her round what holds that step, and without one the stall is
+        # handled as any other.
+        short = not onto_departure and max(
+            abs(start[0] - edge.x), abs(start[1] - edge.y)) > 1
+        held = {clicked} if short and clicked is not None else set()
+        if not short:
+            self._failed_tile_crossings.add(planned)
         if onto_departure:
             self._departure_attempt = None
             self._reject_departure((edge.source, *stalled_departure))
@@ -6618,30 +6625,49 @@ class NavigateTask(BotTask):
                 ((x, source.height), (x, source.height - 1), (x, 0), x)
                 for x in range(min(source.width, destination.width))]
 
-        candidates = []
+        candidates, elsewhere = [], False
         access = self._allow_locked(client)
         for crossing, departure, arrival, orthogonal in crossings:
             key = (edge.source, edge.destination, *crossing)
-            if (key in self._failed_tile_crossings or
+            if (key == planned or key in self._failed_tile_crossings or
                     key in self._looped_edges or
                     not self.graph.crossing_departures(
                         edge.source, crossing, allow_locked=access) or
                     not destination.walkable(*arrival, allow_locked=access) or
                     arrival in destination.automatic_exits or
-                    arrival in destination.occupied or
-                    not self._goes_on(edge, crossing, access)):
+                    arrival in destination.occupied):
+                continue
+            if not self._goes_on(edge, crossing, access):
+                elsewhere = True
                 continue
             # To the crossing square itself: local_path ends on the straight
             # departure or, when that is a wall or rejected, beside it.
             path = self.graph.local_path(
                 edge.source, start, crossing,
                 allow_locked=access,
-                excluded=(self._runtime_blocked | self._threat_blocked |
+                excluded=(self._runtime_blocked | self._threat_blocked | held |
                           self._rejected_departures_on(edge.source, start)))
             if path:
                 candidates.append((
                     abs(orthogonal - authored_orthogonal),
                     len(path), crossing))
+        if not candidates and short:
+            return False
+        if not candidates and elsewhere:
+            # The rest of the border leads elsewhere: whoever stands on the
+            # landing may move, so she tries the planned one again a while.
+            since = self._seam_waits.setdefault(planned, now)
+            if now - since < self.SEAM_WAIT_SECONDS:
+                self._failed_tile_crossings.discard(planned)
+                if onto_departure:
+                    self._rejected_departures.pop(
+                        (edge.source, *stalled_departure), None)
+                self._issued_goal = None
+                self._issued_click = None
+                self._last_progress = now
+                await _walker_clear(client)
+                return True
+            self._seam_waits.pop(planned)
         if not candidates:
             route_events.note_edge(client, self, edge)
             self._exclude_edge(edge)
@@ -6670,6 +6696,9 @@ class NavigateTask(BotTask):
                 f"{failed} rejected; trying {crossing}")
         return True
 
+    # How long she tries a rejected crossing again when no other square of
+    # the border leads on (_retry_stalled_tile_crossing).
+    SEAM_WAIT_SECONDS = 60.0
     # A voyage whose last link was chosen must leave within this long.
     VOYAGE_LEAVE_SECONDS = 8.0
     # The walk to a square beside a voyage's NPC gives up after this long

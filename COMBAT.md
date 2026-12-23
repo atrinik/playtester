@@ -2811,8 +2811,8 @@ The rules (`danger.py`, `tasks.FarmTask`):
   `heal_first`, for kinds in the notes (a creature or a spell name; a
   spell's tactic applies while that spell hits her); each applies at once and expires
   after 6 hours (`combat-lesson`). `split` and `heal_first` are refused for
-  a kind whose bursts all took under 10% of her health with no recall or
-  death (`harmless`). A flee or heal line change within
+  a kind whose bursts all took under 10% of her health, and under 25% times
+  all who attacked at once, with no recall or death (`harmless`). A flee or heal line change within
   ±0.05 is only a suggestion (`combat-lesson-suggestion`, "owner to
   confirm"), stored and shown in her decisions; it applies only as an
   owner override from the Sera chat. No answer, an invalid one or a down
@@ -4142,8 +4142,9 @@ have been in her own walking.
 
 With someone in the way at a border she may cross at another square, or after a
 rejected step try one, but only where the next map leads on as from the planned
-square (`NavigateTask._goes_on`). A corridor along the border that holds her up
-short of the crossing is no rejection of it.
+square (`NavigateTask._goes_on`). With no such square she tries the planned one
+again for `SEAM_WAIT_SECONDS` before the border is left out. A corridor along the
+border that holds her up short of the crossing is no rejection of it.
 
 ## Visits while a farm map respawns (owner decision, 2026-12-22)
 

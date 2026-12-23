@@ -187,8 +187,8 @@ class LessonValidationTests(unittest.TestCase):
         self.assertEqual(rejected, 4)
 
     def test_a_harmless_kind_gets_no_cautious_tactic(self):
-        def tactics(share, outcome="won", tactic="split"):
-            notes = [{"outcome": outcome, "kinds": {"sapling": {
+        def tactics(share, outcome="won", tactic="split", attackers=3):
+            notes = [{"outcome": outcome, "peak_attackers": attackers, "kinds": {"sapling": {
                 "hits": 3, "damage": 40, "burst": 27, "burst_share": share}}}]
             return danger.validate(json.dumps({"tactics": [
                 {"kind": "sapling", "tactic": tactic, "reason": "27 damage"}],
@@ -200,6 +200,8 @@ class LessonValidationTests(unittest.TestCase):
         self.assertEqual(len(tactics(0.04, tactic="engage")), 1)
         self.assertEqual(len(tactics(0.2)), 1)
         self.assertEqual(len(tactics(0.04, "recalled")), 1)
+        # Eight at once are not harmless.
+        self.assertEqual(len(tactics(0.04, attackers=8)), 1)
 
     def test_garbage_is_rejected(self):
         self.assertEqual(danger.validate("not json", NOTES, NOW), ([], [], 1))
