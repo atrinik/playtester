@@ -75,7 +75,8 @@ SOCKET_FILENAME = "controls.sock"
 DEFAULT_STATE_DIRECTORY = Path("/var/lib/atrinik-playtester")
 # The dashboard routes a tool may use, on that socket; nothing else.
 ROUTES = frozenset({
-    ("GET", "/api/state"), ("GET", "/api/knowledge"), ("GET", "/metrics"),
+    ("GET", "/api/state"), ("GET", "/api/knowledge"), ("GET", "/api/journals"),
+    ("GET", "/metrics"),
     ("GET", "/api/private-terms"), ("GET", "/api/search"),
     ("POST", "/api/task"), ("POST", "/api/action"),
 })
@@ -634,6 +635,19 @@ async def get_knowledge(backend, args):
     return {**knowledge, "facts": facts, "hypotheses": hypotheses, "leads": leads}
 
 
+async def get_journal(backend, args):
+    # Her own pages on places, people and creatures (journals.py).
+    found = await _json(backend, "GET", "/api/journals", query={
+        "name": args.get("name", ""), "limit": args.get("limit", 5)})
+    if not isinstance(found, dict):
+        raise ToolError("the dashboard sent an unexpected journal")
+    return {**found, "note": JOURNAL_NOTE}
+
+
+JOURNAL_NOTE = ("her own summaries, written by a local model from her notes: "
+                "how she sees it, not confirmed fact")
+
+
 async def _search(backend: Backend, scope: str, args: dict[str, Any]) -> Any:
     query = {"scope": scope, "query": args.get("query", ""),
              "limit": args.get("limit", 8)}
@@ -768,6 +782,17 @@ TOOLS: tuple[Tool, ...] = (
                                       minimum=1, maximum=100),
               "lead_limit": _integer("Newest leads to return.", minimum=1, maximum=100),
           }),
+    _read("get_journal", "Her journal",
+          "Her own journal, kept up to date from what she heard, read and fought: "
+          "a page on each person, creature, place, region and island she knows and "
+          "one on the whole world, with how she sees it ('view'). Give 'name' for "
+          "the pages about something; without it, the world and its islands. "
+          "'other_pages' names the rest. Use it for what she thinks of a place or "
+          "a person; it is her opinion, not confirmed fact.", get_journal, {
+              "name": _string("A place, person, creature, region or island, or part "
+                              "of its name.", maxLength=120),
+              "limit": _integer("Most pages to return (default 5).", minimum=1,
+                                maximum=10)}),
     _read("get_metrics", "Metrics",
           "Her Prometheus metrics (activity counters and live gauges), and with "
           "trends=true a day of trend buckets. Give prefix to get only the metrics "

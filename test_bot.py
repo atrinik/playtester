@@ -38141,8 +38141,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=65", page)
-        self.assertIn(b"/style.css?v=30", page)
+        self.assertIn(b"/app.js?v=66", page)
+        self.assertIn(b"/style.css?v=31", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -41485,8 +41485,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=65", html)
-        self.assertIn("/style.css?v=30", html)
+        self.assertIn("/app.js?v=66", html)
+        self.assertIn("/style.css?v=31", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
         html, script, css = self.static()
@@ -41526,6 +41526,29 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # The text list has everything too.
         self.assertIn("all.onclick = () => { loreAll.add(kind); renderLore(); };", section)
         self.assertIn('head.append(node("span", "muted", placeLabel(v.map)));', section)
+
+    async def test_the_journal_route_answers_every_page_or_those_of_a_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.client.config.character = "Sera"
+            self.client._memory_path = Path(directory) / "memory.sqlite3"
+            self.client.state.player_name = "Sera"
+            self.client.load_character_memory("Sera")
+            for key, kind, name in (("world:", "world", "Atrinik"), ("person:odo", "person", "Odo"),
+                                    ("person:ada", "person", "Ada")):
+                self.client._memory_store().save_journals("Sera", [{
+                    "key": key, "kind": kind, "name": name, "parent": "", "view": "kind",
+                    "summary": name, "text": f"I met {name}.", "model": "m",
+                    "notes_hash": "h", "at": 1.0}])
+            for query, names in (("", ["Ada", "Odo", "Atrinik"]), ("?name=odo", ["Odo"]),
+                                 ("?name=", ["Atrinik"]), ("?name=nobody", [])):
+                with self.subTest(query):
+                    status, payload = await self.request("GET", f"/api/journals{query}")
+                    body = json.loads(payload)
+                    self.assertEqual(status, 200)
+                    self.assertEqual([page["name"] for page in body["pages"]], names)
+                    self.assertFalse(body["busy"])
+                    self.assertFalse(body["writer"]["active"])
+                    self.assertNotIn(b"notes_hash", payload)
 
     async def test_the_knowledge_route_places_her_texts_and_links_what_they_name(self):
         from . import web_server
@@ -41691,7 +41714,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # It only reads: no POST, no task or action, no Sera write.
         self.assertNotRegex(section, r"\bpost\(|\b(task|action|act|seraPost)\(|method:")
         self.assertEqual(sorted(set(re.findall(r'fetch\("(/api/[a-z-]+)', section))),
-                         ["/api/feedback", "/api/knowledge"])
+                         ["/api/feedback", "/api/journals", "/api/knowledge"])
         # An issue link is made only for a GitHub issue address.
         self.assertIn("GITHUB_ISSUE.test(x.issue_url)", section)
         self.assertIn('link.rel = "noopener noreferrer"', section)
@@ -41730,7 +41753,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         _, script, _ = self.static()
         section = self.mind_section(script)
         paths = re.findall(r'fetch\("(/api/[^"]+)"', section)
-        self.assertEqual(len(paths), 2)
+        self.assertEqual(len(paths), 3)
         for path in paths:
             status, payload = await self.request("GET", path)
             self.assertEqual(status, 200, path)
@@ -65730,6 +65753,7 @@ from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
 from .test_mind_graph import (MindGraphTests, MindLibraryTests,  # noqa: E402,F401
                               ReadingsTests)
 # Her knowledge of the world and the slow gear examine (test_knowledge.py).
+from .test_journals import JournalPageTests, JournalWriterTests  # noqa: E402,F401
 from .test_knowledge import (CuriosityTests, KnowledgeCaptureTests,  # noqa: E402,F401
                              LeadReaderTests,
                              SlowExamineTests)

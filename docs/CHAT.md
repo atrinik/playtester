@@ -121,7 +121,8 @@ each with only what its step needs:
   (`propose_action`'s enum lists them). A few tools keep a short
   hand-written description so a rule survives the cut
   (`MENU_DESCRIPTIONS`): `get_state` "Call this first", `get_knowledge`
-  "Never present a hypothesis as true", that and `search_knowledge` what
+  "Never present a hypothesis as true", `get_journal` "Her opinion, not
+  confirmed fact", `get_knowledge` and `search_knowledge` what
   `map` and `read_on` mean, `find_similar_situations` "it never decides a
   fight", `propose_action` "args must match
   describe_action's schema" and that act_chat and act_command take only

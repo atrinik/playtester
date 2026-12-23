@@ -508,3 +508,11 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
   .command-row button { min-height: 40px; padding: .4rem .7rem; }
   .go-form input { font-size: 16px; }
 }
+
+/* Her journal (Mind). */
+.m-journal-page { display: grid; gap: .5rem; align-content: start; }
+.m-journal-page:focus { outline: none; }
+.m-journal-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+.m-journal .chip.good { border-color: var(--green); }
+.m-journal .chip.warn { border-color: var(--gold); }
+.m-journal .chip.bad { border-color: var(--red); }

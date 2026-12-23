@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#121618">
   <title>Atrinik Observer</title>
   <!-- Its id tells the graph library that its one style rule is here already: it adds no style element, which the policy would block. -->
-  <link rel="stylesheet" id="__________cytoscape_stylesheet" href="/style.css?v=30">
+  <link rel="stylesheet" id="__________cytoscape_stylesheet" href="/style.css?v=31">
 </head>
 <body class="view-mind">
   <header class="topbar">
@@ -80,6 +80,11 @@
         <div id="m-choices" class="list"><span class="muted">Loading…</span></div>
         <div class="row between"><h3>What she did and why</h3><label class="small muted"><input type="checkbox" id="m-routine"> Show routine</label></div>
         <div id="m-ledger" class="list"><span class="muted">Loading…</span></div>
+      </section>
+      <section class="card m-journal" aria-labelledby="m-journal-title">
+        <div class="row between"><h2 id="m-journal-title">Her journal</h2><input id="m-journal-find" list="m-journal-names" type="search" placeholder="Place, person, creature" autocomplete="off" aria-label="Open the page on a place, person or creature"><datalist id="m-journal-names"></datalist></div>
+        <p id="m-journal-summary" class="muted small"></p>
+        <div id="m-journal" class="m-journal-page" tabindex="-1" aria-live="polite"><span class="muted">Loading…</span></div>
       </section>
       <section class="card m-lore" aria-labelledby="m-lore-title">
         <div class="row between"><h2 id="m-lore-title">Knowledge and lore</h2><input id="m-lore-search" type="search" placeholder="Search her knowledge" autocomplete="off" aria-label="Search her knowledge"></div>
@@ -343,6 +348,6 @@
   </main>
   <div id="toast" role="status"></div>
   <script src="/cytoscape-3.35.1.min.js"></script>
-  <script src="/app.js?v=65"></script>
+  <script src="/app.js?v=66"></script>
 </body>
 </html>

@@ -433,6 +433,7 @@ class KnowledgeCaptureTests(unittest.TestCase):
             self.assertNotIn("knowledge_leads", source, name)
             self.assertNotIn(".knowledge(", source, name)
             self.assertNotIn("from . import knowledge", source, name)
+            self.assertNotIn("journals", source, name)
 
 
 def _completion(content, finish="stop"):

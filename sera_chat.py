@@ -805,6 +805,9 @@ MENU_DESCRIPTIONS = {
                      "'hypotheses' the interpreter's unconfirmed guesses. Never present "
                      "a hypothesis as true. 'map' is where a thing belongs; 'read_on' "
                      "is only where she read it.",
+    "get_journal": "Her own journal: how she sees each place, person, creature, "
+                   "region and island, and the whole world. Give name for one of them. "
+                   "Her opinion, not confirmed fact.",
     "search_knowledge": "Search, by meaning, the lore, quest texts and NPC dialogue she "
                         "has read. A hit's 'map' is where it belongs, if anywhere; "
                         "'read_on' is only where she read it, not what it is about.",
@@ -865,6 +868,7 @@ TOOL_STAGES = {
     "get_state": "checking her state", "get_view": "looking around her",
     "get_inventory": "checking her inventory", "get_equipment": "checking her gear",
     "get_quests": "reading her quests", "get_knowledge": "reading what she knows",
+    "get_journal": "reading her journal",
     "get_metrics": "reading her metrics", "get_recent_activity": "reading her recent activity",
     "get_farming": "checking her farming", "search_knowledge": "searching lore",
     "find_similar_situations": "recalling similar situations",

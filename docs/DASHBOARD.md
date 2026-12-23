@@ -62,17 +62,19 @@ two on tablets and one on phones. The cards, in reading order:
 3. **Knowledge graph**: grouped by region and place (see "The knowledge
    graph" below). All of it is drawn; zoom in for names, tap a node or a
    link to see what she knows about it. Kind chips hide or show each kind.
-4. **Knowledge and lore**: the same knowledge as cards grouped by kind
+4. **Her journal**: her own pages, one open at a time (see "Her journal"
+   below).
+5. **Knowledge and lore**: the same knowledge as cards grouped by kind
    (leads, journal, quests, NPC dialogue, books, paintings, signs, items,
    combat lessons, facts and readings), with one search box over all of
    them. Each card says where it was read as "Region · Place".
-5. **Combat**: her danger outlook, the hostiles she rates, her combat
+6. **Combat**: her danger outlook, the hostiles she rates, her combat
    lessons (tactic, reason and how long it lasts) and her recent deaths.
-6. **Model calls**: one row for each model user (interpreter, choices,
-   leads, lessons, chat and embeddings), with its sent, answered and error
-   counts and its last error.
-7. **Feedback**: what she queued or filed, with its status and issue link.
-8. **Guidance**: the owner's hints, goals, told facts and overrides
+7. **Model calls**: one row for each model user (interpreter, choices,
+   leads, lessons, journal, chat and embeddings), with its sent, answered
+   and error counts and its last error.
+8. **Feedback**: what she queued or filed, with its status and issue link.
+9. **Guidance**: the owner's hints, goals, told facts and overrides
    (read-only here; remove them in the Sera tab). Guidance in force (active,
    or a used one-shot override until it expires) comes first.
 
@@ -194,18 +196,31 @@ took about 0.1 s, and moving and zooming kept 60 frames a second in a
 browser without a graphics card. Her own graph that day had 319 nodes and
 129 links.
 
+## Her journal (owner request, 2026-12-23)
+
+Her own pages (`journals.py`; docs/LEARNING_AND_FEEDBACK.md 4.18): one on
+each person, creature, place, region and island she knows enough of, and one
+on the whole world. The card opens on the world. Under a page stand the pages
+that belong to it, by kind, and above it the ones it is part of, so the owner
+walks from the world to an island, a region, a town and its people. A chip's
+colour says how she sees it: green for safe, kind, helpful or easy, gold for
+risky, shady or tough, red for deadly or evil. The box opens a page by name. The head of
+a page says how she sees it and when it was last written; the line under the
+title how many pages there are and how many wait to be written. In the
+knowledge graph, a place, region or person with a page shows its summary and
+"Open in her journal".
+
 ## Data and polling
 
-The page uses only the existing read-only endpoints. There is no new
-route; `/api/knowledge?links=1` also answers `places`, `regions` and
+The page uses only read-only endpoints; `/api/knowledge?links=1` also answers `places`, `regions` and
 `about` for the graph.
 
 - The live slice (`/api/state?include=…`, once a second) and the pulse
   (`/api/live`, four times a second) feed **Now** and the map card.
 - The slow slice (`/api/state` slow keys, every 5 s) feeds Decisions,
   Combat and Model calls.
-- `/api/knowledge` (with `world_limit` and `lead_limit`) and
-  `/api/feedback` are polled every 15 s, and only while the Mind view
+- `/api/knowledge` (with `world_limit` and `lead_limit`), `/api/journals`
+  and `/api/feedback` are polled every 15 s, and only while the Mind view
   shows. `/api/sera` is already polled every 5 s for the proposal badge.
 
 Everything the page shows from her memory is built as DOM nodes with
@@ -225,5 +240,5 @@ the difference, so an answer that only says "seen again" changes nothing.
   its file name, `web_server.GRAPH_LIBRARY`, `index.html`, `.gitattributes`
   if the pattern changes, `test_mind_graph.py` and `THIRD_PARTY_NOTICES.md`.
 - Start, Stop and Go here are the only controls, one tap away in both views.
-- Asset versions: `app.js?v=65`, `style.css?v=30` and
+- Asset versions: `app.js?v=66`, `style.css?v=31` and
   `cytoscape-3.35.1.min.js`. The home-lab role pins the first two exactly.
