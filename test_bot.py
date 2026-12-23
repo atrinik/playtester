@@ -12600,9 +12600,8 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn("invisible-retreat",
                       [action for action, _ in client.recorded])
 
-    def test_farm_goes_on_under_an_attacker_that_stays_out_of_view(self):
-        # Live, on 2026-12-23: a ghoul hit her over a map border, unseen. Her
-        # last step back led into a wall, and she stood there ten minutes.
+    def _under_unseen_fire(self, *, hp=598, bystander=None, outpaced=False):
+        """Where she stands over two minutes of hits from nothing in view."""
         client = self._combat_client()
         task = self._corridor_retreat(client)
         node = MapNode(path="/test", width=60, height=24)
@@ -12618,24 +12617,51 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         task._invisible_escape_direction = 1
         task._last_threat_origin = ("/test", 20, 1, start - 60)
         task._safe_position_history.append(("/test", 21, 1, start - 30))
-        visited = []
+        visited, farmed_on = [], []
+        ask = task.unseen_farm_on
+        task.unseen_farm_on = lambda *args: (
+            farmed_on.append(ask(*args)) or farmed_on[-1])
         for tick in range(60):
             now = start + tick * 2.1
             with patch("time.monotonic", lambda: now), patch(
-                    "time.time", lambda: 1_800_000_000.0 + now):
+                    "time.time", lambda: 1_800_000_000.0 + now), patch(
+                    f"{FarmTask.__module__}.healing_outpaced",
+                    lambda client: outpaced):
+                client.state.stats["hp"] = hp
                 client.state.messages = [
                     (time.time(), 2, "ff0000", "ghoul misses you!")]
                 m.tiles.clear()
+                if bystander is not None:
+                    x, y, name = bystander
+                    m.tile(8 + x - m.world_x, 8 + y - m.world_y).objects[3] = (
+                        MapObject(3, 1, 0, 0, name=name, target_id=300,
+                                  target_hp=100))
                 count = len(client.direct_moves)
                 asyncio.run(task.tick(client))
             for direction, _ in client.direct_moves[count:]:
                 dx, dy = c.DIRECTION_DELTAS[direction]
-                if (m.world_x + dx, m.world_y + dy) in task.map_node.terrain:
+                if (m.world_x + dx, m.world_y + dy) in node.terrain:
                     m.world_x += dx
                     m.world_y += dy
             visited.append(m.world_x)
-        for late in (visited[20:40], visited[40:]):
-            self.assertGreater(len(set(late)), 3, late)
+        return visited, farmed_on
+
+    def test_farm_goes_on_under_an_attacker_that_stays_out_of_view(self):
+        # Live, on 2026-12-23: a ghoul hit her over a map border, unseen. Her
+        # last step back led into a wall, and she stood there ten minutes. A
+        # creature far off that did not hit her changes nothing.
+        for bystander in (None, (20, -4, "skeleton priest")):
+            with self.subTest(bystander=bystander):
+                visited, farmed_on = self._under_unseen_fire(bystander=bystander)
+                self.assertFalse(any(farmed_on[:4]))
+                for late in (visited[20:40], visited[40:]):
+                    self.assertGreater(len(set(late)), 3, late)
+
+    def test_farm_does_not_go_on_unseen_when_hurt_or_out_healed(self):
+        for case in ({"hp": 300}, {"outpaced": True},
+                     {"bystander": (20, -4, "ghoul")}):
+            with self.subTest(case):
+                self.assertFalse(any(self._under_unseen_fire(**case)[1]))
 
     def test_retreat_from_the_unseen_leaves_a_dead_end(self):
         client = self._combat_client()
@@ -21660,7 +21686,7 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 squares = self._authored_at(
                     place.map_path, name.partition(" (")[0])
                 self.assertTrue(any(
-                    max(abs(x - place.x), abs(y - place.y)) <= 3
+                    max(abs(x - place.x), abs(y - place.y)) <= 1
                     for x, y in squares), squares)
 
     def test_a_hand_in_to_another_npc_has_replies_of_its_own(self):

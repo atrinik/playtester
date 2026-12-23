@@ -5051,9 +5051,9 @@ class FarmTask(BotTask):
         self._no_shot_melee_id = 0
         self._safe_position_history: list[tuple[str, int, int, float]] = []
         self._invisible_escape_direction = 0
-        # When an attacker out of view last hit her, and since when it has.
-        self._unseen_contact_at = float("-inf")
-        self._unseen_contact_since = float("-inf")
+        # The map an attacker out of view hits her on, since when, and when
+        # it last did.
+        self._unseen_contact = ("", float("-inf"), float("-inf"))
         self._invisible_finish_target = 0
         self._invisible_finish_started_at = 0.0
         self._invisible_finish_cooldown_until = 0.0
@@ -12389,26 +12389,37 @@ class FarmTask(BotTask):
             obj.target_id for obj in tile.objects.values())
 
     # How long she backs away from an attacker she cannot see. Longer, and a
-    # healthy her farms on: backing away has not shaken it off, and her
-    # patrol brings it into view, where she can fight it.
+    # healthy Sera farms on: backing away has not shaken it off, and her
+    # patrol can bring it into view, where she can fight it.
     UNSEEN_CONTACT_SECONDS = 10.0
 
     def unseen_farm_on(self, client: AtrinikClient, now: float) -> bool:
-        """Whether she farms on under an attacker that stays out of view.
+        """Whether she farms on under an attacker that stays out of view:
+        nothing in view could be it, she is at or above her heal line and
+        heals keep up.
 
         Live, on 2026-12-23, a ghoul hit her over a map border whose far side
         her client was sent nothing of: she stepped to and fro, then stood
         still for ten minutes."""
-        if now - self._unseen_contact_at > self.UNSEEN_CONTACT_SECONDS:
-            self._unseen_contact_since = now
-        self._unseen_contact_at = now
+        m = client.state.map
+        path, since, last = self._unseen_contact
+        if path != m.path or now - last > self.UNSEEN_CONTACT_SECONDS:
+            since = now
+        self._unseen_contact = (m.path, since, now)
         stats = client.state.stats
         ratio = (int(stats.get("hp", 0) or 0) /
                  max(1, int(stats.get("maxhp", 1) or 1)))
-        return (now - self._unseen_contact_since >= self.UNSEEN_CONTACT_SECONDS and
-                ratio >= self.safety.heal_below and
-                self._outpaced_until <= now and
-                next(iter(client.state.map.targets(friendly=False)), None) is None)
+        if (now - since < self.UNSEEN_CONTACT_SECONDS or
+                ratio < self.safety.heal_below or
+                self._outpaced_until > now or healing_outpaced(client)):
+            return False
+        attackers = recent_hostile_attackers(client)
+        cx, cy = m.width // 2, m.height // 2
+        return not any(
+            max(abs(x - cx), abs(y - cy)) <= self.RETREAT_HOLD_DISTANCE or
+            any(name in map_object_semantic(client, obj).casefold()
+                for name in attackers)
+            for x, y, obj in m.targets(friendly=False))
 
     async def invisible_contact_retreat(self, client: AtrinikClient) -> bool:
         """Backtrack toward recent safe ground when an attacker is off-screen."""

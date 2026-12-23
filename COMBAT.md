@@ -4280,6 +4280,12 @@ She waited for things to leave. Where she is in no other danger she now acts.
   `RETREAT_HOLD_DISTANCE`: one step toward it would make the step back a
   gain, and she would pace between the two. Her patrol stays out of that
   distance (`far_attackers`). Her health lines still turn her back.
+- **An attacker that stays out of view** (`unseen_farm_on`): after
+  `UNSEEN_CONTACT_SECONDS` (10 s) of hits on one map she goes on with her
+  patrol instead of backing away, while she is at or above her heal line and
+  her heals keep up. A hostile in view that has the name of a recent attacker,
+  or is within `RETREAT_HOLD_DISTANCE`, keeps the retreat. The unseen-contact
+  retreat takes another way when its remembered one is closed.
 - **A kind that out-healed her** is not fought; her patrol goes round its
   detection radius where a way does, and keeps out of it for `WARY_SECONDS`
   (60) after she last saw it (`wary_squares`): one that trees hid from every
