@@ -12432,7 +12432,8 @@ class FarmTask(BotTask):
             any(name in map_object_semantic(client, obj).casefold()
                 for name in attackers)
             for x, y, obj in m.targets(friendly=False)
-            if not self.target_temporarily_unreachable(obj.target_id))
+            if not (target_set_aside(client.state, obj.target_id) or
+                    self.target_temporarily_unreachable(obj.target_id)))
 
     def release_unseen_opponent(self, client: AtrinikClient,
                                 engaged_id: int, ratio: float) -> bool:

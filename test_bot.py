@@ -12566,6 +12566,11 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         now = time.monotonic()
         task._unseen_contact = (client.state.map.path, now - 60, now)
         self.assertFalse(task.unseen_farm_on(client, now))
+        # The server never took it as her target (select_target).
+        client.state.map.ignored_targets[300] = now + 60
+        self.assertTrue(task.unseen_farm_on(client, now))
+        client.state.map.ignored_targets.clear()
+        self.assertFalse(task.unseen_farm_on(client, now))
         task._unreachable_targets[300] = now + 60
         self.assertTrue(task.unseen_farm_on(client, now))
 
