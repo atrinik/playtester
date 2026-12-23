@@ -321,6 +321,10 @@ POLICIES["Lost Memories"] = QuestPolicy(
             npc="Rick Grizley", item="Blue Crystal Talisman",
             choices=(r"=:out\]", r"=:brelend\]")),
             "Brelend Lee", "the_kobolds",
+            # The guard's replies are not the priest's. The talk goes on
+            # through "The Presence" without closing.
+            turnin_choices=(r"=:crystal\]", r"=:goes\]", r"=:whatwas\]",
+                            r"=:trouble\]", r"=:clicked\]", r"=:talk\]"),
             objective_pattern="Blue Crystal Talisman"),
         "The Presence": _part(_dialog("Brelend Lee"), "Brelend Lee", "the_presence"),
         "The Journey": _part(_dialog("Sam Goodberry", place=NPC["Sam Goodberry (Incuna)"]), "Sam Goodberry", "the_journey"),

@@ -21663,6 +21663,22 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                     max(abs(x - place.x), abs(y - place.y)) <= 3
                     for x, y in squares), squares)
 
+    def test_a_hand_in_to_another_npc_has_replies_of_its_own(self):
+        # Live, on 2026-12-23, she met the priest with the guard's replies.
+        catalog = load_catalog()
+        for quest, policy in POLICIES.items():
+            for name, part in policy.parts.items():
+                if (not part.turnin_npc or not part.action.choices or
+                        part.turnin_npc == part.action.npc):
+                    continue
+                with self.subTest(f"{quest}: {name}"):
+                    self.assertTrue(part.turnin_choices)
+                    needed = dialogue_choices(
+                        catalog[quest], part.turnin_npc, action="complete",
+                        uid=part.turnin_uid)
+                    self.assertTrue(needed)
+                    self.assertLessEqual(set(needed), set(part.turnin_choices))
+
     def test_the_apartment_lesson_uses_its_portal_and_hammock(self):
         lesson = IncunaApartmentTutorialTask
         self.assertIn(lesson.PORTAL_XY, self._authored_at(
