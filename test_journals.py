@@ -187,13 +187,15 @@ class JournalWriterTests(unittest.TestCase):
         self.asked: list[tuple[str, str]] = []
         self.fail: set[str] = set()
         self.useless = False
+        self.fail_on = ""
         self.found = memories()
 
     def transport(self, url, headers, body, timeout):
         host = url.split("/v1")[0]
         request = json.loads(body)
         self.asked.append((host, request["model"]))
-        if host in self.fail:
+        asked_for = request["messages"][-1]["content"].split("\n")[0]
+        if host in self.fail or self.fail_on and self.fail_on in asked_for:
             return 503, b"{}"
         text = answer("I know this place and its people well enough by now. " * 4, "unsure",
                       "I know it well.")
@@ -281,6 +283,20 @@ class JournalWriterTests(unittest.TestCase):
         self.fail.add(SMALL)
         self.run_for(self.writer())
         self.assertEqual(set(self.found_keys()) - set(self.pages()), {"person:odo"})
+
+    def test_one_address_may_serve_both_models(self):
+        self.run_for(self.writer(big_url=SMALL))
+        by = {key: page["model"].split("/")[1] for key, page in self.pages().items()
+              if page["model"].startswith("journals/")}
+        self.assertEqual({key for key, model in by.items() if model == "small"},
+                         {"person:odo"})
+        self.assertEqual(by[journals.WORLD_KEY], "large")
+
+    def test_a_page_that_always_fails_holds_up_no_other(self):
+        self.fail_on = "Black Bog"
+        self.run_for(self.writer(), 40)
+        self.assertEqual(set(self.found_keys()) - set(self.pages()),
+                         {"place:fen|Black Bog"})
 
     def test_a_page_of_no_use_is_asked_for_ever_less_often(self):
         self.useless = True

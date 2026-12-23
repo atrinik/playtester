@@ -637,8 +637,9 @@ class JournalWriter:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self.next_at = 0.0
-        # Each endpoint's failures in a row and when it is asked again.
-        self._down: dict[str, tuple[int, float]] = {}
+        # Each model's failures in a row and when it is asked again, by
+        # whether it is the large one (one address may serve both).
+        self._down: dict[bool, tuple[int, float]] = {}
         self._forget("")
         self.sent = self.written = self.rejected = self.dropped = 0
         self.no_answer = self.errors = 0
@@ -734,9 +735,9 @@ class JournalWriter:
         if gone or moved:
             memory.tidy_journals(character, gone, moved, timeout=5.0)
 
-    def _target(self, one: Subject) -> str:
-        """The endpoint that writes a page."""
-        return self.big_url if one.kind in LARGE and self.big_url else self.url
+    def _big(self, one: Subject) -> bool:
+        """Whether the large model writes a page."""
+        return one.kind in LARGE and bool(self.big_url)
 
     def step(self) -> float:
         """One paced turn: write the first page due. Returns the seconds
@@ -762,14 +763,14 @@ class JournalWriter:
             if ready:
                 self._save(memory, character, [(page, page.page) for page in ready], BY_RULE)
                 return 0.0
-            # An endpoint that does not answer holds up only its own pages.
-            until = {url: at for url, (_, at) in self._down.items()}
+            # A model that does not answer holds up only its own pages.
+            until = {big: at for big, (_, at) in self._down.items()}
             one = next((page for page in waiting
-                        if now >= until.get(self._target(page), 0.0)), None)
+                        if now >= until.get(self._big(page), 0.0)), None)
             if one is None:
                 return min([IDLE_SECONDS] + [
-                    max(1.0, until[self._target(page)] - now) for page in waiting])
-        big = self._target(one) != self.url
+                    max(1.0, until[self._big(page)] - now) for page in waiting])
+        big = self._big(one)
         if not big:
             wait = self.gate.acquire()
             if wait:
@@ -803,11 +804,13 @@ class JournalWriter:
             return
         except RetryableError as error:
             self._error(str(error))
-            failures = self._down.get(self._target(one), (0, 0.0))[0]
-            self._down[self._target(one)] = failures + 1, self.clock() + min(
+            # The page waits too: one that always fails must not stay first.
+            self._again_later(one)
+            failures = self._down.get(big, (0, 0.0))[0]
+            self._down[big] = failures + 1, self.clock() + min(
                 BACKOFF_MAX, BACKOFF_START * 2 ** min(failures, 10))
             return
-        self._down.pop(self._target(one), None)
+        self._down.pop(big, None)
         page, dropped = validate(answer, one)
         with self._lock:
             self.dropped += dropped
