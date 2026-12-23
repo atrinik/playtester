@@ -2773,7 +2773,10 @@ The rules (`danger.py`, `tasks.FarmTask`):
   missing) pay a cast for every member (at least three). An `engage`
   lesson lets a pack of up to `PACK_CAST_MAX_PACK` (4), casters or not,
   be fought on three casts; a larger pack always needs one a member. A
-  `split` lesson splits the pack (`reason=lesson-split`). Out-of-league
+  `split` lesson splits the pack (`reason=lesson-split`), but not one whose
+  every member is clearly weaker than her by authored level while her
+  outlook holds (`lesson_splits`; live on 2026-12-23 she backed away from
+  every pair of level 40 creatures at level 66). Out-of-league
   kinds, futile casts and low SP still split it.
 - **Bursts she learned** (`learn_from_fight`, `GameState.combat_kinds`).
   When a fight ends, each authored hitter name whose own burst reached
@@ -4248,7 +4251,9 @@ She waited for things to leave. Where she is in no other danger she now acts.
   gain, and she would pace between the two. Her patrol stays out of that
   distance (`far_attackers`). Her health lines still turn her back.
 - **A kind that out-healed her** is not fought; her patrol goes round its
-  detection radius where a way does.
+  detection radius where a way does, and keeps out of it for `WARY_SECONDS`
+  (60) after she last saw it (`wary_squares`): one that trees hid from every
+  other square had her step to and fro between two.
 - **On a walk, one she outruns** (`_slips_by`, `tasks.outruns`). When a lone
   creature's halo alone closes her way, she runs past at once
   (`navigation-halo-yield`) rather than wait `HALO_YIELD_SECONDS`, if her
