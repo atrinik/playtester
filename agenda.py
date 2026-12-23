@@ -194,9 +194,12 @@ class Agenda:
             return ""
         row = dict(self.tries(client).get(choice.key) or {})
         if choice.kind == QUEST:
-            if row.get("part", choice.part) != choice.part:
+            # A time-out is the trip's; a death is the part's she had come to.
+            part = (active_part(client, POLICIES[choice.quest])
+                    if ended == DANGER and choice.quest in POLICIES else choice.part)
+            if row.get("part", part) != part:
                 row = {}
-            row["part"] = choice.part
+            row["part"] = part
         count = "deaths" if ended == DANGER else "fails"
         row[count] = int(row.get(count) or 0) + 1
         first, most = DANGER_WAIT_SECONDS if ended == DANGER else FAILURE_WAIT_SECONDS

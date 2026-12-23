@@ -13260,44 +13260,67 @@ def farm_verdict_passes(spot: dict, ratings_known: bool) -> bool:
         farm_analyzer_plan.encounter_rated(spot) or not ratings_known)
 
 
-def _levels_above_her(client: AtrinikClient, graph: "WorldGraph") -> frozenset[str]:
-    """Maps with a hostile resident at or above her level."""
-    level = int((getattr(client.state, "stats", {}) or {}).get("level", 0) or 0)
-    return frozenset(
-        path for path, identities in graph.map_monster_levels.items()
-        if any(monster_level >= level and identity not in
-               getattr(graph.nodes.get(path), "peaceful_identities", ())
-               for identity, monster_level in identities.items()))
+def _maps_above_level(graph: "WorldGraph", level: int) -> frozenset[str]:
+    """Maps with a hostile resident at or above ``level``; one whose level
+    is rerolled from the map's difficulty counts at that difficulty."""
+    above = set()
+    for path, identities in graph.map_monster_levels.items():
+        node = graph.nodes.get(path)
+        peaceful = getattr(node, "peaceful_identities", ())
+        rerolled = graph.map_rerolled_monsters.get(path, ())
+        difficulty = int(getattr(node, "difficulty", 0) or 0)
+        if any(max(int(authored or 0), difficulty if identity in rerolled else 0) >= level
+               and identity not in peaceful
+               for identity, authored in identities.items()):
+            above.add(path)
+    return frozenset(above)
+
+
+def own_approach_inputs(client: AtrinikClient, graph: "WorldGraph"):
+    """What with_own_approach judges by, the same for every spot: her
+    savebed, the locks she opens and the maps no safe way crosses; None
+    without a savebed."""
+    origin = route_death_origin(client, graph)
+    if origin is None:
+        return None
+    now = time.time()
+    dangerous = _maps_above_level(
+        graph, FarmCircuitTask._combat_progression_level(client)) | {
+        path for path, until in (getattr(client.state, "route_hazards", None) or {}).items()
+        if until > now}
+    return origin, NavigateTask(graph, origin[0])._allow_locked(client), dangerous
 
 
 def with_own_approach(client: AtrinikClient, graph: "WorldGraph", spot: dict,
-                      paths: Iterable[str], *, search: bool) -> dict:
+                      paths: Iterable[str], inputs, *, search: bool) -> dict:
     """``spot`` with its approach judged by her own route search, when the
     analyzer found none.
 
     The analyzer knows no keys, so every spot behind a door hers opens is
     "unreachable" to it and was only farmed with nothing else left. Such a
     spot has a safe approach when she can get to all of its maps from her
-    savebed (route_death_origin) with what she carries, through no other map
-    with a resident at or above her level (_levels_above_her) or a recent
-    route death (route_hazards). Otherwise, and until the searches
-    (_reachable_from) have answered, the analyzer's word stands."""
-    if spot.get("approach_status") != "unreachable":
+    savebed with what she carries, through no other map with a resident at
+    or above the level she fights at or a recent route death (``inputs``,
+    own_approach_inputs). Otherwise the analyzer's word stands. While the
+    searches (_reachable_from) have not answered, the last answer for these
+    maps does, so a new hazard somewhere never sends her off a farm and
+    back."""
+    maps = frozenset(paths)
+    if spot.get("approach_status") != "unreachable" or inputs is None or not maps:
         return spot
-    origin = route_death_origin(client, graph)
-    if origin is None:
-        return spot
-    maps, now = frozenset(paths), time.time()
-    access = NavigateTask(graph, origin[0])._allow_locked(client)
+    origin, access, dangerous = inputs
+    known = getattr(client, "own_approaches", None)
+    if known is None:
+        known = client.own_approaches = {}
     reach = _reachable_from(client, graph, origin, frozenset(), access, search)
-    if not maps or reach is None or not maps <= reach:
-        return spot
-    avoided = _levels_above_her(client, graph) | {
-        path for path, until in (getattr(client.state, "route_hazards", None) or {}).items()
-        if until > now}
-    safe = _reachable_from(client, graph, origin,
-                           frozenset(avoided - maps - {origin[0]}), access, search)
-    if safe is None or not maps <= safe:
+    safe = reach
+    if reach is not None and maps <= reach:
+        safe = _reachable_from(
+            client, graph, origin,
+            frozenset((dangerous & reach) - maps - {origin[0]}), access, search)
+    if safe is not None:
+        known[maps] = maps <= safe
+    if not known.get(maps):
         return spot
     return {**spot, "approach_status": "own-route", "approach_unknown": False,
             "approach_safety_score": 1.0}
@@ -13323,9 +13346,10 @@ def lift_key_quarantines(client: AtrinikClient, graph: "WorldGraph") -> None:
     now, history = time.time(), getattr(client.state, "farm_quarantine_history", None) or {}
 
     def unreachable(path: str) -> bool:
-        latest = {key.partition("|")[0]: max(at) for key, at in history.items()
-                  if at and key.partition("|")[2] == path}
-        return bool(latest) and max(latest, key=latest.get) == "unreachable"
+        """Being shut out is the only reason on record: a pause after a
+        death there is never cut short."""
+        return {reason for reason, _, where in (key.partition("|") for key in history)
+                if where == path} == {"unreachable"}
 
     held = [path for path, until in quarantine.items()
             if until > now and unreachable(path)]
@@ -13455,6 +13479,7 @@ def _analyzer_farm_choice(
     # By map: any spot sharing a held map (a circuit containing it) is held.
     xp_farm = (not funding and effective_farm_objective(client.state) in
                FarmCircuitTask.UNDERPERFORMING_OBJECTIVES)
+    own_way = None if funding else own_approach_inputs(client, graph)
     for position, objective in enumerate(views):
         extra = position >= len(objectives)
         for rank, spot in enumerate(seam_ranking(client, graph, objective)):
@@ -13469,7 +13494,8 @@ def _analyzer_farm_choice(
                         graph, (path for path, _ in legs), marked)):
                 if not funding and plan.encounter_passes(spot):
                     spot = with_own_approach(
-                        client, graph, spot, (path for path, _ in legs), search=search)
+                        client, graph, spot, (path for path, _ in legs), own_way,
+                        search=search)
                 entry = (objective, legs, spot)
                 order[id(entry)] = (position, rank)
                 if kit_hazardous_spot(client, spot, legs, graph):
@@ -16083,9 +16109,10 @@ class FarmCircuitTask(BotTask):
         the same reason before (farm_quarantine_key, remembered in her
         memory), so the spot choice learns why the map failed. A longer
         quarantine already in place is never shortened."""
+        # A pause of a set length is on record too, but never as a repeat.
+        key, now = f"held|{path}", time.time()
         if seconds is None:
             key = farm_quarantine_key(path, reason)
-            now = time.time()
             history = getattr(client.state, "farm_quarantine_history", None)
             if not isinstance(history, dict):
                 history = {}
@@ -16094,12 +16121,7 @@ class FarmCircuitTask(BotTask):
                       0.0 <= now - at < FARM_QUARANTINE_MEMORY_SECONDS]
             steps = self.FARM_REPEAT_QUARANTINE_SECONDS
             seconds = steps[min(len(before), len(steps) - 1)]
-            note = getattr(client, "note_farm_quarantine", None)
-            if note is not None:
-                note(key, now)
-            else:
-                client.state.farm_quarantine_history = {
-                    **history, key: [*before, now]}
+        self._note_quarantine(client, key, now)
         # A longer quarantine already in place is never shortened.
         until = max(time.time() + seconds, float(
             client.state.farm_zone_quarantine.get(path, 0.0) or 0.0))
@@ -16114,6 +16136,18 @@ class FarmCircuitTask(BotTask):
                      f"{path} until={int(until)} after {reason}")
         log.warning("autoplay quarantined farm map for %.1f hours: %s (%s)",
                     seconds / 3600, path, reason)
+
+    @staticmethod
+    def _note_quarantine(client: AtrinikClient, key: str, now: float) -> None:
+        """Remember that a farm map was quarantined, and why (``key``)."""
+        note = getattr(client, "note_farm_quarantine", None)
+        if note is not None:
+            note(key, now)
+            return
+        history = getattr(client.state, "farm_quarantine_history", None)
+        history = history if isinstance(history, dict) else {}
+        client.state.farm_quarantine_history = {
+            **history, key: [*history.get(key, ()), now]}
 
     def _quarantine_farm_area(self, client: AtrinikClient, path: str,
                               reason: str, *, seconds: float) -> None:
@@ -16134,6 +16168,7 @@ class FarmCircuitTask(BotTask):
         quarantine = client.state.farm_zone_quarantine
         for each in maps:
             quarantine[each] = max(float(quarantine.get(each, 0.0) or 0.0), until)
+            self._note_quarantine(client, f"held|{each}", time.time())
         # One persist for the whole area: the setter saves every entry.
         setter = getattr(client, "quarantine_farm_zone", None)
         if setter is not None:
@@ -17492,14 +17527,17 @@ class FarmCircuitTask(BotTask):
                 self.UNDERPERFORMING_OBJECTIVES and not cure_funding_farm(client))
 
     def _visit_pays_little(self, client: AtrinikClient,
-                           visit: farm_visits.FarmVisit, now: float) -> bool:
-        """Whether the kills of a visit turn out worth next to nothing."""
-        there = now - visit.arrived_at
-        rate = (self.spot or {}).get("xp_hour")
-        return (visit.arrived_at > 0 and there >= farm_visits.POOR_SECONDS and
-                isinstance(rate, (int, float)) and self._farms_for_xp(client) and
+                           visit: farm_visits.FarmVisit) -> bool:
+        """Whether the kills of a visit turn out worth next to nothing: by
+        what they paid, never by the hour, which the analyzer overstates."""
+        pay = farm_visits.kill_pay(self.spot)
+        if (not visit.arrived_at or not pay or not self._farms_for_xp(client) or
+                "exp" not in client.state.stats):
+            return False
+        kills = self._kills_since(client, visit.messages)
+        return (kills >= farm_visits.POOR_KILLS and
                 self._current_exp - visit.arrived_exp <
-                farm_visits.POOR_SHARE * rate * there / 3600.0)
+                farm_visits.POOR_SHARE * pay * kills)
 
     def _start_visit(self, client: AtrinikClient) -> bool:
         """While her farm map is empty, go to the neighbouring map with the
@@ -17633,6 +17671,7 @@ class FarmCircuitTask(BotTask):
         if where == visit.path and not visit.arrived_at:
             visit.arrived_at = visit.active_at = now
             visit.exp = visit.arrived_exp = self._current_exp
+            visit.messages = int(getattr(client.state, "message_count", 0) or 0)
         live = self._live_matching_targets(client, farm)
         if live:
             farm.restart_sweep()
@@ -17644,7 +17683,7 @@ class FarmCircuitTask(BotTask):
             self._end_visit(client, "unprepared")
         elif farm.patrol_stalled:
             self._end_visit(client, "patrol-stalled", back_off=True)
-        elif where == visit.path and self._visit_pays_little(client, visit, now):
+        elif where == visit.path and self._visit_pays_little(client, visit):
             self._end_visit(client, "pays-little", back_off=True)
         elif (now - visit.started_at >= farm_visits.MAX_VISIT_SECONDS or
               visit.arrived_at and

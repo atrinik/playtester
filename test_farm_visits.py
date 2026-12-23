@@ -299,7 +299,8 @@ class KeyedFarmTests(unittest.TestCase):
     def risky(self, status="unreachable"):
         spot = rated(approach_status=status, approach_unknown=status == "unreachable")
         return risky_approach(navigation.with_own_approach(
-            self.client, self.graph, spot, (EAST,), search=True))
+            self.client, self.graph, spot, (EAST,),
+            navigation.own_approach_inputs(self.client, self.graph), search=True))
 
     def test_a_farm_behind_a_door_her_key_opens_has_an_approach(self):
         self.assertTrue(self.risky())
@@ -318,7 +319,8 @@ class KeyedFarmTests(unittest.TestCase):
             return risky_approach(navigation.with_own_approach(
                 self.client, self.graph,
                 rated(far, approach_status="unreachable", approach_unknown=True),
-                (far,), search=True))
+                (far,), navigation.own_approach_inputs(self.client, self.graph),
+                search=True))
 
         self.graph.map_monster_levels[EAST] = {KIND: 59}
         self.assertFalse(risky())
@@ -331,12 +333,56 @@ class KeyedFarmTests(unittest.TestCase):
         self.graph.map_monster_levels[EAST] = {KIND: 70}
         self.assertFalse(self.risky())
 
+    def test_a_rerolled_resident_counts_at_the_maps_difficulty(self):
+        self.graph.map_monster_levels[EAST] = {KIND: 1}
+        self.graph.nodes[EAST].difficulty = 60
+        self.assertEqual(navigation._maps_above_level(self.graph, 60), frozenset())
+        self.graph.map_rerolled_monsters[EAST].add(KIND)
+        self.assertEqual(navigation._maps_above_level(self.graph, 60), {EAST})
+
+    def test_an_answer_stands_until_the_next_one(self):
+        self.give_key()
+        self.assertFalse(self.risky())
+        self.client.state.route_hazards = {HOME: time.time() + 60, EAST: time.time() + 60}
+        with patch.object(navigation, "_reachable_from", lambda *_, **__: None):
+            self.assertFalse(self.risky())
+        self.client.state.inventory.clear()
+        for tag in list(self.client.state.items):
+            if self.client.state.items[tag].name == self.KEY:
+                del self.client.state.items[tag]
+        self.assertTrue(self.risky())
+
+    def test_with_the_key_the_better_farm_is_chosen(self):
+        better = rated(xp_hour=6e6, name="Better", approach_status="unreachable",
+                       approach_unknown=True, safety_score=1.0)
+        usual = rated(HOME, name="Usual", approach_status="path",
+                      approach_safety_score=1.0, safety_score=1.0)
+        self.client.farm_analyzer.ranking = lambda objective: [better, usual]
+
+        def choice():
+            return navigation._analyzer_farm_choice(self.client, self.graph)[2]["name"]
+
+        self.assertEqual(choice(), "Usual")
+        self.give_key()
+        self.assertEqual(choice(), "Better")
+
+    def test_a_pause_after_deaths_outlasts_a_new_key(self):
+        state = self.client.state
+        state.farm_quarantine_history = {f"unreachable|{EAST}": [2.0]}
+        navigation.lift_key_quarantines(self.client, self.graph)
+        FarmCircuitTask(self.graph, [(HOME, KIND)])._quarantine_farm_path(
+            self.client, EAST, "repeated failures", seconds=3600)
+        lifted = []
+        self.client.lift_farm_quarantines = lifted.append
+        self.give_key()
+        navigation.lift_key_quarantines(self.client, self.graph)
+        self.assertEqual(lifted, [])
+
     def test_a_new_key_ends_the_quarantines_it_opens(self):
         state, later = self.client.state, time.time() + 3600
         state.farm_zone_quarantine = {EAST: later, "/test/off": later}
         state.farm_quarantine_history = {
-            f"unreachable|{EAST}": [2.0], "unreachable|/test/off": [2.0],
-            f"no character XP for #s|{EAST}": [1.0]}
+            f"unreachable|{EAST}": [2.0], "unreachable|/test/off": [2.0]}
         lifted = []
         self.client.lift_farm_quarantines = lifted.append
         navigation.lift_key_quarantines(self.client, self.graph)
@@ -470,8 +516,8 @@ class FarmVisitTests(VisitCase):
         self.assertIs(circuit.child, away)
 
     def test_a_poorer_neighbour_must_have_more_up(self):
-        """Live, on 2026-12-23, she spent a third of her farm's time next
-        door for a thousandth of its experience."""
+        """Live, on 2026-12-23, she spent 922 of 1,171 seconds next door,
+        where a kill is rated at a seventh of one on her farm."""
         client = Client(rated(xp_hour=6e5))
         circuit = self.circuit(client)
         with patch.object(farm_visits, "expected_ready",
@@ -486,20 +532,23 @@ class FarmVisitTests(VisitCase):
         client.state.farm_objective = "money"
         self.assertTrue(self.circuit(client)._start_visit(client))
 
-    def test_a_visit_that_pays_next_to_nothing_ends(self):
-        for gained, over in ((0, True), (20_000, False)):
-            with self.subTest(gained=gained):
+    def test_a_visit_whose_kills_pay_next_to_nothing_ends(self):
+        # A kill on her own farm is rated at 5,000.
+        for kills, gained, over in ((3, 0, True), (3, 3_000, True), (2, 0, False),
+                                    (3, 9_000, False), (0, 0, False)):
+            with self.subTest(kills=kills, gained=gained):
                 client = Client(rated())
+                client.state.stats["exp"] = 1_000_000
                 circuit = self.circuit(client)
+                circuit._current_exp = 1_000_000
                 self.assertTrue(circuit._start_visit(client))
                 client.state.map.path, client.state.map.world_x = EAST, 3
                 client.show((6, 1))
                 circuit._watch_visit(client)
-                self.now += farm_visits.POOR_SECONDS - 1
-                circuit._watch_visit(client)
-                self.assertIsNotNone(circuit._visit)
+                for _ in range(kills):
+                    client.state.add_message(1, "ffffff", "You killed a skeleton.")
                 circuit._current_exp += gained
-                self.now += 2.0
+                self.now += 30.0
                 circuit._watch_visit(client)
                 self.assertEqual(circuit._visit is None, over)
                 if over:

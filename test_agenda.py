@@ -504,8 +504,14 @@ class TriesTests(AgendaFixture):
         self.agenda.finish(self.client, choice, agenda.FAILED, "no way")
         self.assertEqual(self.client.state.outing_tries[key]["fails"], 1)
         self.assertTrue(self.agenda.waits(self.client, key, time.time()))
-        # After a death she still rests first.
-        self.agenda.finish(self.client, choice, agenda.DANGER, "death")
+        # It is kept across a restart.
+        self.assertEqual(self.new_client().state.outing_tries[key]["part"], "The Demon")
+        # A death counts for the part she had come to, not the one she set out for.
+        self.agenda.finish(self.client, agenda.Choice(
+            agenda.QUEST, key, "", "", quest=MUSHROOM, part="The Search"),
+            agenda.DANGER, "death")
+        self.assertTrue(self.agenda.waits(self.client, key, time.time()))
+        # And she still rests first.
         self.begin(MUSHROOM, "The Search")
         self.client.state.stats["hp"] = 60
         self.assertIn("rests", self.agenda.waits(self.client, key, time.time()))

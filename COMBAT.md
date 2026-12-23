@@ -4128,9 +4128,11 @@ every farm behind a locked door "unreachable", and the spot choice took such
 a one only with nothing else left. For a spot that passes the encounter
 verdict, her own route search now decides (`with_own_approach`): its approach
 is safe when she can get to all of its maps from her savebed with what she
-carries, through no other map with a resident at or above her level or with a
-recent route death. When she comes to open a new lock, a farm map quarantined
-as unreachable that it leads to is let go at once (`farm-quarantine-lifted`).
+carries, through no other map with a resident at or above the level she fights
+at or with a recent route death. Pack sizes do not count, and neither does a
+door inside a map. When she comes to open a new lock, a farm map it leads to
+that is quarantined as unreachable, and for nothing else on record, is let go
+at once (`farm-quarantine-lifted`).
 
 ## Visits while a farm map respawns (owner decision, 2026-12-22)
 
@@ -4164,9 +4166,9 @@ margins (`farm-visit-start`). Her own farm child is set aside and resumed as
 it was, and the neighbour's is kept for the next visit, so both remember
 corpses and blocked tiles. The leg, the spot and its measured yield do not
 change, and time next door does not count for them. She goes back once the
-neighbour is swept, quiet for 45 s, after 240 s there or 600 s in all, once 90 s
-there brought under a quarter of what her farm's rating pays in that time
-(`pays-little`, then left alone for 30 minutes), or
+neighbour is swept, quiet for 45 s, after 240 s there or 600 s in all, once
+three kills there paid under a quarter of three on her farm (`pays-little`,
+then left alone for 30 minutes), or
 when anything takes her off the two maps (`farm-visit-end reason=...`),
 never mid-fight, mid-loot or mid-rest: a fight she takes over the
 neighbour's other seam, or hits she takes further off, are finished first. A neighbour she cannot reach or

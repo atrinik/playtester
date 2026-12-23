@@ -26,9 +26,9 @@ MAX_VISIT_SECONDS = 600.0
 # While she farms for XP, a neighbour whose kill pays under this share of one
 # on her own farm is no visit.
 MIN_KILL_SHARE = 0.5
-# A visit is over once she has been there POOR_SECONDS and gained under
-# POOR_SHARE of what her own farm's rating pays in that time.
-POOR_SECONDS = 90.0
+# A visit is over once POOR_KILLS kills there paid under POOR_SHARE of as many
+# on her own farm.
+POOR_KILLS = 3
 POOR_SHARE = 0.25
 # On the neighbour with nothing to fight and no experience for this long,
 # she goes back.
@@ -52,8 +52,9 @@ class FarmVisit:
     arrived_at: float = 0.0
     active_at: float = 0.0
     exp: int = 0
-    # Her experience when she arrived.
+    # Her experience and message count when she arrived.
     arrived_exp: int = 0
+    messages: int = 0
 
 
 def respawn_means(spawns) -> list[float]:
