@@ -3400,10 +3400,14 @@ class NavigateTask(BotTask):
     OCCUPANT_HOLD_SECONDS = 3.0
     # Only squares this close to her count towards a hold.
     OCCUPANT_HOLD_RADIUS = 2
-    # A friendly occupant (a townsperson, a guard) that alone has closed the
-    # way to her exit this long counts as staying there: the exit is excluded
-    # like any other that failed (_friend_closes_exit).
-    OCCUPANT_CLOSED_SECONDS = 20.0
+    # Friendly occupants (a townsperson, a guard) have closed the way to her
+    # exit on her map: after the first she looks for a way round them over a
+    # neighbouring map, after the second an optional trip fails
+    # (_friend_closes_exit).
+    OCCUPANT_DETOUR_SECONDS = 3.0
+    OCCUPANT_CLOSED_SECONDS = 300.0
+    # The longest way round, in steps.
+    OCCUPANT_DETOUR_STEPS = 24
     # A player's name in this colour marks a PvP area, where players block
     # one another (server request.c get_playername_color, map.c blocked()).
     PVP_PLAYER_COLOR = "ff3030"
@@ -3828,6 +3832,8 @@ class NavigateTask(BotTask):
         # have closed the way to her exit: (map, since, last checked).
         self._friendly_blocked: set[tuple[int, int]] = set()
         self._friend_closed: tuple[str, float, float] | None = None
+        # The maps her last plan avoided as hazards: no way round enters one.
+        self._avoided_maps: frozenset[str] = frozenset()
         self._route_threat_maps: set[str] = set()
         self._threat_fallback = False
         self.allow_ranged_hazard_fallback = False
@@ -3942,7 +3948,8 @@ class NavigateTask(BotTask):
     PLAN_STATE = ("_walls", "_offer", "_crossed", "_bounded", "care",
                   "learned_plan", "_route_threat_maps", "_threat_fallback",
                   "hazard_fallback_taken", "_tiers_failed_at",
-                  "_deferred", "_variety_done", "_exclusion_verdict")
+                  "_deferred", "_variety_done", "_exclusion_verdict",
+                  "_avoided_maps")
     # An essential or critical trip's plan the worker has not started after
     # this long (a job that never reaches planner.serve_urgent, or hangs) is
     # planned on the loop after all: a stall beats a survival trip that
@@ -5289,6 +5296,7 @@ class NavigateTask(BotTask):
             "avoided_maps": protected_hazards | overlevel_hazards,
             "penalized_maps": set(penalized),
         }
+        self._avoided_maps = frozenset(kwargs["avoided_maps"])
         previous_fallback = self._threat_fallback
         self._threat_fallback = False
         self.hazard_fallback_taken = False
@@ -5628,29 +5636,32 @@ class NavigateTask(BotTask):
                          f"in {self.OCCUPANT_BLOCK_WINDOW_SECONDS:.0f}s")
 
     def _friend_closes_exit(self, client: AtrinikClient, edge: MapEdge) -> bool:
-        """Whether friendly occupants alone have kept her from the way to
-        ``edge`` for OCCUPANT_CLOSED_SECONDS (asked after _click_path).
+        """Friendly occupants close the way to ``edge`` on her map: go round
+        them (True: the route has changed) or, in the end, fail the trip
+        (True). Asked after _click_path.
 
         She never attacks them and cannot walk through them, and one that
         stands at its authored place never leaves. Live on 2026-12-23 a
-        dockworker in a one-square passage to a flight of stairs held her
-        there until the trip's no-step limit, 20 minutes. Learned blocks are
-        guesses and do not count; a threat or any other occupant that closes
-        the way too keeps its own handling. The exits behind one closed
-        passage share its clock, so each does not cost her the wait again."""
+        dockworker held her at a passage until the walk's own no-step limit
+        (NavigateThenTask._no_step_stall, 20 minutes), though the room went
+        on across the map's border beside him: _click_path plans on one
+        map. After OCCUPANT_DETOUR_SECONDS the way over that map
+        (_way_round) goes in front of the route. With none she waits for
+        them to leave, and after OCCUPANT_CLOSED_SECONDS an optional trip
+        fails. The exit is never excluded: that would send her through
+        hazard maps instead of waiting. The time counts only while they
+        close the way, whatever halos and learned blocks (guesses) add, and
+        not while she steps."""
         m = client.state.map
         now = time.monotonic()
-        kept, self._friend_closed = self._friend_closed, None
-        if not self._no_route_since or not self._friendly_blocked:
+        kept = self._friend_closed
+        if not self._friendly_blocked or self._issued_goal is not None:
+            self._friend_closed = None
             return False
-        since = (kept[1] if kept is not None and kept[0] == m.path and
-                 now - kept[2] <= 5.0 else now)
-        self._friend_closed = (m.path, since, now)
-        if now - since < self.OCCUPANT_CLOSED_SECONDS:
+        if kept is not None and kept[0] == m.path and now - kept[2] < 1.0:
             return False
         start = (m.world_x, m.world_y)
-        others = (self._threat_blocked |
-                  (self._temporary_blocked - self._friendly_blocked) |
+        others = ((self._temporary_blocked - self._friendly_blocked) |
                   self._rejected_departures_on(m.path, start))
 
         def way(excluded):
@@ -5659,12 +5670,119 @@ class NavigateTask(BotTask):
                 allow_locked=self._allow_locked(client), excluded=excluded)
 
         if way(others | self._friendly_blocked) or not way(others):
+            self._friend_closed = None
+            return False
+        since = (kept[1] if kept is not None and kept[0] == m.path and
+                 now - kept[2] <= 5.0 else now)
+        self._friend_closed = (m.path, since, now)
+        waited = now - since
+        if waited < self.OCCUPANT_DETOUR_SECONDS:
+            return False
+        squares = ", ".join(f"{x},{y}" for x, y in sorted(self._friendly_blocked))
+        crossings = self._way_round(client, edge)
+        if crossings:
+            self.route = [*crossings, *self.route]
+            self._issued_goal = self._issued_click = None
+            self._friend_closed = None
+            self._record(client, "navigation-occupant-detour",
+                         f"{squares} closes {m.path} at={edge.x},{edge.y}: "
+                         f"round over {crossings[0].destination}")
+            return True
+        if waited < self.OCCUPANT_CLOSED_SECONDS or self._urgent():
             return False
         self._record(client, "navigation-occupant-closed",
                      f"{edge.source} -> {edge.destination} at={edge.x},{edge.y}: "
-                     + ", ".join(f"{x},{y}" for x, y in sorted(self._friendly_blocked))
-                     + f" for {now - since:.0f}s")
+                     f"{squares} for {waited:.0f}s")
+        self.fail(f"a townsperson at {squares} keeps the way to {edge.x},{edge.y} "
+                  f"on {m.path} closed")
         return True
+
+    def _way_round(self, client: AtrinikClient, edge: MapEdge) -> list[MapEdge]:
+        """The seam crossings of the shortest way to ``edge``'s square on her
+        map over one map tiled to it, at most OCCUPANT_DETOUR_STEPS steps
+        round everything that blocks her now; empty when there is none.
+        Never over a map her plan avoids, one the owner blocked or a PvP
+        map, nor over an excluded crossing."""
+        m = client.state.map
+        node = self.graph.nodes.get(m.path)
+        goal = (edge.x, edge.y)
+        if node is None or self._off_map(m.path, *goal):
+            return []
+        start = (m.world_x, m.world_y)
+        access = self._allow_locked(client)
+        blocked = (self._runtime_blocked | self._threat_blocked | self._temporary_blocked |
+                   self._rejected_departures_on(m.path, start))
+        excluded = self._excluded_edges
+        walls = route_blocks.owner_walls(client)
+        found: list[tuple[int, list[MapEdge]]] = []
+        for out in node.edges:
+            beside = self.graph.nodes.get(out.destination)
+            back = next((other for other in beside.edges
+                         if other.kind == "tile" and other.destination == m.path),
+                        None) if beside is not None else None
+            # Where the neighbour's 0,0 lies in her map's squares; a corner
+            # seam stays unused (_tile_transitions).
+            across = ((out.x >= node.width) - (out.x < 0),
+                      (out.y >= node.height) - (out.y < 0))
+            if (out.kind != "tile" or back is None or abs(across[0]) + abs(across[1]) != 1 or
+                    beside.pvp and not node.pvp or
+                    out.destination in self._avoided_maps | self.KNOWN_LETHAL_TRANSIT or
+                    walls.blocks(out, self.destination) or walls.blocks(back, self.destination) or
+                    {(out.source, out.destination), (back.source, back.destination)} & excluded):
+                continue
+            ox = node.width if across[0] > 0 else -beside.width if across[0] else 0
+            oy = node.height if across[1] > 0 else -beside.height if across[1] else 0
+
+            def on(point):
+                """The map ``point`` (her map's squares) is on, and where."""
+                if not self._off_map(m.path, *point):
+                    return node, point
+                return beside, (point[0] - ox, point[1] - oy)
+
+            def crossing(here, there):
+                """The seam edge the step takes, None on one map."""
+                source, _ = on(here)
+                if on(there)[0] is source:
+                    return None
+                if source is node:
+                    return replace(out, x=there[0], y=there[1])
+                return replace(back, x=there[0] - ox, y=there[1] - oy)
+
+            def open_square(point):
+                where, square = on(point)
+                return point == goal or (
+                    where.walkable(*square, allow_locked=access) and
+                    square not in where.occupied and
+                    square not in where.automatic_exits)
+
+            came = {start: None}
+            layer = [start]
+            for _ in range(self.OCCUPANT_DETOUR_STEPS):
+                following = []
+                for here in layer:
+                    for value, (dx, dy) in c.DIRECTION_DELTAS.items():
+                        there = here[0] + dx, here[1] + dy
+                        if (not value or there in came or there in blocked or
+                                not open_square(there)):
+                            continue
+                        step = crossing(here, there)
+                        if step is not None and (
+                                step.source, step.destination, step.x, step.y) in excluded:
+                            continue
+                        came[there] = here
+                        following.append(there)
+                layer = following
+                if goal in came or not layer:
+                    break
+            if goal not in came:
+                continue
+            path = [goal]
+            while came[path[-1]] is not None:
+                path.append(came[path[-1]])
+            path.reverse()
+            found.append((len(path), [
+                step for step in map(crossing, path, path[1:]) if step is not None]))
+        return min(found, key=lambda item: item[0], default=(0, []))[1]
 
     def _reject_departure(self, key: tuple[str, int, int]) -> None:
         """Close one seam departure square that rejected her step.
@@ -6812,8 +6930,10 @@ class NavigateTask(BotTask):
                 await client.apply(0)
                 self._last_action = time.monotonic()
                 return
-        if (not await self._click_path(client, edge.x, edge.y) or
-                self._friend_closes_exit(client, edge)):
+        clicked = await self._click_path(client, edge.x, edge.y)
+        if clicked and self._friend_closes_exit(client, edge):
+            return
+        if not clicked:
             route_events.note_edge(client, self, edge)
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
