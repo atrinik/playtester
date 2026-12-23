@@ -2874,7 +2874,8 @@ caster (dry or not) or spell-only training (`graded_build`):
   overrides `caster_first` in a pack fight. A blind outlook (no hits yet)
   with stronger members and no cone is no evidence: she splits
   (`reason=no-cone`, `low-sp`, `no-shot` or the cone's reason). A
-  `split` lesson, an out-of-league kind, a set-aside pull among them
+  `split` lesson (unless every member is clearly weaker,
+  `lesson_splits`), an out-of-league kind, a set-aside pull among them
   (`reason=set-aside`), a larger pack or a failing outlook
   (`reason=outlook`) still split it. A `heal_first` lesson (owner
   decision "Tactics auto") no longer raises her heal line in a fight

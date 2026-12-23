@@ -7857,15 +7857,39 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         # Forgotten once she has not seen it for a while, on another map, or
         # when she would fight it again.
         now = time.monotonic()
-        self.assertTrue(task.wary_squares(client, [], now))
+        self.assertTrue(task.wary_squares(client, [], now)[0])
         kept = dict(task._wary_seen)
         self.assertFalse(task.wary_squares(
-            client, [], now + task.WARY_SECONDS + 60))
+            client, [], now + task.WARY_SECONDS + 60)[0])
         task._wary_seen, m.path = dict(kept), "/elsewhere"
-        self.assertFalse(task.wary_squares(client, [], now))
+        self.assertFalse(task.wary_squares(client, [], now)[0])
         task._wary_seen, m.path = dict(kept), "/test"
         client.out_of_league_kinds = {}
-        self.assertFalse(task.wary_squares(client, [], now))
+        self.assertFalse(task.wary_squares(client, [], now)[0])
+
+    def test_farm_patrol_remembered_creature_leaves_no_wall_behind(self):
+        # The one way is over a spawn square in the reach of a creature seen
+        # a moment ago. A kill clears the walls; the memory puts none back,
+        # so the way is open once it ends.
+        client = self._combat_client()
+        client.state.stats.update(hp=100, maxhp=100, exp=10)
+        client.out_of_league_kinds = {"cave troll": time.monotonic() + 600}
+        task = self._patrol_farm(client, at=(1, 5), goal=(11, 5))
+        task.map_node.terrain = {(x, 5): 1 for x in range(12)}
+        task.map_node.occupied = {(5, 5)}
+        troll = MapObject(3, 1, 0, 0, name="cave troll", target_id=300,
+                          target_hp=100)
+        task._wary_seen = {300: ("/test", 7, 5, 4, time.monotonic(), troll)}
+        asyncio.run(task.tick(client))
+        self.assertTrue(task._wary_seen)
+        self.assertEqual(task._spawn_bumps, {})
+        # In view it does mark it.
+        client.state.map.tile(8 + 6, 8).objects[3] = troll
+        task.aggressive_detection_ranges = {"cave troll": 4}
+        task._last_action, task._patrol_step_attempt = 0, None
+        asyncio.run(task.tick(client))
+        self.assertEqual(task._spawn_bumps,
+                         {("/test", 5, 5): task.SPAWN_WALL_BUMPS})
 
     def test_farm_patrol_stall_with_no_way_at_all_gives_the_patrol_up(self):
         client = self._combat_client()

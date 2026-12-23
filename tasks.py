@@ -12296,10 +12296,13 @@ class FarmTask(BotTask):
             self._safe_position_history = self._safe_position_history[-12:]
 
     def wary_squares(self, client: AtrinikClient, threats,
-                     now: float) -> set[tuple[int, int]]:
+                     now: float) -> tuple[set[tuple[int, int]],
+                                          set[tuple[int, int]]]:
         """The squares in reach of a creature that out-healed her
         (out_of_league), in view or last seen within WARY_SECONDS on this
-        map: her patrol goes round them.
+        map: her patrol goes round them. Then those of the ones in view
+        alone: only these mark a spawn square as a wall, a mark that lasts
+        past the memory.
 
         Live on 2026-12-23 one stood behind trees, in view from one square
         of her way and hidden from the next. Forgotten as soon as it was
@@ -12315,10 +12318,14 @@ class FarmTask(BotTask):
             target_id: seen for target_id, seen in self._wary_seen.items()
             if seen[0] == m.path and now - seen[4] <= self.WARY_SECONDS and
             self.out_of_league(client, seen[5])}
-        return {
-            (px, py) for _, wx, wy, reach, _, _ in self._wary_seen.values()
-            for px in range(wx - reach, wx + reach + 1)
-            for py in range(wy - reach, wy + reach + 1)}
+        wary, in_view = set(), set()
+        for _, wx, wy, reach, seen_at, _ in self._wary_seen.values():
+            squares = {(px, py) for px in range(wx - reach, wx + reach + 1)
+                       for py in range(wy - reach, wy + reach + 1)}
+            wary |= squares
+            if seen_at == now:
+                in_view |= squares
+        return wary, in_view
 
     def far_attackers(self, client: AtrinikClient) -> set[tuple[int, int]]:
         """The squares within RETREAT_HOLD_DISTANCE of a creature that hit
@@ -13814,9 +13821,9 @@ class FarmTask(BotTask):
                 avoid = avoid | far
                 # Round one that out-healed her, where a way goes round it:
                 # it is not fought, so its reach is no place to walk.
-                wary = self.wary_squares(client, threats, now)
+                wary, wary_in_view = self.wary_squares(client, threats, now)
                 # Never over a spawn square in its reach.
-                for px, py in wary & self.map_node.occupied:
+                for px, py in wary_in_view & self.map_node.occupied:
                     self._spawn_bump_exp = exp
                     self._spawn_bumps[(client.state.map.path, px, py)] = (
                         self.SPAWN_WALL_BUMPS)
