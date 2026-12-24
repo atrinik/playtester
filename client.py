@@ -632,10 +632,7 @@ class AtrinikClient:
         # pace instead of one step per acknowledgement. Any other buffered
         # action clears them first (send), so nothing waits behind a walk.
         self.walk_queue: list[tuple[str, int, int]] = []
-        # Counts the map updates she has applied: the dashboard's live pulse
-        # (web_server.Dashboard.pulse) sends the tiles only when it moved.
-        self.map_revision = 0
-        # The packets behind her map, for the dashboard's drawn one.
+        # The packets behind her map, for the dashboard's drawing of it.
         self.scene_feed = SceneFeed()
         # A map update put her somewhere the queued walk did not lead: the
         # map handler clears the rest at once (_note_walk_position).
@@ -4710,7 +4707,6 @@ class AtrinikClient:
         # The owner watch's frame of this generation (owner_watch.py):
         # behind its flag, never raises.
         owner_watch_capture(self, m)
-        self.map_revision += 1
         self._note_position(m)
         await self._settle_walk()
         self._observe_map_change(old_path, m)

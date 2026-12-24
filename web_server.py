@@ -31,7 +31,7 @@ from .build_info import build_info
 from .farm_analyzer import (DEFAULT_OBJECTIVE, OBJECTIVES, SUMMARY_FIELDS,
                             encounter_warning, risky_approach, risky_spot)
 from . import guidance, lock_trials, self_improvement
-from .client import AtrinikClient, map_object_visual_name
+from .client import AtrinikClient
 from .equipment import equipment_report
 from .feedback import (KINDS as FEEDBACK_KINDS, REPOS as FEEDBACK_REPOS,
                        fold, private_terms, screen as screen_feedback, short_fingerprint)
@@ -446,10 +446,6 @@ class DashboardState:
         self.client, self.engine = client, engine
         self.graph, self.catalog = graph, catalog
         self.started_at = time.time()
-        # The pulse's last map: (map revision, when built, tiles).
-        self._pulse_map: tuple[int, float, dict[str, Any]] | None = None
-        # The pulse map cache's clock (tests hold it still).
-        self.clock = time.monotonic
         # The owner's operator assist, when the dashboard server runs one.
         self.operator_assist: OperatorAssist | None = None
 
@@ -921,18 +917,14 @@ class DashboardState:
             "trace": self.task_trace(task),
         }
 
-    def pulse(self, map_revision: int | None = None, *,
-              tiles: bool = True) -> dict[str, Any]:
+    def pulse(self) -> dict[str, Any]:
         """The dashboard's live pulse (GET /api/live): where she is and
         what she does, cheap enough to poll a few times a second. Only her
-        state's attributes, never a list of her items, messages or plans;
-        the map's tiles only when the pulse has a newer map than the
-        page's ``map_revision``: never an older one, which would step the
-        page's map back. Without ``tiles`` (the drawn map has its own,
-        scene_feed.py) only the map's name and her place on it."""
+        state's attributes, never a list of her items, messages or plans,
+        and of the map its name and her place on it: what she sees there
+        is the scene feed's (scene_feed.py)."""
         state = self.client.state
-        revision = int(getattr(self.client, "map_revision", 0) or 0)
-        result: dict[str, Any] = {
+        return {
             "server_time": time.time(),
             "phase": state.phase, "connected": state.phase != "disconnected",
             "character": state.player_name,
@@ -944,31 +936,8 @@ class DashboardState:
             "current_action": (self.client.action_history[-1]
                                if self.client.action_history else None),
             "task": self.task_data(), "last_task": self.engine.last_task,
-            "map_revision": revision,
+            "map": self.place(),
         }
-        if not tiles:
-            result["map"] = self.map(tiles=False)
-        elif map_revision is None or map_revision < revision:
-            shown, built = self._pulse_tiles(revision)
-            result["map_revision"] = shown
-            if map_revision is None or shown > map_revision:
-                result["map"] = built
-        return result
-
-    # A map update comes several times a second while she walks or fights;
-    # the pulse builds its tiles at most this often, for every open page.
-    PULSE_MAP_SECONDS = 0.4
-
-    def _pulse_tiles(self, revision: int) -> tuple[int, dict[str, Any]]:
-        """The map for the pulse and the revision it shows: the last one
-        built while it is fresh, else a new one."""
-        now = self.clock()
-        cached = self._pulse_map
-        if cached is not None and (cached[0] == revision or
-                                   now - cached[1] < self.PULSE_MAP_SECONDS):
-            return cached[0], cached[2]
-        self._pulse_map = (revision, now, self.map())
-        return revision, self._pulse_map[2]
 
     @staticmethod
     def task_trace(task: BotTask | None) -> list[dict[str, Any]]:
@@ -1172,17 +1141,21 @@ class DashboardState:
         visit(task, 0)
         return result
 
-    def map(self, *, tiles: bool = True) -> dict[str, Any]:
-        state, game_map = self.client.state, self.client.state.map
-        about = {
+    def place(self) -> dict[str, Any]:
+        """The map she is on and where on it she stands."""
+        game_map = self.client.state.map
+        return {
             "name": game_map.name, "path": game_map.path,
             "region": game_map.region_longname or game_map.region,
             "weather": game_map.weather, "width": game_map.width,
             "height": game_map.height, "x": game_map.world_x,
             "y": game_map.world_y,
         }
-        if not tiles:
-            return about
+
+    def map(self) -> dict[str, Any]:
+        """Her place, and what is on each tile she sees, for the controls'
+        ``get_view``. The dashboard's map is drawn from the scene feed."""
+        state, game_map = self.client.state, self.client.state.map
         cx, cy = game_map.width // 2, game_map.height // 2
         own = plain(state.player_name)
         content = getattr(self.client, "authored_content", None)
@@ -1195,12 +1168,6 @@ class DashboardState:
                     for obj in sorted(tile.objects.values(), key=lambda item: item.layer):
                         objects.append({
                             "name": obj.name,
-                            "face": map_object_visual_name(self.client, obj),
-                            "animation": self.client.animations.get(
-                                obj.animation, "") if obj.animation else "",
-                            "visual_id": obj.animation or obj.face,
-                            "layer": obj.layer,
-                            "target": bool(obj.target_id),
                             "target_id": obj.target_id,
                             "friendly": obj.is_friend,
                             "hp": obj.target_hp,
@@ -1210,13 +1177,11 @@ class DashboardState:
                         })
                 rows.append({
                     "x": x, "y": y,
-                    "world_x": game_map.world_x + x - cx,
-                    "world_y": game_map.world_y + y - cy,
                     "player": x == cx and y == cy,
                     "fogged": bool(tile and tile.fogged),
                     "objects": objects,
                 })
-        return {**about, "tiles": rows}
+        return {**self.place(), "tiles": rows}
 
     def engine_error(self) -> dict[str, Any] | None:
         """The task engine's current run of failed steps, or None."""
@@ -1449,9 +1414,6 @@ class DashboardState:
             "operator_assist": lambda: assist,
             "task": self.task_data, "last_task": lambda: self.engine.last_task,
             "engine_error": lambda: self.engine_error(),
-            # Read before the map is built: the tiles are at least this
-            # new (the pulse compares it, GET /api/live).
-            "map_revision": lambda: int(getattr(self.client, "map_revision", 0) or 0),
             "map": lambda: self.map(),
             "inventory": self._inventory_rows, "ground": self._ground_rows,
             "skills": self._skill_rows,
@@ -1985,18 +1947,8 @@ class WebControlServer:
             return
         if method == "GET" and path == "/api/live":
             # The live pulse (Dashboard.pulse): position, vitals, action
-            # and task, polled a few times a second; the map's tiles only
-            # when they changed since ?map_revision=N, and never with
-            # ?tiles=0.
-            asked = parse_qs(query)
-            values = asked.get("map_revision") or [""]
-            try:
-                revision = int(values[0])
-            except ValueError:
-                revision = None
-            await self._reply(writer, 200,
-                              _json_bytes(self.dashboard.pulse(
-                                  revision, tiles=asked.get("tiles") != ["0"])))
+            # and task, polled a few times a second.
+            await self._reply(writer, 200, _json_bytes(self.dashboard.pulse()))
             return
         if method == "GET" and path == "/metrics":
             # Read-only and secret-free (no account, password or invite

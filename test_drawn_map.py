@@ -281,15 +281,24 @@ class DrawnMapRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(opened((await self.get(f"/api/scene{odd}"))[2])["fresh"], odd)
         self.assertEqual((await self.get("/api/scenery"))[0], 404)
 
-    async def test_the_tiles_are_left_out_when_the_page_has_no_use_for_them(self):
+    async def test_only_the_controls_view_has_the_tiles(self):
         body = packet(c.MAP_NEW, (0, tile(8, 8, thing(0, 7))))
         await self.client._handle_map(Cursor(body), body)
-        for path in ("/api/live?tiles=0", "/api/live?map_revision=1&tiles=0"):
-            shown = json.loads((await self.get(path))[2])["map"]
-            self.assertEqual((shown["path"], shown["x"], shown["y"]), ("/moss/inn", 4, 5), path)
-            self.assertNotIn("tiles", shown, path)
-        for path in ("/api/live", "/api/state?include=map"):
-            self.assertEqual(len(json.loads((await self.get(path))[2])["map"]["tiles"]), 289, path)
+        shown = json.loads((await self.get("/api/live"))[2])["map"]
+        self.assertEqual((shown["path"], shown["x"], shown["y"]), ("/moss/inn", 4, 5))
+        self.assertNotIn("tiles", shown)
+        # controls.get_view reads these.
+        view = json.loads((await self.get("/api/state?include=map"))[2])["map"]
+        self.assertEqual(view, {**shown, "tiles": view["tiles"]})
+        self.assertEqual(len(view["tiles"]), 289)
+        self.assertEqual([(row["x"], row["y"]) for row in view["tiles"] if row["objects"]], [(8, 8)])
+        self.assertEqual([(row["x"], row["y"]) for row in view["tiles"] if row["player"]], [(8, 8)])
+
+    async def test_the_page_does_not_poll_for_the_tiles(self):
+        script = (Path(__file__).parent / "web_static/app.js").read_text(encoding="utf-8")
+        keys = script.split('const LIVE_KEYS = "', 1)[1].split('"', 1)[0].split(",")
+        self.assertIn("phase", keys)
+        self.assertNotIn("map", keys)
 
     async def test_the_lists_are_those_of_the_server(self):
         library = self.folder / "lib"
@@ -333,6 +342,84 @@ class DrawnMapRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('from "/watch/watch.js"', (STATIC / "drawn_map.js").read_text())
         self.assertTrue(list((STATIC / "watch").glob("*.wasm")))
         self.assertTrue((STATIC / "watch" / "THIRD_PARTY_NOTICES.txt").exists())
+
+
+# The page's map code on a page of stubs. `openings` says how each opening
+# of the scene goes; `now` runs the timer that waits.
+MAP_PAGE = """
+const elements = {}, timers = [], told = [];
+const $ = name => elements[name] ??= { hidden: false, textContent: "", children: [], checked: true, offsetParent: {},
+  setAttribute(key, value) { this[key] = value; }, prepend(child) { child.parentElement = this; } };
+const document = { createElement: () => ({ getContext: () => page.gl }) }, window = { get WebAssembly() { return page.wasm; } };
+const page = { gl: { getExtension: () => null }, wasm: {}, mind: false };
+const console = { warn() {} }, setTimeout = run => timers.push(run), clearTimeout = () => { timers.length = 0; };
+const live = {}, goSquare = null, clean = String, tipFor = () => {}, chooseSquare = () => {}, mindShown = () => page.mind;
+const openings = [];
+const load = async () => ({ openDrawnMap: async events => {
+  const how = openings.shift();
+  if (how instanceof Error) throw how;
+  page.events = events;
+  page.element = {};
+  return { place: () => page.shown && events.place(page.element), show() {} };
+} });
+const draw = () => { page.shown = true; showOnMap(); };
+const now = async () => { const run = timers.shift(); if (run) await run(); return !!run; };
+const said = () => [$("#map-note").hidden ? "" : $("#map-note p").textContent.split(/[.:]/)[0], !$("#map-again").hidden, timers.length];
+%s
+(async () => { const out = []; %s; process.stdout.write(JSON.stringify(out)); })();
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class MapPlaceTests(unittest.TestCase):
+    """What the map's place says when there is no map to show."""
+
+    BROKEN, UNABLE = "The map is not working", "The map cannot be drawn in this browser"
+
+    def run_page(self, steps: str) -> list:
+        script = (Path(__file__).parent / "web_static/app.js").read_text(encoding="utf-8")
+        code = script[script.index("// ---------- map (drawn_map.js"):script.index('$("#map-again").onclick')]
+        self.assertEqual(code.count('import("/drawn_map.js")'), 1)
+        done = subprocess.run(["node", "-e", MAP_PAGE % (code.replace('import("/drawn_map.js")', "load()"), steps)],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_it_opens_and_moves_between_the_views(self):
+        self.assertEqual(self.run_page("""
+            const opening = openMap(); out.push(said()); await opening;
+            page.events.none(); out.push(said());
+            draw(); out.push(said(), page.element.parentElement === $("#map-wrap"));
+            page.mind = true; showOnMap(); out.push(page.element.parentElement === $("#m-map-open"));
+        """), [["Loading the map…", False, 0], ["She is not on a map yet", False, 0], ["", False, 0], True, True])
+
+    def test_a_failed_opening_is_said_and_tried_again(self):
+        self.assertEqual(self.run_page("""
+            openings.push(Error("404"), Error("404"));
+            await openMap(); out.push(said(), $("#m-map-open")["aria-label"].includes("not working"));
+            const again = now(); out.push(said()[0]); await again; out.push(said());
+            await now(); draw(); out.push(said(), $("#m-map-open")["aria-label"]);
+        """), [[self.BROKEN, True, 1], True, self.BROKEN, [self.BROKEN, True, 1], ["", False, 0], "Open the live map"])
+
+    def test_a_map_that_stops_comes_back_even_if_the_graphics_are_away_for_a_while(self):
+        self.assertEqual(self.run_page("""
+            await openMap(); draw(); page.shown = false; page.gl = null;
+            page.events.failed("the graphics were reset"); out.push(said());
+            openings.push(Error("no graphics")); await now(); out.push(said());
+            page.gl = {}; await now(); draw(); out.push(said());
+        """), [[self.BROKEN, True, 1], [self.BROKEN, True, 1], ["", False, 0]])
+
+    def test_there_is_never_a_second_one(self):
+        # Try again during a retry, and once more when the map is there.
+        self.assertEqual(self.run_page("""
+            openings.push(1, 2, 3);
+            await Promise.all([openMap(), openMap()]); out.push(openings.length);
+            await openMap(); out.push(openings.length);
+        """), [2, 2])
+
+    def test_a_browser_without_what_it_needs_is_told_so(self):
+        for lack in ("page.gl = null", "page.wasm = undefined"):
+            self.assertEqual(self.run_page(lack + "; await openMap(); out.push(said());"), [[self.UNABLE, True, 0]])
 
 
 @unittest.skipUnless(shutil.which("node"), "node is not installed")

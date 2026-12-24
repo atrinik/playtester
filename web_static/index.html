@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#121618">
   <title>Atrinik Observer</title>
   <!-- Its id tells the graph library that its one style rule is here already: it adds no style element, which the policy would block. -->
-  <link rel="stylesheet" id="__________cytoscape_stylesheet" href="/style.css?v=33">
+  <link rel="stylesheet" id="__________cytoscape_stylesheet" href="/style.css?v=34">
 </head>
 <body class="view-mind">
   <header class="topbar">
@@ -54,7 +54,7 @@
             <div id="m-vitals" class="m-vitals"></div>
             <dl id="m-status" class="m-facts"></dl>
           </div>
-          <button type="button" id="m-map-open" class="m-map" title="Open the live map" aria-label="Open the live map"><canvas id="m-map" width="320" height="200"></canvas><span>Open live map</span></button>
+          <button type="button" id="m-map-open" class="m-map" title="Open the live map" aria-label="Open the live map"><em id="m-map-note">Loading the map…</em><span>Open live map</span></button>
         </div>
       </section>
       <section class="card m-graph" aria-labelledby="m-graph-title">
@@ -161,17 +161,16 @@
       </div>
       <div class="map-toolbar">
         <span id="coords" class="mono">—</span>
-        <span class="legend"><i class="dot you"></i>Sera <i class="dot foe"></i>Hostile <i class="dot pal"></i>Friendly <i class="dot tgt"></i>Target</span>
+        <span class="legend"><b class="foe">Hostile</b> <b class="pal">Friendly</b> <i class="dot tgt"></i>Target</span>
         <span class="zoom">
           <button data-zoom="-1" title="Zoom out" aria-label="Zoom out">−</button>
           <button data-zoom="0" title="Fit">Fit</button>
           <button data-zoom="1" title="Zoom in" aria-label="Zoom in">+</button>
           <label><input type="checkbox" id="show-names" checked> Names</label>
-          <label title="Draws her surroundings like the game does, with heights, light and animations"><input type="checkbox" id="drawn-map"> New map</label>
         </span>
       </div>
       <div id="map-wrap" class="map-wrap">
-        <canvas id="map" width="816" height="520"></canvas>
+        <div id="map-note" class="map-note" role="status"><p>Loading the map…</p><button type="button" id="map-again" hidden>Try again</button></div>
         <div id="map-tip" class="map-tip"></div>
       </div>
       <div class="underfoot">
@@ -354,6 +353,6 @@
   </main>
   <div id="toast" role="status"></div>
   <script src="/cytoscape-3.35.1.min.js"></script>
-  <script src="/app.js?v=70"></script>
+  <script src="/app.js?v=71"></script>
 </body>
 </html>

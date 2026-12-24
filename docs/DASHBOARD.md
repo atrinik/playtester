@@ -25,9 +25,8 @@ under the top bar, the same in both views, holds all there is:
 
 What they do on her side is in [AUTOPLAY.md](AUTOPLAY.md).
 
-**New map**, a box beside the Live map's zoom buttons, draws the map as the game
-does ([LIVE_MAP.md](LIVE_MAP.md)). Each device keeps its own choice; it is off at
-first.
+The map is drawn as the game draws it ([LIVE_MAP.md](LIVE_MAP.md)). Where that
+cannot work, its place says so and the rest of the page goes on.
 
 Gone from the page: the pickers and forms for farms, quests, reading trips,
 levels, banking, selling and route blocks; the farming objective, combat build
@@ -253,5 +252,5 @@ the difference, so an answer that only says "seen again" changes nothing.
   its file name, `web_server.GRAPH_LIBRARY`, `index.html`, `.gitattributes`
   if the pattern changes, `test_mind_graph.py` and `THIRD_PARTY_NOTICES.md`.
 - Start, Stop and Go here are the only controls, one tap away in both views.
-- Asset versions: `app.js?v=69`, `style.css?v=33` and
+- Asset versions: `app.js?v=71`, `style.css?v=34` and
   `cytoscape-3.35.1.min.js`. The home-lab role pins the first two exactly.
