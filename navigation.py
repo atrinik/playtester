@@ -1083,7 +1083,7 @@ class WorldGraph:
                     # while she stands on it and throws away the rest of her
                     # walk. On live Sera one at a map border carried her back
                     # 20 times. One with no direction and xrays pushes her
-                    # the way she faces: that is no hindrance.
+                    # the way she faces: that carries her back nowhere.
                     node.currents.add((x, y))
                 if obj_type == "91":
                     node.gates.add((x, y))

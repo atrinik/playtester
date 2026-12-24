@@ -12665,9 +12665,9 @@ class FarmTask(BotTask):
         she farms, fought under her danger, graded-line and pack rules.
         With no way to any square even so, the patrol is given up
         (patrol_stalled, decision=move-on): the circuit takes its next leg
-        or spot. So it is at once when she is struck from out of view on a
-        patrol square: press_on takes any way through that is no crowd, and
-        only a crowd's is left. Returns whether a route was chosen (the patrol index then
+        or spot. So it is, with no route-through, when she is struck on a
+        patrol square that long: press_on already takes a way through that
+        is safe and no crowd's. Returns whether a route was chosen (the patrol index then
         names its square)."""
         exp = int(client.state.stats.get("exp", 0) or 0)
         standing = any(tuple(point) == here for point in self.patrol)
@@ -12708,7 +12708,7 @@ class FarmTask(BotTask):
         if not self.patrol_stalled and recorder is not None:
             recorder("patrol-stall",
                      f"decision=move-on held={held:.0f}s reason="
-                     f"{'struck-unseen' if standing else 'no-route'}")
+                     f"{'struck-on-square' if standing else 'no-route'}")
         self.patrol_stalled = True
         return False
 
