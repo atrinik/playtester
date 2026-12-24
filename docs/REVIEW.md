@@ -111,10 +111,13 @@ A stated wait never fires `idle`: a respawn, a rest, a savebed blocker she
 already reports, or a Stop. The others still apply during a wait. Poison, disease
 and map hazards also print "hit you" and are no blows.
 
-`idle` was set by replaying a day of samples taken by hand. Three minutes finds
-every stall of that length that a person had listed. Five minutes missed two.
-`pacing` and `held` could not be tested that way, since the samples were 20
-seconds apart and held no messages.
+`idle` was set by replaying about ten hours of samples taken every 20 seconds,
+beside a person's list of stalls. Three minutes found every listed one that the
+samples show standing still that long, and two nobody had listed; five minutes
+missed three. Listed stalls under three minutes are not found by `idle`.
+`circling` found the one long walk in circles. `held` and `pacing` could not be
+tested that way: such samples hold no messages and too few steps. Their numbers
+are first guesses, to be checked against the first days of real scenes.
 
 A scene holds the rule, its times, the map and square, her tasks and figures, and
 the creatures in view. It also holds what the rule's whole window saw: counts per
