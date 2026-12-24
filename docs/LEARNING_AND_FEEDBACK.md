@@ -194,9 +194,9 @@ routing).
   (`BotMemory.save_decision`). It is read with `GET /api/decisions`: the
   newest `limit` rows (up to 2,000), `before` a row's id for the page before,
   `since` and `until` (Unix times), `action` and `text`. A decision whose
-  save fails is stored with the next one (the newest 500 wait). Decisions
-  before login get no row, and up to 4 last repeats are lost when the bot
-  stops. Her rules read only
+  save fails is stored with the next one (the newest 500 wait, until a
+  character switch). Decisions before login get no row, and up to 4 last
+  repeats are lost when the bot stops or reconnects. Her rules read only
   the ledger of the newest 2,000 (kind `decisions`), as before.
 
 There is no observation table, no fact table, and no table keyed by a map

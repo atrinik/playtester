@@ -651,8 +651,9 @@ async function loadRecord(older) {
 function changeActivity() {
   clearTimeout(recordTimer);
   recordRequest++;
+  // Until the new rows are here there is no page before them.
+  $("#activity-older").hidden = true;
   if ($("#activity-mode").value === "record") recordTimer = setTimeout(loadRecord, 300);
-  else $("#activity-older").hidden = true;
   renderActivity();
 }
 function renderActivity() {
