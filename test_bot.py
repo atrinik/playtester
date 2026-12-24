@@ -17411,6 +17411,37 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertLessEqual(graph.monster_level(
             "treant_evil", map_path="/shattered_islands/world_3_67"), 6)
 
+    def test_monsters_are_rated_on_her_floor_only(self):
+        # Live, on 2026-12-24: boxed in by a pack ten levels below her, she
+        # would not fight it: its kin one floor down are far stronger.
+        graph = WorldGraph()
+        here = graph.nodes["/hall"] = MapNode(path="/hall", difficulty=50)
+        for number, name in ((1, "north"), (9, "up"), (10, "down")):
+            path = f"/{name}"
+            graph.nodes[path] = MapNode(path=path, difficulty=90)
+            here.edges.append(MapEdge("/hall", path, 0, 0, kind="tile",
+                                      label=f"tile_path_{number}"))
+        here.edges.append(MapEdge("/hall", "/east", 0, 0, kind="tile",
+                                  label="coordinate 1,0,0"))
+        graph.map_monster_levels.update({
+            "/hall": {"moss ghost": 55}, "/north": {"moss ghost": 57},
+            "/east": {"moss ghost": 59, "ash imp": 40},
+            "/up": {"moss ghost": 80, "cave eel": 81},
+            "/down": {"moss ghost": 72}})
+        graph.monster_levels.update({"moss ghost": 80, "cave eel": 81})
+        rate = lambda name: graph.monster_level(name, map_path="/hall")
+        # Her map and the maps beside it count, whatever links them.
+        self.assertEqual(rate("moss ghost"), 59)
+        self.assertEqual(rate("ash imp"), 40)
+        # A kind her floor does not author keeps the highest level anywhere.
+        self.assertEqual(rate("cave eel"), 81)
+        # A reroll on another floor changes nothing here; one beside does.
+        graph.map_rerolled_monsters["/down"].add("moss ghost")
+        self.assertFalse(graph.level_rerolled("moss ghost", map_path="/hall"))
+        self.assertEqual(graph.highest_level("moss ghost", map_path="/hall"), 59)
+        graph.map_rerolled_monsters["/north"].add("moss ghost")
+        self.assertEqual(graph.highest_level("moss ghost", map_path="/hall"), 116)
+
     def test_combat_retreat_prioritizes_wider_gap_over_trail(self):
         client = self._combat_client()
         client.state.map.world_x = 12

@@ -3604,7 +3604,8 @@ twice a second. With no retreat square it did nothing else, so the fight
 below it was never reached; 100 of the 102 attacks on her missed.
 
 - **Outclassed creatures are no pack.** A hostile whose authored level
-  (the world graph's, for this map and the maps tiled to it) is more than
+  (the world graph's, for this map and the maps tiled to it on the same
+  floor, `WorldGraph.floor_maps`) is more than
   `OUTCLASSED_LEVEL_GAP` (10) below hers counts toward neither the
   pack split (two within 4 tiles) nor the pack avoidance and pack pull
   (two within 6). One she is not there for is a passer-by she leaves

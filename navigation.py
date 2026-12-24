@@ -1610,20 +1610,27 @@ class WorldGraph:
         value = value.casefold().strip().replace("_", " ")
         return re.sub(r"\.\d+$", "", value)
 
+    def floor_maps(self, map_path: str) -> list[str]:
+        """This map and those tiled to it on the same floor, whose monsters
+        can walk up to her. Not the floors above and below: live, on
+        2026-12-24, a level 55 wraith was rated by its level 72 kin one
+        floor down, and she would not fight the pack that boxed her in."""
+        return [map_path, *(
+            edge.destination
+            for edge in getattr(self.nodes.get(map_path), "edges", ())
+            if edge.kind == "tile" and
+            edge.label not in ("tile_path_9", "tile_path_10"))]
+
     def monster_level(self, *identities: str,
                       map_path: str = "") -> int:
-        # Resolve an exact live name/animation to an authored monster level.
+        # Resolve an exact live name/animation to an authored monster level:
+        # the highest on her floor here, else the highest anywhere.
         normalized = tuple(self._semantic_name(value)
                            for value in identities if value)
         if map_path:
-            paths = [map_path]
-            node = self.nodes.get(map_path)
-            if node is not None:
-                paths.extend(edge.destination for edge in node.edges
-                             if edge.kind == "tile")
             local = [
                 self.map_monster_levels.get(path, {}).get(identity, 0)
-                for path in paths for identity in normalized
+                for path in self.floor_maps(map_path) for identity in normalized
             ]
             if any(local):
                 return max(local)
@@ -1640,21 +1647,16 @@ class WorldGraph:
             carrier.monster_name, *carrier.visuals, map_path=carrier.map_path))
 
     def level_rerolled(self, *identities: str, map_path: str) -> bool:
-        """Whether a spawn on this map or one tiled to it rerolls this
+        """Whether a spawn on this map or one of floor_maps rerolls this
         monster's level from the map difficulty (map_rerolled_monsters)."""
         normalized = {self._semantic_name(value)
                       for value in identities if value}
-        paths = [map_path]
-        node = self.nodes.get(map_path)
-        if node is not None:
-            paths.extend(edge.destination for edge in node.edges
-                         if edge.kind == "tile")
         return any(normalized & self.map_rerolled_monsters.get(path, set())
-                   for path in paths)
+                   for path in self.floor_maps(map_path))
 
     def highest_level(self, *identities: str, map_path: str) -> int:
-        """The highest level this monster can have on this map or one tiled
-        to it, 0 when unknown: its authored level, or the most the server
+        """The highest level this monster can have on this map or one of
+        floor_maps, 0 when unknown: its authored level, or the most the server
         rolls from the difficulty of a map that rerolls it (spawn_point.c:
         one above the purple of exp.c's level_color, which is within a
         quarter and 4 of the difficulty)."""
@@ -1662,9 +1664,7 @@ class WorldGraph:
         if not self.level_rerolled(*identities, map_path=map_path):
             return level
         normalized = {self._semantic_name(value) for value in identities if value}
-        node = self.nodes.get(map_path)
-        for path in (map_path, *(edge.destination for edge in getattr(node, "edges", ())
-                                 if edge.kind == "tile")):
+        for path in self.floor_maps(map_path):
             if not normalized & self.map_rerolled_monsters.get(path, set()):
                 continue
             difficulty = int(getattr(self.nodes.get(path), "difficulty", 0) or 0)

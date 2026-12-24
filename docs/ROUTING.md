@@ -2281,7 +2281,7 @@ Autoplay's chooser starts the same hunt for a quest behind a locked door
   `key-hunt-start`, `key-hunt-dropped`, from her persisted decision ledger,
   or the client's in-memory note); its level is known and, as her
   defence rates it when they meet (`WorldGraph.carrier_level`: by name and
-  looks, on this map and the maps tiled to it), at least
+  looks, on this map and the maps tiled to it on its floor), at least
   `KEY_HUNT_LEVEL_GAP` (10, `NavigateThenTask.OUTCLASSED_LEVEL_GAP`) under
   hers; its key name opens that lock alone (an ambiguous name never shows
   in her access); and its map is reachable now, not quarantined, not
