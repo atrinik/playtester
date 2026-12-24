@@ -162,6 +162,17 @@ class ActivityDoingTests(unittest.TestCase):
     def test_a_failed_farm_waits_whatever_the_phase_says(self):
         self.assertEqual(self.told(autoplay("adaptive-farming")).activity, "waiting")
 
+    def test_the_defence_after_an_emergency_recall_is_recovery(self):
+        task = autoplay("agenda-quest")
+        guard = FarmTask.__new__(FarmTask)
+        task._recaller = SimpleNamespace(guard=guard)
+        now = time.monotonic()
+        for sent, home, expected in ((0.0, 0.0, "waiting"), (now, 0.0, "recovery"),
+                                     (now, now, "waiting"), (now - 60, 0.0, "waiting")):
+            guard._emergency_recall_sent_at, guard._home_recall_at = sent, home
+            guard._emergency_recall_cast_at = 0.0
+            self.assertEqual(self.told(task).activity, expected)
+
     def test_a_circuits_states(self):
         for expected, task in (
                 ("farm", circuit()), ("travel", circuit(arrived=False)),

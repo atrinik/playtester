@@ -183,6 +183,11 @@ def doing(engine: Any) -> Doing:
     if isinstance(task, AutoplayTask):
         child = task.child
         if child is None:
+            # An emergency recall ends her trip at once; until it lands she
+            # defends herself (AutoplayTask._trip_recall).
+            guard = getattr(getattr(task, "_recaller", None), "guard", None)
+            if guard is not None and guard.emergency_recall_under_way():
+                return Doing("recovery")
             return Doing("waiting")
         if isinstance(child, FarmCircuitTask):
             return _circuit(child)

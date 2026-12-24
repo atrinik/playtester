@@ -70,7 +70,8 @@ map changes (at most one every 5 seconds):
 - **Activity** comes from the running task, its child, the autoplay phase and,
   inside the farm circuit, the running service or wait (`activity.doing`). The
   phase alone is wrong: after a failed farm it stays "adaptive-farming" with no
-  child while she waits to try again. That is `waiting`. A test covers every
+  child while she waits to try again. That is `waiting`, but `recovery` while an
+  emergency recall that ended her trip has yet to land. A test covers every
   phase, so a new one can't silently count as "other".
 - **Errands and travel of a farm** carry the farm's name as their subject, so a
   farm can be judged with what it costs around it.
