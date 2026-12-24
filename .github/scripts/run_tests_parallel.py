@@ -79,8 +79,8 @@ def one_run_at_a_time(path: Path):
         except BlockingIOError:
             lock.seek(0)
             print(f"waiting for another test run to finish (started by {lock.read().strip()}). "
-                  f"Its workers hold the lock even if that process is gone: list them with "
-                  f"'fuser {path}', and never delete the file", flush=True)
+                  f"Its workers hold the lock even if that process is gone: 'fuser {path}' "
+                  f"lists them, and every waiting run too. Never delete the file", flush=True)
             started = time.monotonic()
             fcntl.flock(lock, fcntl.LOCK_EX)
             print(f"waited {time.monotonic() - started:.0f}s", flush=True)

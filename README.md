@@ -121,9 +121,8 @@ PYTHONPATH=build/playtester/python python3 -m atrinik_bot doctor
 PYTHONPATH=build/playtester/python python3 .github/scripts/run_tests_parallel.py
 ```
 
-Run commands from the build directory so the assembled `atrinik_bot` package,
-including its native extension, takes precedence over the source files at the
-repository root.
+Run these commands from the repository root. `PYTHONPATH` selects the assembled
+`atrinik_bot` package, including its native extension, under `build/`.
 
 ## Run
 

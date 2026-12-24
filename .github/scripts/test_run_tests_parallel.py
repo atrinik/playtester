@@ -119,7 +119,7 @@ class LocalRunTests(unittest.TestCase):
                 with runner.one_run_at_a_time(path):
                     thread.start()
                     deadline = time.monotonic() + 30
-                    while "never delete" not in output.getvalue() and time.monotonic() < deadline:
+                    while "Never delete" not in output.getvalue() and time.monotonic() < deadline:
                         time.sleep(0.01)
                     self.assertFalse(entered.is_set())
                 thread.join(30)
