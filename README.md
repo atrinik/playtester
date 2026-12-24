@@ -156,12 +156,11 @@ knowledge graph, lore, combat lessons, model calls, feedback and guidance;
 does and why, beside her only three controls: **Start** (autoplay), **Stop**
 and **Go here** ([docs/DASHBOARD.md](docs/DASHBOARD.md)).
 The page reads her position, vitals, action and task four times a second
-from `GET /api/live`. That light pulse reads only her state's attributes, and
-it sends the map's tiles only when a map update came since the page's
-`?map_revision=N`, built at most every 0.4 s for all open pages. With the
-dashboard's **New map** on, both leave the tiles out and the page draws the
-server's own packets instead ([docs/LIVE_MAP.md](docs/LIVE_MAP.md)). The fuller `/api/state` slices stay at once a second (the
-live view) and once every five seconds (the rest).
+from `GET /api/live`. That light pulse reads only her state's attributes. The
+map is drawn from the server's own packets, which the page gets from
+`GET /api/scene` ([docs/LIVE_MAP.md](docs/LIVE_MAP.md)). The fuller `/api/state`
+slices stay at once a second (the live view) and once every five seconds (the
+rest).
 
 The dashboard's Stop outlives a restart. It is stored in the runtime state
 database for the configured `--character`, and the `autoplay` command then

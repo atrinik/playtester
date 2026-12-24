@@ -281,15 +281,24 @@ class DrawnMapRouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(opened((await self.get(f"/api/scene{odd}"))[2])["fresh"], odd)
         self.assertEqual((await self.get("/api/scenery"))[0], 404)
 
-    async def test_the_tiles_are_left_out_when_the_page_has_no_use_for_them(self):
+    async def test_only_the_controls_view_has_the_tiles(self):
         body = packet(c.MAP_NEW, (0, tile(8, 8, thing(0, 7))))
         await self.client._handle_map(Cursor(body), body)
-        for path in ("/api/live?tiles=0", "/api/live?map_revision=1&tiles=0"):
-            shown = json.loads((await self.get(path))[2])["map"]
-            self.assertEqual((shown["path"], shown["x"], shown["y"]), ("/moss/inn", 4, 5), path)
-            self.assertNotIn("tiles", shown, path)
-        for path in ("/api/live", "/api/state?include=map"):
-            self.assertEqual(len(json.loads((await self.get(path))[2])["map"]["tiles"]), 289, path)
+        shown = json.loads((await self.get("/api/live"))[2])["map"]
+        self.assertEqual((shown["path"], shown["x"], shown["y"]), ("/moss/inn", 4, 5))
+        self.assertNotIn("tiles", shown)
+        # controls.get_view reads these.
+        view = json.loads((await self.get("/api/state?include=map"))[2])["map"]
+        self.assertEqual(view, {**shown, "tiles": view["tiles"]})
+        self.assertEqual(len(view["tiles"]), 289)
+        self.assertEqual([(row["x"], row["y"]) for row in view["tiles"] if row["objects"]], [(8, 8)])
+        self.assertEqual([(row["x"], row["y"]) for row in view["tiles"] if row["player"]], [(8, 8)])
+
+    async def test_the_page_does_not_poll_for_the_tiles(self):
+        script = (Path(__file__).parent / "web_static/app.js").read_text(encoding="utf-8")
+        keys = script.split('const LIVE_KEYS = "', 1)[1].split('"', 1)[0].split(",")
+        self.assertIn("phase", keys)
+        self.assertNotIn("map", keys)
 
     async def test_the_lists_are_those_of_the_server(self):
         library = self.folder / "lib"

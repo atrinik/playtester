@@ -1,10 +1,10 @@
-# The drawn map
+# The live map
 
-The Live view can draw her surroundings as the game does: levels, heights,
-light, roofs, water and animations. The Atrinik web client's own scene does it,
-with the Tilewright renderer. The box **New map** beside the zoom buttons turns
-it on, for each device by itself. The flat map stays as it was and comes back
-whenever the new one cannot run.
+The dashboard draws her surroundings as the game does: levels, heights, light,
+roofs, water and animations. The Atrinik web client's own scene does it, with the
+Tilewright renderer. There is one drawing: the Live view has it whole, and the
+Mind view shows it small, without names. It took the place of a flat map drawn
+from pictures on a canvas (owner decision, 2026-12-24).
 
 ## Choices
 
@@ -57,18 +57,29 @@ lists on a tile that came back into sight, though she still remembers it
 The page also asks once for `/api/scene/bmaps` and `/api/scene/anims`: the
 server's lists of faces and animations, made in a thread from the content bundle.
 The numbers in the packets are places in these lists, so **the bot's content must
-have the same faces and animations as the server's**. The flat map has always
-relied on the same. A picture that is missing is left out.
+have the same faces and animations as the server's**. A picture that is
+missing is left out.
 
-While the new map shows, the poll of each second does not ask for the map, and
-`/api/live?tiles=0` tells only its name and her place on it.
+`/api/live` tells the map's name and her place on it. The tiles in `/api/state`'s
+`map` are for the controls' `get_view` ([MCP.md](MCP.md)); the page never asks for
+them.
+
+## When it cannot be drawn
+
+There is no other map to fall back to. The map's place then says so, and the rest
+of the page goes on.
+
+| What happened | What the page does |
+| --- | --- |
+| The browser has no WebGL 2 or no WebAssembly | Says that the map needs them |
+| Anything else: a download failed, the browser took the graphics away, the scene broke | Says that the map is not working, tries again every 10 s, and has a **Try again** button |
 
 ## Cost
 
 Measured on the development desktop with a recorded walk, in CPU time on the
 bot's event loop:
 
-| | Flat map | New map |
+| | Flat map, as it was | This map |
 | --- | --- | --- |
 | Pulse with a changed map | 356 µs, 30 kB | 5 µs, 0.5 kB |
 | Poll each second | 380 µs, 31 kB | 23 µs, 1 kB |
@@ -81,10 +92,10 @@ up to four more requests a second, which the last row includes.
 
 ## Security
 
-The policy now allows `'wasm-unsafe-eval'` in `script-src`, because the renderer
+The policy allows `'wasm-unsafe-eval'` in `script-src`, because the renderer
 is WebAssembly. This lets the page compile WebAssembly and nothing else: scripts
 still come only from the dashboard, and `eval` stays refused. `/watch/` serves
-only plain file names of known types from its own folder. All new routes are
+only plain file names of known types from its own folder. All its routes are
 read-only.
 
 ## Changing it

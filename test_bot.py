@@ -39620,8 +39620,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=69", page)
-        self.assertIn(b"/style.css?v=33", page)
+        self.assertIn(b"/app.js?v=71", page)
+        self.assertIn(b"/style.css?v=34", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -43010,7 +43010,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         mind = html[html.index('<main id="mind"'):html.index("</main>", html.index('<main id="mind"'))]
         # Status, decisions, the graph and the lore, combat, model calls,
         # feedback and guidance, and the small live map.
-        for element in ('id="m-vitals"', 'id="m-status"', 'id="m-map"', 'id="m-choices"',
+        for element in ('id="m-vitals"', 'id="m-status"', 'id="m-map-note"', 'id="m-choices"',
                         'id="m-ledger"', 'id="m-review"', 'id="m-graph"', 'id="m-graph-kinds"',
                         'id="m-graph-detail"', 'id="m-lore"', 'id="m-lore-search"',
                         'id="m-danger"', 'id="m-lessons"', 'id="m-deaths"', 'id="m-models"',
@@ -43033,8 +43033,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=69", html)
-        self.assertIn("/style.css?v=33", html)
+        self.assertIn("/app.js?v=71", html)
+        self.assertIn("/style.css?v=34", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
         html, script, css = self.static()
@@ -43237,10 +43237,11 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("<textarea", html)
         layout = html[html.index('<main class="layout">'):]
         self.assertEqual(sorted(re.findall(r'<(?:select|input)[^>]*\sid="([^"]+)"', layout)), [
-            "activity-mode", "activity-search", "drawn-map", "fact-kind", "feedback-kind",
+            "activity-mode", "activity-search", "fact-kind", "feedback-kind",
             "feedback-repo", "inv-category", "inv-search", "knowledge-kind", "sera-input", "show-names"])
         # A tap on the live map only chooses the square.
-        click = script[script.index('canvas.addEventListener("click"'):script.index('$$("[data-zoom]")')]
+        self.assertIn("chosen: (path, square) => chooseSquare(path, square.x, square.y),", script)
+        click = script[script.index("function chooseSquare("):script.index('$$("[data-zoom]")')]
         self.assertIn("goSquare = {", click)
         self.assertNotIn("task(", click)
 
@@ -43554,7 +43555,7 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
         # The map is the main view; character and autoplay sit in the left
         # drawer, every other panel in the right one, and none was lost.
         stage = html[html.index('<section class="stage'):html.index('<aside id="drawer-right"')]
-        for element in ('id="map"', 'id="map-wrap"', 'id="vitals"', 'id="target"',
+        for element in ('id="map-note"', 'id="map-wrap"', 'id="vitals"', 'id="target"',
                         'id="action-now"', 'id="coords"', 'id="ground"', "data-zoom"):
             self.assertIn(element, stage)
         left = html[html.index('<aside id="drawer-left"'):html.index('<section class="stage')]
@@ -43612,9 +43613,6 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('if (tabVisible("knowledge")) pollKnowledge();', script)
         self.assertIn('if (tabVisible("sera")) await pollSera();', script)
         self.assertIn('if (!tabVisible("sera")) pollSera();', script)
-        # The map refits whenever its room changes, not only on a resize.
-        self.assertIn('new ResizeObserver(() => applyZoom()).observe($("#map-wrap"));', script)
-        self.assertNotIn('window.addEventListener("resize", applyZoom)', script)
         # Breakpoints, and a closed drawer never widens the page.
         self.assertIn("@media (max-width: 1199px)", css)
         self.assertIn("@media (max-width: 699px)", css)

@@ -1,6 +1,6 @@
 // The drawn map: her surroundings as the web client draws them, from the
-// packets the bot got (docs/LIVE_MAP.md). app.js loads this only when the
-// "New map" setting is on, and goes back to its own map when `failed` is called.
+// packets the bot got (docs/LIVE_MAP.md). When it throws or calls `failed`,
+// app.js says so in the map's place.
 import { Watch } from "/watch/watch.js";
 
 const POLL_MS = 250, AWAY_MS = 5000;
@@ -55,6 +55,8 @@ export async function openDrawnMap({ place, shown, pointed, chosen, failed }) {
       chosen: square => chosen(path, square),
       failed: fail,
     });
+    // The scene does not notice that its graphics are gone; it would stand still.
+    watch.element.addEventListener("webglcontextlost", () => fail("the graphics were reset"), true);
     Object.assign(watch, wanted);
     place(watch.element);
   }
