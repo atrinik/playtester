@@ -39562,7 +39562,6 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         cloak, = json.loads(payload)["equipment"]["families"]
         self.assertIn("+2 on a cape adds no AC: it has no base AC, WC, damage, "
                       "block or absorb", cloak["worn"][0]["notes"])
-        from types import SimpleNamespace
         from . import web_server
         with patch.object(web_server, "equipment_report",
                           side_effect=AssertionError("built for the live poll")):
@@ -43028,7 +43027,6 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(b"notes_hash", payload)
 
     async def test_the_knowledge_route_places_her_texts_and_links_what_they_name(self):
-        from types import SimpleNamespace
         from . import web_server
         with tempfile.TemporaryDirectory() as directory:
             self.server.dashboard.graph = mind_graph(Path(directory))
@@ -49725,7 +49723,6 @@ class FeedbackRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_her_memory_is_read_off_the_event_loop(self):
         """Issue 220: the feedback and knowledge routes read, marked and
         encoded every row on the loop her connection runs on."""
-        from types import SimpleNamespace
         from . import web_server
         from .memory import BotMemory
         loop, threads = threading.get_ident(), {}
