@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from . import activity
 from . import ailments
 from . import builds
 from . import danger
@@ -540,6 +541,9 @@ class AtrinikClient:
         # Her route events (route_events.py, docs/ROUTING.md 4.4): what
         # crossing the world costs her, written best effort.
         self.route_recorder = route_events.RouteRecorder()
+        # What she spends her time on and her stalls (activity.py,
+        # docs/REVIEW.md): off until the CLI starts it; nothing reads it.
+        self.activity_record = activity.ActivityRecorder(self)
         # Shadow planning with learned costs (route_shadow.py, ROUTING P6).
         self.route_shadow = route_shadow.RouteShadow()
         # The CLI's event-loop watchdog (planner.LoopWatchdog), for the
@@ -2047,6 +2051,9 @@ class AtrinikClient:
         fights = getattr(self, "fight_recorder", None)
         if fights is not None:
             fights.note(action, record["time"])
+        activities = getattr(self, "activity_record", None)
+        if activities is not None:
+            activities.acted(action, detail)
         self._route_events("decision", lambda recorder: recorder.on_decision(self, record))
         noisy = {
             "step", "clear", "target", "combat", "fire", "pathfind",
@@ -2148,6 +2155,7 @@ class AtrinikClient:
         # post-mortem's own limit for a locked database.
         report = self.post_mortems[-1]
         self._route_events("death", lambda recorder: recorder.on_post_mortem(self, report))
+        self.activity_record.died(report)
         self._post_mortem_booked = time.time()
         # The next life starts here: its messages afresh, its vitals from the
         # latest sample (the state it starts in), its records after these.
@@ -2822,6 +2830,7 @@ class AtrinikClient:
             self.state, msg_type, color, text))
         self._route_events("message", lambda recorder: recorder.on_message(
             self, msg_type, text))
+        self.activity_record.heard(self.state.messages[-1])
         # A player can type "your balance is ..." in chat; only game and NPC
         # messages are the bank's (the banker itself answers in a dialogue).
         if (msg_type not in c.PLAYER_CHAT_TYPES and
@@ -4952,6 +4961,7 @@ class AtrinikClient:
         position = (m.path, m.world_x, m.world_y)
         if position != self._position:
             self._position, self._position_at = position, time.monotonic()
+            self.activity_record.moved(position)
             self._note_walk_position(position)
 
     def _note_walk_position(self, position: tuple[str, int, int]) -> None:

@@ -181,6 +181,16 @@
   a future callback.
   `/api/search` (scope `knowledge` or `situations`) is a read route in
   `controls.ROUTES`.
+- Her activity record (docs/REVIEW.md, `activity.py`) only records. Nothing
+  that decides what she does may read the recorder or its tables
+  (`activity`, `activity_events`, `stall_scenes`), nor may the feedback
+  filer or its producers: their issues are public and the record is
+  private. It may only read a task's state, never call a task method that
+  changes it (`FarmTask.pull_rest_due` does). The loop never writes it:
+  hooks append in memory, and the record's thread screens every text with
+  her full private terms before it is stored. A finding or suggestion of
+  the review never becomes a setting, hint, tactic or task by itself. A
+  new autoplay phase needs its entry in `activity.PHASES`.
 - Lock trials (docs/LEARNING_AND_FEEDBACK.md 4.4, `lock_trials.py`) run
   only behind the off-by-default `try_locks` flag; with it off she only
   records `lock-trial-shadow` decisions. Facts, LLM facts included, may

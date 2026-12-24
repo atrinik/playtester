@@ -32,6 +32,17 @@ DECISION_PRUNE_EVERY = 500
 DECISION_READ_LIMIT = 2_000
 DECISION_TEXT_LIMIT = 1000
 
+# Her activity record (docs/REVIEW.md, activity.py): samples, events and
+# stall scenes, each kept this long and at most this many a character. Only
+# the record's own thread writes them; nothing that plays reads them.
+ACTIVITY_LIMITS = {"activity": (7 * 24 * 3600.0, 40_000),
+                   "activity_events": (30 * 24 * 3600.0, 20_000),
+                   "stall_scenes": (30 * 24 * 3600.0, 100)}
+# Rows pruned from each table in one write at most, so none holds the
+# database for long.
+ACTIVITY_PRUNE_ROWS = 500
+ACTIVITY_READ_LIMIT = 50_000
+
 # Observations (docs/LEARNING_AND_FEEDBACK.md 4.2): at most this many rows a
 # character, the least recently seen unreferenced ones evicted first,
 # checked every OBSERVATION_PRUNE_EVERY new rows.
@@ -245,6 +256,64 @@ class BotMemory:
             db.execute(
                 """CREATE INDEX IF NOT EXISTS decision_log_by_character
                    ON decision_log (server, account, character, at)""")
+            # What she does over time (activity.py). ``at`` is a row's end.
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS activity (
+                       id INTEGER PRIMARY KEY,
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       at REAL NOT NULL,
+                       seconds REAL NOT NULL,
+                       run REAL NOT NULL,
+                       version TEXT NOT NULL,
+                       activity TEXT NOT NULL,
+                       subject TEXT NOT NULL,
+                       map TEXT NOT NULL,
+                       x INTEGER, y INTEGER,
+                       exp INTEGER, level INTEGER, hp INTEGER, sp INTEGER,
+                       moved INTEGER NOT NULL,
+                       squares INTEGER NOT NULL,
+                       actions_json TEXT NOT NULL
+                   )""")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS activity_events (
+                       id INTEGER PRIMARY KEY,
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       at REAL NOT NULL,
+                       kind TEXT NOT NULL,
+                       run REAL NOT NULL,
+                       version TEXT NOT NULL,
+                       data_json TEXT NOT NULL
+                   )""")
+            # ``at`` is when a stall began, ``ended`` NULL while it lasts (or
+            # after a crash); repeats soon after add to count and seconds.
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS stall_scenes (
+                       id INTEGER PRIMARY KEY,
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       key TEXT NOT NULL,
+                       at REAL NOT NULL,
+                       ended REAL,
+                       rule TEXT NOT NULL,
+                       map TEXT NOT NULL,
+                       x INTEGER, y INTEGER,
+                       run REAL NOT NULL,
+                       version TEXT NOT NULL,
+                       activity TEXT NOT NULL,
+                       subject TEXT NOT NULL,
+                       seconds REAL NOT NULL,
+                       count INTEGER NOT NULL,
+                       reason TEXT NOT NULL,
+                       data_json TEXT NOT NULL
+                   )""")
+            for table in ACTIVITY_LIMITS:
+                db.execute(f"""CREATE INDEX IF NOT EXISTS {table}_by_time
+                               ON {table} (server, account, character, at)""")
             # Player chat she saw and her replies, one row each, so a talk
             # can be reviewed weeks later (the decision log keeps hours).
             db.execute(
@@ -975,6 +1044,78 @@ class BotMemory:
             rows = db.execute(query, params).fetchall()
         return [dict(zip(("id", "first", "time", "action", "detail", "task", "map", "x", "y",
                           "count", "exp", "hp"), row)) for row in reversed(rows)]
+
+    def record_activity(self, character: str, *, samples: Iterable[dict[str, Any]] = (),
+                        events: Iterable[dict[str, Any]] = (),
+                        scenes: Iterable[dict[str, Any]] = (),
+                        updates: Iterable[dict[str, Any]] = (), now: float,
+                        timeout: float = 2.0) -> None:
+        """Add rows of her activity record (activity.py) and prune it, in one
+        transaction: all of them, or none."""
+        owner = (self.server, self.account, character.casefold())
+
+        def add(db: sqlite3.Connection, table: str, rows: Iterable[dict[str, Any]],
+                packed: str) -> None:
+            for row in rows:
+                values = {f"{name}_json" if name == packed else name:
+                          json.dumps(value, ensure_ascii=False, separators=(",", ":"),
+                                     default=str) if name == packed else
+                          max(-2 ** 63, min(value, 2 ** 63 - 1)) if type(value) is int else value
+                          for name, value in row.items()}
+                db.execute(
+                    f"""INSERT INTO {table} (server, account, character, {", ".join(values)})
+                        VALUES (?, ?, ?{", ?" * len(values)})""", (*owner, *values.values()))
+
+        with self._connect(timeout) as db:
+            add(db, "activity", samples, "actions")
+            add(db, "activity_events", events, "data")
+            add(db, "stall_scenes", scenes, "data")
+            for row in updates:
+                db.execute(
+                    """UPDATE stall_scenes SET ended = ?, seconds = ?, count = ?, reason = ?
+                       WHERE server = ? AND account = ? AND character = ? AND key = ?""",
+                    (row["ended"], row["seconds"], row["count"], row["reason"],
+                     *owner, row["key"]))
+            for table, (seconds, limit) in ACTIVITY_LIMITS.items():
+                db.execute(
+                    f"""DELETE FROM {table} WHERE id IN (
+                            SELECT id FROM {table}
+                            WHERE server = ? AND account = ? AND character = ? AND at < ?
+                            ORDER BY at LIMIT ?)""",
+                    (*owner, now - seconds, ACTIVITY_PRUNE_ROWS))
+                db.execute(
+                    f"""DELETE FROM {table} WHERE id IN (
+                            SELECT id FROM {table}
+                            WHERE server = ? AND account = ? AND character = ?
+                            ORDER BY at DESC, id DESC LIMIT ? OFFSET ?)""",
+                    (*owner, ACTIVITY_PRUNE_ROWS, limit))
+
+    def activity_rows(self, character: str, table: str = "activity", *,
+                      since: float = 0.0, until: float | None = None,
+                      limit: int = ACTIVITY_READ_LIMIT,
+                      timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Rows of her activity record, oldest first (the newest ``limit``):
+        ``table`` is one of ACTIVITY_LIMITS. For the owner's review only."""
+        if table not in ACTIVITY_LIMITS:
+            raise ValueError(f"not a table of the activity record: {table!r}")
+        with self._connect(timeout) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                f"""SELECT * FROM {table}
+                    WHERE server = ? AND account = ? AND character = ? AND at >= ? AND at < ?
+                    ORDER BY at DESC, id DESC LIMIT ?""",
+                (self.server, self.account, character.casefold(), float(since),
+                 float("inf") if until is None else float(until),
+                 max(1, min(int(limit), ACTIVITY_READ_LIMIT)))).fetchall()
+        found = []
+        for row in reversed(rows):
+            item = {name: row[name] for name in row.keys()
+                    if name not in ("server", "account", "character")}
+            for name in ("actions_json", "data_json"):
+                if name in item:
+                    item[name.removesuffix("_json")] = json.loads(item.pop(name))
+            found.append(item)
+        return found
 
     def append_chat(self, character: str, channel: int, direction: str,
                     sender: str, text: str, *, at: float | None = None) -> None:

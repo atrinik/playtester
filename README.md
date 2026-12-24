@@ -905,6 +905,15 @@ ranged monsters in view: fights, damage a second and deaths, each day's
 fights weighted with a 7-day half-life (`GET /api/terrain?limit=N`, up to
 200, under the same loopback and `Host` rules as `/api/state`).
 
+## Activity record
+
+With the dashboard or autoplay running she keeps a private record of what she
+spends her time on, how her trips ended, and a snapshot of each stall (held by an
+attacker she cannot see, pacing, walking in circles, standing idle): the tables
+`activity`, `activity_events` and `stall_scenes` in her memory database
+(`activity.py`). Nothing she does depends on it. See
+[docs/REVIEW.md](docs/REVIEW.md).
+
 ## Feedback drafts
 
 She collects what confuses her as deduplicated drafts in a local queue
