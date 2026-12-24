@@ -49,13 +49,16 @@ ACTIVITIES = ("farm", "respawn-wait", "rest", "waiting", "town", "quest", "explo
 SAMPLE_SECONDS = 30.0
 SAMPLE_LEAST_SECONDS = 5.0
 GAP_SECONDS = 10.0
+# After a failed step the engine waits up to a minute (TaskEngine.run): that
+# is her standing still, not a gap.
+ERROR_GAP_SECONDS = 75.0
 TOP_ACTIONS = 10
 
 # Stall rules (docs/REVIEW.md): squares and seconds.
 NEAR = 3
 HELD_SECONDS, HELD_HITS = 120.0, 3
 PACING_SECONDS, PACING_STEPS, PACING_SQUARES = 180.0, 40, 4
-CIRCLING_SECONDS, CIRCLING_ENTRIES = 900.0, 4
+CIRCLING_SECONDS, CIRCLING_ENTRIES, CIRCLING_LEAST = 900.0, 4, 180.0
 IDLE_SECONDS = 180.0
 CHECK_SECONDS = 5.0
 # A rule replaces a running scene of a lower one: being held says more than
@@ -73,6 +76,12 @@ BUCKET_SECONDS = 10.0
 
 # How long after a death her new XP is waited for.
 DEATH_XP_SECONDS = 10.0
+# A circuit's next errand starts a tick or more after the last one ended:
+# this long without one, and the stretch is over.
+TOWN_PAUSE_SECONDS = 30.0
+# How long an ended trip waits for her coins to be known: a quest's reward
+# shows in her bags only after the reconnect that follows it.
+TRIP_MONEY_SECONDS = 120.0
 MODELS_SECONDS = 600.0
 # The clients' model users, and the counters each one's status() may have.
 MODEL_USERS = ("interpreter", "leads", "journals", "combat_lessons", "choices",
@@ -87,7 +96,7 @@ PENDING_LIMIT = 200
 ERROR_REPORT_SECONDS = 600.0
 
 _MISS = re.compile(r"^(?P<who>.+?) misses you\b", re.I)
-_PARRIED = re.compile(r"^you (?:block|dodge|parry) ", re.I)
+_BLOCKED = re.compile(r"^you block (?P<who>.+?)!?$", re.I)
 
 
 class Doing(NamedTuple):
@@ -165,7 +174,8 @@ def doing(engine: Any) -> Doing:
     if task is None:
         if _live(getattr(getattr(engine, "idle_survival", None), "child", None)):
             return Doing("errand", "food")
-        return Doing("stopped", explained=True)
+        # Her owner's Stop explains it; a task that failed or ended does not.
+        return Doing("stopped", explained=bool(getattr(engine, "owner_stop_hold", False)))
     name = str(getattr(task, "name", ""))
     if isinstance(task, AutoplayTask):
         child = task.child
@@ -235,10 +245,13 @@ def _held_back(client: Any, now: float, monotonic: float) -> list[list[Any]]:
 
 
 def _money(client: Any) -> int | None:
-    """Her coins and bank balance; None while the balance is not known."""
+    """Her coins and bank balance; None while they are not all known (a
+    login: her bags come after the map)."""
     from .tasks import BuyShopUpgradeTask
 
-    if not getattr(client.state, "bank_balance_known", False):
+    state = client.state
+    if (state.phase != "playing" or not getattr(state, "bank_balance_known", False) or
+            not getattr(state, "inventory_replay_complete", True)):
         return None
     return int(BuyShopUpgradeTask.wallet_value(client))
 
@@ -247,10 +260,12 @@ class _Trip:
     """A trip under way: one of autoplay's outings, or a farm circuit's
     stretch of town errands."""
 
-    def __init__(self, kind: str, label: str, key: Any, task: Any, at: float,
-                 now: float, money: int | None):
+    def __init__(self, kind: str, label: str, key: Any, task: Any, at: float, now: float):
         self.kind, self.label, self.key, self.task = kind, label, key, task
-        self.at, self.since, self.money = at, now, money
+        self.at, self.seen = at, now
+        # Time played on it, and of a town stretch since its last errand.
+        self.seconds = self.pause = 0.0
+        self.money: int | None = None
         self.actions: Counter[str] = Counter()
         self.result: tuple[str, str] | None = None
         # A town stretch's errands by name, each with its last known end.
@@ -288,9 +303,11 @@ class _Scene:
     def __init__(self, key: str, rule: str, place: tuple[str, int, int],
                  goal: str, at: float, now: float):
         self.key, self.rule, self.place, self.goal = key, rule, place, goal
+        # ``since`` is when it was noticed (again).
         self.at, self.since = at, now
         # When she last did what the rule names (circling: entered the map).
         self.seen_at, self.seen = at, now
+        self.checked = now
         self.count, self.seconds = 1, 0.0
         self.ended = 0.0
 
@@ -339,6 +356,8 @@ class ActivityRecorder:
         self.character = ""
         self._death: dict[str, Any] | None = None
         self._trip: _Trip | None = None
+        # The last trip's event, waiting for her coins: [event, before, until].
+        self._ended: tuple[dict[str, Any], int, float] | None = None
         self._farm: tuple[str, str] | None = None
         self._scene: _Scene | None = None
         self._forget()
@@ -365,6 +384,9 @@ class ActivityRecorder:
         self._hits: deque[float] = deque(maxlen=200)
         self._buckets: deque[tuple[float, Counter[str]]] = deque()
         self._checked = now
+        # Steps, actions and blows since the last look. The next look counts
+        # them, or drops them with a gap: a hold is no play of hers.
+        self._fresh: deque[tuple[float, str, Any]] = deque(maxlen=4000)
         self._view: tuple[float, frozenset[str], bool, bool] = (
             float("-inf"), frozenset(), False, False)
 
@@ -378,11 +400,15 @@ class ActivityRecorder:
 
     def _put(self, kind: str, row: dict[str, Any], keep: int = 0) -> None:
         """Queue a row for the thread; ``keep`` is what goes last when the
-        queue is full (2 deaths and scenes, 1 other events, 0 samples)."""
+        queue is full (3 deaths and recalls, 2 scenes, 1 other events, 0
+        samples). A scene has one update waiting at most: its latest."""
         if not self.character:
             return
         entry = {"kind": kind, "character": self.character, "keep": keep, "row": row}
         with self._lock:
+            if kind == "scene-update":
+                self._pending = [old for old in self._pending if not (
+                    old["kind"] == kind and old["row"]["key"] == row["key"])]
             self._pending.append(entry)
             self._trim()
 
@@ -420,10 +446,14 @@ class ActivityRecorder:
             # A trip can outlive a reconnect; one dropped meanwhile ends here.
             self._watch_trip(client, engine, now, wall)
             return
-        if self._looked is not None and now - self._looked > GAP_SECONDS:
+        gap = ERROR_GAP_SECONDS if getattr(engine, "step_error_count", 0) else GAP_SECONDS
+        if self._looked is not None and now - self._looked > gap:
             self._end_sample()
             self._end_scene("gap")
             self._forget()
+            if self._trip is not None:
+                self._trip.seen = now
+        self._absorb()
         what = doing(engine)
         m = state.map
         place = (m.path, m.world_x, m.world_y)
@@ -437,32 +467,21 @@ class ActivityRecorder:
     @_quiet
     def moved(self, position: tuple[str, int, int]) -> None:
         """A map update put her on another square (client._note_position)."""
-        self._moved += 1
-        if len(self._squares) < 1000:
-            self._squares.add(position)
-        self._steps.append((self.monotonic(), position))
+        self._fresh.append((self.monotonic(), "moved", position))
 
     @_quiet
     def acted(self, action: str, detail: str) -> None:
         """One client.record_action entry."""
-        self._actions[action] += 1
-        now = self.monotonic()
-        if not self._buckets or now - self._buckets[-1][0] >= BUCKET_SECONDS:
-            self._buckets.append((now, Counter()))
-            while now - self._buckets[0][0] > CIRCLING_SECONDS + BUCKET_SECONDS:
-                self._buckets.popleft()
-        self._buckets[-1][1][action] += 1
+        self._fresh.append((self.monotonic(), "acted", action))
         trip = self._trip
-        if trip is not None:
-            trip.actions[action] += 1
-            if action.startswith("autoplay-trip-") and trip.kind != "town":
-                end = action.removeprefix("autoplay-trip-")
-                trip.result = ("failed" if end == "danger" else end, detail)
+        if trip is not None and trip.kind != "town" and action.startswith("autoplay-trip-"):
+            end = action.removeprefix("autoplay-trip-")
+            trip.result = ("failed" if end == "danger" else end, detail)
         if action == "emergency-recall":
             m = self.client.state.map
             self._event("recall", {
                 "map": m.path, "x": m.world_x, "y": m.world_y, "detail": detail,
-                "raised_margins": "trigger=margin" in detail}, keep=2)
+                "raised_margins": "trigger=margin" in detail}, keep=3)
 
     @_quiet
     def heard(self, entry: tuple) -> None:
@@ -470,7 +489,7 @@ class ActivityRecorder:
         creature's blow from something not in view."""
         text = str(entry[-1]).strip()
         if " hit you" not in text and " misses you" not in text and \
-                not _PARRIED.match(text):
+                not _BLOCKED.match(text):
             return
         if not from_server(entry):
             return
@@ -478,16 +497,42 @@ class ActivityRecorder:
         if ailment_hit(self.client, text):
             return
         hit = parse_hit(text)
-        miss = _MISS.match(text)
-        who = plain(hit[0]) if hit is not None else plain(miss["who"]) if miss else ""
+        named = _MISS.match(text) or _BLOCKED.match(text)
+        who = plain(hit[0]) if hit is not None else plain(named["who"]) if named else ""
         if who in DAMAGE_OVER_TIME:
             return
         names, hostile, nameless = self._in_view()
-        # With no name in the line, or a hostile in view whose name is not
-        # known, what is in view may have struck her.
-        if who in names or nameless or (not who and hostile):
+        if who in names or nameless or (hostile and not self._creature(who)):
+            # In view, or it may be: a hostile without a name, or the arrow
+            # or spell of one (the line names what struck her).
             return
-        self._hits.append(self.monotonic())
+        self._fresh.append((self.monotonic(), "blow", None))
+
+    def _creature(self, name: str) -> bool:
+        """Whether ``name`` is an authored monster's, not a projectile's."""
+        known = getattr(getattr(self.client, "world_graph", None), "is_monster", None)
+        return bool(name and callable(known) and known(name))
+
+    def _absorb(self) -> None:
+        """Count what the hooks saw since the last look."""
+        while self._fresh:
+            at, kind, value = self._fresh.popleft()
+            if kind == "blow":
+                self._hits.append(at)
+            elif kind == "moved":
+                self._moved += 1
+                if len(self._squares) < 1000:
+                    self._squares.add(value)
+                self._steps.append((at, value))
+            else:
+                self._actions[value] += 1
+                if self._trip is not None:
+                    self._trip.actions[value] += 1
+                if not self._buckets or at - self._buckets[-1][0] >= BUCKET_SECONDS:
+                    self._buckets.append((at, Counter()))
+                    while at - self._buckets[0][0] > CIRCLING_SECONDS + BUCKET_SECONDS:
+                        self._buckets.popleft()
+                self._buckets[-1][1][value] += 1
 
     @_quiet
     def died(self, report: dict[str, Any] | None) -> None:
@@ -553,7 +598,7 @@ class ActivityRecorder:
         death, self._death = self._death, None
         if death is not None:
             death["data"]["exp_after"] = exp
-            self._event("death", death["data"], at=death["at"], keep=2)
+            self._event("death", death["data"], at=death["at"], keep=3)
 
     def _watch_trip(self, client: Any, engine: Any, now: float, wall: float) -> None:
         """Notice a trip that began or ended. Looking at what is under way,
@@ -570,32 +615,62 @@ class ActivityRecorder:
             (name, service) for name, service in _services(circuit)
             if name != "_expedition_return"]
         key = outing if outing is not None else circuit if services else None
-        if self._trip is not None and self._trip.key is not key:
-            self._end_trip()
-        if key is None:
-            return
-        if self._trip is None:
+        playing = client.state.phase == "playing"
+        trip = self._trip
+        # Between two errands of one stretch no service is under way.
+        between = (trip is not None and trip.kind == "town" and key is None and
+                   circuit is trip.key and trip.pause <= TOWN_PAUSE_SECONDS)
+        if trip is not None and trip.key is not key and not between:
+            self._end_trip(now)
+            trip = None
+        self._settle(now)
+        if trip is None:
+            if key is None:
+                return
             kind, label = ((outing.kind, outing.label) if outing is not None else
                            ("town", farm_name(circuit)))
-            self._trip = _Trip(kind, label, key, child if outing is not None else circuit,
-                               wall, now, _money(client))
+            trip = self._trip = _Trip(kind, label, key,
+                                      child if outing is not None else circuit, wall, now)
+        if playing and now - trip.seen <= ERROR_GAP_SECONDS and self._looked is not None:
+            trip.pause += now - trip.seen
+            if key is not None:
+                # A pause counts once another errand follows it.
+                trip.seconds += trip.pause
+                trip.pause = 0.0
+        trip.seen = now
+        if trip.money is None:
+            trip.money = _money(client)
         for name, service in services:
-            self._trip.errands[name.lstrip("_").replace("_", "-")] = service
+            trip.errands[name.lstrip("_").replace("_", "-")] = service
 
-    def _end_trip(self) -> None:
+    def _end_trip(self, now: float) -> None:
         trip, self._trip = self._trip, None
         if trip is None:
             return
+        self._settle(now, last=True)
         result, why = trip.outcome()
-        # While she logs in again her coins are not all known.
-        money = _money(self.client) if self.client.state.phase == "playing" else None
-        self._event("trip", {
-            "kind": trip.kind, "label": trip.label, "started": trip.at,
-            "seconds": round(self.monotonic() - trip.since, 1),
+        event = {
+            "at": self.clock(), "kind": trip.kind, "label": trip.label, "started": trip.at,
+            "seconds": round(trip.seconds, 1),
             "result": result, "why": why, "stops": trip.stops(),
-            "errands": sorted(trip.errands),
-            "money": (None if money is None or trip.money is None else money - trip.money),
-            "actions": dict(trip.actions.most_common(TOP_ACTIONS))})
+            "errands": sorted(trip.errands), "money": None,
+            "actions": dict(trip.actions.most_common(TOP_ACTIONS))}
+        if trip.money is None:
+            self._event("trip", event, at=event.pop("at"))
+        else:
+            self._ended = (event, trip.money, now + TRIP_MONEY_SECONDS)
+
+    def _settle(self, now: float, *, last: bool = False) -> None:
+        """Send the ended trip once her coins are known, or without them."""
+        if self._ended is None:
+            return
+        event, before, until = self._ended
+        money = _money(self.client)
+        if money is None and now < until and not last:
+            return
+        self._ended = None
+        event["money"] = None if money is None else money - before
+        self._event("trip", event, at=event.pop("at"))
 
     def _watch_farm(self, client: Any, engine: Any, now: float, wall: float) -> None:
         from .navigation import FarmCircuitTask
@@ -644,7 +719,7 @@ class ActivityRecorder:
             self._anchor, self._anchored = place, now
         if what.explained:
             self._explained = now
-        self._watch_scene(what, place, now, wall, entered)
+        self._watch_scene(what, now, wall, entered)
         if not entered and now - self._checked < CHECK_SECONDS:
             return
         self._checked = now
@@ -669,9 +744,11 @@ class ActivityRecorder:
         if self._entries:
             _, path, goal = self._entries[-1]
             same = [at for at, *entry in self._entries
-                    if entry == [path, goal] and now - at <= CIRCLING_SECONDS]
-            if len(same) >= CIRCLING_ENTRIES and self._gained < same[-CIRCLING_ENTRIES]:
-                return "circling", same[-CIRCLING_ENTRIES]
+                    if entry == [path, goal] and at > self._gained and
+                    now - at <= CIRCLING_SECONDS]
+            # A fight along a map's edge crosses it often, but not for long.
+            if len(same) >= CIRCLING_ENTRIES and now - same[0] >= CIRCLING_LEAST:
+                return "circling", same[0]
         since = max(since, self._explained)
         if now - since >= IDLE_SECONDS:
             return "idle", since
@@ -689,12 +766,14 @@ class ActivityRecorder:
                 return False
         return count >= PACING_STEPS
 
-    def _watch_scene(self, what: Doing, place: tuple[str, int, int], now: float,
-                     wall: float, entered: bool) -> None:
+    def _watch_scene(self, what: Doing, now: float, wall: float, entered: bool) -> None:
         """Whether the stall under way ended."""
         scene = self._scene
         if scene is None:
             return
+        check = now - scene.checked >= CHECK_SECONDS
+        if check:
+            scene.checked = now
         if self._gained > scene.since:
             why = "xp"
         elif scene.rule == "circling":
@@ -708,9 +787,20 @@ class ActivityRecorder:
                 why = "moved on"
             else:
                 return
-        elif not _near(scene.place, place):
+        elif scene.rule == "pacing":
+            # Its squares may lie on two maps: the rule itself says when it
+            # ended, and her last step until when it held.
+            if not check:
+                return
+            if self._pacing(now):
+                scene.seen_at, scene.seen = wall - (now - self._steps[-1][0]), self._steps[-1][0]
+                return
             why = "moved on"
-        elif scene.rule == "idle" and what.explained:
+        elif self._anchored > scene.since:
+            why = "moved on"
+        elif scene.rule == "idle" and (what.explained or (
+                check and _reported_wait(self.client, self.engine))):
+            self._explained = now
             why = "waiting"
         else:
             scene.seen, scene.seen_at = now, wall
@@ -814,10 +904,12 @@ class ActivityRecorder:
         """She is gone (a disconnect, another character, the end): what was
         under way ends with her last look, and nothing is spread over the
         gap."""
+        self._absorb()
         self._end_sample()
         self._end_scene(why)
         if trip:
-            self._end_trip()
+            self._end_trip(self.monotonic())
+            self._settle(self.monotonic(), last=True)
         self._send_death(None)
         self._forget()
 
@@ -838,7 +930,8 @@ class ActivityRecorder:
 
     def stop(self, terms: Iterable[str] | None = None) -> None:
         """End the record: a clean stop writes what is left. ``terms`` are
-        her private terms now, since the loop no longer answers the thread."""
+        her private terms now, since the loop no longer answers the thread.
+        Without them nothing more is written: it would wait for itself."""
         if self._thread is None:
             return
         try:
@@ -851,7 +944,7 @@ class ActivityRecorder:
         if terms is not None:
             known = list(terms)
             self._terms = lambda: known
-        self.flush()
+            self.flush()
 
     def _run(self) -> None:
         self._models_at = self.monotonic() + MODELS_SECONDS
@@ -882,29 +975,47 @@ class ActivityRecorder:
     def flush(self) -> bool:
         """Screen and write what is pending; whether nothing is left over.
         Never on the loop while she plays."""
+        try:
+            if self._terms is None:
+                raise RuntimeError("her private terms are not known yet")
+            # Before the lock: a stop must never wait for this answer, which
+            # the loop itself gives.
+            terms = list(self._terms())
+        except (sqlite3.Error, OSError, TimeoutError, RuntimeError,
+                concurrent.futures.CancelledError) as error:
+            self._not_written(error)
+            return False
         with self._writing:
             with self._lock:
                 entries, self._pending = self._pending, []
             groups: dict[str, list[dict[str, Any]]] = {}
             for entry in entries:
                 groups.setdefault(entry["character"], []).append(entry)
-            return all([self._flush(character, rows) for character, rows in groups.items()])
+            return all([self._flush(character, rows, terms)
+                        for character, rows in groups.items()])
 
-    def _flush(self, character: str, entries: list[dict[str, Any]]) -> bool:
+    def _not_written(self, error: BaseException) -> None:
+        if not self._write_warned and not self._stop.is_set():
+            self._write_warned = True
+            log.warning("activity record not written yet (retrying): %s",
+                        error or type(error).__name__)
+
+    def _flush(self, character: str, entries: list[dict[str, Any]],
+               terms: list[str]) -> bool:
         try:
-            self._write(character, entries)
-        except (sqlite3.OperationalError, OSError, TimeoutError, RuntimeError,
-                concurrent.futures.CancelledError) as error:
-            # Locked, full, or her terms could not be read: next time.
+            self._write(character, entries, terms)
+        except (sqlite3.OperationalError, OSError) as error:
+            # Locked or full: next time.
             with self._lock:
                 self._pending[:0] = entries
                 self._trim()
-            if not self._write_warned:
-                self._write_warned = True
-                log.warning("activity record not written yet (retrying): %s", error)
+            self._not_written(error)
             return False
         except Exception:
-            # Rows that can never be written are not tried for ever.
+            if len(entries) > 1:
+                # One of them is bad: the others are written without it.
+                return all([self._flush(character, [entry], terms) for entry in entries])
+            # A row that can never be written is not tried for ever.
             self.dropped += len(entries)
             self._failed("write")
             return False
@@ -912,12 +1023,11 @@ class ActivityRecorder:
         self._write_warned = False
         return True
 
-    def _write(self, character: str, entries: list[dict[str, Any]]) -> None:
+    def _write(self, character: str, entries: list[dict[str, Any]],
+               terms: list[str]) -> None:
         from .controls import Screen
 
-        if self._terms is None:
-            raise RuntimeError("her private terms are not known yet")
-        screen = Screen(self._terms(), self._map_paths())
+        screen = Screen(terms, self._map_paths())
         rows: dict[str, list[dict[str, Any]]] = {}
         for entry in entries:
             row = {key: value if key in ("key", "version") else screen.value(value)

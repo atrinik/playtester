@@ -40,7 +40,8 @@ counters are lost at a restart.
 and does little more than a few comparisons and an append in memory:
 
 - **Each engine step:** `TaskEngine._step`, after the check that holds the engine
-  still. While it is held there are no looks, so that time is a gap.
+  still. While it is held there are no looks, so that time is a gap, and what the
+  other hooks see meanwhile is dropped.
 - **Steps and squares:** `client._note_position`.
 - **Actions:** `client.record_action`.
 - **Blows:** `client._handle_drawinfo`, which sorts each line once and keeps only
@@ -75,14 +76,15 @@ map changes (at most one every 5 seconds):
   farm can be judged with what it costs around it.
 - **A short stay** (under 5 seconds) counts in the row of what took longer.
 - **Disconnected time** leaves no rows, and neither does a pause of over 10
-  seconds between two looks.
+  seconds between two looks. The wait after a failed engine step (up to a minute)
+  does count: she stands still.
 - **Kept** 7 days, and at most 40,000 rows.
 
 ### Events (`activity_events`)
 
 | Event | Holds |
 | --- | --- |
-| `trip` | Kind, label, start, seconds, result (done, failed or interrupted) and why, stops made, money gained or spent, its most frequent actions |
+| `trip` | Kind, label, start, seconds played on it, result (done, failed or interrupted) and why, stops made, money gained or spent, its most frequent actions |
 | `recall` | Place, how, and whether only raised margins called it |
 | `death` | Place, cause, what she was doing, XP before and after |
 | `farm-choice` | The farm picked, the one before, and what was held back at that moment with the reason |
@@ -93,6 +95,14 @@ stretch of errands (`town`, with the errands' names). The recorder looks at what
 is under way, not at the places in the code that end a trip. So every end is
 seen: an outcome, another phase taking over, a disconnect or a Stop.
 
+- **Errands** less than 30 seconds apart are one stretch. The walk back to the farm
+  after the last one is not part of it: samples count that as travel.
+- **Money** is read once her bags and bank balance are known, so a quest's reward
+  counts although it shows only after a reconnect. It stays empty if they are not
+  known within 2 minutes.
+- **A connection lost in a dangerous fight** can end a trip as "interrupted" with
+  no reason. The death or recall beside it tells the rest.
+
 Kept 30 days, at most 20,000 rows. Counters start at zero with each run, so a
 report adds up differences within a run.
 
@@ -102,14 +112,16 @@ A scene is saved when one of these rules holds, looked at every 5 seconds:
 
 | Rule | Fires when |
 | --- | --- |
-| `held` | Within 3 squares for 2 minutes, no XP, and at least 3 blows (hits or misses) from something not in view |
+| `held` | Within 3 squares for 2 minutes, no XP, and at least 3 blows (hit, missed or blocked) from something not in view |
 | `pacing` | At least 40 steps on at most 4 squares within 3 minutes, no XP |
-| `circling` | Entered the same map 4 times in 15 minutes, no XP and the same goal |
+| `circling` | Entered the same map 4 times in 15 minutes, over at least 3 of them, no XP and the same goal |
 | `idle` | Within 3 squares for 3 minutes, no XP, and no wait that explains it |
 
 A stated wait never fires `idle`: a respawn, a rest, a savebed blocker she
-already reports, or a Stop. The others still apply during a wait. Poison, disease
-and map hazards also print "hit you" and are no blows.
+already reports, or a Stop. One that begins later ends the scene. The others still apply
+during a wait. Poison, disease and map hazards also print "hit you" and are no
+blows. An arrow or spell is named for itself, not for who sent it, so it counts
+only when no hostile is in view.
 
 `idle` was set by replaying about ten hours of samples taken every 20 seconds,
 beside a person's list of stalls. Three minutes found every listed one that the
@@ -140,8 +152,9 @@ after `ended` are in `decision_log`.
 **The game's loop never writes.** A daemon thread reads her private terms from
 the loop, screens the rows and writes them every 60 seconds. If the database is
 locked or full, or the terms can't be read, the rows wait for the next time: up
-to 200, deaths, recalls and scenes kept first. A crash loses about a minute, and
-the end of a trip or scene that was under way.
+to 200, deaths and recalls kept first, then scenes. A crash loses about a minute,
+and the end of a trip or scene that was under way. So does a clean stop at which
+her private terms can't be read: nothing is stored unscreened.
 
 `BotMemory.activity_rows` reads the tables back. Only a review may use it.
 

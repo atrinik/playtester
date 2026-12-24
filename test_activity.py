@@ -13,6 +13,7 @@ import re
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,6 +75,8 @@ def service(state="running", error=""):
 
 
 class Fixture(unittest.TestCase):
+    maxDiff = 2000
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -91,7 +94,10 @@ class Fixture(unittest.TestCase):
         self.record.active, self.record.run = True, self.wall
         self.record._terms = lambda: ["secretaccount", "Mallory"]
         self.record._forget()
-        self.engine = SimpleNamespace(task=None, idle_survival=None)
+        self.engine = SimpleNamespace(task=None, idle_survival=None, step_error_count=0)
+        # Which names are authored monsters'; a projectile's is not.
+        self.client.world_graph = SimpleNamespace(
+            is_monster=lambda name: name in ("ghoul", "rat", "archer"))
         self.what = Doing("farm", "Old Mill")
         self.goal = FIELD
         for name, value in (("doing", lambda *_: self.what), ("_goal", lambda _: self.goal)):
@@ -169,8 +175,12 @@ class ActivityDoingTests(unittest.TestCase):
                 self.assertEqual((told.activity, told.subject), (expected, "Old Mill"))
                 self.assertEqual(told.explained, expected in ("rest", "respawn-wait"))
 
-    def test_no_task_is_stopped_and_explained(self):
-        self.assertEqual(self.told(None), Doing("stopped", "", True))
+    def test_no_task_is_stopped_and_only_a_stop_explains_it(self):
+        def told(hold):
+            return doing(SimpleNamespace(task=None, idle_survival=None, owner_stop_hold=hold))
+        self.assertEqual(told(True), Doing("stopped", "", True))
+        # A task that failed or ended leaves her standing with no reason.
+        self.assertEqual(told(False), Doing("stopped", "", False))
         fed = SimpleNamespace(child=service())
         self.assertEqual(self.told(None, idle_survival=fed).activity, "errand")
 
@@ -207,6 +217,7 @@ class ActivitySampleTests(Fixture):
         last = rows[-1]
         self.assertEqual((last["activity"], last["subject"], last["map"], last["exp"]),
                          ("farm", "Old Mill", FIELD, 1050))
+        self.assertEqual((last["x"], last["y"]), (11, 10))
         self.assertEqual((last["moved"], last["squares"], last["actions"]),
                          (1, 1, {"step": 2}))
         self.assertEqual((last["version"], last["run"]), ("v1", self.record.run))
@@ -244,6 +255,25 @@ class ActivitySampleTests(Fixture):
         self.tick(500)
         self.play(30)
         self.assertEqual([row["seconds"] for row in self.rows()], [9.0, 30.0])
+
+    def test_what_happens_in_a_hold_is_not_counted(self):
+        self.play(10)
+        for index in range(50):
+            self.go(index, 10)
+            self.record.acted("step", "")
+            self.say("ghoul hit you for 5 (0) weapon damage.")
+        self.tick(300)
+        self.play(31)
+        self.assertEqual([(row["moved"], row["actions"]) for row in self.rows()],
+                         [(0, {}), (0, {})])
+        self.assertEqual(len(self.record._hits), 0)
+
+    def test_the_wait_after_a_failed_step_is_her_time(self):
+        self.engine.step_error_count = 3
+        for _ in range(10):
+            self.tick(60)
+        self.assertAlmostEqual(sum(row["seconds"] for row in self.rows()), 540, delta=61)
+        self.assertEqual([row["rule"] for row in self.rows("stall_scenes")], ["idle"])
 
     def test_a_clock_that_jumps_leaves_durations_alone(self):
         self.play(31)
@@ -288,7 +318,7 @@ class ActivityEventTests(Fixture):
                 found = self.events("trip")[-1]
                 self.assertEqual((found["result"], found["why"]), expected)
                 self.assertEqual((found["kind"], found["stops"]), ("explore", 3))
-                self.assertAlmostEqual(found["seconds"], 59.25, delta=0.1)
+                self.assertAlmostEqual(found["seconds"], 59, delta=0.1)
 
     def test_the_next_trip_at_once_is_another(self):
         self.engine.task = autoplay("explore", None, outing(label="One"))
@@ -333,12 +363,81 @@ class ActivityEventTests(Fixture):
         self.play(30)
         banking.status, banking.error = status("failed"), "no road"
         task._banking = None
-        self.tick()
+        self.play(32)
         found = self.trip()
         self.assertEqual((found["kind"], found["label"], found["errands"]),
                          ("town", "Old Mill", ["banking", "selling"]))
         self.assertEqual((found["result"], found["why"], found["stops"], found["money"]),
                          ("failed", "banking: no road", 1, 250))
+
+    def test_the_next_errand_a_moment_later_is_the_same_stretch(self):
+        task = circuit(_selling=service())
+        self.engine.task = autoplay("adaptive-farming", task)
+        self.play(30)
+        task._selling.status, task._selling = status("complete"), None
+        self.play(5)
+        task._banking = service()
+        self.play(30)
+        task._banking.status, task._banking = status("complete"), None
+        self.play(25)
+        self.assertEqual(self.events("trip"), [])
+        self.play(10)
+        found = self.trip()
+        self.assertEqual((found["errands"], found["stops"], found["result"]),
+                         (["banking", "selling"], 2, "done"))
+        self.assertAlmostEqual(found["seconds"], 64, delta=2)
+        task._selling = service()
+        self.play(5)
+        task._selling = None
+        self.play(40)
+        self.assertEqual(len(self.events("trip")), 2)
+
+    def test_a_quests_reward_counts_after_its_reconnect(self):
+        state = self.client.state
+        state.bank_balance, state.bank_balance_known = 100, True
+        self.engine.task = autoplay("quest", None, outing(agenda.QUEST))
+        self.play(60)
+        self.record.acted("autoplay-trip-done", "")
+        self.engine.task._outing = None
+        state.phase = "disconnected"
+        self.play(5)
+        state.phase, state.inventory_replay_complete = "playing", False
+        state.bank_balance = 0
+        self.play(5)
+        self.assertEqual(self.events("trip"), [])
+        state.inventory_replay_complete, state.bank_balance = True, 5100
+        self.play(2)
+        found = self.trip()
+        self.assertEqual((found["result"], found["money"]), ("done", 5000))
+        self.assertAlmostEqual(found["seconds"], 59, delta=1)
+
+    def test_a_trip_does_not_wait_for_her_coins_for_ever(self):
+        state = self.client.state
+        state.bank_balance, state.bank_balance_known = 100, True
+        self.engine.task = autoplay("quest", None, outing(agenda.QUEST))
+        self.play(10)
+        self.engine.task._outing = None
+        state.phase = "disconnected"
+        self.play(130)
+        self.assertIsNone(self.trip()["money"])
+
+    def test_offline_time_is_no_trip_time(self):
+        self.engine.task = autoplay("explore", None, outing())
+        self.play(10)
+        self.client.state.phase = "disconnected"
+        self.play(3600)
+        self.client.state.phase = "playing"
+        self.play(10)
+        self.engine.task._outing = None
+        self.tick()
+        self.assertAlmostEqual(self.trip()["seconds"], 19, delta=2)
+
+    def test_a_disconnect_sends_a_death_that_waits(self):
+        self.play(5)
+        self.record.died({"time": self.wall, "map": CAVE, "x": 3, "y": 4, "cause": "pack"})
+        self.client.state.phase = "disconnected"
+        self.tick()
+        self.assertIsNone(self.events("death")[0]["exp_after"])
 
     def test_a_death_with_its_loss(self):
         self.play(5)
@@ -463,7 +562,8 @@ class ActivitySceneTests(Fixture):
             if index % 10 == 0:
                 self.say("ghoul hit you for 5 (0) weapon damage.")
                 self.say("ghoul misses you.")
-                self.say("You dodge the attack.")
+                self.say("You block ghoul!")
+                self.say("arrow hit you for 5 (0) pierce damage.")
                 self.say("poison hit you for 3 (0) poison damage.")
                 self.say("lava hit you for 3 (0) internal damage.")
                 self.say("[a=#charname]Mallory[/a] says: ghoul hit you for 5", kind=3)
@@ -480,6 +580,122 @@ class ActivitySceneTests(Fixture):
         self.assertGreaterEqual(scene["data"]["steps"], 40)
         self.assertGreaterEqual(scene["data"]["actions"]["step"], 170)
 
+    def test_pacing_over_a_map_seam_is_one_quiet_scene(self):
+        self.play(1)
+        self.record._event("death", {"map": CAVE}, keep=3)
+        for index in range(2400):
+            self.go(0 if index % 2 else 23, 10, FIELD if index % 2 else CAVE)
+            self.tick(0.5)
+        self.assertEqual([entry["kind"] for entry in self.record._pending
+                          if entry["keep"]], ["event", "scene"])
+        (scene,) = self.scenes()
+        self.assertEqual((scene["rule"], scene["count"], scene["ended"]), ("pacing", 1, None))
+        self.assertEqual(len(self.events("death")), 1)
+        for step in range(8):
+            self.go(30 + step, 10, CAVE)
+            self.tick(1)
+        (scene,) = self.scenes()
+        self.assertEqual(scene["reason"], "moved on")
+        self.assertAlmostEqual(scene["seconds"], 1200, delta=15)
+
+    def test_a_waiting_scene_has_one_update_queued(self):
+        self.play(200)
+        for index in range(20):
+            self.record._update_scene(self.record._scene, None, str(index))
+        self.assertEqual([entry["row"]["reason"] for entry in self.record._pending
+                          if entry["kind"] == "scene-update"], ["19"])
+
+    def test_a_fight_along_a_maps_edge_is_no_circling(self):
+        for index in range(1200):
+            self.go((index % 7) + (17 if index // 5 % 2 else 0), index % 5,
+                    FIELD if index // 5 % 2 else CAVE)
+            if index % 150 == 149:
+                self.gain()
+            self.tick(1)
+        self.assertEqual(self.scenes(), [])
+
+    def test_moving_a_little_round_one_spot_is_one_stall(self):
+        self.play(200)
+        for index in range(60):
+            self.go(7 if index % 2 else 13, 10)
+            self.play(10)
+        (scene,) = self.scenes()
+        self.assertEqual((scene["count"], scene["ended"]), (1, None))
+
+    def test_a_step_out_of_reach_ends_it(self):
+        self.play(200)
+        self.go(14, 10)
+        self.tick()
+        self.assertEqual(self.scenes()[0]["reason"], "moved on")
+
+    def test_a_blocker_reported_later_ends_it(self):
+        self.engine.task = RecoveryTask.__new__(RecoveryTask)
+        BotTask.__init__(self.engine.task, "recovery")
+        found = []
+        with mock.patch.object(RecoveryTask, "waiting", lambda *_: True), \
+                mock.patch.object(RecoveryTask, "alerts", lambda *_: found):
+            self.play(200)
+            found.append({"id": "x"})
+            self.play(900)
+        (scene,) = self.scenes()
+        self.assertEqual((scene["reason"], scene["count"]), ("waiting", 1))
+        self.assertLess(scene["seconds"], 220)
+
+    def test_an_archer_in_view_shoots_the_arrows(self):
+        self.what = Doing("rest", "Old Mill", True)
+        self.show("Archer")
+        for index in range(130):
+            if index % 20 == 0:
+                self.say("arrow hit you for 5 (0) pierce damage.")
+            self.tick(1)
+        self.assertEqual(self.scenes(), [])
+        # With nobody in view it came from someone she cannot see.
+        self.client.state.map.tiles.clear()
+        for index in range(130):
+            if index % 20 == 0:
+                self.say("arrow hit you for 5 (0) pierce damage.")
+            self.tick(1)
+        self.assertEqual([row["rule"] for row in self.scenes()], ["held"])
+
+    def test_a_blocked_blow_of_one_not_in_view_counts(self):
+        self.what = Doing("rest", "Old Mill", True)
+        self.show("Rat")
+        for index in range(130):
+            if index % 30 == 5:
+                self.say("You block ghoul!")
+            self.tick(1)
+        self.assertEqual([row["rule"] for row in self.scenes()], ["held"])
+
+    def test_blows_long_apart_do_not_hold_her(self):
+        self.what = Doing("rest", "Old Mill", True)
+        for index in range(900):
+            if index % 100 == 5:
+                self.say("ghoul hit you for 5 (0) weapon damage.")
+            self.tick(1)
+        self.assertEqual(self.scenes(), [])
+
+    def test_entries_long_apart_are_no_circling(self):
+        self.goal = "/valley/vault"
+        for index in range(16):
+            self.go(1, 1, CAVE if index % 2 else FIELD)
+            for step in range(170):
+                self.go(1 + step % 20, 1)
+                self.tick(1)
+        self.assertEqual(self.scenes(), [])
+
+    def test_a_scene_holds_its_own_window_only(self):
+        self.client.state.add_message(0, "", "long before")
+        self.client.state.messages[-1] = (self.wall - 900, *self.client.state.messages[-1][1:])
+        self.go(9, 10)
+        self.play(400)
+        self.what = Doing("rest", "Old Mill", True)
+        self.play(10)
+        self.what = Doing("farm", "Old Mill")
+        self.go(30, 10)
+        self.play(200)
+        data = self.scenes()[-1]["data"]
+        self.assertEqual((data["messages"], data["steps"]), ([], 0))
+
     def test_circling_before_a_map(self):
         self.goal = "/valley/vault"
         for index in range(8):
@@ -493,6 +709,15 @@ class ActivitySceneTests(Fixture):
         self.go(1, 1, "/valley/road")
         self.play(2)
         self.assertEqual(self.scenes()[0]["reason"], "other goal")
+
+    def test_the_same_map_for_other_goals_is_no_circling(self):
+        for index in range(24):
+            self.goal = f"/valley/shop{index}"
+            self.go(1, 1, CAVE if index % 2 else FIELD)
+            for step in range(40):
+                self.go(1 + step % 20, 1)
+                self.tick(1)
+        self.assertEqual(self.scenes(), [])
 
     def test_rounds_with_other_goals_or_xp_are_no_circling(self):
         for index in range(40):
@@ -587,7 +812,8 @@ class ActivityWritingTests(Fixture):
 
     def test_a_long_outage_keeps_deaths_and_scenes(self):
         self.play(1)
-        self.record._event("death", {"map": CAVE}, keep=2)
+        self.record.died({"time": self.wall, "map": CAVE, "x": 3, "y": 4, "cause": "pack"})
+        self.record._send_death(None)
         self.record._event("models", {}, keep=1)
         for _ in range(500):
             self.record._put("sample", {"at": 1.0})
@@ -608,14 +834,74 @@ class ActivityWritingTests(Fixture):
         self.assertEqual(self.client._memory_store().activity_rows("Tester"), [])
         self.assertEqual(len(self.record._pending), 1)
 
-    def test_a_row_that_can_never_be_written_is_dropped(self):
-        self.play(1)
-        self.record._put("sample", {"no such column": 1})
-        with mock.patch.object(self.client._memory_store(), "record_activity",
-                               side_effect=ValueError("bad row")), \
-                self.assertLogs(activity.log, "ERROR"):
+    def test_a_row_that_can_never_be_written_goes_alone(self):
+        self.play(31)
+        self.record._put("event", {"at": self.wall, "kind": "models", "run": object(),
+                                   "version": "v1", "data": {}})
+        self.record._event("death", {"map": CAVE}, keep=3)
+        with self.assertLogs(activity.log, "ERROR"):
             self.assertFalse(self.record.flush())
         self.assertEqual((self.record._pending, self.record.dropped), ([], 1))
+        self.record.failures = 0
+        self.assertEqual((len(self.rows()), len(self.events("death"))), (1, 1))
+
+    def test_every_table_is_screened(self):
+        self.what = Doing("quest", "Mallory and the hen")
+        self.engine.task = autoplay("explore", None, outing(label="With Mallory"))
+        self.play(200)
+        self.record.acted("autoplay-trip-failed", "Mallory stood there")
+        self.engine.task._outing = None
+        self.record.died({"time": self.wall, "map": CAVE, "x": 3, "y": 4, "cause": "Mallory"})
+        self.play(15)
+        for table in memory.ACTIVITY_LIMITS:
+            rows = self.rows(table)
+            self.assertTrue(rows, table)
+            self.assertNotIn("Mallory", json.dumps(rows), table)
+
+    def test_the_thread_writes_by_itself(self):
+        self.play(31)
+        self.record.active = False
+        with mock.patch.object(activity, "FLUSH_SECONDS", 0.01):
+            terms, self.record._thread = self.record._terms, None
+            pending = list(self.record._pending)
+            self.record.start(terms)
+            self.record._pending = pending
+            self.addCleanup(self.record._stop.set)
+            for _ in range(500):
+                if self.record.written:
+                    break
+                time.sleep(0.01)
+        self.assertEqual(self.record.written, 1)
+
+    def test_a_stop_without_her_terms_does_not_wait_for_itself(self):
+        asked = mock.Mock(side_effect=TimeoutError("the loop is busy stopping"))
+        self.record.start(asked)
+        self.play(31)
+        self.client.feedback_private_terms = mock.Mock(
+            side_effect=sqlite3.OperationalError("database is locked"))
+        with self.assertLogs("atrinik_bot.cli", "WARNING"):
+            stop_activity(self.client)
+        asked.assert_not_called()
+        self.assertEqual(self.client._memory_store().activity_rows("Tester"), [])
+
+    def test_a_stop_does_not_wait_for_a_thread_that_asks_the_loop(self):
+        asked, answer = threading.Event(), threading.Event()
+
+        def terms():
+            asked.set()
+            answer.wait(10)
+            raise TimeoutError
+        self.play(31)
+        self.record._terms = terms
+        thread = threading.Thread(target=self.record.flush, daemon=True)
+        thread.start()
+        self.assertTrue(asked.wait(5))
+        self.record._thread = thread
+        self.record.stop(["Tester"])
+        self.assertTrue(thread.is_alive())
+        self.assertEqual(len(self.client._memory_store().activity_rows("Tester")), 1)
+        answer.set()
+        thread.join(5)
 
     def test_old_and_surplus_rows_go(self):
         store = self.client._memory_store()
@@ -693,7 +979,8 @@ class ActivityPlayTests(Fixture):
         self.client._note_position(state.map)
         self.client._note_position(state.map)
         self.client.record_action("step", "")
-        self.assertEqual((self.record._moved, self.record._actions["step"]), (1, 1))
+        self.assertEqual([entry[1:] for entry in self.record._fresh], [
+            ("moved", (FIELD, 30, state.map.world_y)), ("acted", "step")])
         with mock.patch.object(self.record, "died") as died:
             self.client._record_post_mortem()
         died.assert_called_once_with(self.client.post_mortems[-1])
