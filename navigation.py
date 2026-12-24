@@ -807,7 +807,7 @@ def peaceful_on(graph, path: str, identities) -> bool:
     a threat nor in her way."""
     names = {identity for identity in identities if identity}
     node = getattr(graph, "nodes", {}).get(path)
-    if node is not None and names & node.peaceful_identities:
+    if names & (getattr(node, "peaceful_identities", None) or set()):
         return True
     if not names & (getattr(graph, "peaceful_monster_identities", None) or set()):
         return False
@@ -6077,8 +6077,9 @@ class NavigateTask(BotTask):
                         client, world_x, world_y, now, blocked):
                     return True
                 if self.walk_up_to in self._temporary_blocked:
+                    # To it, not past it: another may stand behind it.
                     path = self.graph.local_path(
-                        m.path, start, (world_x, world_y),
+                        m.path, start, self.walk_up_to,
                         allow_locked=self._allow_locked(client),
                         excluded=blocked - {self.walk_up_to},
                         extra_costs=self._spawn_costs(m.path))
@@ -8594,7 +8595,7 @@ class NavigateThenTask(BotTask):
                            None)
             if blocker is None and not any(
                     entry[0] <= self.PASSER_CLEAR for entry in others):
-                blocker = self._blocking_passer(client, near)
+                blocker = self._blocking_passer(client, near, candidates)
                 if blocker is not None:
                     recorder = getattr(client, "record_action", None)
                     if recorder is not None:
@@ -8681,7 +8682,9 @@ class NavigateThenTask(BotTask):
             level = resolver(obj.name, map_object_visual_name(client, obj),
                              map_path=m.path) if resolver else 0
             if (not self._fair_fight(client, obj, level) or
-                    self._blocking_passer(client, [entry]) is None):
+                    self._blocking_passer(client, [entry], [
+                        other for other in threats
+                        if other[3].target_id in passers]) is None):
                 return None
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
@@ -8810,7 +8813,7 @@ class NavigateThenTask(BotTask):
                      f"targets={','.join(map(str, sorted(self._pack_way)))}")
         return True
 
-    def _blocking_passer(self, client: AtrinikClient, near) -> tuple | None:
+    def _blocking_passer(self, client: AtrinikClient, near, behind=()) -> tuple | None:
         """The passer-by among ``near`` that blocks her way, or None.
 
         Only once her own plan has found no way on (NavigateTask's
@@ -8818,7 +8821,9 @@ class NavigateThenTask(BotTask):
         blocks and the live occupants in view now (her goal square left
         open, an NPC's say, unless one of these passers-by stands on it).
         If no way goes round them but one opens with these passers-by's
-        squares open, the first of them along it blocks her."""
+        squares open, the first of them along it blocks her. Those
+        ``behind`` (more passers-by, farther off) are open for that too,
+        each dealt with in its turn, but never the answer."""
         navigation = self.navigation
         goal = self._way_out(client) if navigation._no_route_since else None
         if goal is None or not near:
@@ -8847,7 +8852,8 @@ class NavigateThenTask(BotTask):
 
         if path_to(blocked):
             return None
-        path = path_to(blocked - set(squares.values()))
+        path = path_to(blocked - set(squares.values()) - {
+            square(entry[1], entry[2]) for entry in behind})
         order = {square: index for index, square in enumerate(path)}
         return min((entry for entry in near
                     if squares[entry[3].target_id] in order),
@@ -13811,12 +13817,10 @@ def dangerous_residents(graph: "WorldGraph", path: str, level: int) -> bool:
     """Whether a hostile resident of ``path`` is one her defence steps away
     from at ``level`` (NavigateThenTask._dangerous, the same rating).
     residents_out_of_league knows only the kinds that out-healed her."""
-    peaceful = graph.peaceful_monster_identities | getattr(
-        graph.nodes.get(path), "peaceful_identities", set())
     return any(graph.monster_level(identity, map_path=path) >=
                level + NavigateThenTask.DANGEROUS_LEVEL_GAP
                for identity in graph.map_monster_levels.get(path, ())
-               if identity not in peaceful)
+               if not peaceful_on(graph, path, (identity,)))
 
 
 def farm_verdict_passes(spot: dict, ratings_known: bool) -> bool:

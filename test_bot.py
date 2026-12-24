@@ -16893,6 +16893,25 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                           if a == "navigation-way-approach"],
                          [f"target=901 level=50 distance={start - 14}"])
 
+    def test_two_of_them_in_a_row_are_dealt_with_one_by_one(self):
+        """Far below her, one behind the other in the corridor: she walks up
+        to the first, and fights it with the other still beyond her reach."""
+        for first, second, fights in ((15, 14, False), (17, 14, False),
+                                      (18, 14, True), (18, 17, True)):
+            with self.subTest(first=first, second=second):
+                client, task = self._patrol_in_way(16, golem_x=first)
+                self._golem_at(client, second, target_id=902)
+                fought = asyncio.run(task._defend_while_navigating(client))
+                self.assertEqual(fought, fights)
+                if fights:
+                    self.assertEqual(client.targets[-1][2], 901)
+                    continue
+                self.assertEqual(task.navigation.walk_up_to, (first, 13))
+                client.direct_moves.clear()
+                task.navigation._last_action = 0.0
+                asyncio.run(task.navigation._click_path(client, 0, 13))
+                self.assertEqual([move[0] for move in client.direct_moves], [7])
+
     def test_a_kind_peaceful_elsewhere_is_fought_where_it_hunts(self):
         """Live, 2026-12-24: the slug that closed her corridor hunts on that
         map, but its kind is unaggressive on others, so she took it for a
