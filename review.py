@@ -184,13 +184,16 @@ def _scenes(scenes: list[Row], samples: list[Row], since: float, until: float) -
 
 def _stalled(scenes: Iterable[Row]) -> float:
     """Time in any of these stalls. They can overlap, and where the pauses
-    of a repeated one lie is not known: at most its seconds are added."""
+    of a repeated one lie is not known: it adds at most its seconds, and
+    no more than the others leave free of its span."""
     scenes = list(scenes)
     paused = [scene for scene in scenes
               if scene["seconds"] < scene["span"][1] - scene["span"][0] - 1.0]
-    whole = _union(scene["span"] for scene in scenes if scene not in paused)
+    spans = [scene["span"] for scene in scenes if scene not in paused]
+    whole = _union(spans)
     return min(_union(scene["span"] for scene in scenes),
-               whole + sum(scene["seconds"] for scene in paused))
+               whole + sum(min(scene["seconds"], _union([*spans, scene["span"]]) - whole)
+                           for scene in paused))
 
 
 def _part(scene: Row, begin: float, end: float) -> Row | None:
