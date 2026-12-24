@@ -24670,6 +24670,45 @@ class NavigationTests(unittest.TestCase):
             self.assertEqual(walked[-1], west)
             self.assertEqual(task.route, [stairs])
 
+    def test_an_optional_trip_gives_up_on_a_townsperson_in_the_only_way(self):
+        """Live, 2026-12-24 in a guild house (world_7_45_-1): a man at his
+        authored place stood on the one square out. On a trip to read signs
+        she waited over 8 minutes; the walk's own limit is 20."""
+        def stand(seconds, *, essential="", friend=True, leaves=None):
+            clock = [1000.0]
+            occupant = self._townsperson()
+            occupant.is_friend = friend
+            walk, client = self._stairs_behind_occupant(occupant)
+            walk.essential = essential
+            trip = NavigateThenTask(walk.graph, walk.destination,
+                                    BuyGroundItemsTask(r"^staple food$", 5))
+            trip.navigation, trip.status = walk, TaskStatus.RUNNING
+            with patch("atrinik_bot.navigation.time.monotonic",
+                       side_effect=lambda: clock[0]):
+                for tick in range(seconds // 2):
+                    if leaves is not None and tick == leaves // 2:
+                        client.state.map.tile(8, 9).objects.pop(5)
+                    asyncio.run(walk.tick(client))
+                    if client.steps or trip._no_step_stall(client):
+                        break
+                    clock[0] += 2
+            return trip, client, clock[0] - 1000
+
+        trip, client, waited = stand(300)
+        self.assertEqual(trip.status, TaskStatus.FAILED)
+        self.assertAlmostEqual(waited, trip.navigation.OCCUPANT_GIVE_UP_SECONDS, delta=5)
+        self.assertIn("someone friendly closes the only way",
+                      dict(client.actions)["navigation-no-step"])
+        self.assertEqual(client.steps, [])
+        # An essential trip waits on, and so does one behind something else.
+        for kept in ({"essential": "food"}, {"friend": False}):
+            trip, client, waited = stand(120, **kept)
+            self.assertEqual((trip.status, waited), (TaskStatus.RUNNING, 120.0), kept)
+        # One who walks off in time lets her through.
+        trip, client, waited = stand(300, leaves=60)
+        self.assertEqual((trip.status, len(client.steps)), (TaskStatus.RUNNING, 1))
+        self.assertLess(waited, 66)
+
     def test_no_way_round_leads_over_a_map_she_avoids(self):
         from .route_blocks import OwnerWalls
         cases = [("hazard", dict(strict=strict, hazard=hazard))

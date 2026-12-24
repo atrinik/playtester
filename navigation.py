@@ -3478,6 +3478,9 @@ class NavigateTask(BotTask):
     OCCUPANT_DETOUR_SECONDS = 3.0
     # The longest way round, in steps.
     OCCUPANT_DETOUR_STEPS = 24
+    # With no way round them, a trip that is not essential or critical ends
+    # after this long (NavigateThenTask._no_step_stall).
+    OCCUPANT_GIVE_UP_SECONDS = 90.0
     # A player's name in this colour marks a PvP area, where players block
     # one another (server request.c get_playername_color, map.c blocked()).
     PVP_PLAYER_COLOR = "ff3030"
@@ -5735,7 +5738,7 @@ class NavigateTask(BotTask):
         (NavigateThenTask._no_step_stall, 20 minutes), though the room went
         on across the map's border beside him: _click_path plans on one
         map. With no way over that map (_way_round) she waits for them to
-        leave, as before. The exit is never excluded: that would send her
+        leave, OCCUPANT_GIVE_UP_SECONDS on an optional trip. The exit is never excluded: that would send her
         through hazard maps instead of waiting. The time counts only while
         they close the way, whatever halos and learned blocks (guesses)
         add, and not while she steps."""
@@ -5775,6 +5778,16 @@ class NavigateTask(BotTask):
                      f"{squares} closes {m.path} at={edge.x},{edge.y}: "
                      f"round over {crossings[0].destination}")
         return True
+
+    def _friend_closed_seconds(self, client: AtrinikClient) -> float:
+        """How long friendly occupants have closed her way
+        (_friend_closes_exit); 0 when they do not now."""
+        closed = self._friend_closed
+        now = time.monotonic()
+        if (closed is None or closed[0] != client.state.map.path or
+                now - closed[2] > 5.0):
+            return 0.0
+        return now - closed[1]
 
     def _way_round(self, client: AtrinikClient, edge: MapEdge) -> list[MapEdge]:
         """The seam crossings of the shortest way to ``edge``'s square on her
@@ -7455,7 +7468,11 @@ class NavigateThenTask(BotTask):
 
     def _no_step_stall(self, client: AtrinikClient) -> bool:
         """Fail the walk once she has stood on one square for
-        TRANSIT_NO_STEP_SECONDS while it is under way.
+        TRANSIT_NO_STEP_SECONDS while it is under way; an optional walk
+        sooner, after OCCUPANT_GIVE_UP_SECONDS, while friendly occupants
+        close its only way. Live on 2026-12-24 a man at his authored place
+        stood on the one square out of a guild house, and she waited over 8
+        minutes on a trip to read signs, until she was restarted.
 
         The walk's own progress clock (NavigateTask._last_progress) is
         refreshed by every replan, hold and avoidance, so a cycle of them
@@ -7473,12 +7490,16 @@ class NavigateThenTask(BotTask):
             self._still_at, self._still_since = position, now
             return False
         still = now - self._still_since
-        if still < self.TRANSIT_NO_STEP_SECONDS:
+        walk = self.navigation
+        closed = (not walk._urgent() and still >= walk.OCCUPANT_GIVE_UP_SECONDS and
+                  walk._friend_closed_seconds(client) >= walk.OCCUPANT_GIVE_UP_SECONDS)
+        if still < self.TRANSIT_NO_STEP_SECONDS and not closed:
             return False
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("navigation-no-step",
-                     f"{m.path} at={m.world_x},{m.world_y} for {still:.0f}s")
+                     f"{m.path} at={m.world_x},{m.world_y} for {still:.0f}s" +
+                     (": someone friendly closes the only way" if closed else ""))
         self.fail(f"no step towards {self.navigation.destination} for "
                   f"{still:.0f}s at {m.path} {m.world_x},{m.world_y}")
         return True
