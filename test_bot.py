@@ -14630,6 +14630,54 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertGreaterEqual(stood[-1][0], 13)
         self.assertEqual(sorted(x for x, _ in stood), [x for x, _ in stood])
 
+    def _held_at_the_border(self, *, sp=246, seen=(), cone=True, heal=False):
+        """Live: a fight took her past her trail to the last square of a
+        corridor, the attacker the server does not show before her."""
+        client, task = self._shore_corridor()
+        m = client.state.map
+        node = task.navigation.graph.nodes["/test"]
+        node.terrain = {(0, y): 1 for y in range(24)}
+        m.world_x, m.world_y = 0, 23
+        client.state.stats.update(hp=630, maxhp=630, sp=sp, maxsp=246)
+        client.state.messages = [(time.time(), 2, "cc66ff", "oty misses you!")]
+        if cone:
+            client.state.inventory.append(Item(
+                902, item_type=c.TYPE_SPELL, name="firestorm",
+                extra={"flags": c.SPELL_DESC_DIRECTION, "cost": 20}))
+        for x, y in seen:
+            m.tile(x, y).objects[3] = MapObject(
+                3, 1, 0, 0, name="guard", target_id=700, target_hp=100, is_friend=True)
+        fired = []
+
+        async def fire(direction, item_tag=0):
+            fired.append((direction, item_tag))
+
+        client.fire = fire
+        task._trail = [("/test", 0, y) for y in (12, 13, 23)]
+        task.navigation._learn_refused("/test", (0, 22), time.monotonic())
+        self._corner(task, client)
+        start = time.monotonic()
+        for tick in range(20):
+            with patch("time.monotonic", lambda: start + tick):
+                asyncio.run(task._unseen_attacker_retreat(
+                    client, may_cast=not heal))
+        return client, fired
+
+    def test_unseen_attacker_with_no_way_back_gets_her_cone(self):
+        client, fired = self._held_at_the_border()
+        # Never a step into the attacker's square; north is where it stands.
+        self.assertEqual([step for step in client.direct_moves if step[0]], [])
+        self.assertEqual(fired, [(1, 902)] * NavigateThenTask.UNSEEN_CASTS)
+        self.assertEqual([action for action, _ in client.decisions].count(
+            "navigation-unseen-attacker-cast"), NavigateThenTask.UNSEEN_CASTS)
+
+    def test_unseen_attacker_gets_no_cone_she_should_not_send(self):
+        for case in ({"cone": False}, {"sp": 5}, {"seen": ((8, 5),)}, {"heal": True}):
+            with self.subTest(**case):
+                client, fired = self._held_at_the_border(**case)
+                self.assertEqual(fired, [])
+                self.assertEqual([s for s in client.direct_moves if s[0]], [])
+
     def test_unseen_attacker_steps_that_never_land_spend_no_try(self):
         # Everything about her refuses her for a while: once the way back is
         # free she backs out along her trail after all.
@@ -56830,7 +56878,21 @@ class InventoryStorageTests(unittest.TestCase):
         client.state.map.path = "/savebed"
         self.assertEqual(due(), set(checks))
         # On the walk back from town too, but not while still in town.
-        circuit._been_on_farm = True
+        class Ticked(Exception):
+            pass
+
+        def tick(path):
+            client.state.map.path = path
+            with patch.object(circuit, "_tick_running_service", AsyncMock(return_value=False)), \
+                    patch.object(circuit, "_tick_town_curiosity",
+                                 AsyncMock(return_value=False)), \
+                    patch.object(circuit, "_watch_visit", side_effect=Ticked), \
+                    self.assertRaises(Ticked):
+                asyncio.run(circuit.tick(client))
+
+        tick("/road")
+        self.assertEqual(due(), set(checks))
+        tick("/farm")
         client.state.map.path = "/road"
         self.assertEqual(due(), set())
         client.town_trip_at = time.time() - 30
@@ -56854,6 +56916,8 @@ class InventoryStorageTests(unittest.TestCase):
         with patch("atrinik_bot.navigation.cure_funding_farm", return_value=True):
             self.assertIn("sale", due())
         # Nor do a build swap, her bag of holding and the upgrade's pile.
+        with patch.object(circuit, "_swap_build", "fire"):
+            self.assertEqual(due(), {"storage"})
         for fetch in ("_bag_fetch_due", "_restow_pickup_due", "_restowing_here"):
             with patch.object(circuit, fetch, return_value=True):
                 self.assertEqual(due(), {"storage"}, fetch)

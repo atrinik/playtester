@@ -1114,6 +1114,7 @@ class OutingTests(AgendaFixture):
             home, self.client.state.map.path = self.client.state.map.path, "/valley/mill"
             asyncio.run(task.tick(self.client))
             self.client.state.map.path = home
+            self.assertEqual(task.failures, {})
             self.assertEqual((task.status, task.unreached),
                              (TaskStatus.COMPLETE, ["/valley/barn"]))
             # One map seen, the other not: the trip was good for something.

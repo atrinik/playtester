@@ -629,8 +629,9 @@ class ExploreTask(ReadingTripTask):
                 if other not in self.reached and other not in self.unreached:
                     self.unreached.append(other)
                     self.stops[other] = []
-            self._note_failure(f"could not reach {path}: the walk took over "
-                               f"{EXPLORE_WALK_SECONDS / 60:.0f} minutes")
+            if here != path:
+                self._note_failure(f"could not reach {path}: the walk took over "
+                                   f"{EXPLORE_WALK_SECONDS / 60:.0f} minutes")
             self._finish(client, self._unreached_reason())
             return
         await super().tick(client)

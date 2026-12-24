@@ -68,6 +68,7 @@ COMBAT_ACTIONS = frozenset({
     "farm-pack-cast", "lone-cast", "navigation-pressed",
     "farm-pack-split", "navigation-pack-split",
     "navigation-cornered-cast", "navigation-cornered-fight",
+    "navigation-unseen-attacker-cast",
     "cornered-breakout", "cornered-breakout-cast", "pursued-cast",
     "pursued-stand", "pursued-stand-cast", "pursued-stand-declined",
     "pack-cast", "cone-futile", "cast-dropped", "navigation-danger-avoid",

@@ -7583,6 +7583,45 @@ class FarmTask(BotTask):
         self._pursued_retreats = 0
         return True
 
+    async def cast_blind(self, client: AtrinikClient, direction: int,
+                         node=None) -> str:
+        """Send her cone in a direction, at an attacker she cannot see on
+        the authored map ``node``.
+
+        "cast": it went. "hold": it goes as soon as her timer allows. "":
+        no cone, no SP to spare, or a creature she can see within its reach,
+        who might be a bystander."""
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        spell = self.pack_cone_spell(client)
+        if (spell is None or
+                harmful_magic_refused(client, node) or
+                any(max(abs(x - cx), abs(y - cy)) <= self.CONE_MAX_RANGE + 1
+                    for x, y, _ in m.targets() if (x, y) != (cx, cy))):
+            return ""
+        now = time.monotonic()
+        if not self.cast_timer_ready(client, now):
+            await self._hold_for_cone(client, now)
+            return "hold"
+        if not self.offensive_spell_affordable(client, spell):
+            return ""
+        await client.clear_actions()
+        await client.set_combat(False)
+        self._settle_cone_effect(client, now, force=True)
+        self._cone_cast_sent = (now, int(spell.extra.get("cost", 0) or 0), 0)
+        _set_client(client, "offensive_cast_pending_until",
+                    now + self.CAST_ACK_SECONDS)
+        await client.fire(direction, spell.tag)
+        self.commit_offensive_spell(client, spell)
+        self._note_side_cast(0)
+        self._last_cone_cast_at = now
+        self._cone_cast_count += 1
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("navigation-unseen-attacker-cast",
+                     f"direction={direction} sp={client.state.stats.get('sp', 0)}")
+        return "cast"
+
     def _settle_cone_effect(self, client: AtrinikClient, now: float, *,
                             force: bool = False) -> None:
         """Judge the last cone cast once its hits can have arrived: the

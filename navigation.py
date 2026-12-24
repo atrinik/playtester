@@ -7262,6 +7262,8 @@ class NavigateThenTask(BotTask):
         self._unseen_hold_at: tuple[str, int, int] | None = None
         # How often she backed away from each square (UNSEEN_BACKS).
         self._unseen_backs: dict[tuple[str, int, int], int] = {}
+        # How many cones she sent blind from each square (UNSEEN_CASTS).
+        self._unseen_casts: dict[tuple[str, int, int], int] = {}
         # The square her planned route leaves the current map by, kept for
         # this map while a pack avoidance or a failed plan clears the route
         # (_way_out): her retreat steps prefer making progress towards it.
@@ -7853,6 +7855,47 @@ class NavigateThenTask(BotTask):
     # How often she backs away from one square on a walk. An attacker that
     # does not follow her into view would have her pace there for ever.
     UNSEEN_BACKS = 3
+    # How many cones she sends from one square at an attacker she cannot see
+    # when there is no way back from it.
+    UNSEEN_CASTS = 6
+
+    def _refused_here(self, path: str, now: float) -> set[tuple[int, int]]:
+        """The squares of this map that refused her step on the way on in the
+        last UNSEEN_REFUSED_SECONDS."""
+        return {
+            (x, y) for (where, x, y), at in self.navigation.refused_steps.items()
+            if where == path and now - at <= self.UNSEEN_REFUSED_SECONDS}
+
+    async def _cast_at_unseen(self, client: AtrinikClient,
+                              refused: set[tuple[int, int]], now: float) -> bool:
+        """With no way back, send her cone at the square beside her that
+        refused her step: the attacker she cannot see stands there. The
+        server aims a cone with no target by its direction alone (cast_cone).
+        True when it went or goes as soon as her timer allows.
+
+        Live, on 2026-12-24, a fight had led her to the last square of a
+        corridor: behind her the border, before her an attacker the server
+        did not show. She held there until she was sent away by hand."""
+        m = client.state.map
+        here = m.path, m.world_x, m.world_y
+        direction = next((
+            value for value, (dx, dy) in c.DIRECTION_DELTAS.items()
+            if value and (m.world_x + dx, m.world_y + dy) in refused), 0)
+        if not direction or self._unseen_casts.get(here, 0) >= self.UNSEEN_CASTS:
+            return False
+        cast = await self._attack_task(client).cast_blind(
+            client, direction,
+            getattr(self.navigation.graph, "nodes", {}).get(m.path))
+        if cast == "cast":
+            self._unseen_casts[here] = self._unseen_casts.get(here, 0) + 1
+        if not cast:
+            return False
+        self._defending = True
+        self.navigation._issued_goal = None
+        self.navigation._issued_click = None
+        self.navigation._last_progress = now
+        self._last_defense_action = now
+        return True
 
     def _step_from_refused(self, client: AtrinikClient, node,
                            blocked: set[tuple[int, int]],
@@ -7865,9 +7908,7 @@ class NavigateThenTask(BotTask):
         not show, the corridor behind her free."""
         m = client.state.map
         here = m.world_x, m.world_y
-        refused = [
-            (x, y) for (path, x, y), at in self.navigation.refused_steps.items()
-            if path == m.path and now - at <= self.UNSEEN_REFUSED_SECONDS]
+        refused = self._refused_here(m.path, now)
         if not refused:
             return None
 
@@ -7890,7 +7931,8 @@ class NavigateThenTask(BotTask):
             gap(square), -abs(square[0] - here[0]) - abs(square[1] - here[1])),
             default=None)
 
-    async def _unseen_attacker_retreat(self, client: AtrinikClient) -> bool:
+    async def _unseen_attacker_retreat(self, client: AtrinikClient, *,
+                                       may_cast: bool = True) -> bool:
         """Back away along the trail from an attacker she cannot see.
 
         An unlit square sends no object, so there is nothing to select or
@@ -7903,7 +7945,11 @@ class NavigateThenTask(BotTask):
         Queued steps can take her two squares or more between two looks, so
         the trail has gaps: she takes the first step towards its last square.
         Live, on 2026-12-23, she stood seven minutes on a dark crossing with
-        two attackers unseen in front of her.
+        two attackers unseen in front of her. Her trail may lead past the
+        attacker too, after a fight that turned her round: a square that
+        refused her step on the way on is no way back either. With no way
+        back at all she casts at it (_cast_at_unseen), unless a heal or meal
+        just went (``may_cast``): the cast's clear would drop it.
         """
         m = client.state.map
         now = time.monotonic()
@@ -7913,7 +7959,8 @@ class NavigateThenTask(BotTask):
         node = getattr(self.navigation.graph, "nodes", {}).get(m.path)
         here = m.world_x, m.world_y
         locked = self.navigation._allow_locked(client)
-        blocked = {(x, y) for path, x, y in self._retreat_blocked if path == m.path}
+        blocked = ({(x, y) for path, x, y in self._retreat_blocked
+                    if path == m.path} | self._refused_here(m.path, now))
         # A square that refused her step is no way back; the one before may be.
         while (len(self._trail) >= 2 and self._trail[-2][0] == m.path and
                self._trail[-2][1:] in blocked):
@@ -7947,6 +7994,8 @@ class NavigateThenTask(BotTask):
                     if value and delta == (x - here[0], y - here[1]))
                 self._trail.insert(-1, (m.path, x, y))
         if not direction:
+            if may_cast and await self._cast_at_unseen(client, blocked, now):
+                return True
             if recorder is not None and self._unseen_hold_at != (m.path, *here):
                 self._unseen_hold_at = (m.path, *here)
                 recorder("navigation-unseen-attacker-hold",
@@ -10083,7 +10132,8 @@ class NavigateThenTask(BotTask):
             if (self._defending and
                     time.monotonic() - self._last_defense_action < 0.30):
                 return True
-            if await self._unseen_attacker_retreat(client):
+            if await self._unseen_attacker_retreat(
+                    client, may_cast=not safety_action_issued):
                 return True
         if self._defending:
             maxsp = int(client.state.stats.get("maxsp", 0) or 0)
