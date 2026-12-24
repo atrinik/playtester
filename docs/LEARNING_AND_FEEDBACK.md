@@ -2632,7 +2632,9 @@ What was built:
   by name, type, face, quality and level, get their results back
   (`GearExaminer.carry_over`), and only the conclusion is asked again. Of
   several alike that did not all show the same, each is examined again, and
-  so is an item that never answered. A restart of the bot starts afresh. Before, each
+  so is an item that never answered. A restart of the bot or another server
+  release starts afresh. Two of one name are never asked about at once: a
+  late answer would count for both. Before, each
   checkpoint relog had her examine all she wears again, her spares were
   seldom reached, and the change of scale made her swap her armour back
   and forth.

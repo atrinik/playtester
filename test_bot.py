@@ -38783,6 +38783,56 @@ class EquipmentTests(unittest.TestCase):
         login(1100, "wolf suit", name="Someone")
         self.assertEqual(ticks(), ["wolf suit"])
 
+        # Another server release: the same items may have other stats.
+        client.state.server_release = (5, 1, 0)
+        for release, again in (("5.1.0", []), ("5.2.0", ["wolf suit"])):
+            login(1200 if not again else 1300, "wolf suit", name="Someone")
+            client._server_release_pending = True
+            client._note_server_release(c.CHAT_TYPE_GAME, f"This is Atrinik v{release}")
+            self.assertEqual(ticks(), again)
+        # A restarted server gave the old tags to other items.
+        ac.update({2001: 9, 2002: 1})
+        login(2000, "wolf suit/80", "wolf suit/70", name="Someone")
+        ticks()
+        login(1900, *["filler"] * 100, "wolf suit/70", "wolf suit/80", name="Someone")
+        self.assertEqual([client.state.items[tag].extra["gear_examine"]["base"]["ac"]
+                          for tag in (2001, 2002)], [1, 9])
+
+    def test_a_late_answer_never_counts_for_another_of_the_same_name(self):
+        from .equipment import GearExaminer
+        from .tasks import InventoryPolicy
+        client = self.section_two_client()
+        for tag in list(client.state.items):
+            client.state.remove_item(tag)
+        for tag in (100, 101):
+            client.state.place_item(Item(tag, item_type=c.TYPE_ARMOUR, name="wolf suit",
+                                         face=1, quality=80, condition=100), 1)
+        now, sent = [100.0], []
+
+        async def examine(tag):
+            sent.append(tag)
+
+        def answer(shows):
+            client.state.add_message(c.CHAT_TYPE_GAME, "ffffff", f"That is wolf suit {shows}")
+
+        client.examine = examine
+        examiner = client.gear_examiner = GearExaminer(clock=lambda: now[0])
+
+        def ticks(count):
+            for _ in range(count):
+                now[0] += 3.0
+                asyncio.run(examiner.tick(client, InventoryPolicy(), lambda item: 0))
+
+        ticks(6)    # no answer: given up, but it may still come
+        self.assertEqual(sent, [100])
+        answer("(ac+9)")
+        ticks(2)
+        self.assertEqual(sent, [100, 101])
+        answer("(ac+1)")
+        ticks(2)
+        self.assertEqual([client.state.items[tag].extra["gear_examine"]["base"]["ac"]
+                          for tag in (100, 101)], [9, 1])
+
     def test_conclusions_are_asked_again_only_about_this_login(self):
         from .equipment import GearExaminer
         from .tasks import InventoryPolicy

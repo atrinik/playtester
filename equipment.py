@@ -1278,8 +1278,9 @@ class GearExaminer:
         """At a login, give the items she had at logout (``before``) their
         examine results back under their new tags, so none is examined twice.
 
-        Nothing of hers changes between the two, so only here is an item
-        known to be the same one: by name, type, face, quality and level.
+        Hardly anything of hers changes between the two (only what a server
+        crash or a dropped connection lost), so only here is an item taken
+        for the same one: by name, type, face, quality and level.
         Of several alike all must have shown the same, else each is examined
         again; so is a container whose examine was cut short.
 
@@ -1301,8 +1302,9 @@ class GearExaminer:
             return {**{name: item.extra.get(name) for name in ("bag_factor", "bag_race")},
                     "base": examined.get("base")}
 
-        # What was still to be asked was about the old tags.
+        # What was still to be asked or answered was about the old tags.
         self.unasked, self.concluding = [], {}
+        self.pending, self.late = None, {}
         old = kinds(before)
         for kind, items in kinds(client.state.inventory).items():
             known = old.get(kind, [])
@@ -1314,6 +1316,12 @@ class GearExaminer:
                     if name in known[0].extra:
                         item.extra[name] = copy.deepcopy(known[0].extra[name])
                 self.unasked.append(item.tag)
+
+    def forget(self, client: Any) -> None:
+        """Have her gear examined again: another server release may give the
+        same items other stats."""
+        for item in client.state.inventory:
+            item.extra.pop("gear_examine", None)
 
     @staticmethod
     def wanted(item: Item, policy: Any) -> bool:
@@ -1505,11 +1513,14 @@ class GearExaminer:
                 not getattr(client.state, "inventory_replay_complete", True) or
                 self.other_examine_pending(client)):
             return False
+        # An answer tells items apart by name only: one of a name whose late
+        # answer may still come is not examined, or it would count for both.
+        late = {name for name, *_ in self.late.values()}
         candidates = [item for item in sorted(
             client.state.inventory,
             # What she wears first: the panel compares against it.
             key=lambda item: not item.flags & c.ITEM_APPLIED)
-            if self.wanted(item, policy) and item.tag not in self.late and
+            if self.wanted(item, policy) and item.name not in late and
             now >= float(item.extra.get("gear_examine_retry_at", 0.0) or 0.0)]
         if not candidates:
             return False

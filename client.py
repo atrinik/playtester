@@ -2743,6 +2743,9 @@ class AtrinikClient:
         self._server_release_pending = False
         release = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
         if release != self.state.server_release:
+            if self.state.server_release is not None:
+                from .equipment import gear_examiner
+                gear_examiner(self).forget(self)
             self.state.server_release = release
             self.record_action("server-release", "v{}.{}.{}".format(*release))
 
@@ -4373,6 +4376,10 @@ class AtrinikClient:
                 apply_action = cur.u8()
                 # Virtual ground paginator. Preserve a stable synthetic ID.
                 tag = -(apply_action + 1)
+            if completes_player_replay and not self.state.inventory_replay_complete:
+                # A login: a restarted server may give an old tag to another
+                # item, which must not get the old one's examine data.
+                self.state.remove_item(tag)
             item = self.state.items.get(tag, Item(tag=tag))
             item.extra["apply_action"] = apply_action
             flags = (c.UPD_FLAGS | c.UPD_WEIGHT | c.UPD_FACE | c.UPD_DIRECTION |
