@@ -813,6 +813,9 @@ MENU_DESCRIPTIONS = {
     "get_journal": "Her own journal: how she sees each place, person, creature, "
                    "region and island, and the whole world. Give name for one of them. "
                    "Her opinion, not confirmed fact.",
+    "get_reviews": "How her last half-days went: play time, XP an hour, farms, trips, "
+                   "deaths, stalls and the findings that cost most time. Give scene (a "
+                   "finding's scene id) for one stall. It shows where time went, not why.",
     "search_knowledge": "Search, by meaning, the lore, quest texts and NPC dialogue she "
                         "has read. A hit's 'map' is where it belongs, if anywhere; "
                         "'read_on' is only where she read it, not what it is about.",
@@ -873,7 +876,7 @@ TOOL_STAGES = {
     "get_state": "checking her state", "get_view": "looking around her",
     "get_inventory": "checking her inventory", "get_equipment": "checking her gear",
     "get_quests": "reading her quests", "get_knowledge": "reading what she knows",
-    "get_journal": "reading her journal",
+    "get_journal": "reading her journal", "get_reviews": "reading how she did",
     "get_metrics": "reading her metrics", "get_recent_activity": "reading her recent activity",
     "get_farming": "checking her farming", "search_knowledge": "searching lore",
     "find_similar_situations": "recalling similar situations",

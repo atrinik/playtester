@@ -24670,6 +24670,46 @@ class NavigationTests(unittest.TestCase):
             self.assertEqual(walked[-1], west)
             self.assertEqual(task.route, [stairs])
 
+    def test_a_reading_trip_gives_up_on_a_townsperson_in_the_only_way(self):
+        """Live, 2026-12-24 in a guild house (world_7_45_-1): a man at his
+        authored place stood on the one square out. On a trip to read signs
+        she waited over 8 minutes; the walk's own limit is 20."""
+        def stand(seconds, *, gives_up=True, friend=True, leaves=None):
+            clock = [1000.0]
+            occupant = self._townsperson()
+            occupant.is_friend = friend
+            walk, client = self._stairs_behind_occupant(occupant)
+            trip = NavigateThenTask(walk.graph, walk.destination,
+                                    BuyGroundItemsTask(r"^staple food$", 5))
+            trip.navigation, trip.status = walk, TaskStatus.RUNNING
+            trip.gives_up_on_friends = gives_up
+            with patch("atrinik_bot.navigation.time.monotonic",
+                       side_effect=lambda: clock[0]):
+                for tick in range(seconds // 2):
+                    if leaves is not None and tick == leaves // 2:
+                        client.state.map.tile(8, 9).objects.pop(5)
+                    asyncio.run(walk.tick(client))
+                    if client.steps or trip._no_step_stall(client):
+                        break
+                    clock[0] += 2
+            return trip, client, clock[0] - 1000
+
+        trip, client, waited = stand(300)
+        self.assertEqual(trip.status, TaskStatus.FAILED)
+        self.assertAlmostEqual(waited, trip.navigation.OCCUPANT_GIVE_UP_SECONDS, delta=5)
+        self.assertIn("someone friendly closes the only way",
+                      dict(client.actions)["navigation-no-step"])
+        self.assertEqual(client.steps, [])
+        self.assertIn("someone friendly closes the only way", trip.error)
+        # Other walks wait on, and so does one behind something else.
+        for kept in ({"gives_up": False}, {"friend": False}):
+            trip, client, waited = stand(120, **kept)
+            self.assertEqual((trip.status, waited), (TaskStatus.RUNNING, 120.0), kept)
+        # One who walks off in time lets her through.
+        trip, client, waited = stand(300, leaves=60)
+        self.assertEqual((trip.status, len(client.steps)), (TaskStatus.RUNNING, 1))
+        self.assertLess(waited, 66)
+
     def test_no_way_round_leads_over_a_map_she_avoids(self):
         from .route_blocks import OwnerWalls
         cases = [("hazard", dict(strict=strict, hazard=hazard))
@@ -42930,6 +42970,37 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((status, json.loads(payload)),
                                  (200, {"decisions": [], "busy": True}))
 
+    async def test_her_reviews_and_one_stall(self):
+        self.client.state.player_name = self.client._memory_character = "Sera"
+        with tempfile.TemporaryDirectory() as directory:
+            from .memory import BotMemory
+            memory = BotMemory(Path(directory) / "m.sqlite3", server="s", account="a")
+            with patch.object(self.client, "_memory_store", lambda: memory):
+                for index in range(3):
+                    memory.save_review("Sera", index, index + 1.0, 5.0, {"until": index + 1.0})
+                memory.record_activity("Sera", scenes=[{
+                    "key": "k", "at": 1.0, "ended": None, "rule": "idle", "map": "/m", "x": 1,
+                    "y": 2, "run": 1.0, "version": "v", "activity": "farm", "subject": "s",
+                    "seconds": 9.0, "count": 1, "reason": "", "data": {"steps": 4}}], now=2.0)
+
+                async def get(query):
+                    status, payload = await self.request("GET", f"/api/reviews{query}")
+                    self.assertEqual(status, 200)
+                    return json.loads(payload)
+
+                (row,) = (await get(""))["reviews"]
+                self.assertEqual(row["until"], 3.0)
+                self.assertEqual([found["until"] for found in (await get(
+                    f"?limit=5&before={row['id']}"))["reviews"]], [2.0, 1.0])
+                self.assertEqual((await get("?scene=1"))["scene"]["data"], {"steps": 4})
+                self.assertIsNone((await get("?scene=9"))["scene"])
+                for query in ("limit=x", "before=-1", f"scene={2 ** 63}"):
+                    self.assertEqual((await self.request(
+                        "GET", f"/api/reviews?{query}"))[0], 400)
+                with patch.object(memory, "reviews",
+                                  side_effect=sqlite3.OperationalError("locked")):
+                    self.assertEqual(await get(""), {"reviews": [], "busy": True})
+
     def test_the_page_opens_on_the_mind_view_with_every_card(self):
         import re
         html, script, css = self.static()
@@ -42940,7 +43011,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # Status, decisions, the graph and the lore, combat, model calls,
         # feedback and guidance, and the small live map.
         for element in ('id="m-vitals"', 'id="m-status"', 'id="m-map"', 'id="m-choices"',
-                        'id="m-ledger"', 'id="m-graph"', 'id="m-graph-kinds"',
+                        'id="m-ledger"', 'id="m-review"', 'id="m-graph"', 'id="m-graph-kinds"',
                         'id="m-graph-detail"', 'id="m-lore"', 'id="m-lore-search"',
                         'id="m-danger"', 'id="m-lessons"', 'id="m-deaths"', 'id="m-models"',
                         'id="m-feedback"', 'id="m-guidance"'):
@@ -42951,7 +43022,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotRegex(mind, r"<form|<select|<textarea")
         self.assertEqual(re.findall(r'<button[^>]*\sid="([^"]+)"', mind),
                          ["m-map-open", "m-graph-expand", "m-graph-collapse", "m-graph-tidy",
-                          "m-graph-in", "m-graph-out", "m-graph-fit"])
+                          "m-graph-in", "m-graph-out", "m-graph-fit",
+                          "m-review-older", "m-review-newer"])
         # One view at a time; the choice is kept per device, Mind by default.
         self.assertIn("body.view-mind .layout, body:not(.view-mind) .mind { display: none; }", css)
         section = self.mind_section(script)
@@ -43191,6 +43263,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotRegex(section, r"\bpost\(|\b(task|action|act|seraPost)\(|method:")
         self.assertEqual(sorted(set(re.findall(r'fetch\("(/api/[a-z-]+)', section))),
                          ["/api/feedback", "/api/journals", "/api/knowledge"])
+        self.assertEqual(set(re.findall(r"fetch\(`(/api/[a-z-]+)", section)), {"/api/reviews"})
         # An issue link is made only for a GitHub issue address.
         self.assertIn("GITHUB_ISSUE.test(x.issue_url)", section)
         self.assertIn('link.rel = "noopener noreferrer"', section)
@@ -67239,6 +67312,42 @@ class InternalsTests(unittest.TestCase):
                          (1, 0.2, 1.4, 1.0))
         self.assertEqual(internals.health(self.client, self.engine)["stalls"][0]["total"], 1)
 
+    def test_a_poll_builds_only_the_parts_it_asks_for(self):
+        """Live, on 2026-12-24 (v1.233.0): asking for "phase" alone held her
+        event loop 0.1 s, since every part was built and then dropped, and
+        18 of 20 stalls over a second were in the farming analysis."""
+        from types import SimpleNamespace
+        from . import web_server
+
+        async def dashboard():
+            return WebControlServer(self.client, self.engine, self.graph,
+                                    "127.0.0.1", 0).dashboard
+        shown = asyncio.run(dashboard())
+        everything = set(shown.snapshot())
+        self.assertIn("farming_analysis", everything)
+        heavy = ("farming_analysis", "analyzer_farm_spots", "map", "quests", "unlocks",
+                 "route_blocks", "interpreter", "internals")
+        with contextlib.ExitStack() as stack:
+            built = {name: stack.enter_context(patch.object(
+                shown, name, return_value=name)) for name in heavy}
+            self.assertEqual(shown.snapshot({"phase"}), {"phase": self.client.state.phase})
+            for name, build in built.items():
+                self.assertFalse(build.called, name)
+            self.assertEqual(shown.snapshot({"map", "quests"}),
+                             {"map": "map", "quests": "quests"})
+        # The parts of one snapshot share one farm choice; the next asks again.
+        self.client.farm_analyzer = SimpleNamespace()
+        with patch.object(web_server, "analyzer_farm_choice", return_value=None) as choose, \
+                patch.object(shown, "farming_analysis", side_effect=shown._farm_choice), \
+                patch.object(shown, "analyzer_farm_spots", side_effect=shown._farm_choice):
+            shown.snapshot({"farming_analysis", "farm_spots"})
+            self.assertEqual(choose.call_count, 1)
+            shown.snapshot({"farming_analysis", "farm_spots"})
+            self.assertEqual(choose.call_count, 2)
+            shown._farm_choice()   # Prometheus's, outside a snapshot
+            shown._farm_choice()
+            self.assertEqual(choose.call_count, 4)
+
     def test_the_internals_key_is_the_slow_polls_and_never_breaks_state(self):
         from . import internals
         static = Path(__file__).resolve().parent / "web_static"
@@ -67369,6 +67478,9 @@ from .test_shop_errands import (EmptyWandTests, QuestPurchaseTests,  # noqa: E40
 from .test_activity import (ActivityDoingTests, ActivityEventTests,  # noqa: E402,F401
                             ActivityPlayTests, ActivitySampleTests,
                             ActivitySceneTests, ActivityWritingTests)
+# Her half-day reviews of that record (test_review.py).
+from .test_review import (ReviewerTests, ReviewFigureTests,  # noqa: E402,F401
+                          ReviewFindingTests)
 
 
 if __name__ == "__main__":

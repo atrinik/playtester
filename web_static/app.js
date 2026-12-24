@@ -1788,6 +1788,137 @@ function renderMindLedger() {
 }
 $("#m-routine").onchange = renderMindLedger;
 
+// ----- How she did (review.py) -----
+// Two reports a day, made by code. Read-only: figures and findings.
+const review = { row: null, newer: [], at: 0, busy: false };
+const xpHour = n => n == null ? "—" : `${Intl.NumberFormat([], { notation: "compact", maximumFractionDigits: 1 }).format(n)} XP/h`;
+const mins = m => span((m || 0) * 60);
+const percent = x => `${Math.round(x * 100)}%`;
+const plural = (n, one, many = `${one}s`) => `${Number(n).toLocaleString()} ${n === 1 ? one : many}`;
+const STALL_WORDS = { held: "Held by something she can't see", pacing: "Pacing back and forth", circling: "Walking in circles", idle: "Standing idle" };
+const DOING_WORDS = { farm: "farming", "respawn-wait": "waiting for respawns", rest: "resting", waiting: "waiting", town: "town errands", quest: "quests", explore: "exploring", reading: "reading", errand: "other errands", recovery: "recovering", travel: "travelling", "go-here": "going where you sent her", stopped: "stopped", other: "other" };
+const TRIP_WORDS = { town: "town errands", quest: "quests", key: "key hunts", explore: "exploring" };
+const tripWords = k => TRIP_WORDS[k] || String(k || "").replace(/-/g, " ");
+// A finding as [title, what the figures say].
+function findingWords(f) {
+  const v = f.figures || {};
+  switch (f.code) {
+    case "stall": return [`${STALL_WORDS[v.rule] || v.rule} · ${placeName(v.map)}`, `${v.times > 1 ? `${v.times} times, the longest ${mins(v.longest_minutes)}` : "Once"}, while ${DOING_WORDS[v.doing] || v.doing}.`];
+    case "errand-share": return ["Much of her farming time went to errands", `${percent(v.share)} of ${v.farming_hours} farming hours was spent off the farm.`];
+    case "empty-trips": return [`Trips that did nothing: ${tripWords(v.kind)}`, `${v.empty} of ${v.trips} did nothing.${(v.examples || []).length ? ` ${v.examples.join("; ")}` : ""}`];
+    case "poor-farm": return [`A poor farm: ${v.farm}`, `${xpHour(v.worth)} with its errands, against ${xpHour(v.better_worth)} at ${v.better}. She spent ${mins(v.spent_minutes)} on it.`];
+    case "repeat-death": return [`${plural(v.deaths, "death")} ${v.map ? `at ${placeName(v.map)}` : `from the same cause: ${v.cause}`}`, `${Number(v.xp_lost || 0).toLocaleString()} XP lost.`];
+    case "xp-drop": return ["Her XP an hour dropped", `${xpHour(v.per_hour)}, against at least ${xpHour(v.before)} in both reports before.`];
+    case "offline": return ["Off, disconnected or held", "Nothing was recorded in this time."];
+    case "model-errors": return [`Model requests failed: ${v.user}`, `${v.failed} of ${v.sent} to ${v.model || "its model"} failed or got no answer.`];
+    default: return [f.code, ""];
+  }
+}
+function reviewFinding(f) {
+  const row = node("div", "reading"), head = node("div", "reading-head"), [title, text] = findingWords(f);
+  head.append(node("b", "", title));
+  if (f.minutes) head.append(node("span", `flag${{ high: " bad", medium: " warn" }[f.severity] || ""}`, `${(f.figures || {}).at_least ? "at least " : ""}${mins(f.minutes)} lost`));
+  row.append(head);
+  if (text) row.append(node("p", "", text));
+  for (const id of (f.scenes || []).slice(0, 3)) row.append(reviewScene(id));
+  return row;
+}
+// One stall, read only when opened.
+function reviewScene(id) {
+  const fold = node("details", "m-options"), body = node("div", "m-review-scene");
+  fold.append(node("summary", "", "What it looked like"), body);
+  fold.ontoggle = async () => {
+    if (!fold.open || body.childNodes.length) return;
+    body.append(empty("Loading…"));
+    const got = await fetch(`/api/reviews?scene=${id}`, { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null);
+    const s = got && got.scene;
+    if (!s) { body.replaceChildren(); fold.open = false; fold.firstChild.textContent = got && !got.busy ? "This stall is no longer kept" : "Not available; open again to retry"; return; }
+    const d = s.data || {}, dl = node("dl", "m-facts");
+    fact(dl, "When", `${when(s.at)}, ${mins(s.seconds / 60)}${s.count > 1 ? ` in ${s.count} parts` : ""}${s.reason ? `, ended: ${s.reason}` : ""}`);
+    fact(dl, "Where", `${placeName(s.map)} (${s.x}, ${s.y})`);
+    fact(dl, "Moved", `${plural(d.steps || 0, "step")} on ${plural(d.squares || 0, "square")}`);
+    if (d.unseen_blows) fact(dl, "Unseen blows", d.unseen_blows);
+    fact(dl, "Actions", Object.entries(d.actions || {}).slice(0, 8).map(([k, n]) => `${decisionWords(k)} ×${n}`).join(", "));
+    fact(dl, "In view", (d.creatures || []).map(c => c[0]).join(", "));
+    fact(dl, "Task", (d.tasks || []).map(t => t[0]).join(" > "));
+    body.replaceChildren(dl);
+    const said = (d.messages || []).slice(-8);
+    if (said.length) body.append(node("small", "", said.map(m => clean(m[1])).join("\n")));
+  };
+  return fold;
+}
+function reviewTable(heads, rows) {
+  const table = node("table", "m-models"), head = node("tr");
+  heads.forEach(h => head.append(node("th", "", h)));
+  table.append(node("thead"), node("tbody"));
+  table.firstChild.append(head);
+  for (const cells of rows) { const row = node("tr"); cells.forEach((c, i) => row.append(node("td", i ? "num" : "", c))); table.lastChild.append(row); }
+  return table;
+}
+function renderReview() {
+  const r = review.row, box = $("#m-review");
+  $("#m-review-newer").disabled = !review.newer.length;
+  $("#m-review-older").disabled = !r || !!r.last;
+  if (!r) { fill(box, [], "No report yet. The first comes at the next 00:00 or 12:00 UTC."); return; }
+  const rows = [], before = (r.previous || [])[0], facts = node("dl", "m-facts");
+  rows.push(node("span", "muted small", `${when(r.from)} to ${when(r.until)}`));
+  const change = before && before.per_hour && r.xp.per_hour != null ? ` (${r.xp.per_hour >= before.per_hour ? "+" : ""}${percent(r.xp.per_hour / before.per_hour - 1)} on the report before)` : "";
+  fact(facts, "Played", `${r.time.played_hours} h${r.time.stopped_minutes >= 1 ? `, stopped ${mins(r.time.stopped_minutes)}` : ""}${r.time.offline_minutes >= 1 ? `, off or held ${mins(r.time.offline_minutes)}` : ""}`);
+  fact(facts, "XP", r.rates ? `${xpHour(r.xp.per_hour)}${change}` : `${Number(r.xp.gained).toLocaleString()} gained. Under 2 hours of play: no rates.`);
+  fact(facts, "Deaths", `${r.totals.deaths}${r.xp.lost ? `, ${Number(r.xp.lost).toLocaleString()} XP lost` : ""}${r.totals.recalls ? ` · ${plural(r.totals.recalls, "emergency recall")}` : ""}`);
+  fact(facts, "Stalled", `${r.stalls.at_least ? "at least " : ""}${mins(r.stalls.minutes)}`);
+  rows.push(facts, node("h3", "", "What cost her most"));
+  if (r.findings.length) rows.push(...r.findings.map(reviewFinding)); else rows.push(empty("Nothing stood out."));
+  if (r.more_findings) rows.push(empty(`${r.more_findings} smaller ones left out.`));
+  if ((r.better || []).length) {
+    rows.push(node("h3", "", "Since the report before"));
+    for (const b of r.better) {
+      const row = node("div", "reading-head small");
+      row.append(node("span", `flag${{ gone: " good", "still there": " warn" }[b.now] || ""}`, b.now), node("span", "", findingWords(b)[0]));
+      rows.push(row);
+    }
+  }
+  const more = node("details", "m-options"), body = node("div", "list");
+  more.append(node("summary", "", "All figures"), body);
+  body.append(reviewTable(["Time", "Spent", "Share"], r.time.activities.map(a => [DOING_WORDS[a.activity] || a.activity, mins(a.minutes), percent(a.share)])));
+  if (r.farms.length) body.append(reviewTable(["Farm", "On it", "Around it", "XP/h on it", "With errands"], r.farms.map(f => [f.farm, mins(f.on_minutes), mins(f.around_minutes), xpHour(f.xp_hour), xpHour(f.worth)])));
+  if (r.trips.length) body.append(reviewTable(["Trips", "Count", "Time", "Did nothing"], r.trips.map(t => [tripWords(t.kind), t.count, mins(t.minutes), t.empty])));
+  if (r.versions.length) body.append(reviewTable(["Version", "Played", "XP/h", "Change", "Stalled"], r.versions.map((v, i) => [v.version, `${v.hours} h`, xpHour(v.xp_hour), v.change == null ? (i ? "too little play" : "—") : `${v.change > 0 ? "+" : ""}${percent(v.change)}`, mins(v.stall_minutes)])));
+  rows.push(more);
+  const help = empty("An operator has helped her at some time, so not all of her progress is her own.");
+  help.id = "m-review-help";
+  rows.push(help);
+  box.replaceChildren(...rows);
+  markReviewHelp();
+}
+// Her wealth can be known only after the report is drawn.
+function markReviewHelp() { const help = $("#m-review-help"); if (help) help.hidden = !((live || {}).economy || {}).operator_assisted_copper; }
+async function getReviews(query) { return fetch(`/api/reviews?${query}`, { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null); }
+// The newest, looked for every five minutes; an older one being read stays.
+async function pollReview() {
+  markReviewHelp();
+  if (review.busy || review.newer.length || Date.now() - review.at < 300000) return;
+  review.busy = true;
+  try {
+    const got = await getReviews("limit=1");
+    if (!got || got.busy) { if (!review.row) fill($("#m-review"), [], "Her reports are unavailable; trying again shortly."); return; }
+    review.at = Date.now();
+    const row = got.reviews[0] || null;
+    if (!row || !review.row || row.id !== review.row.id) { review.row = row; renderReview(); }
+  } finally { review.busy = false; }
+}
+$("#m-review-older").onclick = async () => {
+  if (review.busy || !review.row) return;
+  review.busy = true;
+  try {
+    const got = await getReviews(`limit=1&before=${review.row.id}`);
+    if (!got || got.busy) return;
+    if (got.reviews.length) { review.newer.push(review.row); review.row = got.reviews[0]; } else review.row.last = true;
+    renderReview();
+  } finally { review.busy = false; }
+};
+$("#m-review-newer").onclick = () => { if (review.busy || !review.newer.length) return; review.row = review.newer.pop(); renderReview(); };
+
 // ----- Combat -----
 const TACTIC_WORDS = { split: "Split the pack", engage: "Engage", heal_first: "Heal first" };
 function renderMindCombat() {
@@ -2876,6 +3007,7 @@ async function pollMind(now = false) {
   mind.busy = true;
   mind.at = Date.now();
   mind.since = mind.since || mind.at;
+  pollReview();
   try {
     const [k, f, j] = await Promise.all([
       fetch("/api/knowledge?per_source=3&fact_limit=10000&world_limit=10000&lead_limit=10000&links=1", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),

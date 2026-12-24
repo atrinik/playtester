@@ -1,7 +1,7 @@
 # Sera's twice-daily review
 
-Step 1, the activity record (`activity.py`), is built. Steps 2 and 3 are a
-design and nothing of them exists yet.
+Steps 1 and 2, the activity record (`activity.py`) and the computed report
+(`review.py`), are built. Step 3 is a design and nothing of it exists yet.
 
 ## In short
 
@@ -157,39 +157,51 @@ to 200, deaths and recalls kept first, then scenes. A crash loses about a minute
 and the end of a trip or scene that was under way. So does a clean stop at which
 her private terms can't be read: nothing is stored unscreened.
 
-`BotMemory.activity_rows` reads the tables back. Only a review may use it.
+`BotMemory.activity_rows` reads the tables back. Only a review may use it; the
+page and the chat read a single stall through `stall_scene`.
 
 ## Step 2: the report
 
-A new module, `review.py`, runs on its own daemon thread, so a slow model call in
-step 3 never holds up the recorder's writes.
+`review.build` turns the rows into one report and does nothing else: rows in,
+report out. `review.Reviewer` runs it on its own daemon thread, so a slow model
+call in step 3 never holds up the recorder's writes.
 
-- **When:** 00:00 and 12:00 UTC. Constants, not settings.
+- **When:** 00:00 and 12:00 UTC, and four minutes for the record's last rows to be
+  written. Constants, not settings.
 - **What it covers:** the 12 hours before. After a missed time (a restart, she
   was stopped) it writes the latest due report at the next start, not every one
   she missed.
+- **The first one** starts where the record began, so the time before is not
+  counted as offline.
 - **Too little data:** under 2 hours of play leaves out the rates and
   comparisons and says why. Offline time, deaths and stalls are always reported,
   so an 11-hour outage can't hide.
 
 ### The figures
 
-- **Time:** hours played, offline and stopped, and the share of each activity.
+- **Time:** hours played, stopped, and with no rows ("off or held"), and the
+  share of each activity. No rows means that she was off, disconnected or held
+  still by an operator. The report can't tell which, because it never reads
+  operator-assist state.
 - **XP:** gained, and an hour, over all played time.
 - **By farm:** time, XP, XP an hour on the farm, and XP an hour with its errands
-  and travel counted. The second one is what a farm is really worth.
-- **Trips:** count and minutes by kind, and how many did nothing (no stops, no
+  and travel counted. The second one is what a farm is really worth. A farm she
+  was on for under 10 minutes has no rate: one lucky minute reads as millions.
+- **Trips** that ended in the window: count and minutes by kind (only
+  the part inside it), and how many did nothing (no stops, no
   money gained or spent, or failed).
 - **Deaths and emergency recalls:** place, cause, minutes and XP lost.
 - **Stalls:** count and minutes by rule.
 - **Models:** requests, errors and no answers for each model user, where it
   counts them.
-- **Before and after:** each main figure against the previous two reports.
+- **Before and after:** her XP an hour against the report before on the page; the
+  main figures of the two reports before are in the report.
 - **Version changes:** if she was updated in the window, the main figures before
   and after, with the hours behind each. No verdict under 3 hours a side.
 
 Stall scenes can overlap (standing still during a walk in circles), so their
-minutes are joined, not added.
+minutes are joined, not added. A repeated stall that still runs when the report
+is written is told as "at least": its row does not say how long this time lasted.
 
 XP is the sum of its gains between rows of one run. A loss at a death is shown
 apart, so it can't hide in a rate.
@@ -197,20 +209,24 @@ apart, so it can't hide in a rate.
 ### Findings
 
 Rules turn figures into findings. Each has an id, a fixed code, a severity, its
-figures and the ids of its evidence (scenes, deaths, trips, rows). Starting set:
+figures and, where single rows show it, the ids of its evidence (scenes, deaths
+or trips). Starting set:
 
 | Code | Rule |
 | --- | --- |
 | `stall` | A scene of 2 minutes or more, or 10 minutes in total for one rule and map |
 | `errand-share` | Over 25% of farming hours spent off the farm |
 | `empty-trips` | Half or more of at least 3 trips of one kind did nothing |
-| `poor-farm` | 30 minutes or more on a farm worth under half of another used in the same window, which the farm choice did not list as held back |
+| `poor-farm` | 30 minutes or more, errands counted, on a farm worth under half of another used in the same window, which the farm choice did not list as held back |
 | `repeat-death` | 2 deaths on one map or from one cause |
 | `xp-drop` | XP an hour down 40% or more on both earlier reports |
-| `offline` | Over 15 minutes disconnected |
+| `offline` | Over 15 minutes with no rows |
 | `model-errors` | Over 20% of one model user's requests failed, of at least 10 |
 
-The ten that cost the most time are kept. A report with none says so.
+The ten that cost the most time are kept, and the number left out is given. A
+report with none says so. A finding's minutes are what it cost, so far as the
+rows can say: for a poor farm or an XP drop, the time the better rate would
+have saved.
 
 **Did it get better?** Code also looks up each finding of the last report by
 code and subject, and marks it *gone*, *still there* or *can't tell* (she did
@@ -262,20 +278,20 @@ hints, not diagnoses.
 
 - **The dashboard's Mind page** gets a "How she did" card after "Decisions": the
   latest report, with older ones to page through. Findings come first, each with
-  its figures, its reading and its evidence. It is read-only, by the owner
+  its figures, its evidence and, with step 3, its reading. It is read-only, by the owner
   decision that Start, Stop and Go here are the only controls.
-- **`GET /api/reviews`** gives the reports, and `?scene=ID` one stall scene.
+- **`GET /api/reviews`** gives the newest report, `?limit=N` more of them,
+  `&before=ID` those before one, and `?scene=ID` one stall scene.
 - **The Sera chat and MCP** get one read tool, `get_reviews`, screened with her
-  private names like the others. The route goes into `controls.ROUTES`, and the
-  tool and card into `docs/MCP.md` and `docs/DASHBOARD.md`. An agent session can
-  then start from a finding and its scene.
+  private names like the others. An agent session can start from a finding and
+  its scene.
 - **Operator help:** the page marks the report as the dashboard marks her
   progress today. The recorder never reads operator-assist state, which her
   rules forbid, and that mark is for all time, not one report.
 - **No message is sent** to a phone, email or chat.
 
-Reports go in a `reviews` table: the figures, the findings, the text and which
-model wrote it. The newest 120 are kept, about two months.
+Reports go in a `reviews` table: the figures and the findings, and with step 3
+the text and which model wrote it. The newest 120 are kept, about two months.
 
 ## What it must never do
 
