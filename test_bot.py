@@ -56735,6 +56735,14 @@ class InventoryStorageTests(unittest.TestCase):
                 self.assertEqual(client.town_trip_at, now[0])
                 self.assertFalse(circuit._needs_mass_identification(client))
             now[0] = done + circuit.IDENTIFY_CADENCE_SECONDS
+            # Due, it leaves her farm an hour after the last town trip
+            # (_errand_waits), and at once from town as one ends.
+            self.assertFalse(circuit._needs_mass_identification(client))
+            client.state.map.path = "/town"
+            client.town_trip_at = now[0]
+            self.assertTrue(circuit._needs_mass_identification(client))
+            client.state.map.path = "/farm"
+            now[0] += circuit.ERRAND_SPACING_SECONDS
             self.assertTrue(circuit._needs_mass_identification(client))
             self.assertEqual(circuit._identify_reason, "cadence")
             # The six-hour wait for the first unknown piece still holds.
@@ -56782,6 +56790,54 @@ class InventoryStorageTests(unittest.TestCase):
         client.town_trip_at = time.time()
         client.state.remove_item(600)
         self.assertFalse(circuit._needs_mass_identification(client))
+
+    def test_routine_errands_go_to_town_together_once_an_hour(self):
+        client = self._client(bank=2_450)
+        circuit = self._circuit()
+        client.state.stats["level"] = 42
+        client.state.map.path = "/farm"
+        # An unknown jewel that pays, a full load of junk, a known valuable
+        # and a fat purse: each used to take her off the farm by itself.
+        client.state.place_item(Item(31, item_type=c.TYPE_JEWEL, quality=255,
+                                     name="jewel"), 7)
+        client.state.place_item(Item(4, item_type=c.TYPE_MONEY, quality=100,
+                                     name="copper coin", quantity=20_000), 7)
+        junk = [Item(900 + i, name="orc helm") for i in range(circuit.STORE_BATCH)]
+        checks = {"identify": circuit._needs_mass_identification,
+                  "bank": circuit._needs_bank_deposit,
+                  "sale": circuit._needs_junk_sale,
+                  "storage": circuit._needs_apartment_storage}
+
+        def due():
+            with patch.object(circuit, "_identified_junk", return_value=junk), \
+                    patch.object(circuit, "_storable_items", return_value=junk):
+                return {name for name, check in checks.items() if check(client)}
+
+        self.assertEqual(due(), set(checks))
+        # Back on her farm from a trip to town: they wait for the next.
+        client.town_trip_at = time.time() - 600
+        self.assertEqual(due(), set())
+        # On the walk back too, but not while still in town.
+        client.state.map.path = "/road"
+        self.assertEqual(due(), set())
+        client.town_trip_at = time.time() - 30
+        self.assertEqual(due(), set(checks))
+        client.state.map.path = "/farm"
+        self.assertEqual(due(), set())
+        # The hour over, all of them again.
+        client.town_trip_at = time.time() - circuit.ERRAND_SPACING_SECONDS - 1
+        self.assertEqual(due(), set(checks))
+        client.town_trip_at = time.time() - 600
+        # A sale's proceeds always go to the bank.
+        circuit._force_bank_deposit = True
+        self.assertEqual(due(), {"bank"})
+        circuit._force_bank_deposit = False
+        # A load that slows her, or the cure's money, does not wait.
+        with patch.object(InventoryPolicy, "weight_ratio",
+                               return_value=circuit.STORE_WEIGHT):
+            self.assertTrue({"storage", "sale", "bank"} <= due())
+        with patch.object(circuit, "_cure_shortfall", return_value=100):
+            self.assertIn("sale", due())
 
     def test_unknown_valuables_must_pay_the_fee_and_the_trip(self):
         from .tasks import identify_payoff

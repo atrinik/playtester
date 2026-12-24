@@ -18393,6 +18393,8 @@ class FarmCircuitTask(BotTask):
         if items and self._restowing_here(client):
             # A load from the upgrade pile goes in at once.
             return True
+        if self._errand_waits(client):
+            return False
         return bool(items) and (
             any(policy.apartment_valuable(item) for item in items) or
             len(items) >= self.STORE_BATCH or
@@ -18429,7 +18431,8 @@ class FarmCircuitTask(BotTask):
             return "urgent"
         if self._cure_shortfall(client):
             return "cure" if self._cure_identify_due(client) else ""
-        return self._identify_routine_reason(client)
+        reason = self._identify_routine_reason(client)
+        return "" if self._errand_waits(client) else reason
 
     # Routine identify-all (owner decision, 2026-12-17, replacing the
     # 2026-11-26 batch of three): each trip from an XP farm cost her about
@@ -18499,6 +18502,30 @@ class FarmCircuitTask(BotTask):
         if now - since >= self.IDENTIFY_WAIT_SECONDS:
             return "wait"
         return ""
+
+    # Her routine errands (storage, a routine identify-all, a junk sale, the
+    # bank) go to town together: once a town trip ended, the next leaves her
+    # farm this much later. Each kept a clock of its own, and live, on
+    # 2026-12-23, they took her off a 4.3M XP/h farm for 5 to 8 minutes at a
+    # time, together with her exploring 65 of 188 minutes.
+    ERRAND_SPACING_SECONDS = 3600.0
+
+    def _errand_waits(self, client: AtrinikClient) -> bool:
+        """Whether a routine errand waits for the next town trip. Not while
+        she is still in town from the last one (IDENTIFY_RIDE_ALONG_SECONDS,
+        off her farm's maps): what else is due goes at once. Nor with a
+        load that slows her (STORE_WEIGHT), or short of the cure's money."""
+        ended = getattr(client, "town_trip_at", None)
+        if not isinstance(ended, (int, float)) or isinstance(ended, bool):
+            return False
+        since = time.time() - ended
+        if not 0 <= since < self.ERRAND_SPACING_SECONDS:
+            return False
+        if (since <= self.IDENTIFY_RIDE_ALONG_SECONDS and
+                client.state.map.path not in {path for path, _ in self.legs}):
+            return False
+        return not (InventoryPolicy().weight_ratio(client) >= self.STORE_WEIGHT or
+                    cure_funding_farm(client) or self._cure_shortfall(client))
 
     def _ride_along_worth_it(self, client: AtrinikClient) -> bool:
         """Whether the unknown gear waiting rides along the town trip that
@@ -20665,6 +20692,8 @@ class FarmCircuitTask(BotTask):
             if (all(item.tag in funding for item in junk) and
                     len(junk) < self.STORE_BATCH):
                 return False
+        if self._errand_waits(client):
+            return False
         # Past STORE_WEIGHT she walks slower (the server's encumbrance):
         # what she would sell goes, when it brings her back under the line
         # or sheds SALE_MIN_SHED of her limit. Weight she cannot sell (worn
@@ -20769,7 +20798,8 @@ class FarmCircuitTask(BotTask):
                 (self._force_bank_deposit or
                  (carried >= self.BANK_DEPOSIT_MINIMUM and
                   (carrying_pressure or
-                   carried >= self.BANK_DEPOSIT_WEALTH_OVERRIDE))) and
+                   carried >= self.BANK_DEPOSIT_WEALTH_OVERRIDE) and
+                  not self._errand_waits(client))) and
                 time.time() - client.state.last_bank_deposit_at >= 3600.0 and
                 self.clock() >= self._banking_retry_at)
 

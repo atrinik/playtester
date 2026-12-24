@@ -16,8 +16,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from . import (agenda, ailments, autoplay as autoplay_module, constants as c, lock_trials,
-               navigation, planner, quest_keys, reading, requirements)
+from . import (agenda, ailments, autoplay as autoplay_module, constants as c, curiosity,
+               lock_trials, navigation, planner, quest_keys, reading, requirements)
 from .autoplay import AutoplayTask
 from .catalog_quest_tasks import (NPC, POLICIES, RECOMMENDED_QUEST_ORDER,
                                   SUGGESTED_LEVELS, Action, CatalogQuestTask,
@@ -596,7 +596,8 @@ class ExploreChoiceTests(AgendaFixture):
         self.client.state.route_map_visits["/coast/pier"] = (1.0, time.time())
         self.graph.dialogue_npcs = [("/valley/barn", 1, 1, "Hob", "/hob.xml")]
         fresh = agenda.Agenda(self.graph)
-        choice = fresh.choose(self.client)
+        with mock.patch.object(curiosity, "plain_dialogs", return_value=frozenset({"hello"})):
+            choice = fresh.choose(self.client)
         self.assertEqual((choice.maps[0], choice.why),
                          ("/valley/barn", "someone to talk to or something to read there"))
         self.graph.dialogue_npcs = []
@@ -604,6 +605,22 @@ class ExploreChoiceTests(AgendaFixture):
         # With its unseen neighbour in the same trip.
         self.assertEqual(choice.maps, ("/valley/mill", "/valley/barn"))
         self.assertEqual(choice.kind, agenda.EXPLORE)
+
+    def test_a_place_she_has_heard_out_is_nothing_to_read(self):
+        # Live, 2026-12-23: "something to read there", then 0 stops.
+        self.add(node("/valley/mill", "/valley/barn"), node("/valley/barn"))
+        self.graph.dialogue_npcs = [("/valley/barn", 1, 1, "Hob", "/hob.xml")]
+        heard: set[str] = set()
+        with mock.patch.object(curiosity, "plain_dialogs", return_value=frozenset({"hello"})), \
+                mock.patch.object(curiosity, "_known", side_effect=lambda *_, **__: heard):
+            choice = agenda.Agenda(self.graph).choose(self.client)
+            self.assertEqual((choice.maps[0], choice.why),
+                             ("/valley/barn", "someone to talk to or something to read there"))
+            heard.add("npc:/valley/barn:hob")
+            choice = agenda.Agenda(self.graph).choose(self.client)
+        # Still explored, as the nearest she has not seen.
+        self.assertEqual((choice.maps[0], choice.why),
+                         ("/valley/mill", "the nearest map she has not seen"))
 
     def test_she_never_explores_what_is_too_strong_or_barred(self):
         strong = 50 + agenda.NEAR_LEVELS + 1

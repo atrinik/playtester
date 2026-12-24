@@ -57,6 +57,15 @@ and while no town trip is running; until then she says that her errands come
 first. If no farm spot is usable, it starts
 directly.
 
+Her routine errands share their trips to town: storing loot, a routine
+identify-all, a junk sale and a bank deposit leave her farm at the earliest
+`ERRAND_SPACING_SECONDS` (an hour) after her last town trip ended, and what
+else is due then goes while she is still in town. A load that slows her, a
+sale's own proceeds and the cure's money do not wait.
+
+An unseen map counts as something to read only while it has a stop left for
+her: an NPC she has not heard this week, an unread sign or a bookcase.
+
 After a trip that ended well deep in a dungeon, far from her savebed and from
 the farm spot, she looks for her next open quest before she recalls home to
 farm (owner decision, 2026-12-22); an owner hint still comes first. She takes
