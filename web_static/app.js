@@ -656,7 +656,7 @@ function renderActivity() {
   const list = [...((mode === "record" ? record : mode === "actions" ? slow.actions : slow.decisions) || [])].reverse();
   const q = $("#activity-search").value.trim().toLowerCase();
   $("#activity").innerHTML = list.filter(a => !q || `${a.action} ${a.detail} ${a.map}`.toLowerCase().includes(q)).slice(0, mode === "record" ? list.length : 250).map(a =>
-    `<div class="act"><time title="${esc(new Date(a.time * 1000).toLocaleString())}">${new Date(a.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time><b title="${esc(a.task)}">${esc(a.action)}${a.count > 1 ? ` ×${a.count}` : ""}</b><span>${esc(a.detail)}${a.map ? ` <span class="muted">· ${esc(a.map.split("/").pop())} ${a.x},${a.y}</span>` : ""}</span></div>`).join("") || '<span class="muted">No activity yet</span>';
+    `<div class="act"><time title="${esc(new Date(a.time * 1000).toLocaleString())}">${new Date(a.time * 1000).toLocaleString([], { ...(mode === "record" ? { month: "short", day: "numeric" } : {}), hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time><b title="${esc(a.task)}">${esc(a.action)}${a.count > 1 ? ` ×${a.count}` : ""}</b><span>${esc(a.detail)}${a.map ? ` <span class="muted">· ${esc(a.map.split("/").pop())} ${a.x},${a.y}</span>` : ""}</span></div>`).join("") || '<span class="muted">No activity yet</span>';
 }
 $("#activity-mode").onchange = changeActivity;
 $("#activity-search").oninput = changeActivity;
