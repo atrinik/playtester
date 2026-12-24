@@ -11920,6 +11920,13 @@ class FarmTask(BotTask):
     RECALL_CONFIRM_SECONDS = 3.0
     RECALL_IN_FLIGHT_SECONDS = 30.0
 
+    def emergency_recall_under_way(self) -> bool:
+        """Whether an emergency recall was sent and may still land; never a
+        trip home's own recall."""
+        fired = max(self._emergency_recall_sent_at, self._emergency_recall_cast_at)
+        return bool(fired and not self._home_recall_at and
+                    time.monotonic() - fired <= self.RECALL_IN_FLIGHT_SECONDS)
+
     async def _fire_when_recovered(self, client: AtrinikClient,
                                    source: Item) -> bool:
         """Fire the ready ``source`` once her action timer has run out.

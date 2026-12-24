@@ -16,7 +16,7 @@ from .catalog_quest_tasks import (POLICIES, QuestStepTask, allow_quest_transit,
                                   trip_failure)
 from .navigation import (ERRAND_HOME_ARRIVED, RECALL_REQUIRED_LEVEL,
                          FarmCircuitTask, NavigateTask, NavigateThenTask, RecoveryTask,
-                         _ArriveTask,
+                         _ArriveTask, _contact_this_life,
                          out_of_league_marks, residents_out_of_league,
                          begin_errand_home, smith_unreachable,
                          cure_funding_farm, cure_funding_farm_alerts,
@@ -202,6 +202,11 @@ class AutoplayTask(BotTask):
         self._trips_held = ""
         self._agenda_at = 0.0
         self._trip_cures = TripCures()
+        # Her emergency recall wherever neither the farm circuit nor the
+        # recovery task, which decide their own, has the tick (_trip_recall).
+        self._recaller = RecoveryTask(graph)
+        self._recaller_child: BotTask | None = None
+        self._recaller_since = 0.0
         # The farm circuit since the last trip, and since when.
         self._circuit: BotTask | None = None
         self._circuit_since = float("-inf")
@@ -513,6 +518,58 @@ class AutoplayTask(BotTask):
                                    f"{self.TRIP_SECONDS / 60:.0f} minutes")
             return True
         return False
+
+    async def _trip_recall(self, client: AtrinikClient) -> bool:
+        """Word of Recall on a trip, by the farm's own rule, as RecoveryTask
+        does it; True while it has the tick.
+
+        Live, on 2026-12-24, she walked to a quest through pack after pack,
+        was at 27% health for ten seconds and died four minutes later with a
+        charged rod and a 32-charge wand: nothing on a trip's walk ever asked
+        for a recall. From the fire until she lands only the recovery task's
+        defence acts, so nothing else recalls again or plans amid the pack;
+        _outing_failed ends the trip."""
+        if isinstance(self.child, (FarmCircuitTask, RecoveryTask)):
+            return False
+        guard = self._recaller.guard
+        died = any(isinstance(record, dict) and record.get("action") == "death" and
+                   float(record.get("time", 0.0) or 0.0) >= self._recaller_since
+                   for record in getattr(client, "decision_history", ()))
+        if died or (self.child is not self._recaller_child and
+                    not guard.emergency_recall_under_way()):
+            # A trip's own: nothing of an older recall may fire on this one.
+            self._recaller = RecoveryTask(self.graph)
+            self._recaller_child, self._recaller_since = self.child, time.time()
+            # A walk home that recalls, or a key hunt's fighter, keeps one
+            # set of books with it.
+            fighter = getattr(self.child, "task", None)
+            guard = self._recaller.guard = (
+                getattr(self.child, "recall_home", None) or
+                (fighter if isinstance(fighter, FarmTask) else self._recaller.guard))
+        if self.child is None and not guard.emergency_recall_under_way():
+            return False
+        if not _contact_this_life(client) and (
+                guard._home_recall_at or
+                not (guard._emergency_recall_apply_at or
+                     guard.emergency_recall_under_way())):
+            return False
+        if (await self._recaller.services._transit_emergency_recall(client, guard) or
+                await guard.recall_pending_step(client)):
+            return True
+        # Beside her bed, not merely on its map: an outdoor one she may have
+        # fired on, or crossed onto while the recall builds.
+        here, bed = client.state.map, getattr(client.state, "savebed_xy", None)
+        landed = here.path == getattr(client.state, "savebed_map", "") and (
+            max(abs(here.world_x - bed[0]), abs(here.world_y - bed[1])) <=
+            FarmCircuitTask.TRANSIT_RECALL_BED_RADIUS if bed else
+            here.path != guard._emergency_recall_origin)
+        if not guard.emergency_recall_under_way():
+            return False
+        if landed:
+            self._recaller, self._recaller_child = RecoveryTask(self.graph), None
+            return False
+        await self._recaller._defend(client)
+        return True
 
     @staticmethod
     def _overworld(path: str) -> bool:
@@ -975,6 +1032,8 @@ class AutoplayTask(BotTask):
         settle_cure_funding_farm(client)
         # First: what ended her trip is kept whatever comes next.
         if self.child is not None and await self._outing_failed(client):
+            return
+        if await self._trip_recall(client):
             return
         if not hungry(client):
             # Fed: the next hunger episode may try another priest again.
