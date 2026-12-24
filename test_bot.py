@@ -67362,6 +67362,11 @@ from .test_farm_visits import (FarmedSpotTests, FarmVisitTests,  # noqa: E402,F4
 from .test_shop_errands import (EmptyWandTests, QuestPurchaseTests,  # noqa: E402,F401
                                 StarterArmourTests)
 
+# Her activity record: samples, events and stall scenes (test_activity.py).
+from .test_activity import (ActivityDoingTests, ActivityEventTests,  # noqa: E402,F401
+                            ActivityPlayTests, ActivitySampleTests,
+                            ActivitySceneTests, ActivityWritingTests)
+
 
 if __name__ == "__main__":
     unittest.main()

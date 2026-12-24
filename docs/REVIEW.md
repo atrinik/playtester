@@ -1,0 +1,274 @@
+# Sera's twice-daily review
+
+Step 1, the activity record (`activity.py`), is built. Steps 2 and 3 are a
+design and nothing of them exists yet.
+
+## In short
+
+Twice a day, Sera gets a report on how she played: XP an hour by farm, deaths,
+time lost and why. **Code computes every figure and finds every problem. A
+larger model only explains them and suggests what to look at.** The owner reads
+the report on the dashboard. Nothing in it changes what she does.
+
+It comes in three steps, each useful without the next:
+
+1. **Record:** a small activity record, and a snapshot each time she gets stuck.
+2. **Report:** the computed report, with no model.
+3. **Explain:** the model's text and suggestions on top.
+
+## Why
+
+Two things exist already and stay as they are: the daily digest (`leads.py`) and
+her journal (`journals.py`) say what she knows of the world, and
+`self_improvement.py` tightens a farm spot's margins after a death or an
+emergency recall. Neither says how a day went.
+
+Watching her by hand for a day found long stalls that no alarm reported: held on
+one square by an attacker she could not see, stepping between two squares,
+walking in circles before a map, and a third of the time spent off the farm on
+errands. The alarms wait 20 minutes, and small changes reset them: any step or XP
+for the "stuck" alert, any change of XP, health, mana or map for the farm stall
+watch.
+
+What she kept could not show it either. Her decisions are kept for 30 days
+(`decision_log`), but steps, shots, time and what was in view are not, and model
+counters are lost at a restart.
+
+## Step 1: the record
+
+`activity.ActivityRecorder` watches her tasks. Each hook catches its own errors
+and does little more than a few comparisons and an append in memory:
+
+- **Each engine step:** `TaskEngine._step`, after the check that holds the engine
+  still. While it is held there are no looks, so that time is a gap.
+- **Steps and squares:** `client._note_position`.
+- **Actions:** `client.record_action`.
+- **Blows:** `client._handle_drawinfo`, which sorts each line once and keeps only
+  the time.
+- **Deaths:** `client._record_post_mortem`.
+
+It only reads her tasks' state. Some questions change the task that is asked
+(`FarmTask.pull_rest_due` ends a rest that is over), so it never asks those.
+
+### Samples (`activity`)
+
+One row every 30 seconds while she is playing, and one when her activity or
+map changes (at most one every 5 seconds):
+
+| Column | Meaning |
+| --- | --- |
+| `at`, `seconds` | When the row ends, and how long it stands for |
+| `run`, `version` | This process's start, and the bot's version |
+| `activity` | One of: farm, respawn-wait, rest, waiting, town, quest, explore, reading, errand, recovery, travel, go-here, stopped, other |
+| `subject` | The farm spot, quest or trip |
+| `map`, `x`, `y` | Where |
+| `exp`, `level`, `hp`, `sp` | Her figures at the end |
+| `moved`, `squares` | Steps taken, and different squares stood on |
+| `actions_json` | The ten most frequent actions, with counts |
+
+- **Activity** comes from the running task, its child, the autoplay phase and,
+  inside the farm circuit, the running service or wait (`activity.doing`). The
+  phase alone is wrong: after a failed farm it stays "adaptive-farming" with no
+  child while she waits to try again. That is `waiting`. A test covers every
+  phase, so a new one can't silently count as "other".
+- **Errands and travel of a farm** carry the farm's name as their subject, so a
+  farm can be judged with what it costs around it.
+- **A short stay** (under 5 seconds) counts in the row of what took longer.
+- **Disconnected time** leaves no rows, and neither does a pause of over 10
+  seconds between two looks.
+- **Kept** 7 days, and at most 40,000 rows.
+
+### Events (`activity_events`)
+
+| Event | Holds |
+| --- | --- |
+| `trip` | Kind, label, start, seconds, result (done, failed or interrupted) and why, stops made, money gained or spent, its most frequent actions |
+| `recall` | Place, how, and whether only raised margins called it |
+| `death` | Place, cause, what she was doing, XP before and after |
+| `farm-choice` | The farm picked, the one before, and what was held back at that moment with the reason |
+| `models` | All model users' counters since the start in one row, every 10 minutes and at a clean stop |
+
+A trip is one of autoplay's outings (quest, key, explore), or a farm circuit's
+stretch of errands (`town`, with the errands' names). The recorder looks at what
+is under way, not at the places in the code that end a trip. So every end is
+seen: an outcome, another phase taking over, a disconnect or a Stop.
+
+Kept 30 days, at most 20,000 rows. Counters start at zero with each run, so a
+report adds up differences within a run.
+
+### Stall scenes (`stall_scenes`)
+
+A scene is saved when one of these rules holds, looked at every 5 seconds:
+
+| Rule | Fires when |
+| --- | --- |
+| `held` | Within 3 squares for 2 minutes, no XP, and at least 3 blows (hits or misses) from something not in view |
+| `pacing` | At least 40 steps on at most 4 squares within 3 minutes, no XP |
+| `circling` | Entered the same map 4 times in 15 minutes, no XP and the same goal |
+| `idle` | Within 3 squares for 3 minutes, no XP, and no wait that explains it |
+
+A stated wait never fires `idle`: a respawn, a rest, a savebed blocker she
+already reports, or a Stop. The others still apply during a wait. Poison, disease
+and map hazards also print "hit you" and are no blows.
+
+`idle` was set by replaying a day of samples taken by hand. Three minutes finds
+every stall of that length that a person had listed. Five minutes missed two.
+`pacing` and `held` could not be tested that way, since the samples were 20
+seconds apart and held no messages.
+
+A scene holds the rule, its times, the map and square, her tasks and figures, and
+the creatures in view. It also holds what the rule's whole window saw: counts per
+action (steps and shots too), a trail of her squares and the last 40 messages. It
+is written when the rule fires, and its end and reason are added when she gets
+away. The same rule on the same map within 30 minutes adds to the count and time
+of the first scene. Her decisions are not copied: those between `at` and shortly
+after `ended` are in `decision_log`.
+
+- **Privacy:** messages come through `messages_since`, which leaves out player
+  chat but not a player's name in an ordinary server line. So every text of the
+  record is also screened with her private terms before it is stored. Other
+  players in view are only counted. A stranger's name in a server line can still
+  get through, so the record stays private.
+- **Size:** at most 48 KB each, the newest 100 kept for up to 30 days, at most 12
+  an hour.
+
+### Storage
+
+**The game's loop never writes.** A daemon thread reads her private terms from
+the loop, screens the rows and writes them every 60 seconds. If the database is
+locked or full, or the terms can't be read, the rows wait for the next time: up
+to 200, deaths, recalls and scenes kept first. A crash loses about a minute, and
+the end of a trip or scene that was under way.
+
+`BotMemory.activity_rows` reads the tables back. Only a review may use it.
+
+## Step 2: the report
+
+A new module, `review.py`, runs on its own daemon thread, so a slow model call in
+step 3 never holds up the recorder's writes.
+
+- **When:** 00:00 and 12:00 UTC. Constants, not settings.
+- **What it covers:** the 12 hours before. After a missed time (a restart, she
+  was stopped) it writes the latest due report at the next start, not every one
+  she missed.
+- **Too little data:** under 2 hours of play leaves out the rates and
+  comparisons and says why. Offline time, deaths and stalls are always reported,
+  so an 11-hour outage can't hide.
+
+### The figures
+
+- **Time:** hours played, offline and stopped, and the share of each activity.
+- **XP:** gained, and an hour, over all played time.
+- **By farm:** time, XP, XP an hour on the farm, and XP an hour with its errands
+  and travel counted. The second one is what a farm is really worth.
+- **Trips:** count and minutes by kind, and how many did nothing (no stops, no
+  money gained or spent, or failed).
+- **Deaths and emergency recalls:** place, cause, minutes and XP lost.
+- **Stalls:** count and minutes by rule.
+- **Models:** requests, errors and no answers for each model user, where it
+  counts them.
+- **Before and after:** each main figure against the previous two reports.
+- **Version changes:** if she was updated in the window, the main figures before
+  and after, with the hours behind each. No verdict under 3 hours a side.
+
+Stall scenes can overlap (standing still during a walk in circles), so their
+minutes are joined, not added.
+
+XP is the sum of its gains between rows of one run. A loss at a death is shown
+apart, so it can't hide in a rate.
+
+### Findings
+
+Rules turn figures into findings. Each has an id, a fixed code, a severity, its
+figures and the ids of its evidence (scenes, deaths, trips, rows). Starting set:
+
+| Code | Rule |
+| --- | --- |
+| `stall` | A scene of 2 minutes or more, or 10 minutes in total for one rule and map |
+| `errand-share` | Over 25% of farming hours spent off the farm |
+| `empty-trips` | Half or more of at least 3 trips of one kind did nothing |
+| `poor-farm` | 30 minutes or more on a farm worth under half of another used in the same window, which the farm choice did not list as held back |
+| `repeat-death` | 2 deaths on one map or from one cause |
+| `xp-drop` | XP an hour down 40% or more on both earlier reports |
+| `offline` | Over 15 minutes disconnected |
+| `model-errors` | Over 20% of one model user's requests failed, of at least 10 |
+
+The ten that cost the most time are kept. A report with none says so.
+
+**Did it get better?** Code also looks up each finding of the last report by
+code and subject, and marks it *gone*, *still there* or *can't tell* (she did
+not go there, or play long enough). This judges the suggestions by outcome, not
+by a second model.
+
+## Step 3: the model's text
+
+### What the model gets and gives
+
+It gets the report as short JSON: the figures, the findings and, for the three
+costliest stalls, a summary made by code (rule, place, creatures, most frequent
+actions). It never gets raw messages, chat or journal pages.
+
+It answers with JSON only:
+
+- **`summary`:** how the half-day went, at most 120 words.
+- **`readings`:** for a finding id, one or two sentences on what it may mean.
+- **`suggestions`:** at most 3. Each names its finding ids, says what to look at
+  or try, and what figure would show that it worked.
+
+### Checks on the answer
+
+- A reading or suggestion with an unknown finding id is dropped.
+- **No figures from the model.** A sentence with a digit is dropped. The page
+  prints each finding's figures beside the text.
+- `journals.grounded` drops sentences with a name the report doesn't hold.
+- If no usable summary is left, the report stays as computed.
+
+These checks can't catch a wrong cause in plain words. So the page labels the
+text "a model's reading, not checked", and always shows the evidence. In the
+days before this design every real cause was found in the code, so expect
+hints, not diagnoses.
+
+### Which model
+
+- **`large`, through the chat's endpoint and key,** as the journal's place pages
+  use now. No new endpoint, key, flag or gateway change.
+- **It fits an 8k context.** At most 6,000 characters in and 4,096 tokens
+  out, with the prompt.
+- **It yields.** It waits while the owner chats. The chat's key serves one
+  request at a time, and today the chat only knows of the journal's large pages,
+  not the daily digest. So the journal, the digest and the review get one shared
+  gate, which the chat checks.
+- **If it fails** it tries again each hour until the next report. The computed
+  report is already on the page and doesn't wait.
+
+## Where the owner sees it
+
+- **The dashboard's Mind page** gets a "How she did" card after "Decisions": the
+  latest report, with older ones to page through. Findings come first, each with
+  its figures, its reading and its evidence. It is read-only, by the owner
+  decision that Start, Stop and Go here are the only controls.
+- **`GET /api/reviews`** gives the reports, and `?scene=ID` one stall scene.
+- **The Sera chat and MCP** get one read tool, `get_reviews`, screened with her
+  private names like the others. The route goes into `controls.ROUTES`, and the
+  tool and card into `docs/MCP.md` and `docs/DASHBOARD.md`. An agent session can
+  then start from a finding and its scene.
+- **Operator help:** the page marks the report as the dashboard marks her
+  progress today. The recorder never reads operator-assist state, which her
+  rules forbid, and that mark is for all time, not one report.
+- **No message is sent** to a phone, email or chat.
+
+Reports go in a `reviews` table: the figures, the findings, the text and which
+model wrote it. The newest 120 are kept, about two months.
+
+## What it must never do
+
+These rules are also in `AGENTS.md`:
+
+- Nothing that decides what she does reads `activity`, `activity_events`,
+  `stall_scenes` or `reviews`.
+- The review files no feedback, and the feedback filer and its producers never
+  read these tables: their issues are public, and these are private.
+- A suggestion is text for the owner. It never becomes a setting, a hint, a
+  tactic or a task by itself.
+- Safety limits, heal and flee lines, routes, spending and every figure stay in
+  code.
