@@ -16317,6 +16317,70 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(client.targets, [])
         self.assertNotIn(True, client.combat)
 
+    def _place(self, client, *creatures, hits):
+        """Only ``creatures`` (id, world square, name) in view; ``hits`` hit her."""
+        m = client.state.map
+        m.tiles.clear()
+        for target_id, (x, y), name in creatures:
+            m.tile(8 + x - m.world_x, 8 + y - m.world_y).objects[3] = MapObject(
+                3, 1, 0, 0, name=name, target_id=target_id, target_hp=100)
+        self._hit(client, hits)
+
+    def test_boxed_in_she_leaves_a_dangerous_monster_that_leaves_her_alone(self):
+        golem, brute = (803, (16, 7), "lava golem"), (801, (15, 6), "ash brute")
+        for creatures in ((golem, brute), (brute, golem)):
+            for committed in (0, 801):
+                with self.subTest(first=creatures[0][2], committed=committed):
+                    client, node, task = self._danger_box()
+                    task.navigation.graph.monster_levels["ash brute"] = 36
+                    node.blocked.add((15, 7))
+                    self._place(client, *creatures, hits="ash brute")
+                    task._last_pull_target = committed
+                    self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+                    self.assertEqual([target for _, _, target in client.targets], [801])
+                    self.assertEqual(client.combat, [True])
+
+    def test_boxed_in_she_closes_in_once_and_fights_there(self):
+        """A dangerous attacker that stands two squares off in a dead end:
+        the square she closed in from is no way out while it hits her."""
+        client, node, task = self._danger_box()
+        node.blocked.clear()
+        node.terrain = {(x, 6): 1 for x in range(5, 17)}
+        m = client.state.map
+        for _ in range(5):
+            self._place(client, (803, (14, 6), "lava golem"), hits="lava golem")
+            task._last_defense_action = 0.0
+            sent = len(client.direct_moves)
+            self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+            for direction, _ in client.direct_moves[sent:]:
+                dx, dy = c.DIRECTION_DELTAS[direction]
+                m.world_x, m.world_y = m.world_x + dx, m.world_y + dy
+        self.assertEqual((m.world_x, m.world_y), (15, 6))
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertNotIn(False, client.combat)
+        # It no longer hits her: she takes the way out.
+        self._place(client, (803, (14, 6), "lava golem"), hits="ash brute")
+        task._last_defense_action = 0.0
+        asyncio.run(task._defend_while_navigating(client))
+        self.assertEqual(client.combat[-1], False)
+        self.assertEqual(len(client.direct_moves), 2)
+
+    def test_a_square_she_stepped_back_from_is_not_learned_as_blocked(self):
+        client, node, task = self._danger_box()
+        node.blocked.clear()
+        self.assertTrue(asyncio.run(task._combat_step_toward(client, 5, 8)))
+        square = task._combat_attempt[1:3]
+        # It lands; then she steps back, and later closes in again.
+        client.state.map.world_x, client.state.map.world_y = square
+        threat = (1, 7, 8, MapObject(3, 1, 0, 0, name="lava golem", target_id=803))
+        self.assertTrue(asyncio.run(task._retreat_step(client, [threat])))
+        client.state.map.world_x, client.state.map.world_y = 16, 6
+        with patch("atrinik_bot.navigation.time.monotonic",
+                   return_value=time.monotonic() + 5):
+            asyncio.run(task._combat_step_toward(client, 5, 8))
+        self.assertEqual(task._combat_blocked, set())
+        self.assertEqual(task._combat_attempt[1:3], square)
+
     def test_a_way_out_from_dangerous_monsters_is_still_taken(self):
         client, node, task = self._danger_box()
         node.blocked.discard((17, 5))
@@ -34819,6 +34883,29 @@ class UnsafeFarmingTests(RouteDeathReachIsolation, unittest.TestCase):
         fighting[0] = False
         asyncio.run(hunt.tick(client))
         self.assertEqual(hunt.status, TaskStatus.FAILED)
+
+    def test_a_recall_under_way_goes_with_her_into_a_key_hunt_and_out(self):
+        from . import navigation
+
+        for end in ("settled", "dropped"):
+            with self.subTest(end=end):
+                client, circuit, _, verdict = self.hunt_circuit()
+                with patch.object(navigation, "key_hunt_verdict", lambda *args: None):
+                    asyncio.run(circuit.tick(client))
+                fired = time.monotonic()
+                circuit.child.task._emergency_recall_cast_at = fired
+                circuit._key_hunt_check_at = 0.0
+                with patch.object(navigation, "key_hunt_verdict", verdict):
+                    asyncio.run(circuit.tick(client))
+                hunt = circuit._key_hunt
+                self.assertEqual(hunt.task._emergency_recall_cast_at, fired)
+                hunt.task._emergency_recall_cast_at = fired + 1
+                if end == "settled":
+                    hunt.fail("she died on the hunt")
+                    circuit._settle_key_hunt(client, hunt)
+                else:
+                    circuit.drop_discretionary_trips(client)
+                self.assertEqual(circuit.child.task._emergency_recall_cast_at, fired + 1)
 
     def test_a_key_hunt_is_dropped_at_handover_and_not_hunted_again_at_once(self):
         from . import navigation

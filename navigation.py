@@ -7386,6 +7386,10 @@ class NavigateThenTask(BotTask):
         # fought until it dies or is more than 4 tiles off, so an opening
         # square does not flip her back to retreating mid-fight.
         self._cornered_target = 0
+        # The attacker she fights boxed in beside a dangerous one: kept while
+        # it hits her within two tiles, so the square she closed in from is
+        # no way out.
+        self._boxed_target = 0
         # Targets a cornered fight has been logged for, once each.
         self._cornered_logged: set[int] = set()
         # Since when a cornered split has held with no step (0: not).
@@ -7440,7 +7444,7 @@ class NavigateThenTask(BotTask):
         self._stand_total = 0.0
         self._stand_all = 0.0
         self._stand_tick_at = 0.0
-        self._cornered_target = 0
+        self._cornered_target = self._boxed_target = 0
         self._cornered_logged.clear()
         self._cornered_hold_since = 0.0
         self._split_hold = None
@@ -7736,6 +7740,9 @@ class NavigateThenTask(BotTask):
                            now: float) -> None:
         m = client.state.map
         self._retreat_attempt = (m.path, x, y, now)
+        # Its answer can no longer be told: her last step in is not learned
+        # as blocked because she has left its square again.
+        self._combat_attempt = None
         self._retreat_from = (m.path, m.world_x, m.world_y)
         self._retreat_sent_at = now
 
@@ -9606,7 +9613,7 @@ class NavigateThenTask(BotTask):
                              "recall")
             self._escaping = True
             self._defending = True
-            self._last_pull_target = 0
+            self._last_pull_target = self._boxed_target = 0
             if getattr(client.state, "combat", False):
                 await client.set_combat(False)
             return True
@@ -9635,15 +9642,27 @@ class NavigateThenTask(BotTask):
         resolver = getattr(self.navigation.graph, "monster_level", None)
         dangerous = [threat for threat in threats
                      if self._dangerous(client, threat[3])]
-        # Boxed in (COMBAT.md, "Cornered, she fights"): a dangerous attacker
-        # within two tiles, hits or misses at her, and no step that gains
-        # distance. Where the last resort may fight it does, for combat off
-        # has nowhere to take her: the dangerous ones stay in the fight.
+        # Boxed in (COMBAT.md, "Boxed in by dangerous ones"): a dangerous one
+        # within two tiles, no step that gains distance, and an attacker
+        # that close hits or misses her. Where the last resort may fight it
+        # does, for combat off has nowhere to take her: her attackers stay
+        # in the fight, the dangerous ones among them. One that leaves her
+        # alone is left alone, as a passer-by is.
+        hitting = [threat for threat in fight_threats
+                   if threat[0] <= 2 and self._hit_by(client, threat[3])]
         boxed_in = bool(
-            dangerous and contact and not hold_fire and
+            dangerous and hitting and contact and not hold_fire and
             min(threat[0] for threat in dangerous) <= 2 and
-            not await self._retreat_step(client, dangerous, gain_only=True,
-                                         probe=True))
+            (any(threat[3].target_id == self._boxed_target
+                 for threat in hitting) or
+             not await self._retreat_step(client, dangerous, gain_only=True,
+                                          probe=True)))
+        if boxed_in:
+            passers = passers | {
+                threat[3].target_id for threat in dangerous
+                if not self._hit_by(client, threat[3])}
+        else:
+            self._boxed_target = 0
         if dangerous:
             danger_ids = {threat[3].target_id for threat in dangerous}
             manageable = [threat for threat in threats if boxed_in or
@@ -9655,6 +9674,11 @@ class NavigateThenTask(BotTask):
                 if entry[3].target_id == committed_id), None)
             nearest = committed or min(
                 fight_manageable, key=lambda value: value[0], default=None)
+            if boxed_in:
+                attacker = min(hitting, key=lambda value: value[0])
+                if nearest is None or nearest[0] > attacker[0]:
+                    nearest = attacker
+                self._boxed_target = nearest[3].target_id
             nearby = [threat for threat in manageable if threat[0] <= 4]
             fight_nearby = [threat for threat in nearby
                             if threat[3].target_id not in passers]
@@ -9701,10 +9725,8 @@ class NavigateThenTask(BotTask):
             selected_danger = (
                 bool(getattr(client.state, "combat", False)) and
                 getattr(client.state, "target_id", 0) in danger_ids)
-            if boxed_in and not safety_action_issued:
-                if nearest is None or nearest[0] > closest_danger[0]:
-                    nearest = closest_danger
-            elif closest_danger[0] <= 2 or selected_danger:
+            if ((closest_danger[0] <= 2 or selected_danger) and
+                    (safety_action_issued or not boxed_in)):
                 self._defending = True
                 if safety_action_issued:
                     # FIRE/APPLY was just sent by SafetyPolicy: a clear in
@@ -16280,6 +16302,14 @@ class FarmCircuitTask(BotTask):
                     "_emergency_recall_sent_at", "_emergency_recall_feedback",
                     "_recall_wand_fired")
 
+    @classmethod
+    def _carry_recall(cls, before: Any, after: Any) -> None:
+        """Hand a Word of Recall under way from one fighter to the next, so
+        the next fires no second one."""
+        for name in cls.RECALL_STATE:
+            if hasattr(before, name) and hasattr(after, name):
+                setattr(after, name, getattr(before, name))
+
     def _spot_key(self) -> str:
         return self_improvement.spot_key(self.spot, self.legs)
 
@@ -16513,9 +16543,7 @@ class FarmCircuitTask(BotTask):
         if self.child is not None:
             previous = getattr(self.child, "task", None)
             self.child = self._new_child()
-            for name in self.RECALL_STATE:
-                if hasattr(previous, name):
-                    setattr(self.child.task, name, getattr(previous, name))
+            self._carry_recall(previous, self.child.task)
             self._farm_started_at = 0.0
             self._empty_spawn_since = 0.0
         if pause:
@@ -17891,9 +17919,8 @@ class FarmCircuitTask(BotTask):
         before, self.child = self.child, child
         if (before is not None and isinstance(before.task, FarmTask) and
                 isinstance(child.task, FarmTask)):
-            for name in (*self.RECALL_STATE, "hold_new_pulls"):
-                if hasattr(before.task, name):
-                    setattr(child.task, name, getattr(before.task, name))
+            self._carry_recall(before.task, child.task)
+            child.task.hold_new_pulls = before.task.hold_new_pulls
             child.task.restart_sweep()
         # A child resumed after minutes last moved long ago: that is not
         # being cornered (NavigateThenTask.TRANSIT_CORNERED_SECONDS).
@@ -18276,6 +18303,7 @@ class FarmCircuitTask(BotTask):
         """Record a finished key hunt; a failed one is not hunted again for
         KEY_HUNT_BACKOFF_SECONDS (key_hunt_failed_recently)."""
         self._key_hunt = None
+        self._carry_recall(hunt.task, getattr(self.child, "task", None))
         self._key_hunt_check_at = self.clock()
         if hunt.status == TaskStatus.COMPLETE:
             log.info("key hunt done: %s from %s", hunt.lock_id,
@@ -21011,6 +21039,7 @@ class FarmCircuitTask(BotTask):
                 dropped.append(task.name)
                 setattr(self, name, None)
                 if isinstance(task, KeyHuntTask):
+                    self._carry_recall(task.task, getattr(self.child, "task", None))
                     # Not hunted again at once (key_hunt_failed_recently).
                     recorder = getattr(client, "record_action", None)
                     if recorder is not None:
@@ -23188,6 +23217,7 @@ class FarmCircuitTask(BotTask):
             await client.clear_actions()
             await client.set_combat(False)
             self._key_hunt = hunt
+            self._carry_recall(farm, hunt.task)
             self._key_hunt_since = time.time()
             note_key_hunt(client, hunt)
             await hunt.tick(client)

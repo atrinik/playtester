@@ -52,6 +52,7 @@ class FakeGraph:
     """Invented maps; every quest's own maps are reachable."""
 
     def __init__(self, *nodes):
+        self.map_monster_levels, self.peaceful_monster_identities = {}, set()
         self.nodes = {item.path: item for item in nodes}
         for policy in POLICIES.values():
             places = [policy.start.place] + [
@@ -62,6 +63,10 @@ class FakeGraph:
                     self.nodes.setdefault(place.map_path, node(place.map_path, difficulty=300))
         self.named_spawns = {}
         self.dialogue_npcs = []
+
+    def monster_level(self, *identities, map_path=""):
+        return max(self.map_monster_levels.get(map_path, {}).get(name, 0)
+                   for name in identities)
 
 
 class AgendaFixture(unittest.TestCase):
@@ -352,6 +357,14 @@ class QuestKeyTests(AgendaFixture):
         with mock.patch.object(navigation.FarmTask, "emergency_recall_candidates",
                                return_value=[ROD]):
             self.assertEqual(self.agenda.choose(self.client).kind, agenda.KEY)
+
+    def test_a_key_among_creatures_she_steps_away_from_waits(self):
+        self.shut()
+        self.graph.map_monster_levels["/den"] = {"ash brute": 68}
+        self.assertIsNone(self.agenda.choose(self.client))
+        self.assertIn("steps away from", self.agenda.why)
+        self.graph.map_monster_levels["/den"] = {"ash brute": 67}
+        self.assertEqual(self.agenda.choose(self.client).kind, agenda.KEY)
 
     def test_a_farms_failed_hunt_or_a_closed_map_waits(self):
         self.shut()

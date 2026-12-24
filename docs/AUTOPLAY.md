@@ -121,7 +121,8 @@ open a way. It considers every named monster that hands its key to whoever
 kills it (`WorldGraph.key_carriers`) and is no stronger than her combat level, as her
 defence rates it (`WorldGraph.carrier_level`).
 From these it drops every key the way opens without, the strongest carrier's
-first, and picks one whose carrier she can walk up to now. A
+first, and picks one whose carrier she can walk up to now. It is not fetched
+from a map with creatures she steps away from (`navigation.dangerous_residents`). A
 key behind another key's door is therefore fetched second. Doors that ask for a
 key by its name count too.
 
