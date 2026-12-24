@@ -71,8 +71,10 @@ file(GLOB ATRINIK_BOT_SCENE CONFIGURE_DEPENDS
 if (NOT "${atrinik_scene_SOURCE_DIR}/watch.js" IN_LIST ATRINIK_BOT_SCENE)
     message(FATAL_ERROR "The locked scene has no watch.js")
 endif ()
-file(COPY ${ATRINIK_BOT_SCENE}
-    DESTINATION "${ATRINIK_BOT_BUILD_PACKAGE}/web_static/watch")
+foreach (source IN LISTS ATRINIK_BOT_SCENE)
+    get_filename_component(name "${source}" NAME)
+    configure_file("${source}" "${ATRINIK_BOT_BUILD_PACKAGE}/web_static/watch/${name}" COPYONLY)
+endforeach ()
 set_target_properties(_pathfinding PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${ATRINIK_BOT_BUILD_PACKAGE}")
 

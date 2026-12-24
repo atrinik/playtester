@@ -3,7 +3,7 @@
 // "New map" setting is on, and goes back to its own map when `failed` is called.
 import { Watch } from "/watch/watch.js";
 
-const POLL_MS = 250;
+const POLL_MS = 250, AWAY_MS = 5000;
 const text = async path => {
   const r = await fetch(path, { cache: "no-store" });
   if (!r.ok) throw Error(`${path}: ${r.status}`);
@@ -29,8 +29,9 @@ export function parseScene(buffer) {
 // sees it; `pointed`, `chosen` and `failed` are those of Watch, with the
 // path of her map before the square.
 export async function openDrawnMap({ place, shown, pointed, chosen, failed }) {
-  const [faces, animations] = await Promise.all([text("/api/scene/bmaps"), text("/api/scene/anims")]);
-  let watch = null, size = "", at = null, path = "", stopped = false, timer = 0, trouble = 0;
+  const read = () => Promise.all([text("/api/scene/bmaps"), text("/api/scene/anims")]);
+  let [faces, animations] = await read();
+  let watch = null, size = "", at = null, path = "", stopped = false, timer = 0, trouble = 0, epoch = null, polled = 0;
   const wanted = { target: undefined, marked: undefined, names: true };
   const stop = () => { stopped = true; clearTimeout(timer); if (watch) watch.stop(); watch = null; };
   const fail = reason => { if (!stopped) { stop(); failed(reason); } };
@@ -53,15 +54,26 @@ export async function openDrawnMap({ place, shown, pointed, chosen, failed }) {
   }
   async function poll() {
     if (document.hidden || !shown()) return;
+    // After a while away, how it is now instead of all that happened since.
+    if (Date.now() - polled > AWAY_MS) at = null;
     const r = await fetch(`/api/scene${at ? `?epoch=${at.epoch}&after=${at.next}` : ""}`, { cache: "no-store" });
     if (!r.ok) throw Error(`/api/scene: ${r.status}`);
     const scene = parseScene(await r.arrayBuffer());
     if (stopped) return;
+    polled = Date.now();
     if (!scene.width) { at = null; return; } // No map yet: she is not in the game.
+    if (epoch !== null && epoch !== scene.epoch) {
+      // The bot may have started again with other content, where the numbers
+      // of faces and animations mean something else.
+      const lists = await read();
+      if (stopped) return;
+      if (lists[0] !== faces || lists[1] !== animations) { [faces, animations] = lists; size = ""; }
+    }
+    epoch = scene.epoch;
     if (!watch || size !== `${scene.width}x${scene.height}`) {
       // Only everything from the start will do for a new one.
       if (!scene.fresh) { at = null; return; }
-      start(scene);
+      try { start(scene); } catch (e) { return fail(e.message); }
     }
     path = scene.path;
     try {
@@ -69,8 +81,10 @@ export async function openDrawnMap({ place, shown, pointed, chosen, failed }) {
       at = { epoch: scene.epoch, next: scene.next };
       if (scene.fresh) trouble = 0;
     } catch (e) {
-      // Once more from the start; if that does not fit either, no more.
+      // Once more from the start, with nothing left of this one; if that does
+      // not fit either, no more.
       at = null;
+      size = "";
       if (scene.fresh && (trouble += 1) > 2) fail(e.message);
     }
   }

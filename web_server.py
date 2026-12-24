@@ -1316,8 +1316,7 @@ class DashboardState:
                          "progress is not all earned")})
         return alerts
 
-    def snapshot(self, include: set[str] | None = None, *,
-                 tiles: bool = True) -> dict[str, Any]:
+    def snapshot(self, include: set[str] | None = None) -> dict[str, Any]:
         state = self.client.state
         inventory = []
         skills = []
@@ -1430,7 +1429,7 @@ class DashboardState:
             # Read before the map is built: the tiles are at least this
             # new (the pulse compares it, GET /api/live).
             "map_revision": int(getattr(self.client, "map_revision", 0) or 0),
-            "map": self.map(tiles=tiles), "inventory": inventory, "ground": ground,
+            "map": self.map(), "inventory": inventory, "ground": ground,
             "skills": sorted(skills, key=lambda skill: (-skill["level"], skill["name"])),
             "farm_spots": self.analyzer_farm_spots(),
             "navigation_spots": navigation_spot_catalog(self.graph),
@@ -1945,8 +1944,7 @@ class WebControlServer:
             if not include or "route_learned" in include:
                 # Her memory is read in a thread, never on the loop.
                 await self.dashboard.refresh_route_learned()
-            snapshot = self.dashboard.snapshot(
-                include or None, tiles=parse_qs(query).get("tiles") != ["0"])
+            snapshot = self.dashboard.snapshot(include or None)
             if not include or "trends" in include:
                 # A day of buckets: built only for polls that ask for it.
                 snapshot["trends"] = self.client.trends.summary()

@@ -50,7 +50,9 @@ has just opened, was away for too long or cannot use a packet gets a **key
 frame**: her present map written as one packet of a new map
 (`scene_feed.key_frame`). The bot keeps each object's bytes for it
 (`MapObject.wire`), so what she does not read herself is not lost. What she has
-passed, outside of her present view, is not in it.
+passed, outside of her present view, is not in it. Nor is what the server no longer
+lists on a tile that came back into sight, though she still remembers it
+(`Tile.unlisted`).
 
 The page also asks once for `/api/scene/bmaps` and `/api/scene/anims`: the
 server's lists of faces and animations, made in a thread from the content bundle.
@@ -58,7 +60,8 @@ The numbers in the packets are places in these lists, so **the bot's content mus
 have the same faces and animations as the server's**. The flat map has always
 relied on the same. A picture that is missing is left out.
 
-While the new map shows, the other polls carry `tiles=0` and leave the tiles out.
+While the new map shows, the poll of each second does not ask for the map, and
+`/api/live?tiles=0` tells only its name and her place on it.
 
 ## Cost
 

@@ -124,7 +124,8 @@ class SceneFeedTests(unittest.IsolatedAsyncioTestCase):
                 other = page.level_tiles[depth].get(place)
                 if other is None:
                     # Only what holds nothing to draw is left out.
-                    self.assertFalse(known.objects or known.support_height or any(known.darkness))
+                    self.assertFalse(known.objects or known.support_height or any(known.darkness)
+                                     or known.fog_told)
                     continue
                 self.assertEqual(other, known, (depth, place))
                 self.assertEqual({k: o.wire for k, o in other.objects.items()},
@@ -167,6 +168,22 @@ class SceneFeedTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(t.cleared and not t.fogged
                              for t in self.client.state.map.tiles.values()))
         await self.assert_key_frame_is_her_map()
+
+    async def test_what_the_server_no_longer_lists_is_not_told(self):
+        await self.tell(packet(c.MAP_NEW, (0, tile(8, 8, thing(0, 7)) + tile(
+            9, 8, thing(0, 7), thing(4, 12), thing(1, 13)))))
+        await self.tell(packet(c.MAP_SAME, (0, clear(9, 8))))
+        # A wall that went while it was out of sight: she remembers it still.
+        await self.tell(packet(c.MAP_SAME, (0, tile(9, 8, thing(0, 8)))))
+        self.assertEqual(set(self.client.state.map.tiles[(9, 8)].objects), {0, 1, 4})
+        joined = self.playing()
+        await self.tell(self.ask()["records"][-1][1], client=joined)
+        self.assertEqual(set(joined.state.map.tiles[(9, 8)].objects), {0})
+        # Listed again, it is there again.
+        await self.tell(packet(c.MAP_SAME, (0, tile(9, 8, thing(4, 12), fog=None))))
+        joined = self.playing()
+        await self.tell(self.ask()["records"][-1][1], client=joined)
+        self.assertEqual(set(joined.state.map.tiles[(9, 8)].objects), {0, 4})
 
     async def test_an_update_in_parts_is_told_once_it_is_whole(self):
         await self.tell(packet(c.MAP_NEW, (0, tile(8, 8, thing(0, 7)))))
@@ -267,8 +284,7 @@ class DrawnMapRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_tiles_are_left_out_when_the_page_has_no_use_for_them(self):
         body = packet(c.MAP_NEW, (0, tile(8, 8, thing(0, 7))))
         await self.client._handle_map(Cursor(body), body)
-        for path in ("/api/live?tiles=0", "/api/live?map_revision=1&tiles=0",
-                     "/api/state?include=map&tiles=0"):
+        for path in ("/api/live?tiles=0", "/api/live?map_revision=1&tiles=0"):
             shown = json.loads((await self.get(path))[2])["map"]
             self.assertEqual((shown["path"], shown["x"], shown["y"]), ("/moss/inn", 4, 5), path)
             self.assertNotIn("tiles", shown, path)

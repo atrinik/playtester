@@ -4503,6 +4503,8 @@ class AtrinikClient:
                 fog_value = body.u8()
                 if fog_value > 1: raise ProtocolError("invalid MAP2 fow")
                 fogged = bool(fog_value)
+                if tile.cleared:
+                    tile.unlisted = frozenset(tile.objects)
                 tile.fog_told, tile.cleared = True, False
             # Signed Q4.11 environment radiance (2048 is daylight).
             if values & c.MAP2_MASK_LIGHT_LEVEL: tile.darkness[0] = body.i16()
@@ -4556,6 +4558,8 @@ class AtrinikClient:
                                 radius < 0 and (emitter & c.MAP2_EMITTER_FLICKER or any(rgb))):
                             raise ProtocolError("invalid MAP2 emitter")
                 obj.wire = body.data[start:body.pos]
+                if tile.unlisted:
+                    tile.unlisted -= {layer}
                 tile.objects[layer]=obj
             ext=body.u8()
             if ext & ~(c.MAP_EXT_ANIM|c.MAP_EXT_LIGHT_RGB|c.MAP_EXT_LOCAL_LIGHT|c.MAP_EXT_OCCLUDER): raise ProtocolError("unknown MAP2 tile flags")

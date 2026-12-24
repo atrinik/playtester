@@ -41,8 +41,9 @@ def _text(value: str) -> bytes:
 
 def _tile(x: int, y: int, tile: Tile) -> bytes:
     """One tile as the server would send it whole."""
-    objects = [obj.wire for obj in tile.objects.values() if obj.wire]
-    if not (objects or tile.support_height or any(tile.darkness)
+    objects = [obj.wire for layer, obj in tile.objects.items()
+               if obj.wire and layer not in tile.unlisted]
+    if not (objects or tile.fog_told or tile.support_height or any(tile.darkness)
             or tile.local_wire or tile.occluder_wire):
         return b""
     place = x << 11 | y << 6

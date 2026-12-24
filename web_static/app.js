@@ -583,7 +583,7 @@ new ResizeObserver(() => applyZoom()).observe($("#map-wrap"));
 
 // ---------- the drawn map (drawn_map.js, docs/LIVE_MAP.md) ----------
 // Instead of the map above when "New map" is on, which each browser keeps.
-// While it shows, the polls leave out the map's tiles.
+// While it shows, only the pulse tells of the map, and without its tiles.
 const DRAWN_KEY = "observer.drawn-map";
 let drawn = null, drawnWanted = false;
 function placeDrawn(element) {
@@ -3131,9 +3131,11 @@ async function pollLive() {
   if (liveBusy) return;
   liveBusy = true;
   try {
-    const r = await fetch(`/api/state?include=${LIVE_KEYS},map_revision${drawn ? "&tiles=0" : ""}`, { cache: "no-store" });
+    const r = await fetch(`/api/state?include=${drawn ? LIVE_KEYS.replace(",map,", ",") : LIVE_KEYS},map_revision`, { cache: "no-store" });
     if (!r.ok) throw Error(`${r.status} ${r.statusText}`);
-    live = await r.json();
+    const next = await r.json();
+    next.map ??= live.map || {}; // The pulse brings it for the drawn map.
+    live = next;
     if (live.map && live.map.tiles && Number.isInteger(live.map_revision)) pulseRevision = live.map_revision;
     renderHeader(); renderAlerts(); renderVitals(); renderTask(); renderCharacter(); drawMap(); renderGround(); renderInventory(); renderChat(); renderSlowLists(); renderReadingLast(); renderMindNow();
   } catch (e) {

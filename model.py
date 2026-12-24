@@ -82,6 +82,9 @@ class Tile:
     occluder_wire: bytes = field(default=b"", repr=False, compare=False)
     fog_told: bool = field(default=False, repr=False, compare=False)
     cleared: bool = field(default=False, repr=False, compare=False)
+    # Layers from before the last clear that the server has not listed since:
+    # they are gone, though she still remembers them.
+    unlisted: frozenset[int] = field(default=frozenset(), repr=False, compare=False)
 
     @property
     def fog_of_war(self) -> bool:
@@ -97,7 +100,8 @@ class Tile:
         map objects are shared: a decoder replaces one, never edits it."""
         return Tile(list(self.darkness), self.support_height,
                     dict(self.objects), self.fogged, self.local_wire,
-                    self.occluder_wire, self.fog_told, self.cleared)
+                    self.occluder_wire, self.fog_told, self.cleared,
+                    self.unlisted)
 
     def remember_as_fog(self) -> None:
         """Keep remembered geometry and forget transient state, like the client.
