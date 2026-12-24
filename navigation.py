@@ -797,6 +797,27 @@ def _dialogue_seller_interfaces(
 _PLANNER_VIEW_LOCK = threading.Lock()
 
 
+def peaceful_on(graph, path: str, identities) -> bool:
+    """Whether a creature of one of these semantic names leaves her alone on
+    this map: authored peaceful on it, or unaggressive on any map unless a
+    spawn of this one is hostile.
+
+    Live, on 2026-12-24: giant slugs, unaggressive on other maps, counted as
+    peaceful where they hunt too, so one that closed a corridor was neither
+    a threat nor in her way."""
+    names = {identity for identity in identities if identity}
+    node = getattr(graph, "nodes", {}).get(path)
+    if names & (getattr(node, "peaceful_identities", None) or set()):
+        return True
+    if not names & (getattr(graph, "peaceful_monster_identities", None) or set()):
+        return False
+    return not any(
+        WorldGraph._semantic_name(name) in names
+        for spawn in (getattr(graph, "named_spawns", None) or {}).get(path, ())
+        if not spawn.peaceful
+        for name in (spawn.named, *spawn.candidates) if name)
+
+
 def pack_fragile(state: Any) -> bool:
     """Whether every pack spawn counts for her, whatever her level: while
     she is depleted enough for the temple cure (depleted_for_temple). A
@@ -3907,6 +3928,9 @@ class NavigateTask(BotTask):
         # The friendly ones among _temporary_blocked, and since when they
         # have closed the way to her exit: (map, since, last checked).
         self._friendly_blocked: set[tuple[int, int]] = set()
+        # The square of a hostile that closes her only way and that her trip
+        # would fight there: she walks up to it (_way_blocker_ahead).
+        self.walk_up_to: tuple[int, int] | None = None
         self._friend_closed: tuple[str, float, float] | None = None
         # The maps her last plan avoided or penalized as hazards: no way
         # round enters one. None when it named none (no plan yet, or one
@@ -4197,15 +4221,18 @@ class NavigateTask(BotTask):
         return route
 
     def _plan_key(self, client: AtrinikClient) -> tuple:
-        """Where a plan is from, for BackgroundPlans: her map and the part
-        of it she stands in (its static component, by its least square)."""
+        """What a plan is for, for BackgroundPlans: her map and the part of
+        it she stands in (its static component, by its least square), and
+        whether her quest list was there: a route planned without it is
+        planned again once it comes."""
         path, x, y = self._origin(client)
         try:
             component = self._graph._component(
                 path, (x, y), allow_locked=self._allow_locked(client))
         except (AttributeError, KeyError):
             component = frozenset()
-        return path, (min(component) if component else (x, y))
+        return (path, (min(component) if component else (x, y)),
+                bool(getattr(client.state, "quests_loaded", False)))
 
     def _plan_here(self, client: AtrinikClient, *,
                    live: bool = False) -> "list[MapEdge]":
@@ -4890,16 +4917,12 @@ class NavigateTask(BotTask):
         """
         m = client.state.map
         cx, cy = m.width // 2, m.height // 2
-        node = self.graph.nodes.get(m.path)
-        peaceful = set(getattr(self.graph, "peaceful_monster_identities", set()) or ())
-        if node is not None:
-            peaceful |= node.peaceful_identities
         for x, y, obj in m.targets(friendly=False):
             if max(abs(x - cx), abs(y - cy)) > CARE_SAFE_RADIUS:
                 continue
             identities = (WorldGraph._semantic_name(obj.name),
                           WorldGraph._semantic_name(map_object_visual_name(client, obj)))
-            if not any(identity and identity in peaceful for identity in identities):
+            if not peaceful_on(self.graph, m.path, identities):
                 return "a hostile in view"
         if self._at_savebed(client):
             return ""
@@ -6053,17 +6076,28 @@ class NavigateTask(BotTask):
                 if await self._step_to_open_boundary(
                         client, world_x, world_y, now, blocked):
                     return True
-                await _walker_clear(client)
-                self._issued_goal = None
-                self._issued_click = None
-                self._last_action = now
-                return True
-            if self._runtime_blocked:
+                if self.walk_up_to in self._temporary_blocked:
+                    # To it, not past it: another may stand behind it.
+                    path = self.graph.local_path(
+                        m.path, start, self.walk_up_to,
+                        allow_locked=self._allow_locked(client),
+                        excluded=blocked - {self.walk_up_to},
+                        extra_costs=self._spawn_costs(m.path))
+                    # One step at a time: it may come to meet her.
+                    self._walk_single = True
+                if len(path) < 2 or path[1] == self.walk_up_to:
+                    await _walker_clear(client)
+                    self._issued_goal = None
+                    self._issued_click = None
+                    self._last_action = now
+                    return True
+            elif self._runtime_blocked:
                 if self.tolerance:
                     return True
                 self._runtime_blocked.clear()
                 return True
-            return False
+            else:
+                return False
         if len(path) > 1:
             next_point = path[1]
             dx, dy = next_point[0] - start[0], next_point[1] - start[1]
@@ -7355,6 +7389,8 @@ class NavigateThenTask(BotTask):
         self._last_danger_target = 0
         # The hostile in her way she fights (_hostile_in_way).
         self._way_blocker_id = 0
+        # The one farther off she walks up to (_way_blocker_ahead).
+        self._way_ahead_id = 0
         self._last_pack_signature: tuple[int, ...] = ()
         # The pack and reason of the last navigation-pack-split recorded
         # (a walk's cone pack she splits), so a split repeated each tick
@@ -8559,7 +8595,7 @@ class NavigateThenTask(BotTask):
                            None)
             if blocker is None and not any(
                     entry[0] <= self.PASSER_CLEAR for entry in others):
-                blocker = self._blocking_passer(client, near)
+                blocker = self._blocking_passer(client, near, candidates)
                 if blocker is not None:
                     recorder = getattr(client, "record_action", None)
                     if recorder is not None:
@@ -8645,10 +8681,10 @@ class NavigateThenTask(BotTask):
             resolver = getattr(self.navigation.graph, "highest_level", None)
             level = resolver(obj.name, map_object_visual_name(client, obj),
                              map_path=m.path) if resolver else 0
-            if (not 0 < level < int(stats.get("level", 0) or 0) +
-                    self.DANGEROUS_LEVEL_GAP or
-                    FarmTask.out_of_league(client, obj) or
-                    self._blocking_passer(client, [entry]) is None):
+            if (not self._fair_fight(client, obj, level) or
+                    self._blocking_passer(client, [entry], [
+                        other for other in threats
+                        if other[3].target_id in passers]) is None):
                 return None
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
@@ -8656,6 +8692,60 @@ class NavigateThenTask(BotTask):
                          f"target={obj.target_id} level={level}")
         self._way_blocker_id = obj.target_id
         return entry
+
+    def _fair_fight(self, client: AtrinikClient, obj, level: int) -> bool:
+        """Whether one of this highest level is in her league: known, under
+        DANGEROUS_LEVEL_GAP above hers, and not a kind that out-healed her."""
+        own = int(client.state.stats.get("level", 0) or 0)
+        return (0 < level < own + self.DANGEROUS_LEVEL_GAP and
+                not FarmTask.out_of_league(client, obj))
+
+    def _way_blocker_ahead(self, client: AtrinikClient, threats,
+                           passers: set[int], committed_id: int
+                           ) -> tuple[int, int] | None:
+        """The square of a hostile beyond PASSER_REACH that closes her only
+        way, or None: she walks up to it (NavigateTask.walk_up_to), and once
+        it is in reach it is fought as one in her way (_hostile_in_way,
+        _passers_by), under the same conditions, checked here first so that
+        she never walks up to one she would not fight.
+
+        Live, on 2026-12-24: a slug that never moved closed a corridor eight
+        squares ahead. No rule looks that far, so her walk waited for it to
+        go away: 4.5 minutes, until she was stopped."""
+        held, self._way_ahead_id = self._way_ahead_id, 0
+        m = client.state.map
+        stats = client.state.stats
+        ratio = (int(stats.get("hp", 0) or 0) /
+                 max(1, int(stats.get("maxhp", 1) or 1)))
+        far = [entry for entry in threats if entry[0] > self.PASSER_REACH]
+        if (committed_id or not far or not self.navigation._no_route_since or
+                ratio <= self.safety.heal_below or self._escaping or
+                self.navigation.status == TaskStatus.FAILED or
+                self.navigation.care_holds_fire(m.path)):
+            return None
+        entry = self._blocking_passer(client, far, [
+            other for other in threats if other[3].target_id in passers])
+        if entry is None:
+            return None
+        _, x, y, obj = entry
+        # Alone: nothing else but passers-by is about her or it.
+        if any(other[3].target_id not in passers | {obj.target_id} and
+               min(other[0], max(abs(other[1] - x), abs(other[2] - y))) <=
+               self.PASSER_CLEAR for other in threats):
+            return None
+        resolver = getattr(self.navigation.graph, "highest_level", None)
+        level = resolver(obj.name, map_object_visual_name(client, obj),
+                         map_path=m.path) if resolver else 0
+        if not self._fair_fight(client, obj, level):
+            return None
+        if held != obj.target_id:
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder("navigation-way-approach",
+                         f"target={obj.target_id} level={level} "
+                         f"distance={entry[0]}")
+        self._way_ahead_id = obj.target_id
+        return (m.world_x + x - m.width // 2, m.world_y + y - m.height // 2)
 
     def _pack_in_way(self, client: AtrinikClient, threats, pack, ratio: float) -> bool:
         """Whether she fights the pack that closed her way (_pack_closes_way
@@ -8724,7 +8814,7 @@ class NavigateThenTask(BotTask):
                      f"targets={','.join(map(str, sorted(self._pack_way)))}")
         return True
 
-    def _blocking_passer(self, client: AtrinikClient, near) -> tuple | None:
+    def _blocking_passer(self, client: AtrinikClient, near, behind=()) -> tuple | None:
         """The passer-by among ``near`` that blocks her way, or None.
 
         Only once her own plan has found no way on (NavigateTask's
@@ -8732,7 +8822,9 @@ class NavigateThenTask(BotTask):
         blocks and the live occupants in view now (her goal square left
         open, an NPC's say, unless one of these passers-by stands on it).
         If no way goes round them but one opens with these passers-by's
-        squares open, the first of them along it blocks her."""
+        squares open, the first along it that she cannot go round blocks
+        her. Those ``behind`` (more passers-by, at any distance) are open
+        for that too, each dealt with in its turn, but never the answer."""
         navigation = self.navigation
         goal = self._way_out(client) if navigation._no_route_since else None
         if goal is None or not near:
@@ -8759,14 +8851,19 @@ class NavigateThenTask(BotTask):
             except (AttributeError, ValueError):
                 return []
 
-        if path_to(blocked):
-            return None
-        path = path_to(blocked - set(squares.values()))
-        order = {square: index for index, square in enumerate(path)}
-        return min((entry for entry in near
-                    if squares[entry[3].target_id] in order),
-                   key=lambda entry: order[squares[entry[3].target_id]],
-                   default=None)
+        opened = (set(squares.values()) | {
+            square(entry[1], entry[2]) for entry in behind}) & blocked
+        while opened:
+            path = path_to(blocked - opened)
+            first = next((point for point in path if point in opened), None)
+            if first is None:
+                return None
+            if not path_to(blocked - (opened - {first})):
+                return next((entry for entry in near
+                             if squares[entry[3].target_id] == first), None)
+            # She can go round this one: it is left alone.
+            opened.discard(first)
+        return None
 
     def _seam_retreat_contact(self, client: AtrinikClient) -> bool:
         """Whether she is off the farm map under hostile contact after the
@@ -9340,6 +9437,7 @@ class NavigateThenTask(BotTask):
     async def _defend_walk(self, client: AtrinikClient, *,
                            own_walk: bool, passers: bool) -> bool:
         """_defend_while_navigating's defence, with the walk's terrain lent."""
+        self.navigation.walk_up_to = None
         if not self.combat_approach or not combat_allowed(client):
             # In recall mode (combat_allowed) the farm task only retreats.
             return False
@@ -9364,8 +9462,6 @@ class NavigateThenTask(BotTask):
         destination_node = getattr(
             self.navigation.graph, "nodes", {}).get(
                 self.navigation.destination)
-        global_peaceful = getattr(
-            self.navigation.graph, "peaceful_monster_identities", set())
         for x, y, obj in m.targets(friendly=False):
             distance = max(abs(x - cx), abs(y - cy))
             if other_player(client, obj):
@@ -9378,11 +9474,7 @@ class NavigateThenTask(BotTask):
                 WorldGraph._semantic_name(
                     map_object_visual_name(client, obj)),
             )
-            peaceful = (node is not None and
-                        any(identity in node.peaceful_identities
-                            for identity in identities if identity)) or any(
-                                identity in global_peaceful
-                                for identity in identities if identity)
+            peaceful = peaceful_on(self.navigation.graph, m.path, identities)
             # A matching species is requested only after reaching the
             # authored farm. Treating passive trees/animals on a transit
             # map as targets creates pack-avoid walls and route loops.
@@ -9474,6 +9566,9 @@ class NavigateThenTask(BotTask):
                                            committed_id)
         else:
             self._way_blocker_id = 0
+        if blocker is None and passers_judged:
+            self.navigation.walk_up_to = self._way_blocker_ahead(
+                client, threats, passers, committed_id)
         if committed_id in passers:
             recorder = getattr(client, "record_action", None)
             if recorder is not None:
@@ -13727,12 +13822,10 @@ def dangerous_residents(graph: "WorldGraph", path: str, level: int) -> bool:
     """Whether a hostile resident of ``path`` is one her defence steps away
     from at ``level`` (NavigateThenTask._dangerous, the same rating).
     residents_out_of_league knows only the kinds that out-healed her."""
-    peaceful = graph.peaceful_monster_identities | getattr(
-        graph.nodes.get(path), "peaceful_identities", set())
     return any(graph.monster_level(identity, map_path=path) >=
                level + NavigateThenTask.DANGEROUS_LEVEL_GAP
                for identity in graph.map_monster_levels.get(path, ())
-               if identity not in peaceful)
+               if not peaceful_on(graph, path, (identity,)))
 
 
 def farm_verdict_passes(spot: dict, ratings_known: bool) -> bool:
@@ -16150,6 +16243,7 @@ class FarmCircuitTask(BotTask):
         # ran out of spots) still turns combat mode off for that death.
         self._combat_cleared_after = (self._failure_epoch -
                                       ROUTE_DEATH_VERDICT_WAIT_SECONDS)
+        self._quest_list_hold = False  # _hold_for_quest_list
         self._verdict_hold = False
         # The current run of escaped route failures
         # (_recover_failed_navigation): when it began (or she was last
@@ -17752,6 +17846,37 @@ class FarmCircuitTask(BotTask):
         await self.child._defend_while_navigating(client)
         return True
 
+    @staticmethod
+    def _start_again(navigation: NavigateTask) -> None:
+        """Have a failed walk plan its route afresh."""
+        navigation.status = TaskStatus.READY
+        navigation.error = ""
+        navigation.route = []
+        navigation._issued_goal = None
+        navigation._issued_click = None
+        navigation._last_progress = time.monotonic()
+
+    async def _hold_for_quest_list(self, client: AtrinikClient) -> bool:
+        """Hold a farm walk without a route while her quest list is still to
+        come after a login (dialogue_edges.awaits_journal): an exit that
+        opens with a quest is shut to the planner until then, so the only
+        way to a farm may look closed. She defends herself meanwhile, and
+        a walk that has its route goes on. If the list does not come, the
+        walk is planned without it."""
+        if (self.child is None or self.child.navigation.route or
+                not dialogue_edges.awaits_journal(client, self.graph)):
+            self._quest_list_hold = False
+            return False
+        if not self._quest_list_hold:
+            self._quest_list_hold = True
+            # A path the server still walks for her would go on.
+            await client.clear_actions()
+            client.record_action("farm-quest-list-hold",
+                                 "waiting for her quest list before planning "
+                                 f"the way to {self.child.navigation.destination}")
+        await self.child._defend_while_navigating(client)
+        return True
+
     def _exclude_unreachable_leg(self, client: AtrinikClient,
                                  farm: FarmTask) -> bool:
         """Quarantine an analyzer pick whose map cannot be reached, then reselect."""
@@ -17895,12 +18020,7 @@ class FarmCircuitTask(BotTask):
                 navigation.allow_ranged_hazard_fallback or level < 18):
             return False
         navigation.allow_ranged_hazard_fallback = True
-        navigation.status = TaskStatus.READY
-        navigation.error = ""
-        navigation.route = []
-        navigation._issued_goal = None
-        navigation._issued_click = None
-        navigation._last_progress = time.monotonic()
+        self._start_again(navigation)
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder(
@@ -23297,6 +23417,9 @@ class FarmCircuitTask(BotTask):
                     return
             elif not await self.child.safety.enforce(client):
                 return
+            if (isinstance(farm, FarmTask) and
+                    await self._hold_for_quest_list(client)):
+                return
             # After recall, healing and the low-health retreat had their say:
             # do not walk on across a map that just killed her.
             if (isinstance(farm, FarmTask) and
@@ -23329,6 +23452,10 @@ class FarmCircuitTask(BotTask):
             if self.child.navigation.status == TaskStatus.FAILED:
                 if self._visit is not None:
                     self._end_visit(client, "no-route", back_off=True)
+                    return
+                if dialogue_edges.awaits_journal(client, self.graph):
+                    # A new plan on the way failed without her quest list.
+                    self._start_again(self.child.navigation)
                     return
                 if self._retry_unavoidable_return_route(client):
                     return

@@ -1,7 +1,6 @@
 "use strict";
 // Atrinik observer dashboard. Polls a small live slice of /api/state every
-// second and the heavy lists less often; renders the ground-level map from the
-// runtime face images, statically (no animation), like the graphical client.
+// second and the heavy lists less often. The map is drawn_map.js.
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -16,7 +15,7 @@ function applyStyles(root) {
   root.querySelectorAll("[data-color]").forEach(el => { el.style.color = `#${el.dataset.color}`; });
 }
 
-const LIVE_KEYS = "phase,connected,character,stats,level_progress,target,current_action,task,last_task,map,inventory,inventory_ready,ground,messages,interface,economy,conditions,protections,skills,party,alerts,engine_error";
+const LIVE_KEYS = "phase,connected,character,stats,level_progress,target,current_action,task,last_task,inventory,inventory_ready,ground,messages,interface,economy,conditions,protections,skills,party,alerts,engine_error";
 const SLOW_KEYS = "build,farming_analysis,post_mortems,trends,decisions,actions,quests,quest_journal,navigation_spots,unlocks,key_hunts,equipment,route_blocks,route_learned,dialogue_edges,route_shadow,interpreter,choices,embeddings,internals";
 // Server inventory also carries objects the real client keeps out of the bag.
 const HIDDEN_TYPES = new Set([29, 43, 105, 114]); // spell, skill, poisoning, force
@@ -67,20 +66,6 @@ async function act(button, label, path, data) {
 const task = (button, label, data) => act(button, label, "/api/task", data);
 
 // ---------- face images ----------
-const faces = new Map();
-let redrawQueued = false;
-function face(name) {
-  if (!name) return null;
-  let img = faces.get(name);
-  if (!img) {
-    img = new Image();
-    img.onload = queueRedraw;
-    img.onerror = () => (img.failed = true);
-    img.src = `/api/face/${encodeURIComponent(name)}`;
-    faces.set(name, img);
-  }
-  return img.complete && !img.failed && img.naturalWidth ? img : null;
-}
 const faceUrl = name => (name ? `/api/face/${encodeURIComponent(name)}` : "");
 
 // ---------- header, vitals, automation ----------
@@ -440,7 +425,7 @@ function findPlace(text, spots) {
 let goSquare = null; // The square tapped on the live map: {map, x, y, text}.
 $("#start").onclick = e => task(e.target, "Started: she plays by herself", { type: "autoplay", until_level: 115 });
 $("#stop").onclick = e => task(e.target, "Stopped: she only keeps herself alive", { type: "stop" });
-$("#go-place").oninput = () => { goSquare = null; queueRedraw(); };
+$("#go-place").oninput = () => { goSquare = null; showOnMap(); };
 $("#go-form").onsubmit = e => {
   e.preventDefault();
   const text = $("#go-place").value;
@@ -448,7 +433,7 @@ $("#go-form").onsubmit = e => {
   if (found.error) return toast(found.error, true, 6000);
   const p = found.place;
   task($("#go-form button"), `Going to ${p.name || p.destination}, then back to autoplay`, { type: "navigate", destination: p.destination, x: p.x ?? "", y: p.y ?? "" })
-    .then(ok => { if (ok) { $("#go-place").value = ""; goSquare = null; queueRedraw(); } });
+    .then(ok => { if (ok) { $("#go-place").value = ""; goSquare = null; showOnMap(); } });
 };
 function renderCharacter() {
   const s = live.stats || {};
@@ -468,110 +453,93 @@ function renderCharacter() {
   $("#depletion").classList.toggle("warn-text", !!cond.depletion_points_known && cond.depletion_points > 0);
 }
 
-// ---------- map: static isometric ground level ----------
-const TW = 48, TH = 24, HALF_W = TW / 2, HALF_H = TH / 2;
-let zoom = 0; // 0 = fit
-const canvas = $("#map"), ctx = canvas.getContext("2d");
-let mapLayout = null;
-function queueRedraw() { if (!redrawQueued) { redrawQueued = true; requestAnimationFrame(() => { redrawQueued = false; drawMap(); }); } }
-function drawMap() {
-  const m = live.map;
-  if (!m || !m.tiles) return;
-  const w = m.width, h = m.height, top = 72; // headroom for tall sprites
-  const width = (w + h) * HALF_W, height = (w + h) * HALF_H + top + 8;
-  if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
-  const ox = h * HALF_W, oy = top;
-  mapLayout = { ox, oy, w, h };
-  ctx.fillStyle = "#070909";
-  ctx.fillRect(0, 0, width, height);
-  ctx.imageSmoothingEnabled = false;
-  const tiles = [...m.tiles].sort((a, b) => a.x + a.y - (b.x + b.y) || a.x - b.x);
-  const targetId = live.target && live.target.id;
-  const labels = [];
-  for (const t of tiles) {
-    const sx = ox + (t.x - t.y) * HALF_W - HALF_W, sy = oy + (t.x + t.y) * HALF_H;
-    if (!t.objects.length) continue;
-    for (const o of [...t.objects].sort((a, b) => a.layer - b.layer)) {
-      const img = face(o.face);
-      if (!img) continue;
-      // Bottom-align to the tile, centred horizontally, like the client.
-      ctx.drawImage(img, sx + (TW - img.width) / 2, sy + TH - img.height);
-    }
-    if (t.fogged) fog(sx, sy);
-    const creature = [...t.objects].reverse().find(o => o.name && o.layer % 7 === 5);
-    const isTarget = targetId && t.objects.some(o => o.target_id === targetId);
-    if (t.player) outline(sx, sy, "#d9ad5b", 2);
-    else if (isTarget) outline(sx, sy, "#ff4b3e", 2);
-    if (goSquare && goSquare.map === m.path && goSquare.x === t.world_x && goSquare.y === t.world_y) outline(sx, sy, "#6ba9c7", 3);
-    if (creature && !t.player) {
-      const hostile = t.objects.some(o => o.target && !o.friendly);
-      const friendly = t.objects.some(o => o.friendly);
-      dot(sx, sy, hostile ? "#e0675b" : friendly ? "#63c08a" : "#9aa4a1");
-      labels.push([creature.name, sx + HALF_W, sy - 30, hostile]);
-    }
-  }
-  if ($("#show-names").checked) {
-    ctx.font = "11px Inter, sans-serif";
-    ctx.textAlign = "center";
-    for (const [name, x, y, hostile] of labels) {
-      ctx.lineWidth = 3; ctx.strokeStyle = "rgba(0,0,0,.85)"; ctx.strokeText(name, x, y);
-      ctx.fillStyle = hostile ? "#ff9b90" : "#e8e4d6"; ctx.fillText(name, x, y);
-    }
-  }
-  applyZoom();
+// ---------- map (drawn_map.js, docs/LIVE_MAP.md) ----------
+// One drawing, on the Live view or, small, on the Mind view.
+const MAP_RETRY_MS = 10000;
+let drawn = null, mapOpening = false, mapRetry = 0;
+let mapDrew = false; // Whether this browser has shown one: then it can.
+let mapTrouble = false; // From a failure until the next map: its note stays meanwhile.
+function placeMap(element) {
+  const home = mindShown() ? $("#m-map-open") : $("#map-wrap");
+  if (element.parentElement === home) return;
+  home.prepend(element);
+  tipFor(null);
+  mapDrew = true;
+  mapTrouble = false;
+  mapNote("");
 }
-function outline(sx, sy, color, width) {
-  ctx.beginPath();
-  ctx.moveTo(sx + HALF_W, sy); ctx.lineTo(sx + TW, sy + HALF_H); ctx.lineTo(sx + HALF_W, sy + TH); ctx.lineTo(sx, sy + HALF_H); ctx.closePath();
-  ctx.lineWidth = width; ctx.strokeStyle = color; ctx.stroke();
+function showOnMap() {
+  if (!drawn) return;
+  const t = live.target, m = live.map || {};
+  drawn.place();
+  drawn.show({
+    names: $("#show-names").checked && !mindShown(),
+    target: t && t.id ? { id: t.id, name: clean(t.name), health: t.hp } : undefined,
+    marked: goSquare && goSquare.map === m.path ? [goSquare.x, goSquare.y] : undefined,
+  });
 }
-// Remembered but not currently visible ground, dimmed like the client.
-function fog(sx, sy) {
-  ctx.beginPath();
-  ctx.moveTo(sx + HALF_W, sy); ctx.lineTo(sx + TW, sy + HALF_H); ctx.lineTo(sx + HALF_W, sy + TH); ctx.lineTo(sx, sy + HALF_H); ctx.closePath();
-  ctx.fillStyle = "rgba(4, 6, 8, 0.55)"; ctx.fill();
+// What stands in the map's place while there is none. The small map is a
+// button, so what it says goes into its name.
+function mapNote(text, again = false) {
+  $("#map-again").hidden = !again;
+  if ($("#map-note p").textContent === text) return;
+  $("#map-note").hidden = $("#m-map-note").hidden = !text;
+  $("#map-note p").textContent = $("#m-map-note").textContent = text;
+  $("#m-map-open").setAttribute("aria-label", text ? `Open the live map. ${text}` : "Open the live map");
 }
-function dot(sx, sy, color) { ctx.beginPath(); ctx.arc(sx + HALF_W, sy + HALF_H, 3, 0, 7); ctx.fillStyle = color; ctx.fill(); }
-function applyZoom() {
-  const wrap = $("#map-wrap");
-  // Fit may go down to a quarter: on a phone the whole map then shows.
-  const fit = Math.max(0.25, Math.min((wrap.clientWidth - 8) / canvas.width, (wrap.clientHeight - 8) / canvas.height));
-  const scale = zoom === 0 ? fit : Math.max(0.25, fit * Math.pow(1.35, zoom));
-  canvas.style.width = `${canvas.width * scale}px`;
-  canvas.style.height = `${canvas.height * scale}px`;
+function canDraw() {
+  const gl = window.WebAssembly && document.createElement("canvas").getContext("webgl2");
+  if (gl) gl.getExtension("WEBGL_lose_context")?.loseContext();
+  return !!gl;
 }
-function tileAt(event) {
-  if (!mapLayout) return null;
-  const r = canvas.getBoundingClientRect();
-  const px = ((event.clientX - r.left) * canvas.width) / r.width - mapLayout.ox;
-  const py = ((event.clientY - r.top) * canvas.height) / r.height - mapLayout.oy;
-  const x = Math.floor((px / HALF_W + py / HALF_H) / 2), y = Math.floor((py / HALF_H - px / HALF_W) / 2);
-  if (x < 0 || y < 0 || x >= mapLayout.w || y >= mapLayout.h) return null;
-  return (live.map.tiles || []).find(t => t.x === x && t.y === y) || null;
+function mapFailed(reason) {
+  console.warn("the map:", reason);
+  drawn = null;
+  mapTrouble = true;
+  tipFor(null);
+  mapNote("The map is not working. It is tried again every few seconds; if that does not help, reload the page. Everything else here still works.", true);
+  clearTimeout(mapRetry);
+  mapRetry = setTimeout(openMap, MAP_RETRY_MS);
 }
-canvas.addEventListener("mousemove", e => {
-  const t = tileAt(e), tip = $("#map-tip");
+async function openMap() {
+  clearTimeout(mapRetry);
+  if (drawn || mapOpening) return;
+  if (!mapDrew && !canDraw()) return mapNote("The map cannot be drawn in this browser: it needs WebGL 2 and WebAssembly. Everything else here still works.", true);
+  mapOpening = true;
+  if (!mapTrouble) mapNote("Loading the map…");
+  try {
+    const { openDrawnMap } = await import("/drawn_map.js");
+    drawn = await openDrawnMap({
+      place: placeMap,
+      shown: () => (mindShown() ? $("#m-map-open") : $("#map-wrap")).offsetParent !== null,
+      pointed: (_, square, x, y) => tipFor(square, x, y),
+      chosen: (path, square) => chooseSquare(path, square.x, square.y),
+      none: () => { mapTrouble = false; mapNote("She is not on a map yet."); },
+      failed: mapFailed,
+    });
+    showOnMap();
+  } catch (e) { mapFailed(e.message); } finally { mapOpening = false; }
+}
+$("#map-again").onclick = openMap;
+// What is on a square, {x, y, own, named: [{name, health}]}, at the pointer.
+function tipFor(t, x, y) {
+  const tip = $("#map-tip");
   if (!t) { tip.style.display = "none"; return; }
-  const names = t.objects.filter(o => o.name).map(o => `${esc(o.name)}${o.hp ? ` (${o.hp}%)` : ""}`);
-  tip.innerHTML = `<b>${t.world_x}, ${t.world_y}</b>${t.player ? " · Sera" : ""}${names.length ? `<br>${names.join("<br>")}` : ""}<br><span class="muted">Click to choose it for Go here</span>`;
+  const names = t.named.map(o => `${esc(o.name)}${o.health ? ` (${o.health}%)` : ""}`);
+  tip.innerHTML = `<b>${t.x}, ${t.y}</b>${t.own ? " · Sera" : ""}${names.length ? `<br>${names.join("<br>")}` : ""}<br><span class="muted">Click to choose it for Go here</span>`;
   const wr = $("#map-wrap").getBoundingClientRect();
-  tip.style.left = `${e.clientX - wr.left + 14}px`;
-  tip.style.top = `${e.clientY - wr.top + 14}px`;
+  tip.style.left = `${x - wr.left + 14}px`;
+  tip.style.top = `${y - wr.top + 14}px`;
   tip.style.display = "block";
-});
-canvas.addEventListener("mouseleave", () => ($("#map-tip").style.display = "none"));
-canvas.addEventListener("click", e => {
-  const t = tileAt(e);
-  if (!t || !live.map.path) return;
-  // Only chosen: she goes once Go here is pressed.
-  goSquare = { map: live.map.path, x: t.world_x, y: t.world_y, text: `Square ${t.world_x}, ${t.world_y} · ${clean(live.map.name) || live.map.path}` };
+}
+// Only chosen: she goes once Go here is pressed.
+function chooseSquare(map, x, y) {
+  goSquare = { map, x, y, text: `Square ${x}, ${y} · ${((live.map || {}).path === map && clean(live.map.name)) || map}` };
   $("#go-place").value = goSquare.text;
-  queueRedraw();
-});
-$$("[data-zoom]").forEach(b => (b.onclick = () => { const d = +b.dataset.zoom; zoom = d === 0 ? 0 : zoom + d; applyZoom(); }));
-$("#show-names").onchange = queueRedraw;
-// The map refits whenever its room changes: the window, a drawer or the dock.
-new ResizeObserver(() => applyZoom()).observe($("#map-wrap"));
+  showOnMap();
+}
+$$("[data-zoom]").forEach(b => (b.onclick = () => drawn && drawn.resize(+b.dataset.zoom)));
+$("#show-names").onchange = showOnMap;
 
 // ---------- underfoot ----------
 function renderGround() {
@@ -1568,11 +1536,11 @@ function setView(view, save = true, init = false) {
   document.body.classList.toggle("view-live", !showMind);
   $$("[data-view]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.view === (showMind ? "mind" : "live"))));
   if (save) { try { localStorage.setItem(VIEW_KEY, showMind ? "mind" : "live"); } catch { /* private mode: not kept */ } }
-  if (showMind) { mind.slowSig = ""; mind.nowSig = ""; renderMindNow(); renderMindSlow(); renderMindGuidance(); pollMind(true); return; }
+  if (showMind) { mind.slowSig = ""; mind.nowSig = ""; renderMindNow(); renderMindSlow(); renderMindGuidance(); pollMind(true); showOnMap(); return; }
   // Back to the map: it refits, and an open panel refreshes (and an open
   // Chat panel is read), as when a drawer opens. At load, classes only:
   // the panels poll on their own once the script has loaded.
-  applyZoom();
+  showOnMap();
   if (init) return;
   if (document.body.classList.contains("right-open")) panelShown(activeTab());
   else layoutChanged();
@@ -1598,13 +1566,6 @@ function fill(el, rows, none) { el.replaceChildren(...(rows.length ? rows : [emp
 function fact(dl, label, value, cls) { if (value == null || value === "") return; dl.append(node("dt", "", label), node("dd", cls || "", value)); }
 
 // ----- Now -----
-const miniMap = $("#m-map"), miniCtx = miniMap.getContext("2d");
-// The small map is the live map's own drawing, copied.
-function copyMiniMap() {
-  if (!mindShown() || !canvas.width) return;
-  if (miniMap.width !== canvas.width || miniMap.height !== canvas.height) { miniMap.width = canvas.width; miniMap.height = canvas.height; }
-  miniCtx.drawImage(canvas, 0, 0);
-}
 // bar() as nodes: a label and a bar whose width is set through CSSOM.
 function vitalNode(label, value, max, cls) {
   const pct = Math.max(0, Math.min(100, ((+value || 0) / Math.max(1, +max || 1)) * 100));
@@ -1623,7 +1584,6 @@ function renderMindNow() {
   const s = live.stats || {}, m = live.map || {}, lp = live.level_progress || {};
   if (m.path && m.name) mapNames.set(m.path, clean(m.name));
   if (!mindShown()) return;
-  copyMiniMap();
   // A new map of hers: the graph marks (and first opens) where she is.
   if (m.path && mind.knowledge && mind.model && mind.hereAt !== m.path) { mind.hereAt = m.path; renderMindKnowledge(); }
   // Rebuilt only when what it shows changes, not on every pulse.
@@ -2079,11 +2039,13 @@ function knowledgeModel() {
   };
   for (const key of Object.keys(TOPICS)) add(`topic:${key}`, "topic", TOPICS[key], { topic: true });
   const byWorld = new Map(), bySource = new Map();
+  // World knowledge is kept without markup and blank lines, readings are not.
+  const opening = t => clean(t).replace(/\s+/g, " ").trim().slice(0, 60);
   for (const w of k.world || []) {
     const kind = w.kind === "digest" ? "journal" : KNOW_KINDS[w.kind] ? w.kind : "reading";
     const id = kind === "journal" ? `journal:${w.id}` : `${kind}:${w.source_key || w.id}`;
     const n = add(id, kind, kind === "journal" ? `Journal, ${when(w.first_at)}` : (w.name || (w.map ? placeName(w.map) : KNOW_KINDS[kind][0].replace(/s$/, ""))));
-    n.texts.push({ text: w.summary || w.text, full: w.text, cut: w.summary ? 0 : w.cut || 0, at: w.last_at, by: w.read_by });
+    n.texts.push({ text: w.text, summary: w.summary, at: w.last_at, by: w.read_by });
     n.at = Math.max(n.at || 0, w.last_at || 0);
     if (w.map) n.map = w.map;
     readOn(n, w);
@@ -2097,10 +2059,8 @@ function knowledgeModel() {
     // A text kept as world knowledge too is one node, not two.
     const twin = bySource.get(o.source_key);
     if (twin && !twin.startsWith("reading:")) {
-      const n = nodes.get(twin), same = n.texts.find(t => (t.full || "").slice(0, 60) === (o.text || "").slice(0, 60));
-      if (!same) n.texts.push({ text: o.text, full: o.text, at: o.last_at });
-      // The whole text, where the other row had only its start.
-      else if (same.cut) Object.assign(same, { text: o.text, full: o.text, cut: 0 });
+      const n = nodes.get(twin), same = n.texts.find(t => opening(t.text) === opening(o.text));
+      if (!same) n.texts.push({ text: o.text, at: o.last_at });
       counted(n, o);
       continue;
     }
@@ -2641,7 +2601,7 @@ function showTip(ele, p) {
   else {
     const v = model.nodes.get(ele.id());
     if (!v) return;
-    const words = (v.texts.find(t => t.text) || {}).text || v.meta[0] || "";
+    const first = v.texts.find(t => t.text) || {}, words = first.summary || first.text || v.meta[0] || "";
     tip.replaceChildren(node("b", "", v.label), node("small", "muted", `${KNOW_KINDS[v.kind][0].replace(/s$/, "")}${ele.data("count") ? ` · ${ele.data("count")} inside` : ""}`), ...(words ? [node("span", "", shorten(clean(words), 160))] : []));
   }
   tip.hidden = false;
@@ -2770,7 +2730,25 @@ function renderGraphBound() {
   note.textContent = out.length ? `Not everything is drawn, only ${out.join(", ")}; the rest is in her memory.` : "";
   note.hidden = !out.length;
 }
-const wholeText = t => `${clean(t.text)}${t.cut ? `… (${t.cut.toLocaleString()} more characters in her memory)` : ""}`;
+// A node's texts in full, each after its summary: `most` of them, the rest
+// behind a button. What did not come with the answer is only counted.
+const textsOpen = new Set();
+function wholeTexts(v, most, redraw) {
+  const texts = v.texts.filter(t => t.text), out = [];
+  const shown = textsOpen.has(v.id) ? texts : texts.slice(0, most);
+  for (const t of shown) {
+    if (t.summary && t.summary !== t.text) out.push(node("p", "", `In short: ${clean(t.summary)}`));
+    out.push(node("p", "", clean(t.text)));
+  }
+  if (texts.length > shown.length) {
+    const all = node("button", "secondary small", `Show ${texts.length - shown.length} more`);
+    all.type = "button";
+    all.onclick = () => { textsOpen.add(v.id); redraw(); };
+    out.push(all);
+  }
+  if (v.more) out.push(node("small", "muted", `and ${v.more} earlier text${v.more === 1 ? "" : "s"} in her memory`));
+  return out;
+}
 function linkChips(label, ids, model) {
   const row = node("div", "m-links"), most = 24;
   row.append(node("small", "muted", label));
@@ -2798,6 +2776,9 @@ function renderGraphDetail() {
     const at = document.activeElement, inside = at !== box && box.contains(at), fold = inside && at.dataset.fold;
     box.dataset.sig = sig;
     box.replaceChildren(...parts);
+    // Another entry starts at its top; a redraw keeps the reading place.
+    if (box.dataset.entry !== String(mind.selected)) box.scrollTop = 0;
+    box.dataset.entry = String(mind.selected);
     if (inside) ((fold && $("#m-graph-detail [data-fold]")) || box).focus({ preventScroll: true });
   };
   const v = model && tree && tree.nodes.get(mind.selected);
@@ -2830,9 +2811,8 @@ function renderGraphDetail() {
     sig.push(page.key, page.updated_at);
   }
   for (const m of v.meta.slice(0, 6)) parts.push(node("small", "", m));
-  for (const t of v.texts.slice(0, 6)) if (t.text) parts.push(node("p", "", wholeText(t)));
-  const more = Math.max(0, v.texts.length - 6) + (v.more || 0);
-  if (more) parts.push(node("small", "muted", `and ${more} earlier text${more === 1 ? "" : "s"} in her memory`));
+  parts.push(...wholeTexts(v, 6, renderGraphDetail));
+  sig.push(textsOpen.has(v.id), v.more);
   // What it holds, then its links by what they mean.
   const rows = new Map(), note = (label, id) => { if (!rows.has(label)) rows.set(label, new Set()); rows.get(label).add(id); };
   if (group) for (const x of tree.nodes.keys()) if (tree.parentOf(x) === v.id) note("Inside", x);
@@ -2852,7 +2832,7 @@ function renderLore() {
   const model = mind.model;
   if (!model) return;
   const q = $("#m-lore-search").value.trim().toLowerCase();
-  const matches = v => !q || [v.label, ...v.meta, ...v.texts.map(t => t.text), placeLabel(v.map)].join(" ").toLowerCase().includes(q);
+  const matches = v => !q || [v.label, ...v.meta, ...v.texts.map(t => `${t.summary || ""} ${t.text}`), placeLabel(v.map)].join(" ").toLowerCase().includes(q);
   const groups = LORE_ORDER.map(kind => [kind, [...model.nodes.values()].filter(v => v.kind === kind && !v.hub && matches(v)).sort((a, b) => (b.at || 0) - (a.at || 0))]).filter(([, list]) => list.length);
   const k = mind.knowledge || {};
   const wc = k.world_counts || {}, total = Object.values(wc).reduce((a, b) => a + b, 0);
@@ -2879,9 +2859,7 @@ function renderLore() {
       }
       row.append(head);
       for (const m of v.meta) row.append(node("small", "", m));
-      for (const t of v.texts.slice(0, 3)) if (t.text) row.append(node("p", "", wholeText(t)));
-      const more = Math.max(0, v.texts.length - 3) + (v.more || 0);
-      if (more) row.append(node("small", "muted", `and ${more} more text${more === 1 ? "" : "s"}`));
+      row.append(...wholeTexts(v, 3, renderLore));
       inner.append(row);
     }
     if (list.length > most) {
@@ -3224,11 +3202,12 @@ async function pollLive() {
   if (liveBusy) return;
   liveBusy = true;
   try {
-    const r = await fetch(`/api/state?include=${LIVE_KEYS},map_revision`, { cache: "no-store" });
+    const r = await fetch(`/api/state?include=${LIVE_KEYS}`, { cache: "no-store" });
     if (!r.ok) throw Error(`${r.status} ${r.statusText}`);
-    live = await r.json();
-    if (Number.isInteger(live.map_revision)) pulseRevision = live.map_revision;
-    renderHeader(); renderAlerts(); renderVitals(); renderTask(); renderCharacter(); drawMap(); renderGround(); renderInventory(); renderChat(); renderSlowLists(); renderReadingLast(); renderMindNow();
+    const next = await r.json();
+    next.map = live.map || {}; // The pulse brings it.
+    live = next;
+    renderHeader(); renderAlerts(); renderVitals(); renderTask(); renderCharacter(); showOnMap(); renderGround(); renderInventory(); renderChat(); renderSlowLists(); renderReadingLast(); renderMindNow();
   } catch (e) {
     $("#connection").textContent = `Dashboard offline (${e.message})`;
     $("#connection-dot").classList.remove("on");
@@ -3250,26 +3229,20 @@ async function pollSlow() {
   } finally { slowBusy = false; }
 }
 // The live pulse (GET /api/live): her position, vitals, action and task
-// four times a second, with the map's tiles only when they changed. The
-// full live slice above stays at once a second: it is the costly one.
+// four times a second. The full live slice above stays at once a second: it
+// is the costly one. The map polls for itself (drawn_map.js).
 const PULSE_MS = 250;
-let pulseRevision = null;
 async function pollPulse() {
   if (document.hidden || liveBusy || !live.phase) return;
-  const r = await fetch(`/api/live${pulseRevision === null ? "" : `?map_revision=${pulseRevision}`}`, { cache: "no-store" });
+  const r = await fetch("/api/live", { cache: "no-store" });
   if (!r.ok) return;
-  const pulse = await r.json();
-  // Never an older map than the page has: the 1 s poll may have
-  // brought a newer one while this pulse was on its way.
-  if (pulse.map && pulseRevision !== null && pulse.map_revision <= pulseRevision) delete pulse.map;
-  if (pulse.map) pulseRevision = pulse.map_revision;
-  delete pulse.map_revision;
-  Object.assign(live, pulse);
-  renderHeader(); renderVitals(); renderTask(); if (pulse.map) drawMap(); renderMindNow();
+  Object.assign(live, await r.json());
+  renderHeader(); renderVitals(); renderTask(); showOnMap(); renderMindNow();
 }
 (function pulseTick() {
   setTimeout(() => pollPulse().catch(() => {}).finally(pulseTick), PULSE_MS);
 })();
 pollLive(); pollSlow();
+openMap();
 setInterval(pollLive, 1000);
 setInterval(pollSlow, 5000);

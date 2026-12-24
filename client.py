@@ -48,6 +48,7 @@ from .owner_watch import OwnerWatchRecorder, name_digest
 from .owner_watch import capture as owner_watch_capture
 from .terrain import FightRecorder
 from . import route_events, route_shadow, route_variety
+from .scene_feed import SceneFeed
 from . import storage
 from .self_improvement import PLAYER_CHANNELS, from_server
 from .trends import Trends
@@ -631,9 +632,8 @@ class AtrinikClient:
         # pace instead of one step per acknowledgement. Any other buffered
         # action clears them first (send), so nothing waits behind a walk.
         self.walk_queue: list[tuple[str, int, int]] = []
-        # Counts the map updates she has applied: the dashboard's live pulse
-        # (web_server.Dashboard.pulse) sends the tiles only when it moved.
-        self.map_revision = 0
+        # The packets behind her map, for the dashboard's drawing of it.
+        self.scene_feed = SceneFeed()
         # A map update put her somewhere the queued walk did not lead: the
         # map handler clears the rest at once (_note_walk_position).
         self.walk_diverged = False
@@ -2280,6 +2280,7 @@ class AtrinikClient:
         self.walk_finished = None
         self.state.map = MapState(width=self.config.map_width,
                                   height=self.config.map_height)
+        self.scene_feed.reset()
         if self.config.transport not in ("auto", "quic"):
             raise ValueError("Classic protocol requires encrypted QUIC")
         if not self.config.certificate_sha256:
@@ -2348,17 +2349,20 @@ class AtrinikClient:
             try:
                 await self.connect()
                 keepalive = asyncio.create_task(self._keepalive_loop())
+                quest_list = asyncio.create_task(self._quest_list_loop())
                 try:
                     await self._read_loop()
                 finally:
                     keepalive.cancel()
-                    # Its outcome never replaces the read loop's: a failure
-                    # of its own is only logged.
-                    outcome, = await asyncio.gather(
-                        keepalive, return_exceptions=True)
-                    if (isinstance(outcome, BaseException) and
-                            not isinstance(outcome, asyncio.CancelledError)):
-                        log.warning("keepalive task failed: %r", outcome)
+                    quest_list.cancel()
+                    # Their outcome never replaces the read loop's: a failure
+                    # of their own is only logged.
+                    outcomes = await asyncio.gather(
+                        keepalive, quest_list, return_exceptions=True)
+                    for name, outcome in zip(("keepalive", "quest list"), outcomes):
+                        if (isinstance(outcome, BaseException) and
+                                not isinstance(outcome, asyncio.CancelledError)):
+                            log.warning("%s task failed: %r", name, outcome)
             except asyncio.CancelledError:
                 raise
             except (ConnectionError, asyncio.IncompleteReadError, OSError, ProtocolError) as exc:
@@ -2402,6 +2406,29 @@ class AtrinikClient:
                 continue
             try:
                 await self.send_keepalive()
+            except ConnectionError:
+                # The read loop sees the same failure and reconnects.
+                return
+
+    # The login's request for her quest list is asked again this often until
+    # the list arrives.
+    QUEST_LIST_RETRY_SECONDS = 5.0
+    # When her last login asked for it (monotonic).
+    quest_list_since = float("-inf")
+
+    async def _quest_list_loop(self) -> None:
+        """Ask for her quest list again until it has arrived, for one
+        connection. Exits that open with a quest stay shut to her planner
+        without it, and a login asked for it only once. Live, on 2026-12-24,
+        her best farm was behind one, and every map of it was set aside
+        as unreachable."""
+        while not self._closed:
+            await asyncio.sleep(self.QUEST_LIST_RETRY_SECONDS)
+            if (self.state.phase != "playing" or self.writer is None or
+                    self.state.quests_loaded):
+                continue
+            try:
+                await self.request_quests()
             except ConnectionError:
                 # The read loop sees the same failure and reconnects.
                 return
@@ -2533,6 +2560,8 @@ class AtrinikClient:
         }
         handler = handlers.get(packet_type)
         if handler is None:
+            if packet_type in (c.C_CELESTIAL, c.C_CELESTIAL_STRUCTURE):
+                self.scene_feed.sky(packet_type, data)
             await self.emit("packet_ignored", (packet_type, len(data)))
             return
         await handler(Cursor(data), data)
@@ -2676,6 +2705,7 @@ class AtrinikClient:
         self.heal_waiting_until = 0.0
         self.state.phase = "playing"
         self.state.quests_loaded = False
+        self.quest_list_since = time.monotonic()
         self.state.inventories.setdefault(self.state.player_tag, [])
         await self.emit("playing", {
             "name": self.state.player_name, "tag": self.state.player_tag,
@@ -4419,6 +4449,7 @@ class AtrinikClient:
         m = self.state.map.staged_copy()
         game_seconds = self.state.game_seconds
         game_millis_per_minute = self.state.game_millis_per_minute
+        timed = False
         while cur.remaining:
             kind = cur.u8()
             if kind == 1:
@@ -4431,9 +4462,12 @@ class AtrinikClient:
                 self._map_string(cur, 4095); self._map_string(cur, 4095)
             elif kind == 5:
                 game_seconds, game_millis_per_minute = cur.u64(), cur.u32()
+                timed = True
             else:
                 raise ProtocolError(f"unknown mapstats field {kind}")
         self.state.map = m
+        if timed:
+            self.scene_feed.time(game_seconds, game_millis_per_minute)
         self.state.game_seconds = game_seconds
         self.state.game_millis_per_minute = game_millis_per_minute
 
@@ -4482,6 +4516,7 @@ class AtrinikClient:
                     # A soft clear is the client's fog-of-war transition.
                     remembered = self._map_tile_copy(tiles, x, y)
                     remembered.remember_as_fog()
+                    remembered.cleared = True
                 continue
             if values & c.MAP2_MASK_HARD_CLEAR:
                 raise ProtocolError("invalid MAP2 hard clear")
@@ -4492,6 +4527,9 @@ class AtrinikClient:
                 fog_value = body.u8()
                 if fog_value > 1: raise ProtocolError("invalid MAP2 fow")
                 fogged = bool(fog_value)
+                if tile.cleared:
+                    tile.unlisted = frozenset(tile.objects)
+                tile.fog_told, tile.cleared = True, False
             # Signed Q4.11 environment radiance (2048 is daylight).
             if values & c.MAP2_MASK_LIGHT_LEVEL: tile.darkness[0] = body.i16()
             if values & c.MAP2_MASK_LIGHT_LEVEL_MORE:
@@ -4500,6 +4538,7 @@ class AtrinikClient:
             if count > c.MAP2_REAL_LAYERS: raise ProtocolError("too many MAP2 layers")
             seen=set()
             for _ in range(count):
+                start = body.pos
                 layer=body.u8()
                 if layer == c.MAP_LAYER_CLEAR:
                     layer=body.u8()
@@ -4542,6 +4581,9 @@ class AtrinikClient:
                         if (not radius or emitter & c.MAP2_EMITTER_RESERVED or
                                 radius < 0 and (emitter & c.MAP2_EMITTER_FLICKER or any(rgb))):
                             raise ProtocolError("invalid MAP2 emitter")
+                obj.wire = body.data[start:body.pos]
+                if tile.unlisted:
+                    tile.unlisted -= {layer}
                 tile.objects[layer]=obj
             ext=body.u8()
             if ext & ~(c.MAP_EXT_ANIM|c.MAP_EXT_LIGHT_RGB|c.MAP_EXT_LOCAL_LIGHT|c.MAP_EXT_OCCLUDER): raise ProtocolError("unknown MAP2 tile flags")
@@ -4563,6 +4605,7 @@ class AtrinikClient:
             if ext & c.MAP_EXT_LOCAL_LIGHT:
                 # Coarse per-sublayer local light: a signed 5-bit level
                 # (-16 is invalid), the tli bit, a reserved bit, vision floor.
+                start = body.pos
                 levels=body.u8()
                 if not 1 <= levels <= 7: raise ProtocolError("invalid MAP2 local light")
                 for _ in range(levels):
@@ -4570,11 +4613,14 @@ class AtrinikClient:
                     if (value & c.MAP2_LOCAL_LIGHT_RESERVED or
                             value & c.MAP2_LOCAL_LIGHT_LEVEL_MASK == 0x10):
                         raise ProtocolError("invalid MAP2 local light")
+                tile.local_wire = body.data[start:body.pos]
             if ext & c.MAP_EXT_OCCLUDER:
+                start = body.pos
                 occluder, _horizontal, vertical=body.u16(), body.u16(), body.u8()
                 if (occluder & c.MAP2_OCCLUDER_RESERVED or
                         vertical & c.MAP2_OCCLUDER_VERTICAL_RESERVED):
                     raise ProtocolError("invalid MAP2 occluder")
+                tile.occluder_wire = body.data[start:body.pos]
             # Fog applies after the record: remembered geometry may remain,
             # but it must never remain an actionable target identity.
             if fogged:
@@ -4667,7 +4713,8 @@ class AtrinikClient:
             if sequence == total:
                 self._map_pending=None; self.state.map=m
             else:
-                self._map_pending=(m,total,sequence+1,px,py,sublayer,declared,old_path); return
+                self._map_pending=(m,total,sequence+1,px,py,sublayer,declared,old_path)
+                self.scene_feed.part(cur.data, first=False); return
         else:
             if 0 not in depths: raise ProtocolError("MAP2 full update missing depth zero")
             # A fully validated complete header supersedes an interrupted
@@ -4678,13 +4725,15 @@ class AtrinikClient:
             # Full headers declare the active set; stale linked levels lose authority.
             m.level_tiles={d:m.level_tiles.get(d,{}) for d in depths}; m.tiles=m.level_tiles[0]
             if marker:
-                self._map_pending=(m,marker,1,px,py,sublayer,depths,old_path); return
+                self._map_pending=(m,marker,1,px,py,sublayer,depths,old_path)
+                self.scene_feed.part(cur.data, first=True); return
             self.state.map=m
+        # Nothing may await between the new map and this (scene_feed.py).
+        self.scene_feed.publish(cur.data, m, first=update != c.MAP_PARTIAL)
         self._publish_tile_animations(m)
         # The owner watch's frame of this generation (owner_watch.py):
         # behind its flag, never raises.
         owner_watch_capture(self, m)
-        self.map_revision += 1
         self._note_position(m)
         await self._settle_walk()
         self._observe_map_change(old_path, m)

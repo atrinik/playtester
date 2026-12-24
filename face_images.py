@@ -11,6 +11,7 @@ from __future__ import annotations
 import mmap
 import re
 import threading
+import zlib
 from pathlib import Path
 
 FACE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,127}")
@@ -27,6 +28,7 @@ class FaceImages:
         self._index: dict[str, tuple[int, int]] | None = None
         self._animations: dict[str, str] | None = None
         self._data: mmap.mmap | None = None
+        self._lists: tuple[bytes, bytes] | None = None
 
     def _load(self) -> None:
         if self._index is not None:
@@ -78,6 +80,33 @@ class FaceImages:
         if name in self._index:
             return name
         return self._animations.get(name, "") if name in self._animations else ""
+
+    def server_lists(self) -> tuple[bytes, bytes]:
+        """The server's lists of faces and animations (its ``bmaps`` and
+        ``anims`` files), which tell what the numbers in its packets mean:
+        size, checksum and name of each face, and the face numbers of each
+        animation. Reads every image the first time: call it in a thread."""
+        self._load()
+        with self._lock:
+            if self._lists is None:
+                view = memoryview(self._data)
+                faces = "".join(
+                    f"{size:x} {zlib.crc32(view[start:start + size], 1):x} {name}\n"
+                    for name, (start, size) in self._index.items())
+                self._lists = faces.encode(), self._server_animations().encode()
+            return self._lists
+
+    def _server_animations(self) -> str:
+        numbers = {name: str(number) for number, name in enumerate(self._index)}
+        lines = []
+        path = self.runtime_root / "lib" / "animations"
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if line:
+                # Like the server, a face it does not have is its first one.
+                lines.append(line if line == "mina" or line.startswith(("anim ", "facings "))
+                             else numbers.get(line, "0"))
+        return "".join(f"{line}\n" for line in lines)
 
     def png(self, name: str) -> bytes | None:
         face = self.resolve(name)

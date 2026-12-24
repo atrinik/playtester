@@ -1380,7 +1380,7 @@ dashboard shows the queue and never changes it.
 - **Rendering.** All game-derived text is escaped with `esc`
   (`web_static/app.js:8`) or built as text nodes; bodies are never
   rendered as Markdown. Every response gains a Content-Security-Policy
-  (`default-src 'self'; script-src 'self'; object-src 'none';
+  (`default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none';
   frame-ancestors 'none'`). Its default `style-src` blocks inline `style=`
   attributes, which existing panels use (`app.js:83`, `:280`, `:294`,
   `:488`), so F1 converts them to CSSOM assignments as `app.js:101` already

@@ -630,75 +630,16 @@ class LivePulseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b" 200 ", head.split(b"\r\n")[0])
         return json.loads(body)
 
-    async def test_the_pulse_sends_the_map_only_when_it_changed(self):
+    async def test_the_pulse_says_where_she_is_and_not_what_she_sees(self):
         first = await self.get("/api/live")
         self.assertEqual((first["map"]["x"], first["map"]["y"]), (5, 6))
+        self.assertNotIn("tiles", first["map"])
         self.assertEqual(first["phase"], "playing")
         for key in ("stats", "target", "current_action", "task", "level_progress"):
             self.assertIn(key, first)
         # Never her items, messages or plans.
         for key in ("inventory", "messages", "ground", "decisions", "actions"):
             self.assertNotIn(key, first)
-        revision = first["map_revision"]
-        same = await self.get(f"/api/live?map_revision={revision}")
-        self.assertNotIn("map", same)
-        self.client.map_revision += 1
-        self.server.dashboard.PULSE_MAP_SECONDS = 0.0
-        moved = await self.get(f"/api/live?map_revision={revision}")
-        self.assertIn("map", moved)
-        self.assertIn("map", await self.get("/api/live?map_revision=junk"))
-
-    async def test_the_pulse_builds_the_map_at_most_every_few_tenths(self):
-        dashboard = self.server.dashboard
-        # Time moves only when the test says (a slow first build on a busy
-        # runner would otherwise use up the window).
-        now = [0.0]
-        dashboard.clock = lambda: now[0]
-        built = []
-        original = dashboard.map
-
-        def counting():
-            built.append(1)
-            return original()
-
-        dashboard.map = counting
-        first = dashboard.pulse(None)
-        for _ in range(5):
-            self.client.map_revision += 1
-            later = dashboard.pulse(first["map_revision"])
-            # The page already has that map: nothing to send yet.
-            self.assertNotIn("map", later)
-        self.assertEqual(len(built), 1)
-        now[0] += dashboard.PULSE_MAP_SECONDS
-        fresh = dashboard.pulse(first["map_revision"])
-        self.assertEqual(fresh["map_revision"], self.client.map_revision)
-        self.assertIn("map", fresh)
-        self.assertEqual(len(built), 2)
-
-    async def test_the_pulse_never_sends_an_older_map_than_the_page_has(self):
-        dashboard = self.server.dashboard
-        # Time stands still: the pulse's cached map stays fresh however long
-        # the request below takes (on a slow runner it outlasted the cache).
-        now = [0.0]
-        dashboard.clock = lambda: now[0]
-        dashboard.pulse(None)
-        cached = dashboard._pulse_map[0]
-        # The 1 s poll brought a newer map; the pulse's cached one is
-        # older and still fresh.
-        self.client.map_revision = cached + 2
-        state = await self.get("/api/state?include=map,map_revision")
-        self.assertEqual(state["map_revision"], cached + 2)
-        # Another map update since that poll: the page still must not
-        # get the pulse's older cached map.
-        self.client.map_revision += 1
-        later = dashboard.pulse(state["map_revision"])
-        self.assertNotIn("map", later)
-        # Once the cache is stale the pulse builds the current map, newer
-        # than the page's, and sends it.
-        now[0] += dashboard.PULSE_MAP_SECONDS
-        fresh = dashboard.pulse(state["map_revision"])
-        self.assertEqual(fresh["map_revision"], cached + 3)
-        self.assertIn("map", fresh)
 
     async def test_the_pulse_is_no_controls_route(self):
         from . import controls

@@ -31,11 +31,12 @@ from .build_info import build_info
 from .farm_analyzer import (DEFAULT_OBJECTIVE, OBJECTIVES, SUMMARY_FIELDS,
                             encounter_warning, risky_approach, risky_spot)
 from . import guidance, lock_trials, self_improvement
-from .client import AtrinikClient, map_object_visual_name
+from .client import AtrinikClient
 from .equipment import equipment_report
 from .feedback import (KINDS as FEEDBACK_KINDS, REPOS as FEEDBACK_REPOS,
                        fold, private_terms, screen as screen_feedback, short_fingerprint)
 from .face_images import FaceImages
+from . import scene_routes
 from .hunger import food_obsolete
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .alerts import active as active_alerts
@@ -87,11 +88,13 @@ GRAPH_LIBRARY = "/cytoscape-3.35.1.min.js"
 # Every response's Content-Security-Policy (docs/LEARNING_AND_FEEDBACK.md
 # 4.10.5): scripts, styles, images and requests only from the dashboard
 # itself; no inline script or style (the page sets styles through CSSOM),
-# no plugins, no framing and no <base> rewriting.
+# no plugins, no framing and no <base> rewriting. 'wasm-unsafe-eval' lets
+# the drawn map's renderer compile (docs/LIVE_MAP.md): WebAssembly only,
+# from the dashboard itself; eval of scripts stays refused.
 # The longest the Knowledge tab waits for a locked database (seconds).
 KNOWLEDGE_READ_TIMEOUT = 0.25
-# Characters of each world knowledge row /api/knowledge sends, and the
-# most rows of each list it sends. The Mind page asks for this many of
+# Characters of each world knowledge row /api/knowledge sends (all of them
+# to the Mind page, ?links=1), and the most rows of each list it sends. The Mind page asks for this many of
 # each, more than her world knowledge and leads can hold (knowledge.CAPS),
 # and says so if her facts or readings ever pass it.
 WORLD_EXCERPT = 400
@@ -100,7 +103,7 @@ WORLD_LIMIT = KNOWLEDGE_READ_LIMIT
 SEARCH_SCOPES = {"knowledge": embeddings.KNOWLEDGE_KINDS,
                  "situations": embeddings.SITUATION_KINDS}
 SEARCH_QUERY_CHARS = 500
-CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; object-src 'none'; "
+CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; "
                            "frame-ancestors 'none'; base-uri 'none'")
 
 
@@ -453,10 +456,6 @@ class DashboardState:
         self.client, self.engine = client, engine
         self.graph, self.catalog = graph, catalog
         self.started_at = time.time()
-        # The pulse's last map: (map revision, when built, tiles).
-        self._pulse_map: tuple[int, float, dict[str, Any]] | None = None
-        # The pulse map cache's clock (tests hold it still).
-        self.clock = time.monotonic
         # The owner's operator assist, when the dashboard server runs one.
         self.operator_assist: OperatorAssist | None = None
 
@@ -928,16 +927,14 @@ class DashboardState:
             "trace": self.task_trace(task),
         }
 
-    def pulse(self, map_revision: int | None = None) -> dict[str, Any]:
+    def pulse(self) -> dict[str, Any]:
         """The dashboard's live pulse (GET /api/live): where she is and
         what she does, cheap enough to poll a few times a second. Only her
-        state's attributes, never a list of her items, messages or plans;
-        the map's tiles only when the pulse has a newer map than the
-        page's ``map_revision``: never an older one, which would step the
-        page's map back."""
+        state's attributes, never a list of her items, messages or plans,
+        and of the map its name and her place on it: what she sees there
+        is the scene feed's (scene_feed.py)."""
         state = self.client.state
-        revision = int(getattr(self.client, "map_revision", 0) or 0)
-        result: dict[str, Any] = {
+        return {
             "server_time": time.time(),
             "phase": state.phase, "connected": state.phase != "disconnected",
             "character": state.player_name,
@@ -949,29 +946,8 @@ class DashboardState:
             "current_action": (self.client.action_history[-1]
                                if self.client.action_history else None),
             "task": self.task_data(), "last_task": self.engine.last_task,
-            "map_revision": revision,
+            "map": self.place(),
         }
-        if map_revision is None or map_revision < revision:
-            shown, tiles = self._pulse_tiles(revision)
-            result["map_revision"] = shown
-            if map_revision is None or shown > map_revision:
-                result["map"] = tiles
-        return result
-
-    # A map update comes several times a second while she walks or fights;
-    # the pulse builds its tiles at most this often, for every open page.
-    PULSE_MAP_SECONDS = 0.4
-
-    def _pulse_tiles(self, revision: int) -> tuple[int, dict[str, Any]]:
-        """The map for the pulse and the revision it shows: the last one
-        built while it is fresh, else a new one."""
-        now = self.clock()
-        cached = self._pulse_map
-        if cached is not None and (cached[0] == revision or
-                                   now - cached[1] < self.PULSE_MAP_SECONDS):
-            return cached[0], cached[2]
-        self._pulse_map = (revision, now, self.map())
-        return revision, self._pulse_map[2]
 
     @staticmethod
     def task_trace(task: BotTask | None) -> list[dict[str, Any]]:
@@ -1175,12 +1151,25 @@ class DashboardState:
         visit(task, 0)
         return result
 
+    def place(self) -> dict[str, Any]:
+        """The map she is on and where on it she stands."""
+        game_map = self.client.state.map
+        return {
+            "name": game_map.name, "path": game_map.path,
+            "region": game_map.region_longname or game_map.region,
+            "weather": game_map.weather, "width": game_map.width,
+            "height": game_map.height, "x": game_map.world_x,
+            "y": game_map.world_y,
+        }
+
     def map(self) -> dict[str, Any]:
+        """Her place, and what is on each tile she sees, for the controls'
+        ``get_view``. The dashboard's map is drawn from the scene feed."""
         state, game_map = self.client.state, self.client.state.map
         cx, cy = game_map.width // 2, game_map.height // 2
         own = plain(state.player_name)
         content = getattr(self.client, "authored_content", None)
-        tiles = []
+        rows = []
         for y in range(game_map.height):
             for x in range(game_map.width):
                 tile = game_map.tiles.get((x, y))
@@ -1189,12 +1178,6 @@ class DashboardState:
                     for obj in sorted(tile.objects.values(), key=lambda item: item.layer):
                         objects.append({
                             "name": obj.name,
-                            "face": map_object_visual_name(self.client, obj),
-                            "animation": self.client.animations.get(
-                                obj.animation, "") if obj.animation else "",
-                            "visual_id": obj.animation or obj.face,
-                            "layer": obj.layer,
-                            "target": bool(obj.target_id),
                             "target_id": obj.target_id,
                             "friendly": obj.is_friend,
                             "hp": obj.target_hp,
@@ -1202,21 +1185,13 @@ class DashboardState:
                             # controls tools never name one.
                             "is_player": is_player(obj, own, content),
                         })
-                tiles.append({
+                rows.append({
                     "x": x, "y": y,
-                    "world_x": game_map.world_x + x - cx,
-                    "world_y": game_map.world_y + y - cy,
                     "player": x == cx and y == cy,
                     "fogged": bool(tile and tile.fogged),
                     "objects": objects,
                 })
-        return {
-            "name": game_map.name, "path": game_map.path,
-            "region": game_map.region_longname or game_map.region,
-            "weather": game_map.weather, "width": game_map.width,
-            "height": game_map.height, "x": game_map.world_x,
-            "y": game_map.world_y, "tiles": tiles,
-        }
+        return {**self.place(), "tiles": rows}
 
     def engine_error(self) -> dict[str, Any] | None:
         """The task engine's current run of failed steps, or None."""
@@ -1449,9 +1424,6 @@ class DashboardState:
             "operator_assist": lambda: assist,
             "task": self.task_data, "last_task": lambda: self.engine.last_task,
             "engine_error": lambda: self.engine_error(),
-            # Read before the map is built: the tiles are at least this
-            # new (the pulse compares it, GET /api/live).
-            "map_revision": lambda: int(getattr(self.client, "map_revision", 0) or 0),
             "map": lambda: self.map(),
             "inventory": self._inventory_rows, "ground": self._ground_rows,
             "skills": self._skill_rows,
@@ -1985,15 +1957,8 @@ class WebControlServer:
             return
         if method == "GET" and path == "/api/live":
             # The live pulse (Dashboard.pulse): position, vitals, action
-            # and task, polled a few times a second; the map's tiles only
-            # when they changed since ?map_revision=N.
-            values = parse_qs(query).get("map_revision") or [""]
-            try:
-                revision = int(values[0])
-            except ValueError:
-                revision = None
-            await self._reply(writer, 200,
-                              _json_bytes(self.dashboard.pulse(revision)))
+            # and task, polled a few times a second.
+            await self._reply(writer, 200, _json_bytes(self.dashboard.pulse()))
             return
         if method == "GET" and path == "/metrics":
             # Read-only and secret-free (no account, password or invite
@@ -2043,16 +2008,17 @@ class WebControlServer:
             # full texts (knowledge_links.py), for the Mind graph: only on
             # ?links=1 (Sera's chat tool reads this route too, and its
             # context is small).
-            places = {}
-            if (params.get("links") or [""])[0] == "1":
+            places, mind_page = {}, (params.get("links") or [""])[0] == "1"
+            if mind_page:
                 places = await self.dashboard.mind_links(world, leads, [
                     *(row.get("map") for row in (*facts, *observations)),
                     *(row["read_on"]["map"] for row in (*world, *leads, *facts, *observations)
                       if "read_on" in row)],
                     [(str(row["source_key"]), str(row.get("source_name") or ""))
                      for row in observations if row.get("source_kind") in knowledge.EXAMINED])
-            # A short excerpt each: the chat's context is small, and
-            # search_knowledge finds the full text by meaning.
+            # A short excerpt each for the chat: its context is small, and
+            # search_knowledge finds the full text by meaning. The Mind page
+            # shows whole texts.
             answer = {
                 "observations": observations, "counts": counts, "busy": busy,
                 "facts": facts, "fact_counts": fact_counts,
@@ -2064,7 +2030,8 @@ class WebControlServer:
                     self.client.config, "persist_tile_facts", False)),
                 "authored_index": getattr(self.client, "authored_content", None) is not None}
             await self._reply(writer, 200, await asyncio.to_thread(
-                lambda: _json_bytes({**answer, "world": [_excerpt(row) for row in world]})))
+                lambda: _json_bytes({**answer, "world": (
+                    world if mind_page else [_excerpt(row) for row in world])})))
             return
         if method == "GET" and path == "/api/journals":
             # Her journal (journals.py), read-only: every page, or, with
@@ -2324,8 +2291,16 @@ class WebControlServer:
                               "text/javascript; charset=utf-8",
                               cache="public, max-age=31536000, immutable")
             return
+        if method == "GET" and path.startswith(("/api/scene", "/watch/")):
+            found = await scene_routes.answer(
+                path, query, getattr(self.client, "scene_feed", None), self.face_images)
+            if found is not None:
+                await self._reply(writer, found.status, found.body, found.content_type,
+                                  cache=found.cache)
+                return
         static = {"/": ("index.html", "text/html; charset=utf-8"),
                   "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+                  "/drawn_map.js": ("drawn_map.js", "text/javascript; charset=utf-8"),
                   "/style.css": ("style.css", "text/css; charset=utf-8")}
         if method == "GET" and path in static:
             filename, content_type = static[path]

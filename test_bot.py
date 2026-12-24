@@ -40,6 +40,7 @@ from . import requirements as req
 from . import feedback as feedback_queue
 from . import unlocks
 from . import danger
+from . import dialogue_edges
 from .catalog_quest_tasks import (ApplyAtTask, ApplyGroundTask, ArrivedTask,
                                   CatalogQuestTask, DialogAtTask,
                                   AcquireContainerItemTask,
@@ -563,6 +564,41 @@ class ProtocolTests(unittest.TestCase):
             client.emit = emit
             await client.run()
             self.assertIn("disconnected", ended)
+
+        asyncio.run(run())
+
+    def test_her_quest_list_is_asked_for_until_it_comes(self):
+        async def run():
+            client = AtrinikClient(ClientConfig(reconnect=False))
+            client.QUEST_LIST_RETRY_SECONDS = 0.01
+            asked = []
+
+            async def connect():
+                client.writer = types.SimpleNamespace()
+                client.state.phase = "character_login"
+
+            async def ask():
+                asked.append(client.state.phase)
+
+            async def read_loop():
+                await asyncio.sleep(0.05)
+                self.assertEqual(asked, [])
+                client.state.phase = "playing"
+                await asyncio.sleep(0.1)
+                self.assertGreaterEqual(len(asked), 2)
+                client.state.quests_loaded = True
+                await asyncio.sleep(0.02)
+                asked.clear()
+                await asyncio.sleep(0.05)
+                self.assertEqual(asked, [])
+                client.writer = None
+                raise ConnectionError("dropped")
+
+            client.connect, client._read_loop = connect, read_loop
+            client.request_quests = ask
+            await client.run()
+            self.assertEqual([task for task in asyncio.all_tasks()
+                              if task is not asyncio.current_task()], [])
 
         asyncio.run(run())
 
@@ -16838,6 +16874,117 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         asyncio.run(task._defend_while_navigating(client))
         self.assertEqual(task._way_blocker_id, 0)
 
+    def test_she_walks_up_to_a_hostile_that_closes_her_only_way(self):
+        """Live, 2026-12-24: a slug that never moved closed a corridor eight
+        squares ahead, and she waited for it 4.5 minutes, until stopped. She
+        walks up to it, and fights it once it is in reach."""
+        client, task = self._patrol_in_way(golem_x=14)
+        start = client.state.map.world_x
+        self.assertGreater(start - 14, task.PASSER_REACH)
+        self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets, [])
+        self.assertEqual(task.navigation.walk_up_to, (14, 13))
+        client.direct_moves.clear()
+        task.navigation._last_action = 0.0
+        self.assertTrue(asyncio.run(
+            task.navigation._click_path(client, 0, 13)))
+        self.assertEqual([move[0] for move in client.direct_moves], [7])  # west, towards it
+        self.assertEqual([d for a, d in client.decisions
+                          if a == "navigation-way-approach"],
+                         [f"target=901 level=50 distance={start - 14}"])
+
+    def test_two_of_them_in_a_row_are_dealt_with_one_by_one(self):
+        """Far below her, one behind the other in the corridor: she walks up
+        to the first, and fights it with the other still beyond her reach."""
+        for first, second, fights in ((15, 14, False), (17, 14, False),
+                                      (18, 14, True), (18, 17, True)):
+            with self.subTest(first=first, second=second):
+                client, task = self._patrol_in_way(16, golem_x=first)
+                self._golem_at(client, second, target_id=902)
+                fought = asyncio.run(task._defend_while_navigating(client))
+                self.assertEqual(fought, fights)
+                if fights:
+                    self.assertEqual(client.targets[-1][2], 901)
+                    continue
+                self.assertEqual(task.navigation.walk_up_to, (first, 13))
+                client.direct_moves.clear()
+                task.navigation._last_action = 0.0
+                asyncio.run(task.navigation._click_path(client, 0, 13))
+                self.assertEqual([move[0] for move in client.direct_moves], [7])
+
+    def test_one_she_can_go_round_is_left_alone_before_one_that_closes_her_way(self):
+        """The nearer one stands on the straight line, but a second row goes
+        round it; only the farther one closes the corridor."""
+        client, task = self._passer_corridor("/farm")
+        task.navigation.graph.nodes["/test"].terrain.update(
+            {(x, 12): 1 for x in range(17, 23)})
+        self._golem_at(client, 19)
+        self._golem_at(client, 14, target_id=902)
+        asyncio.run(task._defend_while_navigating(client))
+        asyncio.run(task.navigation._click_path(client, 0, 13))
+        self.assertTrue(task.navigation._no_route_since)
+        task._last_defense_action = 0.0
+        self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets, [])
+        self.assertEqual(task.navigation.walk_up_to, (14, 13))
+
+    def test_the_first_along_a_winding_way_comes_first(self):
+        """The nearer one stands farther along her way, across a wall."""
+        client, task = self._passer_corridor("/farm")
+        node = task.navigation.graph.nodes["/test"]
+        node.terrain = {(x, 13): 1 for x in range(15, 23)}
+        node.terrain.update({(15, 14): 1})
+        node.terrain.update({(x, 15): 1 for x in range(15, 23)})
+        node.terrain.update({(22, y): 1 for y in range(16, 18)})
+        node.terrain.update({(x, 17): 1 for x in range(0, 23)})
+        node.terrain.update({(0, y): 1 for y in range(13, 17)})
+        self._golem_at(client, 16)
+        self._golem_at(client, 20, 15, target_id=902)
+        asyncio.run(task._defend_while_navigating(client))
+        asyncio.run(task.navigation._click_path(client, 0, 13))
+        self.assertTrue(task.navigation._no_route_since)
+        task._last_defense_action = 0.0
+        self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets, [])
+        self.assertEqual(task.navigation.walk_up_to, (16, 13))
+
+    def test_a_kind_peaceful_elsewhere_is_fought_where_it_hunts(self):
+        """Live, 2026-12-24: the slug that closed her corridor hunts on that
+        map, but its kind is unaggressive on others, so she took it for a
+        peaceful one. Where no spawn of the map is hostile it still is."""
+        for hostile_here in (True, False):
+            with self.subTest(hostile_here=hostile_here):
+                client, task = self._patrol_in_way(golem_x=14)
+                graph = task.navigation.graph
+                graph.peaceful_monster_identities.add("lava golem")
+                graph.named_spawns["/test"] = [NamedSpawn(
+                    "/test", 14, 13, "lava golem", ("lava golem",),
+                    peaceful=not hostile_here)]
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertEqual(task.navigation.walk_up_to,
+                                 (14, 13) if hostile_here else None)
+
+    def test_she_waits_for_one_ahead_she_would_not_fight(self):
+        def hurt(client, task):
+            client.state.stats["hp"] = int(
+                330 * task.safety.heal_below) - 1
+
+        def company(client, task):
+            self._golem_at(client, 12, target_id=902)
+
+        for level, change in ((58, None), (0, None), (50, hurt),
+                              (50, company)):
+            with self.subTest(level=level, change=change):
+                client, task = self._patrol_in_way(level, golem_x=14)
+                if change is not None:
+                    change(client, task)
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertIsNone(task.navigation.walk_up_to)
+                client.direct_moves.clear()
+                task.navigation._last_action = 0.0
+                asyncio.run(task.navigation._click_path(client, 0, 13))
+                self.assertEqual(client.direct_moves, [])
+
     def test_a_hostile_in_her_way_is_left_out_of_her_league_or_in_danger(self):
         def out_healed(client, task):
             client.out_of_league_kinds = {
@@ -32364,6 +32511,93 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertIn(self.TREES, client.state.farm_zone_quarantine)
         self.assertEqual(circuit.spot["name"], "Pocket")
 
+    def quest_list_circuit(self):
+        """A farm walk that finds no route, just after a login."""
+        trees = analyzer_spot("Trees", [self.TREES], ["evil treant L13"])
+        pocket = analyzer_spot("Pocket", [self.POCKET], ["evil treant L13"])
+        client = self.client({"xp": [trees, pocket]})
+        client.config = dataclasses.replace(client.config, dialogue_edges=True)
+        client.state.quests_loaded = False
+        client.quest_list_since = time.monotonic()
+        circuit = self.circuit(client, trees)
+        circuit.status = TaskStatus.RUNNING
+
+        async def idle(*args, **kwargs):
+            return False
+
+        client.clear_actions = AsyncMock()
+        circuit.server_clock.sync = idle
+        for name in dir(circuit):
+            if name.startswith("_needs_"):
+                setattr(circuit, name, lambda *args, **kwargs: False)
+        circuit.child._defend_while_navigating = idle
+        navigation, planned = circuit.child.navigation, []
+
+        async def unroutable(client):
+            planned.append(client.state.quests_loaded)
+            navigation.status = TaskStatus.FAILED
+            navigation.error = "no component route"
+
+        navigation.tick = unroutable
+        client.state.map.path = self.UPPER
+        client.state.map.world_x = client.state.map.world_y = 12
+        return client, circuit, navigation, planned
+
+    def test_no_farm_is_set_aside_while_her_quest_list_is_missing(self):
+        # Live, on 2026-12-24: the only way to her best farm leads through
+        # an exit a quest opens. After a reconnect her quest list had not
+        # come, and all seven of its maps were set aside, three for a week.
+        client, circuit, navigation, planned = self.quest_list_circuit()
+        for _ in range(3):
+            asyncio.run(circuit.tick(client))
+        self.assertEqual(planned, [])
+        self.assertEqual(client.state.farm_zone_quarantine, {})
+        # A path the server still walked for her is stopped, once.
+        client.clear_actions.assert_awaited_once()
+        self.assertEqual([entry["action"] for entry in client.decision_history]
+                         .count("farm-quest-list-hold"), 1)
+        # The list arrives: the walk is planned.
+        client.state.quests_loaded = True
+        asyncio.run(circuit.tick(client))
+        self.assertEqual(planned, [True])
+
+    def test_a_walk_on_its_way_goes_on_without_her_quest_list(self):
+        client, circuit, navigation, planned = self.quest_list_circuit()
+        navigation.route = [object()]
+        asyncio.run(circuit.tick(client))
+        self.assertEqual(planned, [False])
+        # Its new plan failed for want of the list: planned again with it.
+        self.assertEqual(navigation.status, TaskStatus.READY)
+        self.assertEqual(navigation.route, [])
+        self.assertFalse(navigation.allow_ranged_hazard_fallback)
+        self.assertEqual(client.state.farm_zone_quarantine, {})
+
+    def test_a_plan_made_without_her_quest_list_is_made_again_with_it(self):
+        # The planner worker answers later: a plan asked for on the way,
+        # before the list came, must not decide once it is there.
+        from concurrent.futures import Future
+
+        from . import planner as planner_module
+        from .navigation import PLANNING
+
+        client, circuit, navigation, _ = self.quest_list_circuit()
+        with patch.object(planner_module, "submit",
+                          side_effect=lambda *_args, **_kwargs: Future()):
+            self.assertIs(navigation._plan_off_loop(client), PLANNING)
+            navigation._route_plans._plans["route"].future.set_result(
+                ([], ValueError("no component route"), {}))
+            client.state.quests_loaded = True
+            self.assertIs(navigation._plan_off_loop(client), PLANNING)
+
+    def test_a_quest_list_that_never_comes_holds_her_only_a_while(self):
+        client, circuit, navigation, planned = self.quest_list_circuit()
+        asyncio.run(circuit.tick(client))
+        self.assertEqual(planned, [])
+        client.quest_list_since -= dialogue_edges.JOURNAL_WAIT_SECONDS + 1
+        asyncio.run(circuit.tick(client))
+        self.assertEqual(planned, [False])
+        self.assertTrue(navigation.allow_ranged_hazard_fallback)
+
     def test_a_pick_unroutable_beside_idle_hostiles_is_excluded_in_time(self):
         # Live, on 2026-12-11: the route to the pick failed on every tick
         # with orcs in view that never came, each failure was escaped, and
@@ -39620,8 +39854,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=69", page)
-        self.assertIn(b"/style.css?v=33", page)
+        self.assertIn(b"/app.js?v=72", page)
+        self.assertIn(b"/style.css?v=35", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -43017,7 +43251,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         mind = html[html.index('<main id="mind"'):html.index("</main>", html.index('<main id="mind"'))]
         # Status, decisions, the graph and the lore, combat, model calls,
         # feedback and guidance, and the small live map.
-        for element in ('id="m-vitals"', 'id="m-status"', 'id="m-map"', 'id="m-choices"',
+        for element in ('id="m-vitals"', 'id="m-status"', 'id="m-map-note"', 'id="m-choices"',
                         'id="m-ledger"', 'id="m-review"', 'id="m-graph"', 'id="m-graph-kinds"',
                         'id="m-graph-detail"', 'id="m-lore"', 'id="m-lore-search"',
                         'id="m-danger"', 'id="m-lessons"', 'id="m-deaths"', 'id="m-models"',
@@ -43040,8 +43274,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=69", html)
-        self.assertIn("/style.css?v=33", html)
+        self.assertIn("/app.js?v=72", html)
+        self.assertIn("/style.css?v=35", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
         html, script, css = self.static()
@@ -43115,7 +43349,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             self.client.load_character_memory("Sera")
             self.client.state.map.path = "/vell/fen_2"
             memory = self.client._memory_store()
-            # The name past the excerpt the page gets is still found.
+            # The name past the excerpt the chat gets is still found.
             text = "Dust. " * 80 + "Seek Gloomhollow."
             memory.record_knowledge("Sera", {
                 "kind": "book", "source_key": "book:1", "name": "old map", "origin": "authored",
@@ -43123,14 +43357,17 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
                 caps={"book": 10})
             # Only on request: Sera's chat tool reads the route without.
             status, payload = await self.request("GET", "/api/knowledge")
-            self.assertNotIn("about", json.loads(payload))
+            brief = json.loads(payload)
+            self.assertNotIn("about", brief)
+            self.assertEqual(len(brief["world"][0]["text"]), web_server.WORLD_EXCERPT)
+            self.assertEqual(brief["world"][0]["cut"], len(text) - web_server.WORLD_EXCERPT)
             status, payload = await self.request(
                 "GET", "/api/knowledge?world_limit=500&lead_limit=500&links=1")
             body = json.loads(payload)
             self.assertEqual(status, 200)
             row = body["world"][0]
-            self.assertEqual(len(row["text"]), web_server.WORLD_EXCERPT)
-            self.assertEqual(row["cut"], len(text) - web_server.WORLD_EXCERPT)
+            # The Mind page shows a text whole.
+            self.assertEqual((row["text"], "cut" in row), (text, False))
             self.assertEqual(body["about"], [{"from": f"world:{row['id']}",
                                               "to": "place:isle_of_vell|Gloomhollow",
                                               "kind": "place", "term": "Gloomhollow"}])
@@ -43244,10 +43481,11 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("<textarea", html)
         layout = html[html.index('<main class="layout">'):]
         self.assertEqual(sorted(re.findall(r'<(?:select|input)[^>]*\sid="([^"]+)"', layout)), [
-            "activity-mode", "activity-search", "fact-kind", "feedback-kind", "feedback-repo",
-            "inv-category", "inv-search", "knowledge-kind", "sera-input", "show-names"])
+            "activity-mode", "activity-search", "fact-kind", "feedback-kind",
+            "feedback-repo", "inv-category", "inv-search", "knowledge-kind", "sera-input", "show-names"])
         # A tap on the live map only chooses the square.
-        click = script[script.index('canvas.addEventListener("click"'):script.index('$$("[data-zoom]")')]
+        self.assertIn("chosen: (path, square) => chooseSquare(path, square.x, square.y),", script)
+        click = script[script.index("function chooseSquare("):script.index('$$("[data-zoom]")')]
         self.assertIn("goSquare = {", click)
         self.assertNotIn("task(", click)
 
@@ -43520,7 +43758,7 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
     async def test_every_response_carries_the_content_security_policy(self):
         from .web_server import CONTENT_SECURITY_POLICY
         self.assertEqual(CONTENT_SECURITY_POLICY,
-                         "default-src 'self'; script-src 'self'; object-src 'none'; "
+                         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; "
                          "frame-ancestors 'none'; base-uri 'none'")
         for path in ("/", "/app.js", "/style.css", "/cytoscape-3.35.1.min.js",
                      "/api/state?include=phase",
@@ -43561,7 +43799,7 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
         # The map is the main view; character and autoplay sit in the left
         # drawer, every other panel in the right one, and none was lost.
         stage = html[html.index('<section class="stage'):html.index('<aside id="drawer-right"')]
-        for element in ('id="map"', 'id="map-wrap"', 'id="vitals"', 'id="target"',
+        for element in ('id="map-note"', 'id="map-wrap"', 'id="vitals"', 'id="target"',
                         'id="action-now"', 'id="coords"', 'id="ground"', "data-zoom"):
             self.assertIn(element, stage)
         left = html[html.index('<aside id="drawer-left"'):html.index('<section class="stage')]
@@ -43619,9 +43857,6 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('if (tabVisible("knowledge")) pollKnowledge();', script)
         self.assertIn('if (tabVisible("sera")) await pollSera();', script)
         self.assertIn('if (!tabVisible("sera")) pollSera();', script)
-        # The map refits whenever its room changes, not only on a resize.
-        self.assertIn('new ResizeObserver(() => applyZoom()).observe($("#map-wrap"));', script)
-        self.assertNotIn('window.addEventListener("resize", applyZoom)', script)
         # Breakpoints, and a closed drawer never widens the page.
         self.assertIn("@media (max-width: 1199px)", css)
         self.assertIn("@media (max-width: 699px)", css)
@@ -67460,6 +67695,9 @@ from .test_agenda import (ExploreChoiceTests, OutingTests,  # noqa: E402,F401
                           QuestChoiceTests, QuestKeyTests, QuestStepTests,
                           TriesTests, WayHomeTests)
 
+# The dashboard's drawn map (test_drawn_map.py).
+from .test_drawn_map import (DrawnMapPageTests, DrawnMapRouteTests, MapPlaceTests,  # noqa: E402,F401
+                             SceneFeedTests)
 # The dashboard's three controls (test_three_controls.py).
 from .test_three_controls import (AutoplayDetailTests, CommandBarTextTests,  # noqa: E402,F401
                                   GoHereTests, StartTests)
