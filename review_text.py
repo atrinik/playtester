@@ -80,9 +80,11 @@ _NUMBER = re.compile(
     r"|(?:twen|thir|for|fif|six|seven|eigh|nine)t(?:y|ies)"
     r"|dozens?|hundreds?|thousands?|millions?|billions?|percent(?:age)?|couple"
     r"|half(?![- ]days?\b)|halve[ds]?|thirds?|quarters?|twice|thrice"
-    r"|(?:four|fif|six|seven|eigh|nin|ten)ths?|(?:two|three|four|five|ten)fold"
+    r"|(?:four|fif|six|seven|eigh|nin|ten|eleven|twelf|hundred|thousand)ths?"
+    r"|(?:twen|thir|for|fif|six|seven|eigh|nine)tieths?"
+    r"|(?:two|three|four|five|six|seven|eight|nine|ten|hundred)fold"
     r"|double[ds]?(?! back)|triple[ds]?"
-    r"|(?<!XP )(?<!experience )(?:an?|one|full|whole|entire) (?:hour|minute|day))\b", re.I)
+    r"|(?<!XP )(?<!experience )(?:an?|one|full|whole|entire|single)[- ](?:hour|minute|day))\b", re.I)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 _SPACE = re.compile(r"\s+")
 

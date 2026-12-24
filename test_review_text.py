@@ -133,7 +133,9 @@ class ReviewAnswerTests(unittest.TestCase):
                      "A third of her time went.", "It took a couple of hours.",
                      "She made zero trips.", "Her XP doubled.",
                      "A tenth of her time went.", "She lost a fifth of it.",
-                     "It fell fourfold.", "She lost an entire hour."):
+                     "It fell fourfold.", "It cost a twelfth.", "It cost a twentieth.",
+                     "It fell sixfold.", "It was a one-hour stall.", "It took a single hour.",
+                     "She lost an entire hour."):
             with self.subTest(said):
                 found, dropped = checked(summary=f"She did well. {said}")
                 self.assertEqual((found["summary"], dropped), ("She did well.", 1))
