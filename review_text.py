@@ -17,6 +17,7 @@ import logging
 import re
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
@@ -73,20 +74,30 @@ RULES = {"held": "held on the spot by blows from something not in view",
          "circling": "entering the same map again and again without getting on",
          "idle": "standing still with nothing to wait for"}
 # A figure, in digits or in words. "XP an hour", "half-day", "back and
-# forth" and "doubled back" are none.
+# forth" and "doubled back" are none. The words are the usual ones, not all.
 _NUMBER = re.compile(
     r"\d|%|\b(?:zero|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
     r"|(?:thir|four|fif|six|seven|eigh|nine)teen"
     r"|(?:twen|thir|for|fif|six|seven|eigh|nine)t(?:y|ies)"
-    r"|dozens?|hundreds?|thousands?|millions?|billions?|percent(?:age)?|couple"
-    r"|half(?![- ]days?\b)|halve[ds]?|thirds?|quarters?|twice|thrice"
+    r"|dozens?|hundreds?|thousands?|millions?|billions?|trillions?|percent(?:age)?|couple"
+    r"|half(?![- ]days?\b)|halve[ds]?|thirds?|quarters?|(?<!at )once|twice|thrice|second time"
     r"|(?:four|fif|six|seven|eigh|nin|ten|eleven|twelf|hundred|thousand)ths?"
+    r"|(?:thir|four|fif|six|seven|eigh|nine)teenths?"
     r"|(?:twen|thir|for|fif|six|seven|eigh|nine)tieths?"
     r"|(?:two|three|four|five|six|seven|eight|nine|ten|hundred)fold"
-    r"|double[ds]?(?! back)|triple[ds]?"
-    r"|(?<!XP )(?<!experience )(?:an?|one|full|whole|entire|single)[- ](?:hour|minute|day))\b", re.I)
+    r"|double[ds]?(?! back)|(?:triple|quadruple)[ds]?"
+    r"|(?:one|single)[- ](?:deaths?|levels?|times?|trips?|stalls?)"
+    r"|(?<!XP )(?<!experience )(?:an?|one|full|whole|entire|single|another)[- ]"
+    r"(?:(?!half)\w+[- ])?(?:hour|minute|day|week))\b", re.I)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 _SPACE = re.compile(r"\s+")
+
+
+def _has_figure(text: str) -> bool:
+    """Whether a text has a figure: a usual one in words, or any character
+    that is a number (a half sign, a Roman numeral sign)."""
+    return bool(_NUMBER.search(text)) or any(
+        unicodedata.numeric(one, None) is not None for one in text)
 
 
 def _hour(rate: Any) -> str:
@@ -186,9 +197,9 @@ def notes(report: dict[str, Any], scenes: dict[int, dict[str, Any]],
 
 def names_in(report: dict[str, Any], scenes: dict[int, dict[str, Any]],
              name: Callable[[str], str]) -> list[str]:
-    """Every name in the report that holds a digit, the longest first: the
-    model may write those (a farm called "ruins 0303"). A bare number is no
-    name: it would let that figure through."""
+    """Every name in the report that holds a figure, the longest first: the
+    model may write those (a farm called "ruins 0303" or "Half Moon Inn"). A
+    bare number is no name: it would let that figure through."""
     found: set[str] = set()
 
     def look(value: Any, key: str = "") -> None:
@@ -207,8 +218,8 @@ def names_in(report: dict[str, Any], scenes: dict[int, dict[str, Any]],
     for scene in scenes.values():
         found.update(str(row[0]) for row in (scene.get("data") or {}).get("creatures") or ()
                      if row)
-    return sorted((one for one in found if any(map(str.isdigit, one)) and
-                   any(map(str.isalpha, one))),
+    return sorted((one for one in found if _has_figure(one) and
+                   any(map(str.isalpha, _NUMBER.sub("", one)))),
                   key=lambda one: (-len(one), one))
 
 
@@ -273,7 +284,7 @@ def validate(answer: str, report: dict[str, Any], known: str,
             bare = sentence
             for one in names:
                 bare = re.sub(re.escape(one), " ", bare, flags=re.I)
-            if _NUMBER.search(bare):
+            if _has_figure(bare):
                 gone += 1
             else:
                 kept.append(sentence)

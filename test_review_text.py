@@ -135,7 +135,11 @@ class ReviewAnswerTests(unittest.TestCase):
                      "A tenth of her time went.", "She lost a fifth of it.",
                      "It fell fourfold.", "It cost a twelfth.", "It cost a twentieth.",
                      "It fell sixfold.", "It was a one-hour stall.", "It took a single hour.",
-                     "She lost an entire hour."):
+                     "She lost an entire hour.", "She died once.", "One death cost her most.",
+                     "She lost one level.", "She died a second time.",
+                     "She lost another hour.", "It took a good hour.", "It took a week.",
+                     "It quadrupled.", "It fell by a sixteenth.", "It cost a trillion.",
+                     "She lost \u00bd of it.", "She lost \u2168 minutes."):
             with self.subTest(said):
                 found, dropped = checked(summary=f"She did well. {said}")
                 self.assertEqual((found["summary"], dropped), ("She did well.", 1))
@@ -143,7 +147,8 @@ class ReviewAnswerTests(unittest.TestCase):
                      "She made less experience an hour.", "She stepped back and forth.",
                      "She doubled back often.", "Fortunately the fortress was near.",
                      "The half-day went well.", "Her XP per hour fell.",
-                     "Her weight was often too much."):
+                     "Her weight was often too much.", "She fled at once.",
+                     "It was a half-day of farming."):
             with self.subTest(said):
                 self.assertEqual(checked(summary=said)[0]["summary"], said)
 
@@ -157,6 +162,18 @@ class ReviewAnswerTests(unittest.TestCase):
                 got, _ = validate(json.dumps({"summary": f"Fine. {said}"}), found, text,
                                   names_in(found, {}, name))
                 self.assertEqual(got["summary"], f"Fine. {said}" if kept else "Fine.")
+
+    def test_a_number_word_in_a_name_of_the_report_is_no_figure(self):
+        found = Record().spend(720).scene("idle", 9, 9, "/caves/mine/a").build()
+        names = names_in(found, {}, lambda path: "Half Moon Inn")
+        self.assertIn("Half Moon Inn", names)
+        for said, kept in (("She stood at the Half Moon Inn.", True),
+                           ("The Half Moon Inn took half her time.", False)):
+            with self.subTest(said):
+                got, _ = validate(json.dumps({"summary": f"Fine. {said}"}), found,
+                                  "Half Moon Inn", names)
+                self.assertEqual(got["summary"], f"Fine. {said}" if kept else "Fine.")
+        self.assertNotIn("Two", names_in(found, {}, lambda path: "Two"))
 
     def test_a_bare_number_is_no_name(self):
         found = Record().spend(720).scene("idle", 9, 9, "/caves/mine/1").build()

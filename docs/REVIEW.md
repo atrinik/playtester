@@ -256,8 +256,9 @@ It answers with JSON only:
 
 - A reading or suggestion with an unknown finding id is dropped.
 - **No figures from the model.** A sentence with a number is dropped, in digits
-  or in words ("nine minutes", "half her time", "an hour"). A digit within a name of the
-  report (a farm called "ruins 0303") is no figure. The page prints each
+  or in the usual words ("nine minutes", "half her time", "an hour", "once"). A word
+  list can't be complete, and a plain "one" stays ("the one farm"). A figure within
+  a name of the report (a farm called "ruins 0303") is none. The page prints each
   finding's figures beside the text.
 - `journals.grounded` drops sentences with a name the report doesn't hold.
 - If no usable summary is left, the report stays as computed.
