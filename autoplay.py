@@ -540,9 +540,12 @@ class AutoplayTask(BotTask):
             # A trip's own: nothing of an older recall may fire on this one.
             self._recaller = RecoveryTask(self.graph)
             self._recaller_child, self._recaller_since = self.child, time.time()
-            # A walk home that recalls keeps one set of books with it.
+            # A walk home that recalls, or a key hunt's fighter, keeps one
+            # set of books with it.
+            fighter = getattr(self.child, "task", None)
             guard = self._recaller.guard = (
-                getattr(self.child, "recall_home", None) or self._recaller.guard)
+                getattr(self.child, "recall_home", None) or
+                (fighter if isinstance(fighter, FarmTask) else self._recaller.guard))
         if self.child is None and not guard.emergency_recall_under_way():
             return False
         if not _contact_this_life(client) and (
@@ -553,9 +556,13 @@ class AutoplayTask(BotTask):
         if (await self._recaller.services._transit_emergency_recall(client, guard) or
                 await guard.recall_pending_step(client)):
             return True
-        path = client.state.map.path
-        landed = (path == getattr(client.state, "savebed_map", "") and
-                  path != guard._emergency_recall_origin)
+        # Beside her bed, not merely on its map: an outdoor one she may have
+        # fired on, or crossed onto while the recall builds.
+        here, bed = client.state.map, getattr(client.state, "savebed_xy", None)
+        landed = here.path == getattr(client.state, "savebed_map", "") and (
+            max(abs(here.world_x - bed[0]), abs(here.world_y - bed[1])) <=
+            FarmCircuitTask.TRANSIT_RECALL_BED_RADIUS if bed else
+            here.path != guard._emergency_recall_origin)
         if not guard.emergency_recall_under_way() or landed:
             if landed:
                 self._recaller = RecoveryTask(self.graph)

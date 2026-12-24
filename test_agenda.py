@@ -768,6 +768,33 @@ class OutingTests(AgendaFixture):
             self.tick()
             other.assert_awaited()
 
+    def test_she_has_landed_beside_her_bed_not_on_its_map(self):
+        self.task.phase, self.task.child = "temple-food", Walk("food")
+        state = self.client.state
+        state.savebed_map, state.savebed_xy = HOME, (30, 30)
+        self.hurt(20)
+        self.tick()
+        self.client.fire.assert_awaited_once()
+        with mock.patch.object(navigation.RecoveryTask, "_defend", mock.AsyncMock()) as defend:
+            # Over the seam onto the bed's map, far from the bed: still building.
+            state.map.path, state.map.world_x, state.map.world_y = HOME, 2, 2
+            self.tick()
+            self.assertEqual(defend.await_count, 1)
+            self.client.fire.assert_awaited_once()
+            # Beside the bed, even with the fire never answered.
+            state.map.world_x = state.map.world_y = 28
+            self.tick()
+            self.assertEqual(defend.await_count, 1)
+            self.task.child.tick.assert_awaited_once()
+            self.client.fire.assert_awaited_once()
+
+    def test_a_key_hunts_fighter_and_the_guard_share_their_books(self):
+        self.task.phase, self.task.child = "key", Walk("key")
+        self.task.child.task = autoplay_module.FarmTask()
+        self.hurt(90)
+        self.tick()
+        self.assertIs(self.task._recaller.guard, self.task.child.task)
+
     def test_a_recall_left_from_an_older_trip_never_fires_on_the_next(self):
         self.open(MUSHROOM)
         self.start()
