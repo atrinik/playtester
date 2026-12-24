@@ -3664,17 +3664,18 @@ below it was never reached; 100 of the 102 attacks on her missed.
   off, from a creature `DANGEROUS_LEVEL_GAP` or more levels above her
   within two tiles. Live, on 2026-12-24, six of them held her in a corner
   for ten minutes, combat off three times a second at full mana. With no
-  step that gains distance from them (the same probe), an attacker within two
-  tiles that hit or missed her in the last 3 s (`_hit_by`: by its kind) and
-  where the last resort may fight (no hold-fire), the dangerous ones that
-  attack her now count as any other attacker and the cornered rules above
-  decide. One that leaves her alone is left alone, as a passer-by is, while
-  she fights the others. The
-  low-health hold stands aside meanwhile: heals go first, and between them
-  she fights; a tick that sent a heal, or waits for her action timer to cast
-  one, starts no fight. The one she fights so stays her fight while it goes on
-  hitting her within two tiles: the square she closed in from is no way out.
-  After that a step that gains distance is taken again.
+  step that gains distance from them (the same probe), a hit or miss at her in
+  the last 3 s and where the last resort may fight (no hold-fire), the
+  dangerous ones that attack her (`_hit_by`: by their kind) count as any
+  other attacker and the cornered rules above decide. One that leaves her
+  alone is left alone, as a passer-by is, while she fights the others; when
+  the hit text names no creature in view (a spell's), any of them counts.
+  The low-health hold stands aside meanwhile: heals go first, and between
+  them she fights; a tick that sent a heal, or waits for her action timer to
+  cast one, starts no fight. While her health is safe, the one she fights so
+  stays her fight as long as it hits her within two tiles: the square she
+  closed in from is no way out. At low health, or after that, a step that
+  gains distance is taken again.
   A key hunt of the farm circuit also asks for the emergency recall on its
   walk, as a farm walk does.
 - **No resent hold.** A pack split that repeats the last tick's (same

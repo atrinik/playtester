@@ -9643,24 +9643,29 @@ class NavigateThenTask(BotTask):
         dangerous = [threat for threat in threats
                      if self._dangerous(client, threat[3])]
         # Boxed in (COMBAT.md, "Boxed in by dangerous ones"): a dangerous one
-        # within two tiles, no step that gains distance, and an attacker
-        # that close hits or misses her. Where the last resort may fight it
-        # does, for combat off has nowhere to take her: her attackers stay
-        # in the fight, the dangerous ones among them. One that leaves her
-        # alone is left alone, as a passer-by is.
-        hitting = [threat for threat in fight_threats
-                   if threat[0] <= 2 and self._hit_by(client, threat[3])]
+        # within two tiles, hits or misses at her, and no step that gains
+        # distance. Where the last resort may fight it does, for combat off
+        # has nowhere to take her: her attackers stay in the fight, the
+        # dangerous ones among them. One that leaves her alone is left
+        # alone, as a passer-by is; hit text that names nothing in view (a
+        # spell's) could be any of them. While safety has her safe she stays
+        # in the fight she closed in for; below that a way out always wins.
+        hitters = {threat[3].target_id for threat in threats
+                   if self._hit_by(client, threat[3])}
+        hitting = [threat for threat in fight_threats if threat[0] <= 4 and
+                   (not hitters or threat[3].target_id in hitters)]
         boxed_in = bool(
             dangerous and hitting and contact and not hold_fire and
             min(threat[0] for threat in dangerous) <= 2 and
-            (any(threat[3].target_id == self._boxed_target
-                 for threat in hitting) or
+            ((safe and any(threat[0] <= 2 and
+                           threat[3].target_id == self._boxed_target
+                           for threat in hitting)) or
              not await self._retreat_step(client, dangerous, gain_only=True,
                                           probe=True)))
         if boxed_in:
             passers = passers | {
                 threat[3].target_id for threat in dangerous
-                if not self._hit_by(client, threat[3])}
+                if hitters and threat[3].target_id not in hitters}
         else:
             self._boxed_target = 0
         if dangerous:

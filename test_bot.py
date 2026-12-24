@@ -16359,11 +16359,40 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(len(client.direct_moves), 1)
         self.assertNotIn(False, client.combat)
         # It no longer hits her: she takes the way out.
-        self._place(client, (803, (14, 6), "lava golem"), hits="ash brute")
+        client.state.messages = []
         task._last_defense_action = 0.0
         asyncio.run(task._defend_while_navigating(client))
         self.assertEqual(client.combat[-1], False)
         self.assertEqual(len(client.direct_moves), 2)
+
+    def test_boxed_in_a_way_out_wins_again_once_her_health_is_low(self):
+        """On a farm's or a key hunt's walk too, whose own low-health
+        retreat does not run there: she does not fight on to her death."""
+        pack = ((801, (15, 6), "lava golem"), (802, (15, 7), "lava golem"),
+                (803, (16, 7), "lava golem"))
+        for fighter in (None, FarmTask(zone="/pool", target="nobody")):
+            for hp, leaves in ((330, False), (40, True)):
+                with self.subTest(farm=fighter is not None, hp=hp):
+                    client, node, task = self._danger_box(hp=hp)
+                    if fighter is not None:
+                        task.task = fighter
+                    self._place(client, *pack, hits="lava golem")
+                    asyncio.run(task._defend_while_navigating(client, own_walk=True))
+                    self.assertEqual(client.direct_moves, [])
+                    self.assertEqual(client.combat[-1], True)
+                    node.blocked.clear()
+                    task._last_defense_action = 0.0
+                    asyncio.run(task._defend_while_navigating(client, own_walk=True))
+                    self.assertEqual(bool(client.direct_moves), leaves)
+
+    def test_boxed_in_and_hit_by_a_spell_she_fights(self):
+        # The hit text names the spell, no creature in view: any of them.
+        client, _, task = self._danger_box()
+        self._place(client, (801, (15, 6), "lava golem"),
+                    (802, (15, 7), "lava golem"), (803, (16, 7), "lava golem"),
+                    hits="firestorm")
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.combat, [True])
 
     def test_a_square_she_stepped_back_from_is_not_learned_as_blocked(self):
         client, node, task = self._danger_box()
