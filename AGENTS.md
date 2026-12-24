@@ -212,7 +212,10 @@
 - Validate changes with the strict-warning native build, CTest, the complete
   Python regression suite against the verified pinned compatibility bundle, a
   clean-directory wheel install/doctor smoke test, compileall, and
-  `git diff --check`.
+  `git diff --check`. Run the suite with
+  `.github/scripts/run_tests_parallel.py`: outside CI it caps its workers and
+  waits for any other run on the machine, so don't bypass it or raise
+  `--workers` to go faster.
 - Dependency review is advisory, including operational errors. Before merge, the
   implementing Codex must inspect the latest run for the current PR head and
   read its job summary even when a bot comment exists, fix actionable introduced

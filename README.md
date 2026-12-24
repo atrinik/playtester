@@ -112,26 +112,13 @@ ctest --test-dir build/playtester --output-on-failure
 ```
 
 The complete Python suite uses the same installed bundle. Build the package,
-acquire it once, configure the verified paths through the package API, and run
-the regression suite:
+acquire it once, and run the regression suite. Outside CI the runner uses at
+most 8 workers and waits for any other run on the machine:
 
 ```sh
 PYTHONPATH=build/playtester/python python3 -m atrinik_bot dependencies
 PYTHONPATH=build/playtester/python python3 -m atrinik_bot doctor
-PYTHONPATH=build/playtester/python python3 - <<'PY'
-import unittest
-from atrinik_bot.compatibility import (
-    configure_cached_bundle,
-    default_cache_root,
-    load_lock,
-)
-
-configure_cached_bundle(default_cache_root(), load_lock())
-result = unittest.TextTestRunner(verbosity=2).run(
-    unittest.defaultTestLoader.loadTestsFromName("atrinik_bot.test_bot")
-)
-raise SystemExit(not result.wasSuccessful())
-PY
+PYTHONPATH=build/playtester/python python3 .github/scripts/run_tests_parallel.py
 ```
 
 Run commands from the build directory so the assembled `atrinik_bot` package,
