@@ -71,11 +71,10 @@ bot's event loop:
 | | Flat map | New map |
 | --- | --- | --- |
 | Pulse with a changed map | 356 µs, 30 kB | 5 µs, 0.5 kB |
-| Poll each second | 510 µs, 31 kB | 310 µs, 1 kB |
-| The same with #287, which builds only what is asked for | 393 µs | 22 µs |
+| Poll each second | 380 µs, 31 kB | 23 µs, 1 kB |
 | `/api/scene`, one update | | 1 µs |
 | `/api/scene`, key frame, once | | 187 µs |
-| One open page over HTTP, a second | 7.8 ms | 5.4 ms |
+| One open page over HTTP, a second (before #287) | 7.8 ms | 5.4 ms |
 
 Handling a map packet takes as long as before, about 0.4 ms. The page sends
 up to four more requests a second, which the last row includes.
