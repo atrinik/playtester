@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -80,6 +81,12 @@ class Tile:
     @fog_of_war.setter
     def fog_of_war(self, value: bool) -> None:
         self.fogged = bool(value)
+
+    def copy(self) -> "Tile":
+        """A tile of its own, to change while this one stays as it is. The
+        map objects are shared: a decoder replaces one, never edits it."""
+        return Tile(list(self.darkness), self.support_height,
+                    dict(self.objects), self.fogged)
 
     def remember_as_fog(self) -> None:
         """Keep remembered geometry and forget transient state, like the client.
@@ -174,6 +181,28 @@ class MapState:
             self.tiles = self.level_tiles[0]
         else:
             self.level_tiles[0] = self.tiles
+
+    def staged_copy(self) -> "MapState":
+        """This map for a packet to change, published only once the whole
+        packet is valid; this one stays exactly as it is.
+
+        The containers are the copy's own and the Tile objects are shared,
+        so a published tile must never be changed in place: the decoder
+        puts a Tile.copy() in the copy's place first
+        (AtrinikClient._map_tile_copy). A deep copy of every tile here held
+        the event loop for each map packet, with only a few tiles changed.
+        """
+        staged = copy.copy(self)
+        staged.level_tiles = {depth: dict(tiles)
+                              for depth, tiles in self.level_tiles.items()}
+        # ``tiles`` is normally the depth-zero level itself: keep it so.
+        depth = next((depth for depth, tiles in self.level_tiles.items()
+                      if tiles is self.tiles), None)
+        staged.tiles = (dict(self.tiles) if depth is None
+                        else staged.level_tiles[depth])
+        staged.ignored_targets = dict(self.ignored_targets)
+        staged.animations = list(self.animations)
+        return staged
 
     def tiles_at_depth(self, depth: int) -> dict[tuple[int, int], Tile]:
         if not -6 <= depth <= 6:

@@ -1,6 +1,7 @@
 import asyncio
 import collections
 import contextlib
+import copy
 import dataclasses
 import gc
 import itertools
@@ -58,7 +59,7 @@ from .tasks import (BankBalanceTask, BankTask, BindSavebedTask, BotTask,
                     TempleFoodTask, TempleServiceTask,
                     corpse_looter, equipment_face_catalog, senses)
 from .model import (STARTER_APARTMENT, STARTER_APARTMENT_BED, GameState, Item, MapObject,
-                    MapState)
+                    MapState, Tile)
 from .model import QuestPartProgress, QuestProgress
 from .model import InterfaceState
 from .quest_tasks import DialogTask, EscapingDesertedIslandTask
@@ -1740,6 +1741,145 @@ class ProtocolTests(unittest.TestCase):
                               client.state.game_millis_per_minute), (123456, 250))
 
         asyncio.run(scenario())
+
+    def _staging_client(self):
+        """A client on a filled map, and what that map held (a deep copy)."""
+        client = AtrinikClient(ClientConfig())
+        m = client.state.map
+        m.path, m.width, m.height, m.world_x, m.world_y = "/old", 11, 9, 4, 5
+        for depth in (-1, 0, 1):
+            for x in range(11):
+                for y in range(9):
+                    tile = m.tile(x, y, depth)
+                    tile.support_height, tile.darkness[0] = 3, 700
+                    for layer in (0, 2, 4, 5):
+                        tile.objects[layer] = MapObject(layer, 10 + layer, 0, 0)
+        m.ignored_targets[9] = 50.0
+        m.animations.append((1, 1, 0, 0, c.ANIM_KILL, 1))
+        return client, m, copy.deepcopy(m)
+
+    @staticmethod
+    def _tile_record(x, y, mask, body=b""):
+        return ((x << 11) | (y << 6) | mask).to_bytes(2, "big") + body
+
+    def _every_tile_change(self):
+        """A level payload that changes a tile in every way MAP2 can."""
+        record = self._tile_record
+        return b"".join((
+            # Height, fog, light, a cleared layer, a new object and a
+            # damage number.
+            record(1, 1, c.MAP2_MASK_SUPPORT_HEIGHT | c.MAP2_MASK_FOW |
+                   c.MAP2_MASK_LIGHT_LEVEL | c.MAP2_MASK_LIGHT_LEVEL_MORE,
+                   (8).to_bytes(2, "big") + b"\x01" + (5).to_bytes(2, "big") * 7 +
+                   bytes((2, c.MAP_LAYER_CLEAR, 4, 0)) + (99).to_bytes(2, "big") +
+                   bytes((0, 0, c.MAP_EXT_ANIM, 1, 0, c.ANIM_DAMAGE, 0, 7))),
+            record(2, 2, c.MAP2_MASK_CLEAR),
+            record(3, 3, c.MAP2_MASK_CLEAR | c.MAP2_MASK_HARD_CLEAR),
+            self._map2_actor_tile(5, 4, 5, 100),
+            # The same tile twice in one payload.
+            self._map2_actor_tile(5, 4, 2, 0),
+        ))
+
+    def test_a_map_packet_never_changes_the_map_it_replaces(self):
+        async def scenario():
+            levels = [(0, self._every_tile_change()), (1, self._every_tile_change())]
+            for update, connected in ((c.MAP_SAME, None), (c.MAP_CONNECTED, (1, 1, 0, 0)),
+                                      (c.MAP_CONNECTED, (9, 0, 0, 1)), (c.MAP_NEW, None)):
+                with self.subTest(update=update, connected=connected):
+                    client, old, held = self._staging_client()
+                    packet = self._map2_packet(update, levels, world_x=5, connected=connected)
+                    await client._handle_map(Cursor(packet), packet)
+                    new = client.state.map
+                    self.assertIsNot(new, old)
+                    self.assertEqual(old, held)
+                    self.assertIs(old.tiles, old.level_tiles[0])
+                    self.assertIs(new.tiles, new.level_tiles[0])
+                    self.assertEqual(new.tiles[(5, 4)].objects[5].target_id, 100)
+                    self.assertTrue(new.tiles[(1, 1)].fogged)
+                    self.assertEqual(new.tiles[(1, 1)].support_height, 8)
+                    self.assertEqual(new.tiles[(1, 1)].darkness, [5] * 7)
+                    # And the next packet leaves this one alone too.
+                    held = copy.deepcopy(new)
+                    packet = self._map2_packet(c.MAP_SAME, levels, world_x=5)
+                    await client._handle_map(Cursor(packet), packet)
+                    self.assertEqual(new, held)
+
+        asyncio.run(scenario())
+
+    def test_a_rejected_map_packet_leaves_every_tile_as_it_was(self):
+        async def scenario():
+            levels = [(0, self._every_tile_change())]
+            client, old, held = self._staging_client()
+            # Valid tile records first, then a malformed one.
+            bad = self._map2_packet(c.MAP_SAME, [
+                (0, self._every_tile_change() + self._tile_record(4, 4, 0, b"\xff"))])
+            whole = self._map2_packet(c.MAP_SAME, levels)
+            for packet in (bad, *(whole[:end] for end in range(1, len(whole)))):
+                with self.assertRaises(ProtocolError):
+                    await client._handle_map(Cursor(packet), packet)
+                self.assertIs(client.state.map, old)
+                self.assertEqual(old, held)
+            # A generation in parts: neither its valid header nor its
+            # rejected continuation shows.
+            header = self._map2_packet(c.MAP_SAME, levels, marker=1)
+            await client._handle_map(Cursor(header), header)
+            self.assertIs(client.state.map, old)
+            self.assertEqual(old, held)
+            part = self._map2_packet(c.MAP_PARTIAL, [
+                (0, self._every_tile_change() + self._tile_record(4, 4, 0, b"\xff"))], marker=1)
+            with self.assertRaises(ProtocolError):
+                await client._handle_map(Cursor(part), part)
+            self.assertIs(client.state.map, old)
+            self.assertEqual(old, held)
+
+        asyncio.run(scenario())
+
+    def test_a_map_packet_copies_only_the_tiles_it_changes(self):
+        """Copying every tile for each packet held the event loop for
+        seconds in all; the untouched ones are shared."""
+        async def scenario():
+            client, old, _ = self._staging_client()
+            copies, real = [], Tile.copy
+            packet = self._map2_packet(
+                c.MAP_SAME, [(0, self._map2_actor_tile(5, 4, 5, 100)), (-1, b""), (1, b"")])
+            stats = b"\x01new\0"
+            with patch.object(Tile, "copy", lambda tile: copies.append(1) or real(tile)), \
+                    patch("copy.deepcopy", side_effect=AssertionError("deep copy")):
+                await client._handle_map(Cursor(packet), packet)
+                published = client.state.map
+                await client._handle_mapstats(Cursor(stats), stats)
+            self.assertEqual(len(copies), 1)
+            self.assertIsNot(client.state.map, published)
+            for depth, tiles in old.level_tiles.items():
+                for point, tile in tiles.items():
+                    changed = (depth, point) == (0, (5, 4))
+                    self.assertEqual(client.state.map.level_tiles[depth][point] is tile,
+                                     not changed)
+
+        asyncio.run(scenario())
+
+    def test_a_staged_map_shares_no_container_with_the_published_one(self):
+        def containers(m):
+            values = [getattr(m, field.name) for field in dataclasses.fields(m)]
+            return {id(value) for value in (*values, *m.level_tiles.values())
+                    if isinstance(value, (dict, list, set))}
+
+        _, old, held = self._staging_client()
+        staged = old.staged_copy()
+        self.assertEqual(staged, old)
+        self.assertFalse(containers(staged) & containers(old))
+        staged.ignored_targets[1] = 2.0
+        staged.animations.clear()
+        staged.tile(20, 20)
+        staged.clear(1, 1)
+        staged.scroll(1, 0)
+        staged.scroll_depths(1)
+        self.assertEqual(old, held)
+        # A tile's own containers too, so a copied tile can be changed.
+        tile = old.tiles[(1, 1)]
+        self.assertEqual(tile.copy(), tile)
+        self.assertFalse({id(tile.darkness), id(tile.objects)} &
+                         {id(tile.copy().darkness), id(tile.copy().objects)})
 
     def test_map2_continuations_publish_only_after_ordered_final_packet(self):
         async def scenario():
@@ -24945,6 +25085,60 @@ class NavigationTests(unittest.TestCase):
         self.assertFalse(learned.tile_allowed("/m", (2, 2), req.NONE))
         self.assertTrue(learned.tile_allowed("/m", (3, 3), None))
 
+    def test_unlock_state_follows_every_inventory_change(self):
+        """Changes made in place, past any packet handler, count as well."""
+        graph = WorldGraph()
+        graph.access_item_names["ship"] = {"ship key"}
+        client = type("Client", (), {})()
+        state = client.state = GameState(phase="playing", player_tag=7)
+        state.place_item(Item(1, name="ship key", item_type=c.TYPE_KEY), 7)
+        state.place_item(Item(2, name="key ring", item_type=c.TYPE_CONTAINER), 7)
+
+        def opens(expected):
+            unlock = unlocks.unlock_state(client, graph)
+            self.assertEqual(unlock, unlocks.compute_unlock_state(
+                state, graph.access_item_names))
+            self.assertEqual(unlock.access, frozenset({"ship"} if expected else ()))
+            return unlock
+
+        opens(True)
+        state.items[1].name = "bread"
+        opens(False)
+        state.items[1].name = "ship key"
+        opens(True)
+        state.items[1].item_type = c.TYPE_CONTAINER
+        opens(False)
+        state.items[1].item_type = c.TYPE_KEY
+        state.place_item(state.items[1], 2)
+        (_, (key,)), = opens(True).keys
+        self.assertEqual((key.where, key.container), (unlocks.CONTAINER, "key ring"))
+        state.items[2].name = "pouch"
+        (_, (key,)), = opens(True).keys
+        self.assertEqual(key.container, "pouch")
+        ring = state.inventories.pop(2)
+        opens(False)
+        state.inventories[2] = ring
+        opens(True)
+        del state.items[1]
+        opens(False)
+        state.quests["voyage"] = QuestProgress("voyage", parts=[QuestPartProgress("board")])
+        opens(False)
+        state.quests["voyage"].parts[0].status = "done"
+        self.assertIn(("voyage", "board", "done"), opens(False).quests)
+
+    def test_an_unchanged_unlock_state_builds_no_carried_objects(self):
+        """Plans ask many times a tick: a repeat builds no object per item."""
+        graph = WorldGraph()
+        client = type("Client", (), {})()
+        client.state = GameState(phase="playing", player_tag=7)
+        for tag in range(1, 150):
+            client.state.place_item(Item(tag, name=f"thing {tag}"), 7)
+        first = unlocks.unlock_state(client, graph)
+        with patch.object(unlocks, "CarriedObject",
+                          side_effect=AssertionError("built again")):
+            for _ in range(5):
+                self.assertIs(unlocks.unlock_state(client, graph), first)
+
     def test_unlock_state_is_cached_until_an_input_changes(self):
         graph = WorldGraph()
         graph.access_item_names["ship"] = {"ship key"}
@@ -37309,6 +37503,34 @@ class SelfImprovementTests(unittest.TestCase):
             record, _ = si.learn(record, recall, now=1000.0, kit=kit, maps=[self.SPOT])
         self.assertFalse(si.kit_hazard({self.SPOT: record}, self.SPOT, [self.SPOT],
                                        kit.__eq__, now=1000.0))
+
+    def test_kit_hazard_builds_no_set_per_record(self):
+        """It runs for every ranked spot over every record she keeps."""
+        from . import self_improvement as si
+
+        kit = {"skill": "wizardry spells", "skill_level": 13}
+        adaptations = {f"circuit[{i}]": self.pack_record([f"/m/{i}"], kit) for i in range(20)}
+        with patch.object(si, "record_maps", wraps=si.record_maps) as maps:
+            self.assertTrue(si.kit_hazard(adaptations, "candidate", ["/m/7"], kit.__eq__,
+                                          now=1000.0))
+            self.assertFalse(si.kit_hazard(adaptations, "candidate", ["/m/70"], kit.__eq__,
+                                           now=1000.0))
+        maps.assert_not_called()
+
+    def test_kit_hazard_matches_maps_and_areas_as_the_record_sets_do(self):
+        from . import self_improvement as si
+
+        for key, record in itertools.product(
+                ("maps/a", "circuit[a + b]", "a"),
+                ({}, {"maps": None}, {"maps": []}, {"maps": ["/a", "/b"]}, {"maps": ("/b",)},
+                 {"maps": [5]}, {"areas": ["r|A", "", None]}, {"areas": "r|A"},
+                 {"areas": [5]})):
+            for wanted in (set(), {"/a"}, {"/b", "/c"}, {"5"}, {"r|A"}, {""}, {"None"}):
+                with self.subTest(key=key, record=record, wanted=wanted):
+                    self.assertEqual(si._shares_map(key, record, wanted),
+                                     bool(si.record_maps(key, record) & wanted))
+                    self.assertEqual(si._shares_area(record, wanted),
+                                     bool(si.record_areas(record) & wanted))
 
     def test_kit_hazard_reads_records_persisted_before_maps_were_kept(self):
         from . import self_improvement as si

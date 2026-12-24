@@ -553,6 +553,22 @@ def record_maps(key: str, record: dict) -> set[str]:
     return set()
 
 
+def _shares_map(key: str, record: dict, maps: set[str]) -> bool:
+    """Whether record_maps shares a map with ``maps``, without building the
+    set: kit_hazard asks it of every record for every ranked spot."""
+    recorded = record.get("maps")
+    if isinstance(recorded, (list, tuple)):
+        return not maps.isdisjoint(map(str, recorded))
+    return not maps.isdisjoint(record_maps(key, record))
+
+
+def _shares_area(record: dict, areas: set[str]) -> bool:
+    """The same for record_areas and ``areas``."""
+    recorded = record.get("areas")
+    return (isinstance(recorded, (list, tuple)) and
+            not areas.isdisjoint(map(str, filter(None, recorded))))
+
+
 def record_areas(record: dict) -> set[str]:
     """The areas (the analyzer's region and map name) of the spot an
     adaptation record belongs to; none for a record stored before areas
@@ -587,10 +603,11 @@ def kit_hazard(adaptations: dict | None, key: str, maps: Iterable[str],
     areas = set(areas)
     count = repulses = 0
     for record_key, record in (adaptations or {}).items():
-        if not isinstance(record, dict):
+        # A record without a kit failure never counts.
+        if not isinstance(record, dict) or not record.get("kit_failures", ()):
             continue
-        spot = record_key == key or bool(record_maps(record_key, record) & maps)
-        if not spot and not record_areas(record) & areas:
+        spot = record_key == key or _shares_map(record_key, record, maps)
+        if not spot and not (areas and _shares_area(record, areas)):
             continue
 
         def counts(entry: dict) -> bool:
