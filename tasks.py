@@ -7583,6 +7583,47 @@ class FarmTask(BotTask):
         self._pursued_retreats = 0
         return True
 
+    async def cast_blind(self, client: AtrinikClient, direction: int,
+                         node=None) -> str:
+        """Send her cone in a direction, at an attacker she cannot see on
+        the authored map ``node``.
+
+        "cast": it went. "hold": it goes as soon as her timer allows. "":
+        no cone, no SP to spare, or a creature she can see within its reach,
+        who might be a bystander."""
+        m = client.state.map
+        cx, cy = m.width // 2, m.height // 2
+        spell = self.pack_cone_spell(client)
+        if (spell is None or
+                harmful_magic_refused(client, node) or
+                any(max(abs(x - cx), abs(y - cy)) <= self.CONE_MAX_RANGE + 1
+                    for x, y, _ in m.targets() if (x, y) != (cx, cy))):
+            return ""
+        now = time.monotonic()
+        if not self.cast_timer_ready(client, now):
+            await self._hold_for_cone(client, now)
+            return "hold"
+        if not self.offensive_spell_affordable(client, spell):
+            return ""
+        await client.clear_actions()
+        await client.set_combat(False)
+        # A target she still sees, farther off, would take the cone's aim.
+        await client.clear_target()
+        self._settle_cone_effect(client, now, force=True)
+        self._cone_cast_sent = (now, int(spell.extra.get("cost", 0) or 0), 0)
+        _set_client(client, "offensive_cast_pending_until",
+                    now + self.CAST_ACK_SECONDS)
+        await client.fire(direction, spell.tag)
+        self.commit_offensive_spell(client, spell)
+        self._note_side_cast(0)
+        self._last_cone_cast_at = now
+        self._cone_cast_count += 1
+        recorder = getattr(client, "record_action", None)
+        if recorder is not None:
+            recorder("navigation-unseen-attacker-cast",
+                     f"direction={direction} sp={client.state.stats.get('sp', 0)}")
+        return "cast"
+
     def _settle_cone_effect(self, client: AtrinikClient, now: float, *,
                             force: bool = False) -> None:
         """Judge the last cone cast once its hits can have arrived: the
@@ -11336,8 +11377,13 @@ class FarmTask(BotTask):
         # A pursuit is consecutive steps, close in time, against at least one
         # of the same attackers; anything else starts a new count.
         adjacent_ids = {obj.target_id for _, _, obj in adjacent}
+        # The server hides some squares even beside her: with nothing in view
+        # and the hits going on, the pursuers are still there. Live, on
+        # 2026-12-24, two of them were in view from every other square only:
+        # she stepped to and fro before them for eight minutes.
+        hidden = not visible_threats and recent_hostile_contact(client)
         if (now - self._pursuit_last_at > self.PURSUIT_WINDOW_SECONDS or
-                not adjacent_ids & self._pursuit_ids):
+                not (hidden or adjacent_ids & self._pursuit_ids)):
             self._pursued_retreats = 0
         # On a neutral farm a same-species bystander may look like the
         # attacker; stand only against the engaged target there. Never stand
@@ -11457,7 +11503,7 @@ class FarmTask(BotTask):
             self._stand_latch = False
             self.release_engagement(obj.target_id)
             await client.set_combat(False)
-        if not gain_only:
+        if not gain_only and not hidden:
             self._pursued_retreats = (
                 self._pursued_retreats + 1 if adjacent else 0)
             self._pursuit_ids = adjacent_ids

@@ -404,7 +404,7 @@ class Agenda:
             self.why += "; no unseen map near her strength is in reach"
             return None
         regions = {nodes[path].region for path in seen if path in nodes}
-        readable = self._places_to_read(client)
+        readable = self._still_to_read(client, unseen)
         hops = navigation.map_hops(self.graph, client.state.map.path)
         path = min(unseen, key=lambda path: (
             nodes[path].region in regions, path not in readable,
@@ -432,6 +432,22 @@ class Agenda:
             seen.update(subject[len(prefix):] for subject in subjects
                         if subject.startswith(prefix))
         return seen
+
+    def _still_to_read(self, client: Any, paths: Iterable[str]) -> set[str]:
+        """Those of ``paths`` with a stop left for her (reading.plan): an
+        NPC she has not heard this week, an unread sign or a bookcase.
+        Live, on 2026-12-23, seven of nine trips went to maps whose only
+        NPCs she had heard or cannot talk to, or whose text is no sign:
+        "something to read there", and 0 stops."""
+        from . import curiosity, knowledge, reading
+        paths = set(paths) & self._places_to_read(client)
+        if not paths:
+            return set()
+        talked = curiosity._known(client, knowledge.NPC,
+                                  since=time.time() - curiosity.NPC_AGAIN_SECONDS)
+        read = curiosity._known(client, knowledge.SIGN)
+        return {path for path in paths
+                if reading.plan(client, self.graph, path, talked=talked, read=read)[0]}
 
     def _places_to_read(self, client: Any) -> frozenset[str]:
         """Maps with an NPC to talk to, a sign or a library bookcase."""

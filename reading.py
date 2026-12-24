@@ -45,7 +45,8 @@ holds her (``SafetyPolicy.enforce``); every walk is a ``NavigateThenTask``
 with that policy; a creature acting on her where she stands ends that stop
 (``curiosity._attacked``), and ``ATTACKS_PER_TRIP`` of those end the trip.
 The dashboard refuses a map above her level, the trip ends after
-``TRIP_SECONDS`` and each stop after ``STOP_SECONDS``.
+``TRIP_SECONDS`` and each stop after ``STOP_SECONDS``, and her own exploring
+gives up the maps left once a walk to one takes ``EXPLORE_WALK_SECONDS``.
 """
 
 from __future__ import annotations
@@ -64,6 +65,9 @@ from .tasks import BotTask, SafetyPolicy, TaskStatus
 log = logging.getLogger(__name__)
 
 TRIP_SECONDS = 45 * 60.0
+# Live, on 2026-12-24, a map border kept refusing her on the way to an unseen
+# map with nothing to read: she walked the same 7-minute round for 24 minutes.
+EXPLORE_WALK_SECONDS = 10 * 60.0
 # A failure reason kept at most this long (map paths are long: the part
 # after one is what says why).
 REASON_CHARS = 240
@@ -606,7 +610,31 @@ class ReadingTripTask(BotTask):
 
 class ExploreTask(ReadingTripTask):
     """Her own trip to maps she has not seen (agenda.py): she walks to each,
-    with or without something to read there."""
+    with or without something to read there. A walk of EXPLORE_WALK_SECONDS
+    gives up the maps left: they lie together (agenda.Agenda._explore)."""
+
+    walk_since = 0.0
+
+    async def tick(self, client: Any) -> None:
+        if (self.walking_to and self.child is not None and
+                self.clock() - self.walk_since > EXPLORE_WALK_SECONDS):
+            path, self.walking_to = self.walking_to, ""
+            await self._drop_child(client)
+            await client.clear_actions()
+            here = client.state.map.path
+            if here in self.maps:
+                # There, and still busy (a fight on arrival).
+                self.reached.add(here)
+            for other in self.maps:
+                if other not in self.reached and other not in self.unreached:
+                    self.unreached.append(other)
+                    self.stops[other] = []
+            if here != path:
+                self._note_failure(f"could not reach {path}: the walk took over "
+                                   f"{EXPLORE_WALK_SECONDS / 60:.0f} minutes")
+            self._finish(client, self._unreached_reason())
+            return
+        await super().tick(client)
 
     def _next_map(self, here: str) -> str | None:
         if here in self.maps:
@@ -617,6 +645,7 @@ class ExploreTask(ReadingTripTask):
 
     def _walk(self, client: Any, path: str) -> BotTask:
         from .catalog_quest_tasks import allow_quest_transit
+        self.walk_since = self.clock()
         walk = super()._walk(client, path)
         allow_quest_transit(walk.navigation, client)
         return walk

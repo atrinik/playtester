@@ -2580,7 +2580,8 @@ is set. Notes against the text above:
   count as one. So does a fall of more than 15 % of the maximum below the
   plateau's peak (`CARE_PLATEAU_BAND`). That is what catches an attacker
   she cannot see: with no trail to back along, and no square that refused
-  her step to back away from (`_step_from_refused`), the defence's
+  her step to back away from (`_step_from_refused`) or to send her cone at
+  (`_cast_at_unseen`, at most six from one square, while her SP lasts), the defence's
   unseen-attacker retreat does not hold the trip, so the care checks go on
   while she is hit. Damage over time stays within the band (pneumonic
   plague, the worst in the content, takes 11 % a pulse) and does not

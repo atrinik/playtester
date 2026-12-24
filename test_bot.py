@@ -8182,6 +8182,32 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(task._cornered_breakout_target, 200)
         self.assertEqual(len(client.direct_moves), task.PURSUIT_STAND_STEPS)
 
+    def test_pursuers_hidden_from_every_other_square_are_fought(self):
+        # Live: the pair in view from one of two squares only, she stepped
+        # between them without end. Without hits a new count starts.
+        for hits in (True, False):
+            client = self._combat_client()
+            client.state.stats.update(hp=176, maxhp=176)
+            task = FarmTask(zone="/test")
+            node = MapNode(path="/test", width=25, height=25)
+            node.terrain = {(x, y): 1 for x in range(25) for y in range(25)}
+            task.map_node = node
+            task.map_bounds = (25, 25)
+            client.state.map.world_x = client.state.map.world_y = 12
+            seen = dict(client.state.map.tiles)
+            for step in range(2 * task.PURSUIT_STAND_STEPS + 1):
+                client.state.map.tiles.clear()
+                if step % 2 == 0:
+                    client.state.map.tiles.update(seen)
+                    task.remember_engagement(client, 9, 8, 200)
+                client.state.messages = [
+                    (time.time(), 2, "cc66ff", "shaman misses you!")] if hits else []
+                asyncio.run(task.low_health_retreat(client))
+                task._retreat_attempt = None
+                task._last_retreat_step_at = 0.0
+            with self.subTest(hits=hits):
+                self.assertEqual(client.targets, [(9, 8, 200)] if hits else [])
+
     def test_no_pursued_stand_while_a_heal_waits(self):
         # The stand above, with a heal waiting for her action timer
         # (heal_waiting): a swing would restart that timer, so she steps.
@@ -14629,6 +14655,86 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                                   refused={(11, 13)}, steps=6)
         self.assertGreaterEqual(stood[-1][0], 13)
         self.assertEqual(sorted(x for x, _ in stood), [x for x, _ in stood])
+
+    def _held_at_the_border(self, *, sp=246, seen=(), cone=True, heal=False,
+                            ahead=((0, 22),), back=(), town=False, ticks=20):
+        """Live: a fight took her past her trail to the last square of a
+        corridor, the attacker the server does not show before her."""
+        client, task = self._shore_corridor()
+        m = client.state.map
+        node = task.navigation.graph.nodes["/test"]
+        node.terrain = {(0, y): 1 for y in range(24)}
+        node.no_harm = town
+        m.world_x, m.world_y = 0, 23
+        client.state.stats.update(hp=630, maxhp=630, sp=sp, maxsp=246)
+        if cone:
+            client.state.inventory.append(Item(
+                902, item_type=c.TYPE_SPELL, name="firestorm",
+                extra={"flags": c.SPELL_DESC_DIRECTION, "cost": 20}))
+        for x, y in seen:
+            m.tile(x, y).objects[3] = MapObject(
+                3, 1, 0, 0, name="guard", target_id=700, target_hp=100, is_friend=True)
+        sent = []
+
+        async def fire(direction, item_tag=0):
+            sent.append(direction)
+            client.state.stats["sp"] -= 20
+
+        async def clear_target():
+            sent.append("no target")
+
+        client.fire, client.clear_target = fire, clear_target
+        if heal:
+            async def healed(policy, *args, **kwargs):
+                policy._heal_action += 1
+                return True
+            patcher = patch.object(type(task.safety), "enforce", healed)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        task._trail = [("/test", 0, y) for y in (12, 13, 23)]
+        self._corner(task, client)
+        start, wall, held = time.monotonic(), time.time(), []
+        for tick in range(ticks):
+            at = start + tick
+            for age, square in enumerate(ahead):
+                task.navigation._learn_refused("/test", square, at - age)
+            for square in back:
+                task._retreat_blocked.add(("/test", *square))
+                task._retreat_blocked_at[("/test", *square)] = at
+            client.state.messages = [(wall + tick, 2, "cc66ff", "oty misses you!")]
+            with patch("time.monotonic", lambda: at), patch(
+                    "time.time", lambda: wall + tick):
+                held.append(asyncio.run(task._defend_while_navigating(client)))
+        return client, sent, held
+
+    def test_unseen_attacker_with_no_way_back_gets_her_cone(self):
+        client, sent, held = self._held_at_the_border(sp=200)
+        # Never a step into the attacker's square; north is where it stands.
+        # A target she still sees would take the cone's aim.
+        self.assertEqual([step for step in client.direct_moves if step[0]], [])
+        self.assertEqual(sent, ["no target", 1] * NavigateThenTask.UNSEEN_CASTS)
+        # Once they are spent her walk goes on: no rest beside it for her SP.
+        self.assertTrue(held[0])
+        self.assertFalse(any(held[-3:]))
+        self.assertNotIn("navigation-recovery-hold",
+                         [action for action, _ in client.decisions])
+
+    def test_unseen_attacker_cones_go_where_her_way_on_was_refused(self):
+        # A step back that failed says less, so it comes second.
+        _, sent, _ = self._held_at_the_border(ahead=((1, 23),), back=((0, 22),))
+        self.assertEqual([way for way in sent if way != "no target"],
+                         [3, 1, 3, 1, 3, 1])
+        _, sent, _ = self._held_at_the_border(ahead=((1, 22), (0, 22)))
+        self.assertEqual([way for way in sent if way != "no target"],
+                         [2, 1, 2, 1, 2, 1])
+
+    def test_unseen_attacker_gets_no_cone_she_should_not_send(self):
+        for case in ({"cone": False}, {"sp": 5}, {"seen": ((8, 5),)},
+                     {"heal": True}, {"town": True}):
+            with self.subTest(**case):
+                client, sent, _ = self._held_at_the_border(**case)
+                self.assertEqual(sent, [])
+                self.assertEqual([s for s in client.direct_moves if s[0]], [])
 
     def test_unseen_attacker_steps_that_never_land_spend_no_try(self):
         # Everything about her refuses her for a while: once the way back is
@@ -56735,6 +56841,14 @@ class InventoryStorageTests(unittest.TestCase):
                 self.assertEqual(client.town_trip_at, now[0])
                 self.assertFalse(circuit._needs_mass_identification(client))
             now[0] = done + circuit.IDENTIFY_CADENCE_SECONDS
+            # Due, it leaves her farm an hour after the last town trip
+            # (_errand_waits), and at once from town as one ends.
+            self.assertFalse(circuit._needs_mass_identification(client))
+            client.state.map.path = "/town"
+            client.town_trip_at = now[0]
+            self.assertTrue(circuit._needs_mass_identification(client))
+            client.state.map.path = "/farm"
+            now[0] += circuit.ERRAND_SPACING_SECONDS
             self.assertTrue(circuit._needs_mass_identification(client))
             self.assertEqual(circuit._identify_reason, "cadence")
             # The six-hour wait for the first unknown piece still holds.
@@ -56782,6 +56896,93 @@ class InventoryStorageTests(unittest.TestCase):
         client.town_trip_at = time.time()
         client.state.remove_item(600)
         self.assertFalse(circuit._needs_mass_identification(client))
+
+    def test_routine_errands_go_to_town_together_once_an_hour(self):
+        client = self._client(bank=2_450)
+        circuit = self._circuit()
+        client.state.stats["level"] = 42
+        client.state.map.path = "/farm"
+        # An unknown jewel that pays, a full load of junk and a fat purse:
+        # each used to take her off the farm by itself.
+        client.state.place_item(Item(31, item_type=c.TYPE_JEWEL, quality=255,
+                                     name="jewel"), 7)
+        client.state.place_item(Item(4, item_type=c.TYPE_MONEY, quality=100,
+                                     name="copper coin", quantity=20_000), 7)
+        junk = [Item(900 + i, name="orc helm") for i in range(circuit.STORE_BATCH)]
+        checks = {"identify": circuit._needs_mass_identification,
+                  "bank": circuit._needs_bank_deposit,
+                  "sale": circuit._needs_junk_sale,
+                  "storage": circuit._needs_apartment_storage}
+
+        def due():
+            with patch.object(circuit, "_identified_junk", return_value=junk), \
+                    patch.object(circuit, "_storable_items", return_value=junk):
+                return {name for name, check in checks.items() if check(client)}
+
+        self.assertEqual(due(), set(checks))
+        # Back on her farm from a trip to town: they wait for the next.
+        client.town_trip_at = time.time() - 600
+        self.assertEqual(due(), set())
+        # One known valuable alone goes by itself no more either.
+        gem = Item(77, item_type=c.TYPE_GEM, quality=95, name="ruby")
+        with patch.object(circuit, "_storable_items", return_value=[gem]), \
+                patch.object(InventoryPolicy, "apartment_valuable", return_value=True):
+            self.assertFalse(circuit._needs_apartment_storage(client))
+            client.town_trip_at = None
+            self.assertTrue(circuit._needs_apartment_storage(client))
+        client.town_trip_at = time.time() - 600
+        # A new circuit starts out from home after a trip: what is due goes
+        # from there, before the walk to the farm.
+        client.state.map.path = "/savebed"
+        self.assertEqual(due(), set(checks))
+        # On the walk back from town too, but not while still in town.
+        class Ticked(Exception):
+            pass
+
+        def tick(path):
+            client.state.map.path = path
+            with patch.object(circuit, "_tick_running_service", AsyncMock(return_value=False)), \
+                    patch.object(circuit, "_tick_town_curiosity",
+                                 AsyncMock(return_value=False)), \
+                    patch.object(circuit, "_watch_visit", side_effect=Ticked), \
+                    self.assertRaises(Ticked):
+                asyncio.run(circuit.tick(client))
+
+        tick("/road")
+        self.assertEqual(due(), set(checks))
+        tick("/farm")
+        client.state.map.path = "/road"
+        self.assertEqual(due(), set())
+        client.town_trip_at = time.time() - 30
+        self.assertEqual(due(), set(checks))
+        client.state.map.path = "/farm"
+        self.assertEqual(due(), set())
+        # The hour over, all of them again.
+        client.town_trip_at = time.time() - circuit.ERRAND_SPACING_SECONDS - 1
+        self.assertEqual(due(), set(checks))
+        client.town_trip_at = time.time() - 600
+        # A sale's proceeds always go to the bank.
+        circuit._force_bank_deposit = True
+        self.assertEqual(due(), {"bank"})
+        circuit._force_bank_deposit = False
+        # A load that slows her, or the cure's money, does not wait.
+        with patch.object(InventoryPolicy, "weight_ratio",
+                               return_value=circuit.STORE_WEIGHT):
+            self.assertTrue({"storage", "sale", "bank"} <= due())
+        with patch.object(circuit, "_cure_shortfall", return_value=100):
+            self.assertIn("sale", due())
+        with patch("atrinik_bot.navigation.cure_funding_farm", return_value=True):
+            self.assertIn("sale", due())
+        # Nor do a build swap, her bag of holding and the upgrade's pile.
+        with patch.object(circuit, "_swap_build", "fire"):
+            self.assertEqual(due(), {"storage"})
+        for fetch in ("_bag_fetch_due", "_restow_pickup_due", "_restowing_here"):
+            with patch.object(circuit, fetch, return_value=True):
+                self.assertEqual(due(), {"storage"}, fetch)
+        # Nor an unknown rod while she has no recall.
+        client.state.place_item(Item(78, item_type=c.TYPE_ROD, quality=255, name="rod"), 7)
+        self.assertEqual(due(), {"identify"})
+        self.assertEqual(circuit._identify_reason, "urgent")
 
     def test_unknown_valuables_must_pay_the_fee_and_the_trip(self):
         from .tasks import identify_payoff

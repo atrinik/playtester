@@ -7262,6 +7262,8 @@ class NavigateThenTask(BotTask):
         self._unseen_hold_at: tuple[str, int, int] | None = None
         # How often she backed away from each square (UNSEEN_BACKS).
         self._unseen_backs: dict[tuple[str, int, int], int] = {}
+        # How many cones she sent blind from each square (UNSEEN_CASTS).
+        self._unseen_casts: dict[tuple[str, int, int], int] = {}
         # The square her planned route leaves the current map by, kept for
         # this map while a pack avoidance or a failed plan clears the route
         # (_way_out): her retreat steps prefer making progress towards it.
@@ -7853,6 +7855,55 @@ class NavigateThenTask(BotTask):
     # How often she backs away from one square on a walk. An attacker that
     # does not follow her into view would have her pace there for ever.
     UNSEEN_BACKS = 3
+    # How many cones she sends from one square at an attacker she cannot see
+    # when there is no way back from it.
+    UNSEEN_CASTS = 6
+
+    def _refused_here(self, path: str, now: float) -> set[tuple[int, int]]:
+        """The squares of this map that refused her step on the way on in the
+        last UNSEEN_REFUSED_SECONDS."""
+        return {
+            (x, y) for (where, x, y), at in self.navigation.refused_steps.items()
+            if where == path and now - at <= self.UNSEEN_REFUSED_SECONDS}
+
+    async def _cast_at_unseen(self, client: AtrinikClient, now: float) -> bool:
+        """With no way back, or when backing away did not draw it into view
+        (UNSEEN_BACKS), send her cone at a square beside her that refused
+        her step: the attacker she cannot see stands there. The squares
+        that refused her on the way on come first, the newest first, then
+        those that refused a step back; with several, the cones take turns.
+        The server aims a cone with no target by its direction alone
+        (cast_cone). True when it went or goes as soon as her timer allows.
+
+        Live, on 2026-12-24, a fight had led her to the last square of a
+        corridor: behind her the border, before her an attacker the server
+        did not show. She held there until she was sent away by hand."""
+        m = client.state.map
+        here = m.path, m.world_x, m.world_y
+        beside = {(m.world_x + dx, m.world_y + dy): value
+                  for value, (dx, dy) in c.DIRECTION_DELTAS.items() if value}
+        ahead, steps = self._refused_here(m.path, now), self.navigation.refused_steps
+        back = {(x, y) for path, x, y in self._retreat_blocked if path == m.path}
+        directions = [beside[square] for square in (
+            *sorted(ahead, key=lambda square: -steps[(m.path, *square)]),
+            *sorted(back - ahead)) if square in beside]
+        casts = self._unseen_casts.get(here, 0)
+        if not directions or casts >= self.UNSEEN_CASTS:
+            return False
+        direction = directions[casts % len(directions)]
+        cast = await self._attack_task(client).cast_blind(
+            client, direction,
+            getattr(self.navigation.graph, "nodes", {}).get(m.path))
+        if cast == "cast":
+            self._unseen_casts[here] = casts + 1
+        if not cast:
+            return False
+        self._defending = True
+        self.navigation._issued_goal = None
+        self.navigation._issued_click = None
+        self.navigation._last_progress = now
+        self._last_defense_action = now
+        return True
 
     def _step_from_refused(self, client: AtrinikClient, node,
                            blocked: set[tuple[int, int]],
@@ -7865,9 +7916,7 @@ class NavigateThenTask(BotTask):
         not show, the corridor behind her free."""
         m = client.state.map
         here = m.world_x, m.world_y
-        refused = [
-            (x, y) for (path, x, y), at in self.navigation.refused_steps.items()
-            if path == m.path and now - at <= self.UNSEEN_REFUSED_SECONDS]
+        refused = self._refused_here(m.path, now)
         if not refused:
             return None
 
@@ -7890,7 +7939,8 @@ class NavigateThenTask(BotTask):
             gap(square), -abs(square[0] - here[0]) - abs(square[1] - here[1])),
             default=None)
 
-    async def _unseen_attacker_retreat(self, client: AtrinikClient) -> bool:
+    async def _unseen_attacker_retreat(self, client: AtrinikClient, *,
+                                       may_cast: bool = True) -> bool:
         """Back away along the trail from an attacker she cannot see.
 
         An unlit square sends no object, so there is nothing to select or
@@ -7903,7 +7953,11 @@ class NavigateThenTask(BotTask):
         Queued steps can take her two squares or more between two looks, so
         the trail has gaps: she takes the first step towards its last square.
         Live, on 2026-12-23, she stood seven minutes on a dark crossing with
-        two attackers unseen in front of her.
+        two attackers unseen in front of her. Her trail may lead past the
+        attacker too, after a fight that turned her round: a square that
+        refused her step on the way on is no way back either. With no way
+        back left she casts at it (_cast_at_unseen), unless a heal or meal
+        just went (``may_cast``): the cast's clear would drop it.
         """
         m = client.state.map
         now = time.monotonic()
@@ -7913,7 +7967,8 @@ class NavigateThenTask(BotTask):
         node = getattr(self.navigation.graph, "nodes", {}).get(m.path)
         here = m.world_x, m.world_y
         locked = self.navigation._allow_locked(client)
-        blocked = {(x, y) for path, x, y in self._retreat_blocked if path == m.path}
+        blocked = ({(x, y) for path, x, y in self._retreat_blocked
+                    if path == m.path} | self._refused_here(m.path, now))
         # A square that refused her step is no way back; the one before may be.
         while (len(self._trail) >= 2 and self._trail[-2][0] == m.path and
                self._trail[-2][1:] in blocked):
@@ -7947,6 +8002,11 @@ class NavigateThenTask(BotTask):
                     if value and delta == (x - here[0], y - here[1]))
                 self._trail.insert(-1, (m.path, x, y))
         if not direction:
+            if may_cast and await self._cast_at_unseen(client, now):
+                return True
+            # Nothing left to do about it: no rest beside it for her SP
+            # (navigation-recovery-hold); her walk goes on trying.
+            self._defending = False
             if recorder is not None and self._unseen_hold_at != (m.path, *here):
                 self._unseen_hold_at = (m.path, *here)
                 recorder("navigation-unseen-attacker-hold",
@@ -10083,7 +10143,8 @@ class NavigateThenTask(BotTask):
             if (self._defending and
                     time.monotonic() - self._last_defense_action < 0.30):
                 return True
-            if await self._unseen_attacker_retreat(client):
+            if await self._unseen_attacker_retreat(
+                    client, may_cast=not safety_action_issued):
                 return True
         if self._defending:
             maxsp = int(client.state.stats.get("maxsp", 0) or 0)
@@ -15843,6 +15904,8 @@ class FarmCircuitTask(BotTask):
         # and when (circuit clock) one left the farm, to time the trip.
         self._identify_reason = ""
         self._identify_left_at: float | None = None
+        # Whether this circuit has stood on its farm's maps (_errand_waits).
+        self._been_on_farm = False
         self._capability: InventoryCapabilityTask | None = None
         # Purposes whose last use succeeded (their cooldown is a short pause).
         self._capability_succeeded: set[str] = set()
@@ -18373,8 +18436,9 @@ class FarmCircuitTask(BotTask):
         return BuyShopUpgradeTask.wallet_value(client) >= cost + IDENTIFY_RESERVE
 
     def _needs_apartment_storage(self, client: AtrinikClient) -> bool:
-        """Whether to take what is not her active set home: at once for a
-        valuable, else once STORE_BATCH items wait or she carries more than
+        """Whether to take what is not her active set home: for a valuable,
+        or once STORE_BATCH items wait, with her other errands
+        (_errand_waits), and at once when she carries more than
         STORE_WEIGHT of her limit; or to fetch her bag of holding, which
         she needs from storage.BAG_NEEDED (50%) of her limit, earlier than
         STORE_WEIGHT on purpose: the bag is what keeps her below it."""
@@ -18393,6 +18457,8 @@ class FarmCircuitTask(BotTask):
         if items and self._restowing_here(client):
             # A load from the upgrade pile goes in at once.
             return True
+        if self._errand_waits(client):
+            return False
         return bool(items) and (
             any(policy.apartment_valuable(item) for item in items) or
             len(items) >= self.STORE_BATCH or
@@ -18429,7 +18495,8 @@ class FarmCircuitTask(BotTask):
             return "urgent"
         if self._cure_shortfall(client):
             return "cure" if self._cure_identify_due(client) else ""
-        return self._identify_routine_reason(client)
+        reason = self._identify_routine_reason(client)
+        return "" if self._errand_waits(client) else reason
 
     # Routine identify-all (owner decision, 2026-12-17, replacing the
     # 2026-11-26 batch of three): each trip from an XP farm cost her about
@@ -18499,6 +18566,34 @@ class FarmCircuitTask(BotTask):
         if now - since >= self.IDENTIFY_WAIT_SECONDS:
             return "wait"
         return ""
+
+    # Her routine errands (storage, a routine identify-all, a junk sale, the
+    # bank) go to town together: once a town trip ended, the next leaves her
+    # farm this much later. Each kept a clock of its own, and live, on
+    # 2026-12-23, they took her off a 4.3M XP/h farm for 5 to 8 minutes at a
+    # time, together with her exploring 65 of 188 minutes.
+    ERRAND_SPACING_SECONDS = 3600.0
+
+    def _errand_waits(self, client: AtrinikClient) -> bool:
+        """Whether a routine errand waits for the next town trip. Not before
+        this circuit reached its farm: after a trip or a recall she starts
+        out from home, and what is due goes from there. Nor while she is
+        still in town from the last one (IDENTIFY_RIDE_ALONG_SECONDS, off
+        her farm's maps), with a load that slows her (STORE_WEIGHT), or
+        short of the cure's money."""
+        on_farm = client.state.map.path in {path for path, _ in self.legs}
+        if not on_farm and not self._been_on_farm:
+            return False
+        ended = getattr(client, "town_trip_at", None)
+        if not isinstance(ended, (int, float)) or isinstance(ended, bool):
+            return False
+        since = time.time() - ended
+        if not 0 <= since < self.ERRAND_SPACING_SECONDS:
+            return False
+        if since <= self.IDENTIFY_RIDE_ALONG_SECONDS and not on_farm:
+            return False
+        return not (InventoryPolicy().weight_ratio(client) >= self.STORE_WEIGHT or
+                    cure_funding_farm(client) or self._cure_shortfall(client))
 
     def _ride_along_worth_it(self, client: AtrinikClient) -> bool:
         """Whether the unknown gear waiting rides along the town trip that
@@ -20665,6 +20760,8 @@ class FarmCircuitTask(BotTask):
             if (all(item.tag in funding for item in junk) and
                     len(junk) < self.STORE_BATCH):
                 return False
+        if self._errand_waits(client):
+            return False
         # Past STORE_WEIGHT she walks slower (the server's encumbrance):
         # what she would sell goes, when it brings her back under the line
         # or sheds SALE_MIN_SHED of her limit. Weight she cannot sell (worn
@@ -20769,7 +20866,8 @@ class FarmCircuitTask(BotTask):
                 (self._force_bank_deposit or
                  (carried >= self.BANK_DEPOSIT_MINIMUM and
                   (carrying_pressure or
-                   carried >= self.BANK_DEPOSIT_WEALTH_OVERRIDE))) and
+                   carried >= self.BANK_DEPOSIT_WEALTH_OVERRIDE) and
+                  not self._errand_waits(client))) and
                 time.time() - client.state.last_bank_deposit_at >= 3600.0 and
                 self.clock() >= self._banking_retry_at)
 
@@ -22680,6 +22778,8 @@ class FarmCircuitTask(BotTask):
         if await self._tick_town_curiosity(client):
             return
         self._time_identify_trip(client)
+        self._been_on_farm = (self._been_on_farm or client.state.map.path in
+                              {path for path, _ in self.legs})
         self._watch_visit(client)
         farm = self.child.task
         # All active maintenance branches returned above. Checkpoint only at
