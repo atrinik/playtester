@@ -4117,7 +4117,8 @@ What she does now:
   counts), waiting opens nothing: she gives up the patrol after
   `PATROL_WALLED_SECONDS` (10 s, `reason=walled-off`), and an analyzer
   circuit with no next leg quarantines the map for 30 minutes only, since
-  just her way in was wrong. A closed gate or a lock she has no key for
+  most likely just her way in was wrong; after three such pauses in a day
+  it is quarantined as for any other stall. A closed gate or any lock
   counts as a wall. Such a stall is taken back once she stands where the
   walls no longer part her from the patrol. Live on 2026-12-24 a
   fight took her over a map border into such a pocket. As the dwell exit, it never moves on mid-fight,

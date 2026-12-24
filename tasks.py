@@ -12746,8 +12746,8 @@ class FarmTask(BotTask):
         return self.patrol_stalled
 
     def walled_off(self, client: AtrinikClient, here: tuple[int, int]) -> bool:
-        """Whether the map's own walls, a closed gate or a lock she has no
-        key for included (MapNode.walkable, as her patrol steps go), part
+        """Whether the map's own walls, a closed gate or any lock
+        included (MapNode.walkable, as her patrol steps go), part
         ``here`` from every patrol square: no creature, kept-out square or
         learned block counts.
 

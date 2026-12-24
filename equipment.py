@@ -1280,8 +1280,8 @@ class GearExaminer:
 
     def remember(self, client: Any, item: Item) -> None:
         """Keep what this item's examine showed for its next tag; nothing
-        while another she carries of its kind shows, or may show, other
-        stats."""
+        while another she carries of its kind shows other stats, or, not
+        examined yet, may by what the kind showed before."""
         key, base = (item.name, item.item_type, item.face), item.extra["gear_examine"]["base"]
         before = self.seen.get(key, base)
         for other in client.state.inventory:

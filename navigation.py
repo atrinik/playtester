@@ -16851,6 +16851,10 @@ class FarmCircuitTask(BotTask):
         return any(str(entry[-1]).casefold().startswith("you killed ")
                    for entry in state.messages_since(position))
 
+    # Short pauses of a farm map in a day before a walled-off stall there
+    # (FarmTask.walled_off) quarantines it as any other stall does.
+    WALLED_PAUSES = 3
+
     async def _leave_stalled_patrol(self, client: AtrinikClient,
                                     farm: FarmTask, level: int) -> None:
         """Move on from a farm whose patrol has no way to any of its squares,
@@ -16884,10 +16888,16 @@ class FarmCircuitTask(BotTask):
             self._empty_spawn_since = 0.0
             return
         if self.analyzer_driven:
-            # Only this way in was wrong, not the map: a short pause.
+            # Most likely only this way in was wrong, not the map: a short
+            # pause, unless it was paused WALLED_PAUSES times in a day.
+            history = getattr(client.state, "farm_quarantine_history", None)
+            paused = (history if isinstance(history, dict) else {}).get(f"held|{path}", ())
+            short = farm.patrol_walled and self.WALLED_PAUSES > sum(
+                isinstance(at, (int, float)) and time.time() - at < 24 * 3600.0
+                for at in paused)
             self._quarantine_farm_path(
                 client, path, "patrol stalled",
-                seconds=farm_visits.BACKOFF_SECONDS if farm.patrol_walled else None)
+                seconds=farm_visits.BACKOFF_SECONDS if short else None)
             if recorder is not None:
                 recorder("patrol-stall-leave",
                          f"decision=next-spot from={path}")

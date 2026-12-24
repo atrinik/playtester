@@ -8364,6 +8364,14 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                     asyncio.run(task._leave_stalled_patrol(client, farm, 60))
                 left = client.state.farm_zone_quarantine["/a"] - time.time()
                 self.assertEqual(left <= BACKOFF_SECONDS, walled)
+        # Walled off again and again in a day, it is the map after all.
+        task, farm, client = circuit()
+        task.analyzer_driven = True
+        client.state.farm_quarantine_history = {"held|/a": [time.time() - 60.0] * 3}
+        with patch.object(task, "_upgrade_progression", return_value=True):
+            asyncio.run(task._leave_stalled_patrol(client, farm, 60))
+        self.assertGreater(client.state.farm_zone_quarantine["/a"] - time.time(),
+                           BACKOFF_SECONDS)
 
     def test_farm_patrol_stall_counts_only_holding_without_progress(self):
         def stall(task, client, wait):
