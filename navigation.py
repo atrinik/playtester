@@ -3478,8 +3478,8 @@ class NavigateTask(BotTask):
     OCCUPANT_DETOUR_SECONDS = 3.0
     # The longest way round, in steps.
     OCCUPANT_DETOUR_STEPS = 24
-    # With no way round them, a trip that is not essential or critical ends
-    # after this long (NavigateThenTask._no_step_stall).
+    # With no way round them, a walk that may give up on them ends after
+    # this long (NavigateThenTask.gives_up_on_friends).
     OCCUPANT_GIVE_UP_SECONDS = 90.0
     # A player's name in this colour marks a PvP area, where players block
     # one another (server request.c get_playername_color, map.c blocked()).
@@ -5738,7 +5738,8 @@ class NavigateTask(BotTask):
         (NavigateThenTask._no_step_stall, 20 minutes), though the room went
         on across the map's border beside him: _click_path plans on one
         map. With no way over that map (_way_round) she waits for them to
-        leave, OCCUPANT_GIVE_UP_SECONDS on an optional trip. The exit is never excluded: that would send her
+        leave, as before (not for long: NavigateThenTask.gives_up_on_friends).
+        The exit is never excluded: that would send her
         through hazard maps instead of waiting. The time counts only while
         they close the way, whatever halos and learned blocks (guesses)
         add, and not while she steps."""
@@ -7127,6 +7128,9 @@ class NavigateTask(BotTask):
             self.route.pop(0)
 
 
+FRIEND_CLOSED = "someone friendly closes the only way"
+
+
 class NavigateThenTask(BotTask):
     """Route to an authored map, then run another character-state task."""
 
@@ -7166,6 +7170,13 @@ class NavigateThenTask(BotTask):
     # purpose (an approach stand, APPROACH_STAND_HARD_SECONDS; a care
     # wait, CARE_WAIT_SECONDS; a plan, BackgroundPlans.MAX_PENDING_SECONDS).
     TRANSIT_NO_STEP_SECONDS = 20 * 60.0
+    # A walk to look round or read gives up behind friendly occupants who
+    # close its only way (ReadingTripTask); nothing is lost with it. Other
+    # walks wait: their tasks hold a failure against the place or the lead.
+    # Live on 2026-12-24 a man at his authored place stood on the one square
+    # out of a guild house, and she waited over 8 minutes on such a trip,
+    # until she was restarted.
+    gives_up_on_friends = False
     # Ticks further apart than this restart the no-step count.
     NO_STEP_TICK_GAP_SECONDS = 5.0
     # A hostile whose authored level is more than this many levels below
@@ -7468,11 +7479,9 @@ class NavigateThenTask(BotTask):
 
     def _no_step_stall(self, client: AtrinikClient) -> bool:
         """Fail the walk once she has stood on one square for
-        TRANSIT_NO_STEP_SECONDS while it is under way; an optional walk
-        sooner, after OCCUPANT_GIVE_UP_SECONDS, while friendly occupants
-        close its only way. Live on 2026-12-24 a man at his authored place
-        stood on the one square out of a guild house, and she waited over 8
-        minutes on a trip to read signs, until she was restarted.
+        TRANSIT_NO_STEP_SECONDS while it is under way; one that
+        gives_up_on_friends after OCCUPANT_GIVE_UP_SECONDS, while friendly
+        occupants close its only way.
 
         The walk's own progress clock (NavigateTask._last_progress) is
         refreshed by every replan, hold and avoidance, so a cycle of them
@@ -7491,17 +7500,17 @@ class NavigateThenTask(BotTask):
             return False
         still = now - self._still_since
         walk = self.navigation
-        closed = (not walk._urgent() and still >= walk.OCCUPANT_GIVE_UP_SECONDS and
+        closed = (self.gives_up_on_friends and still >= walk.OCCUPANT_GIVE_UP_SECONDS and
                   walk._friend_closed_seconds(client) >= walk.OCCUPANT_GIVE_UP_SECONDS)
         if still < self.TRANSIT_NO_STEP_SECONDS and not closed:
             return False
+        why = f": {FRIEND_CLOSED}" if closed else ""
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder("navigation-no-step",
-                     f"{m.path} at={m.world_x},{m.world_y} for {still:.0f}s" +
-                     (": someone friendly closes the only way" if closed else ""))
+                     f"{m.path} at={m.world_x},{m.world_y} for {still:.0f}s{why}")
         self.fail(f"no step towards {self.navigation.destination} for "
-                  f"{still:.0f}s at {m.path} {m.world_x},{m.world_y}")
+                  f"{still:.0f}s at {m.path} {m.world_x},{m.world_y}{why}")
         return True
 
     async def _bypass_pack_blocked_exit(

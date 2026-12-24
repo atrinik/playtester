@@ -27,7 +27,7 @@ from .catalog_quest_tasks import (NPC, POLICIES, RECOMMENDED_QUEST_ORDER,
 from .client import AtrinikClient, ClientConfig
 from .quests import QuestObjective
 from .model import Item, MapObject, QuestPartProgress, QuestProgress
-from .navigation import FarmCircuitTask, MapEdge, MapNode, WorldGraph
+from .navigation import FRIEND_CLOSED, FarmCircuitTask, MapEdge, MapNode, WorldGraph
 from .tasks import BotTask, ManaCrystal, TaskStatus
 from .web_server import DashboardState
 
@@ -1270,6 +1270,21 @@ class OutingTests(AgendaFixture):
             asyncio.run(task.tick(self.client))
             self.assertEqual((task.status, task.unreached),
                              (TaskStatus.COMPLETE, ["/valley/barn"]))
+
+            # A friend in the only way closes it to every map left: the trip
+            # ends at once instead of waiting for him once for each.
+            task = trip()
+            task.child.status = TaskStatus.FAILED
+            task.child.error = f"no step towards /valley/mill: {FRIEND_CLOSED}"
+            asyncio.run(task.tick(self.client))
+            asyncio.run(task.tick(self.client))
+            self.assertEqual((task.status, task.unreached),
+                             (TaskStatus.FAILED, ["/valley/mill", "/valley/barn"]))
+        # Her exploring walks are the ones that give up on him.
+        with mock.patch("atrinik_bot.catalog_quest_tasks.allow_quest_transit"):
+            walk = reading.ExploreTask(self.graph, ("/valley/mill",))._walk(
+                self.client, "/valley/mill")
+        self.assertTrue(walk.gives_up_on_friends)
 
 
 class QuestStepTests(AgendaFixture):

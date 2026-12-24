@@ -483,9 +483,10 @@ class ReadingTripTask(BotTask):
         # Home first by rod when that is the shorter walk, or the only one
         # (a deep map with no walking route out), as a farm town trip.
         from .navigation import NavigateThenTask, _ArriveTask, recall_first_walk
-        return recall_first_walk(
-            NavigateThenTask(self.graph, path, _ArriveTask("reading-trip"),
-                             combat_approach=True, safety=self.safety))
+        walk = NavigateThenTask(self.graph, path, _ArriveTask("reading-trip"),
+                                combat_approach=True, safety=self.safety)
+        walk.gives_up_on_friends = True
+        return recall_first_walk(walk)
 
     def _stop_task(self, stop: curiosity.Target) -> BotTask:
         if stop.kind == "bookcase":
@@ -503,6 +504,13 @@ class ReadingTripTask(BotTask):
                 self.stops[path] = []
                 self._note_failure(
                     f"could not reach {path}: {child.error or 'ended elsewhere'}")
+                from .navigation import FRIEND_CLOSED
+                if FRIEND_CLOSED in (child.error or ""):
+                    # He closes the way to the other maps too: the trip ends.
+                    for other in self.maps:
+                        if other not in self.reached and other not in self.unreached:
+                            self.unreached.append(other)
+                        self.stops[other] = []
             return
         if isinstance(child, BookcaseTask):
             for outcome, count in child.outcomes.items():
