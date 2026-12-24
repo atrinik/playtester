@@ -219,6 +219,9 @@ The page uses only read-only endpoints; `/api/knowledge?links=1` also answers `p
   (`/api/live`, four times a second) feed **Now** and the map card.
 - The slow slice (`/api/state` slow keys, every 5 s) feeds Decisions,
   Combat and Model calls.
+- `/api/decisions` is read on demand for the Activity tab's "Record
+  (30 days)": 500 rows at a time, "Show older" for the page before; the
+  filter searches the whole record.
 - `/api/knowledge` (with `world_limit` and `lead_limit`), `/api/journals`
   and `/api/feedback` are polled every 15 s, and only while the Mind view
   shows. `/api/sera` is already polled every 5 s for the proposal badge.

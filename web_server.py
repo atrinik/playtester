@@ -2051,6 +2051,36 @@ class WebControlServer:
 
             await self._reply(writer, 200, await asyncio.to_thread(read))
             return
+        if method == "GET" and path == "/api/decisions":
+            # Her decision record of the last weeks (memory.decisions),
+            # read-only: the newest ?limit=N rows, with &before=ID the page
+            # before; &since= and &until= (Unix times), &action= and &text=.
+            params = {key: values[0] for key, values in parse_qs(query).items()}
+            character = getattr(self.client, "_memory_character", "")
+            memory = self.client._memory_store() if character else None
+            try:
+                wanted = {"limit": int(params.get("limit", 500)),
+                          "before": int(params.get("before", 0)),
+                          **{key: float(params[key]) for key in ("since", "until")
+                             if key in params}}
+            except ValueError:
+                await self._reply(writer, 400, _json_bytes({"error": "not a number"}))
+                return
+
+            def rows() -> bytes:
+                found, busy = [], False
+                try:
+                    if memory is not None:
+                        found = memory.decisions(
+                            character, action=params.get("action", ""),
+                            text=params.get("text", ""), timeout=KNOWLEDGE_READ_TIMEOUT,
+                            **wanted)
+                except (sqlite3.OperationalError, OverflowError):
+                    busy = True
+                return _json_bytes({"decisions": found, "busy": busy})
+
+            await self._reply(writer, 200, await asyncio.to_thread(rows))
+            return
         if method == "GET" and path == "/api/search":
             # Her embedding index (embeddings.py), read-only:
             # ?scope=knowledge|situations&query=TEXT&limit=N. The texts were

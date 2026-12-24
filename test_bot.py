@@ -3759,6 +3759,66 @@ class ProtocolTests(unittest.TestCase):
                 ["retreat", "task-start"])
             self.assertEqual(restored.decision_history[0]["count"], 2)
 
+    def test_her_long_decision_record_outlives_the_ledger(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "state.json")
+
+            def started():
+                client = AtrinikClient(ClientConfig(
+                    character="Sera", runtime_state_path=path))
+                client.state.player_name = "Sera"
+                client.load_character_memory("Sera")
+                return client
+
+            client = started()
+            client.state.stats.update(exp=500, hp=90)
+            client.record_action("step", "direction=1")
+            for _ in range(7):
+                client.record_action("retreat", "direction=5")
+            client.record_action("task-start", "farm-circuit")
+            del client.decision_history[:]      # The ledger's cap.
+            client.record_action("task-end", "Farm done")
+            memory = client._memory_store()
+            rows = memory.decisions("sera")
+            # Repeats are one row with their full count, steps no row.
+            self.assertEqual([(r["action"], r["count"], r["exp"], r["hp"]) for r in rows],
+                             [("retreat", 7, 500, 90), ("task-start", 1, 500, 90),
+                              ("task-end", 1, 500, 90)])
+            self.assertGreaterEqual(rows[0]["time"], rows[0]["first"])
+            # A new process goes on in new rows.
+            client = started()
+            client.record_action("task-end", "Farm over")
+            self.assertEqual(len(memory.decisions("Sera")), 4)
+            self.assertEqual(memory.decisions("Other"), [])
+            # Pages, times and words.
+            self.assertEqual([r["action"] for r in memory.decisions("Sera", limit=2)],
+                             ["task-end", "task-end"])
+            self.assertEqual([r["action"] for r in memory.decisions(
+                "Sera", limit=1, before=rows[2]["id"])], ["task-start"])
+            self.assertEqual(memory.decisions("Sera", until=rows[0]["first"]), [])
+            self.assertEqual(len(memory.decisions("Sera", since=rows[0]["first"])), 4)
+            self.assertEqual(len(memory.decisions("Sera", text="FARM")), 3)
+            self.assertEqual(len(memory.decisions("Sera", action="retreat")), 1)
+
+    def test_her_decision_record_is_pruned_by_age_and_rows(self):
+        from .memory import BotMemory
+        with tempfile.TemporaryDirectory() as directory:
+            memory = BotMemory(Path(directory) / "memory.sqlite3", server="s", account="a")
+
+            def fill(times):
+                for at in times:
+                    memory.save_decision("Sera", [{
+                        "time": at, "action": "a", "detail": "", "task": None,
+                        "map": "/m", "x": 1, "y": 2}])
+                return [row["first"] for row in memory.decisions("Sera", limit=99)]
+
+            with patch("atrinik_bot.memory.DECISION_PRUNE_EVERY", 5), patch(
+                    "atrinik_bot.memory.DECISION_RETENTION_SECONDS", 100.0):
+                self.assertEqual(fill([1.0, 2.0, 150.0, 160.0, 170.0]), [150.0, 160.0, 170.0])
+                with patch("atrinik_bot.memory.DECISION_ROW_LIMIT", 2):
+                    self.assertEqual(fill([171.0, 172.0, 173.0, 174.0, 175.0]),
+                                     [174.0, 175.0])
+
     def test_sqlite_memory_is_scoped_by_server_account_and_character(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "memory.sqlite3")
@@ -38835,7 +38895,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=66", page)
+        self.assertIn(b"/app.js?v=67", page)
         self.assertIn(b"/style.css?v=31", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
@@ -41932,7 +41992,7 @@ class FactTests(unittest.TestCase):
             client.state.place_item(spell, client.state.player_tag)
             locked = sqlite3.OperationalError("database is locked")
             # The shadow decision's save fails: no error, and no long wait.
-            with patch.object(BotMemory, "save", side_effect=locked) as save:
+            with patch.object(BotMemory, "save_decision", side_effect=locked) as save:
                 self.assertEqual(SafetyPolicy()._usable_heal(client).tag, 24)
             self.assertEqual(save.call_args.kwargs["timeout"], 0.25)
             # A failed write is not retried on every refusal.
@@ -42148,6 +42208,34 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         start = script.index("// ---------- Mind")
         return script[start:script.index("// ---------- Sera", start)]
 
+    async def test_the_decision_record_is_read_a_page_at_a_time(self):
+        self.client.state.player_name = self.client._memory_character = "Sera"
+        with tempfile.TemporaryDirectory() as directory:
+            from .memory import BotMemory
+            memory = BotMemory(Path(directory) / "m.sqlite3", server="s", account="a")
+            with patch.object(self.client, "_memory_store", lambda: memory):
+                for index in range(5):
+                    memory.save_decision("Sera", [{
+                        "time": 100.0 + index, "action": "retreat" if index % 2 else "farm",
+                        "detail": f"n{index}", "task": "t", "map": "/m", "x": 1, "y": 2}])
+
+                async def details(query):
+                    status, payload = await self.request("GET", f"/api/decisions{query}")
+                    self.assertEqual(status, 200)
+                    payload = json.loads(payload)
+                    self.assertFalse(payload["busy"])
+                    return payload["decisions"], [d["detail"] for d in payload["decisions"]]
+
+                rows, names = await details("?limit=2")
+                self.assertEqual(names, ["n3", "n4"])
+                self.assertEqual((await details(f"?limit=2&before={rows[0]['id']}"))[1],
+                                 ["n1", "n2"])
+                self.assertEqual((await details("?since=101&until=103"))[1], ["n1", "n2"])
+                self.assertEqual((await details("?action=retreat"))[1], ["n1", "n3"])
+                self.assertEqual((await details("?text=N4"))[1], ["n4"])
+                self.assertEqual((await self.request("GET", "/api/decisions?limit=x"))[0], 400)
+                self.assertEqual((await self.request("GET", "/api/decisions?since=x"))[0], 400)
+
     def test_the_page_opens_on_the_mind_view_with_every_card(self):
         import re
         html, script, css = self.static()
@@ -42179,7 +42267,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=66", html)
+        self.assertIn("/app.js?v=67", html)
         self.assertIn("/style.css?v=31", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):

@@ -22,6 +22,16 @@ CHAT_TEXT_LIMIT = 1000
 # And at most this many lines per server and account, newest kept.
 CHAT_ROW_LIMIT = 300_000
 
+# Her decision record (docs/LEARNING_AND_FEEDBACK.md 3.1): one row each, kept
+# this long and at most about this many, pruned every DECISION_PRUNE_EVERY
+# rows. The newest 2,000 are also in her own ledger (kind ``decisions``),
+# which her rules read.
+DECISION_RETENTION_SECONDS = 30 * 24 * 3600
+DECISION_ROW_LIMIT = 2_000_000
+DECISION_PRUNE_EVERY = 500
+DECISION_READ_LIMIT = 2_000
+DECISION_TEXT_LIMIT = 1000
+
 # Observations (docs/LEARNING_AND_FEEDBACK.md 4.2): at most this many rows a
 # character, the least recently seen unreferenced ones evicted first,
 # checked every OBSERVATION_PRUNE_EVERY new rows.
@@ -213,6 +223,28 @@ class BotMemory:
                        key TEXT PRIMARY KEY,
                        value TEXT NOT NULL
                    )""")
+            # ``at`` is a decision's first time, ``last_at`` its last repeat's.
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS decision_log (
+                       id INTEGER PRIMARY KEY AUTOINCREMENT,
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       at REAL NOT NULL,
+                       last_at REAL NOT NULL,
+                       action TEXT NOT NULL,
+                       detail TEXT NOT NULL,
+                       task TEXT NOT NULL,
+                       map TEXT NOT NULL,
+                       x INTEGER,
+                       y INTEGER,
+                       count INTEGER NOT NULL,
+                       exp INTEGER,
+                       hp INTEGER
+                   )""")
+            db.execute(
+                """CREATE INDEX IF NOT EXISTS decision_log_by_character
+                   ON decision_log (server, account, character, at)""")
             # Player chat she saw and her replies, one row each, so a talk
             # can be reviewed weeks later (the decision log keeps hours).
             db.execute(
@@ -866,18 +898,81 @@ class BotMemory:
 
     def save(self, character: str, kind: str, value: Any, *, timeout: float = 10.0) -> None:
         """Store ``value``; ``timeout`` bounds the wait for a locked database."""
-        encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         with self._connect(timeout) as db:
-            db.execute(
-                """INSERT INTO memory
-                       (server, account, character, kind, value_json, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(server, account, character, kind) DO UPDATE SET
-                       value_json = excluded.value_json,
-                       updated_at = excluded.updated_at""",
-                (self.server, self.account, character.casefold(), kind,
-                 encoded, time.time()),
-            )
+            self._put(db, character.casefold(), kind, value)
+
+    def _put(self, db: sqlite3.Connection, character: str, kind: str, value: Any) -> None:
+        db.execute(
+            """INSERT INTO memory
+                   (server, account, character, kind, value_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(server, account, character, kind) DO UPDATE SET
+                   value_json = excluded.value_json,
+                   updated_at = excluded.updated_at""",
+            (self.server, self.account, character, kind,
+             json.dumps(value, ensure_ascii=False, separators=(",", ":")), time.time()))
+
+    def save_decision(self, character: str, history: list[dict[str, Any]],
+                      logged: tuple[int, dict[str, Any]] | None = None, *,
+                      exp: int | None = None, hp: int | None = None,
+                      timeout: float = 10.0) -> tuple[int, dict[str, Any]]:
+        """Store her ledger and its newest decision's row in the long record,
+        in one transaction. ``logged`` is what the last call answered: the
+        row and the decision last written, whose repeats since are kept too.
+        """
+        record = history[-1]
+        folded = character.casefold()
+        with self._connect(timeout) as db:
+            self._put(db, folded, "decisions", history)
+            if logged is not None:
+                row, last = logged
+                db.execute(
+                    """UPDATE decision_log SET last_at = ?, x = ?, y = ?, count = ?
+                       WHERE id = ?""",
+                    (last["time"], last["x"], last["y"], int(last.get("count", 1)), row))
+                if last is record:
+                    return logged
+            row = int(db.execute(
+                """INSERT INTO decision_log (server, account, character, at, last_at,
+                       action, detail, task, map, x, y, count, exp, hp)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (self.server, self.account, folded, record["time"], record["time"],
+                 str(record["action"]), str(record["detail"])[:DECISION_TEXT_LIMIT],
+                 str(record["task"] or ""), str(record["map"] or ""), record["x"],
+                 record["y"], int(record.get("count", 1)), exp, hp)).lastrowid)
+            if row % DECISION_PRUNE_EVERY == 0:
+                db.execute(
+                    """DELETE FROM decision_log
+                       WHERE server = ? AND account = ? AND character = ? AND at < ?""",
+                    (self.server, self.account, folded,
+                     record["time"] - DECISION_RETENTION_SECONDS))
+                db.execute("DELETE FROM decision_log WHERE id <= ?",
+                           (row - DECISION_ROW_LIMIT,))
+        return row, record
+
+    def decisions(self, character: str, *, limit: int = 500, before: int = 0,
+                  since: float | None = None, until: float | None = None,
+                  action: str = "", text: str = "",
+                  timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Her decision record, the newest ``limit`` rows that match, oldest
+        first. ``before`` is a row's id: only older ones, for the next page.
+        ``text`` is looked for in the action, the detail and the map."""
+        query = """SELECT id, at, last_at, action, detail, task, map, x, y, count, exp, hp
+                   FROM decision_log WHERE server = ? AND account = ? AND character = ?"""
+        params: list[Any] = [self.server, self.account, character.casefold()]
+        for clause, value in ((" AND id < ?", before or None), (" AND at >= ?", since),
+                              (" AND at < ?", until), (" AND action = ?", action or None),
+                              (" AND instr(lower(action || ' ' || detail || ' ' || map), ?)",
+                               text.casefold() or None)):
+            if value is not None:
+                query += clause
+                params.append(value)
+        query += " ORDER BY at DESC, id DESC LIMIT ?"
+        params.append(max(1, min(int(limit), DECISION_READ_LIMIT)))
+        with self._connect(timeout) as db:
+            rows = db.execute(query, params).fetchall()
+        return [dict(zip(("id", "first", "time", "action", "detail", "task", "map", "x", "y",
+                          "count", "exp", "hp"), row)) for row in reversed(rows)]
 
     def append_chat(self, character: str, channel: int, direction: str,
                     sender: str, text: str, *, at: float | None = None) -> None:

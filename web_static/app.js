@@ -628,14 +628,39 @@ $("#inv-search").oninput = () => { lastInvSig = ""; renderInventory(); };
 $("#inv-category").onchange = () => { lastInvSig = ""; renderInventory(); };
 
 // ---------- activity ----------
-function renderActivity() {
-  const list = [...((($("#activity-mode").value === "actions" ? slow.actions : slow.decisions) || []))].reverse();
-  const q = $("#activity-search").value.trim().toLowerCase();
-  $("#activity").innerHTML = list.filter(a => !q || `${a.action} ${a.detail} ${a.map}`.toLowerCase().includes(q)).slice(0, 250).map(a =>
-    `<div class="act"><time>${new Date(a.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time><b title="${esc(a.task)}">${esc(a.action)}${a.count > 1 ? ` ×${a.count}` : ""}</b><span>${esc(a.detail)}${a.map ? ` <span class="muted">· ${esc(a.map.split("/").pop())} ${a.x},${a.y}</span>` : ""}</span></div>`).join("") || '<span class="muted">No activity yet</span>';
+// The long record is read from the bot on demand, a page at a time.
+let record = [], recordRequest = 0, recordTimer = 0;
+async function loadRecord(older) {
+  const request = ++recordRequest;
+  const before = older && record.length ? `&before=${record[0].id}` : "";
+  let answer = null;
+  try {
+    const r = await fetch(`/api/decisions?limit=500${before}&text=${encodeURIComponent($("#activity-search").value.trim())}`, { cache: "no-store" });
+    if (r.ok) answer = await r.json();
+  } catch { /* shown below */ }
+  if (request !== recordRequest || $("#activity-mode").value !== "record") return;
+  if (!answer || answer.busy) return toast("Her record cannot be read right now; try again.", true);
+  record = before ? [...answer.decisions, ...record] : answer.decisions;
+  $("#activity-older").hidden = answer.decisions.length < 500;
+  renderActivity();
 }
-$("#activity-mode").onchange = renderActivity;
-$("#activity-search").oninput = renderActivity;
+function changeActivity() {
+  clearTimeout(recordTimer);
+  recordRequest++;
+  if ($("#activity-mode").value === "record") recordTimer = setTimeout(loadRecord, 300);
+  else $("#activity-older").hidden = true;
+  renderActivity();
+}
+function renderActivity() {
+  const mode = $("#activity-mode").value;
+  const list = [...((mode === "record" ? record : mode === "actions" ? slow.actions : slow.decisions) || [])].reverse();
+  const q = $("#activity-search").value.trim().toLowerCase();
+  $("#activity").innerHTML = list.filter(a => !q || `${a.action} ${a.detail} ${a.map}`.toLowerCase().includes(q)).slice(0, mode === "record" ? list.length : 250).map(a =>
+    `<div class="act"><time title="${esc(new Date(a.time * 1000).toLocaleString())}">${new Date(a.time * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</time><b title="${esc(a.task)}">${esc(a.action)}${a.count > 1 ? ` ×${a.count}` : ""}</b><span>${esc(a.detail)}${a.map ? ` <span class="muted">· ${esc(a.map.split("/").pop())} ${a.x},${a.y}</span>` : ""}</span></div>`).join("") || '<span class="muted">No activity yet</span>';
+}
+$("#activity-mode").onchange = changeActivity;
+$("#activity-search").oninput = changeActivity;
+$("#activity-older").onclick = () => loadRecord(true);
 
 // ---------- chat and dialogue ----------
 function renderChat() {
@@ -3050,7 +3075,7 @@ async function pollSlow() {
   slowBusy = true;
   try {
     const r = await fetch(`/api/state?include=${SLOW_KEYS}`, { cache: "no-store" });
-    if (r.ok) { slow = await r.json(); renderBuild(); renderFarming(); renderCombatBuild(); renderDeaths(); renderKeyHunts(); renderTrends(); renderSlowLists(); renderEquipment(); renderUnlocks(); renderVoyages(); renderBlocks(); renderLearned(); renderShadow(); if (tabVisible("internals")) renderInternals(); if (tabVisible("activity")) renderActivity(); }
+    if (r.ok) { slow = await r.json(); renderBuild(); renderFarming(); renderCombatBuild(); renderDeaths(); renderKeyHunts(); renderTrends(); renderSlowLists(); renderEquipment(); renderUnlocks(); renderVoyages(); renderBlocks(); renderLearned(); renderShadow(); if (tabVisible("internals")) renderInternals(); if (tabVisible("activity") && $("#activity-mode").value !== "record") renderActivity(); }
     if (tabVisible("knowledge")) pollKnowledge();
     if (tabVisible("farming")) { pollTerrain(); pollOwnerWatch(); }
     if (tabVisible("feedback")) pollFeedback();

@@ -457,6 +457,9 @@ class AtrinikClient:
         # 500-message buffer can drop a busy minute's oldest hits.
         # Bounded, and pruned from the front in O(1): a busy minute's 20,000
         # messages after a long gap cost no shifting.
+        # The character and the row and decision last written to her long
+        # record (BotMemory.save_decision).
+        self._logged_decision: tuple[str, tuple[int, dict]] | None = None
         self.review_messages: deque[tuple] = deque(maxlen=post_mortem.REVIEW_HISTORY_LIMIT)
         self._memory_character = ""
         # Start was pressed before her memory was loaded (play_on_auto).
@@ -2071,13 +2074,21 @@ class AtrinikClient:
             character = self.state.player_name
             if character and save_timeout is not None:
                 try:
-                    self._memory_store().save(character, "decisions",
-                                              self.decision_history, timeout=save_timeout)
+                    self._save_decision(character, save_timeout)
                 except sqlite3.Error as error:
                     log.warning("decision not saved: %s", error)
             elif character:
-                self._memory_store().save(
-                    character, "decisions", self.decision_history)
+                self._save_decision(character)
+
+    def _save_decision(self, character: str, timeout: float = 10.0) -> None:
+        """Save her ledger and its newest decision in the long record."""
+        stats = self.state.stats
+        # A row belongs to the character it was written for.
+        logged = (self._logged_decision[1]
+                  if self._logged_decision and self._logged_decision[0] == character else None)
+        self._logged_decision = (character, self._memory_store().save_decision(
+            character, self.decision_history, logged,
+            exp=stats.get("exp"), hp=stats.get("hp"), timeout=timeout))
 
     def _latest_ledger_death(self) -> float:
         """The persisted ledger's latest death (0 if none), overflow-safe."""
