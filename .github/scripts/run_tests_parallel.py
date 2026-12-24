@@ -22,12 +22,19 @@ slower, never skips or repeats a test. Refresh the file after the slow
 tests change noticeably: run the whole suite (``--shard 0/1``, the default)
 with ``--write-durations``, since a shard records only its own tests.
 
+Outside CI the runs share one desktop, so they take turns: a run waits for a
+lock in the user's cache directory, and by default starts at most
+``LOCAL_WORKERS`` workers. Overlapping runs with one worker per CPU each once
+used up a 48 GB machine. CI runners have a machine each and do neither.
+
 Exits nonzero if any worker fails, exits abnormally or the shard ran fewer
 tests than it was given.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import heapq
 import io
 import json
@@ -43,6 +50,44 @@ DURATIONS = Path(__file__).resolve().parent.parent / "test-durations.json"
 DEFAULT_WEIGHT = 0.05
 RECORD_THRESHOLD = 0.5
 SLOWEST_SHOWN = 10
+# A worker's private memory grows as it touches the shared graph (about 0.8 GB each).
+LOCAL_WORKERS = 8
+# Not under the temporary directory: TMPDIR differs between sessions.
+RUN_LOCK = Path.home() / ".cache" / "atrinik-playtester-tests.lock"
+
+
+def in_ci() -> bool:
+    return os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+def default_workers() -> int:
+    cpus = os.cpu_count() or 1
+    return cpus if in_ci() else min(LOCAL_WORKERS, cpus)
+
+
+@contextlib.contextmanager
+def one_run_at_a_time(path: Path):
+    """Hold ``path``'s lock, waiting for any other run on this machine.
+
+    Forked workers inherit the lock, so it stays held until the last of them
+    exits, even when the run that started them is killed.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.seek(0)
+            print(f"waiting for another test run to finish (started by {lock.read().strip()}). "
+                  f"Its workers hold the lock even if that process is gone: 'fuser {path}' "
+                  f"lists them, and every waiting run too. Never delete the file", flush=True)
+            started = time.monotonic()
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            print(f"waited {time.monotonic() - started:.0f}s", flush=True)
+        lock.truncate(0)
+        lock.write(f"pid {os.getpid()} in {Path.cwd()}")
+        lock.flush()
+        yield
 
 
 def flatten(suite):
@@ -124,7 +169,9 @@ def run_worker(tests, write_fd: int, index: int) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--workers", type=int, default=os.cpu_count() or 1)
+    parser.add_argument("--workers", type=int, default=default_workers(),
+                        help="worker processes; default one per CPU in CI, "
+                             f"at most {LOCAL_WORKERS} elsewhere")
     parser.add_argument("--shard", type=parse_shard, default=(0, 1), metavar="I/N",
                         help="run shard I of N (0-based); default 0/1, the whole suite")
     parser.add_argument("--durations", type=Path, default=DURATIONS,
@@ -133,6 +180,11 @@ def main() -> int:
                         help="write this run's durations of tests taking at least "
                              f"{RECORD_THRESHOLD}s, to refresh --durations")
     args = parser.parse_args()
+    with contextlib.nullcontext() if in_ci() else one_run_at_a_time(RUN_LOCK):
+        return run(args)
+
+
+def run(args: argparse.Namespace) -> int:
     shard, shards = args.shard
     workers = max(1, args.workers)
 

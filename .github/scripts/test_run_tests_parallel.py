@@ -2,10 +2,17 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
+import io
 import json
 import os
+import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import run_tests_parallel as runner
 
@@ -88,6 +95,55 @@ class WorkerTests(unittest.TestCase):
             report = json.load(pipe)
         self.assertEqual((report["ran"], report["ok"]), (1, True))
         self.assertEqual(len(report["durations"]), 1)
+
+
+class LocalRunTests(unittest.TestCase):
+    def test_workers_are_capped_only_outside_ci(self):
+        for actions, cpus, expected in (("", 28, runner.LOCAL_WORKERS), ("", 2, 2), ("true", 28, 28)):
+            with self.subTest(actions=actions, cpus=cpus), \
+                    mock.patch.dict(os.environ, {"GITHUB_ACTIONS": actions}), \
+                    mock.patch.object(os, "cpu_count", return_value=cpus):
+                self.assertEqual(runner.default_workers(), expected)
+
+    def test_a_second_run_waits_for_the_first(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cache" / "run.lock"
+            entered = threading.Event()
+
+            def second():
+                with runner.one_run_at_a_time(path):
+                    entered.set()
+
+            thread = threading.Thread(target=second)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                with runner.one_run_at_a_time(path):
+                    thread.start()
+                    deadline = time.monotonic() + 30
+                    while "Never delete" not in output.getvalue() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertFalse(entered.is_set())
+                thread.join(30)
+            self.assertTrue(entered.is_set())
+            self.assertIn(f"waiting for another test run to finish (started by pid {os.getpid()} in",
+                          output.getvalue())
+
+    def test_a_surviving_worker_keeps_the_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.lock"
+            read_fd, write_fd = os.pipe()
+            with runner.one_run_at_a_time(path):
+                pid = os.fork()
+                if pid == 0:
+                    os.close(write_fd)
+                    os.read(read_fd, 1)
+                    os._exit(0)
+            os.close(read_fd)
+            with open(path) as probe:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.close(write_fd)
+                os.waitpid(pid, 0)
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 class DurationsFileTests(unittest.TestCase):
