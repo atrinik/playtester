@@ -16874,6 +16874,62 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         asyncio.run(task._defend_while_navigating(client))
         self.assertEqual(task._way_blocker_id, 0)
 
+    def test_she_walks_up_to_a_hostile_that_closes_her_only_way(self):
+        """Live, 2026-12-24: a slug that never moved closed a corridor eight
+        squares ahead, and she waited for it 4.5 minutes, until stopped. She
+        walks up to it, and fights it once it is in reach."""
+        client, task = self._patrol_in_way(golem_x=14)
+        start = client.state.map.world_x
+        self.assertGreater(start - 14, task.PASSER_REACH)
+        self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets, [])
+        self.assertEqual(task.navigation.walk_up_to, (14, 13))
+        client.direct_moves.clear()
+        task.navigation._last_action = 0.0
+        self.assertTrue(asyncio.run(
+            task.navigation._click_path(client, 0, 13)))
+        self.assertEqual([move[0] for move in client.direct_moves], [7])  # west, towards it
+        self.assertEqual([d for a, d in client.decisions
+                          if a == "navigation-way-approach"],
+                         [f"target=901 level=50 distance={start - 14}"])
+
+    def test_a_kind_peaceful_elsewhere_is_fought_where_it_hunts(self):
+        """Live, 2026-12-24: the slug that closed her corridor hunts on that
+        map, but its kind is unaggressive on others, so she took it for a
+        peaceful one. Where no spawn of the map is hostile it still is."""
+        for hostile_here in (True, False):
+            with self.subTest(hostile_here=hostile_here):
+                client, task = self._patrol_in_way(golem_x=14)
+                graph = task.navigation.graph
+                graph.peaceful_monster_identities.add("lava golem")
+                graph.named_spawns["/test"] = [NamedSpawn(
+                    "/test", 14, 13, "lava golem", ("lava golem",),
+                    peaceful=not hostile_here)]
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertEqual(task.navigation.walk_up_to,
+                                 (14, 13) if hostile_here else None)
+
+    def test_she_waits_for_one_ahead_she_would_not_fight(self):
+        def hurt(client, task):
+            client.state.stats["hp"] = int(
+                330 * task.safety.heal_below) - 1
+
+        def company(client, task):
+            self._golem_at(client, 12, target_id=902)
+
+        for level, change in ((58, None), (0, None), (50, hurt),
+                              (50, company)):
+            with self.subTest(level=level, change=change):
+                client, task = self._patrol_in_way(level, golem_x=14)
+                if change is not None:
+                    change(client, task)
+                asyncio.run(task._defend_while_navigating(client))
+                self.assertIsNone(task.navigation.walk_up_to)
+                client.direct_moves.clear()
+                task.navigation._last_action = 0.0
+                asyncio.run(task.navigation._click_path(client, 0, 13))
+                self.assertEqual(client.direct_moves, [])
+
     def test_a_hostile_in_her_way_is_left_out_of_her_league_or_in_danger(self):
         def out_healed(client, task):
             client.out_of_league_kinds = {

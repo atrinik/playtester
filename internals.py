@@ -26,7 +26,7 @@ from . import embeddings, planner, route_shadow, route_variety
 from .alerts import LOOP_STALL_ACTION, stall_source
 from .client import map_object_visual_name
 from .navigation import (FarmCircuitTask, NavigateTask, NavigateThenTask,
-                         RecoveryTask, WorldGraph, effective_farm_objective)
+                         RecoveryTask, WorldGraph, effective_farm_objective, peaceful_on)
 from .observations import WHITE, is_player, plain
 from .targeting import UNRESPONSIVE_TARGET_SECONDS
 from .tasks import (POTION_FIRST_HEALTH, BotTask, FarmTask, TaskStatus,
@@ -377,7 +377,6 @@ def _hostiles(client: Any, graph: Any, walk: Any) -> tuple[list, int]:
     navigation = getattr(walk, "navigation", None)
     destination = str(getattr(navigation, "destination", "") or "")
     destination_node = nodes.get(destination)
-    global_peaceful = getattr(graph, "peaceful_monster_identities", set()) or set()
     task = getattr(walk, "task", None)
     farming = isinstance(task, FarmTask)
     contact = recent_hostile_contact(client)
@@ -405,9 +404,7 @@ def _hostiles(client: Any, graph: Any, walk: Any) -> tuple[list, int]:
         if (node is not None and not (0 <= world_x < node.width and
                                       0 <= world_y < node.height) and not contact):
             continue
-        peaceful = ((node is not None and any(identity in node.peaceful_identities
-                                              for identity in identities)) or
-                    any(identity in global_peaceful for identity in identities))
+        peaceful = peaceful_on(graph, m.path, identities)
         destination_peaceful = (destination_node is not None and any(
             identity in destination_node.peaceful_identities for identity in identities))
         if peaceful and farming and (m.path != destination or

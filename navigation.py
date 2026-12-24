@@ -797,6 +797,27 @@ def _dialogue_seller_interfaces(
 _PLANNER_VIEW_LOCK = threading.Lock()
 
 
+def peaceful_on(graph, path: str, identities) -> bool:
+    """Whether a creature of one of these semantic names leaves her alone on
+    this map: authored peaceful on it, or unaggressive on any map unless a
+    spawn of this one is hostile.
+
+    Live, on 2026-12-24: giant slugs, unaggressive on other maps, counted as
+    peaceful where they hunt too, so one that closed a corridor was neither
+    a threat nor in her way."""
+    names = {identity for identity in identities if identity}
+    node = getattr(graph, "nodes", {}).get(path)
+    if node is not None and names & node.peaceful_identities:
+        return True
+    if not names & (getattr(graph, "peaceful_monster_identities", None) or set()):
+        return False
+    return not any(
+        WorldGraph._semantic_name(name) in names
+        for spawn in (getattr(graph, "named_spawns", None) or {}).get(path, ())
+        if not spawn.peaceful
+        for name in (spawn.named, *spawn.candidates) if name)
+
+
 def pack_fragile(state: Any) -> bool:
     """Whether every pack spawn counts for her, whatever her level: while
     she is depleted enough for the temple cure (depleted_for_temple). A
@@ -3907,6 +3928,9 @@ class NavigateTask(BotTask):
         # The friendly ones among _temporary_blocked, and since when they
         # have closed the way to her exit: (map, since, last checked).
         self._friendly_blocked: set[tuple[int, int]] = set()
+        # The square of a hostile that closes her only way and that her trip
+        # would fight there: she walks up to it (_way_blocker_ahead).
+        self.walk_up_to: tuple[int, int] | None = None
         self._friend_closed: tuple[str, float, float] | None = None
         # The maps her last plan avoided or penalized as hazards: no way
         # round enters one. None when it named none (no plan yet, or one
@@ -4893,16 +4917,12 @@ class NavigateTask(BotTask):
         """
         m = client.state.map
         cx, cy = m.width // 2, m.height // 2
-        node = self.graph.nodes.get(m.path)
-        peaceful = set(getattr(self.graph, "peaceful_monster_identities", set()) or ())
-        if node is not None:
-            peaceful |= node.peaceful_identities
         for x, y, obj in m.targets(friendly=False):
             if max(abs(x - cx), abs(y - cy)) > CARE_SAFE_RADIUS:
                 continue
             identities = (WorldGraph._semantic_name(obj.name),
                           WorldGraph._semantic_name(map_object_visual_name(client, obj)))
-            if not any(identity and identity in peaceful for identity in identities):
+            if not peaceful_on(self.graph, m.path, identities):
                 return "a hostile in view"
         if self._at_savebed(client):
             return ""
@@ -6056,17 +6076,27 @@ class NavigateTask(BotTask):
                 if await self._step_to_open_boundary(
                         client, world_x, world_y, now, blocked):
                     return True
-                await _walker_clear(client)
-                self._issued_goal = None
-                self._issued_click = None
-                self._last_action = now
-                return True
-            if self._runtime_blocked:
+                if self.walk_up_to in self._temporary_blocked:
+                    path = self.graph.local_path(
+                        m.path, start, (world_x, world_y),
+                        allow_locked=self._allow_locked(client),
+                        excluded=blocked - {self.walk_up_to},
+                        extra_costs=self._spawn_costs(m.path))
+                    # One step at a time: it may come to meet her.
+                    self._walk_single = True
+                if len(path) < 2 or path[1] == self.walk_up_to:
+                    await _walker_clear(client)
+                    self._issued_goal = None
+                    self._issued_click = None
+                    self._last_action = now
+                    return True
+            elif self._runtime_blocked:
                 if self.tolerance:
                     return True
                 self._runtime_blocked.clear()
                 return True
-            return False
+            else:
+                return False
         if len(path) > 1:
             next_point = path[1]
             dx, dy = next_point[0] - start[0], next_point[1] - start[1]
@@ -7358,6 +7388,8 @@ class NavigateThenTask(BotTask):
         self._last_danger_target = 0
         # The hostile in her way she fights (_hostile_in_way).
         self._way_blocker_id = 0
+        # The one farther off she walks up to (_way_blocker_ahead).
+        self._way_ahead_id = 0
         self._last_pack_signature: tuple[int, ...] = ()
         # The pack and reason of the last navigation-pack-split recorded
         # (a walk's cone pack she splits), so a split repeated each tick
@@ -8648,9 +8680,7 @@ class NavigateThenTask(BotTask):
             resolver = getattr(self.navigation.graph, "highest_level", None)
             level = resolver(obj.name, map_object_visual_name(client, obj),
                              map_path=m.path) if resolver else 0
-            if (not 0 < level < int(stats.get("level", 0) or 0) +
-                    self.DANGEROUS_LEVEL_GAP or
-                    FarmTask.out_of_league(client, obj) or
+            if (not self._fair_fight(client, obj, level) or
                     self._blocking_passer(client, [entry]) is None):
                 return None
             recorder = getattr(client, "record_action", None)
@@ -8659,6 +8689,59 @@ class NavigateThenTask(BotTask):
                          f"target={obj.target_id} level={level}")
         self._way_blocker_id = obj.target_id
         return entry
+
+    def _fair_fight(self, client: AtrinikClient, obj, level: int) -> bool:
+        """Whether one of this highest level is in her league: known, under
+        DANGEROUS_LEVEL_GAP above hers, and not a kind that out-healed her."""
+        own = int(client.state.stats.get("level", 0) or 0)
+        return (0 < level < own + self.DANGEROUS_LEVEL_GAP and
+                not FarmTask.out_of_league(client, obj))
+
+    def _way_blocker_ahead(self, client: AtrinikClient, threats,
+                           passers: set[int], committed_id: int
+                           ) -> tuple[int, int] | None:
+        """The square of a hostile beyond PASSER_REACH that closes her only
+        way, or None: she walks up to it (NavigateTask.walk_up_to), and once
+        it is in reach it is fought as one in her way (_hostile_in_way,
+        _passers_by), under the same conditions, checked here first so that
+        she never walks up to one she would not fight.
+
+        Live, on 2026-12-24: a slug that never moved closed a corridor eight
+        squares ahead. No rule looks that far, so her walk waited for it to
+        go away: 4.5 minutes, until she was stopped."""
+        held, self._way_ahead_id = self._way_ahead_id, 0
+        m = client.state.map
+        stats = client.state.stats
+        ratio = (int(stats.get("hp", 0) or 0) /
+                 max(1, int(stats.get("maxhp", 1) or 1)))
+        far = [entry for entry in threats if entry[0] > self.PASSER_REACH]
+        if (committed_id or not far or not self.navigation._no_route_since or
+                ratio <= self.safety.heal_below or self._escaping or
+                self.navigation.status == TaskStatus.FAILED or
+                self.navigation.care_holds_fire(m.path)):
+            return None
+        entry = self._blocking_passer(client, far)
+        if entry is None:
+            return None
+        _, x, y, obj = entry
+        # Alone: nothing else but passers-by is about her or it.
+        if any(other[3].target_id not in passers | {obj.target_id} and
+               min(other[0], max(abs(other[1] - x), abs(other[2] - y))) <=
+               self.PASSER_CLEAR for other in threats):
+            return None
+        resolver = getattr(self.navigation.graph, "highest_level", None)
+        level = resolver(obj.name, map_object_visual_name(client, obj),
+                         map_path=m.path) if resolver else 0
+        if not self._fair_fight(client, obj, level):
+            return None
+        if held != obj.target_id:
+            recorder = getattr(client, "record_action", None)
+            if recorder is not None:
+                recorder("navigation-way-approach",
+                         f"target={obj.target_id} level={level} "
+                         f"distance={entry[0]}")
+        self._way_ahead_id = obj.target_id
+        return (m.world_x + x - m.width // 2, m.world_y + y - m.height // 2)
 
     def _pack_in_way(self, client: AtrinikClient, threats, pack, ratio: float) -> bool:
         """Whether she fights the pack that closed her way (_pack_closes_way
@@ -9343,6 +9426,7 @@ class NavigateThenTask(BotTask):
     async def _defend_walk(self, client: AtrinikClient, *,
                            own_walk: bool, passers: bool) -> bool:
         """_defend_while_navigating's defence, with the walk's terrain lent."""
+        self.navigation.walk_up_to = None
         if not self.combat_approach or not combat_allowed(client):
             # In recall mode (combat_allowed) the farm task only retreats.
             return False
@@ -9367,8 +9451,6 @@ class NavigateThenTask(BotTask):
         destination_node = getattr(
             self.navigation.graph, "nodes", {}).get(
                 self.navigation.destination)
-        global_peaceful = getattr(
-            self.navigation.graph, "peaceful_monster_identities", set())
         for x, y, obj in m.targets(friendly=False):
             distance = max(abs(x - cx), abs(y - cy))
             if other_player(client, obj):
@@ -9381,11 +9463,7 @@ class NavigateThenTask(BotTask):
                 WorldGraph._semantic_name(
                     map_object_visual_name(client, obj)),
             )
-            peaceful = (node is not None and
-                        any(identity in node.peaceful_identities
-                            for identity in identities if identity)) or any(
-                                identity in global_peaceful
-                                for identity in identities if identity)
+            peaceful = peaceful_on(self.navigation.graph, m.path, identities)
             # A matching species is requested only after reaching the
             # authored farm. Treating passive trees/animals on a transit
             # map as targets creates pack-avoid walls and route loops.
@@ -9477,6 +9555,9 @@ class NavigateThenTask(BotTask):
                                            committed_id)
         else:
             self._way_blocker_id = 0
+        if blocker is None and passers_judged:
+            self.navigation.walk_up_to = self._way_blocker_ahead(
+                client, threats, passers, committed_id)
         if committed_id in passers:
             recorder = getattr(client, "record_action", None)
             if recorder is not None:

@@ -4344,6 +4344,15 @@ She waited for things to leave. Where she is in no other danger she now acts.
   `PASSER_CLEAR`, at or above her heal line, and on no care crossing or
   critical escape. It stays her fight while alone and in reach, down to her
   flee line.
+- **On a walk, one farther off that closes her only way**
+  (`_way_blocker_ahead`, `navigation-way-approach`). She walks up to it, a
+  step at a time, and fights it once it is within `PASSER_REACH`. Only one
+  she would fight there, by the conditions above; any other is waited for.
+  Live, on 2026-12-24: a slug that never moved closed a corridor eight
+  squares ahead, and she waited for it until she was stopped.
+  Its kind is unaggressive on other maps, so it was no threat to her at all:
+  a kind that a spawn of the map she is on has hunting there is now a
+  hostile there (`peaceful_on`).
 
 Accepted limits: on the farm she does not run past a kind that out-healed
 her, as she would stay on its map with it behind her. While a far attacker's
