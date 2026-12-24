@@ -506,8 +506,11 @@ class ReadingTripTask(BotTask):
                     f"could not reach {path}: {child.error or 'ended elsewhere'}")
                 from .navigation import FRIEND_CLOSED
                 if FRIEND_CLOSED in (child.error or ""):
-                    # He closes the way to the other maps too: the trip ends.
+                    # He closes the way to the other maps too: the trip ends,
+                    # after what there is to read on the map she is on.
                     for other in self.maps:
+                        if other == client.state.map.path:
+                            continue
                         if other not in self.reached and other not in self.unreached:
                             self.unreached.append(other)
                         self.stops[other] = []

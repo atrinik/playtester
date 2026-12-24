@@ -1280,6 +1280,17 @@ class OutingTests(AgendaFixture):
             asyncio.run(task.tick(self.client))
             self.assertEqual((task.status, task.unreached),
                              (TaskStatus.FAILED, ["/valley/mill", "/valley/barn"]))
+            # Held on one of the trip's own maps, she still reads there.
+            task = trip()
+            stop = SimpleNamespace(x=1, y=1)
+            task.stops["/valley/barn"] = [stop]
+            task.child.status = TaskStatus.FAILED
+            task.child.error = f"no step towards /valley/mill: {FRIEND_CLOSED}"
+            self.client.state.map.path = "/valley/barn"
+            asyncio.run(task.tick(self.client))
+            self.assertEqual((task.unreached, task.stops["/valley/barn"]),
+                             (["/valley/mill"], [stop]))
+            self.client.state.map.path = home
         # Her exploring walks are the ones that give up on him.
         with mock.patch("atrinik_bot.catalog_quest_tasks.allow_quest_transit"):
             walk = reading.ExploreTask(self.graph, ("/valley/mill",))._walk(
