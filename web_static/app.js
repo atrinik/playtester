@@ -2118,11 +2118,13 @@ function knowledgeModel() {
   };
   for (const key of Object.keys(TOPICS)) add(`topic:${key}`, "topic", TOPICS[key], { topic: true });
   const byWorld = new Map(), bySource = new Map();
+  // World knowledge is kept without markup and blank lines, readings are not.
+  const opening = t => clean(t).replace(/\s+/g, " ").trim().slice(0, 60);
   for (const w of k.world || []) {
     const kind = w.kind === "digest" ? "journal" : KNOW_KINDS[w.kind] ? w.kind : "reading";
     const id = kind === "journal" ? `journal:${w.id}` : `${kind}:${w.source_key || w.id}`;
     const n = add(id, kind, kind === "journal" ? `Journal, ${when(w.first_at)}` : (w.name || (w.map ? placeName(w.map) : KNOW_KINDS[kind][0].replace(/s$/, ""))));
-    n.texts.push({ text: w.summary || w.text, full: w.text, cut: w.summary ? 0 : w.cut || 0, at: w.last_at, by: w.read_by });
+    n.texts.push({ text: w.text, summary: w.summary, at: w.last_at, by: w.read_by });
     n.at = Math.max(n.at || 0, w.last_at || 0);
     if (w.map) n.map = w.map;
     readOn(n, w);
@@ -2136,10 +2138,8 @@ function knowledgeModel() {
     // A text kept as world knowledge too is one node, not two.
     const twin = bySource.get(o.source_key);
     if (twin && !twin.startsWith("reading:")) {
-      const n = nodes.get(twin), same = n.texts.find(t => (t.full || "").slice(0, 60) === (o.text || "").slice(0, 60));
-      if (!same) n.texts.push({ text: o.text, full: o.text, at: o.last_at });
-      // The whole text, where the other row had only its start.
-      else if (same.cut) Object.assign(same, { text: o.text, full: o.text, cut: 0 });
+      const n = nodes.get(twin), same = n.texts.find(t => opening(t.text) === opening(o.text));
+      if (!same) n.texts.push({ text: o.text, at: o.last_at });
       counted(n, o);
       continue;
     }
@@ -2680,7 +2680,7 @@ function showTip(ele, p) {
   else {
     const v = model.nodes.get(ele.id());
     if (!v) return;
-    const words = (v.texts.find(t => t.text) || {}).text || v.meta[0] || "";
+    const first = v.texts.find(t => t.text) || {}, words = first.summary || first.text || v.meta[0] || "";
     tip.replaceChildren(node("b", "", v.label), node("small", "muted", `${KNOW_KINDS[v.kind][0].replace(/s$/, "")}${ele.data("count") ? ` · ${ele.data("count")} inside` : ""}`), ...(words ? [node("span", "", shorten(clean(words), 160))] : []));
   }
   tip.hidden = false;
@@ -2809,7 +2809,25 @@ function renderGraphBound() {
   note.textContent = out.length ? `Not everything is drawn, only ${out.join(", ")}; the rest is in her memory.` : "";
   note.hidden = !out.length;
 }
-const wholeText = t => `${clean(t.text)}${t.cut ? `… (${t.cut.toLocaleString()} more characters in her memory)` : ""}`;
+// A node's texts in full, each after its summary: `most` of them, the rest
+// behind a button. What did not come with the answer is only counted.
+const textsOpen = new Set();
+function wholeTexts(v, most, redraw) {
+  const texts = v.texts.filter(t => t.text), out = [];
+  const shown = textsOpen.has(v.id) ? texts : texts.slice(0, most);
+  for (const t of shown) {
+    if (t.summary && t.summary !== t.text) out.push(node("p", "", `In short: ${clean(t.summary)}`));
+    out.push(node("p", "", clean(t.text)));
+  }
+  if (texts.length > shown.length) {
+    const all = node("button", "secondary small", `Show ${texts.length - shown.length} more`);
+    all.type = "button";
+    all.onclick = () => { textsOpen.add(v.id); redraw(); };
+    out.push(all);
+  }
+  if (v.more) out.push(node("small", "muted", `and ${v.more} earlier text${v.more === 1 ? "" : "s"} in her memory`));
+  return out;
+}
 function linkChips(label, ids, model) {
   const row = node("div", "m-links"), most = 24;
   row.append(node("small", "muted", label));
@@ -2837,6 +2855,9 @@ function renderGraphDetail() {
     const at = document.activeElement, inside = at !== box && box.contains(at), fold = inside && at.dataset.fold;
     box.dataset.sig = sig;
     box.replaceChildren(...parts);
+    // Another entry starts at its top; a redraw keeps the reading place.
+    if (box.dataset.entry !== String(mind.selected)) box.scrollTop = 0;
+    box.dataset.entry = String(mind.selected);
     if (inside) ((fold && $("#m-graph-detail [data-fold]")) || box).focus({ preventScroll: true });
   };
   const v = model && tree && tree.nodes.get(mind.selected);
@@ -2869,9 +2890,8 @@ function renderGraphDetail() {
     sig.push(page.key, page.updated_at);
   }
   for (const m of v.meta.slice(0, 6)) parts.push(node("small", "", m));
-  for (const t of v.texts.slice(0, 6)) if (t.text) parts.push(node("p", "", wholeText(t)));
-  const more = Math.max(0, v.texts.length - 6) + (v.more || 0);
-  if (more) parts.push(node("small", "muted", `and ${more} earlier text${more === 1 ? "" : "s"} in her memory`));
+  parts.push(...wholeTexts(v, 6, renderGraphDetail));
+  sig.push(textsOpen.has(v.id), v.more);
   // What it holds, then its links by what they mean.
   const rows = new Map(), note = (label, id) => { if (!rows.has(label)) rows.set(label, new Set()); rows.get(label).add(id); };
   if (group) for (const x of tree.nodes.keys()) if (tree.parentOf(x) === v.id) note("Inside", x);
@@ -2891,7 +2911,7 @@ function renderLore() {
   const model = mind.model;
   if (!model) return;
   const q = $("#m-lore-search").value.trim().toLowerCase();
-  const matches = v => !q || [v.label, ...v.meta, ...v.texts.map(t => t.text), placeLabel(v.map)].join(" ").toLowerCase().includes(q);
+  const matches = v => !q || [v.label, ...v.meta, ...v.texts.map(t => `${t.summary || ""} ${t.text}`), placeLabel(v.map)].join(" ").toLowerCase().includes(q);
   const groups = LORE_ORDER.map(kind => [kind, [...model.nodes.values()].filter(v => v.kind === kind && !v.hub && matches(v)).sort((a, b) => (b.at || 0) - (a.at || 0))]).filter(([, list]) => list.length);
   const k = mind.knowledge || {};
   const wc = k.world_counts || {}, total = Object.values(wc).reduce((a, b) => a + b, 0);
@@ -2918,9 +2938,7 @@ function renderLore() {
       }
       row.append(head);
       for (const m of v.meta) row.append(node("small", "", m));
-      for (const t of v.texts.slice(0, 3)) if (t.text) row.append(node("p", "", wholeText(t)));
-      const more = Math.max(0, v.texts.length - 3) + (v.more || 0);
-      if (more) row.append(node("small", "muted", `and ${more} more text${more === 1 ? "" : "s"}`));
+      row.append(...wholeTexts(v, 3, renderLore));
       inner.append(row);
     }
     if (list.length > most) {

@@ -133,7 +133,7 @@ answer (no map graph yet, or the links failed) there is no mark, and with
 no map at all neither.
 
 **About links** (`knowledge_links.py`). The server matches each text's
-full content (not the 400-character excerpt the page gets) against:
+full content against:
 
 - authored place and region names (a leading "The" optional);
 - the NPCs she spoke to (proper names only), her quests, the creatures of
@@ -221,7 +221,8 @@ knowledge graph, a place, region or person with a page shows its summary and
 ## Data and polling
 
 The page uses only read-only endpoints; `/api/knowledge?links=1` also answers `places`, `regions` and
-`about` for the graph.
+`about` for the graph, and her texts in full (without it, the first 400
+characters of each and how many were `cut`: Sera's chat reads the route too).
 
 - The live slice (`/api/state?include=…`, once a second) and the pulse
   (`/api/live`, four times a second) feed **Now** and the map card.

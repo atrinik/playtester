@@ -92,8 +92,8 @@ GRAPH_LIBRARY = "/cytoscape-3.35.1.min.js"
 # from the dashboard itself; eval of scripts stays refused.
 # The longest the Knowledge tab waits for a locked database (seconds).
 KNOWLEDGE_READ_TIMEOUT = 0.25
-# Characters of each world knowledge row /api/knowledge sends, and the
-# most rows of each list it sends. The Mind page asks for this many of
+# Characters of each world knowledge row /api/knowledge sends (all of them
+# to the Mind page, ?links=1), and the most rows of each list it sends. The Mind page asks for this many of
 # each, more than her world knowledge and leads can hold (knowledge.CAPS),
 # and says so if her facts or readings ever pass it.
 WORLD_EXCERPT = 400
@@ -2046,16 +2046,17 @@ class WebControlServer:
             # full texts (knowledge_links.py), for the Mind graph: only on
             # ?links=1 (Sera's chat tool reads this route too, and its
             # context is small).
-            places = {}
-            if (params.get("links") or [""])[0] == "1":
+            places, mind_page = {}, (params.get("links") or [""])[0] == "1"
+            if mind_page:
                 places = await self.dashboard.mind_links(world, leads, [
                     *(row.get("map") for row in (*facts, *observations)),
                     *(row["read_on"]["map"] for row in (*world, *leads, *facts, *observations)
                       if "read_on" in row)],
                     [(str(row["source_key"]), str(row.get("source_name") or ""))
                      for row in observations if row.get("source_kind") in knowledge.EXAMINED])
-            # A short excerpt each: the chat's context is small, and
-            # search_knowledge finds the full text by meaning.
+            # A short excerpt each for the chat: its context is small, and
+            # search_knowledge finds the full text by meaning. The Mind page
+            # shows whole texts.
             answer = {
                 "observations": observations, "counts": counts, "busy": busy,
                 "facts": facts, "fact_counts": fact_counts,
@@ -2067,7 +2068,8 @@ class WebControlServer:
                     self.client.config, "persist_tile_facts", False)),
                 "authored_index": getattr(self.client, "authored_content", None) is not None}
             await self._reply(writer, 200, await asyncio.to_thread(
-                lambda: _json_bytes({**answer, "world": [_excerpt(row) for row in world]})))
+                lambda: _json_bytes({**answer, "world": (
+                    world if mind_page else [_excerpt(row) for row in world])})))
             return
         if method == "GET" and path == "/api/journals":
             # Her journal (journals.py), read-only: every page, or, with
