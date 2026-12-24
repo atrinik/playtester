@@ -335,6 +335,10 @@ class ServerGameClock:
         return False
 
 
+# The object type of a current (PLAYER_MOVER in the server's define.h).
+PLAYER_MOVER_TYPE = "40"
+
+
 @dataclass(slots=True, frozen=True)
 class MapEdge:
     source: str
@@ -412,6 +416,9 @@ class MapNode:
     edges: list[MapEdge] = field(default_factory=list)
     terrain: dict[tuple[int, int], int] = field(default_factory=dict)
     blocked: set[tuple[int, int]] = field(default_factory=set)
+    # Squares of a current that pushes players along: no way to plan over, but
+    # no wall either, so nothing hides behind one (terrain.py reads blocked).
+    currents: set[tuple[int, int]] = field(default_factory=set)
     # Squares nothing is seen through (blocksview), doors and gates left out.
     opaque: set[tuple[int, int]] = field(default_factory=set)
     # Gates, also in ``blocked`` while authored closed: a lever or a timer
@@ -442,11 +449,14 @@ class MapNode:
         requirement = self.locks.get(point)
         return requirement is None or requirement.met(access)
 
-    def walkable(self, x: int, y: int, *, allow_locked=False) -> bool:
-        """Return static player walkability compiled from authored content."""
+    def walkable(self, x: int, y: int, *, allow_locked=False,
+                 wade=False) -> bool:
+        """Return static player walkability compiled from authored content.
+        ``wade`` lets currents in: her way out of water she stands in."""
         return (0 <= x < self.width and 0 <= y < self.height and
                 bool(self.terrain.get((x, y), 0) & 1) and
                 (x, y) not in self.blocked and
+                (wade or (x, y) not in self.currents) and
                 self.lock_allowed((x, y), allow_locked))
 
 
@@ -1063,6 +1073,18 @@ class WorldGraph:
                 if (one(attrs, "blocksview", base.get("blocksview")) == "1" and
                         obj_type not in ("20", "64", "66", "91")):
                     node.opaque.add((x, y))
+                if (obj_type == PLAYER_MOVER_TYPE and
+                        one(attrs, "level", base.get("level")) not in
+                        (None, "", "0") and not (
+                            one(attrs, "direction",
+                                base.get("direction")) == "0" and
+                            one(attrs, "xrays", base.get("xrays")) == "1")):
+                    # A current (player_mover.c) keeps pushing her its way
+                    # while she stands on it and throws away the rest of her
+                    # walk. On live Sera one at a map border carried her back
+                    # 20 times. One with no direction and xrays pushes her
+                    # the way she faces: that carries her back nowhere.
+                    node.currents.add((x, y))
                 if obj_type == "91":
                     node.gates.add((x, y))
                 if obj_type == "20":
@@ -2011,7 +2033,8 @@ class WorldGraph:
             *start, allow_locked=allow_locked)
 
         def traversable(point: tuple[int, int]) -> bool:
-            if (node.walkable(*point, allow_locked=allow_locked) and
+            if (node.walkable(*point, allow_locked=allow_locked,
+                              wade=exceptional_start) and
                     (point not in node.automatic_exits or
                      point == start or point == goal)):
                 # A walk-on exit is entered only as the goal itself, never
@@ -2144,7 +2167,8 @@ class WorldGraph:
         start_walkable = node.walkable(*start, allow_locked=allow_locked)
         def traversable(point: tuple[int, int]) -> bool:
             return (
-                (node.walkable(*point, allow_locked=allow_locked) and
+                (node.walkable(*point, allow_locked=allow_locked,
+                               wade=not start_walkable) and
                  (point not in node.automatic_exits or point == start)) or
                 (not start_walkable and
                  0 <= point[0] < node.width and
@@ -2200,6 +2224,9 @@ class WorldGraph:
         crossings: list[tuple[tuple[int, int], tuple[int, int],
                               tuple[int, int]]] = []
 
+        # In or beside a current she may leave by it (_component).
+        wade = not source.walkable(*start, allow_locked=allow_locked)
+
         def departs(point: tuple[int, int]) -> bool:
             # Her component can hold her own statically blocked live square,
             # which is no departure, unless it is all she can reach here.
@@ -2207,7 +2234,7 @@ class WorldGraph:
             # found no way anywhere, and left her best farm for a week.
             return point in component and (
                 len(component) == 1 or
-                source.walkable(*point, allow_locked=allow_locked))
+                source.walkable(*point, allow_locked=allow_locked, wade=wade))
 
         west, east = edge.x < 0, edge.x >= source.width
         north, south = edge.y < 0, edge.y >= source.height

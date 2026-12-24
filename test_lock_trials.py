@@ -258,7 +258,8 @@ class LockTrialCase(unittest.TestCase):
             setattr(client, name, AsyncMock())
         walls = set(walls)
         node = types.SimpleNamespace(
-            walkable=lambda x, y, allow_locked=False: (x, y) not in walls, region="",
+            walkable=lambda x, y, allow_locked=False, wade=False: (x, y) not in walls,
+            region="",
             shop=False, peaceful_identities=set(), difficulty=1, width=24, height=24,
             automatic_exits=set(), terrain={}, blocked=walls, occupied=set(),
             lock_allowed=lambda point, allow_locked: True)
