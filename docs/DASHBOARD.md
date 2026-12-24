@@ -59,22 +59,26 @@ two on tablets and one on phones. The cards, in reading order:
    reason it gave, and the recent entries of her decision ledger in plain
    words. Repetitive steps (a creature in the way, a door step, kiting)
    are folded behind "Show routine".
-3. **Knowledge graph**: grouped by region and place (see "The knowledge
+3. **How she did**: her latest half-day review (docs/REVIEW.md), read-only,
+   with Older and Newer. The findings that cost most time come first, each
+   with its figures; "What it looked like" opens a stall's snapshot. "All
+   figures" holds the tables.
+4. **Knowledge graph**: grouped by region and place (see "The knowledge
    graph" below). All of it is drawn; zoom in for names, tap a node or a
    link to see what she knows about it. Kind chips hide or show each kind.
-4. **Her journal**: her own pages, one open at a time (see "Her journal"
+5. **Her journal**: her own pages, one open at a time (see "Her journal"
    below).
-5. **Knowledge and lore**: the same knowledge as cards grouped by kind
+6. **Knowledge and lore**: the same knowledge as cards grouped by kind
    (leads, journal, quests, NPC dialogue, books, paintings, signs, items,
    combat lessons, facts and readings), with one search box over all of
    them. Each card says where it was read as "Region · Place".
-6. **Combat**: her danger outlook, the hostiles she rates, her combat
+7. **Combat**: her danger outlook, the hostiles she rates, her combat
    lessons (tactic, reason and how long it lasts) and her recent deaths.
-7. **Model calls**: one row for each model user (interpreter, choices,
+8. **Model calls**: one row for each model user (interpreter, choices,
    leads, lessons, journal, chat and embeddings), with its sent, answered
    and error counts and its last error.
-8. **Feedback**: what she queued or filed, with its status and issue link.
-9. **Guidance**: the owner's hints, goals, told facts and overrides
+9. **Feedback**: what she queued or filed, with its status and issue link.
+10. **Guidance**: the owner's hints, goals, told facts and overrides
    (read-only here; remove them in the Sera tab). Guidance in force (active,
    or a used one-shot override until it expires) comes first.
 
@@ -225,6 +229,8 @@ The page uses only read-only endpoints; `/api/knowledge?links=1` also answers `p
 - `/api/knowledge` (with `world_limit` and `lead_limit`), `/api/journals`
   and `/api/feedback` are polled every 15 s, and only while the Mind view
   shows. `/api/sera` is already polled every 5 s for the proposal badge.
+- `/api/reviews` is looked at every five minutes while the Mind view shows,
+  unless an older review is open; a stall (`?scene=ID`) only when opened.
 
 Everything the page shows from her memory is built as DOM nodes with
 `textContent`, never as HTML; the graph's names are drawn as canvas text.

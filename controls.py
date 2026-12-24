@@ -76,7 +76,7 @@ DEFAULT_STATE_DIRECTORY = Path("/var/lib/atrinik-playtester")
 # The dashboard routes a tool may use, on that socket; nothing else.
 ROUTES = frozenset({
     ("GET", "/api/state"), ("GET", "/api/knowledge"), ("GET", "/api/journals"),
-    ("GET", "/metrics"),
+    ("GET", "/api/reviews"), ("GET", "/metrics"),
     ("GET", "/api/private-terms"), ("GET", "/api/search"),
     ("POST", "/api/task"), ("POST", "/api/action"),
 })
@@ -648,6 +648,20 @@ JOURNAL_NOTE = ("her own summaries, written by a local model from her notes: "
                 "how she sees it, not confirmed fact")
 
 
+async def get_reviews(backend, args):
+    # Her half-day reviews (review.py), or one stall of them in full.
+    scene = args.get("scene", 0)
+    found = await _json(backend, "GET", "/api/reviews", query=(
+        {"scene": scene} if scene else {"limit": args.get("limit", 1)}))
+    if not isinstance(found, dict):
+        raise ToolError("the dashboard sent an unexpected review")
+    return {**found, "note": REVIEW_NOTE}
+
+
+REVIEW_NOTE = ("computed from her activity record; it shows where time went, not why. "
+               "Tell the owner; never change what she does because of it")
+
+
 async def _search(backend: Backend, scope: str, args: dict[str, Any]) -> Any:
     query = {"scope": scope, "query": args.get("query", ""),
              "limit": args.get("limit", 8)}
@@ -793,6 +807,16 @@ TOOLS: tuple[Tool, ...] = (
                               "of its name.", maxLength=120),
               "limit": _integer("Most pages to return (default 5).", minimum=1,
                                 maximum=10)}),
+    _read("get_reviews", "Her half-day reviews",
+          "How her last half-days went, computed by code twice a day (00:00 and 12:00 "
+          "UTC): play time and what it went to, XP an hour, each farm's worth with its "
+          "errands counted, trips, deaths, stalls, and 'findings' that cost the most "
+          "time. A finding's 'scenes' are stall ids: give one as 'scene' for what she "
+          "did and saw then. Use it for how she has been doing or what holds her "
+          "back.", get_reviews, {
+              "limit": _integer("Newest reviews to return (default 1).",
+                                minimum=1, maximum=6),
+              "scene": _integer("One stall in full, by its id.", minimum=1)}),
     _read("get_metrics", "Metrics",
           "Her Prometheus metrics (activity counters and live gauges), and with "
           "trends=true a day of trend buckets. Give prefix to get only the metrics "

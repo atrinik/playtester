@@ -29,6 +29,7 @@ validation, but serves these routes and nothing else (404 otherwise):
 | `GET /api/state?include=...` | the state, view, inventory, equipment, quests, activity, farming and route reads |
 | `GET /api/knowledge` | `get_knowledge` (the dashboard's own knowledge reader) |
 | `GET /api/journals` | `get_journal` |
+| `GET /api/reviews` | `get_reviews` |
 | `GET /metrics` | `get_metrics` |
 | `GET /api/private-terms` | every read, to screen names first (below); **only on the socket** |
 | `POST /api/task` | the `task_*` tools |
@@ -141,6 +142,7 @@ Selling is `raw-flagged` like dropping: a sold item is gone.
 | `get_quests` | read | formal quests, the journal, unlocks |
 | `get_knowledge` | read | observations, facts, the interpreter's hypotheses (labelled), world knowledge and leads |
 | `get_journal` | read | her own pages (`journals.py`) on a place, person, creature, region or island by name, or the world and its islands; her opinion, not confirmed fact |
+| `get_reviews` | read | how her last half-days went (`review.py`): figures and the findings that cost most time; with `scene`, one stall in full |
 | `get_metrics` | read | the Prometheus exposition (optionally by name prefix), optionally the day's trends |
 | `get_recent_activity` | read | newest actions, decisions, system and game messages, post-mortems |
 | `get_farming` | read | analyzer ranking, farmed spot, measured yield, farm spots, build panel |

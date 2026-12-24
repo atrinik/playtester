@@ -411,6 +411,14 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
 .m-act b { white-space: normal; }
 .m-act.bad b { color: var(--red); }
 .m-choice p { color: var(--text); }
+.m-review h3 { margin: .4rem 0 0; }
+.m-review .m-models { margin-bottom: .5rem; }
+.m-review .m-models th:first-child { text-align: left; }
+.m-review .list { grid-template-columns: minmax(0, 1fr); }
+.m-review .reading, .m-review .reading-head, .m-review .reading-head > * { min-width: 0; overflow-wrap: anywhere; }
+.m-review .reading-head .flag { flex: none; }
+.m-review td { overflow-wrap: anywhere; }
+.m-review-scene small { display: block; margin-top: .3rem; white-space: pre-wrap; color: var(--muted); }
 .m-options > summary { margin: 0; font-size: 11px; }
 .m-options small { display: block; padding-top: .15rem; }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -484,6 +492,7 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
   body.view-mind .xp { display: none; }
   #m-lore-search { max-width: 9rem; }
   .m-models th:nth-child(4), .m-models td:nth-child(4) { display: none; }
+  .m-review .m-models th:nth-child(4), .m-review .m-models td:nth-child(4) { display: table-cell; }
 }
 .dialogue .flag { display: inline-block; margin: .25rem .25rem 0 0; }
 
