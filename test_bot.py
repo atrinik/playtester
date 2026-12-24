@@ -38654,6 +38654,7 @@ class EquipmentTests(unittest.TestCase):
 
         def suits(first, worn):
             """The two suits under new tags, as a login sends them."""
+            before = client.state.inventory
             for tag in [tag for tag, item in client.state.items.items()
                         if item.item_type == c.TYPE_ARMOUR]:
                 client.state.remove_item(tag)
@@ -38663,6 +38664,7 @@ class EquipmentTests(unittest.TestCase):
                     condition=100, flags=c.ITEM_APPLIED if name == worn else 0), 1)
             client.state.equipment[c.EQUIP_ARMOUR] = next(
                 tag for tag in (first, first + 1) if client.state.items[tag].name == worn)
+            examiner.carry_over(client, before)
 
         def examine(tag, shows):
             name = client.state.items[tag].name
@@ -38690,49 +38692,49 @@ class EquipmentTests(unittest.TestCase):
         # What it shows now replaces what it showed before.
         suits(300, "wolf suit +3")
         self.assertTrue(swaps())
-        # Two of one name that differ: neither speaks for the next, also
-        # after a relog, until only one is left.
-        for first in (300, 400):
-            suits(first, "wolf suit +3")
-            client.state.place_item(Item(
-                first + 2, item_type=c.TYPE_ARMOUR, name="wolf suit +3", face=1,
-                quality=80, condition=100), 1)
-            examine(first, "(ac+9) (Protections: slash +30%)")
-            examine(first + 2, "(ac+2)")
-            self.assertIsNone(examiner.remembered(client.state.items[first]))
-            self.assertEqual(item_effective_stats(client, client.state.items[first]).ac, 12)
-        suits(500, "wolf suit +3")
-        examine(500, "(ac+9) (Protections: slash +30%)")
-        self.assertIsNotNone(examiner.remembered(client.state.items[500]))
+        self.assertEqual(item_effective_stats(client, client.state.items[301]).ac, 102)
 
-    def test_what_she_examined_is_not_examined_again_after_a_relog(self):
+    def test_a_login_gives_only_the_same_items_their_examine_back(self):
         # Live on 2026-12-24 each checkpoint relog had her examine all she
         # wears again, and she seldom got to her spares.
         from .equipment import GearExaminer
         from .tasks import InventoryPolicy
-        now, sent = [100.0], []
+        now, sent, ac, whole = [100.0], [], {}, [True]
+        client = AtrinikClient(ClientConfig())
+        client.request_quests = client.request_server_release = lambda: asyncio.sleep(0)
+        client.load_character_memory = lambda _name: None
+        client.server_release_settled = lambda: False
+        examiner = client.gear_examiner = GearExaminer(clock=lambda: now[0])
 
         async def examine(tag):
-            sent.append(client.state.items[tag].name)
-            name = client.state.items[tag].name
-            shows = "(ac+9)"
-            client.state.add_message(c.CHAT_TYPE_GAME, "ffffff", f"That is {name} {shows}")
-            if client.state.items[tag].item_type == c.TYPE_CONTAINER:
-                for line in ("It decreases the weight of items inside by 60%.", "It contains 2 kg."):
-                    client.state.add_message(c.CHAT_TYPE_GAME, "ffffff", line)
+            item = client.state.items[tag]
+            sent.append(item.name)
+            lines = [f"That is {item.name} (ac+{ac.get(tag, 9)})"]
+            if item.item_type == c.TYPE_CONTAINER:
+                lines += ["It decreases the weight of items inside by 60%."]
+                lines += ["It contains 2 kg."] * whole[0]
+            for line in lines:
+                client.state.add_message(c.CHAT_TYPE_GAME, "ffffff", line)
 
-        client = self.section_two_client()
         client.examine = examine
-        examiner = client.gear_examiner = GearExaminer(clock=lambda: now[0])
-        self.assertTrue(client.state.items)
 
-        def login(first, *names):
-            for tag in list(client.state.items):
-                client.state.remove_item(tag)
-            for tag, name in enumerate(names, first):
-                kind = c.TYPE_CONTAINER if "bag" in name else c.TYPE_ARMOUR
-                client.state.place_item(Item(tag, item_type=kind, name=name, face=1,
-                                             quality=80, condition=100), 1)
+        def login(first, *names, name="Sera", inventory=True):
+            async def feed(packet, handler):
+                await handler(Cursor(bytes(packet.data)), bytes(packet.data))
+
+            player = Packet(0).u32(first).u32(0).u32(0).string(name)
+            asyncio.run(feed(player, client._handle_player))
+            if not inventory:
+                return
+            packet = Packet(0).u8(1).u32(first).u32(first).u8(1)
+            for tag, item in enumerate(names, first + 1):
+                item, _, quality = item.partition("/")
+                packet.u32(tag).u32(0).u32(1000).u16(1).u8(0)
+                packet.u8(c.TYPE_CONTAINER if "bag" in item else c.TYPE_ARMOUR).u8(0)
+                packet.u8(int(quality or 80)).u8(100).u8(0).u32(0)
+                packet.string(item).u16(0).u8(0).u32(1).string("").u8(0)
+            asyncio.run(feed(packet, client._handle_item))
+            self.assertEqual(len(client.state.inventory), len(names))
 
         def ticks():
             sent.clear()
@@ -38743,26 +38745,79 @@ class EquipmentTests(unittest.TestCase):
 
         login(100, "wolf suit", "bear suit", "small bag")
         self.assertEqual(ticks(), ["bear suit", "small bag", "wolf suit"])
-        before = dict(client.state.items[102].extra)
+        before = client.state.items[103].extra
         self.assertIn("bag_factor", before)
-        login(200, "wolf suit", "bear suit", "small bag")
-        client.state.inventory_replay_complete = False
+        # A login cut short before its inventory came changes nothing.
+        login(200, inventory=False)
+        login(300, "wolf suit", "bear suit", "small bag")
+        self.assertEqual(client.state.items[303].extra, before)
         self.assertEqual(ticks(), [])
-        self.assertNotIn("gear_examine", client.state.items[200].extra)
-        client.state.inventory_replay_complete = True
+        # Another kind, one more of a kind or another quality is examined.
+        login(400, "wolf suit", "bear suit/70", "fox suit")
+        self.assertEqual(ticks(), ["bear suit", "fox suit"])
+        login(500, "wolf suit", "wolf suit")
+        self.assertEqual(ticks(), ["wolf suit"] * 2)
+        login(600, "wolf suit", "wolf suit")
         self.assertEqual(ticks(), [])
-        self.assertEqual(client.state.items[202].extra, before)
-        # What is new is examined: another kind, or one more of a kind.
-        login(300, "wolf suit", "bear suit", "fox suit")
-        self.assertEqual(ticks(), ["fox suit"])
-        client.state.place_item(Item(303, item_type=c.TYPE_ARMOUR, name="wolf suit", face=1,
-                                     quality=80, condition=100), 1)
+        # Within a session nothing is handed on: one takes the other's place.
+        for tag in (601, 602):
+            client.state.remove_item(tag)
+        client.state.place_item(Item(650, item_type=c.TYPE_ARMOUR, name="wolf suit", face=1,
+                                     quality=80, condition=100), 600)
+        ac[650] = 2
         self.assertEqual(ticks(), ["wolf suit"])
-        login(400, "wolf suit", "wolf suit", "bear suit")
-        self.assertEqual(ticks(), [])
-        # What she carried no longer is forgotten.
-        login(500, "wolf suit", "wolf suit", "bear suit", "fox suit")
-        self.assertEqual(ticks(), ["fox suit"])
+        self.assertEqual(client.state.items[650].extra["gear_examine"]["base"]["ac"], 2)
+        # Two alike that showed different stats are examined again.
+        ac.update({701: 1, 702: 2})
+        login(700, "wolf suit", "wolf suit")
+        ticks()
+        login(800, "wolf suit", "wolf suit")
+        self.assertEqual(ticks(), ["wolf suit"] * 2)
+        # So is a container whose examine was cut short, and all of another
+        # character.
+        whole[0] = False
+        login(900, "small bag", "wolf suit")
+        ticks()
+        login(1000, "small bag", "wolf suit")
+        self.assertEqual(ticks(), ["small bag"])
+        login(1100, "wolf suit", name="Someone")
+        self.assertEqual(ticks(), ["wolf suit"])
+
+    def test_conclusions_are_asked_again_only_about_this_login(self):
+        from .equipment import GearExaminer
+        from .tasks import InventoryPolicy
+        client = self.section_two_client()
+        now, asked = [100.0], []
+        examiner = GearExaminer(clock=lambda: now[0])
+        client.gear_examiner = examiner
+
+        def slow(_client, item, _text):
+            asked.append(item.tag)
+            examiner.concluding[item.tag] = "waiting"
+
+        def login(first):
+            before = client.state.inventory
+            for item in before:
+                item.extra["gear_examine"] = {"name": item.name, "base": {}, "text": "x"}
+                client.state.remove_item(item.tag)
+            for number, item in enumerate(before):
+                client.state.place_item(Item(
+                    first + number, item_type=item.item_type, name=item.name, face=item.face,
+                    quality=item.quality, condition=item.condition), 1)
+            examiner.carry_over(client, before)
+
+        with patch.object(examiner, "_ask_conclusion", slow), \
+                patch.object(examiner, "settle_conclusions", lambda _client: None):
+            for first in (100, 200, 300):
+                login(first)
+                count = len(client.state.inventory)
+                for _ in range(3):
+                    now[0] += 10.0
+                    asyncio.run(examiner.tick(client, InventoryPolicy(), lambda item: 0))
+                # One at a time, the rest waits, and none of an earlier login.
+                self.assertEqual(asked, [first])
+                self.assertEqual(len(examiner.unasked), count - 1)
+                asked.clear()
 
     def test_the_examiner_and_the_observation_ledger_pair_the_same_answer(self):
         from .equipment import gear_examiner, item_effective_stats

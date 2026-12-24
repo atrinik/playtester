@@ -2628,11 +2628,11 @@ What was built:
   follows its "+N", since the authored-name index holds no artifact titles.
   That leniency also lets a rename ending " of <anything>" after an
   authored name ("sword of Bob") have its three tries. A relog brings new
-  tags, but no new examine: items that come back by name, type and face, no
-  more of them than before, get their earlier results
-  (`GearExaminer.carry_over`), and only the conclusion is asked again. One
-  more of a kind is examined, and so is each of a kind of which two she
-  carries differ. A restart of the bot starts afresh. Before, each
+  tags, but no new examine: at the login the items she had at logout, told
+  by name, type, face, quality and level, get their results back
+  (`GearExaminer.carry_over`), and only the conclusion is asked again. Of
+  several alike that did not all show the same, each is examined again, and
+  so is an item that never answered. A restart of the bot starts afresh. Before, each
   checkpoint relog had her examine all she wears again, her spares were
   seldom reached, and the change of scale made her swap her armour back
   and forth.
