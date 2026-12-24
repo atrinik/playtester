@@ -779,7 +779,8 @@ starvations.
   `_plan_off_loop`: a `BackgroundPlans` plan of the trip's own, on a copy
   of the trip (`_planning_copy`: its own containers and care crossing)
   with her `PlanningClient`, keyed by the map and the static component
-  she stood in (`_plan_key`: planned again from another map or another
+  she stood in and whether her quest list had arrived (`_plan_key`:
+  planned again once it arrives, and from another map or another
   part of the same one, such as across a shop mat; a step within the
   same part in a fight does not restart it).
   - Until it is done the route stays empty, `NavigateTask.planning` is
