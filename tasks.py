@@ -12665,11 +12665,13 @@ class FarmTask(BotTask):
         she farms, fought under her danger, graded-line and pack rules.
         With no way to any square even so, the patrol is given up
         (patrol_stalled, decision=move-on): the circuit takes its next leg
-        or spot. Returns whether a route was chosen (the patrol index then
+        or spot. So it is at once when she is struck from out of view on a
+        patrol square: press_on takes any way through that is no crowd, and
+        only a crowd's is left. Returns whether a route was chosen (the patrol index then
         names its square)."""
         exp = int(client.state.stats.get("exp", 0) or 0)
-        on_patrol = (any(tuple(point) == here for point in self.patrol) and
-                     not recent_hostile_contact(client))
+        standing = any(tuple(point) == here for point in self.patrol)
+        on_patrol = standing and not recent_hostile_contact(client)
         gained, self._patrol_stall_exp = exp > self._patrol_stall_exp, exp
         if self._patrol_stall_since is None or on_patrol or gained:
             # Standing on a patrol square she farms from it (the others
@@ -12683,7 +12685,7 @@ class FarmTask(BotTask):
         self._patrol_stall_since = now
         recorder = getattr(client, "record_action", None)
         count = len(self.patrol)
-        for offset in range(count):
+        for offset in range(0 if standing else count):
             index = (self._patrol_index + offset) % count
             goal = tuple(self.patrol[index])
             if (goal == here or goal in self._patrol_relaxed or
@@ -12705,7 +12707,8 @@ class FarmTask(BotTask):
             return True
         if not self.patrol_stalled and recorder is not None:
             recorder("patrol-stall",
-                     f"decision=move-on held={held:.0f}s reason=no-route")
+                     f"decision=move-on held={held:.0f}s reason="
+                     f"{'struck-unseen' if standing else 'no-route'}")
         self.patrol_stalled = True
         return False
 

@@ -7953,13 +7953,16 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
 
     def test_farm_patrol_struck_from_out_of_view_is_a_stall_on_its_square(self):
         # Three spawns reach the way: too many to press on, so the stall
-        # clock decides, though she stands on a patrol square.
+        # clock decides, though she stands on a patrol square: she leaves
+        # rather than walk through them.
         client, task, tick = self._struck_on_patrol(
             [(4, y, 7) for y in (6, 7, 8)])
         for _ in range(3):
             tick(task.UNSEEN_CONTACT_SECONDS)
         self.assertIsNotNone(task._patrol_stall_since)
         self.assertIn("patrol-stall", tick(stall=task.PATROL_STALL_SECONDS))
+        self.assertTrue(task.patrol_stalled)
+        self.assertFalse(task._patrol_relaxed)
 
     def test_farm_patrol_goes_round_a_kind_that_out_healed_her(self):
         client = self._combat_client()
@@ -22989,12 +22992,12 @@ class NavigationTests(unittest.TestCase):
                          "fallback")
 
     def test_route_goes_around_a_current_that_pushes_her_back(self):
-        # Live: water at world_3_51_-2's east border pushes east. Her route
+        # Live: water at world_3_51_-2's east border pushes her east. Her route
         # led west through it, and she was carried back out for 8 minutes.
         graph = self.graph
         west, east = (f"/shattered_islands/world_{x}_51_-2" for x in (3, 4))
         current = {(20, 7), (21, 8), (22, 9), (23, 9)}
-        self.assertLessEqual(current, graph.nodes[west].blocked)
+        self.assertLessEqual(current, graph.nodes[west].currents)
         self.assertFalse(any(
             graph.nodes[west].walkable(*square) for square in current))
         goal = "/shattered_islands/world_6_43_-2"
@@ -23005,6 +23008,19 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(route[-1].destination, goal)
         self.assertNotIn((east, west),
                          {(edge.source, edge.destination) for edge in route})
+        # Mid-river she wades to a bank instead of finding no way at all.
+        for start in ((10, 4), (20, 6), (23, 9)):
+            with self.subTest(start=start):
+                self.assertTrue(graph.route_points(west, start, goal, [
+                    (x, y) for x in range(node.width)
+                    for y in range(node.height) if node.walkable(x, y)]))
+                self.assertGreater(
+                    len(graph._component(west, start) -
+                        graph.nodes[west].currents), 0)
+        # Water is no wall to hide behind, and currents that push her the
+        # way she faces (creation_0907) hinder nobody.
+        self.assertFalse(current & graph.nodes[west].blocked)
+        self.assertFalse(graph.nodes["/planes/creation/creation_0907"].currents)
 
     def test_authored_named_spawn_points_are_extracted(self):
         fahrgorm = self.graph.farm_priorities(
