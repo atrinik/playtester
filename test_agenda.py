@@ -26,7 +26,7 @@ from .catalog_quest_tasks import (NPC, POLICIES, RECOMMENDED_QUEST_ORDER,
                                   trip_failure)
 from .client import AtrinikClient, ClientConfig
 from .quests import QuestObjective
-from .model import Item, QuestPartProgress, QuestProgress
+from .model import Item, MapObject, QuestPartProgress, QuestProgress
 from .navigation import FarmCircuitTask, MapEdge, MapNode, WorldGraph
 from .tasks import BotTask, ManaCrystal, TaskStatus
 from .web_server import DashboardState
@@ -524,6 +524,16 @@ class TriesTests(AgendaFixture):
         self.client.state.stats["combat"] += 1
         self.assertEqual(self.agenda.waits(self.client, choice.key, time.time()), "")
 
+    def test_every_death_asks_for_more_levels_to_end_a_wait_early(self):
+        choice = self.choice()
+        for _ in range(3):
+            self.agenda.finish(self.client, choice, agenda.DANGER, "death")
+        self.client.state.stats["combat"] += 3 * agenda.STRONGER_LEVELS - 1
+        self.assertIn("tries again after",
+                      self.agenda.waits(self.client, choice.key, time.time()))
+        self.client.state.stats["combat"] += 1
+        self.assertEqual(self.agenda.waits(self.client, choice.key, time.time()), "")
+
     def test_after_a_death_she_starts_rested(self):
         choice = self.choice()
         self.agenda.finish(self.client, choice, agenda.DANGER, "death")
@@ -708,6 +718,64 @@ class OutingTests(AgendaFixture):
         self.assertEqual(self.client.state.outing_tries[f"quest:{MUSHROOM}"]["deaths"], 1)
         self.assertFalse(self.start())
         self.assertEqual(len(self.actions("autoplay-trip-danger")), 1)
+
+    def hurt(self, hp):
+        """A readied rod in her pack, and a monster beside her that just hit
+        her down to ``hp``."""
+        rod = Item(77, item_type=c.TYPE_ROD, quality=80, condition=80, flags=c.ITEM_APPLIED,
+                   name="iron rod of word of recall (lvl 17)")
+        self.client.state.place_item(rod, self.client.state.player_tag)
+        autoplay_module.FarmTask.emergency_recall_candidates.return_value = [rod]
+        view = self.client.state.map
+        view.path = "/valley/farm"
+        view.tile(view.width // 2 + 1, view.height // 2).objects[3] = MapObject(
+            3, 1, 0, 0, name="ghoul", target_id=100, target_hp=100)
+        self.client.state.stats["hp"] = hp
+        self.client.state.add_message(2, "ff0000", "ghoul hit you for 40 (-40) physical damage.")
+        self.client.fire = mock.AsyncMock()
+        self.task.child.tick = mock.AsyncMock()
+
+    def test_critical_health_on_a_trip_recalls_and_ends_it(self):
+        # Live, on 2026-12-24, she died on a quest walk with a charged rod:
+        # only the farm circuit and the recovery task ever recalled.
+        self.open(MUSHROOM)
+        self.start()
+        self.client.state.savebed_map = HOME
+        self.hurt(20)
+        self.tick()
+        self.client.fire.assert_awaited_once_with(0)
+        self.task.child.tick.assert_not_awaited()
+        self.client.state.add_message(
+            0, "ffffff", "You feel a force starting to build up inside you.")
+        self.tick()     # reads the server's answer
+        self.assertEqual(len(self.actions("emergency-recall")), 1)
+        # Until it lands the trip's walk still defends her, and nothing fires twice.
+        self.tick()
+        self.assertIsNotNone(self.task._outing)
+        self.task.child.tick.assert_awaited()
+        self.client.fire.assert_awaited_once()
+        self.client.state.map.path = HOME
+        self.tick()
+        self.assertIsNone(self.task._outing)
+        self.assertEqual(len(self.actions("autoplay-trip-danger")), 1)
+
+    def test_a_death_while_the_recall_builds_ends_the_trip_at_once(self):
+        self.open(MUSHROOM)
+        self.start()
+        self.hurt(20)
+        self.task._trip_guard._emergency_recall_cast_at = time.monotonic()
+        self.client.record_action("emergency-recall", "via rod")
+        self.client.record_action("death", "")
+        self.tick()
+        self.assertIsNone(self.task._outing)
+
+    def test_a_scratch_on_a_trip_recalls_nothing(self):
+        self.open(MUSHROOM)
+        self.start()
+        self.hurt(90)
+        self.tick()
+        self.client.fire.assert_not_awaited()
+        self.task.child.tick.assert_awaited_once()
 
     def test_a_death_counts_when_hunger_or_a_lost_connection_ends_the_trip(self):
         self.open(MUSHROOM)
