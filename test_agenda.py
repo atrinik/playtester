@@ -791,7 +791,14 @@ class OutingTests(AgendaFixture):
     def test_a_key_hunts_fighter_and_the_guard_share_their_books(self):
         self.task.phase, self.task.child = "key", Walk("key")
         self.task.child.task = autoplay_module.FarmTask()
+        state = self.client.state
+        state.savebed_map, state.savebed_xy = "/valley/farm", (30, 30)
         self.hurt(90)
+        # Hit beside her bed first, with no recall under way.
+        state.map.world_x = state.map.world_y = 29
+        self.tick()
+        self.assertIs(self.task._recaller.guard, self.task.child.task)
+        state.map.world_x = state.map.world_y = 2
         self.tick()
         self.assertIs(self.task._recaller.guard, self.task.child.task)
 

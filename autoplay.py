@@ -563,9 +563,10 @@ class AutoplayTask(BotTask):
             max(abs(here.world_x - bed[0]), abs(here.world_y - bed[1])) <=
             FarmCircuitTask.TRANSIT_RECALL_BED_RADIUS if bed else
             here.path != guard._emergency_recall_origin)
-        if not guard.emergency_recall_under_way() or landed:
-            if landed:
-                self._recaller = RecoveryTask(self.graph)
+        if not guard.emergency_recall_under_way():
+            return False
+        if landed:
+            self._recaller, self._recaller_child = RecoveryTask(self.graph), None
             return False
         await self._recaller._defend(client)
         return True
