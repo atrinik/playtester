@@ -19,8 +19,8 @@ or Atrinik game content.
   binary linked with this library must satisfy the applicable GPL requirements
   and must not be represented as MIT-only.
 - The dashboard's drawn map is `atrinik-watch.tar.gz` of `atrinik/web-client`
-  v1.13.0, which is MIT. The build downloads it, checksum-pinned
-  (`sha256:051be8e7d3650285e216602c4646ef061331e921b97a511aca854d494268389a`),
+  v1.14.0, which is MIT. The build downloads it, checksum-pinned
+  (`sha256:db11f0764549edb29ac72348c8e5871190ce29c5beeaf492f02fe2ab697b9e9b`),
   into `web_static/watch/`; it is not vendored here. It contains the Tilewright
   renderer, Preact and Preact Signals (all MIT) and the Roboto Mono font
   (OFL-1.1); `web_static/watch/THIRD_PARTY_NOTICES.txt` has their licences.
