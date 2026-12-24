@@ -7866,28 +7866,36 @@ class NavigateThenTask(BotTask):
             (x, y) for (where, x, y), at in self.navigation.refused_steps.items()
             if where == path and now - at <= self.UNSEEN_REFUSED_SECONDS}
 
-    async def _cast_at_unseen(self, client: AtrinikClient,
-                              refused: set[tuple[int, int]], now: float) -> bool:
-        """With no way back, send her cone at the square beside her that
-        refused her step: the attacker she cannot see stands there. The
-        server aims a cone with no target by its direction alone (cast_cone).
-        True when it went or goes as soon as her timer allows.
+    async def _cast_at_unseen(self, client: AtrinikClient, now: float) -> bool:
+        """With no way back, or when backing away did not draw it into view
+        (UNSEEN_BACKS), send her cone at a square beside her that refused
+        her step: the attacker she cannot see stands there. The squares
+        that refused her on the way on come first, the newest first, then
+        those that refused a step back; with several, the cones take turns.
+        The server aims a cone with no target by its direction alone
+        (cast_cone). True when it went or goes as soon as her timer allows.
 
         Live, on 2026-12-24, a fight had led her to the last square of a
         corridor: behind her the border, before her an attacker the server
         did not show. She held there until she was sent away by hand."""
         m = client.state.map
         here = m.path, m.world_x, m.world_y
-        direction = next((
-            value for value, (dx, dy) in c.DIRECTION_DELTAS.items()
-            if value and (m.world_x + dx, m.world_y + dy) in refused), 0)
-        if not direction or self._unseen_casts.get(here, 0) >= self.UNSEEN_CASTS:
+        beside = {(m.world_x + dx, m.world_y + dy): value
+                  for value, (dx, dy) in c.DIRECTION_DELTAS.items() if value}
+        ahead, steps = self._refused_here(m.path, now), self.navigation.refused_steps
+        back = {(x, y) for path, x, y in self._retreat_blocked if path == m.path}
+        directions = [beside[square] for square in (
+            *sorted(ahead, key=lambda square: -steps[(m.path, *square)]),
+            *sorted(back - ahead)) if square in beside]
+        casts = self._unseen_casts.get(here, 0)
+        if not directions or casts >= self.UNSEEN_CASTS:
             return False
+        direction = directions[casts % len(directions)]
         cast = await self._attack_task(client).cast_blind(
             client, direction,
             getattr(self.navigation.graph, "nodes", {}).get(m.path))
         if cast == "cast":
-            self._unseen_casts[here] = self._unseen_casts.get(here, 0) + 1
+            self._unseen_casts[here] = casts + 1
         if not cast:
             return False
         self._defending = True
@@ -7948,7 +7956,7 @@ class NavigateThenTask(BotTask):
         two attackers unseen in front of her. Her trail may lead past the
         attacker too, after a fight that turned her round: a square that
         refused her step on the way on is no way back either. With no way
-        back at all she casts at it (_cast_at_unseen), unless a heal or meal
+        back left she casts at it (_cast_at_unseen), unless a heal or meal
         just went (``may_cast``): the cast's clear would drop it.
         """
         m = client.state.map
@@ -7994,8 +8002,11 @@ class NavigateThenTask(BotTask):
                     if value and delta == (x - here[0], y - here[1]))
                 self._trail.insert(-1, (m.path, x, y))
         if not direction:
-            if may_cast and await self._cast_at_unseen(client, blocked, now):
+            if may_cast and await self._cast_at_unseen(client, now):
                 return True
+            # Nothing left to do about it: no rest beside it for her SP
+            # (navigation-recovery-hold); her walk goes on trying.
+            self._defending = False
             if recorder is not None and self._unseen_hold_at != (m.path, *here):
                 self._unseen_hold_at = (m.path, *here)
                 recorder("navigation-unseen-attacker-hold",

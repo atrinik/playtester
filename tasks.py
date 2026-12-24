@@ -7607,6 +7607,8 @@ class FarmTask(BotTask):
             return ""
         await client.clear_actions()
         await client.set_combat(False)
+        # A target she still sees, farther off, would take the cone's aim.
+        await client.clear_target()
         self._settle_cone_effect(client, now, force=True)
         self._cone_cast_sent = (now, int(spell.extra.get("cost", 0) or 0), 0)
         _set_client(client, "offensive_cast_pending_until",
@@ -11375,8 +11377,13 @@ class FarmTask(BotTask):
         # A pursuit is consecutive steps, close in time, against at least one
         # of the same attackers; anything else starts a new count.
         adjacent_ids = {obj.target_id for _, _, obj in adjacent}
+        # The server hides some squares even beside her: with nothing in view
+        # and the hits going on, the pursuers are still there. Live, on
+        # 2026-12-24, two of them were in view from every other square only:
+        # she stepped to and fro before them for eight minutes.
+        hidden = not visible_threats and recent_hostile_contact(client)
         if (now - self._pursuit_last_at > self.PURSUIT_WINDOW_SECONDS or
-                not adjacent_ids & self._pursuit_ids):
+                not (hidden or adjacent_ids & self._pursuit_ids)):
             self._pursued_retreats = 0
         # On a neutral farm a same-species bystander may look like the
         # attacker; stand only against the engaged target there. Never stand
@@ -11496,7 +11503,7 @@ class FarmTask(BotTask):
             self._stand_latch = False
             self.release_engagement(obj.target_id)
             await client.set_combat(False)
-        if not gain_only:
+        if not gain_only and not hidden:
             self._pursued_retreats = (
                 self._pursued_retreats + 1 if adjacent else 0)
             self._pursuit_ids = adjacent_ids

@@ -8182,6 +8182,32 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertEqual(task._cornered_breakout_target, 200)
         self.assertEqual(len(client.direct_moves), task.PURSUIT_STAND_STEPS)
 
+    def test_pursuers_hidden_from_every_other_square_are_fought(self):
+        # Live: the pair in view from one of two squares only, she stepped
+        # between them without end. Without hits a new count starts.
+        for hits in (True, False):
+            client = self._combat_client()
+            client.state.stats.update(hp=176, maxhp=176)
+            task = FarmTask(zone="/test")
+            node = MapNode(path="/test", width=25, height=25)
+            node.terrain = {(x, y): 1 for x in range(25) for y in range(25)}
+            task.map_node = node
+            task.map_bounds = (25, 25)
+            client.state.map.world_x = client.state.map.world_y = 12
+            seen = dict(client.state.map.tiles)
+            for step in range(2 * task.PURSUIT_STAND_STEPS + 1):
+                client.state.map.tiles.clear()
+                if step % 2 == 0:
+                    client.state.map.tiles.update(seen)
+                    task.remember_engagement(client, 9, 8, 200)
+                client.state.messages = [
+                    (time.time(), 2, "cc66ff", "shaman misses you!")] if hits else []
+                asyncio.run(task.low_health_retreat(client))
+                task._retreat_attempt = None
+                task._last_retreat_step_at = 0.0
+            with self.subTest(hits=hits):
+                self.assertEqual(client.targets, [(9, 8, 200)] if hits else [])
+
     def test_no_pursued_stand_while_a_heal_waits(self):
         # The stand above, with a heal waiting for her action timer
         # (heal_waiting): a swing would restart that timer, so she steps.
@@ -14630,16 +14656,17 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertGreaterEqual(stood[-1][0], 13)
         self.assertEqual(sorted(x for x, _ in stood), [x for x, _ in stood])
 
-    def _held_at_the_border(self, *, sp=246, seen=(), cone=True, heal=False):
+    def _held_at_the_border(self, *, sp=246, seen=(), cone=True, heal=False,
+                            ahead=((0, 22),), back=(), town=False, ticks=20):
         """Live: a fight took her past her trail to the last square of a
         corridor, the attacker the server does not show before her."""
         client, task = self._shore_corridor()
         m = client.state.map
         node = task.navigation.graph.nodes["/test"]
         node.terrain = {(0, y): 1 for y in range(24)}
+        node.no_harm = town
         m.world_x, m.world_y = 0, 23
         client.state.stats.update(hp=630, maxhp=630, sp=sp, maxsp=246)
-        client.state.messages = [(time.time(), 2, "cc66ff", "oty misses you!")]
         if cone:
             client.state.inventory.append(Item(
                 902, item_type=c.TYPE_SPELL, name="firestorm",
@@ -14647,35 +14674,66 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         for x, y in seen:
             m.tile(x, y).objects[3] = MapObject(
                 3, 1, 0, 0, name="guard", target_id=700, target_hp=100, is_friend=True)
-        fired = []
+        sent = []
 
         async def fire(direction, item_tag=0):
-            fired.append((direction, item_tag))
+            sent.append(direction)
+            client.state.stats["sp"] -= 20
 
-        client.fire = fire
+        async def clear_target():
+            sent.append("no target")
+
+        client.fire, client.clear_target = fire, clear_target
+        if heal:
+            async def healed(policy, *args, **kwargs):
+                policy._heal_action += 1
+                return True
+            patcher = patch.object(type(task.safety), "enforce", healed)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         task._trail = [("/test", 0, y) for y in (12, 13, 23)]
-        task.navigation._learn_refused("/test", (0, 22), time.monotonic())
         self._corner(task, client)
-        start = time.monotonic()
-        for tick in range(20):
-            with patch("time.monotonic", lambda: start + tick):
-                asyncio.run(task._unseen_attacker_retreat(
-                    client, may_cast=not heal))
-        return client, fired
+        start, wall, held = time.monotonic(), time.time(), []
+        for tick in range(ticks):
+            at = start + tick
+            for age, square in enumerate(ahead):
+                task.navigation._learn_refused("/test", square, at - age)
+            for square in back:
+                task._retreat_blocked.add(("/test", *square))
+                task._retreat_blocked_at[("/test", *square)] = at
+            client.state.messages = [(wall + tick, 2, "cc66ff", "oty misses you!")]
+            with patch("time.monotonic", lambda: at), patch(
+                    "time.time", lambda: wall + tick):
+                held.append(asyncio.run(task._defend_while_navigating(client)))
+        return client, sent, held
 
     def test_unseen_attacker_with_no_way_back_gets_her_cone(self):
-        client, fired = self._held_at_the_border()
+        client, sent, held = self._held_at_the_border(sp=200)
         # Never a step into the attacker's square; north is where it stands.
+        # A target she still sees would take the cone's aim.
         self.assertEqual([step for step in client.direct_moves if step[0]], [])
-        self.assertEqual(fired, [(1, 902)] * NavigateThenTask.UNSEEN_CASTS)
-        self.assertEqual([action for action, _ in client.decisions].count(
-            "navigation-unseen-attacker-cast"), NavigateThenTask.UNSEEN_CASTS)
+        self.assertEqual(sent, ["no target", 1] * NavigateThenTask.UNSEEN_CASTS)
+        # Once they are spent her walk goes on: no rest beside it for her SP.
+        self.assertTrue(held[0])
+        self.assertFalse(any(held[-3:]))
+        self.assertNotIn("navigation-recovery-hold",
+                         [action for action, _ in client.decisions])
+
+    def test_unseen_attacker_cones_go_where_her_way_on_was_refused(self):
+        # A step back that failed says less, so it comes second.
+        _, sent, _ = self._held_at_the_border(ahead=((1, 23),), back=((0, 22),))
+        self.assertEqual([way for way in sent if way != "no target"],
+                         [3, 1, 3, 1, 3, 1])
+        _, sent, _ = self._held_at_the_border(ahead=((1, 22), (0, 22)))
+        self.assertEqual([way for way in sent if way != "no target"],
+                         [2, 1, 2, 1, 2, 1])
 
     def test_unseen_attacker_gets_no_cone_she_should_not_send(self):
-        for case in ({"cone": False}, {"sp": 5}, {"seen": ((8, 5),)}, {"heal": True}):
+        for case in ({"cone": False}, {"sp": 5}, {"seen": ((8, 5),)},
+                     {"heal": True}, {"town": True}):
             with self.subTest(**case):
-                client, fired = self._held_at_the_border(**case)
-                self.assertEqual(fired, [])
+                client, sent, _ = self._held_at_the_border(**case)
+                self.assertEqual(sent, [])
                 self.assertEqual([s for s in client.direct_moves if s[0]], [])
 
     def test_unseen_attacker_steps_that_never_land_spend_no_try(self):
