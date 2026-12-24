@@ -1076,6 +1076,44 @@ class OutingTests(AgendaFixture):
         # An owner's trip still goes only where something is to be read.
         self.assertIsNone(reading.ReadingTripTask._next_map(trip, HOME))
 
+    def test_an_exploring_walk_that_goes_round_and_round_ends(self):
+        now = [0.0]
+
+        def trip():
+            task = reading.ExploreTask(self.graph, ("/valley/mill", "/valley/barn"),
+                                       clock=lambda: now[0])
+            task.safety = SimpleNamespace(enforce=mock.AsyncMock(return_value=True))
+            for _ in range(3):
+                asyncio.run(task.tick(self.client))
+            self.assertIsNotNone(task.child)
+            return task
+
+        def walk(_task, _client, _path):
+            return SimpleNamespace(status=TaskStatus.RUNNING, tick=mock.AsyncMock(),
+                                   error="", navigation=SimpleNamespace())
+
+        with mock.patch.object(reading, "plan", return_value=([], {})), \
+                mock.patch.object(reading.ReadingTripTask, "_walk", walk), \
+                mock.patch("atrinik_bot.catalog_quest_tasks.allow_quest_transit"):
+            now[0] += 5_000.0
+            task = trip()
+            now[0] += reading.EXPLORE_WALK_SECONDS
+            asyncio.run(task.tick(self.client))
+            self.assertEqual(task.status, TaskStatus.RUNNING)
+            now[0] += 1
+            asyncio.run(task.tick(self.client))
+            # Failed: autoplay then leaves that map alone for a while.
+            self.assertEqual(task.status, TaskStatus.FAILED)
+            self.assertIn("/valley/mill: the walk took over 10 minutes", task.error)
+            self.assertEqual(task.unreached, ["/valley/mill", "/valley/barn"])
+            # One map seen, the other not: the trip was good for something.
+            task = trip()
+            task.reached.add("/valley/mill")
+            now[0] += reading.EXPLORE_WALK_SECONDS + 1
+            asyncio.run(task.tick(self.client))
+            self.assertEqual((task.status, task.unreached),
+                             (TaskStatus.COMPLETE, ["/valley/barn"]))
+
 
 class QuestStepTests(AgendaFixture):
     def step(self, name=GALANN):

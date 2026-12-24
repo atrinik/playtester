@@ -64,7 +64,9 @@ else is due then goes while she is still in town. A load that slows her, a
 sale's own proceeds and the cure's money do not wait.
 
 An unseen map counts as something to read only while it has a stop left for
-her: an NPC she has not heard this week, an unread sign or a bookcase.
+her: an NPC she has not heard this week, an unread sign or a bookcase. An
+exploring walk of `EXPLORE_WALK_SECONDS` (ten minutes) gives up the maps left
+on that trip.
 
 After a trip that ended well deep in a dungeon, far from her savebed and from
 the farm spot, she looks for her next open quest before she recalls home to
