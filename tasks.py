@@ -17033,6 +17033,11 @@ class TaskEngine:
     async def _step(self) -> None:
         if self.operator_hold:
             return
+        # What she does, for the owner's review (activity.py): never raises,
+        # and nothing of hers reads it.
+        recorder = getattr(self.client, "activity_record", None)
+        if recorder is not None:
+            recorder.observe(self)
         if await self._normalize_inventory_locks():
             return
         if await self._protect_idle():

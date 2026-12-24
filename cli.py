@@ -1023,6 +1023,31 @@ def start_embeddings(client: Any, args: argparse.Namespace,
     logging.getLogger(__name__).info("embeddings on: %s", service.model)
 
 
+def start_activity(client: Any, graph: Any, loop: asyncio.AbstractEventLoop) -> None:
+    """Start her activity record (activity.py): what she spends her time on
+    and her stalls, for the owner's review."""
+    from . import embeddings
+
+    client.activity_record.version = build_info()["label"]
+    client.activity_record.start(
+        embeddings.loop_terms(client, loop),
+        lambda: getattr(graph, "nodes", None) or ())
+
+
+def stop_activity(client: Any) -> None:
+    """Write what is left of it. The loop is ending, so her private terms
+    are read here; without them the texts stay unwritten."""
+    record = getattr(client, "activity_record", None)
+    if record is None:
+        return
+    try:
+        terms = list(client.feedback_private_terms())
+    except Exception as error:
+        logging.getLogger(__name__).warning("her private terms not read: %s", error)
+        terms = None
+    record.stop(terms)
+
+
 def build_chat(client: Any, graph: Any, args: argparse.Namespace) -> Any:
     """The dashboard's Sera chat (sera_chat.py): off without --chat-url. A
     bad URL or key file leaves it off with an error, and the game goes on."""
@@ -1206,6 +1231,7 @@ async def main_async(args: argparse.Namespace) -> None:
         start_lessons(client, args)
         start_choices(client, args, engine)
         start_embeddings(client, args, asyncio.get_running_loop())
+        start_activity(client, graph, asyncio.get_running_loop())
         from .controls import controls_socket_path
 
         web_server = WebControlServer(
@@ -1264,6 +1290,7 @@ async def main_async(args: argparse.Namespace) -> None:
     finally:
         screening.cancel()
         watching.cancel()
+        stop_activity(client)
         if hasattr(getattr(client, "interpreter", None), "stop"):
             client.interpreter.stop()
         if hasattr(getattr(client, "leads", None), "stop"):
