@@ -4197,15 +4197,18 @@ class NavigateTask(BotTask):
         return route
 
     def _plan_key(self, client: AtrinikClient) -> tuple:
-        """Where a plan is from, for BackgroundPlans: her map and the part
-        of it she stands in (its static component, by its least square)."""
+        """What a plan is for, for BackgroundPlans: her map and the part of
+        it she stands in (its static component, by its least square), and
+        whether her quest list was there: a route planned without it is
+        planned again once it comes."""
         path, x, y = self._origin(client)
         try:
             component = self._graph._component(
                 path, (x, y), allow_locked=self._allow_locked(client))
         except (AttributeError, KeyError):
             component = frozenset()
-        return path, (min(component) if component else (x, y))
+        return (path, (min(component) if component else (x, y)),
+                bool(getattr(client.state, "quests_loaded", False)))
 
     def _plan_here(self, client: AtrinikClient, *,
                    live: bool = False) -> "list[MapEdge]":
@@ -16150,6 +16153,7 @@ class FarmCircuitTask(BotTask):
         # ran out of spots) still turns combat mode off for that death.
         self._combat_cleared_after = (self._failure_epoch -
                                       ROUTE_DEATH_VERDICT_WAIT_SECONDS)
+        self._quest_list_hold = False  # _hold_for_quest_list
         self._verdict_hold = False
         # The current run of escaped route failures
         # (_recover_failed_navigation): when it began (or she was last
@@ -17752,6 +17756,37 @@ class FarmCircuitTask(BotTask):
         await self.child._defend_while_navigating(client)
         return True
 
+    @staticmethod
+    def _start_again(navigation: NavigateTask) -> None:
+        """Have a failed walk plan its route afresh."""
+        navigation.status = TaskStatus.READY
+        navigation.error = ""
+        navigation.route = []
+        navigation._issued_goal = None
+        navigation._issued_click = None
+        navigation._last_progress = time.monotonic()
+
+    async def _hold_for_quest_list(self, client: AtrinikClient) -> bool:
+        """Hold a farm walk without a route while her quest list is still to
+        come after a login (dialogue_edges.awaits_journal): an exit that
+        opens with a quest is shut to the planner until then, so the only
+        way to a farm may look closed. She defends herself meanwhile, and
+        a walk that has its route goes on. If the list does not come, the
+        walk is planned without it."""
+        if (self.child is None or self.child.navigation.route or
+                not dialogue_edges.awaits_journal(client, self.graph)):
+            self._quest_list_hold = False
+            return False
+        if not self._quest_list_hold:
+            self._quest_list_hold = True
+            # A path the server still walks for her would go on.
+            await client.clear_actions()
+            client.record_action("farm-quest-list-hold",
+                                 "waiting for her quest list before planning "
+                                 f"the way to {self.child.navigation.destination}")
+        await self.child._defend_while_navigating(client)
+        return True
+
     def _exclude_unreachable_leg(self, client: AtrinikClient,
                                  farm: FarmTask) -> bool:
         """Quarantine an analyzer pick whose map cannot be reached, then reselect."""
@@ -17895,12 +17930,7 @@ class FarmCircuitTask(BotTask):
                 navigation.allow_ranged_hazard_fallback or level < 18):
             return False
         navigation.allow_ranged_hazard_fallback = True
-        navigation.status = TaskStatus.READY
-        navigation.error = ""
-        navigation.route = []
-        navigation._issued_goal = None
-        navigation._issued_click = None
-        navigation._last_progress = time.monotonic()
+        self._start_again(navigation)
         recorder = getattr(client, "record_action", None)
         if recorder is not None:
             recorder(
@@ -23297,6 +23327,9 @@ class FarmCircuitTask(BotTask):
                     return
             elif not await self.child.safety.enforce(client):
                 return
+            if (isinstance(farm, FarmTask) and
+                    await self._hold_for_quest_list(client)):
+                return
             # After recall, healing and the low-health retreat had their say:
             # do not walk on across a map that just killed her.
             if (isinstance(farm, FarmTask) and
@@ -23329,6 +23362,10 @@ class FarmCircuitTask(BotTask):
             if self.child.navigation.status == TaskStatus.FAILED:
                 if self._visit is not None:
                     self._end_visit(client, "no-route", back_off=True)
+                    return
+                if dialogue_edges.awaits_journal(client, self.graph):
+                    # A new plan on the way failed without her quest list.
+                    self._start_again(self.child.navigation)
                     return
                 if self._retry_unavoidable_return_route(client):
                     return

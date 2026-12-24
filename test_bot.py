@@ -40,6 +40,7 @@ from . import requirements as req
 from . import feedback as feedback_queue
 from . import unlocks
 from . import danger
+from . import dialogue_edges
 from .catalog_quest_tasks import (ApplyAtTask, ApplyGroundTask, ArrivedTask,
                                   CatalogQuestTask, DialogAtTask,
                                   AcquireContainerItemTask,
@@ -563,6 +564,41 @@ class ProtocolTests(unittest.TestCase):
             client.emit = emit
             await client.run()
             self.assertIn("disconnected", ended)
+
+        asyncio.run(run())
+
+    def test_her_quest_list_is_asked_for_until_it_comes(self):
+        async def run():
+            client = AtrinikClient(ClientConfig(reconnect=False))
+            client.QUEST_LIST_RETRY_SECONDS = 0.01
+            asked = []
+
+            async def connect():
+                client.writer = types.SimpleNamespace()
+                client.state.phase = "character_login"
+
+            async def ask():
+                asked.append(client.state.phase)
+
+            async def read_loop():
+                await asyncio.sleep(0.05)
+                self.assertEqual(asked, [])
+                client.state.phase = "playing"
+                await asyncio.sleep(0.1)
+                self.assertGreaterEqual(len(asked), 2)
+                client.state.quests_loaded = True
+                await asyncio.sleep(0.02)
+                asked.clear()
+                await asyncio.sleep(0.05)
+                self.assertEqual(asked, [])
+                client.writer = None
+                raise ConnectionError("dropped")
+
+            client.connect, client._read_loop = connect, read_loop
+            client.request_quests = ask
+            await client.run()
+            self.assertEqual([task for task in asyncio.all_tasks()
+                              if task is not asyncio.current_task()], [])
 
         asyncio.run(run())
 
@@ -32363,6 +32399,93 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(circuit._exclude_unreachable_leg(client, circuit.child.task))
         self.assertIn(self.TREES, client.state.farm_zone_quarantine)
         self.assertEqual(circuit.spot["name"], "Pocket")
+
+    def quest_list_circuit(self):
+        """A farm walk that finds no route, just after a login."""
+        trees = analyzer_spot("Trees", [self.TREES], ["evil treant L13"])
+        pocket = analyzer_spot("Pocket", [self.POCKET], ["evil treant L13"])
+        client = self.client({"xp": [trees, pocket]})
+        client.config = dataclasses.replace(client.config, dialogue_edges=True)
+        client.state.quests_loaded = False
+        client.quest_list_since = time.monotonic()
+        circuit = self.circuit(client, trees)
+        circuit.status = TaskStatus.RUNNING
+
+        async def idle(*args, **kwargs):
+            return False
+
+        client.clear_actions = AsyncMock()
+        circuit.server_clock.sync = idle
+        for name in dir(circuit):
+            if name.startswith("_needs_"):
+                setattr(circuit, name, lambda *args, **kwargs: False)
+        circuit.child._defend_while_navigating = idle
+        navigation, planned = circuit.child.navigation, []
+
+        async def unroutable(client):
+            planned.append(client.state.quests_loaded)
+            navigation.status = TaskStatus.FAILED
+            navigation.error = "no component route"
+
+        navigation.tick = unroutable
+        client.state.map.path = self.UPPER
+        client.state.map.world_x = client.state.map.world_y = 12
+        return client, circuit, navigation, planned
+
+    def test_no_farm_is_set_aside_while_her_quest_list_is_missing(self):
+        # Live, on 2026-12-24: the only way to her best farm leads through
+        # an exit a quest opens. After a reconnect her quest list had not
+        # come, and all seven of its maps were set aside, three for a week.
+        client, circuit, navigation, planned = self.quest_list_circuit()
+        for _ in range(3):
+            asyncio.run(circuit.tick(client))
+        self.assertEqual(planned, [])
+        self.assertEqual(client.state.farm_zone_quarantine, {})
+        # A path the server still walked for her is stopped, once.
+        client.clear_actions.assert_awaited_once()
+        self.assertEqual([entry["action"] for entry in client.decision_history]
+                         .count("farm-quest-list-hold"), 1)
+        # The list arrives: the walk is planned.
+        client.state.quests_loaded = True
+        asyncio.run(circuit.tick(client))
+        self.assertEqual(planned, [True])
+
+    def test_a_walk_on_its_way_goes_on_without_her_quest_list(self):
+        client, circuit, navigation, planned = self.quest_list_circuit()
+        navigation.route = [object()]
+        asyncio.run(circuit.tick(client))
+        self.assertEqual(planned, [False])
+        # Its new plan failed for want of the list: planned again with it.
+        self.assertEqual(navigation.status, TaskStatus.READY)
+        self.assertEqual(navigation.route, [])
+        self.assertFalse(navigation.allow_ranged_hazard_fallback)
+        self.assertEqual(client.state.farm_zone_quarantine, {})
+
+    def test_a_plan_made_without_her_quest_list_is_made_again_with_it(self):
+        # The planner worker answers later: a plan asked for on the way,
+        # before the list came, must not decide once it is there.
+        from concurrent.futures import Future
+
+        from . import planner as planner_module
+        from .navigation import PLANNING
+
+        client, circuit, navigation, _ = self.quest_list_circuit()
+        with patch.object(planner_module, "submit",
+                          side_effect=lambda *_args, **_kwargs: Future()):
+            self.assertIs(navigation._plan_off_loop(client), PLANNING)
+            navigation._route_plans._plans["route"].future.set_result(
+                ([], ValueError("no component route"), {}))
+            client.state.quests_loaded = True
+            self.assertIs(navigation._plan_off_loop(client), PLANNING)
+
+    def test_a_quest_list_that_never_comes_holds_her_only_a_while(self):
+        client, circuit, navigation, planned = self.quest_list_circuit()
+        asyncio.run(circuit.tick(client))
+        self.assertEqual(planned, [])
+        client.quest_list_since -= dialogue_edges.JOURNAL_WAIT_SECONDS + 1
+        asyncio.run(circuit.tick(client))
+        self.assertEqual(planned, [False])
+        self.assertTrue(navigation.allow_ranged_hazard_fallback)
 
     def test_a_pick_unroutable_beside_idle_hostiles_is_excluded_in_time(self):
         # Live, on 2026-12-11: the route to the pick failed on every tick
