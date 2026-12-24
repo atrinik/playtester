@@ -335,6 +335,10 @@ class ServerGameClock:
         return False
 
 
+# The object type of a current (PLAYER_MOVER in the server's define.h).
+PLAYER_MOVER_TYPE = "40"
+
+
 @dataclass(slots=True, frozen=True)
 class MapEdge:
     source: str
@@ -1063,6 +1067,13 @@ class WorldGraph:
                 if (one(attrs, "blocksview", base.get("blocksview")) == "1" and
                         obj_type not in ("20", "64", "66", "91")):
                     node.opaque.add((x, y))
+                if (obj_type == PLAYER_MOVER_TYPE and
+                        one(attrs, "level", base.get("level")) not in
+                        (None, "", "0")):
+                    # A current (player_mover.c) pushes her as she steps on
+                    # it and throws away the rest of her walk. On live Sera
+                    # one at a map border carried her back 20 times.
+                    node.blocked.add((x, y))
                 if obj_type == "91":
                     node.gates.add((x, y))
                 if obj_type == "20":
