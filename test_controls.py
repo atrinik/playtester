@@ -651,9 +651,7 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.read("get_reviews"))["reviews"], [{
             "id": 1, "recalls": [], "deaths": [
                 {"map": "/m", "cause": "<player>", "xp_lost": 5}], "findings": [{"code": "stall", "figures": {"map": "<player>'s cellar"}}],
-            "since_last_report": {"gone": ["offline"]}, "model_text_not_checked": {
-                "summary": "<player> was slow.", "suggestions": [
-                    {"findings": ["f1"], "text": "Look.", "measures": ["deaths"]}]}}])
+            "since_last_report": {"gone": ["offline"]}}])
         # Without the names nothing is read.
         self.fake.terms_status = 503
         before = len(self.fake.requests)

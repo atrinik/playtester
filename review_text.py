@@ -34,6 +34,8 @@ MAX_TOKENS = 4096
 TEMPERATURE = 0.3
 SUMMARY_WORDS = 120
 SUGGESTIONS = 3
+# More findings than this make a suggestion about everything.
+ABOUT = 3
 TEXT_CHARACTERS = 400
 SCENES = 3
 RETRY_SECONDS = 3600.0
@@ -69,11 +71,16 @@ RULES = {"held": "held on the spot by blows from something not in view",
          "pacing": "stepping back and forth on a few squares",
          "circling": "entering the same map again and again without getting on",
          "idle": "standing still with nothing to wait for"}
+# A figure, in digits or in words. "XP an hour", "half-day", "back and
+# forth" and "doubled back" are none.
 _NUMBER = re.compile(
-    r"\d|\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|dozens?|twent\w+"
-    r"|thirt\w+|fort\w+|fift\w+|sixt\w+|sevent\w+|eight(?:y|ies|een)|ninet\w+|hundreds?|thousands?"
-    r"|millions?|percent\w*|twice|thrice|double[ds]?|tripled?|halved?)\b|%"
-    r"|\b(?:half|nearly|almost|about|around|over|under|than) an? (?:hour|minute|day)\b", re.I)
+    r"\d|%|\b(?:zero|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
+    r"|(?:thir|four|fif|six|seven|eigh|nine)teen"
+    r"|(?:twen|thir|for|fif|six|seven|eigh|nine)t(?:y|ies)"
+    r"|dozens?|hundreds?|thousands?|millions?|billions?|percent(?:age)?|couple"
+    r"|half(?![- ]days?\b)|halve[ds]?|thirds?|quarters?|twice|thrice"
+    r"|double[ds]?(?! back)|triple[ds]?"
+    r"|(?<!XP )(?:an?|one|full|whole) (?:hour|minute|day))\b", re.I)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 _SPACE = re.compile(r"\s+")
 
@@ -176,7 +183,8 @@ def notes(report: dict[str, Any], scenes: dict[int, dict[str, Any]],
 def names_in(report: dict[str, Any], scenes: dict[int, dict[str, Any]],
              name: Callable[[str], str]) -> list[str]:
     """Every name in the report that holds a digit, the longest first: the
-    model may write those (a farm called "ruins 0303")."""
+    model may write those (a farm called "ruins 0303"). A bare number is no
+    name: it would let that figure through."""
     found: set[str] = set()
 
     def look(value: Any, key: str = "") -> None:
@@ -188,12 +196,15 @@ def names_in(report: dict[str, Any], scenes: dict[int, dict[str, Any]],
                 look(inner, key)
         elif isinstance(value, str) and key in ("map", "farm", "better", "version"):
             found.update((value, name(value)))
+        elif isinstance(value, str) and key == "examples":
+            found.add(value.partition(" · ")[0])   # a trip's label
 
     look(report)
     for scene in scenes.values():
         found.update(str(row[0]) for row in (scene.get("data") or {}).get("creatures") or ()
                      if row)
-    return sorted((one for one in found if any(map(str.isdigit, one))),
+    return sorted((one for one in found if any(map(str.isdigit, one)) and
+                   any(map(str.isalpha, one))),
                   key=lambda one: (-len(one), one))
 
 
@@ -248,8 +259,11 @@ def validate(answer: str, report: dict[str, Any], known: str,
 
     def words(value: Any, limit: int = TEXT_CHARACTERS) -> str:
         nonlocal dropped
-        text, gone = grounded(_SPACE.sub(" ", str(value or "")).strip(),
-                              f"Sera Atrinik {known}")
+        if not isinstance(value, str):
+            return ""
+        # Half a character, which JSON can hold, is one no database takes.
+        value = value.encode("utf-8", "ignore").decode()
+        text, gone = grounded(_SPACE.sub(" ", value).strip(), f"Sera Atrinik {known}")
         kept = []
         for sentence in _SENTENCE_END.split(text) if text else ():
             bare = sentence
@@ -279,7 +293,9 @@ def validate(answer: str, report: dict[str, Any], known: str,
         about = list(dict.fromkeys(one for one in about if isinstance(one, str))) if isinstance(
             about, list) else []
         text = words(row.get("text"))
-        if text and about and all(one in ids for one in about):
+        if text and about and all(one in ids for one in about) and not any(
+                text == other["text"] for other in suggestions):
+            about = about[:ABOUT]
             suggestions.append({"findings": about, "text": text, "measures": list(
                 dict.fromkeys(MEASURES[ids[one]] for one in about))})
     summary = words(found.get("summary"), 2 * TEXT_CHARACTERS)

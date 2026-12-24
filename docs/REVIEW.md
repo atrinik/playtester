@@ -247,7 +247,7 @@ is cut. It never gets raw messages, chat or journal pages.
 It answers with JSON only:
 
 - **`readings`:** for a finding id, one or two sentences on what it may mean.
-- **`suggestions`:** at most 3. Each names its finding ids and says what to look
+- **`suggestions`:** at most 3. Each names up to 3 finding ids and says what to look
   at or try. Code adds the figure of the next report that would show that it
   worked (`MEASURES`): in trials the model picked some that did not fit.
 - **`summary`:** how the half-day went, at most 120 words.
@@ -256,7 +256,7 @@ It answers with JSON only:
 
 - A reading or suggestion with an unknown finding id is dropped.
 - **No figures from the model.** A sentence with a number is dropped, in digits
-  or in words ("nine minutes", "nearly an hour"). A digit within a name of the
+  or in words ("nine minutes", "half her time", "an hour"). A digit within a name of the
   report (a farm called "ruins 0303") is no figure. The page prints each
   finding's figures beside the text.
 - `journals.grounded` drops sentences with a name the report doesn't hold.
@@ -292,9 +292,8 @@ finding again in other words.
 - **`GET /api/reviews`** gives the newest report, `?limit=N` more of them,
   `&before=ID` those before one, and `?scene=ID` one stall scene.
 - **The Sera chat and MCP** get one read tool, `get_reviews`, screened with her
-  private names like the others. It gives the model's summary and suggestions,
-  marked as not checked, but not its readings: a reader there can look at the
-  evidence. An agent session can start from a finding and its scene.
+  private names like the others. It leaves out the model's text: that would push
+  findings out of a short answer, and a reader there can look at the evidence. An agent session can start from a finding and its scene.
 - **Operator help:** the page marks the report as the dashboard marks her
   progress today. The recorder never reads operator-assist state, which her
   rules forbid, and that mark is for all time, not one report.

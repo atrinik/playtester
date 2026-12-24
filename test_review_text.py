@@ -127,11 +127,17 @@ class ReviewAnswerTests(unittest.TestCase):
     def test_no_figure_of_the_model(self):
         for said in ("It took 9 minutes.", "It took nine minutes.", "It was Twice as slow.",
                      "She lost ninety minutes.", "It cost a million XP.", "About 5% was lost.",
-                     "She lost nearly an hour.", "It took half an hour."):
+                     "She lost nearly an hour.", "It took half an hour.",
+                     "She lost fourteen minutes.", "She lost forty minutes.",
+                     "She lost one hour.", "It took a full hour.", "She lost half her time.",
+                     "A third of her time went.", "It took a couple of hours.",
+                     "She made zero trips.", "Her XP doubled."):
             with self.subTest(said):
                 found, dropped = checked(summary=f"She did well. {said}")
                 self.assertEqual((found["summary"], dropped), ("She did well.", 1))
-        for said in ("She made less XP an hour.", "The one farm was poor.",
+        for said in ("She made less XP an hour.", "The one farm was poor.", "She stepped back and forth.",
+                     "She doubled back often.", "Fortunately the fortress was near.",
+                     "The half-day went well.", "Her XP per hour fell.",
                      "Her weight was often too much."):
             with self.subTest(said):
                 self.assertEqual(checked(summary=said)[0]["summary"], said)
@@ -146,6 +152,22 @@ class ReviewAnswerTests(unittest.TestCase):
                 got, _ = validate(json.dumps({"summary": f"Fine. {said}"}), found, text,
                                   names_in(found, {}, name))
                 self.assertEqual(got["summary"], f"Fine. {said}" if kept else "Fine.")
+
+    def test_a_bare_number_is_no_name(self):
+        found = Record().spend(720).scene("idle", 9, 9, "/caves/mine/1").build()
+        self.assertEqual(names_in(found, {}, lambda path: "1"), ["/caves/mine/1"])
+
+    def test_a_digit_in_a_trips_label(self):
+        found = Record().spend(720)
+        for _ in range(3):
+            found.event("trip", at=SINCE + 9, kind="quest", label="Clear Room 12", seconds=60,
+                        result="failed", why="no road", stops=None, money=0)
+        found = found.build()
+        self.assertIn("Clear Room 12", names_in(found, {}, name))
+
+    def test_half_a_character_is_dropped(self):
+        found, _ = checked(summary="She \ud800 did well.")
+        self.assertEqual(found["summary"], "She  did well.".replace("  ", " "))
 
     def test_a_name_the_report_does_not_have(self):
         found, dropped = checked(readings=[
@@ -169,14 +191,25 @@ class ReviewAnswerTests(unittest.TestCase):
         found, _ = checked(
             summary=" ".join(["She may have been slow at it."] * 60),
             readings=[{"finding": "f1", "text": "She may wait there a while. " * 40}],
-            suggestions=[{"findings": ["f1"], "text": "Look."}] * 9)
+            suggestions=[{"findings": ["f1"], "text": f"Look {word}."}
+                         for word in ("here", "here", "there", "around", "away", "again")])
         self.assertLessEqual(len(found["summary"].split()), review_text.SUMMARY_WORDS)
         self.assertTrue(found["summary"].endswith("at it."))
         self.assertLessEqual(len(found["readings"]["f1"]), review_text.TEXT_CHARACTERS)
-        self.assertEqual(len(found["suggestions"]), review_text.SUGGESTIONS)
+        self.assertEqual([one["text"] for one in found["suggestions"]],
+                         ["Look here.", "Look there.", "Look around."])
+        # One about everything keeps the first few.
+        record = Record().spend(720)
+        for index in range(6):
+            record.scene("idle", index * 60, 20 - index, f"/valley/room{index}")
+        report = record.build()
+        found, _ = validate(json.dumps({"summary": "She waited.", "suggestions": [
+            {"findings": [row["id"] for row in report["findings"]], "text": "Look."}]}),
+            report, "", [])
+        self.assertEqual(found["suggestions"][0]["findings"], ["f1", "f2", "f3"])
 
     def test_no_usable_summary_is_no_answer(self):
-        for text in ("", "nonsense", "[]", "null", "{}", '{"summary": 5}', '{"summary": ["9"]}',
+        for text in ("", "nonsense", "[]", "null", "{}", '{"summary": 5}', '{"summary": ["Well."]}', '{"summary": true}',
                      '{"summary": "It took 9 minutes."}', "[" * 100_000):
             with self.subTest(text[:40]):
                 self.assertIsNone(validate(text, report(), "", [])[0])

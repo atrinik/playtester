@@ -781,8 +781,7 @@ class JournalWriter:
         big = self._big(one)
         if big:
             if not self.slot.take():
-                self._chosen = one
-                return CHAT_WAIT_SECONDS
+                return 1.0   # taken just now: the small pages go on
         else:
             wait = self.gate.acquire()
             if wait:

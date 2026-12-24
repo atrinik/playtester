@@ -393,13 +393,14 @@ class JournalWriterTests(unittest.TestCase):
         self.run_for(writer)
         self.assertEqual({host for host, _ in self.asked}, {SMALL})
         slot.release()
-        # Taken between her look and the request: the page is kept for later.
+        # Taken between her look and the request: no page waits for that one.
         with mock.patch.object(slot, "free", return_value=True):
             slot.take()
-            self.assertEqual(writer.step(), journals.CHAT_WAIT_SECONDS)
-            slot.release()
             self.now += journals.CHAT_WAIT_SECONDS
-            writer.step()
+            self.assertEqual(writer.step(), 1.0)
+            self.assertIsNone(writer._chosen)
+        slot.release()
+        self.run_for(writer)
         self.assertIn(LARGE, {host for host, _ in self.asked})
 
     def test_a_large_page_under_way_shows(self):
