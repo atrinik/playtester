@@ -7911,6 +7911,56 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertTrue(press_on(client, (1, 11), (7, 9), set(), {},
                                  safe=True)[0])
 
+    def _struck_on_patrol(self, spawns):
+        """She stands on a patrol square, struck by what she cannot see; the
+        way to her other one is kept shut by the pull plan."""
+        client = self._combat_client()
+        client.state.stats.update(hp=100, maxhp=100)
+        task = self._patrol_farm(client)
+        task.patrol = [(1, 11), (7, 9)]
+        task.pull_avoidance = {(7, 9): {(4, y) for y in range(14)}}
+        task.resident_spawns = spawns
+
+        def tick(seconds=0.0, stall=0.0, hp=100):
+            path, since, last = task._unseen_contact
+            task._unseen_contact = (path, since - seconds, last)
+            if task._patrol_stall_since is not None:
+                task._patrol_stall_since -= stall
+            client.state.stats["hp"] = hp
+            client.state.messages = [
+                (time.time(), 2, "cc66ff", "skeleton priest misses you!")]
+            task._last_action = 0.0
+            asyncio.run(task.tick(client))
+            return [action for action, _ in client.recorded]
+
+        return client, task, tick
+
+    def test_farm_patrol_presses_on_under_an_attacker_out_of_view(self):
+        # Live, on 2026-12-24, one the camera cover hid beat on her at full
+        # health for five minutes: every way on led through kept-out squares,
+        # and struck she never pressed on.
+        client, task, tick = self._struck_on_patrol([(4, 9, 3)])
+        for _ in range(4):
+            self.assertNotIn("patrol-press-on", tick())
+        for _ in range(3):
+            actions = tick(task.UNSEEN_CONTACT_SECONDS)
+        self.assertIn("patrol-press-on", actions)
+        # One in view that may be it is fought or left, not walked away from.
+        client, task, tick = self._struck_on_patrol([(4, 9, 3)])
+        with patch.object(task, "unseen_farm_on", return_value=False):
+            for _ in range(4):
+                self.assertNotIn("patrol-press-on", tick())
+
+    def test_farm_patrol_struck_from_out_of_view_is_a_stall_on_its_square(self):
+        # Three spawns reach the way: too many to press on, so the stall
+        # clock decides, though she stands on a patrol square.
+        client, task, tick = self._struck_on_patrol(
+            [(4, y, 7) for y in (6, 7, 8)])
+        for _ in range(3):
+            tick(task.UNSEEN_CONTACT_SECONDS)
+        self.assertIsNotNone(task._patrol_stall_since)
+        self.assertIn("patrol-stall", tick(stall=task.PATROL_STALL_SECONDS))
+
     def test_farm_patrol_goes_round_a_kind_that_out_healed_her(self):
         client = self._combat_client()
         client.state.stats.update(hp=100, maxhp=100)

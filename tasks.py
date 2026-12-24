@@ -12668,11 +12668,13 @@ class FarmTask(BotTask):
         or spot. Returns whether a route was chosen (the patrol index then
         names its square)."""
         exp = int(client.state.stats.get("exp", 0) or 0)
-        on_patrol = any(tuple(point) == here for point in self.patrol)
+        on_patrol = (any(tuple(point) == here for point in self.patrol) and
+                     not recent_hostile_contact(client))
         gained, self._patrol_stall_exp = exp > self._patrol_stall_exp, exp
         if self._patrol_stall_since is None or on_patrol or gained:
             # Standing on a patrol square she farms from it (the others
-            # may wait); a kill's experience is no stall either.
+            # may wait), but not while something she cannot fight there
+            # strikes her; a kill's experience is no stall either.
             self._patrol_stall_since = now
             return False
         held = now - self._patrol_stall_since
@@ -12716,7 +12718,8 @@ class FarmTask(BotTask):
         Those squares are the plan's, not a creature's: waiting never opens
         them. The other squares get their turn first; one passed over
         PATROL_PASS_OVERS times is walked to while she is ``safe`` (at or
-        above her heal line, nothing hitting her or awake to her), but never
+        above her heal line, nothing awake to her in view, and nothing hitting
+        her but what stays unseen: unseen_farm_on), but never
         where PATROL_CROWD spawns or more would wake at once. Whatever does
         is fought under her danger, graded-line and pack rules. Otherwise
         she holds, and patrol_stall bounds that."""
@@ -13963,8 +13966,11 @@ class FarmTask(BotTask):
                     direction, self._patrol_step_through = self.press_on(
                         client, here, goal, blocks | wary | far,
                         passer_squares,
+                        # Holding shakes off no attacker she cannot see: she
+                        # farms on under it (unseen_farm_on), so here too.
                         safe=(ratio >= self.safety.heal_below and
-                              not hostile_contact and
+                              (not hostile_contact or
+                               self.unseen_farm_on(client, now)) and
                               not any(active_threat(entry)
                                       for entry in safety_threats)))
                 if not direction and blocks:
