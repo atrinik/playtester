@@ -60,8 +60,10 @@ directly.
 Her routine errands share their trips to town: storing loot, a routine
 identify-all, a junk sale and a bank deposit leave her farm at the earliest
 `ERRAND_SPACING_SECONDS` (an hour) after her last town trip ended, and what
-else is due then goes while she is still in town. A load that slows her, a
-sale's own proceeds and the cure's money do not wait.
+else is due then goes while she is still in town. What is due when a circuit
+starts, before she has reached her farm, goes at once: she is at home or on
+her way. A load that slows her, a sale's own proceeds and the cure's money do
+not wait. A valuable does.
 
 An unseen map counts as something to read only while it has a stop left for
 her: an NPC she has not heard this week, an unread sign or a bookcase. An

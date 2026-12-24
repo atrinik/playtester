@@ -1106,6 +1106,16 @@ class OutingTests(AgendaFixture):
             self.assertEqual(task.status, TaskStatus.FAILED)
             self.assertIn("/valley/mill: the walk took over 10 minutes", task.error)
             self.assertEqual(task.unreached, ["/valley/mill", "/valley/barn"])
+            # There, but still fighting on arrival: that map is reached. One
+            # given up earlier is not counted twice.
+            task = trip()
+            task.unreached.append("/valley/barn")
+            now[0] += reading.EXPLORE_WALK_SECONDS + 1
+            home, self.client.state.map.path = self.client.state.map.path, "/valley/mill"
+            asyncio.run(task.tick(self.client))
+            self.client.state.map.path = home
+            self.assertEqual((task.status, task.unreached),
+                             (TaskStatus.COMPLETE, ["/valley/barn"]))
             # One map seen, the other not: the trip was good for something.
             task = trip()
             task.reached.add("/valley/mill")

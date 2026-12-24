@@ -621,8 +621,12 @@ class ExploreTask(ReadingTripTask):
             path, self.walking_to = self.walking_to, ""
             await self._drop_child(client)
             await client.clear_actions()
+            here = client.state.map.path
+            if here in self.maps:
+                # There, and still busy (a fight on arrival).
+                self.reached.add(here)
             for other in self.maps:
-                if other not in self.reached:
+                if other not in self.reached and other not in self.unreached:
                     self.unreached.append(other)
                     self.stops[other] = []
             self._note_failure(f"could not reach {path}: the walk took over "

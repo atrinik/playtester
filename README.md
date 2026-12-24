@@ -652,9 +652,14 @@ consumables. The rest goes to her apartment chests, and some is sold:
   An upgrade moves sacks with their contents to the new apartment's entry,
   so sacks are only placed in her top apartment: a full cheap apartment
   buys the normal one instead.
-- **Trips.** A storage trip leaves at once for a valuable, else once 8
+- **Trips.** A storage trip leaves for a valuable, once 8
   items wait or she carries 65% of her weight limit (where encumbrance
-  slows her), at most once per 30 minutes. An item the chest refuses
+  slows her), at most once per 30 minutes. On her farm, storage, a junk
+  sale, a routine identify-all and a bank deposit wait until an hour after
+  her last town trip ended (`ERRAND_SPACING_SECONDS`), a valuable too, and
+  then go together. A load of 65% of her limit, a sale's own proceeds and
+  the cure's money do not wait, nor does anything due while she is still in
+  town or before she has reached her farm. An item the chest refuses
   for god-given gear ("You can't store god-given items ...") is not
   offered again; a full chest sends her to the next chest, and any other
   refusal only backs off. What
@@ -794,8 +799,8 @@ consumables. The rest goes to her apartment chests, and some is sold:
   With no trip for weight, unknown gear she can pay to identify stays
   carried for the smith (as before), so a heavy load of it waits at most
   3 hours since her last identify-all (the cadence), or less for a batch
-  or valuables that pay (an accepted trade-off: her storage and sale
-  trips are unchanged).
+  or valuables that pay (an accepted trade-off). Each may wait up to an
+  hour more for her next town trip (`ERRAND_SPACING_SECONDS`).
 
   The cadence, the ride-along window and her timed trips live in memory: a
   restart starts the 3 hours again. Unknown potions, scrolls and food send

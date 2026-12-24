@@ -15843,6 +15843,8 @@ class FarmCircuitTask(BotTask):
         # and when (circuit clock) one left the farm, to time the trip.
         self._identify_reason = ""
         self._identify_left_at: float | None = None
+        # Whether this circuit has stood on its farm's maps (_errand_waits).
+        self._been_on_farm = False
         self._capability: InventoryCapabilityTask | None = None
         # Purposes whose last use succeeded (their cooldown is a short pause).
         self._capability_succeeded: set[str] = set()
@@ -18373,8 +18375,9 @@ class FarmCircuitTask(BotTask):
         return BuyShopUpgradeTask.wallet_value(client) >= cost + IDENTIFY_RESERVE
 
     def _needs_apartment_storage(self, client: AtrinikClient) -> bool:
-        """Whether to take what is not her active set home: at once for a
-        valuable, else once STORE_BATCH items wait or she carries more than
+        """Whether to take what is not her active set home: for a valuable,
+        or once STORE_BATCH items wait, with her other errands
+        (_errand_waits), and at once when she carries more than
         STORE_WEIGHT of her limit; or to fetch her bag of holding, which
         she needs from storage.BAG_NEEDED (50%) of her limit, earlier than
         STORE_WEIGHT on purpose: the bag is what keeps her below it."""
@@ -18511,18 +18514,22 @@ class FarmCircuitTask(BotTask):
     ERRAND_SPACING_SECONDS = 3600.0
 
     def _errand_waits(self, client: AtrinikClient) -> bool:
-        """Whether a routine errand waits for the next town trip. Not while
-        she is still in town from the last one (IDENTIFY_RIDE_ALONG_SECONDS,
-        off her farm's maps): what else is due goes at once. Nor with a
-        load that slows her (STORE_WEIGHT), or short of the cure's money."""
+        """Whether a routine errand waits for the next town trip. Not before
+        this circuit reached its farm: after a trip or a recall she starts
+        out from home, and what is due goes from there. Nor while she is
+        still in town from the last one (IDENTIFY_RIDE_ALONG_SECONDS, off
+        her farm's maps), with a load that slows her (STORE_WEIGHT), or
+        short of the cure's money."""
+        on_farm = client.state.map.path in {path for path, _ in self.legs}
+        if not on_farm and not self._been_on_farm:
+            return False
         ended = getattr(client, "town_trip_at", None)
         if not isinstance(ended, (int, float)) or isinstance(ended, bool):
             return False
         since = time.time() - ended
         if not 0 <= since < self.ERRAND_SPACING_SECONDS:
             return False
-        if (since <= self.IDENTIFY_RIDE_ALONG_SECONDS and
-                client.state.map.path not in {path for path, _ in self.legs}):
+        if since <= self.IDENTIFY_RIDE_ALONG_SECONDS and not on_farm:
             return False
         return not (InventoryPolicy().weight_ratio(client) >= self.STORE_WEIGHT or
                     cure_funding_farm(client) or self._cure_shortfall(client))
@@ -22710,6 +22717,8 @@ class FarmCircuitTask(BotTask):
         if await self._tick_town_curiosity(client):
             return
         self._time_identify_trip(client)
+        self._been_on_farm = (self._been_on_farm or client.state.map.path in
+                              {path for path, _ in self.legs})
         self._watch_visit(client)
         farm = self.child.task
         # All active maintenance branches returned above. Checkpoint only at

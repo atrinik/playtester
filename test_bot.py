@@ -56796,8 +56796,8 @@ class InventoryStorageTests(unittest.TestCase):
         circuit = self._circuit()
         client.state.stats["level"] = 42
         client.state.map.path = "/farm"
-        # An unknown jewel that pays, a full load of junk, a known valuable
-        # and a fat purse: each used to take her off the farm by itself.
+        # An unknown jewel that pays, a full load of junk and a fat purse:
+        # each used to take her off the farm by itself.
         client.state.place_item(Item(31, item_type=c.TYPE_JEWEL, quality=255,
                                      name="jewel"), 7)
         client.state.place_item(Item(4, item_type=c.TYPE_MONEY, quality=100,
@@ -56817,7 +56817,20 @@ class InventoryStorageTests(unittest.TestCase):
         # Back on her farm from a trip to town: they wait for the next.
         client.town_trip_at = time.time() - 600
         self.assertEqual(due(), set())
-        # On the walk back too, but not while still in town.
+        # One known valuable alone goes by itself no more either.
+        gem = Item(77, item_type=c.TYPE_GEM, quality=95, name="ruby")
+        with patch.object(circuit, "_storable_items", return_value=[gem]), \
+                patch.object(InventoryPolicy, "apartment_valuable", return_value=True):
+            self.assertFalse(circuit._needs_apartment_storage(client))
+            client.town_trip_at = None
+            self.assertTrue(circuit._needs_apartment_storage(client))
+        client.town_trip_at = time.time() - 600
+        # A new circuit starts out from home after a trip: what is due goes
+        # from there, before the walk to the farm.
+        client.state.map.path = "/savebed"
+        self.assertEqual(due(), set(checks))
+        # On the walk back from town too, but not while still in town.
+        circuit._been_on_farm = True
         client.state.map.path = "/road"
         self.assertEqual(due(), set())
         client.town_trip_at = time.time() - 30
@@ -56838,6 +56851,16 @@ class InventoryStorageTests(unittest.TestCase):
             self.assertTrue({"storage", "sale", "bank"} <= due())
         with patch.object(circuit, "_cure_shortfall", return_value=100):
             self.assertIn("sale", due())
+        with patch("atrinik_bot.navigation.cure_funding_farm", return_value=True):
+            self.assertIn("sale", due())
+        # Nor do a build swap, her bag of holding and the upgrade's pile.
+        for fetch in ("_bag_fetch_due", "_restow_pickup_due", "_restowing_here"):
+            with patch.object(circuit, fetch, return_value=True):
+                self.assertEqual(due(), {"storage"}, fetch)
+        # Nor an unknown rod while she has no recall.
+        client.state.place_item(Item(78, item_type=c.TYPE_ROD, quality=255, name="rod"), 7)
+        self.assertEqual(due(), {"identify"})
+        self.assertEqual(circuit._identify_reason, "urgent")
 
     def test_unknown_valuables_must_pay_the_fee_and_the_trip(self):
         from .tasks import identify_payoff
