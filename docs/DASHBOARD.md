@@ -221,6 +221,10 @@ a card for each person with how she feels about them, what she thinks, and
 what she felt before if she changed her mind. The chips show only the people
 she feels one way about; a card opens her page on them.
 
+Where a picture is drawn (`pictures.py`), a person's card has a portrait, and a
+page or a diary entry a scene captioned "As she imagines it": an image model
+drew it from her words, so it says nothing about how the game looks.
+
 How she works (combat, model calls, feedback, guidance) is folded at the
 bottom.
 

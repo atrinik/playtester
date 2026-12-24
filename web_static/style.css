@@ -539,6 +539,10 @@ body.view-mind .layout, body:not(.view-mind) .mind { display: none; }
 .m-people-grid > button.small { align-self: start; justify-self: start; }
 .m-person { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: .7rem; align-items: start; text-align: left; padding: .6rem; background: #121719; }
 .m-face { display: grid; place-items: center; width: 56px; height: 56px; border-radius: 50%; background: var(--panel2); color: var(--gold); font-size: 22px; font-weight: 600; }
+img.m-face { object-fit: cover; }
+.m-figure { margin: 0; display: grid; gap: .2rem; }
+.m-figure figcaption { font-size: 12px; }
+.m-picture { display: block; width: 100%; max-width: 640px; max-height: 340px; object-fit: cover; border-radius: 8px; background: var(--panel2); }
 .m-person-words { display: grid; gap: .15rem; min-width: 0; overflow-wrap: anywhere; }
 .m-person-head { display: flex; flex-wrap: wrap; gap: .2rem .5rem; align-items: baseline; }
 .m-opinion { font-style: italic; line-height: 1.45; }

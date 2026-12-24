@@ -46,6 +46,8 @@ ACTIVITY_READ_LIMIT = 50_000
 REVIEW_ROWS = 120
 # Her diary (diary.py): over a year of about five entries a day.
 DIARY_ROWS = 2000
+# Pictures of diary entries kept (pictures.py), each a file of about 1 MB.
+DIARY_PICTURES = 400
 
 # Observations (docs/LEARNING_AND_FEEDBACK.md 4.2): at most this many rows a
 # character, the least recently seen unreferenced ones evicted first,
@@ -916,6 +918,23 @@ class BotMemory:
                    )""")
             db.execute("""CREATE INDEX IF NOT EXISTS diary_by_time
                           ON diary (server, account, character, at)""")
+            # The pictures of her pages and entries (pictures.py): the words
+            # each is drawn from and its file. Private too.
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS pictures (
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       key TEXT NOT NULL,
+                       kind TEXT NOT NULL,
+                       at REAL NOT NULL,
+                       words TEXT NOT NULL,
+                       file TEXT NOT NULL,
+                       model TEXT NOT NULL DEFAULT '',
+                       drawn_at REAL,
+                       tries INTEGER NOT NULL DEFAULT 0,
+                       PRIMARY KEY (server, account, character, key)
+                   )""")
         self._chat_appends = 0
         self._observation_inserts = 0
         self._knowledge_inserts = 0
@@ -1624,6 +1643,57 @@ class BotMemory:
                 (self.server, self.account, character.casefold(), kind, kind,
                  max(1, min(int(limit), DIARY_ROWS)))).fetchall()
         return [{**json.loads(row[-1]), **dict(zip(self.DIARY_COLUMNS, row))} for row in rows]
+
+    PICTURE_COLUMNS = ("key", "kind", "at", "words", "file", "model", "drawn_at", "tries")
+
+    def save_picture(self, character: str, picture: dict[str, Any], *,
+                     timeout: float = 10.0) -> None:
+        """Keep the words a picture (pictures.py) is to be drawn from."""
+        with self._connect(timeout) as db:
+            db.execute(
+                """INSERT OR REPLACE INTO pictures (server, account, character, key, kind, at,
+                                                    words, file)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (self.server, self.account, character.casefold(), str(picture["key"]),
+                 str(picture["kind"]), float(picture["at"]), str(picture["words"]),
+                 str(picture["file"])))
+
+    def pictures(self, character: str, *, timeout: float = 10.0) -> dict[str, dict[str, Any]]:
+        """Her pictures by key, drawn or not, the oldest words first."""
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                f"""SELECT {", ".join(self.PICTURE_COLUMNS)} FROM pictures
+                    WHERE server = ? AND account = ? AND character = ? ORDER BY at""",
+                (self.server, self.account, character.casefold())).fetchall()
+        return {row[0]: dict(zip(self.PICTURE_COLUMNS, row)) for row in rows}
+
+    def picture_failed(self, character: str, key: str, *, timeout: float = 10.0) -> None:
+        with self._connect(timeout) as db:
+            db.execute(
+                """UPDATE pictures SET tries = tries + 1
+                   WHERE server = ? AND account = ? AND character = ? AND key = ?""",
+                (self.server, self.account, character.casefold(), key))
+
+    def picture_drawn(self, character: str, key: str, at: float, model: str, *,
+                      timeout: float = 10.0) -> list[str]:
+        """Note that a picture's file is there. Returns the files no longer
+        kept: of diary entries, the newest DIARY_PICTURES stay."""
+        owner = self.server, self.account, character.casefold()
+        with self._connect(timeout) as db:
+            db.execute(
+                """UPDATE pictures SET drawn_at = ?, model = ?
+                   WHERE server = ? AND account = ? AND character = ? AND key = ?""",
+                (at, model, *owner, key))
+            old = db.execute(
+                """SELECT key, file FROM pictures
+                   WHERE server = ? AND account = ? AND character = ? AND kind = 'diary'
+                     AND drawn_at IS NOT NULL
+                   ORDER BY at DESC LIMIT -1 OFFSET ?""", (*owner, DIARY_PICTURES)).fetchall()
+            db.executemany(
+                """DELETE FROM pictures
+                   WHERE server = ? AND account = ? AND character = ? AND key = ?""",
+                [(*owner, gone) for gone, _ in old])
+        return [file for _, file in old]
 
     LEAD_COLUMNS = ("id", "kind", "subject", "detail", "map", "knowledge_id", "model",
                     "created_at", "updated_at", "status", "note")

@@ -1093,7 +1093,7 @@ class ActivityPlayTests(Fixture):
                     self.assertLessEqual(uses, allowed[path.name], path.name)
             else:
                 self.assertEqual(uses, 0, path.name)
-            if path.name not in ("journals.py", "diary.py"):
+            if path.name not in ("journals.py", "diary.py", "pictures.py"):
                 self.assertIsNone(re.search(r"import (?:.*\W)?diary\b", source), path.name)
             if path.name not in readers:
                 for table in ("activity_rows", "activity_events", "stall_scenes"):

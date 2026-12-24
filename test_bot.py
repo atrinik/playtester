@@ -40189,8 +40189,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=73", page)
-        self.assertIn(b"/style.css?v=36", page)
+        self.assertIn(b"/app.js?v=74", page)
+        self.assertIn(b"/style.css?v=37", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -43610,8 +43610,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=73", html)
-        self.assertIn("/style.css?v=36", html)
+        self.assertIn("/app.js?v=74", html)
+        self.assertIn("/style.css?v=37", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
         html, script, css = self.static()
@@ -43672,6 +43672,21 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
                 self.client._memory_store().add_diary("Sera", {
                     "at": n, "since": 0, "kind": "day", "title": str(n), "mood": "", "text": "t",
                     "model": "m"})
+            store = self.client._memory_store()
+            from . import pictures
+            name = pictures.file_name("Sera", "person:odo")
+            for key in ("person:odo", "person:ada"):
+                store.save_picture("Sera", {"key": key, "kind": "person", "at": 1, "words": "w",
+                                            "file": pictures.file_name("Sera", key)})
+            self.assertEqual((await self.request("GET", f"/api/pictures/{name}"))[0], 404)
+            (store.path.parent / "pictures").mkdir()
+            (store.path.parent / "pictures" / name).write_bytes(pictures.PNG)
+            store.picture_drawn("Sera", "person:odo", 2.0, "brush")
+            self.assertEqual(await self.request("GET", f"/api/pictures/{name}"), (200, pictures.PNG))
+            self.assertEqual((await self.request("GET", "/api/pictures/../memory.sqlite3"))[0], 404)
+            body = json.loads((await self.request("GET", "/api/journals"))[1])
+            self.assertEqual(body["pictures"], {"person:odo": name})
+            self.assertEqual(body["painter"], {"active": False})
             for query, shown in (("", "43210"), ("?diary=2", "43"), ("?name=", "432"),
                                  ("?name=odo", None)):
                 body = json.loads((await self.request("GET", f"/api/journals{query}"))[1])
@@ -68027,8 +68042,10 @@ from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
 from .test_mind_graph import (MindGraphTests, MindLibraryTests,  # noqa: E402,F401
                               ReadingsTests)
 # Her knowledge of the world and the slow gear examine (test_knowledge.py).
+from .test_pictures import *  # noqa: F401,F403
 from .test_diary import DiaryNotesTests, DiaryWriterTests  # noqa: E402,F401
 from .test_journals import JournalPageTests, JournalWriterTests  # noqa: E402,F401
+from .test_pictures import PictureTests  # noqa: E402,F401
 from .test_knowledge import (CuriosityTests, KnowledgeCaptureTests,  # noqa: E402,F401
                              LeadReaderTests,
                              SlowExamineTests)

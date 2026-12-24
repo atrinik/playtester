@@ -232,6 +232,25 @@ def parser() -> argparse.ArgumentParser:
              "key; never pass the key itself (default: no key)",
     )
     p.add_argument(
+        "--pictures-url",
+        default=os.getenv("ATRINIK_BOT_PICTURES_URL", ""),
+        help="an OpenAI-compatible image endpoint (POST {URL}/v1/images/generations) "
+             "that draws the people, lands and days of her journal; needs "
+             "--chat-url too (default: empty, off; nothing is sent)",
+    )
+    p.add_argument(
+        "--pictures-model",
+        default=os.getenv("ATRINIK_BOT_PICTURES_MODEL", "") or "flux2-klein-4b",
+        help="the model the image endpoint is asked for (default: %(default)s)",
+    )
+    p.add_argument(
+        "--pictures-key-file", type=Path,
+        default=(Path(os.environ["ATRINIK_BOT_PICTURES_KEY_FILE"])
+                 if os.getenv("ATRINIK_BOT_PICTURES_KEY_FILE") else None),
+        help="owner-only (0600) file holding the image endpoint's bearer "
+             "key; never pass the key itself (default: no key)",
+    )
+    p.add_argument(
         "--food-obsolete", choices=hunger.SETTINGS,
         default=hunger.parse_setting(os.getenv("ATRINIK_BOT_FOOD_OBSOLETE", "")),
         help="whether food never drains on the server: on (the default, "
@@ -927,6 +946,33 @@ def start_journals(client: Any, args: argparse.Namespace, graph: Any) -> None:
     logging.getLogger(__name__).info("journals on: %r", client.journals)
 
 
+def start_pictures(client: Any, args: argparse.Namespace) -> None:
+    """Start the picture maker (pictures.py): off without --pictures-url,
+    the chat's large model or her journal. A bad key file leaves it off with
+    an error, and the game goes on."""
+    from . import local_model, pictures, sera_chat
+
+    if not getattr(getattr(client, "journals", None), "active", False):
+        return
+    try:
+        client.pictures = pictures.build(
+            str(getattr(args, "pictures_url", "") or ""),
+            model=str(getattr(args, "pictures_model", "") or pictures.DEFAULT_MODEL),
+            key_file=getattr(args, "pictures_key_file", None),
+            folder=client._memory_store().path.parent / "pictures",
+            words_url=str(getattr(args, "chat_url", "") or ""),
+            words_model=str(getattr(args, "chat_model", "") or sera_chat.DEFAULT_MODEL),
+            words_key_file=getattr(args, "chat_key_file", None), slot=large_slot(client),
+            store=client._memory_store,
+            character=lambda: getattr(client, "_memory_character", "") or "")
+    except (local_model.ConfigError, ValueError) as error:
+        logging.getLogger(__name__).error("pictures off: %s", error)
+        return
+    if client.pictures.active:
+        client.pictures.start()
+        logging.getLogger(__name__).info("pictures on: %r", client.pictures)
+
+
 def start_lessons(client: Any, args: argparse.Namespace) -> None:
     """Start her lessons between fights (danger.LessonReader) with the
     interpreter's endpoint, model and key; off without the interpreter. A
@@ -1246,6 +1292,7 @@ async def main_async(args: argparse.Namespace) -> None:
         start_interpreter(client, args)
         start_leads(client, args)
         start_journals(client, args, graph)
+        start_pictures(client, args)
         start_lessons(client, args)
         start_choices(client, args, engine)
         start_embeddings(client, args, asyncio.get_running_loop())
@@ -1315,6 +1362,8 @@ async def main_async(args: argparse.Namespace) -> None:
             client.leads.stop()
         if hasattr(getattr(client, "journals", None), "stop"):
             client.journals.stop()
+        if hasattr(getattr(client, "pictures", None), "stop"):
+            client.pictures.stop()
         if hasattr(getattr(client, "combat_lessons", None), "stop"):
             client.combat_lessons.stop()
         if hasattr(getattr(client, "choices", None), "stop"):
