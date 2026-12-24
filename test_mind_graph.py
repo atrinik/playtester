@@ -178,17 +178,18 @@ class MindGraphTests(unittest.TestCase):
                                      knowledge(regions=regions))
         self.assertEqual(spots, nodes)
 
-    def test_a_cut_text_is_made_whole_or_says_so(self):
+    def test_a_long_text_is_whole_and_shown_once(self):
         data = knowledge()
         long = "The reeds of the fen are cut in spring, and dried until the moon of the frogs. " * 8
-        data["world"] += [text(60, "sign", "long sign", text=long[:400], cut=len(long) - 400),
-                          text(61, "book", "long book", text=long[:400], cut=len(long) - 400)]
+        data["world"] += [text(60, "sign", "long sign", text=long),
+                          text(61, "book", "long book", text=long, summary="reeds")]
         data["observations"].append({"source_key": "sign:long sign", "source_kind": "sign", "map": "",
                                      "source_name": "long sign", "text": long, "last_at": 9, "texts": 1})
         out = self.run_page("""
             const n = knowledgeModel().nodes;
-            return ["sign:sign:long sign", "book:book:long book"].map(id => n.get(id).texts.map(t => [t.text.length, t.cut]));""", data)
-        self.assertEqual(out, [[[len(long), 0]], [[400, len(long) - 400]]])
+            return ["sign:sign:long sign", "book:book:long book"].map(id =>
+              n.get(id).texts.map(t => [t.text.length, t.summary || ""]));""", data)
+        self.assertEqual(out, [[[len(long), ""]], [[len(long), "reeds"]]])
 
     def test_an_incomplete_answer_never_replaces_what_she_knows(self):
         out = self.run_page("""

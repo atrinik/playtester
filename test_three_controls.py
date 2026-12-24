@@ -434,3 +434,33 @@ class CommandBarTextTests(unittest.TestCase):
                          "Which one: Reed Bog, Reed Hall?")
         self.assertIn("No place called", self.page("findPlace", "moon", spots)["error"])
         self.assertIn("tap a square", self.page("findPlace", " ", spots)["error"])
+
+
+MIND_TEXTS = """
+const { path } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+const script = require("fs").readFileSync(path, "utf8");
+const pure = script.slice(script.indexOf("const textsOpen"), script.indexOf("function linkChips("));
+const node = (tag, className, text) => ({ tag, text });
+const wholeTexts = new Function("node", "clean", pure + "return wholeTexts;")(node, t => t);
+const long = "word ".repeat(700) + "end";
+const v = { id: "npc:1", more: 2, texts: [
+  { text: long, summary: "a tale" }, { text: "" }, { text: "second" }, { text: "third" }] };
+let redrawn = 0;
+const first = wholeTexts(v, 2, () => redrawn++);
+first.find(e => e.tag === "button").onclick();
+const say = list => list.map(e => e.text === long ? "LONG" : e.text);
+console.log(JSON.stringify([say(first), redrawn, say(wholeTexts(v, 2, () => 0))]));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class MindTextTests(unittest.TestCase):
+    def test_an_entry_can_be_read_to_its_end(self):
+        done = subprocess.run(["node", "-e", MIND_TEXTS],
+                              input=json.dumps({"path": str(STATIC / "app.js")}),
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        rest = "and 2 earlier texts in her memory"
+        self.assertEqual(json.loads(done.stdout), [
+            ["In short: a tale", "LONG", "second", "Show 1 more", rest], 1,
+            ["In short: a tale", "LONG", "second", "third", rest]])
