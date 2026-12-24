@@ -39562,6 +39562,7 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         cloak, = json.loads(payload)["equipment"]["families"]
         self.assertIn("+2 on a cape adds no AC: it has no base AC, WC, damage, "
                       "block or absorb", cloak["worn"][0]["notes"])
+        from types import SimpleNamespace
         from . import web_server
         with patch.object(web_server, "equipment_report",
                           side_effect=AssertionError("built for the live poll")):
@@ -43027,6 +43028,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn(b"notes_hash", payload)
 
     async def test_the_knowledge_route_places_her_texts_and_links_what_they_name(self):
+        from types import SimpleNamespace
         from . import web_server
         with tempfile.TemporaryDirectory() as directory:
             self.server.dashboard.graph = mind_graph(Path(directory))
@@ -49723,6 +49725,7 @@ class FeedbackRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_her_memory_is_read_off_the_event_loop(self):
         """Issue 220: the feedback and knowledge routes read, marked and
         encoded every row on the loop her connection runs on."""
+        from types import SimpleNamespace
         from . import web_server
         from .memory import BotMemory
         loop, threads = threading.get_ident(), {}
@@ -67238,6 +67241,42 @@ class InternalsTests(unittest.TestCase):
         self.assertEqual((loop["stalls"], loop["last"], loop["worst"], loop["threshold"]),
                          (1, 0.2, 1.4, 1.0))
         self.assertEqual(internals.health(self.client, self.engine)["stalls"][0]["total"], 1)
+
+    def test_a_poll_builds_only_the_parts_it_asks_for(self):
+        """Live, on 2026-12-24 (v1.233.0): asking for "phase" alone held her
+        event loop 0.1 s, since every part was built and then dropped, and
+        18 of 20 stalls over a second were in the farming analysis."""
+        from types import SimpleNamespace
+        from . import web_server
+
+        async def dashboard():
+            return WebControlServer(self.client, self.engine, self.graph,
+                                    "127.0.0.1", 0).dashboard
+        shown = asyncio.run(dashboard())
+        everything = set(shown.snapshot())
+        self.assertIn("farming_analysis", everything)
+        heavy = ("farming_analysis", "analyzer_farm_spots", "map", "quests", "unlocks",
+                 "route_blocks", "interpreter", "internals")
+        with contextlib.ExitStack() as stack:
+            built = {name: stack.enter_context(patch.object(
+                shown, name, return_value=name)) for name in heavy}
+            self.assertEqual(shown.snapshot({"phase"}), {"phase": self.client.state.phase})
+            for name, build in built.items():
+                self.assertFalse(build.called, name)
+            self.assertEqual(shown.snapshot({"map", "quests"}),
+                             {"map": "map", "quests": "quests"})
+        # The parts of one snapshot share one farm choice; the next asks again.
+        self.client.farm_analyzer = SimpleNamespace()
+        with patch.object(web_server, "analyzer_farm_choice", return_value=None) as choose, \
+                patch.object(shown, "farming_analysis", side_effect=shown._farm_choice), \
+                patch.object(shown, "analyzer_farm_spots", side_effect=shown._farm_choice):
+            shown.snapshot({"farming_analysis", "farm_spots"})
+            self.assertEqual(choose.call_count, 1)
+            shown.snapshot({"farming_analysis", "farm_spots"})
+            self.assertEqual(choose.call_count, 2)
+            shown._farm_choice()   # Prometheus's, outside a snapshot
+            shown._farm_choice()
+            self.assertEqual(choose.call_count, 4)
 
     def test_the_internals_key_is_the_slow_polls_and_never_breaks_state(self):
         from . import internals

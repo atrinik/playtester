@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, urlsplit
 
 from . import ailments
@@ -1306,10 +1306,9 @@ class DashboardState:
                          "progress is not all earned")})
         return alerts
 
-    def snapshot(self, include: set[str] | None = None) -> dict[str, Any]:
+    def _inventory_rows(self) -> list[dict[str, Any]]:
         state = self.client.state
         inventory = []
-        skills = []
         equipped = set(state.equipment.values())
         for item in state.inventory:
             inventory.append({
@@ -1330,6 +1329,11 @@ class DashboardState:
                 "equipped": item.tag in equipped,
                 "extra": item.extra,
             })
+        return inventory
+
+    def _skill_rows(self) -> list[dict[str, Any]]:
+        skills = []
+        for item in self.client.state.inventory:
             if item.item_type == c.TYPE_SKILL:
                 level = int(item.extra.get("level", 0) or 0)
                 experience = int(item.extra.get("experience", 0) or 0)
@@ -1337,9 +1341,15 @@ class DashboardState:
                     "name": item.name, "level": level,
                     **experience_progress(level, experience),
                 })
-        messages = [{"time": entry[0], "type": entry[1], "color": entry[2],
-                     "text": _clean_markup(entry[3])}
-                    for entry in state.messages[-150:]]
+        return sorted(skills, key=lambda skill: (-skill["level"], skill["name"]))
+
+    def _message_rows(self) -> list[dict[str, Any]]:
+        return [{"time": entry[0], "type": entry[1], "color": entry[2],
+                 "text": _clean_markup(entry[3])}
+                for entry in self.client.state.messages[-150:]]
+
+    def _interface_view(self) -> dict[str, Any] | None:
+        state = self.client.state
         interface = None
         if state.interface:
             interface = {
@@ -1352,8 +1362,11 @@ class DashboardState:
                     "quality": item.quality,
                 } for item in state.interface.objects],
             }
-        task_data = self.task_data()
-        ground = [{
+        return interface
+
+    def _ground_rows(self) -> list[dict[str, Any]]:
+        state = self.client.state
+        return [{
             "tag": item.tag, "name": item.name, "quantity": item.quantity,
             "face_id": item.face,
             "face": item_visual_name(self.client, item),
@@ -1374,29 +1387,39 @@ class DashboardState:
                 if tag in state.items
             ],
         } for item in state.ground]
+
+    def snapshot(self, include: set[str] | None = None) -> dict[str, Any]:
+        """Her state for the dashboard: every part, or the named ones only.
+
+        A part is built when it is asked for, never otherwise: this runs on
+        her event loop, and an open page asks every second. Live, on
+        2026-12-24 (v1.233.0), "phase" alone took 0.1 s, since all parts were
+        built and then dropped, and 18 of 20 stalls over a second were here."""
+        state = self.client.state
         assist = self.operator_assist_status()
-        return {
-            "server_time": time.time(), "uptime": time.time() - self.started_at,
-            "build": build_info(),
+        parts: dict[str, Callable[[], Any]] = {
+            "server_time": time.time,
+            "uptime": lambda: time.time() - self.started_at,
+            "build": build_info,
             # The live server's release from her "/version"; None until known.
-            "server_release": ("{}.{}.{}".format(*release)
+            "server_release": (lambda: "{}.{}.{}".format(*release)
                                if (release := getattr(state, "server_release", None))
                                else None),
-            "phase": state.phase, "connected": state.phase != "disconnected",
-            "inventory_ready": state.inventory_replay_complete,
-            "character": state.player_name, "account": state.account,
-            "party": state.party_name,
-            "chat_policy": self.client.chat_policy_status(),
-            "stats": state.stats,
-            "protections": {
+            "phase": lambda: state.phase, "connected": lambda: state.phase != "disconnected",
+            "inventory_ready": lambda: state.inventory_replay_complete,
+            "character": lambda: state.player_name, "account": lambda: state.account,
+            "party": lambda: state.party_name,
+            "chat_policy": lambda: self.client.chat_policy_status(),
+            "stats": lambda: state.stats,
+            "protections": lambda: {
                 name: int(state.protections.get(index, 0) or 0)
                 for index, name in enumerate(c.ATTACK_NAMES)
             },
-            "level_progress": experience_progress(
+            "level_progress": lambda: experience_progress(
                 int(state.stats.get("level", 0) or 0),
                 int(state.stats.get("exp", 0) or 0)),
-            "target": self.target(),
-            "conditions": {
+            "target": lambda: self.target(),
+            "conditions": lambda: {
                 # Diseases, poison and passing effects on her (ailments).
                 "ailments": ailment_report(state),
                 "ailments_known": state.statuses_known,
@@ -1405,7 +1428,7 @@ class DashboardState:
                 "depletion_threshold":
                     FarmCircuitTask.DEPLETION_SERVICE_THRESHOLD,
             },
-            "economy": {
+            "economy": lambda: {
                 "carried": BuyShopUpgradeTask.carried_wallet_value(self.client),
                 "banked": state.bank_balance,
                 "bank_known": state.bank_balance_known,
@@ -1413,52 +1436,51 @@ class DashboardState:
                 # Copper an operator gave her: not earned in play.
                 "operator_assisted_copper": assist["copper_total"] if assist else 0,
             },
-            "operator_assist": assist,
-            "task": task_data, "last_task": self.engine.last_task,
-            "engine_error": self.engine_error(),
+            "operator_assist": lambda: assist,
+            "task": self.task_data, "last_task": lambda: self.engine.last_task,
+            "engine_error": lambda: self.engine_error(),
             # Read before the map is built: the tiles are at least this
             # new (the pulse compares it, GET /api/live).
-            "map_revision": int(getattr(self.client, "map_revision", 0) or 0),
-            "map": self.map(), "inventory": inventory, "ground": ground,
-            "skills": sorted(skills, key=lambda skill: (-skill["level"], skill["name"])),
-            "farm_spots": self.analyzer_farm_spots(),
-            "navigation_spots": navigation_spot_catalog(self.graph),
-            "reading_spots": reading.catalog(self.graph),
-            "actions": self.client.action_history[-200:],
-            "decisions": self.client.decision_history[-500:],
-            "current_action": (self.client.action_history[-1]
+            "map_revision": lambda: int(getattr(self.client, "map_revision", 0) or 0),
+            "map": lambda: self.map(),
+            "inventory": self._inventory_rows, "ground": self._ground_rows,
+            "skills": self._skill_rows,
+            "farm_spots": lambda: self.analyzer_farm_spots(),
+            "navigation_spots": lambda: navigation_spot_catalog(self.graph),
+            "reading_spots": lambda: reading.catalog(self.graph),
+            "actions": lambda: self.client.action_history[-200:],
+            "decisions": lambda: self.client.decision_history[-500:],
+            "current_action": (lambda: self.client.action_history[-1]
                                if self.client.action_history else None),
-            "messages": messages, "interface": interface,
-            "quests_loaded": state.quests_loaded, "quests": self.quests(),
-            "quest_journal": self.quest_journal(),
-            "unlocks": self.unlocks(),
-            "route_blocks": self.route_blocks(),
-            "farming_analysis": self.farming_analysis(),
-            "post_mortems": list(reversed(
+            "messages": self._message_rows, "interface": self._interface_view,
+            "quests_loaded": lambda: state.quests_loaded, "quests": lambda: self.quests(),
+            "quest_journal": lambda: self.quest_journal(),
+            "unlocks": lambda: self.unlocks(),
+            "route_blocks": lambda: self.route_blocks(),
+            "farming_analysis": lambda: self.farming_analysis(),
+            "post_mortems": lambda: list(reversed(
                 getattr(self.client, "post_mortems", [])[-10:])),
-            "alerts": self.alerts(),
-            "interpreter": self.interpreter(),
-            # Built only for the polls that ask for it (the slow one).
-            **({"equipment": self.equipment()}
-               if include is None or "equipment" in include else {}),
-            **({"route_learned": self.route_learned()}
-               if include is None or "route_learned" in include else {}),
-            **({"dialogue_edges": self.dialogue_edges()}
-               if include is None or "dialogue_edges" in include else {}),
-            **({"route_shadow": self.route_shadow()}
-               if include is None or "route_shadow" in include else {}),
-            # The slow poll's: a pass over the decision ledger per poll.
-            **({"key_hunts": self.key_hunts()}
-               if include is None or "key_hunts" in include else {}),
+            "alerts": lambda: self.alerts(),
+            "interpreter": lambda: self.interpreter(),
+            "equipment": lambda: self.equipment(),
+            "route_learned": lambda: self.route_learned(),
+            "dialogue_edges": lambda: self.dialogue_edges(),
+            "route_shadow": lambda: self.route_shadow(),
+            # A pass over the decision ledger.
+            "key_hunts": lambda: self.key_hunts(),
             # Her model-made choices (choices.py): counts and recent ones.
-            **({"choices": self.choices()}
-               if include is None or "choices" in include else {}),
+            "choices": lambda: self.choices(),
             # Her text embeddings (embeddings.py): in-memory counters.
-            "embeddings": self.embeddings(),
-            # The Internals tab (internals.py): the slow poll's too.
-            **({"internals": self.internals()}
-               if include is None or "internals" in include else {}),
+            "embeddings": lambda: self.embeddings(),
+            # The Internals tab (internals.py).
+            "internals": lambda: self.internals(),
         }
+        self._choice_of_request = []
+        try:
+            return {key: build() for key, build in parts.items()
+                    if include is None or key in include}
+        finally:
+            self._choice_of_request = None
 
     def internals(self) -> dict[str, Any]:
         """The Internals tab's four read-only sections (internals.py):
@@ -1575,7 +1597,14 @@ class DashboardState:
         """
         if getattr(self.client, "farm_analyzer", None) is None:
             return None
-        return analyzer_farm_choice(self.client, self.graph, search=False)
+        # One answer per snapshot: its parts ask for it up to five times.
+        memo = getattr(self, "_choice_of_request", None)
+        if memo:
+            return memo[0]
+        choice = analyzer_farm_choice(self.client, self.graph, search=False)
+        if memo is not None:
+            memo.append(choice)
+        return choice
 
     def _farmed_choice(self):
         """The (objective, legs, spot) she farms now: the running circuit's,
