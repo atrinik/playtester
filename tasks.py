@@ -11920,9 +11920,11 @@ class FarmTask(BotTask):
     RECALL_CONFIRM_SECONDS = 3.0
     RECALL_IN_FLIGHT_SECONDS = 30.0
 
-    def recall_in_flight(self) -> bool:
-        """Whether a recall the server confirmed may still land."""
-        return bool(self._emergency_recall_cast_at) and (
+    def emergency_recall_under_way(self) -> bool:
+        """Whether an emergency recall was sent and may still land; never a
+        trip home's own recall."""
+        return not self._home_recall_at and bool(
+            self._emergency_recall_sent_at or self._emergency_recall_cast_at and
             time.monotonic() - self._emergency_recall_cast_at <=
             self.RECALL_IN_FLIGHT_SECONDS)
 

@@ -35,7 +35,8 @@ NEAR_LEVELS = 5
 # She farms this long between exploring trips.
 FARM_STRETCH_SECONDS = 45 * 60.0
 # A wait after a failure doubles from the first to the last value; it ends
-# early once her combat level rose by STRONGER_LEVELS, times the deaths.
+# early once her combat level rose by STRONGER_LEVELS for each death or
+# emergency recall.
 DANGER_WAIT_SECONDS = (6 * 3600.0, 7 * 24 * 3600.0)
 FAILURE_WAIT_SECONDS = (3600.0, 24 * 3600.0)
 STRONGER_LEVELS = 2
@@ -146,7 +147,7 @@ class Agenda:
         why = str(row.get("why") or "failed")
         until = float(row.get("until") or 0.0)
         level = row.get("level")
-        # Each death asks for more: live, on 2026-12-24, two levels after her
+        # Each death or recall asks for more: live, on 2026-12-24, two levels after her
         # third she went again, two hours early, and died the same way.
         gain = STRONGER_LEVELS * max(1, int(row.get("deaths") or 0))
         stronger = (level is not None and

@@ -169,10 +169,10 @@ replaces the mana-crystal timers and the flat seven-day block.
 | Any other failure | 1 hour | doubles | 1 day |
 
 - A wait ends early once her combat level has risen by `STRONGER_LEVELS` (2),
-  times her deaths on it.
+  times her deaths and emergency recalls on it.
 - On a trip she recalls by the farm's own emergency rule (`_trip_recall`): at
   35% health or less, or when the next burst would take her there. The recall
-  ends the trip.
+  ends the trip, and until it lands she only defends herself.
 - A quest's wait is for the part that failed: once the quest has moved on, the
   next part may go at once, and counts its own failures.
 - The map she died on becomes a route hazard for the wait, so the next try

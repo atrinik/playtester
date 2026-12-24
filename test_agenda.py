@@ -732,7 +732,7 @@ class OutingTests(AgendaFixture):
             3, 1, 0, 0, name="ghoul", target_id=100, target_hp=100)
         self.client.state.stats["hp"] = hp
         self.client.state.add_message(2, "ff0000", "ghoul hit you for 40 (-40) physical damage.")
-        self.client.fire = mock.AsyncMock()
+        self.client.fire, self.client.move = mock.AsyncMock(), mock.AsyncMock()
         self.task.child.tick = mock.AsyncMock()
 
     def test_critical_health_on_a_trip_recalls_and_ends_it(self):
@@ -747,27 +747,51 @@ class OutingTests(AgendaFixture):
         self.task.child.tick.assert_not_awaited()
         self.client.state.add_message(
             0, "ffffff", "You feel a force starting to build up inside you.")
-        self.tick()     # reads the server's answer
-        self.assertEqual(len(self.actions("emergency-recall")), 1)
-        # Until it lands the trip's walk still defends her, and nothing fires twice.
-        self.tick()
-        self.assertIsNotNone(self.task._outing)
-        self.task.child.tick.assert_awaited()
-        self.client.fire.assert_awaited_once()
-        self.client.state.map.path = HOME
-        self.tick()
-        self.assertIsNone(self.task._outing)
-        self.assertEqual(len(self.actions("autoplay-trip-danger")), 1)
+        child = self.task.child
+        with mock.patch.object(navigation.RecoveryTask, "_defend", mock.AsyncMock()) as defend, \
+                mock.patch.object(self.task, "_start_recovery", mock.AsyncMock()) as other:
+            self.tick()     # reads the server's answer
+            self.assertEqual(len(self.actions("emergency-recall")), 1)
+            # The trip ends as a danger at once; until she lands only the
+            # defence acts, and nothing fires twice.
+            self.task._start_temple_food = other
+            self.task._needs_temple_food = lambda client: True
+            for _ in range(3):
+                self.tick()
+            self.assertIsNone(self.task._outing)
+            self.assertEqual(len(self.actions("autoplay-trip-danger")), 1)
+            child.tick.assert_not_awaited()
+            other.assert_not_awaited()
+            self.assertGreaterEqual(defend.await_count, 3)
+            self.client.fire.assert_awaited_once()
+            self.client.state.map.path = HOME
+            self.tick()
+            other.assert_awaited()
 
-    def test_a_death_while_the_recall_builds_ends_the_trip_at_once(self):
+    def test_a_recall_left_from_an_older_trip_never_fires_on_the_next(self):
         self.open(MUSHROOM)
         self.start()
         self.hurt(20)
-        self.task._trip_guard._emergency_recall_cast_at = time.monotonic()
-        self.client.record_action("emergency-recall", "via rod")
+        self.client.state.stats["action_time"] = 5.0
+        self.tick()     # waits for her action timer
+        self.assertTrue(self.task._recaller.guard._emergency_recall_apply_at)
         self.client.record_action("death", "")
         self.tick()
-        self.assertIsNone(self.task._outing)
+        self.client.state.outing_tries.clear()
+        self.client.state.stats.update(hp=100, action_time=0)
+        self.client.state.messages.clear()
+        self.assertTrue(self.start())
+        self.task.child.tick = mock.AsyncMock()
+        self.tick()
+        self.client.fire.assert_not_awaited()
+        self.task.child.tick.assert_awaited_once()
+
+    def test_a_walk_homes_recall_and_the_guard_share_their_books(self):
+        self.task.phase, self.task.child = "errand-home", Walk("home")
+        self.task.child.recall_home = autoplay_module.FarmTask()
+        self.hurt(90)
+        self.tick()
+        self.assertIs(self.task._recaller.guard, self.task.child.recall_home)
 
     def test_a_scratch_on_a_trip_recalls_nothing(self):
         self.open(MUSHROOM)
