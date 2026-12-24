@@ -183,10 +183,21 @@ def _scenes(scenes: list[Row], samples: list[Row], since: float, until: float) -
 
 
 def _stalled(scenes: Iterable[Row]) -> float:
-    """Time in any of these stalls. They can overlap, and where the pauses
-    of a repeated one lie is not known: it adds at most its seconds, and
-    no more than the others leave free of its span."""
-    scenes = list(scenes)
+    """Time in any of these stalls, each group that overlaps by itself."""
+    groups: list[list[Row]] = []
+    end = 0.0
+    for scene in sorted(scenes, key=lambda scene: scene["span"]):
+        if not groups or scene["span"][0] >= end:
+            groups.append([])
+        groups[-1].append(scene)
+        end = max(end, scene["span"][1])
+    return sum(map(_together, groups))
+
+
+def _together(scenes: list[Row]) -> float:
+    """Time in stalls that overlap. Where the pauses of a repeated one lie
+    is not known: it adds at most its seconds, and no more than the others
+    leave free of its span."""
     paused = [scene for scene in scenes
               if scene["seconds"] < scene["span"][1] - scene["span"][0] - 1.0]
     spans = [scene["span"] for scene in scenes if scene not in paused]
