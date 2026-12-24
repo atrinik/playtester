@@ -32,17 +32,17 @@ item descriptions (``server/item.c``), magic bonuses
   the lowest speed cap of her worn armour clamps the first part.
 
 Carried gear is examined once a session by ``GearExaminer``, on a quiet
-farm tick, one item at a time; after a relog, what it showed before counts
-until then. ``GearScorer`` decides what she wears and
-buys (phase F4): the effective stats valued for her style (melee, caster or
-bow), with speed, the armour speed cap and encumbrance recomputed by the
-server's formula. An item with no examine data falls back to the name-based
+farm tick, one item at a time, and not again after a relog. ``GearScorer``
+decides what she wears and buys (phase F4): the effective stats valued for
+her style (melee, caster or bow), with speed, the armour speed cap and
+encumbrance recomputed by the server's formula. An item with no examine data falls back to the name-based
 ``InventoryPolicy.gear_score``; ``equipment_report`` still logs where that
 old score would choose differently (the shadow log).
 """
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 import time
@@ -1233,9 +1233,8 @@ class GearExaminer:
     its. Each reader reads only the lines after its own examine was sent.
     The walk out of a farm may abandon a waiting examine (``abandon``);
     nothing is then sent for ``ANSWER_TIMEOUT + SPACING`` seconds. Results
-    live in the item's extras, which a relog replaces: each new tag is
-    examined again. Until it is, what an item of the same name, type and
-    look showed before counts (``remembered``).
+    live in the item's extras, which a relog replaces: what she carried
+    before gets them back (``carry_over``) and is not examined again.
     """
 
     ANSWER_TIMEOUT = 5.0
@@ -1251,8 +1250,9 @@ class GearExaminer:
     # How often the shadow comparison is recomputed and logged at most.
     SHADOW_INTERVAL = 30.0
     SHADOW_LOG_SIZE = 50
-    # How many kinds of item are remembered over her relogs.
-    REMEMBERED = 512
+    # What an examine leaves in an item's extras (storage.read_bag_examine
+    # for a container).
+    CARRIED = ("gear_examine", "bag_factor", "bag_race")
 
     def __init__(self, clock: Callable[[], float] = time.monotonic):
         self.clock = clock
@@ -1272,41 +1272,63 @@ class GearExaminer:
         self.paused_until = float("-inf")
         self.old_score: Callable[[Item], int] | None = None
         self.recall = True
-        # What each (name, type, face) showed, over her relogs; None while
-        # two such items differ: then only an item's own examine counts.
-        self.seen: dict[tuple[str, int, int], dict[str, Any] | None] = {}
+        # What each (name, type, face) she carries showed (carry_over): how
+        # many and their extras; None while two of them differ.
+        self.seen: dict[tuple[str, int, int], tuple[int, dict[str, Any]] | None] = {}
+        # Tags given their old results, whose conclusion is still to be
+        # asked again, one at a time (a relog drops that too).
+        self.unasked: list[int] = []
         # Conclusions asked of the model, by item tag (choices.py).
         self.concluding: dict[int, Any] = {}
 
-    def remember(self, client: Any, item: Item) -> None:
-        """Keep what this item's examine showed for its next tag; nothing
-        while another she carries of its kind shows other stats, or, not
-        examined yet, may by what the kind showed before."""
-        key, base = (item.name, item.item_type, item.face), item.extra["gear_examine"]["base"]
-        before = self.seen.get(key, base)
-        for other in client.state.inventory:
-            if other.tag == item.tag or (other.name, other.item_type, other.face) != key:
+    def carry_over(self, client: Any) -> None:
+        """Keep what the items she carries showed, and give it to those that
+        come back under new tags after a relog, so none is examined twice.
+
+        Items are told apart by name, type and face. They came back when
+        none of a kind has examine data and she carries no more of it than
+        before; one more of a kind is new, and examined. Where two of a kind
+        showed different stats, each is examined again; a kind she carries
+        no longer is forgotten.
+
+        Live on 2026-12-24 every checkpoint relog (each 5 minutes) had her
+        examine all she wears again, and her spares were seldom reached."""
+        if not getattr(client.state, "inventory_replay_complete", True):
+            return
+        kinds: dict[tuple[str, int, int], list[Item]] = {}
+        for item in client.state.inventory:
+            if ((item.item_type in GEAR_LABELS or item.item_type == c.TYPE_CONTAINER) and
+                    not item.flags & c.ITEM_UNPAID):
+                kinds.setdefault((item.name, item.item_type, item.face), []).append(item)
+        for key in [key for key in self.seen if key not in kinds]:
+            del self.seen[key]
+        for key, items in kinds.items():
+            shown = [{name: item.extra[name] for name in self.CARRIED if name in item.extra}
+                     for item in items
+                     if isinstance(item.extra.get("gear_examine"), dict) and
+                     item.extra["gear_examine"].get("name") == item.name]
+            before = self.seen.get(key)
+            if not shown:
+                if before is not None and len(items) <= before[0]:
+                    for item in items:
+                        item.extra.update(copy.deepcopy(before[1]))
+                        self.unasked.append(item.tag)
                 continue
-            examined = other.extra.get("gear_examine")
-            shown = (examined.get("base") if isinstance(examined, dict) and
-                     examined.get("name") == other.name else before)
-            if shown != item.extra["gear_examine"]["base"]:
-                base = None
-        self.seen.pop(key, None)
-        self.seen[key] = base
-        while len(self.seen) > self.REMEMBERED:
-            del self.seen[next(iter(self.seen))]
+            first = {**shown[0], "gear_examine": shown[0]["gear_examine"].get("base")}
+            differ = any({**other, "gear_examine": other["gear_examine"].get("base")} != first
+                         for other in shown[1:])
+            if differ or (key in self.seen and before is None and len(shown) < len(items)):
+                self.seen[key] = None
+            else:
+                self.seen[key] = (len(shown), copy.deepcopy(shown[0]))
 
     def remembered(self, item: Item) -> dict[str, Any] | None:
-        """The base stats an item of this name, type and face showed before.
-
-        Live on 2026-12-24 every checkpoint relog (each 5 minutes) brought
-        new tags, so her two suits of armour had no examine data until both
-        were examined again. Meanwhile the name score put on the other suit,
-        and the examined one took it off again; her protections went up and
-        down with it, and with them the farms her kit may hold
-        (navigation.kit_hazardous_spot)."""
-        return self.seen.get((item.name, item.item_type, item.face))
+        """The base stats an item of this name, type and face showed before
+        (carry_over), for the time until the next quiet tick. Without them
+        the other scale (GearScorer.compare) put her other suit of armour on
+        after each relog, and her next examine took it off again."""
+        before = self.seen.get((item.name, item.item_type, item.face))
+        return before[1]["gear_examine"].get("base") if before is not None else None
 
     @staticmethod
     def wanted(item: Item, policy: Any) -> bool:
@@ -1368,15 +1390,15 @@ class GearExaminer:
                 item.extra["gear_examine"] = {
                     "name": name,
                     "base": base_to_json(parse_description(shown) or BaseStats()),
+                    "text": text[:120],
                     "at": time.time()}
-                if item.name == name:
-                    self.remember(client, item)
                 item.extra.pop("gear_examine_attempts", None)
                 item.extra.pop("gear_examine_retry_at", None)
                 item.extra.pop("gear_examine_cleared", None)
                 if late:
                     log.info("gear examine of %s answered late", name)
                 self._ask_conclusion(client, item, text)
+                self.carry_over(client)
             return True
         return False
 
@@ -1480,6 +1502,11 @@ class GearExaminer:
         now = self.clock()
         if self.concluding:
             self.settle_conclusions(client)
+        self.carry_over(client)
+        while self.unasked and not self.concluding:
+            again = client.state.items.get(self.unasked.pop(0))
+            if again is not None and "gear_examine" in again.extra:
+                self._ask_conclusion(client, again, again.extra["gear_examine"].get("text", ""))
         self.shadow(client)
         # The "+N with no effect" feedback producer reads the same gear
         # (AtrinikClient.note_equipment_feedback); it only writes a draft.

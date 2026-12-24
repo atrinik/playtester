@@ -38684,8 +38684,7 @@ class EquipmentTests(unittest.TestCase):
         self.assertFalse(swaps())
         suits(200, "wolf suit +3")
         self.assertFalse(swaps())
-        # Each new tag is still examined, and its own answer decides.
-        self.assertTrue(GearExaminer.wanted(client.state.items[201], policy))
+        # An answer of its own decides.
         examine(201, "(ac+99)")
         self.assertTrue(swaps())
         # What it shows now replaces what it showed before.
@@ -38705,6 +38704,65 @@ class EquipmentTests(unittest.TestCase):
         suits(500, "wolf suit +3")
         examine(500, "(ac+9) (Protections: slash +30%)")
         self.assertIsNotNone(examiner.remembered(client.state.items[500]))
+
+    def test_what_she_examined_is_not_examined_again_after_a_relog(self):
+        # Live on 2026-12-24 each checkpoint relog had her examine all she
+        # wears again, and she seldom got to her spares.
+        from .equipment import GearExaminer
+        from .tasks import InventoryPolicy
+        now, sent = [100.0], []
+
+        async def examine(tag):
+            sent.append(client.state.items[tag].name)
+            name = client.state.items[tag].name
+            shows = "(ac+9)"
+            client.state.add_message(c.CHAT_TYPE_GAME, "ffffff", f"That is {name} {shows}")
+            if client.state.items[tag].item_type == c.TYPE_CONTAINER:
+                for line in ("It decreases the weight of items inside by 60%.", "It contains 2 kg."):
+                    client.state.add_message(c.CHAT_TYPE_GAME, "ffffff", line)
+
+        client = self.section_two_client()
+        client.examine = examine
+        examiner = client.gear_examiner = GearExaminer(clock=lambda: now[0])
+        self.assertTrue(client.state.items)
+
+        def login(first, *names):
+            for tag in list(client.state.items):
+                client.state.remove_item(tag)
+            for tag, name in enumerate(names, first):
+                kind = c.TYPE_CONTAINER if "bag" in name else c.TYPE_ARMOUR
+                client.state.place_item(Item(tag, item_type=kind, name=name, face=1,
+                                             quality=80, condition=100), 1)
+
+        def ticks():
+            sent.clear()
+            for _ in range(12):
+                now[0] += 10.0
+                asyncio.run(examiner.tick(client, InventoryPolicy(), lambda item: 0))
+            return sorted(sent)
+
+        login(100, "wolf suit", "bear suit", "small bag")
+        self.assertEqual(ticks(), ["bear suit", "small bag", "wolf suit"])
+        before = dict(client.state.items[102].extra)
+        self.assertIn("bag_factor", before)
+        login(200, "wolf suit", "bear suit", "small bag")
+        client.state.inventory_replay_complete = False
+        self.assertEqual(ticks(), [])
+        self.assertNotIn("gear_examine", client.state.items[200].extra)
+        client.state.inventory_replay_complete = True
+        self.assertEqual(ticks(), [])
+        self.assertEqual(client.state.items[202].extra, before)
+        # What is new is examined: another kind, or one more of a kind.
+        login(300, "wolf suit", "bear suit", "fox suit")
+        self.assertEqual(ticks(), ["fox suit"])
+        client.state.place_item(Item(303, item_type=c.TYPE_ARMOUR, name="wolf suit", face=1,
+                                     quality=80, condition=100), 1)
+        self.assertEqual(ticks(), ["wolf suit"])
+        login(400, "wolf suit", "wolf suit", "bear suit")
+        self.assertEqual(ticks(), [])
+        # What she carried no longer is forgotten.
+        login(500, "wolf suit", "wolf suit", "bear suit", "fox suit")
+        self.assertEqual(ticks(), ["fox suit"])
 
     def test_the_examiner_and_the_observation_ledger_pair_the_same_answer(self):
         from .equipment import gear_examiner, item_effective_stats

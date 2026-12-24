@@ -2621,17 +2621,21 @@ What was built:
   benign: the row's name comes from the answer's own line and only the
   item type is taken from the action, so the gear examine is kept under
   its authored name, or dropped, and the wand's own answer may go
-  unrecorded. An item is examined again when its name changes (identification, a new "+N"), after a relog (new tags) or,
+  unrecorded. An item is examined again when its name changes (identification, a new "+N") or,
   with no answer, up to three times five minutes apart; a name that is not
   authored (most likely her own rename, which examine never shows) gets
   one try; the name is also tried without a title ("of Fire") or what
   follows its "+N", since the authored-name index holds no artifact titles.
   That leniency also lets a rename ending " of <anything>" after an
-  authored name ("sword of Bob") have its three tries. Until a new tag is
-  examined, what an item of the same name, type and face showed earlier in
-  this run counts (`GearExaminer.remembered`), unless two such items she
-  carries differ: else each checkpoint relog put her back on the name score, and
-  she swapped her armour back and forth.
+  authored name ("sword of Bob") have its three tries. A relog brings new
+  tags, but no new examine: items that come back by name, type and face, no
+  more of them than before, get their earlier results
+  (`GearExaminer.carry_over`), and only the conclusion is asked again. One
+  more of a kind is examined, and so is each of a kind of which two she
+  carries differ. A restart of the bot starts afresh. Before, each
+  checkpoint relog had her examine all she wears again, her spares were
+  seldom reached, and the change of scale made her swap her armour back
+  and forth.
   An item name longer than the protocol's 127 bytes is truncated in her
   inventory (`socket/item.c:56-70`, `ITEM_NAME_SIZE`), so its examine
   never matches and times out; an untitled ring's or amulet's stats past
