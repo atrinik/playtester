@@ -1255,6 +1255,8 @@ class FarmAnalyzer:
         self.duration = 0.0
         self.runs = 0
         self._last_attempt_at = 0.0
+        # The latest run ranked for her weakened by depletion (poll).
+        self._ranked_weakened = False
         self._task: asyncio.Task | None = None
         self._process: asyncio.subprocess.Process | None = None
         # Raw damage of her recent damage-spell hits, their attack type, the
@@ -1516,7 +1518,16 @@ class FarmAnalyzer:
                 self.spell_attack = attack
 
     def poll(self, client) -> bool:
-        """Start a background analysis if the live profile calls for one."""
+        """Start a background analysis if the live profile calls for one.
+
+        None while farming waits for a depletion cure: the ranking she had
+        stays for when she is well. Live, on 2026-12-24, a run started a
+        minute after her death ranked for ten lost stat points, and for ten
+        minutes after the cure she headed for a spot worth a quarter of her
+        best. A farm that earns the cure's fee is ranked for her as she is;
+        after that cure the next run does not wait for the interval."""
+        from .navigation import depleted_for_temple, farming_unsafe_reason
+
         self._load_samples(client, save=False)
         self.observe_spells(client)
         self._load_samples(client)
@@ -1525,6 +1536,11 @@ class FarmAnalyzer:
         planned = automatic_training_plan(client.state)[1]
         observed = self.samples_by_spell.get(planned) or []
         gaps = self.gaps_by_spell.get(planned) or []
+        if farming_unsafe_reason(client):
+            return False
+        weakened = depleted_for_temple(client.state)
+        if self._ranked_weakened and not weakened:
+            self._last_attempt_at = float("-inf")
         ordinary = combat_profile(
             client, mean(observed), self.attack_by_spell.get(planned, ""),
             mean(self.heal_samples),
@@ -1543,6 +1559,7 @@ class FarmAnalyzer:
         # one past its grace (due) so the two never share her host's cores.
         self._cancel_encounters()
         self._last_attempt_at = self.clock()
+        self._ranked_weakened = weakened
         # Report the run as soon as it is scheduled, not when it first runs.
         self.status = "running"
         self.error = ""

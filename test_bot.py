@@ -27315,6 +27315,54 @@ class FarmAnalyzerTests(unittest.TestCase):
         self.assertTrue(base.materially_differs(combat_profile(self.client(speed=0.9))))
         self.assertTrue(base.materially_differs(None))
 
+    @staticmethod
+    def deplete(client, points=10):
+        client.state.depletion_points, client.state.depletion_points_known = points, True
+        client.state.place_item(
+            Item(901, name="depletion", item_type=c.TYPE_FORCE), client.state.player_tag)
+        return client
+
+    def test_no_ranking_or_rating_is_made_while_she_waits_for_a_cure(self):
+        # Live, on 2026-12-24: a run for ten lost stat points replaced her
+        # ranking, and she followed it for ten minutes after the cure.
+        async def scenario():
+            now = [1000.0]
+            analyzer = self.analyzer(clock=lambda: now[0])
+            with patch.object(analyzer, "_poll_encounters", return_value=False) as rate:
+                self.assertTrue(analyzer.poll(self.client()))
+                await analyzer._task
+                now[0] += analyzer.MIN_INTERVAL_SECONDS + 1
+                polled = analyzer.poll(self.deplete(self.client(dam=30)))
+                await analyzer._task
+                self.assertFalse(polled)
+                rate.assert_not_called()
+                # Cured: the ranking she had still holds.
+                self.assertFalse(analyzer.poll(self.client()))
+                self.assertEqual(analyzer.runs, 1)
+
+        asyncio.run(scenario())
+
+    def test_a_ranking_for_the_cure_funding_farm_is_replaced_after_the_cure(self):
+        from . import navigation
+
+        async def scenario():
+            now = [1000.0]
+            analyzer = self.analyzer(clock=lambda: now[0])
+            with patch.object(analyzer, "_poll_encounters", return_value=False):
+                with patch.object(navigation, "cure_funding_farm", return_value=True):
+                    self.assertTrue(analyzer.poll(self.deplete(self.client(dam=30))))
+                    await analyzer._task
+                    now[0] += 60
+                    # Still weakened, the interval holds.
+                    self.assertFalse(analyzer.poll(self.deplete(self.client(dam=20))))
+                self.assertTrue(analyzer.poll(self.client()))
+                await analyzer._task
+                self.assertEqual(analyzer.runs, 2)
+                # Once: from then on the interval holds again.
+                self.assertFalse(analyzer.poll(self.client(level=23)))
+
+        asyncio.run(scenario())
+
     def test_background_run_ranks_every_objective_without_blocking(self):
         async def scenario():
             now = [1000.0]
