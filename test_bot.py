@@ -40,6 +40,7 @@ from . import requirements as req
 from . import feedback as feedback_queue
 from . import unlocks
 from . import danger
+from . import dialogue_edges
 from .catalog_quest_tasks import (ApplyAtTask, ApplyGroundTask, ArrivedTask,
                                   CatalogQuestTask, DialogAtTask,
                                   AcquireContainerItemTask,
@@ -32406,12 +32407,14 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client = self.client({"xp": [trees, pocket]})
         client.config = dataclasses.replace(client.config, dialogue_edges=True)
         client.state.quests_loaded = False
+        client.quest_list_since = time.monotonic()
         circuit = self.circuit(client, trees)
         circuit.status = TaskStatus.RUNNING
 
         async def idle(*args, **kwargs):
             return False
 
+        client.clear_actions = AsyncMock()
         circuit.server_clock.sync = idle
         for name in dir(circuit):
             if name.startswith("_needs_"):
@@ -32438,6 +32441,8 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
             asyncio.run(circuit.tick(client))
         self.assertEqual(planned, [])
         self.assertEqual(client.state.farm_zone_quarantine, {})
+        # A path the server still walked for her is stopped, once.
+        client.clear_actions.assert_awaited_once()
         self.assertEqual([entry["action"] for entry in client.decision_history]
                          .count("farm-quest-list-hold"), 1)
         # The list arrives: the walk is planned.
@@ -32456,11 +32461,28 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         self.assertFalse(navigation.allow_ranged_hazard_fallback)
         self.assertEqual(client.state.farm_zone_quarantine, {})
 
+    def test_a_plan_made_without_her_quest_list_is_made_again_with_it(self):
+        # The planner worker answers later: a plan asked for on the way,
+        # before the list came, must not decide once it is there.
+        from concurrent.futures import Future
+
+        from . import planner as planner_module
+        from .navigation import PLANNING
+
+        client, circuit, navigation, _ = self.quest_list_circuit()
+        with patch.object(planner_module, "submit",
+                          side_effect=lambda *_args, **_kwargs: Future()):
+            self.assertIs(navigation._plan_off_loop(client), PLANNING)
+            navigation._route_plans._plans["route"].future.set_result(
+                ([], ValueError("no component route"), {}))
+            client.state.quests_loaded = True
+            self.assertIs(navigation._plan_off_loop(client), PLANNING)
+
     def test_a_quest_list_that_never_comes_holds_her_only_a_while(self):
         client, circuit, navigation, planned = self.quest_list_circuit()
         asyncio.run(circuit.tick(client))
         self.assertEqual(planned, [])
-        circuit._quest_list_since -= circuit.QUEST_LIST_WAIT_SECONDS + 1
+        client.quest_list_since -= dialogue_edges.JOURNAL_WAIT_SECONDS + 1
         asyncio.run(circuit.tick(client))
         self.assertEqual(planned, [False])
         self.assertTrue(navigation.allow_ranged_hazard_fallback)

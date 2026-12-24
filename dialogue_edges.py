@@ -568,11 +568,18 @@ def enabled(client: Any) -> bool:
     return bool(getattr(getattr(client, "config", None), "dialogue_edges", False))
 
 
+# Farm walks wait this long after a login for her quest list.
+JOURNAL_WAIT_SECONDS = 60.0
+
+
 def awaits_journal(client: Any, graph: Any) -> bool:
     """Whether some exit is shut to her planner only because her quest list
-    has not arrived since she logged in (UnlockState.met fails closed)."""
+    has not arrived since she logged in (UnlockState.met fails closed), and
+    that login is at most JOURNAL_WAIT_SECONDS ago."""
     return (enabled(client) and bool(getattr(graph, "gated_exits", None)) and
-            not getattr(getattr(client, "state", None), "quests_loaded", True))
+            not getattr(getattr(client, "state", None), "quests_loaded", True) and
+            time.monotonic() - getattr(client, "quest_list_since", float("-inf")) <=
+            JOURNAL_WAIT_SECONDS)
 
 
 def _refusals(client: Any, fingerprint: str, now: float) -> dict[str, dict]:

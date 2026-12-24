@@ -2353,16 +2353,16 @@ class AtrinikClient:
                 try:
                     await self._read_loop()
                 finally:
-                    quest_list.cancel()
-                    await asyncio.gather(quest_list, return_exceptions=True)
                     keepalive.cancel()
-                    # Its outcome never replaces the read loop's: a failure
-                    # of its own is only logged.
-                    outcome, = await asyncio.gather(
-                        keepalive, return_exceptions=True)
-                    if (isinstance(outcome, BaseException) and
-                            not isinstance(outcome, asyncio.CancelledError)):
-                        log.warning("keepalive task failed: %r", outcome)
+                    quest_list.cancel()
+                    # Their outcome never replaces the read loop's: a failure
+                    # of their own is only logged.
+                    outcomes = await asyncio.gather(
+                        keepalive, quest_list, return_exceptions=True)
+                    for name, outcome in zip(("keepalive", "quest list"), outcomes):
+                        if (isinstance(outcome, BaseException) and
+                                not isinstance(outcome, asyncio.CancelledError)):
+                            log.warning("%s task failed: %r", name, outcome)
             except asyncio.CancelledError:
                 raise
             except (ConnectionError, asyncio.IncompleteReadError, OSError, ProtocolError) as exc:
@@ -2413,6 +2413,8 @@ class AtrinikClient:
     # The login's request for her quest list is asked again this often until
     # the list arrives.
     QUEST_LIST_RETRY_SECONDS = 5.0
+    # When her last login asked for it (monotonic).
+    quest_list_since = float("-inf")
 
     async def _quest_list_loop(self) -> None:
         """Ask for her quest list again until it has arrived, for one
@@ -2703,6 +2705,7 @@ class AtrinikClient:
         self.heal_waiting_until = 0.0
         self.state.phase = "playing"
         self.state.quests_loaded = False
+        self.quest_list_since = time.monotonic()
         self.state.inventories.setdefault(self.state.player_tag, [])
         await self.emit("playing", {
             "name": self.state.player_name, "tag": self.state.player_tag,
