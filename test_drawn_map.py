@@ -409,6 +409,14 @@ class MapPlaceTests(unittest.TestCase):
             page.gl = {}; await now(); draw(); out.push(said());
         """), [[self.BROKEN, True, 1], [self.BROKEN, True, 1], ["", False, 0]])
 
+    def test_there_is_never_a_second_one(self):
+        # Try again during a retry, and once more when the map is there.
+        self.assertEqual(self.run_page("""
+            openings.push(1, 2, 3);
+            await Promise.all([openMap(), openMap()]); out.push(openings.length);
+            await openMap(); out.push(openings.length);
+        """), [2, 2])
+
     def test_a_browser_without_what_it_needs_is_told_so(self):
         for lack in ("page.gl = null", "page.wasm = undefined"):
             self.assertEqual(self.run_page(lack + "; await openMap(); out.push(said());"), [[self.UNABLE, True, 0]])
