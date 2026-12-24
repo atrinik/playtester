@@ -3,7 +3,7 @@
 // app.js says so in the map's place.
 import { Watch } from "/watch/watch.js";
 
-const POLL_MS = 250, AWAY_MS = 5000;
+const POLL_MS = 250, AWAY_MS = 5000, MISSES = 8;
 const text = async path => {
   const r = await fetch(path, { cache: "no-store" });
   if (!r.ok) throw Error(`${path}: ${r.status}`);
@@ -26,9 +26,9 @@ export function parseScene(buffer) {
 }
 
 // `place(element)` puts the map on the page; `shown()` tells whether anyone
-// sees it; `pointed`, `chosen` and `failed` are those of Watch, with the
-// path of her map before the square.
-export async function openDrawnMap({ place, shown, pointed, chosen, failed }) {
+// sees it; `none` tells that she is on no map yet; `pointed`, `chosen` and
+// `failed` are those of Watch, with the path of her map before the square.
+export async function openDrawnMap({ place, shown, none, pointed, chosen, failed }) {
   const read = () => Promise.all([text("/api/scene/bmaps"), text("/api/scene/anims")]);
   const ask = async since => {
     const r = await fetch(`/api/scene${since ? `?epoch=${since.epoch}&after=${since.next}` : ""}`, { cache: "no-store" });
@@ -37,7 +37,7 @@ export async function openDrawnMap({ place, shown, pointed, chosen, failed }) {
   };
   let { epoch } = await ask(); // Before the lists, so that they are never older.
   let [faces, animations] = await read();
-  let watch = null, size = "", at = null, path = "", stopped = false, timer = 0, trouble = 0, polled = 0;
+  let watch = null, size = "", at = null, path = "", stopped = false, timer = 0, trouble = 0, polled = 0, missed = 0;
   const wanted = { target: undefined, marked: undefined, names: true };
   const stop = () => { stopped = true; clearTimeout(timer); if (watch) watch.stop(); watch = null; };
   const fail = reason => { if (!stopped) { stop(); failed(reason); } };
@@ -56,7 +56,8 @@ export async function openDrawnMap({ place, shown, pointed, chosen, failed }) {
       failed: fail,
     });
     // The scene does not notice that its graphics are gone; it would stand still.
-    watch.element.addEventListener("webglcontextlost", () => fail("the graphics were reset"), true);
+    const mine = watch;
+    mine.element.addEventListener("webglcontextlost", () => { if (watch === mine) fail("the graphics were reset"); }, true);
     Object.assign(watch, wanted);
     place(watch.element);
   }
@@ -67,7 +68,11 @@ export async function openDrawnMap({ place, shown, pointed, chosen, failed }) {
     const scene = await ask(at);
     if (stopped) return;
     polled = Date.now();
-    if (!scene.width) { at = null; return; } // No map yet: she is not in the game.
+    if (!scene.width) { // She is not in the game.
+      at = null;
+      if (!watch) none();
+      return;
+    }
     if (epoch !== scene.epoch) {
       // The bot may have started again with other content, where the numbers
       // of faces and animations mean something else.
@@ -94,8 +99,9 @@ export async function openDrawnMap({ place, shown, pointed, chosen, failed }) {
       if (scene.fresh && (trouble += 1) > 2) fail(e.message);
     }
   }
-  // A poll that fails is the dashboard being away, as for the others.
-  const tick = () => poll().catch(() => {}).finally(() => { if (!stopped) timer = setTimeout(tick, POLL_MS); });
+  // A poll that fails is the dashboard being away, as for the others: what is
+  // drawn stays. With nothing drawn yet, that is a failure like any other.
+  const tick = () => poll().then(() => (missed = 0), e => { if (!watch && (missed += 1) > MISSES) fail(e.message); }).finally(() => { if (!stopped) timer = setTimeout(tick, POLL_MS); });
   tick();
   return {
     stop,

@@ -67455,7 +67455,7 @@ from .test_agenda import (ExploreChoiceTests, OutingTests,  # noqa: E402,F401
                           TriesTests, WayHomeTests)
 
 # The dashboard's drawn map (test_drawn_map.py).
-from .test_drawn_map import (DrawnMapPageTests, DrawnMapRouteTests,  # noqa: E402,F401
+from .test_drawn_map import (DrawnMapPageTests, DrawnMapRouteTests, MapPlaceTests,  # noqa: E402,F401
                              SceneFeedTests)
 # The dashboard's three controls (test_three_controls.py).
 from .test_three_controls import (AutoplayDetailTests, CommandBarTextTests,  # noqa: E402,F401

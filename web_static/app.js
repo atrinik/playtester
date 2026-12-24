@@ -457,12 +457,15 @@ function renderCharacter() {
 // One drawing, on the Live view or, small, on the Mind view.
 const MAP_RETRY_MS = 10000;
 let drawn = null, mapOpening = false, mapRetry = 0;
-let mapAble = null; // Whether this browser has what the map needs, once asked.
+let mapDrew = false; // Whether this browser has shown one: then it can.
+let mapTrouble = false; // From a failure until the next map: its note stays meanwhile.
 function placeMap(element) {
   const home = mindShown() ? $("#m-map-open") : $("#map-wrap");
   if (element.parentElement === home) return;
   home.prepend(element);
   tipFor(null);
+  mapDrew = true;
+  mapTrouble = false;
   mapNote("");
 }
 function showOnMap() {
@@ -475,27 +478,35 @@ function showOnMap() {
     marked: goSquare && goSquare.map === m.path ? [goSquare.x, goSquare.y] : undefined,
   });
 }
-// What stands in the map's place while there is none.
+// What stands in the map's place while there is none. The small map is a
+// button, so what it says goes into its name.
 function mapNote(text, again = false) {
+  $("#map-again").hidden = !again;
+  if ($("#map-note p").textContent === text) return;
   $("#map-note").hidden = $("#m-map-note").hidden = !text;
   $("#map-note p").textContent = $("#m-map-note").textContent = text;
-  $("#map-again").hidden = !again;
+  $("#m-map-open").setAttribute("aria-label", text ? `Open the live map. ${text}` : "Open the live map");
+}
+function canDraw() {
+  const gl = window.WebAssembly && document.createElement("canvas").getContext("webgl2");
+  if (gl) gl.getExtension("WEBGL_lose_context")?.loseContext();
+  return !!gl;
 }
 function mapFailed(reason) {
   console.warn("the map:", reason);
   drawn = null;
+  mapTrouble = true;
   tipFor(null);
-  mapAble ??= !!window.WebAssembly && !!document.createElement("canvas").getContext("webgl2");
-  if (!mapAble) return mapNote("The map cannot be drawn in this browser: it needs WebGL 2 and WebAssembly. Everything else on this page still works.");
-  mapNote("The map is not working. It is tried again every few seconds. Everything else on this page still works.", true);
+  mapNote("The map is not working. It is tried again every few seconds; if that does not help, reload the page. Everything else here still works.", true);
   clearTimeout(mapRetry);
   mapRetry = setTimeout(openMap, MAP_RETRY_MS);
 }
 async function openMap() {
   clearTimeout(mapRetry);
   if (drawn || mapOpening) return;
+  if (!mapDrew && !canDraw()) return mapNote("The map cannot be drawn in this browser: it needs WebGL 2 and WebAssembly. Everything else here still works.", true);
   mapOpening = true;
-  mapNote("Loading the map…");
+  if (!mapTrouble) mapNote("Loading the map…");
   try {
     const { openDrawnMap } = await import("/drawn_map.js");
     drawn = await openDrawnMap({
@@ -503,9 +514,9 @@ async function openMap() {
       shown: () => (mindShown() ? $("#m-map-open") : $("#map-wrap")).offsetParent !== null,
       pointed: (_, square, x, y) => tipFor(square, x, y),
       chosen: (path, square) => chooseSquare(path, square.x, square.y),
+      none: () => { mapTrouble = false; mapNote("She is not on a map yet."); },
       failed: mapFailed,
     });
-    mapNote("She is not on a map yet.");
     showOnMap();
   } catch (e) { mapFailed(e.message); } finally { mapOpening = false; }
 }
@@ -523,7 +534,7 @@ function tipFor(t, x, y) {
 }
 // Only chosen: she goes once Go here is pressed.
 function chooseSquare(map, x, y) {
-  goSquare = { map, x, y, text: `Square ${x}, ${y} · ${(live.map.path === map && clean(live.map.name)) || map}` };
+  goSquare = { map, x, y, text: `Square ${x}, ${y} · ${((live.map || {}).path === map && clean(live.map.name)) || map}` };
   $("#go-place").value = goSquare.text;
   showOnMap();
 }
@@ -1525,7 +1536,7 @@ function setView(view, save = true, init = false) {
   document.body.classList.toggle("view-live", !showMind);
   $$("[data-view]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.view === (showMind ? "mind" : "live"))));
   if (save) { try { localStorage.setItem(VIEW_KEY, showMind ? "mind" : "live"); } catch { /* private mode: not kept */ } }
-  if (showMind) { mind.slowSig = ""; mind.nowSig = ""; renderMindNow(); renderMindSlow(); renderMindGuidance(); pollMind(true); return; }
+  if (showMind) { mind.slowSig = ""; mind.nowSig = ""; renderMindNow(); renderMindSlow(); renderMindGuidance(); pollMind(true); showOnMap(); return; }
   // Back to the map: it refits, and an open panel refreshes (and an open
   // Chat panel is read), as when a drawer opens. At load, classes only:
   // the panels poll on their own once the script has loaded.

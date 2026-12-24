@@ -71,8 +71,9 @@ of the page goes on.
 
 | What happened | What the page does |
 | --- | --- |
-| The browser has no WebGL 2 or no WebAssembly | Says that the map needs them |
-| Anything else: a download failed, the browser took the graphics away, the scene broke | Says that the map is not working, tries again every 10 s, and has a **Try again** button |
+| The browser has no WebGL 2 or no WebAssembly | Says that the map needs them, with a **Try again** button |
+| Anything else: a download failed, the browser took the graphics away, the scene broke | Says that the map is not working, tries again every 10 s, and has the button too |
+| Scene requests fail once a map shows | Keeps the last picture, as the rest of the page does while the bot is away |
 
 ## Cost
 
