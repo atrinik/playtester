@@ -14632,6 +14632,7 @@ class BuyShopUpgradeTask(BotTask):
             candidate.extra["gear_examine"] = {
                 "name": candidate.name,
                 "base": base_to_json(parse_description(shown) or BaseStats()),
+                "text": answer.strip()[:120],
                 "at": time.time()}
         quality = re.search(
             r"Qua:\s*(\d+)\s+Con:\s*(Indestructible|\d+)",

@@ -387,6 +387,9 @@ class AtrinikClient:
     BANK_BALANCE_CACHE_SECONDS = 6 * 60 * 60
     # Prometheus activity metrics; None on a client built without __init__.
     metrics: BotMetrics | None = None
+    # Her name and items at the last logout, until the next login's
+    # inventory is in (_handle_player, _handle_item).
+    gear_before: tuple[str, list[Item]] = ("", [])
 
     """Maintains a live state model and exposes typed game actions."""
 
@@ -2677,6 +2680,10 @@ class AtrinikClient:
 
     async def _handle_player(self, cur: Cursor, raw: bytes) -> None:
         previous_tag = self.state.player_tag
+        if self.state.inventory_replay_complete:
+            # What she had at logout, for GearExaminer.carry_over; a login
+            # cut short before its inventory came keeps the last one.
+            self.gear_before = (self.state.player_name, self.state.inventory)
         self.state.player_tag = cur.u32()
         # A new login: the server closed every open container at logout
         # (player.c container_close), but that close never reached this
@@ -2736,6 +2743,9 @@ class AtrinikClient:
         self._server_release_pending = False
         release = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
         if release != self.state.server_release:
+            if self.state.server_release is not None:
+                from .equipment import gear_examiner
+                gear_examiner(self).forget(self)
             self.state.server_release = release
             self.record_action("server-release", "v{}.{}.{}".format(*release))
 
@@ -4366,6 +4376,10 @@ class AtrinikClient:
                 apply_action = cur.u8()
                 # Virtual ground paginator. Preserve a stable synthetic ID.
                 tag = -(apply_action + 1)
+            if completes_player_replay and not self.state.inventory_replay_complete:
+                # A login: a restarted server may give an old tag to another
+                # item, which must not get the old one's examine data.
+                self.state.remove_item(tag)
             item = self.state.items.get(tag, Item(tag=tag))
             item.extra["apply_action"] = apply_action
             flags = (c.UPD_FLAGS | c.UPD_WEIGHT | c.UPD_FACE | c.UPD_DIRECTION |
@@ -4379,6 +4393,12 @@ class AtrinikClient:
             self.state.inventories[tag] = nested.pop(tag)
         self._drop_nested(nested, {item.tag for item in changed})
         if completes_player_replay:
+            if not self.state.inventory_replay_complete:
+                name, before = self.gear_before
+                self.gear_before = ("", [])
+                if name == self.state.player_name:
+                    from .equipment import gear_examiner
+                    gear_examiner(self).carry_over(self, before)
             self.state.inventory_replay_complete = True
             self._forget_cured_depletion()
         await self.emit("items", changed)
