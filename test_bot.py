@@ -39620,8 +39620,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=68", page)
-        self.assertIn(b"/style.css?v=32", page)
+        self.assertIn(b"/app.js?v=69", page)
+        self.assertIn(b"/style.css?v=33", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -43033,8 +43033,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=68", html)
-        self.assertIn("/style.css?v=32", html)
+        self.assertIn("/app.js?v=69", html)
+        self.assertIn("/style.css?v=33", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
         html, script, css = self.static()
