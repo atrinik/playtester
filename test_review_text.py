@@ -135,7 +135,8 @@ class ReviewAnswerTests(unittest.TestCase):
                      "A tenth of her time went.", "She lost a fifth of it.",
                      "It fell fourfold.", "It cost a twelfth.", "It cost a twentieth.",
                      "It fell sixfold.", "It was a one-hour stall.", "It took a single hour.",
-                     "She lost an entire hour.", "She died once.", "One death cost her most.",
+                     "She lost an entire hour.", "She died once.", "It happened once at the mill.",
+                     "One death cost her most.",
                      "She lost one level.", "She died a second time.",
                      "She lost another hour.", "It took a good hour.", "It took a week.",
                      "It quadrupled.", "It fell by a sixteenth.", "It cost a trillion.",
@@ -148,6 +149,7 @@ class ReviewAnswerTests(unittest.TestCase):
                      "She doubled back often.", "Fortunately the fortress was near.",
                      "The half-day went well.", "Her XP per hour fell.",
                      "Her weight was often too much.", "She fled at once.",
+                     "She may leave once her bags are full.", "Once there she stood still.",
                      "It was a half-day of farming."):
             with self.subTest(said):
                 self.assertEqual(checked(summary=said)[0]["summary"], said)

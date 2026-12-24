@@ -75,12 +75,14 @@ RULES = {"held": "held on the spot by blows from something not in view",
          "idle": "standing still with nothing to wait for"}
 # A figure, in digits or in words. "XP an hour", "half-day", "back and
 # forth" and "doubled back" are none. The words are the usual ones, not all.
+# "Once" counts at the end of a clause, not as in "once her bags are full".
 _NUMBER = re.compile(
     r"\d|%|\b(?:zero|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
     r"|(?:thir|four|fif|six|seven|eigh|nine)teen"
     r"|(?:twen|thir|for|fif|six|seven|eigh|nine)t(?:y|ies)"
     r"|dozens?|hundreds?|thousands?|millions?|billions?|trillions?|percent(?:age)?|couple"
-    r"|half(?![- ]days?\b)|halve[ds]?|thirds?|quarters?|(?<!at )once|twice|thrice|second time"
+    r"|half(?![- ]days?\b)|halve[ds]?|thirds?|quarters?|(?<!at )once(?=\s*(?:[.,;:!?)]|$)"
+    r"|\s+(?:in|on|at|during|while|for)\b)|twice|thrice|second time"
     r"|(?:four|fif|six|seven|eigh|nin|ten|eleven|twelf|hundred|thousand)ths?"
     r"|(?:thir|four|fif|six|seven|eigh|nine)teenths?"
     r"|(?:twen|thir|for|fif|six|seven|eigh|nine)tieths?"
