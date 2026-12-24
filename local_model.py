@@ -145,6 +145,35 @@ class BackgroundGate:
 BACKGROUND_GATE = BackgroundGate()
 
 
+class LargeSlot:
+    """The chat's key serves one request at a time, and background work on
+    the large model uses it too (her journal's large pages, the daily
+    digest, the review's words). One of them at a time, and none while the
+    owner chats (``chatting``); the chat waits for the one that runs
+    (``running``). Thread-safe; never blocks."""
+
+    def __init__(self, chatting: Callable[[], bool] = lambda: False):
+        self.chatting = chatting
+        self._lock = threading.Lock()
+        self.running = False
+
+    def free(self) -> bool:
+        return not self.running and not self.chatting()
+
+    def take(self) -> bool:
+        """Whether the caller may send now; it must ``release`` after."""
+        if self.chatting():
+            return False
+        with self._lock:
+            if self.running:
+                return False
+            self.running = True
+            return True
+
+    def release(self) -> None:
+        self.running = False
+
+
 class ConfigError(ValueError):
     """The configured endpoint or key file cannot be used."""
 

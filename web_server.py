@@ -47,7 +47,8 @@ from .navigation import (analyzer_farm_choice, analyzer_spot_legs, effective_far
                          ShopUpgradeSweepTask, WorldGraph, key_hunt_retry_at)
 from . import route_blocks
 from . import terrain
-from . import embeddings, internals, journals, knowledge, knowledge_links, route_events, route_shadow, sera_chat, storage
+from . import (embeddings, internals, journals, knowledge, knowledge_links, review,
+               route_events, route_shadow, sera_chat, storage)
 from .choices import ChoiceBroker
 from .interpreter import NullInterpreter
 from .memory import KNOWLEDGE_READ_LIMIT, BotMemory
@@ -218,6 +219,15 @@ def _journal_status(client: Any) -> dict[str, Any]:
     writer = getattr(client, "journals", None)
     try:
         return writer.status() if writer is not None else {"active": False}
+    except Exception:
+        return {"active": False}
+
+
+def _review_status(client: Any) -> dict[str, Any]:
+    """The counters of the review's model (review_text.py), or off."""
+    reviewer = getattr(client, "reviewer", None)
+    try:
+        return reviewer.status() if reviewer is not None else {"active": False}
     except Exception:
         return {"active": False}
 
@@ -2139,7 +2149,12 @@ class WebControlServer:
                                      character, timeout=KNOWLEDGE_READ_TIMEOUT, **wanted))
                 except sqlite3.OperationalError:
                     busy = True
-                return _json_bytes({key: found, "busy": busy})
+                if scene:
+                    return _json_bytes({key: found, "busy": busy})
+                return _json_bytes({key: found, "busy": busy, "names": {
+                    path: review.place_name(self.graph, path)
+                    for row in found for path in review.maps(row)},
+                    "writer": _review_status(self.client)})
 
             await self._reply(writer, 200, await asyncio.to_thread(reviews))
             return

@@ -375,8 +375,11 @@ class FakeDashboard:
                 {"code": "stall", "subject": "idle /m", "events": [1], "figures": {
                     "map": "Mallory's cellar"}}], "previous": [{}], "deaths": [
                     {"id": 4, "map": "/m", "cause": "Mallory", "xp_lost": 5}], "better": [
-                    {"code": "offline", "subject": "", "now": "gone", "figures": {}}]}],
-                       "busy": False}
+                    {"code": "offline", "subject": "", "now": "gone", "figures": {}}],
+                "text": {"summary": "Mallory was slow.", "readings": {"f1": "x"}, "suggestions": [
+                    {"findings": ["f1"], "text": "Look.", "measures": ["deaths"]}],
+                         "model": "m", "at": 1.0}}],
+                       "names": {}, "writer": {}, "busy": False}
         elif path == "/api/knowledge":
             payload = {"observations": [], "facts": [
                 {"kind": "key-name", "subject": "door:/m:2,2", "value": "brass key",
@@ -648,7 +651,9 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.read("get_reviews"))["reviews"], [{
             "id": 1, "recalls": [], "deaths": [
                 {"map": "/m", "cause": "<player>", "xp_lost": 5}], "findings": [{"code": "stall", "figures": {"map": "<player>'s cellar"}}],
-            "since_last_report": {"gone": ["offline"]}}])
+            "since_last_report": {"gone": ["offline"]}, "model_text_not_checked": {
+                "summary": "<player> was slow.", "suggestions": [
+                    {"findings": ["f1"], "text": "Look.", "measures": ["deaths"]}]}}])
         # Without the names nothing is read.
         self.fake.terms_status = 503
         before = len(self.fake.requests)

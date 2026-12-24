@@ -62,7 +62,8 @@ two on tablets and one on phones. The cards, in reading order:
 3. **How she did**: her latest half-day review (docs/REVIEW.md), read-only,
    with Older and Newer. The findings that cost most time come first, each
    with its figures; "What it looked like" opens a stall's snapshot. "All
-   figures" holds the tables.
+   figures" holds the tables. The large model's summary, readings and
+   suggestions stand beside them in slanted text, marked as not checked.
 4. **Knowledge graph**: grouped by region and place (see "The knowledge
    graph" below). All of it is drawn; zoom in for names, tap a node or a
    link to see what she knows about it. Kind chips hide or show each kind.
@@ -75,7 +76,7 @@ two on tablets and one on phones. The cards, in reading order:
 7. **Combat**: her danger outlook, the hostiles she rates, her combat
    lessons (tactic, reason and how long it lasts) and her recent deaths.
 8. **Model calls**: one row for each model user (interpreter, choices,
-   leads, lessons, journal, chat and embeddings), with its sent, answered
+   leads, lessons, journal, review, chat and embeddings), with its sent, answered
    and error counts and its last error.
 9. **Feedback**: what she queued or filed, with its status and issue link.
 10. **Guidance**: the owner's hints, goals, told facts and overrides

@@ -10,13 +10,14 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from unittest import mock
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
 from . import journals, knowledge
 from .knowledge_links import Atlas, Region
-from .local_model import BackgroundGate
+from .local_model import BackgroundGate, LargeSlot
 from .memory import BotMemory
 
 REGIONS = {"isle": Region("isle", "Moss Isle"),
@@ -369,15 +370,15 @@ class JournalWriterTests(unittest.TestCase):
             start_journals(client, args, SimpleNamespace(nodes={}))
             self.assertEqual(hasattr(client, "journals"), active)
         self.addCleanup(client.journals.stop)
-        self.assertFalse(client.journals.chatting())  # the chat is built later
+        self.assertFalse(client.journals.slot.chatting())  # the chat is built later
         client.owner_chat = SimpleNamespace(in_use=lambda: True)
-        self.assertTrue(client.journals.chatting())
+        self.assertTrue(client.journals.slot.chatting())
         self.assertEqual((client.journals.model, client.journals.big_model, client.journals.level()),
                          ("small", "large", 66))
 
     def test_large_pages_wait_while_the_owner_chats(self):
         chatting = [True]
-        writer = self.writer(chatting=lambda: chatting[0])
+        writer = self.writer(slot=LargeSlot(lambda: chatting[0]))
         self.run_for(writer)
         self.assertEqual({host for host, _ in self.asked}, {SMALL})
         self.assertLessEqual(writer.step(), journals.CHAT_WAIT_SECONDS)
@@ -385,18 +386,34 @@ class JournalWriterTests(unittest.TestCase):
         self.run_for(writer)
         self.assertEqual(len(self.pages()), 7)
 
+    def test_a_large_page_waits_for_other_work_on_the_slot(self):
+        slot = LargeSlot()
+        self.assertTrue(slot.take())
+        writer = self.writer(slot=slot)
+        self.run_for(writer)
+        self.assertEqual({host for host, _ in self.asked}, {SMALL})
+        slot.release()
+        # Taken between her look and the request: the page is kept for later.
+        with mock.patch.object(slot, "free", return_value=True):
+            slot.take()
+            self.assertEqual(writer.step(), journals.CHAT_WAIT_SECONDS)
+            slot.release()
+            self.now += journals.CHAT_WAIT_SECONDS
+            writer.step()
+        self.assertIn(LARGE, {host for host, _ in self.asked})
+
     def test_a_large_page_under_way_shows(self):
         seen = []
 
         def transport(url, *rest):
-            seen.append(("large" in url, writer.large_running))
+            seen.append(("large" in url, writer.slot.running))
             return self.transport(url, *rest)
 
         writer = self.writer(transport=transport)
         self.run_for(writer)
         self.assertTrue(all(large == running for large, running in seen), seen)
         self.assertEqual({large for large, _ in seen}, {True, False})
-        self.assertFalse(writer.large_running)
+        self.assertFalse(writer.slot.running)
 
     def test_without_a_chat_model_the_interpreters_writes_every_page(self):
         self.run_for(self.writer(big_url="", big_model=""))

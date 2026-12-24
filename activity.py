@@ -88,7 +88,7 @@ TRIP_MONEY_SECONDS = 120.0
 MODELS_SECONDS = 600.0
 # The clients' model users, and the counters each one's status() may have.
 MODEL_USERS = ("interpreter", "leads", "journals", "combat_lessons", "choices",
-               "embeddings", "owner_chat")
+               "embeddings", "owner_chat", "reviewer")
 MODEL_COUNTERS = ("sent", "answered", "no_answer", "errors")
 
 # Writing.

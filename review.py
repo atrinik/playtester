@@ -60,6 +60,22 @@ AROUND_FARM = frozenset({"town", "travel", "errand"})
 Row = dict[str, Any]
 
 
+def place_name(graph: Any, path: str) -> str:
+    """A map's name, else the end of its path in words; what is no path
+    (most farms) is a name already."""
+    if not path.startswith("/"):
+        return path
+    node = (getattr(graph, "nodes", None) or {}).get(path)
+    name = " ".join(str(getattr(node, "name", "") or "").split())
+    return name or path.rstrip("/").rpartition("/")[2].replace("_", " ")
+
+
+def maps(report: Row) -> set[str]:
+    """The maps its findings name."""
+    return {str(finding["figures"]["map"]) for part in ("findings", "better")
+            for finding in report.get(part) or () if (finding.get("figures") or {}).get("map")}
+
+
 def _minutes(seconds: float) -> float:
     return round(seconds / 60.0, 1)
 
@@ -536,8 +552,10 @@ class Reviewer:
     record, and never on the loop."""
 
     def __init__(self, store: Callable[[], Any], character: Callable[[], str],
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time, explainer: Any = None):
         self.store, self.character, self.clock = store, character, clock
+        # The large model's words on a report (review_text.Explainer).
+        self.explainer = explainer
         self.written = self.failures = 0
         self._told = float("-inf")
         self._done: tuple[str, float] | None = None
@@ -552,10 +570,26 @@ class Reviewer:
     def stop(self) -> None:
         self._stop.set()
 
+    def status(self) -> dict[str, Any]:
+        """Its model's counters, or off (activity.MODEL_USERS)."""
+        return self.explainer.status() if self.explainer is not None else {"active": False}
+
+    def explain(self) -> bool:
+        """Ask for the words of the newest report, while it is the latest."""
+        character = self.character()
+        if self.explainer is None or not character:
+            return False
+        return self.explainer.step(self.store(), character, oldest=self._due())
+
+    def _due(self) -> float:
+        """When the latest report due ended."""
+        return (self.clock() - SETTLE_SECONDS) // WINDOW_SECONDS * WINDOW_SECONDS
+
     def _run(self) -> None:
         while not self._stop.wait(CHECK_SECONDS):
             try:
                 self.step()
+                self.explain()
             except Exception as error:
                 # Tried again in a minute: a locked database, mostly.
                 self.failures += 1
@@ -568,7 +602,7 @@ class Reviewer:
         """Write the latest report due, if it is missing. After a time off
         only the latest one, not each one missed."""
         character = self.character()
-        until = (self.clock() - SETTLE_SECONDS) // WINDOW_SECONDS * WINDOW_SECONDS
+        until = self._due()
         if not character or self._done == (character, until):
             return False
         store, since = self.store(), until - WINDOW_SECONDS

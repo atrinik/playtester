@@ -1,7 +1,7 @@
 # Sera's twice-daily review
 
-Steps 1 and 2, the activity record (`activity.py`) and the computed report
-(`review.py`), are built. Step 3 is a design and nothing of it exists yet.
+All three steps are built: the activity record (`activity.py`), the computed
+report (`review.py`) and the model's text (`review_text.py`).
 
 ## In short
 
@@ -235,63 +235,73 @@ by a second model.
 
 ## Step 3: the model's text
 
+`review_text.Explainer` asks once for each report, on the reviewer's thread.
+
 ### What the model gets and gives
 
-It gets the report as short JSON: the figures, the findings and, for the three
-costliest stalls, a summary made by code (rule, place, creatures, most frequent
-actions). It never gets raw messages, chat or journal pages.
+It gets the report as plain lines (`notes`): the figures, the findings and, for
+the three costliest stalls, a summary made by code (rule, place, creatures, most
+frequent actions, how it ended). The findings come first, since the end is what
+is cut. It never gets raw messages, chat or journal pages.
 
 It answers with JSON only:
 
-- **`summary`:** how the half-day went, at most 120 words.
 - **`readings`:** for a finding id, one or two sentences on what it may mean.
-- **`suggestions`:** at most 3. Each names its finding ids, says what to look at
-  or try, and what figure would show that it worked.
+- **`suggestions`:** at most 3. Each names its finding ids and says what to look
+  at or try. Code adds the figure of the next report that would show that it
+  worked (`MEASURES`): in trials the model picked some that did not fit.
+- **`summary`:** how the half-day went, at most 120 words.
 
 ### Checks on the answer
 
 - A reading or suggestion with an unknown finding id is dropped.
-- **No figures from the model.** A sentence with a digit is dropped. The page
-  prints each finding's figures beside the text.
+- **No figures from the model.** A sentence with a number is dropped, in digits
+  or in words ("nine minutes", "nearly an hour"). A digit within a name of the
+  report (a farm called "ruins 0303") is no figure. The page prints each
+  finding's figures beside the text.
 - `journals.grounded` drops sentences with a name the report doesn't hold.
 - If no usable summary is left, the report stays as computed.
 
 These checks can't catch a wrong cause in plain words. So the page labels the
 text "a model's reading, not checked", and always shows the evidence. In the
 days before this design every real cause was found in the code, so expect
-hints, not diagnoses.
+hints, not diagnoses. In trials on real samples the readings mostly said the
+finding again in other words.
 
 ### Which model
 
 - **`large`, through the chat's endpoint and key,** as the journal's place pages
-  use now. No new endpoint, key, flag or gateway change.
+  use now. No new endpoint, key, flag or gateway change. Without a chat model
+  the reports have no text.
 - **It fits an 8k context.** At most 6,000 characters in and 4,096 tokens
   out, with the prompt.
-- **It yields.** It waits while the owner chats. The chat's key serves one
-  request at a time, and today the chat only knows of the journal's large pages,
-  not the daily digest. So the journal, the digest and the review get one shared
-  gate, which the chat checks.
-- **If it fails** it tries again each hour until the next report. The computed
-  report is already on the page and doesn't wait.
+- **It yields.** The chat's key serves one request at a time. So the journal's
+  large pages, the daily digest and the review share one slot
+  (`local_model.LargeSlot`). None of them starts while the owner chats or for 5
+  minutes after, and the chat waits for the one that runs, 90 s at most.
+- **If it fails** it tries again each hour until the next report. After three
+  answers of no use it leaves that report alone. The computed report is already
+  on the page and doesn't wait.
 
 ## Where the owner sees it
 
 - **The dashboard's Mind page** gets a "How she did" card after "Decisions": the
   latest report, with older ones to page through. Findings come first, each with
-  its figures, its evidence and, with step 3, its reading. It is read-only, by the owner
+  its figures, its evidence and the model's reading. It is read-only, by the owner
   decision that Start, Stop and Go here are the only controls.
 - **`GET /api/reviews`** gives the newest report, `?limit=N` more of them,
   `&before=ID` those before one, and `?scene=ID` one stall scene.
 - **The Sera chat and MCP** get one read tool, `get_reviews`, screened with her
-  private names like the others. An agent session can start from a finding and
-  its scene.
+  private names like the others. It gives the model's summary and suggestions,
+  marked as not checked, but not its readings: a reader there can look at the
+  evidence. An agent session can start from a finding and its scene.
 - **Operator help:** the page marks the report as the dashboard marks her
   progress today. The recorder never reads operator-assist state, which her
   rules forbid, and that mark is for all time, not one report.
 - **No message is sent** to a phone, email or chat.
 
-Reports go in a `reviews` table: the figures and the findings, and with step 3
-the text and which model wrote it. The newest 120 are kept, about two months.
+Reports go in a `reviews` table: the figures and the findings, and the text
+with the model that wrote it. The newest 120 are kept, about two months.
 
 ## What it must never do
 

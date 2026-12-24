@@ -765,6 +765,21 @@ class LeadReaderTests(unittest.TestCase):
         # The digest is not a text the reader reads, nor lore.
         self.assertNotIn(leads.DIGEST, knowledge.KINDS)
 
+    def test_the_digest_leaves_the_slot_to_the_chat_and_reads_on(self):
+        from .local_model import LargeSlot, endpoint_url
+        chatting = [True]
+        reader = self.reader
+        reader.slot = LargeSlot(lambda: chatting[0])
+        reader.digest_url, reader.digest_model = endpoint_url("http://chat.lab:4000/v1"), "large"
+        self.answer({"summary": "s", "leads": []})
+        reader.step()
+        self.assertEqual(self.sent[-1][1]["model"], "medium")
+        chatting[0] = False
+        self.now[0] += reader.pace
+        self.replies.append((200, _completion("Today I heard of an old mill to the north.")))
+        reader.step()
+        self.assertEqual((self.sent[-1][1]["model"], reader.slot.running), ("large", False))
+
     def test_a_digest_the_large_model_cannot_give_waits_an_hour(self):
         from . import leads
         from .local_model import endpoint_url

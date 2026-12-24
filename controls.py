@@ -666,11 +666,21 @@ async def get_reviews(backend, args):
         for item in row.pop("better", None) or ():
             since.setdefault(item["now"], []).append(f"{item['code']} {item['subject']}".strip())
         row["since_last_report"] = since
+        # The readings of single findings stay on the page: a reader here
+        # can look at the evidence.
+        text = row.pop("text", None)
+        if text:
+            row["model_text_not_checked"] = {
+                "summary": text.get("summary"), "suggestions": [
+                    {key: one.get(key) for key in ("findings", "text", "measures")}
+                    for one in text.get("suggestions") or ()]}
         for name, bulky in (("trips", ("why", "evidence")), ("versions", ("since", "until")),
-                            ("findings", ("events", "id", "severity", "subject"))):
+                            ("findings", ("events", "severity", "subject"))):
             for item in row.get(name) or ():
                 for key in bulky:
                     item.pop(key, None)
+    for unused in ("names", "writer"):
+        found.pop(unused, None)
     return {**found, "note": REVIEW_NOTE}
 
 

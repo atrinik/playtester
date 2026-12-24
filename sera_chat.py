@@ -278,8 +278,8 @@ DEFAULT_STREAM = object()
 # BUSY_MAX_WAIT seconds, or BUSY_WAIT without one (SeraChat.complete).
 BUSY_WAIT = 5.0
 BUSY_MAX_WAIT = 15.0
-# While one of her journal's large pages holds that slot, the chat waits
-# for it to end first, at most this long.
+# While background work holds that slot (local_model.LargeSlot), the chat
+# waits for it to end first, at most this long.
 PAGE_MAX_WAIT = 90.0
 # The owner is using the chat for this long after a turn (in_use).
 IN_USE_SECONDS = 300.0
@@ -1247,12 +1247,12 @@ class SeraChat:
             return len(self._queue) + self._reserved + (1 if self.busy else 0)
 
     def in_use(self) -> bool:
-        """Whether the owner chats now, or did a moment ago: her journal's
-        large pages wait then (they use the same slot)."""
+        """Whether the owner chats now, or did a moment ago: background
+        work waits then (local_model.LargeSlot)."""
         return bool(self.pending()) or time.monotonic() - self._asked_at < IN_USE_SECONDS
 
     def _page_running(self) -> bool:
-        return bool(getattr(getattr(self.client, "journals", None), "large_running", False))
+        return bool(getattr(getattr(self.client, "large_slot", None), "running", False))
 
     def status(self) -> dict[str, Any]:
         session, stage, since = self._progress
@@ -1551,8 +1551,8 @@ class SeraChat:
         more without streaming. An HTTP 429 (the gateway's one slot still
         busy, as with a request given up on) is asked once more after
         min(Retry-After, BUSY_MAX_WAIT) seconds (BUSY_WAIT without one),
-        when the deadline leaves room; a second 429 is Refused. While one
-        of her journal's large pages runs, it waits for that one first
+        when the deadline leaves room; a second 429 is Refused. While
+        background work holds the slot (LargeSlot), it waits for that first
         (PAGE_MAX_WAIT)."""
         self._asked_at = time.monotonic()
         try:

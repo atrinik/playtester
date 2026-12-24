@@ -568,12 +568,13 @@ class ReviewerTests(unittest.TestCase):
     def test_only_the_owner_reads_a_review(self):
         for path in SOURCE.glob("*.py"):
             if path.name.startswith("test_") or path.name in (
-                    "memory.py", "review.py", "web_server.py", "controls.py", "sera_chat.py"):
+                    "memory.py", "review.py", "review_text.py", "web_server.py", "controls.py", "sera_chat.py"):
                 continue
             source = path.read_text()
             for name in (".reviews(", "stall_scene(", "activity_begun", "save_review"):
                 self.assertNotIn(name, source, path.name)
-            if path.name != "cli.py":
+            # activity.py keeps the counters of its model, as of every other.
+            if path.name not in ("cli.py", "activity.py"):
                 self.assertIsNone(re.search(r"\breviewer\b|import review\b", source), path.name)
         # The report knows every activity the record can name.
         self.assertLessEqual(review.ON_FARM | review.AROUND_FARM, set(activity.ACTIVITIES))
