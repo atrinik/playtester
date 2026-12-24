@@ -125,6 +125,16 @@ class CompatibilityTests(unittest.TestCase):
                     "license": "GPL-2.0-or-later",
                     "disposition": "external",
                 },
+                "scene": {
+                    "repository": "atrinik/web-client",
+                    "release": "v1.13.0",
+                    "revision": "f" * 40,
+                    "archive": "watch.tar.gz",
+                    "url": "https://example.invalid/watch.tar.gz",
+                    "sha256": "c" * 64,
+                    "license": "MIT",
+                    "disposition": "external",
+                },
                 "farming_analyzer": {
                     "repository": "atrinik/tools",
                     "release": "v4.3.0",
@@ -294,7 +304,7 @@ class CompatibilityTests(unittest.TestCase):
         result = compatibility.preflight_lock(
             lock, opener=fake_open, verify_installed_protocol=False)
         self.assertTrue(result["ok"])
-        self.assertEqual(len(result["checks"]), 6)
+        self.assertEqual(len(result["checks"]), 7)
         self.assertEqual(
             [check["artifact"] for check in result["checks"]][-3:],
             ["atrinik_classic_protocol-5.106.0-py3-none-any.whl",
@@ -330,7 +340,7 @@ class CompatibilityTests(unittest.TestCase):
             return_value="5.49.0 wire 1085 sha256:candidate",
         ):
             compatible = compatibility.preflight_lock(lock, opener=fake_open)
-        self.assertEqual(len(compatible["checks"]), 7)
+        self.assertEqual(len(compatible["checks"]), 8)
         self.assertEqual(
             compatible["checks"][-1]["name"], "protocol.compatibility")
 
@@ -342,7 +352,7 @@ class CompatibilityTests(unittest.TestCase):
         ):
             incompatible = compatibility.preflight_lock(lock, opener=fake_open)
         self.assertFalse(incompatible["ok"])
-        self.assertEqual(len(incompatible["checks"]), 7)
+        self.assertEqual(len(incompatible["checks"]), 8)
         self.assertEqual(incompatible["checks"][-1]["status"], "error")
         self.assertIn("wire version 1080", incompatible["error"])
 

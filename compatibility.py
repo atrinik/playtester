@@ -92,7 +92,7 @@ def load_lock(path: Path | None = None) -> dict:
     if not isinstance(value.get("bundle_version"), str):
         raise CompatibilityError("compatibility lock has no bundle version")
     inputs = value.get("inputs")
-    expected_inputs = {"content", "pathfinding", "protocol"} | {
+    expected_inputs = {"content", "pathfinding", "protocol", "scene"} | {
         name for name, _ in TOOL_INPUTS}
     if not isinstance(inputs, dict) or set(inputs) != expected_inputs:
         raise CompatibilityError("compatibility lock inputs are incomplete")
@@ -127,6 +127,9 @@ def load_lock(path: Path | None = None) -> dict:
             "repository", "release", "revision", "artifact", "url", "sha256",
             "distribution",
         }),
+        ("scene", {
+            "repository", "release", "revision", "archive", "url", "sha256",
+        }),
     ):
         dependency = inputs[name]
         if not isinstance(dependency, dict) or not required.issubset(dependency):
@@ -144,7 +147,7 @@ def load_lock(path: Path | None = None) -> dict:
             valid_digest = False
         if not valid_digest:
             raise CompatibilityError(f"{name} SHA-256 is invalid")
-    for name in ("pathfinding", "protocol"):
+    for name in ("pathfinding", "protocol", "scene"):
         dependency_url = urllib.parse.urlparse(inputs[name]["url"])
         if dependency_url.scheme != "https" or not dependency_url.netloc:
             raise CompatibilityError(f"{name} URL must use HTTPS")
@@ -182,6 +185,15 @@ def _release_specs(lock: dict) -> tuple[dict, ...]:
             "artifact": inputs["pathfinding"]["archive"],
             "url": inputs["pathfinding"]["url"],
             "sha256": inputs["pathfinding"]["sha256"],
+        },
+        {
+            "name": "scene",
+            "repository": inputs["scene"]["repository"],
+            "release": inputs["scene"]["release"],
+            "revision": inputs["scene"]["revision"],
+            "artifact": inputs["scene"]["archive"],
+            "url": inputs["scene"]["url"],
+            "sha256": inputs["scene"]["sha256"],
         },
         {
             "name": "protocol",

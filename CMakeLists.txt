@@ -18,7 +18,19 @@ FetchContent_Declare(atrinik_pathfinding
     URL_HASH "SHA256=${ATRINIK_PATHFINDING_SHA256}"
     DOWNLOAD_EXTRACT_TIMESTAMP false
     SOURCE_SUBDIR pathfinding)
-FetchContent_MakeAvailable(atrinik_pathfinding)
+
+# The scene of atrinik/web-client, built, for the dashboard's drawn map
+# (docs/LIVE_MAP.md). For one built from a checkout, configure with
+# -DFETCHCONTENT_SOURCE_DIR_ATRINIK_SCENE=<web-client>/web/dist-watch.
+string(JSON ATRINIK_SCENE_URL GET
+    "${ATRINIK_DEPENDENCIES_LOCK}" inputs scene url)
+string(JSON ATRINIK_SCENE_SHA256 GET
+    "${ATRINIK_DEPENDENCIES_LOCK}" inputs scene sha256)
+FetchContent_Declare(atrinik_scene
+    URL "${ATRINIK_SCENE_URL}"
+    URL_HASH "SHA256=${ATRINIK_SCENE_SHA256}"
+    DOWNLOAD_EXTRACT_TIMESTAMP false)
+FetchContent_MakeAvailable(atrinik_pathfinding atrinik_scene)
 
 Python3_add_library(_pathfinding MODULE WITH_SOABI native/pathfinding_module.c)
 target_compile_features(_pathfinding PRIVATE c_std_17)
@@ -50,6 +62,19 @@ foreach (resource IN LISTS ATRINIK_BOT_WEB_STATIC)
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/${resource}"
         "${ATRINIK_BOT_BUILD_PACKAGE}/${resource}" COPYONLY)
 endforeach ()
+# Emptied first: the names of its files change with every version.
+file(REMOVE_RECURSE "${ATRINIK_BOT_BUILD_PACKAGE}/web_static/watch")
+file(GLOB ATRINIK_BOT_SCENE CONFIGURE_DEPENDS
+    "${atrinik_scene_SOURCE_DIR}/*.js" "${atrinik_scene_SOURCE_DIR}/*.css"
+    "${atrinik_scene_SOURCE_DIR}/*.wasm" "${atrinik_scene_SOURCE_DIR}/*.txt"
+    "${atrinik_scene_SOURCE_DIR}/LICENSE")
+if (NOT "${atrinik_scene_SOURCE_DIR}/watch.js" IN_LIST ATRINIK_BOT_SCENE)
+    message(FATAL_ERROR "The locked scene has no watch.js")
+endif ()
+foreach (source IN LISTS ATRINIK_BOT_SCENE)
+    get_filename_component(name "${source}" NAME)
+    configure_file("${source}" "${ATRINIK_BOT_BUILD_PACKAGE}/web_static/watch/${name}" COPYONLY)
+endforeach ()
 set_target_properties(_pathfinding PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${ATRINIK_BOT_BUILD_PACKAGE}")
 
@@ -74,6 +99,7 @@ install(FILES ${ATRINIK_BOT_INSTALL_SOURCES}
     DESTINATION atrinik_bot)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/web_static/"
     DESTINATION atrinik_bot/web_static)
+install(FILES ${ATRINIK_BOT_SCENE} DESTINATION atrinik_bot/web_static/watch)
 
 include(CTest)
 if (BUILD_TESTING)
