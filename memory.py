@@ -913,42 +913,43 @@ class BotMemory:
              json.dumps(value, ensure_ascii=False, separators=(",", ":")), time.time()))
 
     def save_decision(self, character: str, history: list[dict[str, Any]],
-                      logged: tuple[int, dict[str, Any]] | None = None, *,
-                      exp: int | None = None, hp: int | None = None,
-                      timeout: float = 10.0) -> tuple[int, dict[str, Any]]:
-        """Store her ledger and its newest decision's row in the long record,
-        in one transaction. ``logged`` is what the last call answered: the
-        row and the decision last written, whose repeats since are kept too.
+                      rows: list[dict[str, Any]], *, timeout: float = 10.0) -> None:
+        """Store her ledger and, in the same transaction, ``rows`` in the
+        long record. Each row holds its ledger ``record``, its ``first`` time,
+        ``exp`` and ``hp``, and its ``id`` once stored; then only its repeats
+        are updated. A failed save leaves ``rows`` as they were, for the next.
         """
-        record = history[-1]
         folded = character.casefold()
+        ids: list[int] = []
         with self._connect(timeout) as db:
             self._put(db, folded, "decisions", history)
-            if logged is not None:
-                row, last = logged
-                db.execute(
-                    """UPDATE decision_log SET last_at = ?, x = ?, y = ?, count = ?
-                       WHERE id = ?""",
-                    (last["time"], last["x"], last["y"], int(last.get("count", 1)), row))
-                if last is record:
-                    return logged
-            row = int(db.execute(
-                """INSERT INTO decision_log (server, account, character, at, last_at,
-                       action, detail, task, map, x, y, count, exp, hp)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (self.server, self.account, folded, record["time"], record["time"],
-                 str(record["action"]), str(record["detail"])[:DECISION_TEXT_LIMIT],
-                 str(record["task"] or ""), str(record["map"] or ""), record["x"],
-                 record["y"], int(record.get("count", 1)), exp, hp)).lastrowid)
-            if row % DECISION_PRUNE_EVERY == 0:
-                db.execute(
-                    """DELETE FROM decision_log
-                       WHERE server = ? AND account = ? AND character = ? AND at < ?""",
-                    (self.server, self.account, folded,
-                     record["time"] - DECISION_RETENTION_SECONDS))
-                db.execute("DELETE FROM decision_log WHERE id <= ?",
-                           (row - DECISION_ROW_LIMIT,))
-        return row, record
+            for row in rows:
+                record = row["record"]
+                latest = (record["time"], record["x"], record["y"], int(record.get("count", 1)))
+                if row.get("id"):
+                    db.execute("""UPDATE decision_log SET last_at = ?, x = ?, y = ?, count = ?
+                                  WHERE id = ?""", (*latest, row["id"]))
+                    ids.append(row["id"])
+                    continue
+                stats = (None if row.get(key) is None else min(int(row[key]), 2 ** 63 - 1)
+                         for key in ("exp", "hp"))
+                ids.append(int(db.execute(
+                    """INSERT INTO decision_log (server, account, character, last_at, x, y,
+                           count, at, action, detail, task, map, exp, hp)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (self.server, self.account, folded, *latest, row["first"],
+                     str(record["action"]), str(record["detail"])[:DECISION_TEXT_LIMIT],
+                     str(record["task"] or ""), str(record["map"] or ""), *stats)).lastrowid))
+                if ids[-1] % DECISION_PRUNE_EVERY == 0:
+                    db.execute(
+                        """DELETE FROM decision_log
+                           WHERE server = ? AND account = ? AND character = ? AND at < ?""",
+                        (self.server, self.account, folded,
+                         record["time"] - DECISION_RETENTION_SECONDS))
+                    db.execute("DELETE FROM decision_log WHERE id <= ?",
+                               (ids[-1] - DECISION_ROW_LIMIT,))
+        for row, stored in zip(rows, ids):
+            row["id"] = stored
 
     def decisions(self, character: str, *, limit: int = 500, before: int = 0,
                   since: float | None = None, until: float | None = None,
@@ -960,10 +961,11 @@ class BotMemory:
         query = """SELECT id, at, last_at, action, detail, task, map, x, y, count, exp, hp
                    FROM decision_log WHERE server = ? AND account = ? AND character = ?"""
         params: list[Any] = [self.server, self.account, character.casefold()]
-        for clause, value in ((" AND id < ?", before or None), (" AND at >= ?", since),
+        for clause, value in ((""" AND (at, id) < (SELECT at, id FROM decision_log
+                                                   WHERE id = ?)""", before or None), (" AND at >= ?", since),
                               (" AND at < ?", until), (" AND action = ?", action or None),
-                              (" AND instr(lower(action || ' ' || detail || ' ' || map), ?)",
-                               text.casefold() or None)):
+                              (" AND instr(lower(action || ' ' || detail || ' ' || map), lower(?))",
+                               text or None)):
             if value is not None:
                 query += clause
                 params.append(value)

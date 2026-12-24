@@ -2063,6 +2063,8 @@ class WebControlServer:
                           "before": int(params.get("before", 0)),
                           **{key: float(params[key]) for key in ("since", "until")
                              if key in params}}
+                if not 0 <= wanted["before"] < 2 ** 63:
+                    raise ValueError
             except ValueError:
                 await self._reply(writer, 400, _json_bytes({"error": "not a number"}))
                 return
@@ -2075,7 +2077,7 @@ class WebControlServer:
                             character, action=params.get("action", ""),
                             text=params.get("text", ""), timeout=KNOWLEDGE_READ_TIMEOUT,
                             **wanted)
-                except (sqlite3.OperationalError, OverflowError):
+                except sqlite3.OperationalError:
                     busy = True
                 return _json_bytes({"decisions": found, "busy": busy})
 

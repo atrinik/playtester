@@ -3800,6 +3800,54 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(len(memory.decisions("Sera", text="FARM")), 3)
             self.assertEqual(len(memory.decisions("Sera", action="retreat")), 1)
 
+    def test_a_decision_whose_save_failed_is_stored_with_the_next(self):
+        from . import client as client_module
+        from .memory import BotMemory
+        with tempfile.TemporaryDirectory() as directory:
+            client = AtrinikClient(ClientConfig(
+                character="Sera", runtime_state_path=str(Path(directory) / "state.json")))
+            client.state.player_name = "Sera"
+            client.load_character_memory("Sera")
+            # An experience SQLite cannot hold never fails a save.
+            client.state.stats.update(exp=2 ** 64 - 1, hp=90)
+            client.record_action("retreat", "a")
+            with patch.object(BotMemory, "_put", side_effect=sqlite3.OperationalError("locked")), \
+                    self.assertLogs(client_module.__name__, "WARNING"):
+                client.record_action("hold", "b", save_timeout=0.01)
+            first = client.decision_history[-1]["time"]
+            client.state.stats.update(hp=10)
+            client.record_action("hold", "b")
+            client.record_action("fight", "c")
+            memory = client._memory_store()
+            rows = memory.decisions("Sera")
+            self.assertEqual([(r["action"], r["count"], r["hp"]) for r in rows],
+                             [("retreat", 1, 90), ("hold", 2, 90), ("fight", 1, 10)])
+            self.assertEqual(rows[1]["first"], first)
+            self.assertEqual(rows[0]["exp"], 2 ** 63 - 1)
+            # A reconnect in the middle of a repeat goes on in its row.
+            for _ in range(4):
+                client.record_action("fight", "c")
+            client.load_character_memory("Sera")
+            for _ in range(5):
+                client.record_action("fight", "c")
+            client.record_action("done", "É")
+            self.assertEqual([r["count"] for r in memory.decisions("Sera", action="fight")], [10])
+            self.assertEqual(len(memory.decisions("Sera", text="É")), 1)
+
+    def test_her_decision_record_pages_in_order_after_the_clock_stepped_back(self):
+        from .memory import BotMemory
+        with tempfile.TemporaryDirectory() as directory:
+            memory = BotMemory(Path(directory) / "memory.sqlite3", server="s", account="a")
+            for at in (100.0, 101.0, 102.0, 50.0, 51.0, 103.0):
+                record = {"time": at, "action": "a", "detail": "", "task": None,
+                          "map": "/m", "x": 1, "y": 2}
+                memory.save_decision("Sera", [record], [{"record": record, "first": at}])
+            seen, before = [], 0
+            while rows := memory.decisions("Sera", limit=2, before=before):
+                seen = [row["first"] for row in rows] + seen
+                before = rows[0]["id"]
+            self.assertEqual(seen, [50.0, 51.0, 100.0, 101.0, 102.0, 103.0])
+
     def test_her_decision_record_is_pruned_by_age_and_rows(self):
         from .memory import BotMemory
         with tempfile.TemporaryDirectory() as directory:
@@ -3807,9 +3855,9 @@ class ProtocolTests(unittest.TestCase):
 
             def fill(times):
                 for at in times:
-                    memory.save_decision("Sera", [{
-                        "time": at, "action": "a", "detail": "", "task": None,
-                        "map": "/m", "x": 1, "y": 2}])
+                    record = {"time": at, "action": "a", "detail": "", "task": None,
+                              "map": "/m", "x": 1, "y": 2}
+                    memory.save_decision("Sera", [record], [{"record": record, "first": at}])
                 return [row["first"] for row in memory.decisions("Sera", limit=99)]
 
             with patch("atrinik_bot.memory.DECISION_PRUNE_EVERY", 5), patch(
@@ -42215,9 +42263,11 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             memory = BotMemory(Path(directory) / "m.sqlite3", server="s", account="a")
             with patch.object(self.client, "_memory_store", lambda: memory):
                 for index in range(5):
-                    memory.save_decision("Sera", [{
+                    record = {
                         "time": 100.0 + index, "action": "retreat" if index % 2 else "farm",
-                        "detail": f"n{index}", "task": "t", "map": "/m", "x": 1, "y": 2}])
+                        "detail": f"n{index}", "task": "t", "map": "/m", "x": 1, "y": 2}
+                    memory.save_decision("Sera", [record],
+                                         [{"record": record, "first": record["time"]}])
 
                 async def details(query):
                     status, payload = await self.request("GET", f"/api/decisions{query}")
@@ -42235,6 +42285,13 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await details("?text=N4"))[1], ["n4"])
                 self.assertEqual((await self.request("GET", "/api/decisions?limit=x"))[0], 400)
                 self.assertEqual((await self.request("GET", "/api/decisions?since=x"))[0], 400)
+                self.assertEqual((await self.request(
+                    "GET", f"/api/decisions?before={2 ** 63}"))[0], 400)
+                with patch.object(memory, "decisions",
+                                  side_effect=sqlite3.OperationalError("locked")):
+                    status, payload = await self.request("GET", "/api/decisions")
+                self.assertEqual((status, json.loads(payload)),
+                                 (200, {"decisions": [], "busy": True}))
 
     def test_the_page_opens_on_the_mind_view_with_every_card(self):
         import re

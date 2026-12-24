@@ -639,7 +639,11 @@ async function loadRecord(older) {
     if (r.ok) answer = await r.json();
   } catch { /* shown below */ }
   if (request !== recordRequest || $("#activity-mode").value !== "record") return;
-  if (!answer || answer.busy) return toast("Her record cannot be read right now; try again.", true);
+  if (!answer || answer.busy) {
+    // Rows of another search must not be paged with this one.
+    if (!before) { record = []; $("#activity-older").hidden = true; renderActivity(); }
+    return toast("Her record cannot be read right now; try again.", true);
+  }
   record = before ? [...answer.decisions, ...record] : answer.decisions;
   $("#activity-older").hidden = answer.decisions.length < 500;
   renderActivity();
