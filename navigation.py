@@ -16884,7 +16884,10 @@ class FarmCircuitTask(BotTask):
             self._empty_spawn_since = 0.0
             return
         if self.analyzer_driven:
-            self._quarantine_farm_path(client, path, "patrol stalled")
+            # Only this way in was wrong, not the map: a short pause.
+            self._quarantine_farm_path(
+                client, path, "patrol stalled",
+                seconds=farm_visits.BACKOFF_SECONDS if farm.patrol_walled else None)
             if recorder is not None:
                 recorder("patrol-stall-leave",
                          f"decision=next-spot from={path}")
@@ -18248,7 +18251,7 @@ class FarmCircuitTask(BotTask):
             path=path, home=self.child, home_map=home, started_at=now)
         self._visit_cleared[home] = now
         self._swap_farm(child)
-        child.task.patrol_stalled = False
+        child.task.clear_patrol_stall()
         self._visit_refusals = ""
         if recorder is not None:
             recorder("farm-visit-start",
@@ -18314,7 +18317,7 @@ class FarmCircuitTask(BotTask):
             return
         if self._unprepared_hold.holding():
             self._end_visit(client, "unprepared")
-        elif farm.patrol_stalled:
+        elif farm.patrol_given_up(client):
             self._end_visit(client, "patrol-stalled", back_off=True)
         elif where == visit.path and self._visit_pays_little(client, visit):
             self._end_visit(client, "pays-little", back_off=True)
@@ -23492,7 +23495,7 @@ class FarmCircuitTask(BotTask):
         if self._visit is not None:
             # Its end is _watch_visit's; her spot's checks and dwell wait.
             return
-        if (isinstance(farm, FarmTask) and farm.patrol_stalled and
+        if (isinstance(farm, FarmTask) and farm.patrol_given_up(client) and
                 not self._busy_finishing_fight_or_loot(client, farm) and
                 not self._farm_resting(client, farm) and
                 not self._unprepared_hold.holding()):

@@ -4567,7 +4567,7 @@ class FarmTask(BotTask):
     # way is left even so, gives up the patrol (patrol_stalled).
     PATROL_STALL_SECONDS = 180.0
     # With every patrol square behind the map's own walls (walled_off), she
-    # waits only this long: nothing opens those.
+    # waits only this long: waiting opens none she can pass.
     PATROL_WALLED_SECONDS = 10.0
     # A patrol square with no way round the kept-out squares is passed over
     # this often before she walks through them (press_on), never where this
@@ -5143,6 +5143,8 @@ class FarmTask(BotTask):
         self._spawn_bump_exp = 0
         self._patrol_relaxed: set[tuple[int, int]] = set()
         self.patrol_stalled = False
+        # Given up behind the map's own walls (walled_off).
+        self.patrol_walled = False
         # When a retreat last noted holding her square (retreat-hold).
         self._retreat_hold_noted_at = float("-inf")
         # Whether the last retreat held her square (retreat-hold), and until
@@ -12719,6 +12721,8 @@ class FarmTask(BotTask):
                          f"decision=route-through goal={goal[0]},{goal[1]} "
                          f"held={held:.0f}s reason=kept-out-squares")
             return True
+        if not self.patrol_stalled:
+            self.patrol_walled = walled
         if not self.patrol_stalled and recorder is not None:
             recorder("patrol-stall",
                      f"decision=move-on held={held:.0f}s reason="
@@ -12726,9 +12730,26 @@ class FarmTask(BotTask):
         self.patrol_stalled = True
         return False
 
+    def clear_patrol_stall(self) -> None:
+        """Her patrol starts over."""
+        self._patrol_stall_since = None
+        self.patrol_stalled = self.patrol_walled = False
+
+    def patrol_given_up(self, client: AtrinikClient) -> bool:
+        """Whether to move on from this patrol (patrol_stalled). One given
+        up behind walls (patrol_walled) starts over once she stands
+        elsewhere: a fight may take her off the map before she can move on,
+        and back in on the patrol's side."""
+        m = client.state.map
+        if self.patrol_walled and not self.walled_off(client, (m.world_x, m.world_y)):
+            self.clear_patrol_stall()
+        return self.patrol_stalled
+
     def walled_off(self, client: AtrinikClient, here: tuple[int, int]) -> bool:
-        """Whether the map's own walls part ``here`` from every patrol
-        square: no creature, kept-out square or learned block counts.
+        """Whether the map's own walls, a closed gate or a lock she has no
+        key for included (MapNode.walkable, as her patrol steps go), part
+        ``here`` from every patrol square: no creature, kept-out square or
+        learned block counts.
 
         Live on 2026-12-24 a fight took her over a map border into a pocket
         of the next map with no way on inside that map, and she held there
@@ -13909,8 +13930,7 @@ class FarmTask(BotTask):
                 if position == (path, to_x, to_y):
                     # A step that landed is progress; one only sent is not
                     # (a wall learned square by square stays one stall).
-                    self._patrol_stall_since = None
-                    self.patrol_stalled = False
+                    self.clear_patrol_stall()
                     self._patrol_step_attempt = None
                     self._spawn_bumps.pop((path, to_x, to_y), None)
                 elif (self._patrol_step_through and

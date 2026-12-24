@@ -1387,7 +1387,7 @@ class CatalogQuestTask(BotTask):
                 return
             if not over and self.child.status != TaskStatus.COMPLETE:
                 farm = getattr(self.child, "task", None)
-                if (isinstance(farm, FarmTask) and farm.patrol_stalled and
+                if (isinstance(farm, FarmTask) and farm.patrol_given_up(client) and
                         (client.state.map.world_x, client.state.map.world_y)
                         not in farm.patrol and
                         not FarmCircuitTask._busy_finishing_fight_or_loot(

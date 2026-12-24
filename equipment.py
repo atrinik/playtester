@@ -1272,17 +1272,26 @@ class GearExaminer:
         self.paused_until = float("-inf")
         self.old_score: Callable[[Item], int] | None = None
         self.recall = True
-        # What each (name, type, face) showed, over her relogs; None once
-        # two such items differed: then only an item's own examine counts.
+        # What each (name, type, face) showed, over her relogs; None while
+        # two such items differ: then only an item's own examine counts.
         self.seen: dict[tuple[str, int, int], dict[str, Any] | None] = {}
         # Conclusions asked of the model, by item tag (choices.py).
         self.concluding: dict[int, Any] = {}
 
-    def remember(self, item: Item) -> None:
-        """Keep what this item's examine showed for its next tag."""
+    def remember(self, client: Any, item: Item) -> None:
+        """Keep what this item's examine showed for its next tag; nothing
+        while another she carries of its kind shows, or may show, other
+        stats."""
         key, base = (item.name, item.item_type, item.face), item.extra["gear_examine"]["base"]
-        if key in self.seen and self.seen[key] != base:
-            base = None
+        before = self.seen.get(key, base)
+        for other in client.state.inventory:
+            if other.tag == item.tag or (other.name, other.item_type, other.face) != key:
+                continue
+            examined = other.extra.get("gear_examine")
+            shown = (examined.get("base") if isinstance(examined, dict) and
+                     examined.get("name") == other.name else before)
+            if shown != item.extra["gear_examine"]["base"]:
+                base = None
         self.seen.pop(key, None)
         self.seen[key] = base
         while len(self.seen) > self.REMEMBERED:
@@ -1361,7 +1370,7 @@ class GearExaminer:
                     "base": base_to_json(parse_description(shown) or BaseStats()),
                     "at": time.time()}
                 if item.name == name:
-                    self.remember(item)
+                    self.remember(client, item)
                 item.extra.pop("gear_examine_attempts", None)
                 item.extra.pop("gear_examine_retry_at", None)
                 item.extra.pop("gear_examine_cleared", None)
