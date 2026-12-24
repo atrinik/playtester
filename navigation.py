@@ -166,13 +166,16 @@ class KeyCarrier:
     a key to a lock that gates a tile (WorldGraph.key_carriers,
     _monster_key_carriers): killing it puts the key into her inventory.
     ``level`` is 0 when unknown (not authored, or rerolled from the map's
-    difficulty). ``x``, ``y`` are its spawn point's square (or its own)."""
+    difficulty). ``x``, ``y`` are its spawn point's square (or its own).
+    ``visuals``: its animation and face, by which she sees it too
+    (WorldGraph.carrier_level)."""
     map_path: str
     x: int
     y: int
     monster_name: str
     level: int
     key_name: str
+    visuals: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(slots=True, frozen=True)
@@ -613,7 +616,10 @@ def _monster_key_carriers(source: str, roots: list[dict],
                         found.append((key[0], KeyCarrier(
                             source, _coord(obj, parent, "x"),
                             _coord(obj, parent, "y"), monster, level,
-                            key[1])))
+                            key[1], tuple(
+                                str(value) for value in (
+                                    attr(obj, "animation"), attr(obj, "face"))
+                                if value))))
             else:
                 walk(obj["children"], obj)
 
@@ -1625,6 +1631,13 @@ class WorldGraph:
             self.monster_levels.get(identity, 0)
             for identity in normalized
         ), default=0)
+
+    def carrier_level(self, carrier: KeyCarrier) -> int:
+        """The level her defence rates a key carrier at when she meets it
+        (monster_level by name and looks, NavigateThenTask._dangerous): its
+        authored level or more, 0 when that is unknown."""
+        return carrier.level and max(carrier.level, self.monster_level(
+            carrier.monster_name, *carrier.visuals, map_path=carrier.map_path))
 
     def level_rerolled(self, *identities: str, map_path: str) -> bool:
         """Whether a spawn on this map or one tiled to it rerolls this
@@ -9622,10 +9635,19 @@ class NavigateThenTask(BotTask):
         resolver = getattr(self.navigation.graph, "monster_level", None)
         dangerous = [threat for threat in threats
                      if self._dangerous(client, threat[3])]
+        # Boxed in (COMBAT.md, "Cornered, she fights"): a dangerous attacker
+        # within two tiles, hits or misses at her, and no step that gains
+        # distance. Where the last resort may fight it does, for combat off
+        # has nowhere to take her: the dangerous ones stay in the fight.
+        boxed_in = bool(
+            dangerous and contact and not hold_fire and
+            min(threat[0] for threat in dangerous) <= 2 and
+            not await self._retreat_step(client, dangerous, gain_only=True,
+                                         probe=True))
         if dangerous:
             danger_ids = {threat[3].target_id for threat in dangerous}
-            manageable = [threat for threat in threats
-                          if threat[3].target_id not in danger_ids]
+            manageable = [threat for threat in threats if boxed_in or
+                          threat[3].target_id not in danger_ids]
             fight_manageable = [threat for threat in manageable
                                 if threat[3].target_id not in passers]
             committed = next((
@@ -9679,7 +9701,10 @@ class NavigateThenTask(BotTask):
             selected_danger = (
                 bool(getattr(client.state, "combat", False)) and
                 getattr(client.state, "target_id", 0) in danger_ids)
-            if closest_danger[0] <= 2 or selected_danger:
+            if boxed_in and not safety_action_issued:
+                if nearest is None or nearest[0] > closest_danger[0]:
+                    nearest = closest_danger
+            elif closest_danger[0] <= 2 or selected_danger:
                 self._defending = True
                 if safety_action_issued:
                     # FIRE/APPLY was just sent by SafetyPolicy: a clear in
@@ -9707,10 +9732,12 @@ class NavigateThenTask(BotTask):
         # A critical escape that found no step gaining distance skips it too:
         # its equal-distance steps shuffled her beside a troll, combat off,
         # and the cornered defence below fights instead.
+        # So does being boxed in by dangerous ones: between heals she fights.
         # A heal waiting for her action timer holds even then: a fight
         # below would restart the timer it waits for.
-        safety_hold = not safe and (not starving_without_food(client) or
-                                    heal_waiting(client))
+        safety_hold = not safe and (
+            not (boxed_in or starving_without_food(client)) or
+            heal_waiting(client))
         if (safety_hold and (safety_action_issued or heal_waiting(client)) and
                 time.monotonic() < self._pressed_pause_until):
             # Healing up after a fight that got nowhere (_press_stalled) is
@@ -13413,8 +13440,8 @@ def route_death_blocked_maps(client: AtrinikClient, graph: "WorldGraph", *,
 
 
 # Key hunts (docs/ROUTING.md 4.12). A key carrier is hunted only when its
-# authored level is at least this far below hers: the gap at which a
-# hostile is outclassed (NavigateThenTask.OUTCLASSED_LEVEL_GAP).
+# level (WorldGraph.carrier_level) is at least this far below hers: the gap
+# at which a hostile is outclassed (NavigateThenTask.OUTCLASSED_LEVEL_GAP).
 KEY_HUNT_LEVEL_GAP = NavigateThenTask.OUTCLASSED_LEVEL_GAP
 # A hunt that failed waits this long before the same lock is hunted again;
 # one that started (and was perhaps dropped at a handover, or lost with its
@@ -13495,12 +13522,14 @@ def key_hunt_verdict(client: AtrinikClient, graph: "WorldGraph", *,
     access, but can with exactly one more lock, and a known carrier of
     that lock (WorldGraph.key_carriers) qualifies: she lacks the lock; no
     hunt for it failed, started or was dropped lately
-    (key_hunt_failed_recently); its level is known and at
-    least KEY_HUNT_LEVEL_GAP under hers; its key's name opens that lock
+    (key_hunt_failed_recently); its level is known and, as
+    her defence rates it (WorldGraph.carrier_level), at least
+    KEY_HUNT_LEVEL_GAP under hers; its key's name opens that lock
     alone (an ambiguous name never shows in her access); and its map is
     reachable now, not quarantined, not behind a route death
     (route_death_blocked_maps) and not all out of her league
-    (residents_out_of_league). The spots are taken in rank order, each
+    (residents_out_of_league), nor home to a resident she would step away
+    from rather than fight (dangerous_residents). The spots are taken in rank order, each
     lock's carriers by level. Whether she then farms the spot stays with
     the farm choice and its encounter verdict.
 
@@ -13530,12 +13559,13 @@ def key_hunt_verdict(client: AtrinikClient, graph: "WorldGraph", *,
     marked = out_of_league_marks(client)
 
     def huntable(carrier: KeyCarrier) -> bool:
-        return (0 < carrier.level <= level - KEY_HUNT_LEVEL_GAP and
+        return (0 < graph.carrier_level(carrier) <= level - KEY_HUNT_LEVEL_GAP and
                 carrier.map_path in graph.nodes and
                 carrier.key_name.casefold().strip() not in ambiguous and
                 float(quarantine.get(carrier.map_path, 0.0) or 0.0) <= now and
                 carrier.map_path not in blocked and
-                not residents_out_of_league(graph, (carrier.map_path,), marked))
+                not residents_out_of_league(graph, (carrier.map_path,), marked) and
+                not dangerous_residents(graph, carrier.map_path, level))
 
     candidates = {lock_id: [carrier for carrier in found if huntable(carrier)]
                   for lock_id, found in carriers.items()
@@ -13630,6 +13660,18 @@ def residents_out_of_league(graph: "WorldGraph", paths: Iterable[str],
             return ()
         kinds.add(spawn.named)
     return tuple(sorted(kinds))
+
+
+def dangerous_residents(graph: "WorldGraph", path: str, level: int) -> bool:
+    """Whether a hostile resident of ``path`` is one her defence steps away
+    from at ``level`` (NavigateThenTask._dangerous, the same rating).
+    residents_out_of_league knows only the kinds that out-healed her."""
+    peaceful = graph.peaceful_monster_identities | getattr(
+        graph.nodes.get(path), "peaceful_identities", set())
+    return any(graph.monster_level(identity, map_path=path) >=
+               level + NavigateThenTask.DANGEROUS_LEVEL_GAP
+               for identity in graph.map_monster_levels.get(path, ())
+               if identity not in peaceful)
 
 
 def farm_verdict_passes(spot: dict, ratings_known: bool) -> bool:
@@ -22271,6 +22313,12 @@ class FarmCircuitTask(BotTask):
             return True
         if self._key_hunt is not None:
             hunt = self._key_hunt
+            # The walk to the carrier asks for the emergency recall as a
+            # farm walk does; its fighter asks only once she has arrived.
+            if (isinstance(getattr(hunt, "task", None), FarmTask) and
+                    (await self._transit_emergency_recall(client, hunt.task) or
+                     await hunt.task.recall_pending_step(client))):
+                return True
             await hunt.tick(client)
             if (hunt.status == TaskStatus.FAILED and
                     hunt.error == hunt.navigation.error and

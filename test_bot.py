@@ -16255,6 +16255,81 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
             [action for action, _ in client.decisions].count(
                 "navigation-cornered-fight"), 1)
 
+    def _danger_box(self, **stats):
+        """_outpost_box with every creature far above her, missing her."""
+        client, node, task = self._outpost_box(golem_level=45, giant_level=44)
+        client.state.stats.update(stats)
+        self._corner(task, client)
+        client.state.messages = [(
+            time.time(), 2, "cc66ff", "lava golem misses you!")]
+        return client, node, task
+
+    def test_boxed_in_by_dangerous_monsters_she_fights(self):
+        """Live on 2026-12-24: six creatures above her level round her in a
+        corner, and for ten minutes only clear and combat off."""
+        client, _, task = self._danger_box()
+        for _ in range(4):
+            task._last_defense_action = 0.0
+            self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.direct_moves, [])
+        self.assertNotIn(False, client.combat)
+        self.assertEqual(client.combat[-1], True)
+        self.assertIn("navigation-cornered-fight",
+                      [action for action, _ in client.decisions])
+
+    def test_boxed_in_by_one_dangerous_monster_she_fights_it(self):
+        client, node, task = self._danger_box()
+        client.state.map.tile(7, 8).objects.clear()
+        client.state.map.tile(7, 9).objects.clear()
+        node.blocked.update({(15, 6), (15, 7)})
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets[-1][2], 803)
+        self.assertEqual(client.combat, [True])
+
+    def test_boxed_in_at_low_health_she_fights_between_heals(self):
+        # No heal she can use: the low-health hold has nowhere to hold.
+        client, _, task = self._danger_box(hp=150)
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.combat[-1], True)
+        # A heal waiting for her action timer keeps the hold: no fight.
+        client, _, task = self._danger_box(hp=150, sp=40, maxsp=47, action_time=2.0)
+        client.state.stat_observed_at["action_time"] = time.monotonic()
+        client.state.inventory = [Item(
+            43, item_type=c.TYPE_SPELL, name="minor healing", extra={"cost": 4})]
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertNotIn(True, client.combat)
+        self.assertEqual(client.targets, [])
+
+    def test_boxed_in_a_heal_just_sent_is_not_cleared(self):
+        client, _, task = self._danger_box(hp=150)
+        client.state.inventory = [
+            Item(50, item_type=c.TYPE_POTION, quality=100, condition=100,
+                 name="potion of healing")]
+        order = []
+
+        async def apply(tag):
+            order.append(("apply", client.clears))
+
+        client.apply = apply
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(len(order), 1)
+        self.assertEqual(client.clears, order[0][1])
+        self.assertEqual(client.targets, [])
+        self.assertNotIn(True, client.combat)
+
+    def test_a_way_out_from_dangerous_monsters_is_still_taken(self):
+        client, node, task = self._danger_box()
+        node.blocked.discard((17, 5))
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(len(client.direct_moves), 1)
+        self.assertNotIn(True, client.combat)
+        self.assertEqual(client.targets, [])
+        # Boxed in, but nothing hits or misses her: she stays out of it.
+        client, _, task = self._danger_box()
+        client.state.messages = []
+        self.assertTrue(asyncio.run(task._defend_while_navigating(client)))
+        self.assertNotIn(True, client.combat)
+
     def test_cornered_fight_holds_its_target_when_a_square_opens(self):
         """Once fighting cornered, a square opening beside her does not
         flip her back to a combat-off retreat while that attacker stays."""
@@ -29592,6 +29667,26 @@ class AnalyzerFarmSelectionTests(RouteDeathReachIsolation, unittest.TestCase):
         client.clear_actions = client.set_combat = idle
         return client, trees, wand
 
+    def test_low_health_on_a_key_hunt_s_walk_fires_word_of_recall(self):
+        from .navigation import KeyHuntTask
+
+        for hp, applied in ((16, [77]), (240, [])):
+            with self.subTest(hp=hp):
+                client, trees, _ = self.recall_client()
+                client.state.stats["hp"] = hp
+                circuit = self.circuit(client, trees)
+                hunt = circuit._key_hunt = KeyHuntTask(
+                    circuit.graph,
+                    KeyCarrier(self.UC + "0_0", 2, 2, "Warden", 1, "vault key"),
+                    "vault_key", FarmTask(zone=self.UC + "0_0", target="Warden"))
+                hunt.tick = AsyncMock()
+                # Afresh: the first circuit builds the graph, for seconds.
+                client.state.add_message(2, "ff0000", "cave pudding hit you for 40 damage.")
+                self.assertTrue(asyncio.run(circuit._tick_running_service(client)))
+                self.assertEqual(client.applied, applied)
+                # Healthy, the hunt goes on.
+                self.assertEqual(hunt.tick.await_count, 0 if applied else 1)
+
     def test_low_health_on_the_way_to_a_farm_fires_word_of_recall(self):
         client, trees, wand = self.recall_client()
         circuit = self.circuit(client, trees)
@@ -32468,6 +32563,35 @@ class KeyHuntTests(RouteDeathReachIsolation, unittest.TestCase):
             self.hunter("/vault", level=40 + KEY_HUNT_LEVEL_GAP), graph))
         self.assertIsNone(key_hunt_verdict(
             self.hunter("/vault", level=40 + KEY_HUNT_LEVEL_GAP - 1), graph))
+
+    def test_no_hunt_for_a_carrier_her_defence_rates_too_strong(self):
+        """Live on 2026-12-24: hunted by its authored level, the carrier was
+        rated above her by its looks, which a tiled map's stronger one shares."""
+        from .navigation import key_hunt_verdict
+
+        graph = self.key_graph()
+        graph.key_carriers["vault_key"] = [KeyCarrier(
+            "/den", 2, 0, "Warden", 40, "vault key", ("ash_warden", "ash_warden.101"))]
+        graph.map_monster_levels["/den"] = {"warden": 40, "ash warden": 40}
+        self.assertIsNotNone(key_hunt_verdict(self.hunter("/vault"), graph))
+        graph.nodes["/under"] = MapNode("/under", width=4, height=1)
+        graph.nodes["/den"].edges.append(MapEdge("/den", "/under", 0, 0, 0, 0, "tile"))
+        graph.map_monster_levels["/under"] = {"ash warden": 55}
+        carrier = graph.key_carriers["vault_key"][0]
+        self.assertEqual(graph.carrier_level(carrier), 55)
+        self.assertIsNone(key_hunt_verdict(self.hunter("/vault"), graph))
+        self.assertIsNotNone(key_hunt_verdict(self.hunter("/vault", level=65), graph))
+
+    def test_no_hunt_among_residents_she_steps_away_from(self):
+        from .navigation import key_hunt_verdict
+
+        graph = self.key_graph()
+        graph.map_monster_levels["/den"] = {"warden": 40, "ash brute": 64}
+        self.assertIsNone(key_hunt_verdict(self.hunter("/vault"), graph))
+        self.assertIsNotNone(key_hunt_verdict(self.hunter("/vault", level=61), graph))
+        # A peaceful one is no danger.
+        graph.nodes["/den"].peaceful_identities.add("ash brute")
+        self.assertIsNotNone(key_hunt_verdict(self.hunter("/vault"), graph))
 
     def test_no_hunt_when_the_spot_is_reachable_already(self):
         from .navigation import key_hunt_verdict

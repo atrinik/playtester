@@ -252,6 +252,13 @@ class QuestKeyTests(AgendaFixture):
     def test_no_key_is_fetched_when_one_of_them_is_too_strong(self):
         self.assertIsNone(self.next(level=24))
 
+    def test_a_carrier_her_defence_rates_too_strong_is_no_way(self):
+        graph = lanes()
+        graph.map_monster_levels["/cell"] = {"jailer": 60}
+        ask = (graph, self.START, frozenset(), (("/vault", 2, 0),))
+        self.assertIsNone(quest_keys.next_key(*ask, 50))
+        self.assertIsNotNone(quest_keys.next_key(*ask, 60))
+
     def test_a_carrier_shut_in_a_room_of_a_reachable_map_waits(self):
         graph = lanes()
         graph.nodes["/den"].locks[(1, 0)] = requirements.requires(

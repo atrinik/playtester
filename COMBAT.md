@@ -3659,6 +3659,18 @@ below it was never reached; 100 of the 102 attacks on her missed.
   within 4 tiles; until then the pack avoidance (combat off and a replan)
   does not interrupt that fight. The safety's low-health hold and the critical
   escape still come first.
+- **Boxed in by dangerous ones, she fights too.** She steps away, combat
+  off, from a creature `DANGEROUS_LEVEL_GAP` or more levels above her
+  within two tiles. Live, on 2026-12-24, six of them held her in a corner
+  for ten minutes, combat off three times a second at full mana. With no
+  step that gains distance from them (the same probe), under hits or misses
+  of the last 3 s and where the last resort may fight (no hold-fire), they
+  now count as any other attacker and the cornered rules above decide. The
+  low-health hold stands aside meanwhile: heals go first, and between them
+  she fights; a tick that sent a heal, or waits for her action timer to cast
+  one, starts no fight. As soon as a step gains distance she takes it again.
+  A key hunt of the farm circuit also asks for the emergency recall on its
+  walk, as a farm walk does.
 - **No resent hold.** A pack split that repeats the last tick's (same
   square, same creatures within 4 tiles) sends neither its clear nor
   combat off again, unless combat was turned back on meanwhile; a retreat

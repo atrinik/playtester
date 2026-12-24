@@ -17,15 +17,15 @@ from .requirements import NAME_LOCK_PREFIX
 
 
 def fetchable(graph: Any, access: Iterable[str], level: int) -> dict[str, tuple]:
-    """Per lock she lacks: the carriers of its key up to ``level``, weakest
-    first. A key whose name fits several locks never shows in her access,
+    """Per lock she lacks: the carriers of its key up to ``level``, as her
+    defence rates them (WorldGraph.carrier_level), weakest first. A key whose name fits several locks never shows in her access,
     except for a lock that asks for that very name."""
     ambiguous = unlocks.ambiguous_aliases(getattr(graph, "access_item_names", {}) or {})
     found = {}
     for lock_id, carriers in (getattr(graph, "key_carriers", {}) or {}).items():
         kept = tuple(sorted(
             (carrier for carrier in carriers
-             if 0 < carrier.level <= level and
+             if 0 < graph.carrier_level(carrier) <= level and
              (lock_id.startswith(NAME_LOCK_PREFIX) or
               carrier.key_name.casefold().strip() not in ambiguous)),
             key=lambda carrier: (carrier.level, carrier.map_path, carrier.x, carrier.y)))
