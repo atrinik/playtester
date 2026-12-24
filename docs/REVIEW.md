@@ -99,7 +99,7 @@ seen: an outcome, another phase taking over, a disconnect or a Stop.
   after the last one is not part of it: samples count that as travel.
 - **Money** is read once her bags and bank balance are known, so a quest's reward
   counts although it shows only after a reconnect. It stays empty if they are not
-  known within 2 minutes.
+  known within 2 minutes. A stretch of errands counts up to its last one.
 - **A connection lost in a dangerous fight** can end a trip as "interrupted" with
   no reason. The death or recall beside it tells the rest.
 
@@ -113,8 +113,8 @@ A scene is saved when one of these rules holds, looked at every 5 seconds:
 | Rule | Fires when |
 | --- | --- |
 | `held` | Within 3 squares for 2 minutes, no XP, and at least 3 blows (hit, missed or blocked) from something not in view |
-| `pacing` | At least 40 steps on at most 4 squares within 3 minutes, no XP |
-| `circling` | Entered the same map 4 times in 15 minutes, over at least 3 of them, no XP and the same goal |
+| `pacing` | At least 40 steps on at most 4 squares within 3 minutes, no XP. It goes on down to 30 steps |
+| `circling` | Entered the same map 4 times in 15 minutes, the first and last at least 3 minutes apart, no XP and the same goal |
 | `idle` | Within 3 squares for 3 minutes, no XP, and no wait that explains it |
 
 A stated wait never fires `idle`: a respawn, a rest, a savebed blocker she

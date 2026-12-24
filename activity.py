@@ -58,6 +58,9 @@ TOP_ACTIONS = 10
 NEAR = 3
 HELD_SECONDS, HELD_HITS = 120.0, 3
 PACING_SECONDS, PACING_STEPS, PACING_SQUARES = 180.0, 40, 4
+# A pacing scene goes on down to this many steps, so one near the limit is
+# not many scenes.
+PACING_STEPS_ON = 30
 CIRCLING_SECONDS, CIRCLING_ENTRIES, CIRCLING_LEAST = 900.0, 4, 180.0
 IDLE_SECONDS = 180.0
 CHECK_SECONDS = 5.0
@@ -266,6 +269,9 @@ class _Trip:
         # Time played on it, and of a town stretch since its last errand.
         self.seconds = self.pause = 0.0
         self.money: int | None = None
+        # A town stretch in a pause: when its last errand ended, and her
+        # coins then.
+        self.over: tuple[float, int | None] | None = None
         self.actions: Counter[str] = Counter()
         self.result: tuple[str, str] | None = None
         # A town stretch's errands by name, each with its last known end.
@@ -435,7 +441,10 @@ class ActivityRecorder:
         playing = state.phase == "playing" and bool(state.map.path)
         character = str(state.player_name or "") if playing else self.character
         if self.character and character != self.character:
-            self._close("another character")
+            # The state is the new one's already: what the hooks saw, and the
+            # coins, are not hers.
+            self._fresh.clear()
+            self._close("another character", coins=False)
         if character != self.character:
             self.character = character
             self._recent.clear()
@@ -638,6 +647,10 @@ class ActivityRecorder:
                 trip.seconds += trip.pause
                 trip.pause = 0.0
         trip.seen = now
+        if key is not None:
+            trip.over = None
+        elif trip.over is None:
+            trip.over = (wall, _money(client))
         if trip.money is None:
             trip.money = _money(client)
         for name, service in services:
@@ -650,22 +663,25 @@ class ActivityRecorder:
         self._settle(now, last=True)
         result, why = trip.outcome()
         event = {
-            "at": self.clock(), "kind": trip.kind, "label": trip.label, "started": trip.at,
+            "at": trip.over[0] if trip.over else self.clock(),
+            "kind": trip.kind, "label": trip.label, "started": trip.at,
             "seconds": round(trip.seconds, 1),
             "result": result, "why": why, "stops": trip.stops(),
             "errands": sorted(trip.errands), "money": None,
             "actions": dict(trip.actions.most_common(TOP_ACTIONS))}
-        if trip.money is None:
+        if trip.over is not None and None not in (trip.over[1], trip.money):
+            event["money"] = trip.over[1] - trip.money
+        if trip.money is None or event["money"] is not None:
             self._event("trip", event, at=event.pop("at"))
         else:
             self._ended = (event, trip.money, now + TRIP_MONEY_SECONDS)
 
-    def _settle(self, now: float, *, last: bool = False) -> None:
+    def _settle(self, now: float, *, last: bool = False, coins: bool = True) -> None:
         """Send the ended trip once her coins are known, or without them."""
         if self._ended is None:
             return
         event, before, until = self._ended
-        money = _money(self.client)
+        money = _money(self.client) if coins else None
         if money is None and now < until and not last:
             return
         self._ended = None
@@ -747,14 +763,14 @@ class ActivityRecorder:
                     if entry == [path, goal] and at > self._gained and
                     now - at <= CIRCLING_SECONDS]
             # A fight along a map's edge crosses it often, but not for long.
-            if len(same) >= CIRCLING_ENTRIES and now - same[0] >= CIRCLING_LEAST:
+            if len(same) >= CIRCLING_ENTRIES and same[-1] - same[0] >= CIRCLING_LEAST:
                 return "circling", same[0]
         since = max(since, self._explained)
         if now - since >= IDLE_SECONDS:
             return "idle", since
         return "", now
 
-    def _pacing(self, now: float) -> bool:
+    def _pacing(self, now: float, least: int = PACING_STEPS) -> bool:
         squares: set[tuple[str, int, int]] = set()
         count = 0
         for at, square in reversed(self._steps):
@@ -764,7 +780,7 @@ class ActivityRecorder:
             squares.add(square)
             if len(squares) > PACING_SQUARES:
                 return False
-        return count >= PACING_STEPS
+        return count >= least
 
     def _watch_scene(self, what: Doing, now: float, wall: float, entered: bool) -> None:
         """Whether the stall under way ended."""
@@ -792,7 +808,7 @@ class ActivityRecorder:
             # ended, and her last step until when it held.
             if not check:
                 return
-            if self._pacing(now):
+            if self._pacing(now, PACING_STEPS_ON):
                 scene.seen_at, scene.seen = wall - (now - self._steps[-1][0]), self._steps[-1][0]
                 return
             why = "moved on"
@@ -900,7 +916,7 @@ class ActivityRecorder:
 
     # Ends.
 
-    def _close(self, why: str, *, trip: bool = True) -> None:
+    def _close(self, why: str, *, trip: bool = True, coins: bool = True) -> None:
         """She is gone (a disconnect, another character, the end): what was
         under way ends with her last look, and nothing is spread over the
         gap."""
@@ -908,8 +924,9 @@ class ActivityRecorder:
         self._end_sample()
         self._end_scene(why)
         if trip:
+            self._settle(self.monotonic(), last=True, coins=coins)
             self._end_trip(self.monotonic())
-            self._settle(self.monotonic(), last=True)
+            self._settle(self.monotonic(), last=True, coins=coins)
         self._send_death(None)
         self._forget()
 
@@ -975,6 +992,10 @@ class ActivityRecorder:
     def flush(self) -> bool:
         """Screen and write what is pending; whether nothing is left over.
         Never on the loop while she plays."""
+        with self._lock:
+            # Only these: a name she learns while the terms are read may be
+            # in a later row.
+            due = list(self._pending)
         try:
             if self._terms is None:
                 raise RuntimeError("her private terms are not known yet")
@@ -987,7 +1008,9 @@ class ActivityRecorder:
             return False
         with self._writing:
             with self._lock:
-                entries, self._pending = self._pending, []
+                asked = {id(entry) for entry in due}
+                entries = [entry for entry in self._pending if id(entry) in asked]
+                self._pending = [entry for entry in self._pending if id(entry) not in asked]
             groups: dict[str, list[dict[str, Any]]] = {}
             for entry in entries:
                 groups.setdefault(entry["character"], []).append(entry)
@@ -1002,26 +1025,40 @@ class ActivityRecorder:
 
     def _flush(self, character: str, entries: list[dict[str, Any]],
                terms: list[str]) -> bool:
+        waiting, bad = self._try(character, entries, terms), 0
+        if waiting is None:
+            # One of them can never be written: the others go without it.
+            waiting = []
+            for index, entry in enumerate(entries):
+                left = self._try(character, [entry], terms)
+                if left is None:
+                    bad += 1
+                elif left:
+                    waiting = entries[index:]
+                    break
+        self.dropped += bad
+        self.written += len(entries) - len(waiting) - bad
+        if waiting:
+            with self._lock:
+                self._pending[:0] = waiting
+                self._trim()
+        else:
+            self._write_warned = False
+        return not waiting and not bad
+
+    def _try(self, character: str, entries: list[dict[str, Any]],
+             terms: list[str]) -> list[dict[str, Any]] | None:
+        """Write them: [] when done, all of them when the database is locked
+        or full (next time), None when one of them is bad."""
         try:
             self._write(character, entries, terms)
         except (sqlite3.OperationalError, OSError) as error:
-            # Locked or full: next time.
-            with self._lock:
-                self._pending[:0] = entries
-                self._trim()
             self._not_written(error)
-            return False
+            return entries
         except Exception:
-            if len(entries) > 1:
-                # One of them is bad: the others are written without it.
-                return all([self._flush(character, [entry], terms) for entry in entries])
-            # A row that can never be written is not tried for ever.
-            self.dropped += len(entries)
             self._failed("write")
-            return False
-        self.written += len(entries)
-        self._write_warned = False
-        return True
+            return None
+        return []
 
     def _write(self, character: str, entries: list[dict[str, Any]],
                terms: list[str]) -> None:

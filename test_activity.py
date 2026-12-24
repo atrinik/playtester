@@ -392,6 +392,32 @@ class ActivityEventTests(Fixture):
         self.play(40)
         self.assertEqual(len(self.events("trip")), 2)
 
+    def test_a_stretch_ends_with_its_last_errand(self):
+        state = self.client.state
+        state.bank_balance, state.bank_balance_known = 100, True
+        task = circuit(_selling=service())
+        self.engine.task = autoplay("adaptive-farming", task)
+        self.play(30)
+        state.bank_balance = 350
+        task._selling = None
+        self.play(5)
+        ended, state.bank_balance = self.wall - 4, 900   # coins of a kill since
+        self.play(40)
+        self.assertEqual(self.trip()["money"], 250)
+        row = self.rows("activity_events")[-1]
+        self.assertAlmostEqual(row["at"], ended, delta=1.5)
+
+    def test_another_characters_coins_and_steps_are_not_hers(self):
+        state = self.client.state
+        state.bank_balance, state.bank_balance_known = 100, True
+        self.engine.task = autoplay("explore", None, outing())
+        self.play(10)
+        state.player_name, state.bank_balance = "Other", 9999
+        self.go(50, 50)
+        self.tick()
+        self.assertIsNone(self.trip()["money"])
+        self.assertEqual(self.rows()[0]["moved"], 0)
+
     def test_a_quests_reward_counts_after_its_reconnect(self):
         state = self.client.state
         state.bank_balance, state.bank_balance_known = 100, True
@@ -613,6 +639,23 @@ class ActivitySceneTests(Fixture):
                 self.gain()
             self.tick(1)
         self.assertEqual(self.scenes(), [])
+
+    def test_quick_crossings_before_a_long_walk_are_no_circling(self):
+        self.goal = "/valley/vault"
+        for index in range(8):
+            self.go(index, 1, CAVE if index % 2 else FIELD)
+            self.play(3)
+        for step in range(400):
+            self.go(1 + step % 20, 1)
+            self.tick(1)
+        self.assertEqual(self.scenes(), [])
+
+    def test_slow_pacing_near_the_limit_does_not_flap(self):
+        for index in range(720):
+            self.go(10 + index % 2, 10)
+            self.tick(3 + index // 45 % 2 * 2.5)
+        paced = [row for row in self.scenes() if row["rule"] == "pacing"]
+        self.assertEqual([row["count"] for row in paced], [1])
 
     def test_moving_a_little_round_one_spot_is_one_stall(self):
         self.play(200)
@@ -844,6 +887,42 @@ class ActivityWritingTests(Fixture):
         self.assertEqual((self.record._pending, self.record.dropped), ([], 1))
         self.record.failures = 0
         self.assertEqual((len(self.rows()), len(self.events("death"))), (1, 1))
+
+    def test_a_lock_while_rows_go_one_by_one_stops_there(self):
+        self.play(1)
+        for index in range(5):
+            self.record._event("models", {"number": index})
+        tries = []
+
+        def refuse(character, *, events, **_):
+            tries.append(len(events))
+            if len(events) > 1:
+                raise ValueError("bad row")
+            raise sqlite3.OperationalError("database is locked")
+        with mock.patch.object(self.client._memory_store(), "record_activity", refuse), \
+                self.assertLogs(activity.log, "WARNING"):
+            self.assertFalse(self.record.flush())
+        self.assertEqual(tries, [5, 1])
+        self.assertEqual([entry["row"]["data"]["number"] for entry in self.record._pending],
+                         list(range(5)))
+
+    def test_a_name_learned_during_a_write_is_screened(self):
+        known = ["Mallory"]
+
+        def terms():
+            found = list(known)
+            known.append("Trudy")
+            self.record._event("models", {"who": "Trudy"})
+            return found
+        self.play(1)
+        self.record._event("models", {"who": "Mallory"})
+        self.record._terms = terms
+        self.record.flush()
+        self.record._terms = lambda: known
+        text = json.dumps(self.events("models"))
+        self.assertEqual(len(self.events("models")), 2)
+        self.assertNotIn("Trudy", text)
+        self.assertNotIn("Mallory", text)
 
     def test_every_table_is_screened(self):
         self.what = Doing("quest", "Mallory and the hen")
