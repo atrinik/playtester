@@ -32,7 +32,8 @@ item descriptions (``server/item.c``), magic bonuses
   the lowest speed cap of her worn armour clamps the first part.
 
 Carried gear is examined once a session by ``GearExaminer``, on a quiet
-farm tick, one item at a time. ``GearScorer`` decides what she wears and
+farm tick, one item at a time; after a relog, what it showed before counts
+until then. ``GearScorer`` decides what she wears and
 buys (phase F4): the effective stats valued for her style (melee, caster or
 bow), with speed, the armour speed cap and encumbrance recomputed by the
 server's formula. An item with no examine data falls back to the name-based
@@ -518,7 +519,12 @@ def item_base(client: Any, item: Item) -> tuple[str, BaseStats] | None:
     family = known[0] if known is not None else ""
     examined = item.extra.get("gear_examine")
     if isinstance(examined, dict) and examined.get("name") == item.name:
-        base = base_from_json(examined.get("base")) or BaseStats()
+        shown_base = examined.get("base") or {}
+    else:
+        examiner = getattr(client, "gear_examiner", None)
+        shown_base = examiner.remembered(item) if examiner is not None else None
+    if shown_base is not None:
+        base = base_from_json(shown_base) or BaseStats()
         if base != BaseStats() or item.item_type not in MAGIC_HIDDEN_TYPES:
             return family, base
     if item.item_type in MAGIC_HIDDEN_TYPES:
@@ -1228,7 +1234,8 @@ class GearExaminer:
     The walk out of a farm may abandon a waiting examine (``abandon``);
     nothing is then sent for ``ANSWER_TIMEOUT + SPACING`` seconds. Results
     live in the item's extras, which a relog replaces: each new tag is
-    examined again.
+    examined again. Until it is, what an item of the same name, type and
+    look showed before counts (``remembered``).
     """
 
     ANSWER_TIMEOUT = 5.0
@@ -1244,6 +1251,8 @@ class GearExaminer:
     # How often the shadow comparison is recomputed and logged at most.
     SHADOW_INTERVAL = 30.0
     SHADOW_LOG_SIZE = 50
+    # How many kinds of item are remembered over her relogs.
+    REMEMBERED = 512
 
     def __init__(self, clock: Callable[[], float] = time.monotonic):
         self.clock = clock
@@ -1263,8 +1272,32 @@ class GearExaminer:
         self.paused_until = float("-inf")
         self.old_score: Callable[[Item], int] | None = None
         self.recall = True
+        # What each (name, type, face) showed, over her relogs; None once
+        # two such items differed: then only an item's own examine counts.
+        self.seen: dict[tuple[str, int, int], dict[str, Any] | None] = {}
         # Conclusions asked of the model, by item tag (choices.py).
         self.concluding: dict[int, Any] = {}
+
+    def remember(self, item: Item) -> None:
+        """Keep what this item's examine showed for its next tag."""
+        key, base = (item.name, item.item_type, item.face), item.extra["gear_examine"]["base"]
+        if key in self.seen and self.seen[key] != base:
+            base = None
+        self.seen.pop(key, None)
+        self.seen[key] = base
+        while len(self.seen) > self.REMEMBERED:
+            del self.seen[next(iter(self.seen))]
+
+    def remembered(self, item: Item) -> dict[str, Any] | None:
+        """The base stats an item of this name, type and face showed before.
+
+        Live on 2026-12-24 every checkpoint relog (each 5 minutes) brought
+        new tags, so her two suits of armour had no examine data until both
+        were examined again. Meanwhile the name score put on the other suit,
+        and the examined one took it off again; her protections went up and
+        down with it, and with them the farms her kit may hold
+        (navigation.kit_hazardous_spot)."""
+        return self.seen.get((item.name, item.item_type, item.face))
 
     @staticmethod
     def wanted(item: Item, policy: Any) -> bool:
@@ -1327,6 +1360,8 @@ class GearExaminer:
                     "name": name,
                     "base": base_to_json(parse_description(shown) or BaseStats()),
                     "at": time.time()}
+                if item.name == name:
+                    self.remember(item)
                 item.extra.pop("gear_examine_attempts", None)
                 item.extra.pop("gear_examine_retry_at", None)
                 item.extra.pop("gear_examine_cleared", None)
