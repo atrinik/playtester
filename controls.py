@@ -655,6 +655,20 @@ async def get_reviews(backend, args):
         {"scene": scene} if scene else {"limit": args.get("limit", 1)}))
     if not isinstance(found, dict):
         raise ToolError("the dashboard sent an unexpected review")
+    # The findings are what matters in a chat's short answer: leave out what
+    # they already say, and what only the page needs.
+    for row in found.get("reviews") or ():
+        for name in ("previous", "deaths", "recalls"):   # 'totals' and findings tell these
+            row.pop(name, None)
+        since: dict[str, list[str]] = {}
+        for item in row.pop("better", None) or ():
+            since.setdefault(item["now"], []).append(f"{item['code']} {item['subject']}".strip())
+        row["since_last_report"] = since
+        for name, bulky in (("trips", ("why", "evidence")), ("versions", ("since", "until")),
+                            ("findings", ("events", "id", "severity", "subject"))):
+            for item in row.get(name) or ():
+                for key in bulky:
+                    item.pop(key, None)
     return {**found, "note": REVIEW_NOTE}
 
 

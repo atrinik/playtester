@@ -1751,7 +1751,7 @@ function findingWords(f) {
 function reviewFinding(f) {
   const row = node("div", "reading"), head = node("div", "reading-head"), [title, text] = findingWords(f);
   head.append(node("b", "", title));
-  if (f.minutes) head.append(node("span", `flag${{ high: " bad", medium: " warn" }[f.severity] || ""}`, `${mins(f.minutes)} lost`));
+  if (f.minutes) head.append(node("span", `flag${{ high: " bad", medium: " warn" }[f.severity] || ""}`, `${(f.figures || {}).at_least ? "at least " : ""}${mins(f.minutes)} lost`));
   row.append(head);
   if (text) row.append(node("p", "", text));
   for (const id of (f.scenes || []).slice(0, 3)) row.append(reviewScene(id));
@@ -1799,7 +1799,7 @@ function renderReview() {
   const change = before && before.per_hour && r.xp.per_hour != null ? ` (${r.xp.per_hour >= before.per_hour ? "+" : ""}${percent(r.xp.per_hour / before.per_hour - 1)} on the report before)` : "";
   fact(facts, "Played", `${r.time.played_hours} h${r.time.stopped_minutes >= 1 ? `, stopped ${mins(r.time.stopped_minutes)}` : ""}${r.time.offline_minutes >= 1 ? `, off or held ${mins(r.time.offline_minutes)}` : ""}`);
   fact(facts, "XP", r.rates ? `${xpHour(r.xp.per_hour)}${change}` : `${Number(r.xp.gained).toLocaleString()} gained. Under 2 hours of play: no rates.`);
-  fact(facts, "Deaths", `${r.deaths.length}${r.xp.lost ? `, ${Number(r.xp.lost).toLocaleString()} XP lost` : ""}${r.recalls.length ? ` · ${plural(r.recalls.length, "emergency recall")}` : ""}`);
+  fact(facts, "Deaths", `${r.totals.deaths}${r.xp.lost ? `, ${Number(r.xp.lost).toLocaleString()} XP lost` : ""}${r.totals.recalls ? ` · ${plural(r.totals.recalls, "emergency recall")}` : ""}`);
   fact(facts, "Stalled", mins(r.stalls.minutes));
   rows.push(facts, node("h3", "", "What cost her most"));
   if (r.findings.length) rows.push(...r.findings.map(reviewFinding)); else rows.push(empty("Nothing stood out."));
@@ -1819,12 +1819,18 @@ function renderReview() {
   if (r.trips.length) body.append(reviewTable(["Trips", "Count", "Time", "Did nothing"], r.trips.map(t => [tripWords(t.kind), t.count, mins(t.minutes), t.empty])));
   if (r.versions.length) body.append(reviewTable(["Version", "Played", "XP/h", "Change", "Stalled"], r.versions.map((v, i) => [v.version, `${v.hours} h`, xpHour(v.xp_hour), v.change == null ? (i ? "too little play" : "—") : `${v.change > 0 ? "+" : ""}${percent(v.change)}`, mins(v.stall_minutes)])));
   rows.push(more);
-  if (((live || {}).economy || {}).operator_assisted_copper) rows.push(empty("An operator has helped her at some time, so not all of her progress is her own."));
+  const help = empty("An operator has helped her at some time, so not all of her progress is her own.");
+  help.id = "m-review-help";
+  rows.push(help);
   box.replaceChildren(...rows);
+  markReviewHelp();
 }
+// Her wealth can be known only after the report is drawn.
+function markReviewHelp() { const help = $("#m-review-help"); if (help) help.hidden = !((live || {}).economy || {}).operator_assisted_copper; }
 async function getReviews(query) { return fetch(`/api/reviews?${query}`, { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null); }
 // The newest, looked for every five minutes; an older one being read stays.
 async function pollReview() {
+  markReviewHelp();
   if (review.busy || review.newer.length || Date.now() - review.at < 300000) return;
   review.busy = true;
   try {

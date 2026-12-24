@@ -76,7 +76,7 @@ def before(per_hour, findings=(), until=SINCE):
     """An earlier report, as far as a later one reads it."""
     return {"since": until - review.WINDOW_SECONDS, "until": until,
             "time": {"played_hours": 10.0, "offline_minutes": 0.0},
-            "xp": {"per_hour": per_hour}, "stalls": {"minutes": 5.0}, "deaths": [],
+            "xp": {"per_hour": per_hour}, "stalls": {"minutes": 5.0}, "totals": {"deaths": 0, "recalls": 0},
             "findings": list(findings)}
 
 
@@ -161,6 +161,37 @@ class ReviewFigureTests(unittest.TestCase):
                           for kind in ("quest", "explore", "town")],
                          [("quest", 3, 2, 30.0), ("explore", 3, 1, 30.0), ("town", 1, 0, 10.0)])
 
+    def test_a_trip_over_the_edge_counts_its_part(self):
+        record = Record().spend(720)
+        record.event("trip", at=SINCE + 600, kind="quest", label="Hen", result="failed",
+                     why="", stops=None, money=0, seconds=6000, started=SINCE - 5400)
+        (row,) = record.build()["trips"]
+        self.assertEqual((row["count"], row["minutes"], row["empty_minutes"]), (1, 10.0, 10.0))
+
+    def test_every_death_and_recall_counts(self):
+        record = Record().spend(720)
+        for _ in range(35):
+            record.event("death", at=SINCE + HOUR, map=PIT, cause="pack",
+                         exp_before=2, exp_after=1)
+            record.event("recall", at=SINCE + HOUR, map=PIT)
+        report = record.build()
+        self.assertEqual(report["totals"], {"deaths": 35, "recalls": 35})
+        self.assertEqual((len(report["deaths"]), len(report["recalls"])), (20, 20))
+        self.assertEqual(found(report, "repeat-death")[0]["figures"],
+                         {"map": PIT, "deaths": 35, "xp_lost": 35})
+
+    def test_errands_for_a_farm_never_reached(self):
+        record = Record().event("farm-choice", at=SINCE + 1, farm="Pit", path=PIT)
+        report = record.spend(300).spend(300, "travel", "Pit", "/road").build()
+        self.assertEqual([(farm["farm"], farm["around_minutes"]) for farm in report["farms"]],
+                         [("Old Mill", 0.0), ("Pit", 300.0)])
+        self.assertEqual(len(found(report, "errand-share")), 1)
+
+    def test_an_xp_not_known_yet_is_no_gain_after_it(self):
+        record = Record(exp=0).spend(1)
+        record.exp = 5_000_000
+        self.assertEqual(record.spend(180, xp=3600).build()["xp"]["gained"], 3590)
+
     def test_model_counters_start_anew_with_each_run(self):
         record = Record(at=SINCE - 600)
 
@@ -226,6 +257,24 @@ class ReviewFindingTests(unittest.TestCase):
     def test_a_repeated_stall_does_not_count_its_pauses(self):
         report = Record().spend(720).scene("idle", 60, 12, count=3, span=80).build()
         self.assertEqual(report["stalls"]["minutes"], 12.0)
+
+    def test_overlaps_are_joined_beside_a_stall_with_pauses(self):
+        report = Record().spend(720).scene("circling", 60, 22).scene("idle", 61, 6).scene(
+            "idle", 200, 12, PIT, count=3, span=80).build()
+        self.assertEqual(report["stalls"]["minutes"], 34.0)
+
+    def test_a_version_does_not_count_a_stalls_pauses(self):
+        record = Record(version="v1").spend(300)
+        record.scene("idle", 10, 12, count=3, span=200)
+        record.version = "v2"
+        rows = record.gap(0, run=2.0).spend(300).build()["versions"]
+        self.assertEqual([row["stall_minutes"] for row in rows], [12.0, 0.0])
+
+    def test_a_repeated_stall_that_still_runs_is_a_minimum(self):
+        record = Record().spend(720).scene("idle", 60, 12, count=2, ended=False)
+        self.assertTrue(found(record.build(), "stall")[0]["figures"]["at_least"])
+        record = Record().spend(720).scene("idle", 60, 12, count=2)
+        self.assertFalse(found(record.build(), "stall")[0]["figures"]["at_least"])
 
     def test_a_stall_over_the_edge_counts_its_part(self):
         record = Record(at=SINCE - 600).spend(730)
@@ -358,6 +407,36 @@ class ReviewFindingTests(unittest.TestCase):
                 "figures": {"rule": "idle", "map": "/valley/room0"}}
         self.assertEqual(record.build([before(1, [last])])["better"][0]["now"], "still there")
 
+    def last(self, code, subject, **figures):
+        return [before(20_000, [{"code": code, "subject": subject, "minutes": 9.0,
+                                 "figures": figures}])]
+
+    def test_a_cause_told_by_its_map_is_still_there(self):
+        record = Record().spend(720, xp=720_000)
+        for _ in range(2):
+            record.event("death", at=SINCE + HOUR, map=PIT, cause="pack")
+        report = record.build(self.last("repeat-death", "cause pack", cause="pack"))
+        self.assertEqual([row["subject"] for row in found(report, "repeat-death")],
+                         [f"map {PIT}"])
+        self.assertEqual(report["better"][0]["now"], "still there")
+
+    def test_an_unknown_cause_is_no_shared_one(self):
+        record = Record().spend(720)
+        for path in (PIT, MILL):
+            record.event("death", at=SINCE + HOUR, map=path, cause="unclassified")
+        self.assertEqual(found(record.build(), "repeat-death"), [])
+
+    def test_a_poor_farm_without_a_rate_cannot_be_told(self):
+        record = Record().spend(300, xp=300_000).spend(5, subject="Pit", path=PIT)
+        report = record.spend(60, "town", "Pit").build(
+            self.last("poor-farm", "Pit", farm="Pit", better="Old Mill"))
+        self.assertEqual(report["better"][0]["now"], "can't tell")
+
+    def test_only_stopped_on_the_map_cannot_be_told(self):
+        report = Record().spend(300, subject="Pit", path=PIT).spend(60, "stopped", "").build(
+            self.last("stall", f"idle {MILL}", rule="idle", map=MILL))
+        self.assertEqual(report["better"][0]["now"], "can't tell")
+
     def test_an_empty_window(self):
         report = build([], [], [], SINCE, UNTIL)
         self.assertEqual([row["code"] for row in report["findings"]], ["offline"])
@@ -408,6 +487,19 @@ class ReviewerTests(unittest.TestCase):
         (row,) = self.memory.reviews("Tester", limit=9)
         self.assertEqual(row["until"], UNTIL + 5 * review.WINDOW_SECONDS)
         self.assertEqual(row["time"]["offline_minutes"], 720.0)
+
+    def test_a_stall_older_than_a_day_is_still_told(self):
+        record = Record(at=SINCE - 48 * HOUR).spend(60 * 60)
+        self.record(record.scene("idle", -47 * 60, 3, ended=False))
+        self.assertTrue(self.reviewer.step())
+        (row,) = self.memory.reviews("Tester")
+        self.assertEqual(row["stalls"]["minutes"], 720.0)
+
+    def test_a_long_time_off_is_no_new_record(self):
+        self.memory.save_review("Tester", 0, SINCE - 9 * 24 * HOUR, 0.0, before(1))
+        self.record(Record(at=SINCE + 6 * HOUR).spend(360))
+        self.assertTrue(self.reviewer.step())
+        self.assertEqual(self.memory.reviews("Tester")[0]["time"]["offline_minutes"], 360.0)
 
     def test_nothing_without_a_record_or_a_character(self):
         self.assertFalse(self.reviewer.step())

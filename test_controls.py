@@ -372,7 +372,10 @@ class FakeDashboard:
                                   "updated_at": 1.0}], "other_pages": {}}
         elif path == "/api/reviews":
             payload = {"reviews": [{"id": 1, "findings": [
-                {"code": "stall", "subject": "Mallory's cellar"}]}], "busy": False}
+                {"code": "stall", "subject": "idle /m", "events": [1], "figures": {
+                    "map": "Mallory's cellar"}}], "previous": [{}], "better": [
+                    {"code": "offline", "subject": "", "now": "gone", "figures": {}}]}],
+                       "busy": False}
         elif path == "/api/knowledge":
             payload = {"observations": [], "facts": [
                 {"kind": "key-name", "subject": "door:/m:2,2", "value": "brass key",
@@ -640,6 +643,10 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
                 text = json.dumps(await self.read(tool.name, args)).casefold()
                 for name in TERMS:
                     self.assertNotIn(name.casefold(), text)
+        # A review leaves out what its findings already say.
+        self.assertEqual((await self.read("get_reviews"))["reviews"], [{
+            "id": 1, "findings": [{"code": "stall", "figures": {"map": "<player>'s cellar"}}],
+            "since_last_report": {"gone": ["offline"]}}])
         # Without the names nothing is read.
         self.fake.terms_status = 503
         before = len(self.fake.requests)

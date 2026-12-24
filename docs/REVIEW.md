@@ -166,8 +166,8 @@ page and the chat read a single stall through `stall_scene`.
 report out. `review.Reviewer` runs it on its own daemon thread, so a slow model
 call in step 3 never holds up the recorder's writes.
 
-- **When:** 00:00 and 12:00 UTC, and two and a half minutes for the record's last
-  rows to be written. Constants, not settings.
+- **When:** 00:00 and 12:00 UTC, and four minutes for the record's last rows to be
+  written. Constants, not settings.
 - **What it covers:** the 12 hours before. After a missed time (a restart, she
   was stopped) it writes the latest due report at the next start, not every one
   she missed.
@@ -187,18 +187,20 @@ call in step 3 never holds up the recorder's writes.
 - **By farm:** time, XP, XP an hour on the farm, and XP an hour with its errands
   and travel counted. The second one is what a farm is really worth. A farm she
   was on for under 10 minutes has no rate: one lucky minute reads as millions.
-- **Trips:** count and minutes by kind, and how many did nothing (no stops, no
+- **Trips** that ended in the window: count and minutes by kind, and how many did nothing (no stops, no
   money gained or spent, or failed).
 - **Deaths and emergency recalls:** place, cause, minutes and XP lost.
 - **Stalls:** count and minutes by rule.
 - **Models:** requests, errors and no answers for each model user, where it
   counts them.
-- **Before and after:** each main figure against the previous two reports.
+- **Before and after:** her XP an hour against the report before on the page; the
+  main figures of the two reports before are in the report.
 - **Version changes:** if she was updated in the window, the main figures before
   and after, with the hours behind each. No verdict under 3 hours a side.
 
 Stall scenes can overlap (standing still during a walk in circles), so their
-minutes are joined, not added.
+minutes are joined, not added. A repeated stall that still runs when the report
+is written is told as "at least": its row does not say how long this time lasted.
 
 XP is the sum of its gains between rows of one run. A loss at a death is shown
 apart, so it can't hide in a rate.
@@ -206,7 +208,8 @@ apart, so it can't hide in a rate.
 ### Findings
 
 Rules turn figures into findings. Each has an id, a fixed code, a severity, its
-figures and the ids of its evidence (scenes, deaths, trips, rows). Starting set:
+figures and, where single rows show it, the ids of its evidence (scenes, deaths
+or trips). Starting set:
 
 | Code | Rule |
 | --- | --- |

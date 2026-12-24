@@ -21,12 +21,13 @@ from typing import Any, Callable, Iterable
 log = logging.getLogger(__name__)
 
 WINDOW_SECONDS = 12 * 3600.0
-# After a boundary: the record writes once a minute.
-SETTLE_SECONDS = 150.0
+# After a boundary: a trip's row waits up to two and a half minutes for her
+# coins, and the record writes once a minute.
+SETTLE_SECONDS = 240.0
 CHECK_SECONDS = 60.0
 ERROR_REPORT_SECONDS = 3600.0
 # How far before the window to look: the last sample (her XP then), the
-# scenes still running, the farm chosen and the models' counters.
+# farm chosen and the models' counters.
 SAMPLES_BEFORE = 15 * 60.0
 EVENTS_BEFORE = 24 * 3600.0
 
@@ -73,11 +74,12 @@ def _rate(xp: int, seconds: float) -> int | None:
 
 def _gains(samples: list[Row]) -> list[tuple[Row, int]]:
     """Each sample with the XP gained in it: the rise since the sample
-    before of the same run. A loss is a death's, told there."""
+    before of the same run. A loss is a death's, told there; 0 is a figure
+    not known yet, just after a login."""
     found, last = [], None
     for row in samples:
         gain = (max(0, row["exp"] - last["exp"])
-                if last is not None and last["run"] == row["run"] else 0)
+                if last is not None and last["run"] == row["run"] and last["exp"] else 0)
         found.append((row, gain))
         last = row
     return found
@@ -91,9 +93,11 @@ def _union(spans: Iterable[tuple[float, float]]) -> float:
     return total
 
 
-def _farms(gained: list[tuple[Row, int]], rates: bool) -> list[Row]:
+def _farms(gained: list[tuple[Row, int]], events: list[Row], rates: bool) -> list[Row]:
     found: dict[str, Row] = {}
     names = {row["subject"] for row, _ in gained if row["activity"] in ("farm", "respawn-wait")}
+    # One she chose and never reached has errands too.
+    names.update(event["data"].get("farm") for event in events if event["kind"] == "farm-choice")
     for row, gain in gained:
         around = row["activity"] in AROUND_FARM
         if row["subject"] not in names or not (around or row["activity"] in ON_FARM):
@@ -121,7 +125,9 @@ def _empty(trip: Row) -> bool:
     return stops == 0 or (stops is None and trip.get("result") != "done")
 
 
-def _trips(events: list[Row]) -> list[Row]:
+def _trips(events: list[Row], since: float) -> list[Row]:
+    """Her trips by kind: each counts where it ended, with its part of the
+    window."""
     found: dict[str, Row] = {}
     for event in events:
         if event["kind"] != "trip":
@@ -130,7 +136,9 @@ def _trips(events: list[Row]) -> list[Row]:
         row = found.setdefault(str(trip.get("kind")), {
             "kind": str(trip.get("kind")), "count": 0, "seconds": 0.0, "empty": 0,
             "empty_seconds": 0.0, "money": 0, "evidence": [], "why": []})
-        seconds = float(trip.get("seconds") or 0)
+        seconds, started = float(trip.get("seconds") or 0), trip.get("started") or since
+        if started < since < event["at"]:
+            seconds *= (event["at"] - since) / (event["at"] - started)
         row["count"] += 1
         row["seconds"] += seconds
         row["money"] += int(trip.get("money") or 0)
@@ -155,6 +163,8 @@ def _scenes(scenes: list[Row], samples: list[Row], since: float, until: float) -
     for scene in scenes:
         begun, seconds = scene["at"], float(scene["seconds"])
         ended = scene["ended"]
+        # A repeated one that still runs: nobody wrote how long this time.
+        least = ended is None and scene["count"] > 1
         if ended is None:
             # Still running, or its run crashed: it lasted while she was seen.
             ended = max(begun + seconds, last.get(scene["run"], 0.0))
@@ -168,14 +178,37 @@ def _scenes(scenes: list[Row], samples: list[Row], since: float, until: float) -
         inside = min(stop - start, seconds * (stop - start) / span) if span > 0 else 0.0
         found.append({**{key: scene[key] for key in (
             "id", "rule", "map", "x", "y", "count", "reason", "activity", "subject")},
-            "at": begun, "seconds": inside, "span": (start, stop)})
+            "at": begun, "seconds": inside, "span": (start, stop), "least": least})
     return found
 
 
-def _stalled(scenes: list[Row]) -> float:
-    """Time in any of these stalls: they can overlap."""
-    return min(_union(scene["span"] for scene in scenes),
-               sum(scene["seconds"] for scene in scenes))
+def _stalled(scenes: Iterable[Row]) -> float:
+    """Time in any of these stalls. Those that overlap last no longer than
+    their joined span, nor than their sum."""
+    total, end = 0.0, float("-inf")
+    group: list[Row] = []
+
+    def joined() -> float:
+        return min(_union(scene["span"] for scene in group),
+                   sum(scene["seconds"] for scene in group))
+
+    for scene in sorted(scenes, key=lambda scene: scene["span"]):
+        if scene["span"][0] >= end:
+            total += joined()
+            group = []
+        group.append(scene)
+        end = max(end, scene["span"][1])
+    return total + joined()
+
+
+def _part(scene: Row, begin: float, end: float) -> Row | None:
+    """The part of a stall between two times."""
+    start, stop = scene["span"]
+    first, last = max(start, begin), min(stop, end)
+    if last <= first:
+        return None
+    return {**scene, "span": (first, last),
+            "seconds": scene["seconds"] * (last - first) / (stop - start)}
 
 
 def _models(events: list[Row], since: float) -> list[Row]:
@@ -229,9 +262,7 @@ def _versions(gained: list[tuple[Row, int]], deaths: list[Row],
     found, last = [], None
     for part in parts:
         begin, end = part["since"], part["until"]
-        stalled = _union((max(start, begin), min(stop, end))
-                         for start, stop in (scene["span"] for scene in scenes)
-                         if stop > begin and start < end)
+        stalled = _stalled(filter(None, (_part(scene, begin, end) for scene in scenes)))
         enough = part["played"] >= VERSION_LEAST
         row = {"version": part["version"], "since": begin, "until": end,
                "hours": _hours(part["played"]),
@@ -275,7 +306,7 @@ def _causes(deaths: list[Row]) -> list[tuple[str, str, list[Row]]]:
     for by in ("map", "cause"):
         groups: dict[str, list[Row]] = defaultdict(list)
         for death in deaths:
-            if death[by]:
+            if death[by] not in ("", "unclassified"):
                 groups[death[by]].append(death)
         for what, group in groups.items():
             ids = {death["id"] for death in group}
@@ -285,7 +316,7 @@ def _causes(deaths: list[Row]) -> list[tuple[str, str, list[Row]]]:
     return found
 
 
-def _find(report: Row, scenes: list[Row], events: list[Row],
+def _find(report: Row, scenes: list[Row], deaths: list[Row], events: list[Row],
           previous: list[Row]) -> list[Row]:
     """Every rule of docs/REVIEW.md that holds."""
     found = []
@@ -299,7 +330,8 @@ def _find(report: Row, scenes: list[Row], events: list[Row],
             group = sorted(group, key=lambda scene: -scene["seconds"])
             found.append(_finding("stall", f"{rule} {path}", total, {
                 "rule": rule, "map": path, "times": sum(scene["count"] for scene in group),
-                "longest_minutes": _minutes(longest), "doing": group[0]["activity"]},
+                "longest_minutes": _minutes(longest), "doing": group[0]["activity"],
+                "at_least": any(scene["least"] for scene in group)},
                 scenes=(scene["id"] for scene in group)))
     if report["time"]["offline_minutes"] * 60 > OFFLINE_SECONDS:
         found.append(_finding("offline", "", report["time"]["offline_minutes"] * 60, {}))
@@ -308,14 +340,14 @@ def _find(report: Row, scenes: list[Row], events: list[Row],
             found.append(_finding("empty-trips", row["kind"], row["empty_minutes"] * 60, {
                 "kind": row["kind"], "trips": row["count"], "empty": row["empty"],
                 "examples": row["why"][:3]}, events=row["evidence"]))
-    for by, what, group in _causes(report["deaths"]):
+    for by, what, group in _causes(deaths):
         found.append(_finding("repeat-death", f"{by} {what}", sum(
             (death["minutes"] or 0) * 60 for death in group), {
                 by: what, "deaths": len(group),
                 "xp_lost": sum(death["xp_lost"] or 0 for death in group)},
             events=(death["id"] for death in group), least="medium"))
     for row in report["models"]:
-        failed = row.get("errors", 0) + row.get("no_answer", 0)
+        failed = min(row.get("sent", 0), row.get("errors", 0) + row.get("no_answer", 0))
         if row.get("sent", 0) >= MODEL_REQUESTS and failed > MODEL_FAILED * row["sent"]:
             found.append(_finding("model-errors", row["user"], 0.0, {
                 "user": row["user"], "model": row["model"], "sent": row["sent"],
@@ -349,7 +381,8 @@ def _find(report: Row, scenes: list[Row], events: list[Row],
     return found
 
 
-def _better(last: Row, found: list[Row], report: Row, visited: dict[str, float]) -> list[Row]:
+def _better(last: Row, found: list[Row], deaths: list[Row], report: Row,
+            visited: dict[str, float]) -> list[Row]:
     """What became of the last report's findings: "still there", "gone", or
     "can't tell" when she was not there, or not for long enough."""
     now = {(finding["code"], finding["subject"]) for finding in found}
@@ -372,7 +405,7 @@ def _better(last: Row, found: list[Row], report: Row, visited: dict[str, float])
             return models.get(figures["user"], 0) >= MODEL_REQUESTS
         if code == "poor-farm":
             return report["rates"] and all(
-                name in farms and (farms[name]["on_minutes"] + farms[name]["around_minutes"])
+                name in farms and farms[name]["worth"] is not None and (farms[name]["on_minutes"] + farms[name]["around_minutes"])
                 * 60 >= FARM_LEAST for name in (figures["farm"], figures["better"]))
         if code == "errand-share":
             return report["rates"] and sum(
@@ -387,6 +420,11 @@ def _better(last: Row, found: list[Row], report: Row, visited: dict[str, float])
             # The low report is one of the two before now: ask against what
             # she made before it.
             there = report["xp"]["per_hour"] <= XP_DROP * finding["figures"]["before"]
+        if finding["code"] == "repeat-death":
+            # A cause whose deaths are all told by their map is no finding.
+            by = "map" if "map" in finding["figures"] else "cause"
+            there = sum(death[by] == finding["figures"][by]
+                        for death in deaths) >= REPEAT_DEATHS
         rows.append({"code": finding["code"], "subject": finding["subject"],
                      "minutes": finding["minutes"], "figures": finding["figures"],
                      "now": "still there" if there else "gone" if told(finding) else "can't tell"})
@@ -413,7 +451,8 @@ def build(samples: list[Row], events: list[Row], scenes: list[Row], since: float
     visited: dict[str, float] = defaultdict(float)
     for row, _ in gained:
         doing[row["activity"]] += row["seconds"]
-        visited[row["map"]] += row["seconds"]
+        if row["activity"] != "stopped":
+            visited[row["map"]] += row["seconds"]
     xp = sum(gain for _, gain in gained)
     per_hour = _rate(xp, played) if rates else None
     stalls = _scenes(scenes, [row for row, _ in gained], since, until)
@@ -430,6 +469,10 @@ def build(samples: list[Row], events: list[Row], scenes: list[Row], since: float
                 # The play it takes to win that back.
                 "minutes": round(lost * 60 / per_hour, 1) if lost is not None and per_hour
                 else None})
+    recalls = [{"id": event["id"], "at": event["at"],
+                "map": str(event["data"].get("map") or ""),
+                "raised_margins": bool(event["data"].get("raised_margins"))}
+               for event in inside if event["kind"] == "recall"]
     by_rule: dict[str, list[Row]] = defaultdict(list)
     for scene in stalls:
         by_rule[scene["rule"]].append(scene)
@@ -449,17 +492,16 @@ def build(samples: list[Row], events: list[Row], scenes: list[Row], since: float
                    "around_minutes": _minutes(farm["around"]),
                    "xp": farm["xp"] + farm["xp_around"], "xp_hour": farm["xp_hour"],
                    "worth": farm["worth"]}
-                  for farm in _farms(gained, rates)][:ROWS],
+                  for farm in _farms(gained, context, rates)][:ROWS],
         "trips": [{**{key: row[key] for key in ("kind", "count", "empty", "money")},
                    "minutes": _minutes(row["seconds"]),
                    "empty_minutes": _minutes(row["empty_seconds"]),
                    "evidence": row["evidence"][-EVIDENCE:], "why": row["why"][-5:]}
-                  for row in _trips(inside)],
+                  for row in _trips(inside, since)],
         "deaths": deaths[-ROWS:],
-        "recalls": [{"id": event["id"], "at": event["at"],
-                     "map": str(event["data"].get("map") or ""),
-                     "raised_margins": bool(event["data"].get("raised_margins"))}
-                    for event in inside if event["kind"] == "recall"][-ROWS:],
+        "recalls": recalls[-ROWS:],
+        # The newest are listed above; this is how many there were.
+        "totals": {"deaths": len(deaths), "recalls": len(recalls)},
         "stalls": {"minutes": _minutes(_stalled(stalls)), "rules": [
             {"rule": rule, "count": sum(scene["count"] for scene in group),
              "minutes": _minutes(_stalled(group))}
@@ -470,11 +512,11 @@ def build(samples: list[Row], events: list[Row], scenes: list[Row], since: float
                       "played_hours": row["time"]["played_hours"],
                       "per_hour": row["xp"]["per_hour"],
                       "stall_minutes": row["stalls"]["minutes"],
-                      "deaths": len(row["deaths"]),
+                      "deaths": row["totals"]["deaths"],
                       "offline_minutes": row["time"]["offline_minutes"]} for row in previous]}
-    found = _find(report, stalls, context, previous)
+    found = _find(report, stalls, deaths, context, previous)
     found.sort(key=lambda finding: (-finding["minutes"], finding["code"], finding["subject"]))
-    report["better"] = _better(previous[0], found, report, visited) if previous else []
+    report["better"] = _better(previous[0], found, deaths, report, visited) if previous else []
     report["more_findings"] = max(0, len(found) - FINDINGS)
     report["findings"] = [{"id": f"f{number}", **finding}
                           for number, finding in enumerate(found[:FINDINGS], 1)]
@@ -531,9 +573,11 @@ class Reviewer:
             store.activity_rows(character, since=since - SAMPLES_BEFORE, until=until + 0.01),
             store.activity_rows(character, "activity_events", since=since - EVENTS_BEFORE,
                                 until=until),
-            store.activity_rows(character, "stall_scenes", since=since - EVENTS_BEFORE,
-                                until=until, data=False),
-            since, until, previous, begun)
+            store.activity_rows(character, "stall_scenes", since=since, until=until,
+                                data=False),
+            # With a report before this one, the record is not new: its old
+            # rows were pruned.
+            since, until, previous, None if previous else begun)
         store.save_review(character, since, until, self.clock(), report)
         self._done = (character, until)
         self.written += 1

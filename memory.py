@@ -1110,14 +1110,16 @@ class BotMemory:
                       timeout: float = 10.0) -> list[dict[str, Any]]:
         """Rows of her activity record, oldest first (the newest ``limit``):
         ``table`` is one of ACTIVITY_LIMITS, ``data`` whether with its JSON.
+        A stall counts as ``since`` when it ended after it or still runs.
         For the owner's review only."""
         if table not in ACTIVITY_LIMITS:
             raise ValueError(f"not a table of the activity record: {table!r}")
+        last = "COALESCE(ended, 9e999)" if table == "stall_scenes" else "at"
         with self._connect(timeout) as db:
             db.row_factory = sqlite3.Row
             rows = db.execute(
                 f"""SELECT * FROM {table}
-                    WHERE server = ? AND account = ? AND character = ? AND at >= ? AND at < ?
+                    WHERE server = ? AND account = ? AND character = ? AND {last} >= ? AND at < ?
                     ORDER BY at DESC, id DESC LIMIT ?""",
                 (self.server, self.account, character.casefold(), float(since),
                  float("inf") if until is None else float(until),
