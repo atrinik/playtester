@@ -8264,6 +8264,115 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
         asyncio.run(task.tick(client))
         self.assertIsNone(task._patrol_stall_since)
 
+    def test_farm_patrol_behind_the_maps_own_walls_is_given_up_at_once(self):
+        # Live on 2026-12-24 a fight took her over a map border into a pocket
+        # with no way on inside that map: she held there for minutes.
+        around = [(1 + dx, 11 + dy) for dx, dy in c.DIRECTION_DELTAS.values()
+                  if (dx, dy) != (0, 0)]
+
+        def held(change, wait):
+            client = self._combat_client()
+            task = self._patrol_farm(client)
+            node = task.map_node
+            node.terrain = {(x, y): 1 for x in range(node.width) for y in range(node.height)}
+            change(task, node)
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+            self.assertFalse(task.patrol_stalled)
+            task._patrol_stall_since -= wait
+            task._last_action = 0
+            asyncio.run(task.tick(client))
+            return task.patrol_stalled, [detail for action, detail in client.recorded
+                                         if action == "patrol-stall"]
+
+        def walls(task, node):
+            node.blocked.update(around)
+
+        def kept_out(task, node):
+            task.pull_avoidance = {(7, 9): {(4, y) for y in range(14)}}
+            task.resident_spawns = [(4, y, 7) for y in (6, 7, 8)]
+
+        def learned(task, node):
+            task._patrol_blocked = {(node.path, x, y) for x, y in around}
+            task._patrol_blocks_reset_at = time.monotonic()
+
+        def occupied(task, node):
+            node.occupied = set(around)
+            task._spawn_bumps = {(node.path, x, y): task.SPAWN_WALL_BUMPS for x, y in around}
+
+        stalled, details = held(walls, FarmTask.PATROL_WALLED_SECONDS)
+        self.assertTrue(stalled)
+        self.assertEqual(len(details), 1)
+        self.assertTrue(details[0].endswith("reason=walled-off"))
+        self.assertEqual(held(walls, FarmTask.PATROL_WALLED_SECONDS - 5), (False, []))
+        # Kept-out squares, creatures and learned blocks are no walls: they
+        # keep the long wait.
+        for change in (kept_out, occupied, learned):
+            with self.subTest(change=change.__name__):
+                self.assertEqual(held(change, FarmTask.PATROL_WALLED_SECONDS), (False, []))
+
+    def test_a_walled_off_stall_ends_with_the_map_and_pauses_it_briefly(self):
+        from .farm_visits import BACKOFF_SECONDS
+
+        class Client:
+            async def clear_actions(self):
+                pass
+
+            async def set_combat(self, enabled, force=False):
+                pass
+
+        def circuit():
+            graph = WorldGraph()
+            for path in ("/a", "/c"):
+                graph.nodes[path] = MapNode(path, width=20, height=20)
+            task = FarmCircuitTask(graph, [("/a", "rat")], dwell_seconds=900,
+                                   clock=lambda: 1.0)
+            client = Client()
+            client.state = GameState(phase="playing", player_tag=7)
+            client.state.map.path = "/a"
+            client.state.place_item(Item(990, name="staple food", quantity=10), 7)
+            asyncio.run(task.start(client))
+            task.child.navigation.complete()
+            task.child.status = TaskStatus.RUNNING
+            farm = task.child.task
+            farm.patrol_stalled = farm.patrol_walled = True
+            return task, farm, client
+
+        async def nothing(*_args):
+            return None
+
+        # A fight took her off the map before the circuit could move on, and
+        # back in on the patrol's side of the wall: the patrol starts over.
+        for x, ends in ((9, False), (2, True)):
+            with self.subTest(x=x):
+                task, farm, client = circuit()
+                node = farm.map_node = task.graph.nodes["/a"]
+                node.terrain = {(x, y): 1 for x in range(20) for y in range(20)}
+                node.blocked = {(5, y) for y in range(20)}
+                farm.patrol = [(10, 10)]
+                task.child.tick = nothing
+                client.state.map.world_x = client.state.map.world_y = x
+                asyncio.run(task.tick(client))
+                self.assertEqual(task.status == TaskStatus.FAILED, ends)
+                self.assertEqual(farm.patrol_stalled, ends)
+        # The map is paused for a short while; any other stall as before.
+        for walled in (True, False):
+            with self.subTest(walled=walled):
+                task, farm, client = circuit()
+                task.analyzer_driven, farm.patrol_walled = True, walled
+                with patch.object(task, "_upgrade_progression", return_value=True):
+                    asyncio.run(task._leave_stalled_patrol(client, farm, 60))
+                left = client.state.farm_zone_quarantine["/a"] - time.time()
+                self.assertEqual(left <= BACKOFF_SECONDS, walled)
+        # Walled off again and again in a day, it is the map after all.
+        task, farm, client = circuit()
+        task.analyzer_driven = True
+        client.state.farm_quarantine_history = {"held|/a": [time.time() - 60.0] * 3}
+        with patch.object(task, "_upgrade_progression", return_value=True):
+            asyncio.run(task._leave_stalled_patrol(client, farm, 60))
+        self.assertGreater(client.state.farm_zone_quarantine["/a"] - time.time(),
+                           BACKOFF_SECONDS)
+
     def test_farm_patrol_stall_counts_only_holding_without_progress(self):
         def stall(task, client, wait):
             if task._patrol_stall_since is not None:
@@ -38533,6 +38642,69 @@ class EquipmentTests(unittest.TestCase):
         self.assertFalse(GearExaminer.wanted(client.state.items[15], policy))
         client.state.items[15].name = "silk cape +3"
         self.assertTrue(GearExaminer.wanted(client.state.items[15], policy))
+
+    def test_a_relog_does_not_put_her_back_on_the_name_score(self):
+        # Live on 2026-12-24: each checkpoint relog brought new tags, the name
+        # score put on the other suit, and its examine took it off again.
+        from .equipment import GearExaminer, GearScorer, item_effective_stats
+        from .tasks import InventoryPolicy
+        client = self.section_two_client()
+        policy = InventoryPolicy()
+        examiner = client.gear_examiner = GearExaminer(clock=lambda: 100.0)
+
+        def suits(first, worn):
+            """The two suits under new tags, as a login sends them."""
+            for tag in [tag for tag, item in client.state.items.items()
+                        if item.item_type == c.TYPE_ARMOUR]:
+                client.state.remove_item(tag)
+            for tag, name, face in ((first, "wolf suit +3", 1), (first + 1, "bear suit +3", 2)):
+                client.state.place_item(Item(
+                    tag, item_type=c.TYPE_ARMOUR, name=name, face=face, quality=80,
+                    condition=100, flags=c.ITEM_APPLIED if name == worn else 0), 1)
+            client.state.equipment[c.EQUIP_ARMOUR] = next(
+                tag for tag in (first, first + 1) if client.state.items[tag].name == worn)
+
+        def examine(tag, shows):
+            name = client.state.items[tag].name
+            examiner.pending = (tag, name, client.state.message_count, 100.0)
+            client.state.add_message(c.CHAT_TYPE_GAME, "ffffff", f"That is {name} {shows}")
+            self.assertTrue(examiner.read_answer(client))
+
+        def swaps():
+            scorer = GearScorer(client, policy, lambda item: 640 if "bear" in item.name else 579)
+            worn = client.state.items[client.state.equipment[c.EQUIP_ARMOUR]]
+            other = next(item for item in client.state.inventory
+                         if item.item_type == c.TYPE_ARMOUR and item.tag != worn.tag)
+            return scorer.beats(other, [worn])[0]
+
+        suits(100, "wolf suit +3")
+        self.assertTrue(swaps())    # never examined: the name score
+        examine(100, "(ac+9) (Protections: slash +30%)")
+        examine(101, "(ac+1)")
+        self.assertFalse(swaps())
+        suits(200, "wolf suit +3")
+        self.assertFalse(swaps())
+        # Each new tag is still examined, and its own answer decides.
+        self.assertTrue(GearExaminer.wanted(client.state.items[201], policy))
+        examine(201, "(ac+99)")
+        self.assertTrue(swaps())
+        # What it shows now replaces what it showed before.
+        suits(300, "wolf suit +3")
+        self.assertTrue(swaps())
+        # Two of one name that differ: neither speaks for the next, also
+        # after a relog, until only one is left.
+        for first in (300, 400):
+            suits(first, "wolf suit +3")
+            client.state.place_item(Item(
+                first + 2, item_type=c.TYPE_ARMOUR, name="wolf suit +3", face=1,
+                quality=80, condition=100), 1)
+            examine(first, "(ac+9) (Protections: slash +30%)")
+            examine(first + 2, "(ac+2)")
+            self.assertIsNone(examiner.remembered(client.state.items[first]))
+            self.assertEqual(item_effective_stats(client, client.state.items[first]).ac, 12)
+        suits(500, "wolf suit +3")
+        examine(500, "(ac+9) (Protections: slash +30%)")
+        self.assertIsNotNone(examiner.remembered(client.state.items[500]))
 
     def test_the_examiner_and_the_observation_ledger_pair_the_same_answer(self):
         from .equipment import gear_examiner, item_effective_stats

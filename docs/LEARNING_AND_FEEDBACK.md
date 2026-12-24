@@ -2627,7 +2627,11 @@ What was built:
   one try; the name is also tried without a title ("of Fire") or what
   follows its "+N", since the authored-name index holds no artifact titles.
   That leniency also lets a rename ending " of <anything>" after an
-  authored name ("sword of Bob") have its three tries.
+  authored name ("sword of Bob") have its three tries. Until a new tag is
+  examined, what an item of the same name, type and face showed earlier in
+  this run counts (`GearExaminer.remembered`), unless two such items she
+  carries differ: else each checkpoint relog put her back on the name score, and
+  she swapped her armour back and forth.
   An item name longer than the protocol's 127 bytes is truncated in her
   inventory (`socket/item.c:56-70`, `ITEM_NAME_SIZE`), so its examine
   never matches and times out; an untitled ring's or amulet's stats past

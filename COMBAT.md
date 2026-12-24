@@ -4112,7 +4112,16 @@ What she does now:
   the map is quarantined (reason `patrol stalled`) and she moves to another
   spot (`decision=next-spot`). Otherwise the circuit ends with
   `patrol stalled on <map>: no way to any patrol square`
-  (`decision=end`). As the dwell exit, it never moves on mid-fight,
+  (`decision=end`). When the map's own walls part her from every patrol
+  square (`walled_off`: no creature, kept-out square or learned block
+  counts), waiting opens nothing: she gives up the patrol after
+  `PATROL_WALLED_SECONDS` (10 s, `reason=walled-off`), and an analyzer
+  circuit with no next leg quarantines the map for 30 minutes only, since
+  most likely just her way in was wrong; after three short pauses of any kind in a day
+  it is quarantined as for any other stall. A closed gate or any lock
+  counts as a wall. Such a stall is taken back once she stands where the
+  walls no longer part her from the patrol. Live on 2026-12-24 a
+  fight took her over a map border into such a pocket. As the dwell exit, it never moves on mid-fight,
   mid-loot or mid-rest. A quest's farm or kill step fails with the same
   reason; any other farm task outside a circuit only records the stall and
   holds. A patrol step that lands takes the stall back.
