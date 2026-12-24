@@ -2118,6 +2118,8 @@ function knowledgeModel() {
   };
   for (const key of Object.keys(TOPICS)) add(`topic:${key}`, "topic", TOPICS[key], { topic: true });
   const byWorld = new Map(), bySource = new Map();
+  // World knowledge is kept without markup and blank lines, readings are not.
+  const opening = t => clean(t).replace(/\s+/g, " ").trim().slice(0, 60);
   for (const w of k.world || []) {
     const kind = w.kind === "digest" ? "journal" : KNOW_KINDS[w.kind] ? w.kind : "reading";
     const id = kind === "journal" ? `journal:${w.id}` : `${kind}:${w.source_key || w.id}`;
@@ -2136,7 +2138,7 @@ function knowledgeModel() {
     // A text kept as world knowledge too is one node, not two.
     const twin = bySource.get(o.source_key);
     if (twin && !twin.startsWith("reading:")) {
-      const n = nodes.get(twin), same = n.texts.find(t => (t.text || "").slice(0, 60) === (o.text || "").slice(0, 60));
+      const n = nodes.get(twin), same = n.texts.find(t => opening(t.text) === opening(o.text));
       if (!same) n.texts.push({ text: o.text, at: o.last_at });
       counted(n, o);
       continue;
@@ -2853,6 +2855,9 @@ function renderGraphDetail() {
     const at = document.activeElement, inside = at !== box && box.contains(at), fold = inside && at.dataset.fold;
     box.dataset.sig = sig;
     box.replaceChildren(...parts);
+    // Another entry starts at its top; a redraw keeps the reading place.
+    if (box.dataset.entry !== String(mind.selected)) box.scrollTop = 0;
+    box.dataset.entry = String(mind.selected);
     if (inside) ((fold && $("#m-graph-detail [data-fold]")) || box).focus({ preventScroll: true });
   };
   const v = model && tree && tree.nodes.get(mind.selected);

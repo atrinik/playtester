@@ -62,7 +62,7 @@ def knowledge(**more) -> dict:
 HARNESS = """
 const { knowledge, map, path } = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const script = require("fs").readFileSync(path, "utf8");
-const pure = script.slice(script.indexOf("const KNOW_KINDS = {"), script.indexOf("// ----- the graph on the page"));
+const pure = script.match(/^const clean = .*$/m)[0] + "\\n" + script.slice(script.indexOf("const KNOW_KINDS = {"), script.indexOf("// ----- the graph on the page"));
 const mind = { knowledge, herePath: "" }, live = { map: { path: map } }, slow = {};
 const when = String, placeName = p => p, FACT_LABELS = {}, KIND_LABELS = {}, TACTIC_WORDS = {};
 const plain = at => Object.fromEntries([...at].map(([id, p]) => [id, [p.x, p.y]]));
@@ -183,8 +183,10 @@ class MindGraphTests(unittest.TestCase):
         long = "The reeds of the fen are cut in spring, and dried until the moon of the frogs. " * 8
         data["world"] += [text(60, "sign", "long sign", text=long),
                           text(61, "book", "long book", text=long, summary="reeds")]
+        # The reading keeps the markup and blank lines the other drops.
         data["observations"].append({"source_key": "sign:long sign", "source_kind": "sign", "map": "",
-                                     "source_name": "long sign", "text": long, "last_at": 9, "texts": 1})
+                                     "source_name": "long sign", "last_at": 9, "texts": 1,
+                                     "text": "[title]The reeds[/title]\n\n" + long[len("The reeds "):]})
         out = self.run_page("""
             const n = knowledgeModel().nodes;
             return ["sign:sign:long sign", "book:book:long book"].map(id =>
