@@ -16912,6 +16912,42 @@ class QuestTests(RouteDeathReachIsolation, unittest.TestCase):
                 asyncio.run(task.navigation._click_path(client, 0, 13))
                 self.assertEqual([move[0] for move in client.direct_moves], [7])
 
+    def test_one_she_can_go_round_is_left_alone_before_one_that_closes_her_way(self):
+        """The nearer one stands on the straight line, but a second row goes
+        round it; only the farther one closes the corridor."""
+        client, task = self._passer_corridor("/farm")
+        task.navigation.graph.nodes["/test"].terrain.update(
+            {(x, 12): 1 for x in range(17, 23)})
+        self._golem_at(client, 19)
+        self._golem_at(client, 14, target_id=902)
+        asyncio.run(task._defend_while_navigating(client))
+        asyncio.run(task.navigation._click_path(client, 0, 13))
+        self.assertTrue(task.navigation._no_route_since)
+        task._last_defense_action = 0.0
+        self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets, [])
+        self.assertEqual(task.navigation.walk_up_to, (14, 13))
+
+    def test_the_first_along_a_winding_way_comes_first(self):
+        """The nearer one stands farther along her way, across a wall."""
+        client, task = self._passer_corridor("/farm")
+        node = task.navigation.graph.nodes["/test"]
+        node.terrain = {(x, 13): 1 for x in range(15, 23)}
+        node.terrain.update({(15, 14): 1})
+        node.terrain.update({(x, 15): 1 for x in range(15, 23)})
+        node.terrain.update({(22, y): 1 for y in range(16, 18)})
+        node.terrain.update({(x, 17): 1 for x in range(0, 23)})
+        node.terrain.update({(0, y): 1 for y in range(13, 17)})
+        self._golem_at(client, 16)
+        self._golem_at(client, 20, 15, target_id=902)
+        asyncio.run(task._defend_while_navigating(client))
+        asyncio.run(task.navigation._click_path(client, 0, 13))
+        self.assertTrue(task.navigation._no_route_since)
+        task._last_defense_action = 0.0
+        self.assertFalse(asyncio.run(task._defend_while_navigating(client)))
+        self.assertEqual(client.targets, [])
+        self.assertEqual(task.navigation.walk_up_to, (16, 13))
+
     def test_a_kind_peaceful_elsewhere_is_fought_where_it_hunts(self):
         """Live, 2026-12-24: the slug that closed her corridor hunts on that
         map, but its kind is unaggressive on others, so she took it for a

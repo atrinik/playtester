@@ -8723,7 +8723,8 @@ class NavigateThenTask(BotTask):
                 self.navigation.status == TaskStatus.FAILED or
                 self.navigation.care_holds_fire(m.path)):
             return None
-        entry = self._blocking_passer(client, far)
+        entry = self._blocking_passer(client, far, [
+            other for other in threats if other[3].target_id in passers])
         if entry is None:
             return None
         _, x, y, obj = entry
@@ -8821,9 +8822,9 @@ class NavigateThenTask(BotTask):
         blocks and the live occupants in view now (her goal square left
         open, an NPC's say, unless one of these passers-by stands on it).
         If no way goes round them but one opens with these passers-by's
-        squares open, the first of them along it blocks her. Those
-        ``behind`` (more passers-by, farther off) are open for that too,
-        each dealt with in its turn, but never the answer."""
+        squares open, the first along it that she cannot go round blocks
+        her. Those ``behind`` (more passers-by, at any distance) are open
+        for that too, each dealt with in its turn, but never the answer."""
         navigation = self.navigation
         goal = self._way_out(client) if navigation._no_route_since else None
         if goal is None or not near:
@@ -8850,15 +8851,19 @@ class NavigateThenTask(BotTask):
             except (AttributeError, ValueError):
                 return []
 
-        if path_to(blocked):
-            return None
-        path = path_to(blocked - set(squares.values()) - {
-            square(entry[1], entry[2]) for entry in behind})
-        order = {square: index for index, square in enumerate(path)}
-        return min((entry for entry in near
-                    if squares[entry[3].target_id] in order),
-                   key=lambda entry: order[squares[entry[3].target_id]],
-                   default=None)
+        opened = (set(squares.values()) | {
+            square(entry[1], entry[2]) for entry in behind}) & blocked
+        while opened:
+            path = path_to(blocked - opened)
+            first = next((point for point in path if point in opened), None)
+            if first is None:
+                return None
+            if not path_to(blocked - (opened - {first})):
+                return next((entry for entry in near
+                             if squares[entry[3].target_id] == first), None)
+            # She can go round this one: it is left alone.
+            opened.discard(first)
+        return None
 
     def _seam_retreat_contact(self, client: AtrinikClient) -> bool:
         """Whether she is off the farm map under hostile contact after the
