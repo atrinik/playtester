@@ -4117,7 +4117,7 @@ What she does now:
   counts), waiting opens nothing: she gives up the patrol after
   `PATROL_WALLED_SECONDS` (10 s, `reason=walled-off`), and an analyzer
   circuit with no next leg quarantines the map for 30 minutes only, since
-  most likely just her way in was wrong; after three such pauses in a day
+  most likely just her way in was wrong; after three short pauses of any kind in a day
   it is quarantined as for any other stall. A closed gate or any lock
   counts as a wall. Such a stall is taken back once she stands where the
   walls no longer part her from the patrol. Live on 2026-12-24 a
