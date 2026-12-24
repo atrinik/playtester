@@ -27322,44 +27322,44 @@ class FarmAnalyzerTests(unittest.TestCase):
             Item(901, name="depletion", item_type=c.TYPE_FORCE), client.state.player_tag)
         return client
 
-    def test_no_ranking_or_rating_is_made_while_she_waits_for_a_cure(self):
-        # Live, on 2026-12-24: a run for ten lost stat points replaced her
-        # ranking, and she followed it for ten minutes after the cure.
+    def test_a_ranking_made_while_weakened_is_replaced_right_after_the_cure(self):
+        # Live, on 2026-12-24: she followed a ranking for ten lost stat
+        # points for ten minutes after the cure.
         async def scenario():
             now = [1000.0]
             analyzer = self.analyzer(clock=lambda: now[0])
-            with patch.object(analyzer, "_poll_encounters", return_value=False) as rate:
+            with patch.object(analyzer, "_poll_encounters", return_value=False), \
+                    patch.object(analyzer, "_cancel_encounters") as cancel:
+                self.assertTrue(analyzer.poll(self.deplete(self.client(dam=30))))
+                await analyzer._task
+                now[0] += 60
+                # Still weakened, the interval holds.
+                self.assertFalse(analyzer.poll(self.deplete(self.client(dam=20))))
+                cancel.reset_mock()
                 self.assertTrue(analyzer.poll(self.client()))
+                cancel.assert_called()
                 await analyzer._task
-                now[0] += analyzer.MIN_INTERVAL_SECONDS + 1
-                polled = analyzer.poll(self.deplete(self.client(dam=30)))
-                await analyzer._task
-                self.assertFalse(polled)
-                rate.assert_not_called()
-                # Cured: the ranking she had still holds.
-                self.assertFalse(analyzer.poll(self.client()))
-                self.assertEqual(analyzer.runs, 1)
+                self.assertEqual(analyzer.profile.damage, 44)
+                # Once: from then on the interval holds again.
+                cancel.reset_mock()
+                self.assertFalse(analyzer.poll(self.client(level=23)))
+                cancel.assert_not_called()
+                self.assertEqual(analyzer.runs, 2)
 
         asyncio.run(scenario())
 
-    def test_a_ranking_for_the_cure_funding_farm_is_replaced_after_the_cure(self):
-        from . import navigation
-
+    def test_a_weakened_ranking_still_running_at_the_cure_is_replaced_too(self):
         async def scenario():
             now = [1000.0]
             analyzer = self.analyzer(clock=lambda: now[0])
             with patch.object(analyzer, "_poll_encounters", return_value=False):
-                with patch.object(navigation, "cure_funding_farm", return_value=True):
-                    self.assertTrue(analyzer.poll(self.deplete(self.client(dam=30))))
-                    await analyzer._task
-                    now[0] += 60
-                    # Still weakened, the interval holds.
-                    self.assertFalse(analyzer.poll(self.deplete(self.client(dam=20))))
+                self.assertTrue(analyzer.poll(self.deplete(self.client(dam=30))))
+                now[0] += 60
+                self.assertFalse(analyzer.poll(self.client()))
+                await analyzer._task
                 self.assertTrue(analyzer.poll(self.client()))
                 await analyzer._task
-                self.assertEqual(analyzer.runs, 2)
-                # Once: from then on the interval holds again.
-                self.assertFalse(analyzer.poll(self.client(level=23)))
+                self.assertEqual(analyzer.profile.damage, 44)
 
         asyncio.run(scenario())
 

@@ -1520,13 +1520,12 @@ class FarmAnalyzer:
     def poll(self, client) -> bool:
         """Start a background analysis if the live profile calls for one.
 
-        None while farming waits for a depletion cure: the ranking she had
-        stays for when she is well. Live, on 2026-12-24, a run started a
+        A ranking made while depletion weakened her is replaced right after
+        the cure, whatever the interval. Live, on 2026-12-24, one started a
         minute after her death ranked for ten lost stat points, and for ten
         minutes after the cure she headed for a spot worth a quarter of her
-        best. A farm that earns the cure's fee is ranked for her as she is;
-        after that cure the next run does not wait for the interval."""
-        from .navigation import depleted_for_temple, farming_unsafe_reason
+        best."""
+        from .navigation import depleted_for_temple
 
         self._load_samples(client, save=False)
         self.observe_spells(client)
@@ -1536,11 +1535,12 @@ class FarmAnalyzer:
         planned = automatic_training_plan(client.state)[1]
         observed = self.samples_by_spell.get(planned) or []
         gaps = self.gaps_by_spell.get(planned) or []
-        if farming_unsafe_reason(client):
-            return False
         weakened = depleted_for_temple(client.state)
         if self._ranked_weakened and not weakened:
+            # Once: nothing rated for the weakened profile is waited for.
+            self._ranked_weakened = False
             self._last_attempt_at = float("-inf")
+            self._cancel_encounters()
         ordinary = combat_profile(
             client, mean(observed), self.attack_by_spell.get(planned, ""),
             mean(self.heal_samples),
