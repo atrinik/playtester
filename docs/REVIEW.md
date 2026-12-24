@@ -291,9 +291,10 @@ finding again in other words.
   decision that Start, Stop and Go here are the only controls.
 - **`GET /api/reviews`** gives the newest report, `?limit=N` more of them,
   `&before=ID` those before one, and `?scene=ID` one stall scene.
-- **The Sera chat and MCP** get one read tool, `get_reviews`, screened with her
-  private names like the others. It leaves out the model's text: that would push
-  findings out of a short answer, and a reader there can look at the evidence. An agent session can start from a finding and its scene.
+- **The Sera chat and MCP** get one read tool, `get_reviews`, screened with
+  her private names like the others. It leaves out the model's text: that
+  would push findings out of a short answer, and a reader there can look at
+  the evidence. An agent session can start from a finding and its scene.
 - **Operator help:** the page marks the report as the dashboard marks her
   progress today. The recorder never reads operator-assist state, which her
   rules forbid, and that mark is for all time, not one report.

@@ -131,11 +131,14 @@ class ReviewAnswerTests(unittest.TestCase):
                      "She lost fourteen minutes.", "She lost forty minutes.",
                      "She lost one hour.", "It took a full hour.", "She lost half her time.",
                      "A third of her time went.", "It took a couple of hours.",
-                     "She made zero trips.", "Her XP doubled."):
+                     "She made zero trips.", "Her XP doubled.",
+                     "A tenth of her time went.", "She lost a fifth of it.",
+                     "It fell fourfold.", "She lost an entire hour."):
             with self.subTest(said):
                 found, dropped = checked(summary=f"She did well. {said}")
                 self.assertEqual((found["summary"], dropped), ("She did well.", 1))
-        for said in ("She made less XP an hour.", "The one farm was poor.", "She stepped back and forth.",
+        for said in ("She made less XP an hour.", "The one farm was poor.",
+                     "She made less experience an hour.", "She stepped back and forth.",
                      "She doubled back often.", "Fortunately the fortress was near.",
                      "The half-day went well.", "Her XP per hour fell.",
                      "Her weight was often too much."):
@@ -209,7 +212,8 @@ class ReviewAnswerTests(unittest.TestCase):
         self.assertEqual(found["suggestions"][0]["findings"], ["f1", "f2", "f3"])
 
     def test_no_usable_summary_is_no_answer(self):
-        for text in ("", "nonsense", "[]", "null", "{}", '{"summary": 5}', '{"summary": ["Well."]}', '{"summary": true}',
+        for text in ("", "nonsense", "[]", "null", "{}", '{"summary": 5}',
+                     '{"summary": ["Well."]}', '{"summary": true}',
                      '{"summary": "It took 9 minutes."}', "[" * 100_000):
             with self.subTest(text[:40]):
                 self.assertIsNone(validate(text, report(), "", [])[0])

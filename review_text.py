@@ -62,7 +62,8 @@ SYSTEM_PROMPT = (
     f"- summary: how the half-day went and what held her back, at most {SUMMARY_WORDS} "
     "words.\n"
     "Rules: use only the report. Never write a number, in digits or in words: the "
-    "owner sees the figures beside your text. Never name a finding by its id in a "
+    "owner sees the figures beside your text. Call her rate "
+    "\"XP an hour\". Never name a finding by its id in a "
     "text. You do not know the cause of a stall: say \"may\" or \"perhaps\". Do not "
     "advise what she already does by herself, such as resting. Plain, short English, "
     "about \"she\" and \"her\".")
@@ -79,8 +80,9 @@ _NUMBER = re.compile(
     r"|(?:twen|thir|for|fif|six|seven|eigh|nine)t(?:y|ies)"
     r"|dozens?|hundreds?|thousands?|millions?|billions?|percent(?:age)?|couple"
     r"|half(?![- ]days?\b)|halve[ds]?|thirds?|quarters?|twice|thrice"
+    r"|(?:four|fif|six|seven|eigh|nin|ten)ths?|(?:two|three|four|five|ten)fold"
     r"|double[ds]?(?! back)|triple[ds]?"
-    r"|(?<!XP )(?:an?|one|full|whole) (?:hour|minute|day))\b", re.I)
+    r"|(?<!XP )(?<!experience )(?:an?|one|full|whole|entire) (?:hour|minute|day))\b", re.I)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 _SPACE = re.compile(r"\s+")
 
