@@ -43108,7 +43108,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
             self.client.load_character_memory("Sera")
             self.client.state.map.path = "/vell/fen_2"
             memory = self.client._memory_store()
-            # The name past the excerpt the page gets is still found.
+            # The name past the excerpt the chat gets is still found.
             text = "Dust. " * 80 + "Seek Gloomhollow."
             memory.record_knowledge("Sera", {
                 "kind": "book", "source_key": "book:1", "name": "old map", "origin": "authored",
@@ -43116,14 +43116,17 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
                 caps={"book": 10})
             # Only on request: Sera's chat tool reads the route without.
             status, payload = await self.request("GET", "/api/knowledge")
-            self.assertNotIn("about", json.loads(payload))
+            brief = json.loads(payload)
+            self.assertNotIn("about", brief)
+            self.assertEqual(len(brief["world"][0]["text"]), web_server.WORLD_EXCERPT)
+            self.assertEqual(brief["world"][0]["cut"], len(text) - web_server.WORLD_EXCERPT)
             status, payload = await self.request(
                 "GET", "/api/knowledge?world_limit=500&lead_limit=500&links=1")
             body = json.loads(payload)
             self.assertEqual(status, 200)
             row = body["world"][0]
-            self.assertEqual(len(row["text"]), web_server.WORLD_EXCERPT)
-            self.assertEqual(row["cut"], len(text) - web_server.WORLD_EXCERPT)
+            # The Mind page shows a text whole.
+            self.assertEqual((row["text"], "cut" in row), (text, False))
             self.assertEqual(body["about"], [{"from": f"world:{row['id']}",
                                               "to": "place:isle_of_vell|Gloomhollow",
                                               "kind": "place", "term": "Gloomhollow"}])
