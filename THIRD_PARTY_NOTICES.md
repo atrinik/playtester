@@ -18,6 +18,13 @@ or Atrinik game content.
   vendored here. The adapter source remains MIT, but a distributed wheel or
   binary linked with this library must satisfy the applicable GPL requirements
   and must not be represented as MIT-only.
+- The dashboard's drawn map is `atrinik-watch.tar.gz` of `atrinik/web-client`
+  v1.13.0, which is MIT. The build downloads it, checksum-pinned
+  (`sha256:051be8e7d3650285e216602c4646ef061331e921b97a511aca854d494268389a`),
+  into `web_static/watch/`; it is not vendored here. It contains the Tilewright
+  renderer, Preact and Preact Signals (all MIT) and the Roboto Mono font
+  (OFL-1.1); `web_static/watch/THIRD_PARTY_NOTICES.txt` has their licences.
+  It contains no Atrinik art.
 - `aioquic`, used for the required QUIC transport, is BSD-3-Clause.
 - `scikit-build-core`, used to build the package, is Apache-2.0.
 

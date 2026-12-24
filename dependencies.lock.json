@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "bundle_version": "protocol-v5.106.0-pathfinding-v5.48.0-content-v1.14.0-analyzer-v4.3.0-server-v5.99.0",
+  "bundle_version": "protocol-v5.106.0-pathfinding-v5.48.0-content-v1.14.0-scene-v1.13.0-analyzer-v4.3.0-server-v5.99.0",
   "inputs": {
     "content": {
       "repository": "atrinik/content",
@@ -64,6 +64,16 @@
       "distribution": "atrinik-classic-protocol",
       "license": "GPL-2.0-or-later",
       "disposition": "external runtime dependency; not vendored"
+    },
+    "scene": {
+      "repository": "atrinik/web-client",
+      "release": "v1.13.0",
+      "revision": "0000000000000000000000000000000000000000",
+      "archive": "atrinik-watch.tar.gz",
+      "url": "https://github.com/atrinik/web-client/releases/download/v1.13.0/atrinik-watch.tar.gz",
+      "sha256": "051be8e7d3650285e216602c4646ef061331e921b97a511aca854d494268389a",
+      "license": "MIT",
+      "disposition": "external build served by the dashboard for its drawn map; not vendored"
     },
     "farming_analyzer": {
       "repository": "atrinik/tools",

@@ -475,6 +475,7 @@ const canvas = $("#map"), ctx = canvas.getContext("2d");
 let mapLayout = null;
 function queueRedraw() { if (!redrawQueued) { redrawQueued = true; requestAnimationFrame(() => { redrawQueued = false; drawMap(); }); } }
 function drawMap() {
+  if (drawn) return showOnDrawn();
   const m = live.map;
   if (!m || !m.tiles) return;
   const w = m.width, h = m.height, top = 72; // headroom for tall sprites
@@ -550,28 +551,93 @@ function tileAt(event) {
   return (live.map.tiles || []).find(t => t.x === x && t.y === y) || null;
 }
 canvas.addEventListener("mousemove", e => {
-  const t = tileAt(e), tip = $("#map-tip");
-  if (!t) { tip.style.display = "none"; return; }
-  const names = t.objects.filter(o => o.name).map(o => `${esc(o.name)}${o.hp ? ` (${o.hp}%)` : ""}`);
-  tip.innerHTML = `<b>${t.world_x}, ${t.world_y}</b>${t.player ? " · Sera" : ""}${names.length ? `<br>${names.join("<br>")}` : ""}<br><span class="muted">Click to choose it for Go here</span>`;
-  const wr = $("#map-wrap").getBoundingClientRect();
-  tip.style.left = `${e.clientX - wr.left + 14}px`;
-  tip.style.top = `${e.clientY - wr.top + 14}px`;
-  tip.style.display = "block";
+  const t = tileAt(e);
+  tipFor(t && { x: t.world_x, y: t.world_y, own: t.player, named: t.objects.filter(o => o.name).map(o => ({ name: o.name, health: o.hp })) }, e.clientX, e.clientY);
 });
+// What is on a square, {x, y, own, named: [{name, health}]}, at the pointer.
+function tipFor(t, x, y) {
+  const tip = $("#map-tip");
+  if (!t) { tip.style.display = "none"; return; }
+  const names = t.named.map(o => `${esc(o.name)}${o.health ? ` (${o.health}%)` : ""}`);
+  tip.innerHTML = `<b>${t.x}, ${t.y}</b>${t.own ? " · Sera" : ""}${names.length ? `<br>${names.join("<br>")}` : ""}<br><span class="muted">Click to choose it for Go here</span>`;
+  const wr = $("#map-wrap").getBoundingClientRect();
+  tip.style.left = `${x - wr.left + 14}px`;
+  tip.style.top = `${y - wr.top + 14}px`;
+  tip.style.display = "block";
+}
 canvas.addEventListener("mouseleave", () => ($("#map-tip").style.display = "none"));
 canvas.addEventListener("click", e => {
   const t = tileAt(e);
-  if (!t || !live.map.path) return;
-  // Only chosen: she goes once Go here is pressed.
-  goSquare = { map: live.map.path, x: t.world_x, y: t.world_y, text: `Square ${t.world_x}, ${t.world_y} · ${clean(live.map.name) || live.map.path}` };
+  if (t && live.map.path) chooseSquare(live.map.path, t.world_x, t.world_y);
+});
+// Only chosen: she goes once Go here is pressed.
+function chooseSquare(map, x, y) {
+  goSquare = { map, x, y, text: `Square ${x}, ${y} · ${(live.map.path === map && clean(live.map.name)) || map}` };
   $("#go-place").value = goSquare.text;
   queueRedraw();
-});
-$$("[data-zoom]").forEach(b => (b.onclick = () => { const d = +b.dataset.zoom; zoom = d === 0 ? 0 : zoom + d; applyZoom(); }));
+}
+$$("[data-zoom]").forEach(b => (b.onclick = () => { const d = +b.dataset.zoom; if (drawn) return drawn.resize(d); zoom = d === 0 ? 0 : zoom + d; applyZoom(); }));
 $("#show-names").onchange = queueRedraw;
 // The map refits whenever its room changes: the window, a drawer or the dock.
 new ResizeObserver(() => applyZoom()).observe($("#map-wrap"));
+
+// ---------- the drawn map (drawn_map.js, docs/LIVE_MAP.md) ----------
+// Instead of the map above when "New map" is on, which each browser keeps.
+// While it shows, the polls leave out the map's tiles.
+const DRAWN_KEY = "observer.drawn-map";
+let drawn = null, drawnWanted = false;
+function placeDrawn(element) {
+  const mini = mindShown();
+  $("#map-wrap").classList.toggle("drawn", !mini);
+  $("#m-map-open").classList.toggle("drawn", mini);
+  const home = mini ? $("#m-map-open") : $("#map-wrap");
+  if (element.parentElement !== home) { home.prepend(element); tipFor(null); }
+}
+function showOnDrawn() {
+  const t = live.target, m = live.map || {};
+  drawn.place();
+  drawn.show({
+    names: $("#show-names").checked && !mindShown(),
+    target: t && t.id ? { id: t.id, name: clean(t.name), health: t.hp } : undefined,
+    marked: goSquare && goSquare.map === m.path ? [goSquare.x, goSquare.y] : undefined,
+  });
+}
+function closeDrawn() {
+  if (drawn) drawn.stop();
+  drawn = null;
+  $("#map-wrap").classList.remove("drawn");
+  $("#m-map-open").classList.remove("drawn");
+  tipFor(null);
+  pulseRevision = null; // The next pulse brings the tiles.
+}
+async function setDrawn(on) {
+  drawnWanted = on;
+  $("#drawn-map").checked = on;
+  if (!on) return closeDrawn();
+  const failed = reason => {
+    closeDrawn();
+    drawnWanted = $("#drawn-map").checked = false;
+    console.warn("the new map:", reason);
+    toast("The new map does not work here, so this is the old one", true, 8000);
+  };
+  try {
+    const { openDrawnMap } = await import("/drawn_map.js");
+    const map = await openDrawnMap({
+      place: placeDrawn,
+      shown: () => mindShown() ? $("#m-map-open").offsetParent !== null : $("#map-wrap").offsetParent !== null,
+      pointed: (_, square, x, y) => tipFor(square, x, y),
+      chosen: (path, square) => chooseSquare(path, square.x, square.y),
+      failed,
+    });
+    if (!drawnWanted || drawn) return map.stop();
+    drawn = map;
+    queueRedraw();
+  } catch (e) { if (drawnWanted) failed(e.message); }
+}
+$("#drawn-map").onchange = e => {
+  try { localStorage.setItem(DRAWN_KEY, e.target.checked ? "1" : ""); } catch { /* private mode: not kept */ }
+  setDrawn(e.target.checked);
+};
 
 // ---------- underfoot ----------
 function renderGround() {
@@ -1601,7 +1667,7 @@ function fact(dl, label, value, cls) { if (value == null || value === "") return
 const miniMap = $("#m-map"), miniCtx = miniMap.getContext("2d");
 // The small map is the live map's own drawing, copied.
 function copyMiniMap() {
-  if (!mindShown() || !canvas.width) return;
+  if (drawn || !mindShown() || !canvas.width) return;
   if (miniMap.width !== canvas.width || miniMap.height !== canvas.height) { miniMap.width = canvas.width; miniMap.height = canvas.height; }
   miniCtx.drawImage(canvas, 0, 0);
 }
@@ -3065,10 +3131,10 @@ async function pollLive() {
   if (liveBusy) return;
   liveBusy = true;
   try {
-    const r = await fetch(`/api/state?include=${LIVE_KEYS},map_revision`, { cache: "no-store" });
+    const r = await fetch(`/api/state?include=${LIVE_KEYS},map_revision${drawn ? "&tiles=0" : ""}`, { cache: "no-store" });
     if (!r.ok) throw Error(`${r.status} ${r.statusText}`);
     live = await r.json();
-    if (Number.isInteger(live.map_revision)) pulseRevision = live.map_revision;
+    if (live.map && live.map.tiles && Number.isInteger(live.map_revision)) pulseRevision = live.map_revision;
     renderHeader(); renderAlerts(); renderVitals(); renderTask(); renderCharacter(); drawMap(); renderGround(); renderInventory(); renderChat(); renderSlowLists(); renderReadingLast(); renderMindNow();
   } catch (e) {
     $("#connection").textContent = `Dashboard offline (${e.message})`;
@@ -3097,13 +3163,14 @@ const PULSE_MS = 250;
 let pulseRevision = null;
 async function pollPulse() {
   if (document.hidden || liveBusy || !live.phase) return;
-  const r = await fetch(`/api/live${pulseRevision === null ? "" : `?map_revision=${pulseRevision}`}`, { cache: "no-store" });
+  const r = await fetch(`/api/live${drawn ? "?tiles=0" : pulseRevision === null ? "" : `?map_revision=${pulseRevision}`}`, { cache: "no-store" });
   if (!r.ok) return;
   const pulse = await r.json();
   // Never an older map than the page has: the 1 s poll may have
   // brought a newer one while this pulse was on its way.
-  if (pulse.map && pulseRevision !== null && pulse.map_revision <= pulseRevision) delete pulse.map;
-  if (pulse.map) pulseRevision = pulse.map_revision;
+  const whole = pulse.map && pulse.map.tiles;
+  if (whole && pulseRevision !== null && pulse.map_revision <= pulseRevision) delete pulse.map;
+  if (whole && pulse.map) pulseRevision = pulse.map_revision;
   delete pulse.map_revision;
   Object.assign(live, pulse);
   renderHeader(); renderVitals(); renderTask(); if (pulse.map) drawMap(); renderMindNow();
@@ -3112,5 +3179,6 @@ async function pollPulse() {
   setTimeout(() => pollPulse().catch(() => {}).finally(pulseTick), PULSE_MS);
 })();
 pollLive(); pollSlow();
+try { if (localStorage.getItem(DRAWN_KEY)) setDrawn(true); } catch { /* private mode */ }
 setInterval(pollLive, 1000);
 setInterval(pollSlow, 5000);

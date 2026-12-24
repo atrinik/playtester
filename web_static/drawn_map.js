@@ -1,0 +1,86 @@
+// The drawn map: her surroundings as the web client draws them, from the
+// packets the bot got (docs/LIVE_MAP.md). app.js loads this only when the
+// "New map" setting is on, and goes back to its own map when `failed` is called.
+import { Watch } from "/watch/watch.js";
+
+const POLL_MS = 250;
+const text = async path => {
+  const r = await fetch(path, { cache: "no-store" });
+  if (!r.ok) throw Error(`${path}: ${r.status}`);
+  return r.text();
+};
+if (!document.querySelector('link[href="/watch/watch.css"]')) {
+  document.head.append(Object.assign(document.createElement("link"), { rel: "stylesheet", href: "/watch/watch.css" }));
+}
+
+// The body of GET /api/scene (scene_feed.py).
+export function parseScene(buffer) {
+  const view = new DataView(buffer), bytes = new Uint8Array(buffer);
+  if (bytes.length < 19 || String.fromCharCode(...bytes.subarray(0, 4)) !== "ASF1") throw Error("not a scene");
+  const path = 19 + view.getUint16(17);
+  return {
+    epoch: view.getUint32(4), next: view.getUint32(8), fresh: (view.getUint8(12) & 1) !== 0,
+    width: view.getUint8(13), height: view.getUint8(14), x: view.getUint8(15), y: view.getUint8(16),
+    path: new TextDecoder().decode(bytes.subarray(19, path)), records: bytes.subarray(path),
+  };
+}
+
+// `place(element)` puts the map on the page; `shown()` tells whether anyone
+// sees it; `pointed`, `chosen` and `failed` are those of Watch, with the
+// path of her map before the square.
+export async function openDrawnMap({ place, shown, pointed, chosen, failed }) {
+  const [faces, animations] = await Promise.all([text("/api/scene/bmaps"), text("/api/scene/anims")]);
+  let watch = null, size = "", at = null, path = "", stopped = false, timer = 0, trouble = 0;
+  const wanted = { target: undefined, marked: undefined, names: true };
+  const stop = () => { stopped = true; clearTimeout(timer); if (watch) watch.stop(); watch = null; };
+  const fail = reason => { if (!stopped) { stop(); failed(reason); } };
+  function start(scene) {
+    if (watch) watch.stop();
+    size = `${scene.width}x${scene.height}`;
+    watch = new Watch({
+      size: [scene.width, scene.height], faces, animations,
+      face: async name => {
+        const r = await fetch(`/api/face/${encodeURIComponent(name)}`);
+        if (!r.ok) throw Error(`face ${name}: ${r.status}`);
+        return new Uint8Array(await r.arrayBuffer());
+      },
+      pointed: (square, x, y) => pointed(path, square, x, y),
+      chosen: square => chosen(path, square),
+      failed: fail,
+    });
+    Object.assign(watch, wanted);
+    place(watch.element);
+  }
+  async function poll() {
+    if (document.hidden || !shown()) return;
+    const r = await fetch(`/api/scene${at ? `?epoch=${at.epoch}&after=${at.next}` : ""}`, { cache: "no-store" });
+    if (!r.ok) throw Error(`/api/scene: ${r.status}`);
+    const scene = parseScene(await r.arrayBuffer());
+    if (stopped) return;
+    if (!scene.width) { at = null; return; } // No map yet: she is not in the game.
+    if (!watch || size !== `${scene.width}x${scene.height}`) {
+      // Only everything from the start will do for a new one.
+      if (!scene.fresh) { at = null; return; }
+      start(scene);
+    }
+    path = scene.path;
+    try {
+      if (scene.records.length) watch.receive(scene.records);
+      at = { epoch: scene.epoch, next: scene.next };
+      if (scene.fresh) trouble = 0;
+    } catch (e) {
+      // Once more from the start; if that does not fit either, no more.
+      at = null;
+      if (scene.fresh && (trouble += 1) > 2) fail(e.message);
+    }
+  }
+  // A poll that fails is the dashboard being away, as for the others.
+  const tick = () => poll().catch(() => {}).finally(() => { if (!stopped) timer = setTimeout(tick, POLL_MS); });
+  tick();
+  return {
+    stop,
+    resize: step => watch && watch.resize(step),
+    place: () => watch && place(watch.element),
+    show(next) { Object.assign(wanted, next); if (watch) Object.assign(watch, wanted); },
+  };
+}

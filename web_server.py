@@ -36,6 +36,7 @@ from .equipment import equipment_report
 from .feedback import (KINDS as FEEDBACK_KINDS, REPOS as FEEDBACK_REPOS,
                        fold, private_terms, screen as screen_feedback, short_fingerprint)
 from .face_images import FaceImages
+from . import scene_routes
 from .hunger import food_obsolete
 from .metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .alerts import active as active_alerts
@@ -86,7 +87,9 @@ GRAPH_LIBRARY = "/cytoscape-3.35.1.min.js"
 # Every response's Content-Security-Policy (docs/LEARNING_AND_FEEDBACK.md
 # 4.10.5): scripts, styles, images and requests only from the dashboard
 # itself; no inline script or style (the page sets styles through CSSOM),
-# no plugins, no framing and no <base> rewriting.
+# no plugins, no framing and no <base> rewriting. 'wasm-unsafe-eval' lets
+# the drawn map's renderer compile (docs/LIVE_MAP.md): WebAssembly only,
+# from the dashboard itself; eval of scripts stays refused.
 # The longest the Knowledge tab waits for a locked database (seconds).
 KNOWLEDGE_READ_TIMEOUT = 0.25
 # Characters of each world knowledge row /api/knowledge sends, and the
@@ -99,7 +102,7 @@ WORLD_LIMIT = KNOWLEDGE_READ_LIMIT
 SEARCH_SCOPES = {"knowledge": embeddings.KNOWLEDGE_KINDS,
                  "situations": embeddings.SITUATION_KINDS}
 SEARCH_QUERY_CHARS = 500
-CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; object-src 'none'; "
+CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; "
                            "frame-ancestors 'none'; base-uri 'none'")
 
 
@@ -918,13 +921,15 @@ class DashboardState:
             "trace": self.task_trace(task),
         }
 
-    def pulse(self, map_revision: int | None = None) -> dict[str, Any]:
+    def pulse(self, map_revision: int | None = None, *,
+              tiles: bool = True) -> dict[str, Any]:
         """The dashboard's live pulse (GET /api/live): where she is and
         what she does, cheap enough to poll a few times a second. Only her
         state's attributes, never a list of her items, messages or plans;
         the map's tiles only when the pulse has a newer map than the
         page's ``map_revision``: never an older one, which would step the
-        page's map back."""
+        page's map back. Without ``tiles`` (the drawn map has its own,
+        scene_feed.py) only the map's name and her place on it."""
         state = self.client.state
         revision = int(getattr(self.client, "map_revision", 0) or 0)
         result: dict[str, Any] = {
@@ -941,11 +946,13 @@ class DashboardState:
             "task": self.task_data(), "last_task": self.engine.last_task,
             "map_revision": revision,
         }
-        if map_revision is None or map_revision < revision:
-            shown, tiles = self._pulse_tiles(revision)
+        if not tiles:
+            result["map"] = self.map(tiles=False)
+        elif map_revision is None or map_revision < revision:
+            shown, built = self._pulse_tiles(revision)
             result["map_revision"] = shown
             if map_revision is None or shown > map_revision:
-                result["map"] = tiles
+                result["map"] = built
         return result
 
     # A map update comes several times a second while she walks or fights;
@@ -1165,12 +1172,21 @@ class DashboardState:
         visit(task, 0)
         return result
 
-    def map(self) -> dict[str, Any]:
+    def map(self, *, tiles: bool = True) -> dict[str, Any]:
         state, game_map = self.client.state, self.client.state.map
+        about = {
+            "name": game_map.name, "path": game_map.path,
+            "region": game_map.region_longname or game_map.region,
+            "weather": game_map.weather, "width": game_map.width,
+            "height": game_map.height, "x": game_map.world_x,
+            "y": game_map.world_y,
+        }
+        if not tiles:
+            return about
         cx, cy = game_map.width // 2, game_map.height // 2
         own = plain(state.player_name)
         content = getattr(self.client, "authored_content", None)
-        tiles = []
+        rows = []
         for y in range(game_map.height):
             for x in range(game_map.width):
                 tile = game_map.tiles.get((x, y))
@@ -1192,7 +1208,7 @@ class DashboardState:
                             # controls tools never name one.
                             "is_player": is_player(obj, own, content),
                         })
-                tiles.append({
+                rows.append({
                     "x": x, "y": y,
                     "world_x": game_map.world_x + x - cx,
                     "world_y": game_map.world_y + y - cy,
@@ -1200,13 +1216,7 @@ class DashboardState:
                     "fogged": bool(tile and tile.fogged),
                     "objects": objects,
                 })
-        return {
-            "name": game_map.name, "path": game_map.path,
-            "region": game_map.region_longname or game_map.region,
-            "weather": game_map.weather, "width": game_map.width,
-            "height": game_map.height, "x": game_map.world_x,
-            "y": game_map.world_y, "tiles": tiles,
-        }
+        return {**about, "tiles": rows}
 
     def engine_error(self) -> dict[str, Any] | None:
         """The task engine's current run of failed steps, or None."""
@@ -1306,7 +1316,8 @@ class DashboardState:
                          "progress is not all earned")})
         return alerts
 
-    def snapshot(self, include: set[str] | None = None) -> dict[str, Any]:
+    def snapshot(self, include: set[str] | None = None, *,
+                 tiles: bool = True) -> dict[str, Any]:
         state = self.client.state
         inventory = []
         skills = []
@@ -1419,7 +1430,7 @@ class DashboardState:
             # Read before the map is built: the tiles are at least this
             # new (the pulse compares it, GET /api/live).
             "map_revision": int(getattr(self.client, "map_revision", 0) or 0),
-            "map": self.map(), "inventory": inventory, "ground": ground,
+            "map": self.map(tiles=tiles), "inventory": inventory, "ground": ground,
             "skills": sorted(skills, key=lambda skill: (-skill["level"], skill["name"])),
             "farm_spots": self.analyzer_farm_spots(),
             "navigation_spots": navigation_spot_catalog(self.graph),
@@ -1934,7 +1945,8 @@ class WebControlServer:
             if not include or "route_learned" in include:
                 # Her memory is read in a thread, never on the loop.
                 await self.dashboard.refresh_route_learned()
-            snapshot = self.dashboard.snapshot(include or None)
+            snapshot = self.dashboard.snapshot(
+                include or None, tiles=parse_qs(query).get("tiles") != ["0"])
             if not include or "trends" in include:
                 # A day of buckets: built only for polls that ask for it.
                 snapshot["trends"] = self.client.trends.summary()
@@ -1947,14 +1959,17 @@ class WebControlServer:
         if method == "GET" and path == "/api/live":
             # The live pulse (Dashboard.pulse): position, vitals, action
             # and task, polled a few times a second; the map's tiles only
-            # when they changed since ?map_revision=N.
-            values = parse_qs(query).get("map_revision") or [""]
+            # when they changed since ?map_revision=N, and never with
+            # ?tiles=0.
+            asked = parse_qs(query)
+            values = asked.get("map_revision") or [""]
             try:
                 revision = int(values[0])
             except ValueError:
                 revision = None
             await self._reply(writer, 200,
-                              _json_bytes(self.dashboard.pulse(revision)))
+                              _json_bytes(self.dashboard.pulse(
+                                  revision, tiles=asked.get("tiles") != ["0"])))
             return
         if method == "GET" and path == "/metrics":
             # Read-only and secret-free (no account, password or invite
@@ -2249,8 +2264,16 @@ class WebControlServer:
                               "text/javascript; charset=utf-8",
                               cache="public, max-age=31536000, immutable")
             return
+        if method == "GET" and path.startswith(("/api/scene", "/watch/")):
+            found = await scene_routes.answer(
+                path, query, getattr(self.client, "scene_feed", None), self.face_images)
+            if found is not None:
+                await self._reply(writer, found.status, found.body, found.content_type,
+                                  cache=found.cache)
+                return
         static = {"/": ("index.html", "text/html; charset=utf-8"),
                   "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+                  "/drawn_map.js": ("drawn_map.js", "text/javascript; charset=utf-8"),
                   "/style.css": ("style.css", "text/css; charset=utf-8")}
         if method == "GET" and path in static:
             filename, content_type = static[path]

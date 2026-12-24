@@ -25,6 +25,10 @@ under the top bar, the same in both views, holds all there is:
 
 What they do on her side is in [AUTOPLAY.md](AUTOPLAY.md).
 
+**New map**, a box beside the Live map's zoom buttons, draws the map as the game
+does ([LIVE_MAP.md](LIVE_MAP.md)). Each device keeps its own choice; it is off at
+first.
+
 Gone from the page: the pickers and forms for farms, quests, reading trips,
 levels, banking, selling and route blocks; the farming objective, combat build
 and learn retry; the buttons on items, on the ground and in NPC dialogs; the
@@ -233,9 +237,8 @@ the difference, so an answer that only says "seen again" changes nothing.
 
 ## Constraints kept
 
-- No framework, no CDN and no inline style or script: the
-  Content-Security-Policy is unchanged. The one library is served by the bot
-  itself. It would add a style element, which the policy blocks, unless an
+- No framework, no CDN and no inline style or script. The graph's library is
+  served by the bot itself. It would add a style element, which the policy blocks, unless an
   element has the id `__________cytoscape_stylesheet`: the page's style sheet
   link has it, and `style.css` holds the rule.
 - To update the library, take `dist/cytoscape.min.js` from npm's archive
@@ -243,5 +246,5 @@ the difference, so an answer that only says "seen again" changes nothing.
   its file name, `web_server.GRAPH_LIBRARY`, `index.html`, `.gitattributes`
   if the pattern changes, `test_mind_graph.py` and `THIRD_PARTY_NOTICES.md`.
 - Start, Stop and Go here are the only controls, one tap away in both views.
-- Asset versions: `app.js?v=66`, `style.css?v=31` and
+- Asset versions: `app.js?v=68`, `style.css?v=32` and
   `cytoscape-3.35.1.min.js`. The home-lab role pins the first two exactly.

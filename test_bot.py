@@ -39580,8 +39580,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=67", page)
-        self.assertIn(b"/style.css?v=31", page)
+        self.assertIn(b"/app.js?v=68", page)
+        self.assertIn(b"/style.css?v=32", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -42961,8 +42961,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=67", html)
-        self.assertIn("/style.css?v=31", html)
+        self.assertIn("/app.js?v=68", html)
+        self.assertIn("/style.css?v=32", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
         html, script, css = self.static()
@@ -43165,8 +43165,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("<textarea", html)
         layout = html[html.index('<main class="layout">'):]
         self.assertEqual(sorted(re.findall(r'<(?:select|input)[^>]*\sid="([^"]+)"', layout)), [
-            "activity-mode", "activity-search", "fact-kind", "feedback-kind", "feedback-repo",
-            "inv-category", "inv-search", "knowledge-kind", "sera-input", "show-names"])
+            "activity-mode", "activity-search", "drawn-map", "fact-kind", "feedback-kind",
+            "feedback-repo", "inv-category", "inv-search", "knowledge-kind", "sera-input", "show-names"])
         # A tap on the live map only chooses the square.
         click = script[script.index('canvas.addEventListener("click"'):script.index('$$("[data-zoom]")')]
         self.assertIn("goSquare = {", click)
@@ -43440,7 +43440,7 @@ class DashboardSecurityTests(unittest.IsolatedAsyncioTestCase):
     async def test_every_response_carries_the_content_security_policy(self):
         from .web_server import CONTENT_SECURITY_POLICY
         self.assertEqual(CONTENT_SECURITY_POLICY,
-                         "default-src 'self'; script-src 'self'; object-src 'none'; "
+                         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; "
                          "frame-ancestors 'none'; base-uri 'none'")
         for path in ("/", "/app.js", "/style.css", "/cytoscape-3.35.1.min.js",
                      "/api/state?include=phase",
@@ -67344,6 +67344,9 @@ from .test_agenda import (ExploreChoiceTests, OutingTests,  # noqa: E402,F401
                           QuestChoiceTests, QuestKeyTests, QuestStepTests,
                           TriesTests, WayHomeTests)
 
+# The dashboard's drawn map (test_drawn_map.py).
+from .test_drawn_map import (DrawnMapPageTests, DrawnMapRouteTests,  # noqa: E402,F401
+                             SceneFeedTests)
 # The dashboard's three controls (test_three_controls.py).
 from .test_three_controls import (AutoplayDetailTests, CommandBarTextTests,  # noqa: E402,F401
                                   GoHereTests, StartTests)
