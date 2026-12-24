@@ -2112,6 +2112,37 @@ class WebControlServer:
 
             await self._reply(writer, 200, await asyncio.to_thread(rows))
             return
+        if method == "GET" and path == "/api/reviews":
+            # How her last half-days went (review.py), read-only: the newest
+            # ?limit=N, with &before=ID those before it; or ?scene=ID, one
+            # stall in full.
+            params = {key: values[0] for key, values in parse_qs(query).items()}
+            character = getattr(self.client, "_memory_character", "")
+            memory = self.client._memory_store() if character else None
+            try:
+                wanted = {key: int(params.get(key, default)) for key, default in (
+                    ("limit", 1), ("before", 0), ("scene", 0))}
+                if any(not 0 <= value < 2 ** 63 for value in wanted.values()):
+                    raise ValueError
+            except ValueError:
+                await self._reply(writer, 400, _json_bytes({"error": "not a number"}))
+                return
+
+            def reviews() -> bytes:
+                scene = wanted.pop("scene")
+                key, found, busy = ("scene", None, False) if scene else ("reviews", [], False)
+                try:
+                    if memory is not None:
+                        found = (memory.stall_scene(character, scene,
+                                                    timeout=KNOWLEDGE_READ_TIMEOUT)
+                                 if scene else memory.reviews(
+                                     character, timeout=KNOWLEDGE_READ_TIMEOUT, **wanted))
+                except sqlite3.OperationalError:
+                    busy = True
+                return _json_bytes({key: found, "busy": busy})
+
+            await self._reply(writer, 200, await asyncio.to_thread(reviews))
+            return
         if method == "GET" and path == "/api/search":
             # Her embedding index (embeddings.py), read-only:
             # ?scope=knowledge|situations&query=TEXT&limit=N. The texts were

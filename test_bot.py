@@ -39620,8 +39620,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=67", page)
-        self.assertIn(b"/style.css?v=31", page)
+        self.assertIn(b"/app.js?v=68", page)
+        self.assertIn(b"/style.css?v=32", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -42970,6 +42970,37 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((status, json.loads(payload)),
                                  (200, {"decisions": [], "busy": True}))
 
+    async def test_her_reviews_and_one_stall(self):
+        self.client.state.player_name = self.client._memory_character = "Sera"
+        with tempfile.TemporaryDirectory() as directory:
+            from .memory import BotMemory
+            memory = BotMemory(Path(directory) / "m.sqlite3", server="s", account="a")
+            with patch.object(self.client, "_memory_store", lambda: memory):
+                for index in range(3):
+                    memory.save_review("Sera", index, index + 1.0, 5.0, {"until": index + 1.0})
+                memory.record_activity("Sera", scenes=[{
+                    "key": "k", "at": 1.0, "ended": None, "rule": "idle", "map": "/m", "x": 1,
+                    "y": 2, "run": 1.0, "version": "v", "activity": "farm", "subject": "s",
+                    "seconds": 9.0, "count": 1, "reason": "", "data": {"steps": 4}}], now=2.0)
+
+                async def get(query):
+                    status, payload = await self.request("GET", f"/api/reviews{query}")
+                    self.assertEqual(status, 200)
+                    return json.loads(payload)
+
+                (row,) = (await get(""))["reviews"]
+                self.assertEqual(row["until"], 3.0)
+                self.assertEqual([found["until"] for found in (await get(
+                    f"?limit=5&before={row['id']}"))["reviews"]], [2.0, 1.0])
+                self.assertEqual((await get("?scene=1"))["scene"]["data"], {"steps": 4})
+                self.assertIsNone((await get("?scene=9"))["scene"])
+                for query in ("limit=x", "before=-1", f"scene={2 ** 63}"):
+                    self.assertEqual((await self.request(
+                        "GET", f"/api/reviews?{query}"))[0], 400)
+                with patch.object(memory, "reviews",
+                                  side_effect=sqlite3.OperationalError("locked")):
+                    self.assertEqual(await get(""), {"reviews": [], "busy": True})
+
     def test_the_page_opens_on_the_mind_view_with_every_card(self):
         import re
         html, script, css = self.static()
@@ -42980,7 +43011,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # Status, decisions, the graph and the lore, combat, model calls,
         # feedback and guidance, and the small live map.
         for element in ('id="m-vitals"', 'id="m-status"', 'id="m-map"', 'id="m-choices"',
-                        'id="m-ledger"', 'id="m-graph"', 'id="m-graph-kinds"',
+                        'id="m-ledger"', 'id="m-review"', 'id="m-graph"', 'id="m-graph-kinds"',
                         'id="m-graph-detail"', 'id="m-lore"', 'id="m-lore-search"',
                         'id="m-danger"', 'id="m-lessons"', 'id="m-deaths"', 'id="m-models"',
                         'id="m-feedback"', 'id="m-guidance"'):
@@ -42991,7 +43022,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotRegex(mind, r"<form|<select|<textarea")
         self.assertEqual(re.findall(r'<button[^>]*\sid="([^"]+)"', mind),
                          ["m-map-open", "m-graph-expand", "m-graph-collapse", "m-graph-tidy",
-                          "m-graph-in", "m-graph-out", "m-graph-fit"])
+                          "m-graph-in", "m-graph-out", "m-graph-fit",
+                          "m-review-older", "m-review-newer"])
         # One view at a time; the choice is kept per device, Mind by default.
         self.assertIn("body.view-mind .layout, body:not(.view-mind) .mind { display: none; }", css)
         section = self.mind_section(script)
@@ -43001,8 +43033,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=67", html)
-        self.assertIn("/style.css?v=31", html)
+        self.assertIn("/app.js?v=68", html)
+        self.assertIn("/style.css?v=32", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
         html, script, css = self.static()
@@ -43231,6 +43263,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotRegex(section, r"\bpost\(|\b(task|action|act|seraPost)\(|method:")
         self.assertEqual(sorted(set(re.findall(r'fetch\("(/api/[a-z-]+)', section))),
                          ["/api/feedback", "/api/journals", "/api/knowledge"])
+        self.assertEqual(set(re.findall(r"fetch\(`(/api/[a-z-]+)", section)), {"/api/reviews"})
         # An issue link is made only for a GitHub issue address.
         self.assertIn("GITHUB_ISSUE.test(x.issue_url)", section)
         self.assertIn('link.rel = "noopener noreferrer"', section)
@@ -67442,6 +67475,9 @@ from .test_shop_errands import (EmptyWandTests, QuestPurchaseTests,  # noqa: E40
 from .test_activity import (ActivityDoingTests, ActivityEventTests,  # noqa: E402,F401
                             ActivityPlayTests, ActivitySampleTests,
                             ActivitySceneTests, ActivityWritingTests)
+# Her half-day reviews of that record (test_review.py).
+from .test_review import (ReviewerTests, ReviewFigureTests,  # noqa: E402,F401
+                          ReviewFindingTests)
 
 
 if __name__ == "__main__":

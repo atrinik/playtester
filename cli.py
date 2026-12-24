@@ -1025,18 +1025,23 @@ def start_embeddings(client: Any, args: argparse.Namespace,
 
 def start_activity(client: Any, graph: Any, loop: asyncio.AbstractEventLoop) -> None:
     """Start her activity record (activity.py): what she spends her time on
-    and her stalls, for the owner's review."""
-    from . import embeddings
+    and her stalls, for the owner's review, and the reviews (review.py)."""
+    from . import embeddings, review
 
     client.activity_record.version = build_info()["label"]
     client.activity_record.start(
         embeddings.loop_terms(client, loop),
         lambda: getattr(graph, "nodes", None) or ())
+    client.reviewer = review.Reviewer(
+        client._memory_store, lambda: getattr(client, "_memory_character", "") or "")
+    client.reviewer.start()
 
 
 def stop_activity(client: Any) -> None:
     """Write what is left of it. The loop is ending, so her private terms
     are read here; without them the texts stay unwritten."""
+    if getattr(client, "reviewer", None) is not None:
+        client.reviewer.stop()
     record = getattr(client, "activity_record", None)
     if record is None:
         return

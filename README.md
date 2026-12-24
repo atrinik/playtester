@@ -911,8 +911,11 @@ With the dashboard or autoplay running she keeps a private record of what she
 spends her time on, how her trips ended, and a snapshot of each stall (held by an
 attacker she cannot see, pacing, walking in circles, standing idle): the tables
 `activity`, `activity_events` and `stall_scenes` in her memory database
-(`activity.py`). Nothing she does depends on it. See
-[docs/REVIEW.md](docs/REVIEW.md).
+(`activity.py`). Twice a day, at 00:00 and 12:00 UTC, code turns it into a
+report (`review.py`): XP an hour by farm, deaths, time lost and the findings that
+cost the most. Read it on the Mind page's "How she did" card or at
+`GET /api/reviews`. No model is involved, and nothing she does depends on either.
+See [docs/REVIEW.md](docs/REVIEW.md).
 
 ## Feedback drafts
 

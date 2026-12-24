@@ -156,7 +156,7 @@ class ControlsRegistryTests(unittest.TestCase):
             "set_farm_objective", "set_build_choice", "retry_learn"})
         self.assertEqual(by_risk[controls.READ], {
             "get_state", "get_view", "get_inventory", "get_equipment", "get_quests",
-            "get_knowledge", "get_journal", "get_metrics", "get_recent_activity", "get_farming",
+            "get_knowledge", "get_journal", "get_reviews", "get_metrics", "get_recent_activity", "get_farming",
             "get_routes", "search_knowledge", "find_similar_situations"})
         self.assertTrue(all(name.startswith("act_") for name in by_risk[controls.RAW]))
         # The chat agent's filter (PR C): reads alone, or the proposals.
@@ -256,6 +256,7 @@ class ControlsRegistryTests(unittest.TestCase):
         # route is refused before a connection is made.
         self.assertEqual(controls.LoopbackDashboard.ROUTES, {
             ("GET", "/api/state"), ("GET", "/api/knowledge"), ("GET", "/api/journals"),
+            ("GET", "/api/reviews"),
             ("GET", "/metrics"),
             ("GET", "/api/private-terms"), ("GET", "/api/search"), ("POST", "/api/task"),
             ("POST", "/api/action")})
@@ -369,6 +370,13 @@ class FakeDashboard:
             payload = {"pages": [{"kind": "person", "name": "Mallory", "view": "shady",
                                   "summary": "Mallory keeps the brass key.", "text": "",
                                   "updated_at": 1.0}], "other_pages": {}}
+        elif path == "/api/reviews":
+            payload = {"reviews": [{"id": 1, "findings": [
+                {"code": "stall", "subject": "idle /m", "events": [1], "figures": {
+                    "map": "Mallory's cellar"}}], "previous": [{}], "deaths": [
+                    {"id": 4, "map": "/m", "cause": "Mallory", "xp_lost": 5}], "better": [
+                    {"code": "offline", "subject": "", "now": "gone", "figures": {}}]}],
+                       "busy": False}
         elif path == "/api/knowledge":
             payload = {"observations": [], "facts": [
                 {"kind": "key-name", "subject": "door:/m:2,2", "value": "brass key",
@@ -636,6 +644,11 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
                 text = json.dumps(await self.read(tool.name, args)).casefold()
                 for name in TERMS:
                     self.assertNotIn(name.casefold(), text)
+        # A review leaves out what its findings already say.
+        self.assertEqual((await self.read("get_reviews"))["reviews"], [{
+            "id": 1, "recalls": [], "deaths": [
+                {"map": "/m", "cause": "<player>", "xp_lost": 5}], "findings": [{"code": "stall", "figures": {"map": "<player>'s cellar"}}],
+            "since_last_report": {"gone": ["offline"]}}])
         # Without the names nothing is read.
         self.fake.terms_status = 503
         before = len(self.fake.requests)

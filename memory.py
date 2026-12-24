@@ -42,6 +42,8 @@ ACTIVITY_LIMITS = {"activity": (7 * 24 * 3600.0, 40_000),
 # database for long.
 ACTIVITY_PRUNE_ROWS = 500
 ACTIVITY_READ_LIMIT = 50_000
+# Her reviews (review.py): the newest kept, about two months.
+REVIEW_ROWS = 120
 
 # Observations (docs/LEARNING_AND_FEEDBACK.md 4.2): at most this many rows a
 # character, the least recently seen unreferenced ones evicted first,
@@ -314,6 +316,18 @@ class BotMemory:
             for table in ACTIVITY_LIMITS:
                 db.execute(f"""CREATE INDEX IF NOT EXISTS {table}_by_time
                                ON {table} (server, account, character, at)""")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS reviews (
+                       id INTEGER PRIMARY KEY,
+                       server TEXT NOT NULL,
+                       account TEXT NOT NULL,
+                       character TEXT NOT NULL,
+                       since REAL NOT NULL,
+                       until REAL NOT NULL,
+                       written REAL NOT NULL,
+                       report_json TEXT NOT NULL,
+                       UNIQUE (server, account, character, until)
+                   )""")
             # Player chat she saw and her replies, one row each, so a talk
             # can be reviewed weeks later (the decision log keeps hours).
             db.execute(
@@ -1092,17 +1106,20 @@ class BotMemory:
 
     def activity_rows(self, character: str, table: str = "activity", *,
                       since: float = 0.0, until: float | None = None,
-                      limit: int = ACTIVITY_READ_LIMIT,
+                      limit: int = ACTIVITY_READ_LIMIT, data: bool = True,
                       timeout: float = 10.0) -> list[dict[str, Any]]:
         """Rows of her activity record, oldest first (the newest ``limit``):
-        ``table`` is one of ACTIVITY_LIMITS. For the owner's review only."""
+        ``table`` is one of ACTIVITY_LIMITS, ``data`` whether with its JSON.
+        A stall counts as ``since`` when it ended after it or still runs.
+        For the owner's review only."""
         if table not in ACTIVITY_LIMITS:
             raise ValueError(f"not a table of the activity record: {table!r}")
+        last = "COALESCE(ended, 9e999)" if table == "stall_scenes" else "at"
         with self._connect(timeout) as db:
             db.row_factory = sqlite3.Row
             rows = db.execute(
                 f"""SELECT * FROM {table}
-                    WHERE server = ? AND account = ? AND character = ? AND at >= ? AND at < ?
+                    WHERE server = ? AND account = ? AND character = ? AND {last} >= ? AND at < ?
                     ORDER BY at DESC, id DESC LIMIT ?""",
                 (self.server, self.account, character.casefold(), float(since),
                  float("inf") if until is None else float(until),
@@ -1113,9 +1130,69 @@ class BotMemory:
                     if name not in ("server", "account", "character")}
             for name in ("actions_json", "data_json"):
                 if name in item:
-                    item[name.removesuffix("_json")] = json.loads(item.pop(name))
+                    packed = item.pop(name)
+                    if data:
+                        item[name.removesuffix("_json")] = json.loads(packed)
             found.append(item)
         return found
+
+    def activity_begun(self, character: str, *, timeout: float = 10.0) -> float | None:
+        """When the oldest sample kept of her activity record began."""
+        with self._connect(timeout) as db:
+            row = db.execute(
+                """SELECT at - seconds FROM activity
+                   WHERE server = ? AND account = ? AND character = ?
+                   ORDER BY at LIMIT 1""",
+                (self.server, self.account, character.casefold())).fetchone()
+        return None if row is None else float(row[0])
+
+    def stall_scene(self, character: str, scene: int, *,
+                    timeout: float = 10.0) -> dict[str, Any] | None:
+        """One stall scene in full. For the owner only."""
+        with self._connect(timeout) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute(
+                """SELECT * FROM stall_scenes
+                   WHERE server = ? AND account = ? AND character = ? AND id = ?""",
+                (self.server, self.account, character.casefold(), int(scene))).fetchone()
+        if row is None:
+            return None
+        item = {name: row[name] for name in row.keys()
+                if name not in ("server", "account", "character", "data_json")}
+        return {**item, "data": json.loads(row["data_json"])}
+
+    def save_review(self, character: str, since: float, until: float, written: float,
+                    report: dict[str, Any], *, timeout: float = 10.0) -> None:
+        """Keep one of her reviews (review.py), once for each time."""
+        owner = (self.server, self.account, character.casefold())
+        with self._connect(timeout) as db:
+            db.execute(
+                """INSERT OR IGNORE INTO reviews
+                       (server, account, character, since, until, written, report_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (*owner, since, until, written,
+                 json.dumps(report, ensure_ascii=False, separators=(",", ":"))))
+            db.execute(
+                """DELETE FROM reviews WHERE server = ? AND account = ? AND character = ?
+                   AND until < (SELECT min(until) FROM (
+                       SELECT until FROM reviews
+                       WHERE server = ? AND account = ? AND character = ?
+                       ORDER BY until DESC LIMIT ?))""", (*owner, *owner, REVIEW_ROWS))
+
+    def reviews(self, character: str, *, limit: int = 1, before: int = 0,
+                timeout: float = 10.0) -> list[dict[str, Any]]:
+        """Her newest reviews, newest first; ``before`` a review's id for
+        those before it. For the owner only."""
+        with self._connect(timeout) as db:
+            rows = db.execute(
+                """SELECT id, written, report_json FROM reviews
+                   WHERE server = ? AND account = ? AND character = ? AND (? = 0 OR until < (
+                       SELECT until FROM reviews WHERE id = ?))
+                   ORDER BY until DESC LIMIT ?""",
+                (self.server, self.account, character.casefold(), int(before), int(before),
+                 max(1, min(int(limit), REVIEW_ROWS)))).fetchall()
+        return [{"id": review, "written": written, **json.loads(report)}
+                for review, written, report in rows]
 
     def append_chat(self, character: str, channel: int, direction: str,
                     sender: str, text: str, *, at: float | None = None) -> None:

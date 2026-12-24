@@ -1077,7 +1077,9 @@ class ActivityPlayTests(Fixture):
 
     def test_nothing_that_plays_reads_the_record(self):
         allowed = {
-            "client.py": 6, "tasks.py": 1, "cli.py": 3, "memory.py": None, "activity.py": None}
+            "client.py": 6, "tasks.py": 1, "cli.py": 3, "memory.py": None, "activity.py": None,
+            # Her owner's review of it (test_review.py).
+            "review.py": None}
         for path in SOURCE.glob("*.py"):
             if path.name.startswith("test_"):
                 continue
@@ -1088,7 +1090,7 @@ class ActivityPlayTests(Fixture):
                     self.assertLessEqual(uses, allowed[path.name], path.name)
             else:
                 self.assertEqual(uses, 0, path.name)
-            if path.name not in ("memory.py", "activity.py"):
+            if path.name not in ("memory.py", "activity.py", "review.py"):
                 for table in ("activity_rows", "activity_events", "stall_scenes"):
                     self.assertNotIn(table, source, path.name)
 
