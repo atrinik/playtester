@@ -183,22 +183,14 @@ def _scenes(scenes: list[Row], samples: list[Row], since: float, until: float) -
 
 
 def _stalled(scenes: Iterable[Row]) -> float:
-    """Time in any of these stalls. Those that overlap last no longer than
-    their joined span, nor than their sum."""
-    total, end = 0.0, float("-inf")
-    group: list[Row] = []
-
-    def joined() -> float:
-        return min(_union(scene["span"] for scene in group),
-                   sum(scene["seconds"] for scene in group))
-
-    for scene in sorted(scenes, key=lambda scene: scene["span"]):
-        if scene["span"][0] >= end:
-            total += joined()
-            group = []
-        group.append(scene)
-        end = max(end, scene["span"][1])
-    return total + joined()
+    """Time in any of these stalls. They can overlap, and where the pauses
+    of a repeated one lie is not known: at most its seconds are added."""
+    scenes = list(scenes)
+    paused = [scene for scene in scenes
+              if scene["seconds"] < scene["span"][1] - scene["span"][0] - 1.0]
+    whole = _union(scene["span"] for scene in scenes if scene not in paused)
+    return min(_union(scene["span"] for scene in scenes),
+               whole + sum(scene["seconds"] for scene in paused))
 
 
 def _part(scene: Row, begin: float, end: float) -> Row | None:
@@ -405,8 +397,9 @@ def _better(last: Row, found: list[Row], deaths: list[Row], report: Row,
             return models.get(figures["user"], 0) >= MODEL_REQUESTS
         if code == "poor-farm":
             return report["rates"] and all(
-                name in farms and farms[name]["worth"] is not None and (farms[name]["on_minutes"] + farms[name]["around_minutes"])
-                * 60 >= FARM_LEAST for name in (figures["farm"], figures["better"]))
+                name in farms and farms[name]["worth"] is not None and
+                (farms[name]["on_minutes"] + farms[name]["around_minutes"]) * 60 >= FARM_LEAST
+                for name in (figures["farm"], figures["better"]))
         if code == "errand-share":
             return report["rates"] and sum(
                 farm["on_minutes"] + farm["around_minutes"]
@@ -502,7 +495,8 @@ def build(samples: list[Row], events: list[Row], scenes: list[Row], since: float
         "recalls": recalls[-ROWS:],
         # The newest are listed above; this is how many there were.
         "totals": {"deaths": len(deaths), "recalls": len(recalls)},
-        "stalls": {"minutes": _minutes(_stalled(stalls)), "rules": [
+        "stalls": {"minutes": _minutes(_stalled(stalls)),
+                   "at_least": any(scene["least"] for scene in stalls), "rules": [
             {"rule": rule, "count": sum(scene["count"] for scene in group),
              "minutes": _minutes(_stalled(group))}
             for rule, group in sorted(by_rule.items())]},

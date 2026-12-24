@@ -187,7 +187,8 @@ call in step 3 never holds up the recorder's writes.
 - **By farm:** time, XP, XP an hour on the farm, and XP an hour with its errands
   and travel counted. The second one is what a farm is really worth. A farm she
   was on for under 10 minutes has no rate: one lucky minute reads as millions.
-- **Trips** that ended in the window: count and minutes by kind, and how many did nothing (no stops, no
+- **Trips** that ended in the window: count and minutes by kind (only
+  the part inside it), and how many did nothing (no stops, no
   money gained or spent, or failed).
 - **Deaths and emergency recalls:** place, cause, minutes and XP lost.
 - **Stalls:** count and minutes by rule.

@@ -1800,7 +1800,7 @@ function renderReview() {
   fact(facts, "Played", `${r.time.played_hours} h${r.time.stopped_minutes >= 1 ? `, stopped ${mins(r.time.stopped_minutes)}` : ""}${r.time.offline_minutes >= 1 ? `, off or held ${mins(r.time.offline_minutes)}` : ""}`);
   fact(facts, "XP", r.rates ? `${xpHour(r.xp.per_hour)}${change}` : `${Number(r.xp.gained).toLocaleString()} gained. Under 2 hours of play: no rates.`);
   fact(facts, "Deaths", `${r.totals.deaths}${r.xp.lost ? `, ${Number(r.xp.lost).toLocaleString()} XP lost` : ""}${r.totals.recalls ? ` · ${plural(r.totals.recalls, "emergency recall")}` : ""}`);
-  fact(facts, "Stalled", mins(r.stalls.minutes));
+  fact(facts, "Stalled", `${r.stalls.at_least ? "at least " : ""}${mins(r.stalls.minutes)}`);
   rows.push(facts, node("h3", "", "What cost her most"));
   if (r.findings.length) rows.push(...r.findings.map(reviewFinding)); else rows.push(empty("Nothing stood out."));
   if (r.more_findings) rows.push(empty(`${r.more_findings} smaller ones left out.`));

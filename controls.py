@@ -658,8 +658,10 @@ async def get_reviews(backend, args):
     # The findings are what matters in a chat's short answer: leave out what
     # they already say, and what only the page needs.
     for row in found.get("reviews") or ():
-        for name in ("previous", "deaths", "recalls"):   # 'totals' and findings tell these
-            row.pop(name, None)
+        row.pop("previous", None)
+        for name, kept in (("deaths", ("map", "cause", "xp_lost")), ("recalls", ("map",))):
+            row[name] = [{key: item.get(key) for key in kept}
+                         for item in (row.get(name) or ())[-3:]]   # 'totals' has the count
         since: dict[str, list[str]] = {}
         for item in row.pop("better", None) or ():
             since.setdefault(item["now"], []).append(f"{item['code']} {item['subject']}".strip())

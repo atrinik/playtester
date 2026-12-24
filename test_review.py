@@ -262,6 +262,10 @@ class ReviewFindingTests(unittest.TestCase):
         report = Record().spend(720).scene("circling", 60, 22).scene("idle", 61, 6).scene(
             "idle", 200, 12, PIT, count=3, span=80).build()
         self.assertEqual(report["stalls"]["minutes"], 34.0)
+        # Also where the pauses reach over the others.
+        report = Record().spend(720).scene("circling", 60, 22).scene("idle", 61, 6).scene(
+            "pacing", 10, 12, count=3, span=200).build()
+        self.assertEqual(report["stalls"]["minutes"], 34.0)
 
     def test_a_version_does_not_count_a_stalls_pauses(self):
         record = Record(version="v1").spend(300)
