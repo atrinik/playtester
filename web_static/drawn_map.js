@@ -30,8 +30,14 @@ export function parseScene(buffer) {
 // path of her map before the square.
 export async function openDrawnMap({ place, shown, pointed, chosen, failed }) {
   const read = () => Promise.all([text("/api/scene/bmaps"), text("/api/scene/anims")]);
+  const ask = async since => {
+    const r = await fetch(`/api/scene${since ? `?epoch=${since.epoch}&after=${since.next}` : ""}`, { cache: "no-store" });
+    if (!r.ok) throw Error(`/api/scene: ${r.status}`);
+    return parseScene(await r.arrayBuffer());
+  };
+  let { epoch } = await ask(); // Before the lists, so that they are never older.
   let [faces, animations] = await read();
-  let watch = null, size = "", at = null, path = "", stopped = false, timer = 0, trouble = 0, epoch = null, polled = 0;
+  let watch = null, size = "", at = null, path = "", stopped = false, timer = 0, trouble = 0, polled = 0;
   const wanted = { target: undefined, marked: undefined, names: true };
   const stop = () => { stopped = true; clearTimeout(timer); if (watch) watch.stop(); watch = null; };
   const fail = reason => { if (!stopped) { stop(); failed(reason); } };
@@ -56,13 +62,11 @@ export async function openDrawnMap({ place, shown, pointed, chosen, failed }) {
     if (document.hidden || !shown()) return;
     // After a while away, how it is now instead of all that happened since.
     if (Date.now() - polled > AWAY_MS) at = null;
-    const r = await fetch(`/api/scene${at ? `?epoch=${at.epoch}&after=${at.next}` : ""}`, { cache: "no-store" });
-    if (!r.ok) throw Error(`/api/scene: ${r.status}`);
-    const scene = parseScene(await r.arrayBuffer());
+    const scene = await ask(at);
     if (stopped) return;
     polled = Date.now();
     if (!scene.width) { at = null; return; } // No map yet: she is not in the game.
-    if (epoch !== null && epoch !== scene.epoch) {
+    if (epoch !== scene.epoch) {
       // The bot may have started again with other content, where the numbers
       // of faces and animations mean something else.
       const lists = await read();
