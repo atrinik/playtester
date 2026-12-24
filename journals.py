@@ -566,9 +566,11 @@ def grounded(text: str, known: str) -> tuple[str, int]:
     known = known.casefold()
     kept, dropped = [], 0
     for sentence in _SENTENCE_END.split(text):
-        first = _NAME.match(sentence.lstrip("\"'“‘("))
-        words = [w.group().removesuffix("'s").casefold() for w in _NAME.finditer(sentence)]
-        if first and words:
+        first = _NAME.match(sentence.lstrip("\"'“‘(").replace("’", "'"))
+        words = [w.group().removesuffix("'s").casefold()
+                 for w in _NAME.finditer(sentence.replace("’", "'"))
+                 if not w.group().startswith("I'")]
+        if first and words and not first.group().startswith("I'"):
             words = words[1:]
         if all(word in known for word in words):
             kept.append(sentence)
@@ -809,7 +811,10 @@ class JournalWriter:
                 if not self.slot.take():
                     self._diary_at[entry[0]] = now   # taken just now
                     return 1.0
-                self._write_entry(memory, character, *entry)
+                try:
+                    self._write_entry(memory, character, *entry)
+                finally:
+                    self.slot.release()
                 return self._rest(now)
             if not waiting:
                 return IDLE_SECONDS
@@ -823,7 +828,10 @@ class JournalWriter:
                 self._chosen = one
                 return wait
         began = self.clock()
-        self._write(memory, character, one)
+        try:
+            self._write(memory, character, one)
+        finally:
+            (self.slot if self.large else self.gate).release()
         return self._rest(began)
 
     def _rest(self, began: float) -> float:
@@ -832,15 +840,12 @@ class JournalWriter:
 
     def _ask(self, request: dict[str, Any], label: str) -> str | None:
         """The model's answer; None when there is none, noted in the
-        counters. Gives the slot or the gate back."""
+        counters."""
         with self._lock:
             self.sent += 1
         try:
-            try:
-                answer = send(self.transport, self.url, self.__key, request, self.timeout,
-                              label=label)
-            finally:
-                (self.slot if self.large else self.gate).release()
+            answer = send(self.transport, self.url, self.__key, request, self.timeout,
+                          label=label)
         except NoAnswer:
             with self._lock:
                 self.no_answer += 1
@@ -882,6 +887,8 @@ class JournalWriter:
             log.info("journals: no usable page for a %s", one.kind)
             return
         self._retry.pop(one.key, None)
+        if not page["opinion"] and one.before and one.before["view"] == page["view"]:
+            page["opinion"] = one.before.get("opinion") or ""   # she still thinks so
         self._save(memory, character, [(one, page)], f"journals/{self.model}/{PROMPT_VERSION}")
         log.info("journals: wrote the page of a %s (%d sentence(s) dropped)", one.kind, dropped)
 

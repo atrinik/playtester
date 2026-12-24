@@ -1607,6 +1607,12 @@ class BotMemory:
                        ORDER BY at DESC, id DESC LIMIT -1 OFFSET ?)""", (*owner, DIARY_ROWS))
         return int(added or 0)
 
+    def diary_count(self, character: str, *, timeout: float = 10.0) -> int:
+        with self._connect(timeout) as db:
+            return int(db.execute(
+                "SELECT count(*) FROM diary WHERE server = ? AND account = ? AND character = ?",
+                (self.server, self.account, character.casefold())).fetchone()[0])
+
     def diary(self, character: str, *, kind: str = "", limit: int = 100,
               timeout: float = 10.0) -> list[dict[str, Any]]:
         """Her diary's entries, the newest first; ``kind`` for one kind."""

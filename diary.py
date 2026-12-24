@@ -38,6 +38,8 @@ LEAST_PLAY = {DAY: 20 * 60.0, GAME: 2 * 3600.0}
 # Too little play yet, or an entry that failed: look again after this.
 RETRY_SECONDS = 3600.0
 NOTES_CHARACTERS = 6000
+# Of a day's, so much for what she did: whom she met must fit too.
+TOLD_CHARACTERS = 3500
 TITLE_CHARACTERS = 80
 TEXT_CHARACTERS = 2400
 MIN_CHARACTERS = 80
@@ -180,38 +182,44 @@ def _told(r: Records) -> list[str]:
         lines.append(f"- you rose from level {levels[0]} to level {levels[-1]}")
     elif levels:
         lines.append(f"- you are still level {levels[-1]}")
+    # What matters most first: long notes are cut at the end.
+    for death in r.deaths[-LISTED:]:
+        lines.append(f"- you were killed at {r.place(str(death.get('map') or '')) or 'some place'} "
+                     "and came back to life: "
+                     + _cut(death.get("detail"), 160))
+    fled = Counter(r.place(str(_data(event).get("map") or "")) or "some place"
+                   for event in r.events if event.get("kind") == "recall")
+    for where, count in fled.most_common(LISTED):
+        lines.append(f"- you nearly died at {where} and got away with a spell or rod that took "
+                     "you home" + (f" ({_times(count)})" if count > 1 else ""))
     trips: dict[tuple, list[dict]] = defaultdict(list)
     for event in r.events:
         data = _data(event)
         if event.get("kind") == "trip":
             trips[str(data.get("kind") or ""), _spot(data.get("label")),
                   data.get("result") == "done", _why(data.get("why"), r.place)].append(data)
-        elif event.get("kind") == "recall":
-            lines.append(f"- you nearly died at {r.place(str(data.get('map') or '')) or 'some place'} "
-                         "and got away with a spell or rod that took you home")
     errands: Counter = Counter()
     explored: list[str] = []
+    others: list[tuple[int, str]] = []
     for (kind, label, done, why), found in trips.items():
         if kind == "town":
             errands.update(e for data in found for e in data.get("errands") or ())
             if not done and why:
-                lines.append(f"- an errand in town went wrong {_times(len(found))}: {why}")
+                others.append((len(found), "- an errand in town went wrong "
+                                           f"{_times(len(found))}: {why}"))
         elif done and kind == "explore":
             explored.append(label.removeprefix("Exploring "))
         else:
             why = why.removeprefix(label).strip(" ;")
-            lines.append(f"- {label or 'a trip'}: " + (
+            others.append((len(found), f"- {label or 'a trip'}: " + (
                 "you did it" if done else f"it came to nothing {_times(len(found))}"
-                + (f" ({why})" if why else "")))
+                + (f" ({why})" if why else ""))))
+    lines += [line for _, line in sorted(others, key=lambda o: -o[0])[:LISTED]]
     if explored:
-        lines.append(f"- you explored {', '.join(explored[:LISTED])}")
+        lines.append(f"- you explored {', '.join(explored[-LISTED:])}")
     if errands:
         lines.append("- in town for: " + ", ".join(
             f"{ERRANDS.get(name, name)} ({_times(n)})" for name, n in errands.most_common(6)))
-    for death in r.deaths[-LISTED:]:
-        lines.append(f"- you were killed at {r.place(str(death.get('map') or '')) or 'some place'} "
-                     "and came back to life: "
-                     + _cut(death.get("detail"), 160))
     stuck: dict[tuple, float] = defaultdict(float)
     for scene in r.stalls:
         stuck[str(scene.get("rule")), r.place(str(scene.get("map") or ""))] += float(
@@ -222,14 +230,14 @@ def _told(r: Records) -> list[str]:
     return lines
 
 
-def _fit(lines: Iterable[str]) -> str:
+def _fit(lines: Iterable[str], limit: int = NOTES_CHARACTERS) -> list[str]:
     out, size = [], 0
     for line in lines:
-        if size + len(line) + 1 > NOTES_CHARACTERS:
+        if size + len(line) + 1 > limit:
             break
         out.append(line)
         size += len(line) + 1
-    return "\n".join(out)
+    return out
 
 
 def day_notes(r: Records) -> str:
@@ -249,15 +257,16 @@ def day_notes(r: Records) -> str:
                         f"{_cut(row.get('summary') or row.get('text'), 200)}")
     if not lines and not people and not read:
         return ""
-    out = ["What you did:", *lines]
+    out = []
+    if r.before:
+        out.append(f"Your last entry was called \"{r.before['title']}\"; do not tell it again.")
+    out += ["What you did:", *_fit(lines, TOLD_CHARACTERS)]
     if people:
         out.append("Whom you spoke to, and what they said to you:")
         out.extend(f"- {name}: {' / '.join(said[:2])}" for name, said in list(people.items())[:LISTED])
     if read:
         out.extend(["What you read for the first time:", *read[:LISTED]])
-    if r.before:
-        out.append(f"Your last entry was called \"{r.before['title']}\"; do not tell it again.")
-    return _fit(out)
+    return "\n".join(_fit(out))
 
 
 def game_notes(r: Records) -> str:
@@ -265,20 +274,16 @@ def game_notes(r: Records) -> str:
     lines = _told(r)
     if not lines:
         return ""
-    out = ["Your last days of play:", *lines]
-    people = [p for p in r.pages if p.get("kind") == "person" and p.get("opinion")]
-    people.sort(key=lambda p: -float(p.get("updated_at") or 0.0))
-    if people:
-        out.append("What you think of people in it:")
-        out.extend(f"- {p['name']}: {_cut(p['opinion'], 200)}" for p in people[:LISTED])
-    places = [p for p in r.pages if p.get("kind") in ("region", "island") and p.get("opinion")]
-    places.sort(key=lambda p: -float(p.get("updated_at") or 0.0))
-    if places:
-        out.append("What you think of its places:")
-        out.extend(f"- {p['name']}: {_cut(p['opinion'], 200)}" for p in places[:LISTED])
+    out = []
     if r.before:
         out.append(f"Your last view of the game: {_cut(r.before['text'], 700)}")
-    return _fit(out)
+    for heading, kinds in (("What you think of people in it:", ("person",)),
+                           ("What you think of its places:", ("region", "island"))):
+        pages = sorted((p for p in r.pages if p.get("kind") in kinds and p.get("opinion")),
+                       key=lambda p: -float(p.get("updated_at") or 0.0))
+        if pages:
+            out += [heading, *(f"- {p['name']}: {_cut(p['opinion'], 200)}" for p in pages[:6])]
+    return "\n".join(_fit([*out, "Your last days of play:", *lines]))
 
 
 def notes(kind: str, r: Records) -> str:
@@ -324,7 +329,8 @@ def _title(value: Any, known: str) -> str:
     no invented name. "" for one that gives a figure of its own."""
     title, gone = measured(_SPACE.sub(" ", str(value or "")).strip(" .\"'"), known)
     named = {word.strip(",:;.!?()'\"") for word in known.split()}
-    words = [word if n == 0 or word.strip(",:;!?'\"") in named else word.lower()
+    words = [word if n == 0 or word.strip(",:;!?'\"") in named or re.match(r"I\b", word)
+             else word.lower()
              for n, word in enumerate(title.split())]
     return "" if gone else _cut(" ".join(words), TITLE_CHARACTERS)
 

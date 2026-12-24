@@ -76,9 +76,8 @@ SUBJECT_WORDS = 7
 # A passage with fewer words besides the subject says nothing about it.
 DETAIL_WORDS = 4
 DETAIL_CHARACTERS = 300
-# The kind of the daily digests kept until her diary (diary.py) took their
-# place on 2026-12-24; the diary still shows them.
-DIGEST = "digest"
+# The most daily digests kept (knowledge kind ``digest``) until her diary
+# (diary.py) took their place on 2026-12-24; the diary still shows them.
 DIGEST_CAP = 90
 ERROR_LIMIT = 160
 

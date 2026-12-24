@@ -43646,6 +43646,7 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("filter(id => tree.isGroup(id) && !kept().open.has(id))", section)
         self.assertIn('cy.edges().toggleClass("off", !all);', section)
         self.assertIn("m.hidden.clear(); m.links = true;", section)
+        self.assertIn("m.links = false; m.hidden = new Set(QUIET_KINDS);", section)
         self.assertIn('data-group="topic"', html)
         self.assertIn("localStorage.setItem(GROUP_KEY, mode)", section)
         # If anything is left out, the page says so.
@@ -43667,6 +43668,16 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
                     "key": key, "kind": kind, "name": name, "parent": "", "view": "kind",
                     "summary": name, "text": f"I met {name}.", "model": "m",
                     "notes_hash": "h", "at": 1.0}])
+            for n in range(5):
+                self.client._memory_store().add_diary("Sera", {
+                    "at": n, "since": 0, "kind": "day", "title": str(n), "mood": "", "text": "t",
+                    "model": "m"})
+            for query, shown in (("", "43210"), ("?diary=2", "43"), ("?name=", "432"),
+                                 ("?name=odo", None)):
+                body = json.loads((await self.request("GET", f"/api/journals{query}"))[1])
+                self.assertEqual("".join(e["title"] for e in body["diary"]) if "diary" in body
+                                 else None, shown, query)
+                self.assertEqual(body.get("diary_total"), None if "name" in query else 5)
             for query, names in (("", ["Ada", "Odo", "Atrinik"]), ("?name=odo", ["Odo"]),
                                  ("?name=", ["Atrinik"]), ("?name=nobody", [])):
                 with self.subTest(query):
@@ -43846,8 +43857,9 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # It only reads: no POST, no task or action, no Sera write.
         self.assertNotRegex(section, r"\bpost\(|\b(task|action|act|seraPost)\(|method:")
         self.assertEqual(sorted(set(re.findall(r'fetch\("(/api/[a-z-]+)', section))),
-                         ["/api/feedback", "/api/journals", "/api/knowledge"])
-        self.assertEqual(set(re.findall(r"fetch\(`(/api/[a-z-]+)", section)), {"/api/reviews"})
+                         ["/api/feedback", "/api/knowledge"])
+        self.assertEqual(set(re.findall(r"fetch\(`(/api/[a-z-]+)", section)),
+                         {"/api/journals", "/api/reviews"})
         # An issue link is made only for a GitHub issue address.
         self.assertIn("GITHUB_ISSUE.test(x.issue_url)", section)
         self.assertIn('link.rel = "noopener noreferrer"', section)
@@ -43886,8 +43898,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         _, script, _ = self.static()
         section = self.mind_section(script)
         paths = re.findall(r'fetch\("(/api/[^"]+)"', section)
-        self.assertEqual(len(paths), 3)
-        for path in paths:
+        self.assertEqual(len(paths), 2)
+        for path in [*paths, "/api/journals?diary=62"]:
             status, payload = await self.request("GET", path)
             self.assertEqual(status, 200, path)
             self.assertIsInstance(json.loads(payload), dict, path)

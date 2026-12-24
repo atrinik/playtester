@@ -8,6 +8,7 @@ cases, so the parallel runner (which loads only test_bot) runs them too.
 from __future__ import annotations
 
 import json
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
@@ -431,6 +432,49 @@ class JournalWriterTests(unittest.TestCase):
         self.assertEqual([(w["view"], w["opinion"]) for w in page["was"]], [replies[1]])
         self.assertNotIn("before", requests[0])
         self.assertIn(replies[0][1], requests[1])
+
+    def test_an_opinion_lost_to_the_check_leaves_the_one_before(self):
+        texts = iter(["Odo is a bore, but I'm fond of him.", "He is no Mirabel."])
+
+        def transport(url, headers, body, timeout):
+            of_him = "Subject: Odo" in json.loads(body)["messages"][-1]["content"]
+            return 200, json.dumps({"choices": [{"finish_reason": "stop", "message": {
+                "content": json.dumps({"text": "I know this place and its people well. " * 3,
+                                       "summary": "I know it.", "view": "fond",
+                                       "opinion": next(texts) if of_him else ""})}}]}).encode()
+
+        writer = self.writer(transport=transport)
+        self.run_for(writer, 12)
+        self.found.rows[0]["text"] = "Welcome to Fenton, stranger. " * 8
+        self.now += journals.REWRITE_SECONDS
+        self.run_for(writer, 12)
+        self.assertEqual(self.pages()["person:odo"]["opinion"], "Odo is a bore, but I'm fond of him.")
+
+    def test_the_slot_is_given_back_whatever_goes_wrong(self):
+        writer = self.writer()
+        with mock.patch("atrinik_bot.journals.build_request", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                self.run_for(writer, 12)
+        self.assertFalse(writer.slot.running)
+
+    def test_a_memory_from_before_opinions_is_kept(self):
+        with sqlite3.connect(self.memory.path) as db:
+            db.execute("DROP TABLE journals")
+            db.execute("DROP TABLE diary")
+            db.execute("""CREATE TABLE journals (
+                server TEXT NOT NULL, account TEXT NOT NULL, character TEXT NOT NULL,
+                key TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, parent TEXT NOT NULL,
+                view TEXT NOT NULL, summary TEXT NOT NULL, text TEXT NOT NULL,
+                notes_hash TEXT NOT NULL, model TEXT NOT NULL, created_at REAL NOT NULL,
+                updated_at REAL NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (server, account, character, key))""")
+            db.execute("INSERT INTO journals VALUES ('s','a','sera','person:odo','person','Odo','',"
+                       "'kind','He sells.','He sells reeds.','h','m',1,2,1)")
+        db.close()
+        memory = BotMemory(self.memory.path, server="s", account="a")
+        page, = memory.journals("Sera")
+        self.assertEqual((page["text"], page["opinion"], page["was"]), ("He sells reeds.", "", []))
+        self.assertEqual(memory.diary("Sera"), [])
 
     def test_an_opinion_names_nobody_she_does_not_know(self):
         one = journals.Subject("person:odo", "person", "Odo", lines=["Odo sells reeds."])

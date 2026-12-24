@@ -2044,12 +2044,13 @@ class WebControlServer:
             memory = self.client._memory_store() if character else None
 
             def read() -> bytes:
-                pages, entries, busy = [], [], False
+                pages, entries, total, busy = [], [], 0, False
                 try:
                     if memory is not None:
                         pages = memory.journals(character, timeout=KNOWLEDGE_READ_TIMEOUT)
                         entries = memory.diary(character, limit=_limit(params, "diary", 60),
                                                timeout=KNOWLEDGE_READ_TIMEOUT)
+                        total = memory.diary_count(character, timeout=KNOWLEDGE_READ_TIMEOUT)
                 except sqlite3.OperationalError:
                     busy = True
                 answer = (journals.select(pages, params["name"][0], _limit(params, "limit", 5))
@@ -2057,7 +2058,7 @@ class WebControlServer:
                           {"pages": [{k: v for k, v in page.items() if k != "notes_hash"}
                                      for page in pages]})
                 if "name" not in params:
-                    answer["diary"] = entries
+                    answer["diary"], answer["diary_total"] = entries, total
                 elif not params["name"][0].strip():
                     answer["diary"] = entries[:3]
                 return _json_bytes({**answer, "busy": busy,

@@ -97,6 +97,40 @@ class DiaryNotesTests(unittest.TestCase):
         self.assertNotIn("Ida", found)
         self.assertIn("Your last view of the game: I liked it.", found)
 
+    def test_long_records_leave_room_for_what_matters(self):
+        trips = [trip("explore", f"Exploring Hill {n}", "failed", f"a wall number {n} stood there")
+                 for n in range(120)]
+        recalls = [{"kind": "recall", "at": n, "data": {"map": "/moss/bog"}} for n in range(30)]
+        found = records(
+            activity=[sample(1)], events=recalls + trips,
+            deaths=[{"time": 1, "map": "/moss/inn", "detail": "bog toad"}],
+            learned=[{"kind": "npc", "name": f"Odo{n}", "map": "/moss/inn", "text": "Reeds. " * 60}
+                     for n in range(20)],
+            pages=[{"kind": kind, "name": name, "opinion": "A bore. " * 40, "updated_at": n}
+                   for n, (kind, name) in enumerate([("person", f"Ida{n}") for n in range(20)]
+                                                    + [("region", "The Fen")])],
+            before={"title": "A wet day", "text": "I liked it. " * 100})
+        day, game = diary.day_notes(found), diary.game_notes(found)
+        for text in (day, game):
+            self.assertIn("killed at Reed Inn", text)
+            self.assertIn("(30 times)", text)
+            self.assertLessEqual(len(text), diary.NOTES_CHARACTERS)
+        self.assertIn("- Odo0: Reeds.", day)
+        self.assertIn('"A wet day"', day)
+        self.assertIn("- Ida19: A bore.", game)
+        self.assertIn("- The Fen: A bore.", game)
+        self.assertIn("Your last view of the game: I liked it.", game)
+
+    def test_her_own_voice_is_no_name(self):
+        text = ("Honestly, I'm fond of the toads, and I've grown to like the mud. "
+                "If you ask me, I’d stay, but I'll go. I'm no Mirabel. " + "The toads sang on. " * 3)
+        entry, dropped = diary.validate(diary.DAY, answer(
+            text=text, title="Why I'm Done With Toads, and What I Think"), "- hunting at Black Bog")
+        self.assertTrue(entry["text"].startswith("Honestly, I'm fond"))
+        self.assertIn("I’d stay", entry["text"])
+        self.assertNotIn("Mirabel", entry["text"])
+        self.assertEqual((entry["title"], dropped), ("Why I'm done with toads, and what I think", 1))
+
     def test_notes_fit_the_model(self):
         rows = [{"kind": "npc", "name": f"Person{n}", "text": "word " * 200} for n in range(200)]
         self.assertLessEqual(len(diary.day_notes(records(activity=[sample(1)], learned=rows))),
@@ -244,12 +278,21 @@ class DiaryWriterTests(unittest.TestCase):
         self.assertEqual(writer._place("/moss/bog"), "Black Bog, The Fen")
         self.assertEqual(writer._place("/nowhere"), "")
 
+    def test_the_slot_is_given_back_whatever_goes_wrong(self):
+        self.play(6)
+        writer = self.writer()
+        with mock.patch("atrinik_bot.diary.build_request", side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                self.run_for(writer)
+        self.assertFalse(writer.slot.running)
+
     def test_the_oldest_entries_go_first(self):
         with mock.patch("atrinik_bot.memory.DIARY_ROWS", 3):
             for n in range(5):
                 self.memory.add_diary("Sera", {"at": n, "since": 0, "kind": "day", "title": str(n),
                                                "mood": "", "text": "t", "model": "m"})
             self.assertEqual([e["title"] for e in self.memory.diary("Sera")], ["4", "3", "2"])
+            self.assertEqual(self.memory.diary_count("Sera"), 3)
 
 
 if __name__ == "__main__":

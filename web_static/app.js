@@ -2566,10 +2566,12 @@ function markChoice() {
     const all = kept().links;
     cy.edges().toggleClass("off", !all);
     if (!chosen.length) return;
-    chosen.union(chosen.isNode() ? chosen.descendants() : chosen).connectedEdges().union(chosen.edges()).removeClass("off");
     const near = chosen.isEdge() ? chosen.union(chosen.connectedNodes()) : chosen.closedNeighborhood();
-    const inside = chosen.isNode() ? chosen.descendants() : cy.collection();
-    cy.elements().not(near).not(inside).not(near.ancestors()).addClass("dim");
+    // An open area's links are those of what it holds, and what they reach.
+    const held = chosen.isNode() ? chosen.descendants() : cy.collection(), links = held.connectedEdges();
+    const inside = held.union(links).union(links.connectedNodes());
+    near.union(inside).edges().removeClass("off");
+    cy.elements().not(near).not(inside).not(inside.ancestors()).not(near.ancestors()).addClass("dim");
     near.not(chosen).addClass("near");
     chosen.addClass(chosen.isEdge() ? "near" : "chosen");
   });
@@ -2669,7 +2671,7 @@ $("#m-graph-tidy").onclick = () => {
   mind.refit = true;
   renderGraph(); saveGraph();
 };
-$("#m-graph-collapse").onclick = () => { const m = kept(); m.open.clear(); m.links = false; mind.selected = ""; saveGraph(); renderGraph(); };
+$("#m-graph-collapse").onclick = () => { const m = kept(); m.open.clear(); m.links = false; m.hidden = new Set(QUIET_KINDS); mind.selected = ""; saveGraph(); renderGraph(); };
 // Everything she knows: every group open, every kind and every link.
 $("#m-graph-expand").onclick = () => {
   if (!mind.tree) return;
@@ -2898,7 +2900,7 @@ $("#m-lore-search").oninput = renderLore;
 
 // ----- Her journal: her own pages (journals.py), one open at a time -----
 const JOURNAL_KINDS = { island: "Islands and lands", region: "Regions", place: "Places", person: "People", creature: "Creatures" };
-const JOURNAL_VIEWS = { deadly: "bad", evil: "bad", shady: "warn", risky: "warn", tough: "warn", safe: "good", kind: "good", helpful: "good", easy: "good", fond: "good", trust: "good", admire: "good", amused: "good", dislike: "bad" };
+const JOURNAL_VIEWS = { deadly: "bad", evil: "bad", shady: "warn", risky: "warn", tough: "warn", safe: "good", kind: "good", helpful: "good", easy: "good", fond: "good", trust: "good", admire: "good", amused: "good", wary: "warn", dislike: "bad" };
 function journalPages() { return ((mind.journals || {}).pages) || []; }
 // The page on a node of the graph: places and regions share its ids, a
 // person goes by name.
@@ -2956,11 +2958,14 @@ function renderJournal() {
 // ----- Her diary (diary.py): dated entries, the newest first -----
 const GOOD_MOODS = ["happy", "proud", "curious", "calm"], BAD_MOODS = ["angry", "sad", "scared", "frustrated"];
 const diaryOpen = { most: 2 };
-// The daily digests kept before she had a diary are its oldest entries.
+// The daily digests kept before she had a diary are its oldest entries,
+// shown once every newer one is loaded.
 function diaryEntries() {
+  const { diary = [], diary_total: total = 0 } = mind.journals || {};
+  if (diary.length < total) return [...diary];
   const old = ((mind.knowledge || {}).world || []).filter(w => w.kind === "digest")
     .map(w => ({ id: `old-${w.id}`, at: w.first_at, kind: "learned", title: "What I had learned", mood: "", text: w.text }));
-  return [...(((mind.journals || {}).diary) || []), ...old].sort((a, b) => b.at - a.at);
+  return [...diary, ...old].sort((a, b) => b.at - a.at);
 }
 function diaryHead(e) {
   const head = node("div", "m-diary-head");
@@ -2974,7 +2979,8 @@ function renderDiary() {
   const sig = JSON.stringify([all.map(e => e.id), diaryOpen.most]);
   if (sig === mind.diarySig) return;
   mind.diarySig = sig;
-  $("#m-diary-count").textContent = days.length ? `${days.length} entr${days.length === 1 ? "y" : "ies"}` : "";
+  const count = Math.max(all.length, mind.journals.diary_total || 0);
+  $("#m-diary-count").textContent = count ? `${count} entr${count === 1 ? "y" : "ies"}` : "";
   const rows = days.slice(0, diaryOpen.most).map(e => {
     const entry = node("article", "m-diary-entry");
     entry.append(diaryHead(e), node("p", "", clean(e.text)));
@@ -2983,11 +2989,24 @@ function renderDiary() {
   if (days.length > diaryOpen.most) {
     const more = node("button", "secondary small", "Show older entries");
     more.type = "button";
-    more.onclick = () => { diaryOpen.most += 10; renderDiary(); };
+    more.onclick = () => {
+      const from = diaryOpen.most;
+      diaryOpen.most += 10;
+      renderDiary();
+      // On to the first of the older ones, for the keyboard too.
+      const next = $$("#m-diary .m-diary-entry")[from];
+      if (next) { next.tabIndex = -1; next.focus({ preventScroll: true }); }
+    };
     rows.push(more);
   }
   fill($("#m-diary"), rows, "Her first entry comes after some play.");
-  const box = $("#m-game"), [now, ...before] = views;
+  renderGameView(views);
+}
+function renderGameView([now, ...before]) {
+  const box = $("#m-game"), sig = JSON.stringify([now && now.id, before.length]);
+  if (sig === mind.gameSig) return;
+  mind.gameSig = sig;
+  const wasOpen = !!$("#m-game details[open]");
   box.hidden = !now;
   if (!now) return;
   const list = (label, points) => { const ul = node("ul", "", ""); ul.append(...points.map(p => node("li", "", p))); return [node("h4", "", label), ul]; };
@@ -2998,6 +3017,7 @@ function renderDiary() {
   if ((now.hates || []).length) parts.push(...list("Would change", now.hates));
   if (before.length) {
     const old = node("details", "m-group");
+    old.open = wasOpen;
     old.append(node("summary", "", `Earlier views (${before.length})`), ...before.map(e => {
       const entry = node("article", "m-diary-entry");
       entry.append(diaryHead(e), node("p", "", `${e.score ? `${e.score} out of 10. ` : ""}${e.text}`));
@@ -3032,7 +3052,7 @@ function renderPeople() {
   const wanted = met.filter(p => !people.view || (p.opinion && p.view === people.view));
   const cards = wanted.slice(0, people.all || people.view ? wanted.length : PEOPLE_FIRST).map(p => {
     const card = node("button", "m-person"), words = node("span", "m-person-words"), head = node("span", "m-person-head");
-    card.type = "button"; card.title = "Open her page on them";
+    card.type = "button"; card.title = "Open her page on them"; card.dataset.key = p.key;
     card.onclick = () => { openJournal(p.key); $("#m-journal").scrollIntoView({ block: "nearest" }); };
     head.append(node("strong", "", p.name));
     if (p.view && p.view !== "unsure") head.append(node("span", `flag ${JOURNAL_VIEWS[p.view] || ""}`.trim(), p.view));
@@ -3045,10 +3065,13 @@ function renderPeople() {
   });
   if (wanted.length > cards.length) {
     const all = node("button", "secondary small", `Show all ${wanted.length}`);
-    all.type = "button"; all.onclick = () => { people.all = true; renderPeople(); };
+    all.type = "button"; all.onclick = () => { people.all = true; renderPeople(); const next = $$("#m-people .m-person")[PEOPLE_FIRST]; if (next) next.focus({ preventScroll: true }); };
     cards.push(all);
   }
+  const at = document.activeElement, key = at && at.closest("#m-people") ? at.dataset.key : "";
   fill($("#m-people"), cards, "She has not spoken to anyone yet.");
+  const again = key && cards.find(card => card.dataset.key === key);
+  if (again) again.focus({ preventScroll: true });
 }
 $("#m-journal-find").onchange = () => {
   const q = $("#m-journal-find").value.trim().toLowerCase();
@@ -3069,7 +3092,7 @@ async function pollMind(now = false) {
     const [k, f, j] = await Promise.all([
       fetch("/api/knowledge?per_source=3&fact_limit=10000&world_limit=10000&lead_limit=10000&links=1", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
       fetch("/api/feedback?limit=30", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
-      fetch("/api/journals", { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(`/api/journals?diary=${diaryOpen.most + 60}`, { cache: "no-store" }).then(r => (r.ok ? r.json() : null)).catch(() => null),
     ]);
     // A busy memory sends no pages: the last ones stay.
     if (j && !j.busy) mind.journals = j;
