@@ -2036,22 +2036,30 @@ class WebControlServer:
         if method == "GET" and path == "/api/journals":
             # Her journal (journals.py), read-only: every page, or, with
             # ?name=TEXT (which may be empty)&limit=N, the few pages about
-            # it and the names of the others (Sera's chat tool).
+            # it and the names of the others (Sera's chat tool). With them
+            # her diary (diary.py), newest first: &diary=N entries, or the
+            # last three with an empty name.
             params = parse_qs(query, keep_blank_values=True)
             character = getattr(self.client, "_memory_character", "")
             memory = self.client._memory_store() if character else None
 
             def read() -> bytes:
-                pages, busy = [], False
+                pages, entries, busy = [], [], False
                 try:
                     if memory is not None:
                         pages = memory.journals(character, timeout=KNOWLEDGE_READ_TIMEOUT)
+                        entries = memory.diary(character, limit=_limit(params, "diary", 60),
+                                               timeout=KNOWLEDGE_READ_TIMEOUT)
                 except sqlite3.OperationalError:
                     busy = True
                 answer = (journals.select(pages, params["name"][0], _limit(params, "limit", 5))
                           if "name" in params else
                           {"pages": [{k: v for k, v in page.items() if k != "notes_hash"}
                                      for page in pages]})
+                if "name" not in params:
+                    answer["diary"] = entries
+                elif not params["name"][0].strip():
+                    answer["diary"] = entries[:3]
                 return _json_bytes({**answer, "busy": busy,
                                     "writer": _journal_status(self.client)})
 

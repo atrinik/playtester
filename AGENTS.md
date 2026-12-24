@@ -115,9 +115,9 @@
 - World knowledge (docs/LEARNING_AND_FEEDBACK.md 4.17, `knowledge.py`,
   `leads.py`, `curiosity.py`; owner decisions, 2026-12-20) is private:
   the feedback filer and its producers never read the `knowledge`,
-  `knowledge_leads` or `journals` tables. Her journal (`journals.py`, owner
-  request, 2026-12-23) is a local model's writing for the dashboard and the
-  chat: nothing that decides what she does may read it. Leads are a model's reading, labelled as
+  `knowledge_leads`, `journals` or `diary` tables. Her journal (`journals.py`,
+  owner request, 2026-12-23) and diary (`diary.py`, 2026-12-24), opinions
+  included, are a local model's writing for the dashboard and the chat: nothing that decides what she does may read it. Leads are a model's reading, labelled as
   such, and only ever become a walk under the owner hints' trip rules; a
   curious talk follows only plain dialog pages (no action, code, check or
   inheritance), so it never changes her quests, items or position. An

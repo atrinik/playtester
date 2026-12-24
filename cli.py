@@ -867,8 +867,8 @@ def start_interpreter(client: Any, args: argparse.Namespace) -> None:
 
 
 def large_slot(client: Any) -> Any:
-    """The one slot of the chat's key that her journal, the daily digest and
-    the review share, and leave to the owner (local_model.LargeSlot)."""
+    """The one slot of the chat's key that her journal and the review
+    share, and leave to the owner (local_model.LargeSlot)."""
     from .local_model import LargeSlot
 
     if getattr(client, "large_slot", None) is None:
@@ -879,23 +879,19 @@ def large_slot(client: Any) -> Any:
 
 def start_leads(client: Any, args: argparse.Namespace) -> None:
     """Start the lead reader (leads.py) with the interpreter's endpoint,
-    model and key, and the chat's for the daily digest; off without the
-    interpreter. A bad key file leaves it off with an error."""
+    model and key; off without the interpreter. A bad key file leaves it off with an error."""
     from . import leads, local_model
 
     url = str(getattr(args, "interpreter_url", "") or "")
     if not url.strip() or not getattr(getattr(client, "interpreter", None), "active", False):
         return
-    from . import interpreter, sera_chat
+    from . import interpreter
     try:
         client.leads = leads.build(
             url, model=str(getattr(args, "interpreter_model", "") or interpreter.DEFAULT_MODEL),
             key_file=getattr(args, "interpreter_key_file", None),
             store=client._memory_store,
-            character=lambda: getattr(client, "_memory_character", "") or "",
-            digest_url=str(getattr(args, "chat_url", "") or ""),
-            digest_model=str(getattr(args, "chat_model", "") or sera_chat.DEFAULT_MODEL),
-            digest_key_file=getattr(args, "chat_key_file", None), slot=large_slot(client))
+            character=lambda: getattr(client, "_memory_character", "") or "")
     except (local_model.ConfigError, ValueError) as error:
         logging.getLogger(__name__).error("leads off: %s", error)
         return
@@ -905,8 +901,8 @@ def start_leads(client: Any, args: argparse.Namespace) -> None:
 
 def start_journals(client: Any, args: argparse.Namespace, graph: Any) -> None:
     """Start the journal writer (journals.py) with the interpreter's
-    endpoint, model and key, and the chat's for places and all above; off
-    without the interpreter. A bad key file leaves it off with an error."""
+    endpoint, model and key, or the chat's when there is one; off without
+    the interpreter. A bad key file leaves it off with an error."""
     from . import interpreter, journals, local_model, sera_chat
 
     url = str(getattr(args, "interpreter_url", "") or "")

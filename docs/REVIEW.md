@@ -18,8 +18,8 @@ It comes in three steps, each useful without the next:
 
 ## Why
 
-Two things exist already and stay as they are: the daily digest (`leads.py`) and
-her journal (`journals.py`) say what she knows of the world, and
+Two things exist already and stay as they are: her journal (`journals.py`)
+says what she knows of the world, and
 `self_improvement.py` tightens a farm spot's margins after a death or an
 emergency recall. Neither says how a day went.
 
@@ -276,8 +276,8 @@ finding again in other words.
   the reports have no text.
 - **It fits an 8k context.** At most 6,000 characters in and 4,096 tokens
   out, with the prompt.
-- **It yields.** The chat's key serves one request at a time. So the journal's
-  large pages, the daily digest and the review share one slot
+- **It yields.** The chat's key serves one request at a time. So the journal,
+  the diary and the review share one slot
   (`local_model.LargeSlot`). None of them starts while the owner chats or for 5
   minutes after, and the chat waits for the one that runs, 90 s at most.
 - **If it fails** it tries again each hour until the next report. After three

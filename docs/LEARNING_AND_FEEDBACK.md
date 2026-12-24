@@ -2070,12 +2070,12 @@ characters and `local_model.BACKGROUND_MAX_TOKENS` (12,288) output
 tokens at temperature 0.6, within the medium group's 16k context. After
 each request the next waits at least twice as long as it took, and the
 combat lesson reader, which shares the node, waits as long too
-(`local_model.BackgroundGate`: one background request at a time). Once a day the chat endpoint and model (`large`, 8k context)
-write a short digest of the newest knowledge and open leads, kept as
-knowledge kind `digest`. Errors back off (15 s doubling to 10 minutes); a
+(`local_model.BackgroundGate`: one background request at a time). Until 2026-12-24
+a daily digest of the newest knowledge was kept too (kind `digest`); her
+diary (4.18) replaced it and still shows the old ones. Errors back off (15 s doubling to 10 minutes); a
 text refused three times is marked read. The thread never touches the
 tick loop, so no model call blocks movement or combat. Without
-`--interpreter-url` there are no leads; without `--chat-url` no digest.
+`--interpreter-url` there are no leads.
 It uses the existing keys, so it needs no new gateway key.
 
 **Curiosity (`curiosity.py`).** At the safe point between pulls where
@@ -2210,7 +2210,7 @@ under it: the pages grow from the bottom up and each request stays small.
 
 | Page | Written from | Written by | At most every | How she sees it |
 | --- | --- | --- | --- | --- |
-| Person | what they said to her | the interpreter's model | 3 h | kind, helpful, neutral, shady, evil, unsure |
+| Person | what they said to her | the chat's large model | 3 h | fond, trust, admire, amused, pity, indifferent, wary, dislike |
 | Creature | her fights where it lives, her deaths and lessons | a rule, no model | 3 h | easy, tough, deadly |
 | Place or region she only fought in | her fights there | a rule, no model | 3 h | safe, mixed, risky |
 | Other place, region | texts, leads, fights, deaths, the pages under it | the chat's large model | 3 h | safe, mixed, risky, deadly, unsure |
@@ -2220,11 +2220,32 @@ A page is written again only when its notes changed (a hash of them is kept;
 fight counts are rounded and texts are listed by when she first read them, so
 one more fight or hearing the same words again changes nothing). A page whose
 subject is gone for an hour is dropped. New pages come before rewrites. The
-`sera-journals` thread sends one request at a time, 60 s apart; the small
-model's go through the background readers' gate. It needs no flag, endpoint
-or key of its own and is off without the interpreter. Without a chat model
-the interpreter's writes every page. A model that does not answer holds up
-only its own pages.
+`sera-journals` thread sends one request at a time, 60 s apart. It needs no flag, endpoint or key
+of its own and is off without the interpreter. Without a chat model the
+interpreter's writes every page, through the background readers' gate, and
+there is no diary.
+
+**What she thinks of it** (owner request, 2026-12-24: "I really especially
+want to see what she thinks of the game, the NPCs in the world, etc"). A page
+a model writes also has an `opinion`: one to three frank sentences, apart from
+the facts. The model may take any side, for reasons her notes hold. It is
+shown her earlier opinion and asked to keep to it unless the notes changed
+her mind. When her view does change, the earlier view and opinion are kept
+with the page (the last five), so the page can say what she felt before. The
+large model writes about people too: the small one had no opinions to give.
+
+**Her diary (`diary.py`, memory table `diary`).** Pages are rewritten in
+place, so nothing in them looks new. The diary is dated and only grows (the
+newest 2,000 entries are kept). The same thread and model write it.
+
+| Entry | Written from | How often |
+| --- | --- | --- |
+| A day | what she did, trips, deaths, stalls (activity.py), whom she spoke to and what she read since the last entry | every 6 h, after 20 minutes of play |
+| What she thinks of the game: what she enjoys, what she would change, a score out of ten | the same for up to 7 days, her opinions of people and places, her last view | every 24 h, after 2 hours of play |
+
+`diary.py` turns her records into plain lines, without paths, coordinates and
+the router's words. An entry that could not be written is tried again after
+an hour. Nothing that decides what she does reads it.
 
 **What keeps them true.** The prompt allows only the notes. A sentence that
 names something the notes do not (a capitalised word other than its first) is
@@ -2232,13 +2253,15 @@ dropped, and an
 answer with too little left is no page. Where all she has is numbers (a
 creature, a place she only fought in) no model writes: in trials on her real
 memory both gave them moods, sounds and fights no note held. For the same
-reason no page may have more words than its notes. The small one also drew wrong sums from many notes ("no victory is possible" of a forest
-where she wins most fights), so the large model writes places and all above,
-and the notes say in words how her fights went. A wrong claim made of known
-names can still pass: the pages are her opinion, shown as such.
+reason no page may have more words than its notes. The small one also drew wrong sums from many
+notes ("no victory is possible" of a forest where she wins most fights), so
+the large model writes, and the notes say in words how her fights went. A wrong claim made of known
+names can still pass: the pages are her opinion, shown as such. A diary entry
+passes the same check, and a sentence with a figure the notes do not have is
+dropped too.
 
-**Who reads them.** The dashboard's Mind page ("Her journal",
-docs/DASHBOARD.md), `/api/journals`, and Sera's chat and MCP `get_journal`.
+**Who reads them.** The dashboard's Mind page ("Her diary",
+"People she has met", "Her journal"; docs/DASHBOARD.md), `/api/journals`, and Sera's chat and MCP `get_journal`.
 Nothing that decides what she does, and nothing on the feedback path.
 
 ## 5. Concrete examples from the content

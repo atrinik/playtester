@@ -112,7 +112,7 @@ under "Elsewhere"; there a place is one name in one folder (the
 overworld's tiles, all "World", are one place; a "Cellar" in another
 folder is another). So a dungeon in no named region, spread over many maps
 of one name in one folder, is one place, and its name a place name to link
-by. The journal, quests, combat lessons and leads without a place have their
+by. Quests, combat lessons and leads without a place have their
 own groups.
 
 **What belongs to a place.** NPCs, signs, magic mouths, doors, gates,
@@ -169,7 +169,7 @@ functions that `test_mind_graph.py` runs in node). The first layout packs
 each group around its centre, beside what it links to, with no simulation.
 After that a node that has a position keeps it. A new one takes the nearest
 free spot beside what it came from, its place or its group, if it can
-without its area growing over another. Positions, folded groups, the kinds
+without its area growing over another. Positions, opened groups, the kinds
 switched off and the view are kept in the browser (`localStorage`), one set
 for each grouping, so they survive a reload. A changed window size keeps the
 same spot in the middle. While her memory is locked the graph stays as
@@ -177,6 +177,12 @@ it was. It also does for a minute when an answer has no knowledge, as before
 she is in the game, or no places; after that the answer is taken as it is.
 The first drawing after a load waits for a complete answer by the same rules
 (`keepAnswer` and `readyToDraw`).
+
+**Calm at first** (owner, 2026-12-24: "getting very cluttered"). Every group
+starts folded, items, facts and readings start switched off, and only the
+links of the chosen thing show. "All links" draws the rest; "Open all" opens
+every group and turns on every kind and link; "Fold all" goes back. A new
+group comes folded.
 
 **Moving around.** Drag, wheel or pinch, the buttons, or the keyboard:
 arrows step to the nearest node, Page Up and Page Down go out to its group
@@ -204,6 +210,20 @@ took about 0.1 s, and moving and zooming kept 60 frames a second in a
 browser without a graphics card. Her own graph that day had 319 nodes and
 129 links.
 
+## Her diary and the people she has met (owner request, 2026-12-24)
+
+They stand at the top of the page (docs/LEARNING_AND_FEEDBACK.md 4.18).
+**Her diary** shows her newest dated entries, each with a title and a mood;
+"Show older entries" goes back, down to the daily digests kept before she had
+a diary. Beside them is what she thinks of the game: a score, what she enjoys,
+what she would change, and her earlier views folded. **People she has met** has
+a card for each person with how she feels about them, what she thinks, and
+what she felt before if she changed her mind. The chips show only the people
+she feels one way about; a card opens her page on them.
+
+How she works (combat, model calls, feedback, guidance) is folded at the
+bottom.
+
 ## Her journal (owner request, 2026-12-23)
 
 Her own pages (`journals.py`; docs/LEARNING_AND_FEEDBACK.md 4.18): one on
@@ -211,8 +231,8 @@ each person, creature, place, region and island she knows enough of, and one
 on the whole world. The card opens on the world. Under a page stand the pages
 that belong to it, by kind, and above it the ones it is part of, so the owner
 walks from the world to an island, a region, a town and its people. A chip's
-colour says how she sees it: green for safe, kind, helpful or easy, gold for
-risky, shady or tough, red for deadly or evil. The box opens a page by name. The head of
+colour says how she sees it: green for safe, easy or liked, gold for
+risky, tough or wary, red for deadly or disliked. The box opens a page by name. The head of
 a page says how she sees it and when it was last written; the line under the
 title how many pages there are and how many wait to be written. In the
 knowledge graph, a place, region or person with a page shows its summary and

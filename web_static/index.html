@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#121618">
   <title>Atrinik Observer</title>
   <!-- Its id tells the graph library that its one style rule is here already: it adds no style element, which the policy would block. -->
-  <link rel="stylesheet" id="__________cytoscape_stylesheet" href="/style.css?v=35">
+  <link rel="stylesheet" id="__________cytoscape_stylesheet" href="/style.css?v=36">
 </head>
 <body class="view-mind">
   <header class="topbar">
@@ -44,8 +44,8 @@
   <!-- Mind: read-only. Every text from her memory is set as text, never
        as markup; no card here changes what she does. -->
   <main id="mind" class="mind" aria-label="Her mind">
-    <!-- Her status and the graph on top; the other cards in balanced
-         columns below. -->
+    <!-- Her status and diary on top, then the people and the graph; the
+         other cards in balanced columns below, her workings folded. -->
     <div class="mind-top">
       <section class="card m-now" aria-labelledby="m-now-title">
         <h2 id="m-now-title">Now</h2>
@@ -57,23 +57,40 @@
           <button type="button" id="m-map-open" class="m-map" title="Open the live map" aria-label="Open the live map"><em id="m-map-note">Loading the map…</em><span>Open live map</span></button>
         </div>
       </section>
-      <section class="card m-graph" aria-labelledby="m-graph-title">
-        <div class="row between"><h2 id="m-graph-title">Knowledge graph</h2><span id="m-graph-count" class="muted small"></span></div>
-        <div class="m-graph-tools">
-          <div class="chips" role="group" aria-label="Group the graph"><button type="button" class="chip" data-group="place" aria-pressed="true">By place</button><button type="button" class="chip" data-group="topic" aria-pressed="false">By topic</button></div>
-          <div class="chips"><button type="button" id="m-graph-expand" class="chip">Open all</button><button type="button" id="m-graph-collapse" class="chip">Fold all</button><button type="button" id="m-graph-tidy" class="chip" title="Lay everything out afresh. Nothing else moves the nodes.">Tidy up</button></div>
-          <label class="m-graph-search"><input id="m-graph-find" type="search" placeholder="Find in the graph" aria-label="Find in the graph: Enter goes to the next match"><small id="m-graph-found" class="muted" aria-live="polite"></small></label>
+      <section class="card m-diary" aria-labelledby="m-diary-title">
+        <div class="row between"><h2 id="m-diary-title">Her diary</h2><span id="m-diary-count" class="muted small"></span></div>
+        <div class="m-diary-cols">
+          <div id="m-diary" class="m-diary-list"><span class="muted">Loading…</span></div>
+          <div id="m-game" class="m-game"></div>
         </div>
-        <div id="m-graph-kinds" class="chips" role="group" aria-label="Kinds shown in the graph"></div>
-        <div class="m-graph-box">
-          <div id="m-graph-wrap" class="m-graph-wrap" tabindex="0" role="application" aria-label="Knowledge graph. Arrow keys step between nodes, Page Up and Page Down go out to a group and back in, Enter folds or opens a group, plus and minus zoom, 0 shows everything, Escape lets go. The Knowledge and lore card lists the same as text." aria-describedby="m-graph-detail"><div id="m-graph" aria-hidden="true"></div><p id="m-graph-note" class="m-graph-note muted" hidden></p><div id="m-graph-tip" class="m-graph-tip" hidden></div></div>
-          <div class="m-graph-zoom" role="group" aria-label="Zoom"><button type="button" id="m-graph-in" aria-label="Zoom in" title="Zoom in">+</button><button type="button" id="m-graph-out" aria-label="Zoom out" title="Zoom out">−</button><button type="button" id="m-graph-fit" aria-label="Show everything" title="Show everything">⤢</button></div>
-        </div>
-        <p id="m-graph-bound" class="muted small" hidden></p>
-        <div id="m-graph-detail" class="m-detail" tabindex="-1" aria-live="polite"></div>
       </section>
     </div>
+    <section class="card m-people" aria-labelledby="m-people-title">
+      <div class="row between"><h2 id="m-people-title">People she has met</h2><span id="m-people-count" class="muted small"></span></div>
+      <div id="m-people-views" class="chips" role="group" aria-label="Show only the people she feels this way about"></div>
+      <div id="m-people" class="m-people-grid"><span class="muted">Loading…</span></div>
+    </section>
+    <section class="card m-graph" aria-labelledby="m-graph-title">
+      <div class="row between"><h2 id="m-graph-title">Knowledge graph</h2><span id="m-graph-count" class="muted small"></span></div>
+      <div class="m-graph-tools">
+        <div class="chips" role="group" aria-label="Group the graph"><button type="button" class="chip" data-group="place" aria-pressed="true">By place</button><button type="button" class="chip" data-group="topic" aria-pressed="false">By topic</button></div>
+        <div class="chips"><button type="button" id="m-graph-expand" class="chip">Open all</button><button type="button" id="m-graph-collapse" class="chip">Fold all</button><button type="button" id="m-graph-links" class="chip" aria-pressed="false" title="Draw every link, not only those of what you chose">All links</button><button type="button" id="m-graph-tidy" class="chip" title="Lay everything out afresh. Nothing else moves the nodes.">Tidy up</button></div>
+        <label class="m-graph-search"><input id="m-graph-find" type="search" placeholder="Find in the graph" aria-label="Find in the graph: Enter goes to the next match"><small id="m-graph-found" class="muted" aria-live="polite"></small></label>
+      </div>
+      <div id="m-graph-kinds" class="chips" role="group" aria-label="Kinds shown in the graph"></div>
+      <div class="m-graph-box">
+        <div id="m-graph-wrap" class="m-graph-wrap" tabindex="0" role="application" aria-label="Knowledge graph. Arrow keys step between nodes, Page Up and Page Down go out to a group and back in, Enter folds or opens a group, plus and minus zoom, 0 shows everything, Escape lets go. The Knowledge and lore card lists the same as text." aria-describedby="m-graph-detail"><div id="m-graph" aria-hidden="true"></div><p id="m-graph-note" class="m-graph-note muted" hidden></p><div id="m-graph-tip" class="m-graph-tip" hidden></div></div>
+        <div class="m-graph-zoom" role="group" aria-label="Zoom"><button type="button" id="m-graph-in" aria-label="Zoom in" title="Zoom in">+</button><button type="button" id="m-graph-out" aria-label="Zoom out" title="Zoom out">−</button><button type="button" id="m-graph-fit" aria-label="Show everything" title="Show everything">⤢</button></div>
+      </div>
+      <p id="m-graph-bound" class="muted small" hidden></p>
+      <div id="m-graph-detail" class="m-detail" tabindex="-1" aria-live="polite"></div>
+    </section>
     <div class="mind-cols">
+      <section class="card m-journal" aria-labelledby="m-journal-title">
+        <div class="row between"><h2 id="m-journal-title">Her journal</h2><input id="m-journal-find" list="m-journal-names" type="search" placeholder="Place, person, creature" autocomplete="off" aria-label="Open the page on a place, person or creature"><datalist id="m-journal-names"></datalist></div>
+        <p id="m-journal-summary" class="muted small"></p>
+        <div id="m-journal" class="m-journal-page" tabindex="-1" aria-live="polite"><span class="muted">Loading…</span></div>
+      </section>
       <section class="card m-decisions" aria-labelledby="m-decisions-title">
         <h2 id="m-decisions-title">Decisions</h2>
         <p id="m-choices-summary" class="muted small"></p>
@@ -85,16 +102,15 @@
         <div class="row between"><h2 id="m-review-title">How she did</h2><span class="row"><button type="button" id="m-review-older" class="secondary small" disabled>Older</button><button type="button" id="m-review-newer" class="secondary small" disabled>Newer</button></span></div>
         <div id="m-review" class="list"><span class="muted">Loading…</span></div>
       </section>
-      <section class="card m-journal" aria-labelledby="m-journal-title">
-        <div class="row between"><h2 id="m-journal-title">Her journal</h2><input id="m-journal-find" list="m-journal-names" type="search" placeholder="Place, person, creature" autocomplete="off" aria-label="Open the page on a place, person or creature"><datalist id="m-journal-names"></datalist></div>
-        <p id="m-journal-summary" class="muted small"></p>
-        <div id="m-journal" class="m-journal-page" tabindex="-1" aria-live="polite"><span class="muted">Loading…</span></div>
-      </section>
       <section class="card m-lore" aria-labelledby="m-lore-title">
         <div class="row between"><h2 id="m-lore-title">Knowledge and lore</h2><input id="m-lore-search" type="search" placeholder="Search her knowledge" autocomplete="off" aria-label="Search her knowledge"></div>
         <p id="m-lore-summary" class="muted small"></p>
         <div id="m-lore" class="m-lore-groups"><span class="muted">Loading…</span></div>
       </section>
+    </div>
+    <details class="m-workings">
+      <summary>How she works: combat, model calls, feedback, guidance</summary>
+      <div class="mind-cols">
       <section class="card m-combat" aria-labelledby="m-combat-title">
         <h2 id="m-combat-title">Combat</h2>
         <div id="m-danger" class="list"></div>
@@ -118,7 +134,8 @@
         <div id="m-guidance" class="list"><span class="muted">Loading…</span></div>
         <p class="muted small">Read-only here: remove guidance in Live → Sera.</p>
       </section>
-    </div>
+      </div>
+    </details>
   </main>
 
   <!-- The map is the page; every other panel is a drawer the dock opens.
@@ -353,6 +370,6 @@
   </main>
   <div id="toast" role="status"></div>
   <script src="/cytoscape-3.35.1.min.js"></script>
-  <script src="/app.js?v=72"></script>
+  <script src="/app.js?v=73"></script>
 </body>
 </html>

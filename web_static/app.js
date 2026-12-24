@@ -1891,9 +1891,9 @@ function renderMindModels() {
   const users = [
     ["Interpreter", "reads books and signs for facts", i && { active: i.active, model: i.model, sent: i.sent, answered: i.answered, none: i.no_answer, errors: i.errors, errorAt: i.last_error_at, last: i.last_error, extra: i.rejected ? `${i.rejected} turned down` : "" }],
     ["Choices", "picks within her safe bounds", c && { active: c.active, model: c.model, sent: c.sent, answered: c.answered, none: c.dropped, errors: c.errors, errorAt: c.last_error_at, last: c.last_error }],
-    ["Leads", "reads NPC talk and lore for leads", lead && { active: lead.active, model: lead.model, sent: lead.sent, answered: lead.read, none: lead.no_answer, errors: lead.errors, errorAt: lead.last_error_at, last: lead.last_error, extra: `${lead.leads || 0} leads · ${lead.digests || 0} journal entries` }],
+    ["Leads", "reads NPC talk and lore for leads", lead && { active: lead.active, model: lead.model, sent: lead.sent, answered: lead.read, none: lead.no_answer, errors: lead.errors, errorAt: lead.last_error_at, last: lead.last_error, extra: `${lead.leads || 0} leads` }],
     ["Lessons", "learns from her fights", lessons && { active: lessons.active, model: lessons.model, sent: lessons.sent, answered: Math.max(0, (lessons.sent || 0) - (lessons.no_answer || 0) - (lessons.errors || 0)), none: lessons.no_answer, errors: lessons.errors, errorAt: lessons.last_error_at, last: lessons.last_error, extra: `${lessons.applied || 0} applied` }],
-    ["Journal", "writes her own pages", pages && { active: pages.active, model: pages.big_model, sent: pages.sent, answered: pages.written + pages.rejected, none: pages.no_answer, errors: pages.errors, errorAt: pages.last_error_at, last: pages.last_error, extra: `${pages.written || 0} pages written` }],
+    ["Journal", "writes her diary and pages", pages && { active: pages.active, model: pages.model, sent: pages.sent, answered: pages.written + pages.rejected, none: pages.no_answer, errors: pages.errors, errorAt: pages.last_error_at, last: pages.last_error, extra: `${pages.written || 0} pages, ${pages.entries || 0} diary entries written` }],
     ["Review", "words her half-day reviews", rev && { active: rev.active, model: rev.model, sent: rev.sent, answered: rev.answered, none: rev.no_answer, errors: rev.errors, errorAt: rev.last_error_at, last: rev.last_error, extra: rev.dropped ? `${rev.dropped} sentences dropped` : "" }],
     ["Chat", "answers you in the Sera tab", chat && { active: chat.active, model: chat.model, sent: chat.sent, answered: chat.answered, none: 0, errors: chat.errors, last: chat.last_error }],
     ["Embeddings", "files texts by meaning", emb && { active: emb.active, model: emb.model, sent: emb.sent, answered: emb.embedded, none: emb.dropped, errors: emb.errors, errorAt: emb.last_error_at, last: emb.last_error }],
@@ -1961,7 +1961,7 @@ function renderMindGuidance() {
 // ----- Knowledge: one model for the graph and the cards -----
 const KNOW_KINDS = {
   region: ["Regions", "region"], place: ["Places", "place"], npc: ["NPC dialogue", "npc"], item: ["Items", "item"], book: ["Books", "book"], painting: ["Paintings", "painting"], sign: ["Signs", "sign"],
-  journal: ["Journal", "journal"], lead: ["Leads", "lead"], quest: ["Quests", "quest"], lesson: ["Combat lessons", "lesson"], fact: ["Facts", "fact"], reading: ["Readings", "reading"], topic: ["Topics", "topic"],
+  lead: ["Leads", "lead"], quest: ["Quests", "quest"], lesson: ["Combat lessons", "lesson"], fact: ["Facts", "fact"], reading: ["Readings", "reading"], topic: ["Topics", "topic"],
 };
 const LEAD_KINDS = { item: "Item", place: "Place", npc_need: "Someone needs", quest: "Quest", npc: "NPC" };
 // The graph's other grouping: what each node is about.
@@ -2027,7 +2027,7 @@ function knowledgeModel() {
     return id;
   };
   const hub = (kind, label) => add(`hub:${kind}`, kind, label, { hub: true }).id;
-  const LOOSE = { book: ["book", "Books"], scroll: ["book", "Books"], painting: ["painting", "Paintings"], item: ["item", "Items"], examine: ["item", "Items"], digest: ["journal", "Journal"] };
+  const LOOSE = { book: ["book", "Books"], scroll: ["book", "Books"], painting: ["painting", "Paintings"], item: ["item", "Items"], examine: ["item", "Items"] };
   // Where a text sits: its place, or the group of what it is.
   const seat = (map, kind) => map ? place(map) : LOOSE[kind] ? hub(...LOOSE[kind]) : "";
   const settle = (n, parent) => { n.parent = parent; if (parent.startsWith("place:")) link(n.id, parent, "here"); };
@@ -2042,16 +2042,18 @@ function knowledgeModel() {
   // World knowledge is kept without markup and blank lines, readings are not.
   const opening = t => clean(t).replace(/\s+/g, " ").trim().slice(0, 60);
   for (const w of k.world || []) {
-    const kind = w.kind === "digest" ? "journal" : KNOW_KINDS[w.kind] ? w.kind : "reading";
-    const id = kind === "journal" ? `journal:${w.id}` : `${kind}:${w.source_key || w.id}`;
-    const n = add(id, kind, kind === "journal" ? `Journal, ${when(w.first_at)}` : (w.name || (w.map ? placeName(w.map) : KNOW_KINDS[kind][0].replace(/s$/, ""))));
+    // The daily digests of old are in her diary.
+    if (w.kind === "digest") continue;
+    const kind = KNOW_KINDS[w.kind] ? w.kind : "reading";
+    const id = `${kind}:${w.source_key || w.id}`;
+    const n = add(id, kind, w.name || (w.map ? placeName(w.map) : KNOW_KINDS[kind][0].replace(/s$/, "")));
     n.texts.push({ text: w.text, summary: w.summary, at: w.last_at, by: w.read_by });
     n.at = Math.max(n.at || 0, w.last_at || 0);
     if (w.map) n.map = w.map;
     readOn(n, w);
     settle(n, seat(w.map, w.kind) || region(""));
     byWorld.set(w.id, id);
-    if (w.source_key && kind !== "journal") bySource.set(w.source_key, id);
+    if (w.source_key) bySource.set(w.source_key, id);
   }
   // How many of a source's texts did not come with the answer.
   const counted = (n, o) => { n.more = Math.max(0, (o.texts || 0) - n.texts.length); };
@@ -2363,11 +2365,13 @@ function readyToDraw(k, slowHere, waited) {
 }
 
 // ----- the graph on the page: drawn by Cytoscape.js -----
-const GROUP_KEY = "observer.graph-group", GRAPH_KEY = "observer.graph.";
+const GROUP_KEY = "observer.graph-group", GRAPH_KEY = "observer.graph2.";
 const byTopic = () => mind.group === "topic";
-// What a grouping keeps on this device: each node's position, what is
-// folded, the kinds switched off and, once she (the owner) has moved it,
-// the view.
+// What a grouping keeps on this device: each node's position, the groups
+// opened, the kinds switched off, whether every link is drawn and, once she
+// (the owner) has moved it, the view. At first every group is folded, so new
+// ones come folded too, and the kinds that are many and say little are off.
+const QUIET_KINDS = ["item", "fact", "reading"];
 function graphMemory(mode) {
   if (mind.kept[mode]) return mind.kept[mode];
   let had = null;
@@ -2375,18 +2379,19 @@ function graphMemory(mode) {
   const ok = had && typeof had === "object" ? had : {}, list = x => Array.isArray(x) ? x : [];
   const at = new Map(Object.entries(ok.at || {}).filter(([, p]) => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)).map(([id, p]) => [id, { x: p[0], y: p[1] }]));
   const view = ok.view && [ok.view.zoom, ok.view.x, ok.view.y].every(Number.isFinite) && ok.view.zoom > 0 ? ok.view : null;
-  return mind.kept[mode] = { at, folded: new Set(list(ok.folded)), hidden: new Set(list(ok.hidden)), view };
+  return mind.kept[mode] = { at, open: new Set(list(ok.open)), hidden: new Set(Array.isArray(ok.hidden) ? ok.hidden : QUIET_KINDS), links: ok.links === true, view };
 }
 let graphSaving = 0;
 function saveGraph() {
   clearTimeout(graphSaving);
   graphSaving = setTimeout(() => {
     for (const [mode, m] of Object.entries(mind.kept)) {
-      try { localStorage.setItem(GRAPH_KEY + mode, JSON.stringify({ at: Object.fromEntries([...m.at].map(([id, p]) => [id, [p.x, p.y]])), folded: [...m.folded], hidden: [...m.hidden], view: m.view })); } catch { /* private mode or full: not kept */ }
+      try { localStorage.setItem(GRAPH_KEY + mode, JSON.stringify({ at: Object.fromEntries([...m.at].map(([id, p]) => [id, [p.x, p.y]])), open: [...m.open], hidden: [...m.hidden], links: m.links, view: m.view })); } catch { /* private mode or full: not kept */ }
     }
   }, 400);
 }
 const kept = () => graphMemory(mind.group);
+const foldedNow = tree => new Set([...tree.nodes.keys()].filter(id => tree.isGroup(id) && !kept().open.has(id)));
 const cssColor = (name, fallback) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
 const middleOf = r => ({ x: (r.x1 + r.x2) / 2, y: (r.y1 + r.y2) / 2 });
 const shorten = (text, most) => text.length > most ? `${text.slice(0, most - 1)}…` : text;
@@ -2405,6 +2410,7 @@ function graphStyle() {
     { selector: 'edge[type = "mentions"], edge[type = "about"], edge[type = "involves"]', style: { "line-color": "#6a93aa", "target-arrow-shape": "triangle" } },
     { selector: 'edge[type = "told"], edge[type = "wants"], edge[type = "read"], edge[type = "learned"]', style: { "line-color": "#a08c4e" } },
     { selector: ".quiet", style: { "text-opacity": 0, "text-background-opacity": 0 } },
+    { selector: "edge.off", style: { display: "none" } },
     { selector: ".dim", style: { opacity: 0.25 } },
     { selector: "node[area = 1].dim", style: { opacity: 0.55 } },
     { selector: ".near", style: { "min-zoomed-font-size": 0, "z-index": 5 } },
@@ -2512,13 +2518,13 @@ function renderGraph() {
   let placed = false;
   for (const [id, p] of at) if (!memory.at.has(id)) { memory.at.set(id, p); placed = true; }
   if (placed) saveGraph();
-  const rects = areaRects(tree, at), plan = mind.plan = graphPlan(model, tree, memory.folded, memory.hidden);
+  const rects = areaRects(tree, at), plan = mind.plan = graphPlan(model, tree, foldedNow(tree), memory.hidden);
   const here = model.here && tree.nodes.has(model.here) ? plan.standIn(model.here) : "";
   const wantNodes = new Map(plan.nodes.map(n => [n.id, n])), wantEdges = new Map(plan.edges.map(e => [e.id, e]));
   const first = !cy.nodes().length;
   cy.batch(() => {
     const set = (ele, data) => { for (const k in data) if (ele.data(k) !== data[k]) ele.data(k, data[k]); };
-    const nodeData = n => ({ kind: n.kind, label: n.label, short: shorten(n.folded ? `${n.label} (${n.count})` : n.label, n.group ? 40 : 34), group: n.group ? 1 : 0, area: n.area ? 1 : 0, folded: n.folded ? 1 : 0, count: n.count, size: n.folded ? 16 + Math.min(26, Math.sqrt(n.count) * 3) : 15 });
+    const nodeData = n => ({ kind: n.kind, label: n.label, short: shorten(n.folded ? `${n.label} (${n.count})` : n.label, n.group ? 40 : 34), group: n.group ? 1 : 0, area: n.area ? 1 : 0, folded: n.folded ? 1 : 0, count: n.count, size: !n.folded ? 15 : n.box ? 16 + Math.min(26, Math.sqrt(n.count) * 3) : 34 + Math.min(80, Math.sqrt(n.count) * 7) });
     const edgeData = e => ({ type: e.type, label: edgeWords(e), n: e.n });
     const spot = n => at.get(n.id) || (rects.has(n.id) ? middleOf(rects.get(n.id)) : { x: 0, y: 0 });
     cy.edges().filter(e => !wantEdges.has(e.id())).remove();
@@ -2557,7 +2563,10 @@ function markChoice() {
   const chosen = mind.selected ? cy.getElementById(mind.selected) : cy.collection();
   cy.batch(() => {
     cy.elements(".near, .chosen, .here, .dim").removeStyle(OWN_SIZE).removeClass("near chosen dim quiet");
+    const all = kept().links;
+    cy.edges().toggleClass("off", !all);
     if (!chosen.length) return;
+    chosen.union(chosen.isNode() ? chosen.descendants() : chosen).connectedEdges().union(chosen.edges()).removeClass("off");
     const near = chosen.isEdge() ? chosen.union(chosen.connectedNodes()) : chosen.closedNeighborhood();
     const inside = chosen.isNode() ? chosen.descendants() : cy.collection();
     cy.elements().not(near).not(inside).not(near.ancestors()).addClass("dim");
@@ -2570,7 +2579,7 @@ function chooseInGraph(id) { hideTip(); mind.selected = id; markChoice(); render
 function foldGroup(id, fold) {
   const memory = kept();
   if (!mind.tree || !mind.tree.isGroup(id)) return;
-  if (fold === undefined ? memory.folded.has(id) : !fold) memory.folded.delete(id); else memory.folded.add(id);
+  if (fold === undefined ? !memory.open.has(id) : !fold) memory.open.add(id); else memory.open.delete(id);
   mind.selected = id;
   saveGraph(); renderGraph();
 }
@@ -2582,7 +2591,7 @@ function revealNode(id, scroll) {
   const memory = kept();
   memory.hidden.delete(v.kind);
   const tree = mind.tree;
-  if (tree) for (const up of tree.above(id)) memory.folded.delete(up);
+  if (tree) for (const up of tree.above(id)) memory.open.add(up);
   mind.selected = id;
   // A group shows for what it holds or what names it: those kinds on too.
   if (tree && tree.isGroup(id) && !(mind.plan && mind.plan.nodes.some(n => n.id === id))) {
@@ -2660,8 +2669,16 @@ $("#m-graph-tidy").onclick = () => {
   mind.refit = true;
   renderGraph(); saveGraph();
 };
-$("#m-graph-collapse").onclick = () => { if (!mind.tree) return; const m = kept(); for (const id of mind.tree.nodes.keys()) if (mind.tree.isGroup(id)) m.folded.add(id); mind.selected = ""; saveGraph(); renderGraph(); };
-$("#m-graph-expand").onclick = () => { kept().folded.clear(); saveGraph(); renderGraph(); };
+$("#m-graph-collapse").onclick = () => { const m = kept(); m.open.clear(); m.links = false; mind.selected = ""; saveGraph(); renderGraph(); };
+// Everything she knows: every group open, every kind and every link.
+$("#m-graph-expand").onclick = () => {
+  if (!mind.tree) return;
+  const m = kept();
+  for (const id of mind.tree.nodes.keys()) if (mind.tree.isGroup(id)) m.open.add(id);
+  m.hidden.clear(); m.links = true;
+  saveGraph(); renderGraph();
+};
+$("#m-graph-links").onclick = () => { const m = kept(); m.links = !m.links; saveGraph(); renderGraph(); };
 $$("[data-group]").forEach(b => { b.onclick = () => {
   const mode = b.dataset.group === "topic" ? "topic" : "place";
   if (mode === mind.group) return;
@@ -2703,6 +2720,7 @@ new ResizeObserver(() => {
 function renderGraphChips(tree) {
   const counts = {}, hidden = kept().hidden;
   for (const v of tree.nodes.values()) if (!tree.isGroup(v.id)) counts[v.kind] = (counts[v.kind] || 0) + 1;
+  $("#m-graph-links").setAttribute("aria-pressed", String(kept().links));
   const sig = JSON.stringify([counts, [...hidden], mind.group]);
   if (sig === mind.chipSig) return;
   mind.chipSig = sig;
@@ -2767,7 +2785,7 @@ function linkChips(label, ids, model) {
   }
   return row;
 }
-const GRAPH_HINT = "Tap a dot, a link or an area to see what she knows about it. Drag to move, pinch or scroll to zoom; names appear as you come closer. Double-tap a place or area to fold it.";
+const GRAPH_HINT = "Double-tap an area to open or fold it. Tap a dot or an area to see its links and what she knows about it. Drag to move, pinch or scroll to zoom; names appear as you come closer.";
 function renderGraphDetail() {
   const box = $("#m-graph-detail"), model = mind.model, tree = mind.tree;
   const show = (parts, sig) => {
@@ -2789,7 +2807,7 @@ function renderGraphDetail() {
     show([node("strong", "", said), linkChips("Between: ", [e.from, e.to], model)], said);
     return;
   }
-  const group = tree.isGroup(v.id), folded = kept().folded.has(v.id), count = (mind.plan.nodes.find(n => n.id === v.id) || {}).count || 0;
+  const group = tree.isGroup(v.id), folded = group && !kept().open.has(v.id), count = (mind.plan.nodes.find(n => n.id === v.id) || {}).count || 0;
   const head = node("div", "reading-head");
   head.append(node("b", "", KNOW_KINDS[v.kind][0].replace(/s$/, "")), node("strong", "", v.label));
   if (v.id === model.here) head.append(node("span", "flag good", "she is here"));
@@ -2826,8 +2844,8 @@ function renderGraphDetail() {
 }
 
 // ----- Knowledge and lore: the same nodes as grouped cards -----
-const LORE_ORDER = ["lead", "journal", "quest", "npc", "book", "painting", "sign", "item", "lesson", "fact", "reading"];
-const loreOpen = new Set(["lead", "journal"]), loreAll = new Set();
+const LORE_ORDER = ["lead", "quest", "npc", "book", "painting", "sign", "item", "lesson", "fact", "reading"];
+const loreOpen = new Set(["lead"]), loreAll = new Set();
 function renderLore() {
   const model = mind.model;
   if (!model) return;
@@ -2835,8 +2853,8 @@ function renderLore() {
   const matches = v => !q || [v.label, ...v.meta, ...v.texts.map(t => `${t.summary || ""} ${t.text}`), placeLabel(v.map)].join(" ").toLowerCase().includes(q);
   const groups = LORE_ORDER.map(kind => [kind, [...model.nodes.values()].filter(v => v.kind === kind && !v.hub && matches(v)).sort((a, b) => (b.at || 0) - (a.at || 0))]).filter(([, list]) => list.length);
   const k = mind.knowledge || {};
-  const wc = k.world_counts || {}, total = Object.values(wc).reduce((a, b) => a + b, 0);
-  $("#m-lore-summary").textContent = `${total.toLocaleString()} texts read (${Object.entries(wc).map(([x, n]) => `${n} ${x === "digest" ? "journal" : x}`).join(", ") || "none yet"}) · ${(k.leads || []).length} leads · ${Object.values(k.fact_counts || {}).reduce((a, b) => a + b, 0)} facts${k.busy || k.late ? " · her memory is busy; trying again shortly" : ""}`;
+  const wc = k.world_counts || {}, total = Object.entries(wc).reduce((a, [x, n]) => a + (x === "digest" ? 0 : n), 0);
+  $("#m-lore-summary").textContent = `${total.toLocaleString()} texts read (${Object.entries(wc).filter(([x]) => x !== "digest").map(([x, n]) => `${n} ${x}`).join(", ") || "none yet"}) · ${(k.leads || []).length} leads · ${Object.values(k.fact_counts || {}).reduce((a, b) => a + b, 0)} facts${k.busy || k.late ? " · her memory is busy; trying again shortly" : ""}`;
   const sections = groups.map(([kind, list]) => {
     const box = node("details", `m-group kind-${kind}`);
     box.open = !!q || loreOpen.has(kind);
@@ -2880,7 +2898,7 @@ $("#m-lore-search").oninput = renderLore;
 
 // ----- Her journal: her own pages (journals.py), one open at a time -----
 const JOURNAL_KINDS = { island: "Islands and lands", region: "Regions", place: "Places", person: "People", creature: "Creatures" };
-const JOURNAL_VIEWS = { deadly: "bad", evil: "bad", shady: "warn", risky: "warn", tough: "warn", safe: "good", kind: "good", helpful: "good", easy: "good" };
+const JOURNAL_VIEWS = { deadly: "bad", evil: "bad", shady: "warn", risky: "warn", tough: "warn", safe: "good", kind: "good", helpful: "good", easy: "good", fond: "good", trust: "good", admire: "good", amused: "good", dislike: "bad" };
 function journalPages() { return ((mind.journals || {}).pages) || []; }
 // The page on a node of the graph: places and regions share its ids, a
 // person goes by name.
@@ -2924,13 +2942,113 @@ function renderJournal() {
     const up = [], seen = new Set([page.key]);
     for (let p = by.get(page.parent) || (page.kind !== "world" && by.get("world:")); p && !seen.has(p.key); p = by.get(p.parent) || (p.kind !== "world" && by.get("world:"))) { seen.add(p.key); up.unshift(p); }
     if (up.length) parts.push(row("Part of", up));
-    parts.push(journalHead(page), node("p", "m-journal-text", page.text));
+    parts.push(journalHead(page));
+    if (page.opinion) parts.push(node("blockquote", "m-opinion", page.opinion));
+    parts.push(node("p", "m-journal-text", page.text));
+    for (const old of page.was || []) parts.push(node("small", "muted", `Before, on ${when(old.at)}, ${old.view}: “${old.opinion}”`));
   } else parts.push(node("span", "muted", pages.length ? "Her page on the whole world comes last, once the others are written." : "She has not written anything yet."));
   for (const [kind, label] of Object.entries(JOURNAL_KINDS)) {
     const list = below.filter(p => p.kind === kind).sort((a, b) => a.name.localeCompare(b.name));
     if (list.length) parts.push(row(label, list));
   }
   box.replaceChildren(...parts);
+}
+// ----- Her diary (diary.py): dated entries, the newest first -----
+const GOOD_MOODS = ["happy", "proud", "curious", "calm"], BAD_MOODS = ["angry", "sad", "scared", "frustrated"];
+const diaryOpen = { most: 2 };
+// The daily digests kept before she had a diary are its oldest entries.
+function diaryEntries() {
+  const old = ((mind.knowledge || {}).world || []).filter(w => w.kind === "digest")
+    .map(w => ({ id: `old-${w.id}`, at: w.first_at, kind: "learned", title: "What I had learned", mood: "", text: w.text }));
+  return [...(((mind.journals || {}).diary) || []), ...old].sort((a, b) => b.at - a.at);
+}
+function diaryHead(e) {
+  const head = node("div", "m-diary-head");
+  head.append(node("h3", "", e.title), node("time", "", when(e.at)));
+  if (e.mood) head.append(node("span", `flag ${GOOD_MOODS.includes(e.mood) ? "good" : BAD_MOODS.includes(e.mood) ? "warn" : ""}`.trim(), e.mood));
+  return head;
+}
+function renderDiary() {
+  if (!mind.journals) return;
+  const all = diaryEntries(), days = all.filter(e => e.kind !== "game"), views = all.filter(e => e.kind === "game");
+  const sig = JSON.stringify([all.map(e => e.id), diaryOpen.most]);
+  if (sig === mind.diarySig) return;
+  mind.diarySig = sig;
+  $("#m-diary-count").textContent = days.length ? `${days.length} entr${days.length === 1 ? "y" : "ies"}` : "";
+  const rows = days.slice(0, diaryOpen.most).map(e => {
+    const entry = node("article", "m-diary-entry");
+    entry.append(diaryHead(e), node("p", "", clean(e.text)));
+    return entry;
+  });
+  if (days.length > diaryOpen.most) {
+    const more = node("button", "secondary small", "Show older entries");
+    more.type = "button";
+    more.onclick = () => { diaryOpen.most += 10; renderDiary(); };
+    rows.push(more);
+  }
+  fill($("#m-diary"), rows, "Her first entry comes after some play.");
+  const box = $("#m-game"), [now, ...before] = views;
+  box.hidden = !now;
+  if (!now) return;
+  const list = (label, points) => { const ul = node("ul", "", ""); ul.append(...points.map(p => node("li", "", p))); return [node("h4", "", label), ul]; };
+  const parts = [node("small", "muted", "What she thinks of the game"), diaryHead(now)];
+  if (now.score) parts.push(node("p", "m-score", `${now.score} out of 10`));
+  parts.push(node("p", "", now.text));
+  if ((now.loves || []).length) parts.push(...list("Enjoys", now.loves));
+  if ((now.hates || []).length) parts.push(...list("Would change", now.hates));
+  if (before.length) {
+    const old = node("details", "m-group");
+    old.append(node("summary", "", `Earlier views (${before.length})`), ...before.map(e => {
+      const entry = node("article", "m-diary-entry");
+      entry.append(diaryHead(e), node("p", "", `${e.score ? `${e.score} out of 10. ` : ""}${e.text}`));
+      return entry;
+    }));
+    parts.push(old);
+  }
+  box.replaceChildren(...parts);
+}
+
+// ----- People she has met: her pages on them, by what she thinks -----
+const people = { view: "", all: false };
+const PEOPLE_FIRST = 12;
+function renderPeople() {
+  if (!mind.journals) return;
+  const pages = journalPages(), by = new Map(pages.map(p => [p.key, p]));
+  const met = pages.filter(p => p.kind === "person").sort((a, b) => !!b.opinion - !!a.opinion || b.updated_at - a.updated_at);
+  const counts = {};
+  for (const p of met) if (p.opinion) counts[p.view] = (counts[p.view] || 0) + 1;
+  if (people.view && !counts[people.view]) people.view = "";
+  const sig = JSON.stringify([met.map(p => [p.key, p.updated_at, p.parent]), people]);
+  if (sig === mind.peopleSig) return;
+  mind.peopleSig = sig;
+  $("#m-people-count").textContent = met.length ? `${met.length} people` : "";
+  $("#m-people-views").replaceChildren(...Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([view, n]) => {
+    const b = node("button", "chip", `${view} ${n}`);
+    b.type = "button"; b.dataset.feeling = view;
+    b.setAttribute("aria-pressed", String(people.view === view));
+    b.onclick = () => { people.view = people.view === view ? "" : view; renderPeople(); const again = $(`#m-people-views [data-feeling="${view}"]`); if (again) again.focus(); };
+    return b;
+  }));
+  const wanted = met.filter(p => !people.view || (p.opinion && p.view === people.view));
+  const cards = wanted.slice(0, people.all || people.view ? wanted.length : PEOPLE_FIRST).map(p => {
+    const card = node("button", "m-person"), words = node("span", "m-person-words"), head = node("span", "m-person-head");
+    card.type = "button"; card.title = "Open her page on them";
+    card.onclick = () => { openJournal(p.key); $("#m-journal").scrollIntoView({ block: "nearest" }); };
+    head.append(node("strong", "", p.name));
+    if (p.view && p.view !== "unsure") head.append(node("span", `flag ${JOURNAL_VIEWS[p.view] || ""}`.trim(), p.view));
+    words.append(head);
+    if (by.get(p.parent) && p.parent !== "world:") words.append(node("small", "muted", by.get(p.parent).name));
+    words.append(node("span", p.opinion ? "m-opinion" : "", p.opinion || p.summary));
+    if ((p.was || []).length) words.append(node("small", "muted", `She used to feel ${p.was[0].view} about them.`));
+    card.append(node("span", "m-face", p.name.slice(0, 1)), words);
+    return card;
+  });
+  if (wanted.length > cards.length) {
+    const all = node("button", "secondary small", `Show all ${wanted.length}`);
+    all.type = "button"; all.onclick = () => { people.all = true; renderPeople(); };
+    cards.push(all);
+  }
+  fill($("#m-people"), cards, "She has not spoken to anyone yet.");
 }
 $("#m-journal-find").onchange = () => {
   const q = $("#m-journal-find").value.trim().toLowerCase();
@@ -2960,7 +3078,9 @@ async function pollMind(now = false) {
     // Never answered yet: say so rather than leave "Loading…".
     if (!mind.knowledge) fill($("#m-lore"), [], "Her knowledge is unavailable; trying again shortly.");
     if (!mind.feedback) fill($("#m-feedback"), [], "Her feedback is unavailable; trying again shortly.");
-    if (!mind.journals) fill($("#m-journal"), [], "Her journal is unavailable; trying again shortly.");
+    if (!mind.journals) for (const id of ["#m-journal", "#m-diary", "#m-people"]) fill($(id), [], "Her journal is unavailable; trying again shortly.");
+    renderDiary();
+    renderPeople();
     renderJournal();
     renderMindKnowledge();
     renderMindFeedback();

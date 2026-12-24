@@ -40189,8 +40189,8 @@ class WebTests(RouteDeathReachIsolation, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Atrinik Observer", page)
         self.assertIn(b'data-tab="activity"', page)
-        self.assertIn(b"/app.js?v=72", page)
-        self.assertIn(b"/style.css?v=35", page)
+        self.assertIn(b"/app.js?v=73", page)
+        self.assertIn(b"/style.css?v=36", page)
         status, script = await self.request("GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"function renderGround", script)
@@ -43590,14 +43590,15 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
                         'id="m-ledger"', 'id="m-review"', 'id="m-graph"', 'id="m-graph-kinds"',
                         'id="m-graph-detail"', 'id="m-lore"', 'id="m-lore-search"',
                         'id="m-danger"', 'id="m-lessons"', 'id="m-deaths"', 'id="m-models"',
-                        'id="m-feedback"', 'id="m-guidance"'):
+                        'id="m-feedback"', 'id="m-guidance"', 'id="m-diary"', 'id="m-game"',
+                        'id="m-people"', 'id="m-journal"'):
             self.assertIn(element, mind)
         # No control of hers lives on the Mind page: only the view switch,
         # the map card that opens Live, the routine toggle, the search and
         # the graph's own chips, grouping and expand and collapse.
         self.assertNotRegex(mind, r"<form|<select|<textarea")
         self.assertEqual(re.findall(r'<button[^>]*\sid="([^"]+)"', mind),
-                         ["m-map-open", "m-graph-expand", "m-graph-collapse", "m-graph-tidy",
+                         ["m-map-open", "m-graph-expand", "m-graph-collapse", "m-graph-links", "m-graph-tidy",
                           "m-graph-in", "m-graph-out", "m-graph-fit",
                           "m-review-older", "m-review-newer"])
         # One view at a time; the choice is kept per device, Mind by default.
@@ -43609,8 +43610,8 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         # script has loaded (the Sera panel's state is defined after this).
         self.assertIn("if (init) return;", section)
         # The page asks for the new versions, which the home-lab role pins.
-        self.assertIn("/app.js?v=72", html)
-        self.assertIn("/style.css?v=35", html)
+        self.assertIn("/app.js?v=73", html)
+        self.assertIn("/style.css?v=36", html)
 
     def test_the_graph_is_drawn_whole_and_only_changed_where_her_knowledge_did(self):
         html, script, css = self.static()
@@ -43640,8 +43641,11 @@ class MindViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("if (mind.waiting) return;", section)
         # The text list is drawn whatever happens to the graph.
         self.assertIn("try { renderGraph(); } catch (error) { console.error(error); graphNote(GRAPH_FAILED); }\n  renderLore();", section)
-        # Nothing is folded or filtered until the owner does.
-        self.assertIn("folded: new Set(list(ok.folded)), hidden: new Set(list(ok.hidden))", section)
+        # At first every group is folded and only the chosen thing's links
+        # show; "Open all" draws all she knows.
+        self.assertIn("filter(id => tree.isGroup(id) && !kept().open.has(id))", section)
+        self.assertIn('cy.edges().toggleClass("off", !all);', section)
+        self.assertIn("m.hidden.clear(); m.links = true;", section)
         self.assertIn('data-group="topic"', html)
         self.assertIn("localStorage.setItem(GROUP_KEY, mode)", section)
         # If anything is left out, the page says so.
@@ -68011,6 +68015,7 @@ from .test_danger import (FightNoteTests, LearnedKindsTests,  # noqa: E402,F401
 from .test_mind_graph import (MindGraphTests, MindLibraryTests,  # noqa: E402,F401
                               ReadingsTests)
 # Her knowledge of the world and the slow gear examine (test_knowledge.py).
+from .test_diary import DiaryNotesTests, DiaryWriterTests  # noqa: E402,F401
 from .test_journals import JournalPageTests, JournalWriterTests  # noqa: E402,F401
 from .test_knowledge import (CuriosityTests, KnowledgeCaptureTests,  # noqa: E402,F401
                              LeadReaderTests,

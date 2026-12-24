@@ -288,7 +288,7 @@ line for 3 to 20 s.
   Retry-After, 15 s at most, or 5 s without one, when the turn has the
   time (a summary's too, within the turn's deadline); a second 429 is
   the error it was. While background work holds the slot (her journal's
-  large pages, the daily digest and the text of her reviews use the same key
+  pages and diary and the text of her reviews use the same key
   and one `local_model.LargeSlot`), the chat waits for it first, 90 s at
   most, and none of it starts while the owner chats or within 5 minutes
   after a turn. A condense that still fails leaves the trimmed read,

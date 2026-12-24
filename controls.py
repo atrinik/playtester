@@ -820,8 +820,10 @@ TOOLS: tuple[Tool, ...] = (
     _read("get_journal", "Her journal",
           "Her own journal, kept up to date from what she heard, read and fought: "
           "a page on each person, creature, place, region and island she knows and "
-          "one on the whole world, with how she sees it ('view'). Give 'name' for "
-          "the pages about something; without it, the world and its islands. "
+          "one on the whole world, with how she sees it ('view') and what she thinks "
+          "of it ('opinion'). Give 'name' for "
+          "the pages about something; without it, the world, its islands and "
+          "the last entries of her diary, with what she thinks of the game. "
           "'other_pages' names the rest. Use it for what she thinks of a place or "
           "a person; it is her opinion, not confirmed fact.", get_journal, {
               "name": _string("A place, person, creature, region or island, or part "
